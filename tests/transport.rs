@@ -38,6 +38,9 @@ async fn launch(home: &Path, model: Value, vision: Option<&str>) -> Result<Value
     let out = cmd.arg("inspect test desktop").output().await?;
     let data: Value = serde_json::from_slice(&out.stdout).context("expected CLI JSON")?;
     ensure!(out.status.success(), "CLI returned {data}");
+    // A user taking over the desktop ends the CLI successfully, possibly
+    // before it contacts the loopback peer. Stop waiting for frames then.
+    ensure!(data["status"] == "done", "loopback ended early: {data}");
     Ok(data)
 }
 
