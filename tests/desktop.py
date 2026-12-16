@@ -1,6 +1,6 @@
 """Exercise the real CLI against a disposable Tk window on Windows or X11.
 
-Use an idle interactive desktop or xvfb-run. No screenshots leave the process.
+Use an idle interactive desktop or xvfb-run. Screenshots stay in the test directory.
 The window checks delivered events, independent of CLI exit status.
 """
 import base64
@@ -123,7 +123,9 @@ class LocalModel(BaseHTTPRequestHandler):
 def exercise():
     try:
         with tempfile.TemporaryDirectory() as store:
-            env = dict(os.environ, CYBERHAND_HOME=store)
+            # Route the platform temp lookup to a disposable directory so the
+            # caller can check the exact layout without touching other tasks.
+            env = dict(os.environ, CYBERHAND_HOME=store, TMPDIR=store, TMP=store, TEMP=store)
             env.pop("CYBERHAND_SESSION", None)
 
             def call(*args, fail=False):
@@ -157,11 +159,24 @@ def exercise():
             profile.write_text(json.dumps({"cursor": {"required": True, "enabled": False}}))
             assert "required" in direct("--no-cursor", "wait", 1, fail=True)["error"]
             assert direct("--cursor-detail", "summary", "wait", 1)["cursor"]
-            data = base64.b64decode(shot["jpeg_base64"], validate=True)
-            assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
             task = shot["session"]
-            file = Path(store) / "shot.jpg"
-            direct("--session", task, "screenshot", file)
+            root = "cyberhand" if os.name == "nt" else f"cyberhand-{os.geteuid()}"
+            folder = Path(store) / root / "screenshots" / task
+            first = Path(shot["path"])
+            assert first.is_absolute() and first.parent == folder and first.suffix == ".jpg"
+            assert "jpeg_base64" not in shot
+            data = first.read_bytes()
+            assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
+            if os.name != "nt":
+                assert first.stat().st_mode & 0o777 == 0o600
+            second = Path(direct("--session", task, "screenshot")["path"])
+            assert second.parent == folder and second != first and first.read_bytes() == data
+            inline = direct("--session", task, "screenshot", "--base64")
+            assert "path" not in inline and base64.b64decode(inline["jpeg_base64"], validate=True).startswith(b"\xff\xd8")
+            assert set(folder.iterdir()) == {first, second}
+            file = Path(store) / "saved shot.jpg"
+            saved = direct("--session", task, "screenshot", "--output", file)
+            assert Path(saved["path"]) == file
             original = file.read_bytes()
             direct("--session", task, "screenshot", file, fail=True)
             assert original == file.read_bytes()
@@ -249,8 +264,9 @@ def exercise():
                 assert user.GetCursorInfo(ctypes.byref(info)) and info.flags & 1
                 assert not user.FindWindowW("STATIC", "CyberHand cursor")
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
-            assert "CyberHand 42!" not in log and "jpeg_base64" not in log
-            assert direct("screenshot")["session"] != task
+            assert "CyberHand 42!" not in log and "jpeg_base64" not in log and first.name not in log
+            other = direct("screenshot")
+            assert other["session"] != task and Path(other["path"]).parent == folder.with_name(other["session"])
             with HTTPServer(("127.0.0.1", 0), LocalModel) as server:
                 server.scenario = "resume"
                 server.counts = []

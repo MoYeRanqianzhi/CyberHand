@@ -1,6 +1,5 @@
 //! stdout contains one JSON result. CLI diagnostics never enter the event log.
 use anyhow::{Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Parser};
 use cyberhand::{
     access,
@@ -12,8 +11,10 @@ use cyberhand::{
     session::{self, Session},
 };
 use serde_json::{Value, json};
-use std::{env, io::Write, path::Path, time::Duration};
+use std::{env, time::Duration};
 use tokio::sync::Mutex;
+
+mod screenshot;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -32,7 +33,10 @@ enum Cli {
     /// Execute one action, or inspect the current desktop or accessibility tree.
     #[command(
         after_help = "Coordinate actions (screen pixels, positive scroll right/down)
-  screenshot [new.jpg]   move X Y   click X Y [left|middle|right]   double X Y
+  screenshot [--output FILE | FILE | --base64]
+      Default: unique temporary JPEG. Returns absolute path, width and height.
+      FILE must be new. --base64 returns jpeg_base64 without writing a file.
+  move X Y   click X Y [left|middle|right]   double X Y
   drag X Y TO_X TO_Y     scroll DX DY   press CTRL+L   text TEXT   wait MS
 
 Accessibility actions (use --session with refs from the same snapshot)
@@ -117,14 +121,9 @@ async fn direct(
     let name = &action[0];
     let summary = match (mode, name.as_str()) {
         (Input::Coordinate, "screenshot") => {
-            ensure!(action.len() <= 2, "expected screenshot [new.jpg]");
+            let target = screenshot::Screenshot::try_parse_from(action)?;
             let data = operator.capture().await?;
-            if let Some(path) = action.get(1) {
-                session::private_file(Path::new(path), true)?.write_all(&data)?;
-                out["path"] = json!(path);
-            } else {
-                out["jpeg_base64"] = json!(STANDARD.encode(data))
-            }
+            target.deliver(&s.id, &data, out)?;
             "screenshot".into()
         }
         (Input::Accessibility, "snapshot" | "list-windows") => {

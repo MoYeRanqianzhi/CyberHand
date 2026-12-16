@@ -10,12 +10,12 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 cargo build --release --locked
 $ch = ".\target\release\cyberhand.exe"
 & $ch direct --help
-$shot = & $ch direct screenshot .\desktop.jpg | ConvertFrom-Json
-$shot.session
+$shot = & $ch direct screenshot | ConvertFrom-Json
+$shot | Select-Object session, path, width, height
 & $ch direct --session $shot.session wait 200
 ```
 
-`direct` 不需要模型配置。截图文件必须是新文件，省略路径时返回 `jpeg_base64`。坐标从主屏幕左上角开始，以截图原始像素为单位。如果调用方展示的是缩略图，应将坐标按原图宽高换算后再操作。
+`direct` 不需要模型配置。坐标从主屏幕左上角开始，以截图原始像素为单位。如果调用方展示的是缩略图，应将坐标按原图宽高换算后再操作。
 
 | 用途 | 额外依赖 |
 | --- | --- |
@@ -26,12 +26,26 @@ $shot.session
 
 无障碍程序可以用 `CYBERHAND_AGENT_DESKTOP` 指定绝对路径，也可放入 PATH。Windows 支持与 CyberHand 同目录的 `agent-desktop.exe`，也会检查 npm 安装目录中的原生二进制。旧版 Windows 适配器会让部分控件自动获得焦点，CyberHand 会拒绝使用它。
 
+## 截图与读图
+
+外部 Agent 可将 `direct screenshot` 返回的绝对路径 `path` 直接交给本机读图工具。`width` 和 `height` 是 JPEG 原图的像素尺寸。每次截图使用独立文件名，同一任务连续截图也不会覆盖上一张。
+
+| 调用 | 保存方式 |
+| --- | --- |
+| `cyberhand direct screenshot` | 在系统临时目录按任务保存 JPEG，返回 `path` |
+| `cyberhand direct screenshot --output "review 1.jpg"` | 保存到指定的新文件，返回绝对路径。也可写成 `screenshot "review 1.jpg"` |
+| `cyberhand direct screenshot --base64` | 直接在 JSON 的 `jpeg_base64` 中返回图片，不写截图文件。适用于两端不共享文件系统的情况 |
+
+默认目录在 Windows 上为系统临时目录下的 `cyberhand\screenshots\<任务 UUID>\`。Linux 使用 `$TMPDIR/cyberhand-<UID>/screenshots/<任务 UUID>/`，未设置 `TMPDIR` 时从 `/tmp` 开始。Linux 的专属目录和文件仅限当前用户访问。临时目录不可用时会报错，不会改写到项目目录。
+
+CyberHand 不主动删除截图。系统可能随时回收临时文件，也可能长期保留。需要长期保存时用 `--output` 指定文件名，父目录必须存在，已有文件不会被覆盖。需要避免截图落盘时用 `--base64`，并避免记录标准输出。`run` 内部的画面观察不写入截图目录。
+
 ## 把任务交出去，再接手
 
 ```powershell
 $result = & $ch run "在当前文档中找到交付日期，遇到需要判断的内容就交接" | ConvertFrom-Json
 if ($result.status -eq "handoff") {
-    & $ch direct --session $result.session screenshot .\review.jpg
+    & $ch direct --session $result.session screenshot
 }
 ```
 
@@ -95,7 +109,8 @@ if ($result.status -eq "handoff") {
 **坐标操作**默认占用真实鼠标和键盘。每个用户同时只能有一个坐标操作者。检测到用户移动指针、按键或鼠标按下状态变化时，停止后续输入并释放拖动中的按键。状态检查依靠采样，极短的按键或滚轮事件可能不会触发接管。
 
 ```text
-screenshot [新文件.jpg]    move X Y        click X Y [left|middle|right]
+screenshot [--output 文件 | 文件 | --base64]
+move X Y                  click X Y [left|middle|right]
 double X Y                drag X Y X2 Y2  scroll DX DY
 press ctrl+l              text "内容"      wait 毫秒
 ```

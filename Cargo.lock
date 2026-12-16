@@ -607,6 +607,7 @@ dependencies = [
  "futures-util",
  "jpeg-encoder",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
