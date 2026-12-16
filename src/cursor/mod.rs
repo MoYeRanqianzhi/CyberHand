@@ -143,7 +143,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn start(
+    pub fn new(
         home: &Path,
         id: &str,
         input: Input,
@@ -190,7 +190,6 @@ impl Overlay {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         ui.pending = Some(command);
-        ui.show(None, "准备操作", false)?;
         Ok(ui)
     }
     pub fn visible(&self) -> bool {
@@ -218,9 +217,12 @@ impl Overlay {
         self.send(false)
     }
     pub fn send(&mut self, hide: bool) -> Result<()> {
-        // Pure tree reads never draw. Launching an idle window for every
-        // snapshot would add process startup to the observation path.
-        if (self.view.follow || self.view.at.is_some())
+        // A first screenshot must read the desktop before mapping a window.
+        // On an uncomposited X11 desktop, unmapping it acknowledges the
+        // request but the exposed application may not have repainted yet.
+        // Pure tree reads have no cursor target and need no helper either.
+        if !hide
+            && (self.view.follow || self.view.at.is_some())
             && let Some(command) = self.pending.take()
         {
             self.open_pipe(command)?;
@@ -351,7 +353,7 @@ mod tests {
     fn an_observation_without_a_target_never_spawns_a_pointer() -> Result<()> {
         let home = tempfile::tempdir()?;
         fs::create_dir(home.path().join("sessions"))?;
-        let mut ui = Overlay::start(
+        let mut ui = Overlay::new(
             home.path(),
             &Uuid::new_v4().to_string(),
             Input::Accessibility,
@@ -362,6 +364,24 @@ mod tests {
         )?;
         ui.show(None, "查看控件", false)?;
         assert!(ui.visible() && ui.pipe.is_none());
+        Ok(())
+    }
+    #[test]
+    fn first_capture_keeps_the_pointer_pending_until_pixels_are_read() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::create_dir(home.path().join("sessions"))?;
+        let mut ui = Overlay::new(
+            home.path(),
+            &Uuid::new_v4().to_string(),
+            Input::Coordinate,
+            &Cursor::default(),
+            true,
+            0,
+            "",
+        )?;
+        ui.send(true)?;
+        // The configured pointer still has to appear after the screen read.
+        assert!(ui.pending.is_some() && ui.pipe.is_none());
         Ok(())
     }
     #[test]

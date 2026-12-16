@@ -224,7 +224,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     } else {
         cursor::assign(&home, &s.id, requested)?
     };
-    let ui = Overlay::start(
+    let mut ui = Overlay::new(
         &home,
         &s.id,
         opts.input,
@@ -233,6 +233,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         color,
         s.goal(goal),
     )?;
+    // Delegation can spend time connecting before the first action. Direct
+    // actions supply their own caption and screenshots start with a pixel read.
+    if request.is_some() {
+        ui.show(None, "准备操作", false)?;
+    }
     out["cursor"] = json!(visible);
     if visible {
         out["cursor_color"] = json!(format!("#{color:06x}"))
