@@ -605,6 +605,7 @@ dependencies = [
  "cyberhand-use",
  "futures-util",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -612,6 +613,7 @@ dependencies = [
  "tokio-tungstenite",
  "uuid",
  "webrtc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -627,6 +629,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tiny-skia",
  "tokio",

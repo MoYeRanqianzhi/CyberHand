@@ -233,6 +233,9 @@ impl Desktop {
                 for ch in text.chars() {
                     self.check()?;
                     self.native.character(ch)?;
+                    // A character includes its key releases and any temporary
+                    // keymap restoration. Only then may IPC cancellation run.
+                    tokio::task::yield_now().await;
                 }
             }
             Action::Scroll { dx, dy, .. } => {
@@ -240,6 +243,7 @@ impl Desktop {
                     for _ in 0..delta.unsigned_abs() {
                         self.check()?;
                         self.native.wheel(horizontal, delta.signum())?;
+                        tokio::task::yield_now().await;
                     }
                 }
             }

@@ -1,0 +1,388 @@
+//! Local request/reply transport. A connection accepts one outstanding action.
+//! The protocol carries no commands for a shell, executable paths, model
+//! settings, screenshot destinations or environment updates.
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod native;
+
+use crate::{Computer, Request, Response};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{path::Path, rc::Rc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    task::{JoinSet, LocalSet},
+    time::timeout,
+};
+
+const MAGIC: [u8; 4] = *b"CHU1";
+pub const MAX_REQUEST: usize = 512 * 1024;
+const MAX_INFO: usize = 16 * 1024 * 1024;
+const MAX_JPEG: usize = 64 * 1024 * 1024;
+const MAX_CLIENTS: usize = 32;
+const CONNECT: Duration = Duration::from_secs(3);
+const TRANSFER: Duration = Duration::from_secs(10);
+const ACTION: Duration = Duration::from_secs(120);
+
+fn key(home: &Path, scope: &str) -> String {
+    // Discovery is stable across CLI processes. The name is not a secret.
+    let mut digest = Sha256::new();
+    digest.update(home.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(scope);
+    format!("{:x}", digest.finalize())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "op",
+    content = "request",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+enum Call {
+    Status,
+    Stop,
+    Use(Box<Request>),
+}
+
+async fn receive_call(stream: &mut (impl AsyncRead + Unpin)) -> Result<Call> {
+    // An idle, established connection blocks on the kernel. Apply the deadline
+    // only after the first byte arrives, including partial length headers.
+    let mut header = [0u8; 8];
+    stream.read_exact(&mut header[..1]).await?;
+    timeout(TRANSFER, async {
+        stream.read_exact(&mut header[1..]).await?;
+        ensure!(header[..4] == MAGIC, "incompatible desktop protocol");
+        let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        ensure!((1..=MAX_REQUEST).contains(&len), "invalid request length");
+        let mut bytes = vec![0; len];
+        stream.read_exact(&mut bytes).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    })
+    .await
+    .context("partial IPC request timed out")?
+}
+
+async fn reply(stream: &mut (impl AsyncWrite + Unpin), response: &Response) -> Result<()> {
+    let jpeg = response.jpeg.as_deref().unwrap_or_default();
+    let info = serde_json::to_vec(&response.info)?;
+    ensure!(
+        info.len() <= MAX_INFO && jpeg.len() <= MAX_JPEG,
+        "desktop result exceeds transport limit"
+    );
+    let mut frame = Vec::with_capacity(12 + info.len());
+    frame.extend_from_slice(&MAGIC);
+    frame.extend_from_slice(&(info.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&info);
+    stream.write_all(&frame).await?;
+    // Do not turn a screenshot into Base64 just to transfer it locally.
+    if !jpeg.is_empty() {
+        stream.write_all(jpeg).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn receive_reply(stream: &mut (impl AsyncRead + Unpin)) -> Result<Response> {
+    let mut header = [0; 12];
+    stream.read_exact(&mut header).await?;
+    ensure!(header[..4] == MAGIC, "incompatible desktop protocol");
+    let meta = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+    ensure!(
+        (1..=MAX_INFO).contains(&meta) && size <= MAX_JPEG,
+        "invalid response length"
+    );
+    let mut data = vec![0; meta];
+    stream.read_exact(&mut data).await?;
+    let info = serde_json::from_slice(&data)?;
+    let jpeg = if size > 0 {
+        let mut bytes = vec![0; size];
+        stream.read_exact(&mut bytes).await?;
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok(Response { info, jpeg })
+}
+
+/// A persistent client for other Rust applications. A failed or cancelled
+/// exchange poisons this connection. Never replay an action on a fresh socket.
+pub struct Client {
+    pipe: Option<native::Pipe>,
+    pid: u32,
+}
+
+impl Client {
+    /// Only an absent endpoint returns None. Permission errors, busy endpoints
+    /// and incompatible services must never start a second local operation.
+    pub async fn connect(home: &Path) -> Result<Option<Self>> {
+        ensure!(
+            home.is_absolute(),
+            "desktop state directory must be absolute"
+        );
+        timeout(CONNECT, async {
+            let Some(pipe) = native::connect(home).await? else {
+                return Ok(None);
+            };
+            let mut client = Self {
+                pipe: Some(pipe),
+                pid: 0,
+            };
+            let response = client.exchange(Call::Status).await?;
+            ensure!(
+                response.info["running"] == true,
+                "desktop service unavailable"
+            );
+            client.pid = response.info["pid"]
+                .as_u64()
+                .context("missing desktop service pid")?
+                .try_into()?;
+            Ok(Some(client))
+        })
+        .await
+        .context("desktop service connection timed out")?
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    async fn exchange(&mut self, call: Call) -> Result<Response> {
+        let data = serde_json::to_vec(&call)?;
+        ensure!(data.len() <= MAX_REQUEST, "desktop request too large");
+        let mut bytes = Vec::with_capacity(data.len() + 8);
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&data);
+        let mut pipe = self.pipe.take().context("desktop connection closed")?;
+        let response = timeout(ACTION + TRANSFER, async {
+            pipe.write_all(&bytes).await?;
+            pipe.flush().await?;
+            receive_reply(&mut pipe).await
+        })
+        .await
+        .context("IPC exchange timed out")??;
+        self.pipe = Some(pipe);
+        Ok(response)
+    }
+
+    pub async fn execute(&mut self, request: Request) -> Result<Response> {
+        self.exchange(Call::Use(Box::new(request)))
+            .await
+            .context("desktop response lost; inspect the desktop before retrying")
+    }
+
+    pub async fn stop(mut self) -> Result<()> {
+        let response = self.exchange(Call::Stop).await?;
+        ensure!(
+            response.info["running"] == false,
+            "desktop service did not stop"
+        );
+        Ok(())
+    }
+}
+
+fn status(running: bool) -> Response {
+    Response {
+        info: json!({"status":"ok", "pid":std::process::id(), "running":running}),
+        jpeg: None,
+    }
+}
+
+async fn serve_client(
+    mut pipe: native::Connection,
+    computer: Rc<Computer>,
+) -> Result<Option<native::Connection>> {
+    let mut call = timeout(CONNECT, receive_call(&mut pipe)).await??;
+    ensure!(matches!(call, Call::Status), "expected a desktop handshake");
+    loop {
+        let response = match call {
+            Call::Status => status(true),
+            // The listener acknowledges shutdown only after releasing all
+            // active input leases and cancelling the other connections.
+            Call::Stop => return Ok(Some(pipe)),
+            Call::Use(request) => {
+                // Disconnect or pipelining cancels this request. Dropping its
+                // future releases outstanding buttons, UI and process locks.
+                tokio::select! {
+                    biased;
+                    _ = pipe.read_u8() => return Ok(None),
+                    response = timeout(ACTION,computer.execute(*request)) => response?,
+                }
+            }
+        };
+        timeout(TRANSFER, reply(&mut pipe, &response)).await??;
+        // A long-lived client must not keep the last screen or tree in RAM.
+        drop(response);
+        call = receive_call(&mut pipe).await?;
+    }
+}
+
+/// Bind before reporting readiness. The OS releases the endpoint on exit.
+/// The listener has no periodic work and no virtual desktop of its own.
+pub struct Server {
+    listener: native::Listener,
+    computer: Rc<Computer>,
+}
+
+impl Server {
+    pub fn bind(home: &Path) -> Result<Self> {
+        let computer = Rc::new(Computer::new(home.to_path_buf())?);
+        let listener = native::Listener::bind(home).context("cannot bind local desktop service")?;
+        Ok(Self { listener, computer })
+    }
+
+    /// Run on a Tokio runtime thread. Local tasks retain thread-affine desktop
+    /// objects and can overlap independent accessibility calls without a pool.
+    pub async fn serve(mut self) -> Result<()> {
+        LocalSet::new()
+            .run_until(async {
+                let mut clients = JoinSet::new();
+                let mut stop = loop {
+                    tokio::select! {
+                        biased;
+                        done = clients.join_next(), if !clients.is_empty() => {
+                            if let Some(Ok(Ok(Some(pipe)))) = done { break pipe; }
+                        }
+                        pipe = self.listener.accept() => {
+                            let pipe = pipe?;
+                            if clients.len() < MAX_CLIENTS {
+                                clients.spawn_local(serve_client(pipe, self.computer.clone()));
+                            }
+                        }
+                    }
+                };
+                drop(self.listener);
+                clients.shutdown().await;
+                drop(self.computer);
+                timeout(TRANSFER, reply(&mut stop, &status(false))).await??;
+                // Closing a Windows pipe can discard an unread write. Let the
+                // requester consume the acknowledgement and close its end.
+                let _ = timeout(CONNECT, stop.read_u8()).await;
+                Ok(())
+            })
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Options};
+
+    fn header(magic: &[u8; 4], sizes: &[usize]) -> Vec<u8> {
+        let mut bytes = magic.to_vec();
+        for &n in sizes {
+            bytes.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn check_sizes_and_version_before_allocating() {
+        for packet in [
+            header(b"CHU2", &[4]),
+            header(&MAGIC, &[0]),
+            header(&MAGIC, &[MAX_REQUEST + 1]),
+            header(&MAGIC, &[15]),
+        ] {
+            assert!(receive_call(&mut &packet[..]).await.is_err());
+        }
+        for packet in [
+            header(b"CHU2", &[1, 0]),
+            header(&MAGIC, &[0, 0]),
+            header(&MAGIC, &[MAX_INFO + 1, 0]),
+            header(&MAGIC, &[1, MAX_JPEG + 1]),
+        ] {
+            assert!(receive_reply(&mut &packet[..]).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshots_remain_binary_and_frames_do_not_bleed() -> Result<()> {
+        let mut wire = Vec::new();
+        let jpeg = vec![255, 216, 0, 255, 217];
+        let mut image = status(true);
+        image.jpeg = Some(jpeg.clone());
+        reply(&mut wire, &image).await?;
+        assert!(wire.ends_with(&jpeg));
+        reply(&mut wire, &status(false)).await?;
+        let mut input = &wire[..];
+        assert_eq!(receive_reply(&mut input).await?.jpeg, Some(jpeg));
+        let next = receive_reply(&mut input).await?;
+        assert!(next.jpeg.is_none() && next.info["running"] == false && input.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_privileged_fields_and_mismatched_actions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let service = Computer::new(home.path().to_owned())?;
+        let request = Request::new(Action::Screenshot, Options::default())?;
+        let valid = serde_json::to_value(Call::Use(Box::new(request)))?;
+        for (path, value) in [
+            ("/request/options", json!({"output":"/tmp/new"})),
+            (
+                "/request/action",
+                json!({"kind":"screenshot","output":"new"}),
+            ),
+            ("/request/action", json!({"kind":"exec","action":"ignored"})),
+            (
+                "/request/action",
+                json!({"kind":"coordinate","action":{"type":"click","at":[1,2],"extra":1}}),
+            ),
+            ("/request/origin", json!({"caller":"missing directory"})),
+            ("/op", json!("run")),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(serde_json::from_value::<Call>(invalid).is_err(), "{path}");
+        }
+        for (path, value) in [
+            ("/request/options", json!({"input":"accessibility"})),
+            ("/request/options", json!({"session":"../other"})),
+            ("/request/options", json!({"resume":true,"session":"other"})),
+            ("/request/origin/caller", json!("x".repeat(4097))),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let Call::Use(request) = serde_json::from_value(invalid)? else {
+                unreachable!()
+            };
+            assert!(service.execute(*request).await.into_result().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn endpoint_is_exclusive_and_can_restart_with_idle_clients() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        for _ in 0..2 {
+            let service = Server::bind(path)?;
+            assert!(Server::bind(path).is_err());
+            let client = async {
+                let mut idle = Client::connect(path).await?.unwrap();
+                assert_eq!(idle.pid(), std::process::id());
+                Client::connect(path).await?.unwrap().stop().await?;
+                assert!(idle.exchange(Call::Status).await.is_err());
+                assert!(idle.pipe.is_none());
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(service.serve(), client)
+            })
+            .await??;
+            assert!(Client::connect(path).await?.is_none());
+        }
+        Ok(())
+    }
+}

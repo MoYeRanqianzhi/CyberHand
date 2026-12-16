@@ -6,6 +6,7 @@ The window checks delivered events, independent of CLI exit status.
 import base64
 import ctypes
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,10 @@ import time
 import tkinter as tk
 import traceback
 
+from resident import service
+
 binary = str(Path(sys.argv[1]).resolve())
+daemon = "--daemon" in sys.argv[2:]
 if os.name == "nt":
     import ctypes.wintypes as wt
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -122,11 +126,13 @@ class LocalModel(BaseHTTPRequestHandler):
 
 def exercise():
     try:
-        with tempfile.TemporaryDirectory() as store:
+        with tempfile.TemporaryDirectory() as store, ExitStack() as stack:
             # Route the platform temp lookup to a disposable directory so the
             # caller can check the exact layout without touching other tasks.
             env = dict(os.environ, CYBERHAND_HOME=store, TMPDIR=store, TMP=store, TEMP=store)
             env.pop("CYBERHAND_SESSION", None)
+            if daemon:
+                stack.enter_context(service(binary, env))
 
             def call(*args, fail=False):
                 p = subprocess.run([binary, *map(str, args)], env=env,
@@ -137,7 +143,10 @@ def exercise():
                 return result
 
             def use_computer(*args, fail=False):
-                return call("use", *args, fail=fail)
+                result = call("use", *args, fail=fail)
+                if not fail:
+                    assert result["execution"] == ("daemon" if daemon else "once"), result
+                return result
 
             def active():
                 # Never type if another window has taken focus.
@@ -306,7 +315,7 @@ def exercise():
                 finally:
                     server.shutdown()
                     thread.join()
-            print(json.dumps(dict(platform=sys.platform, width=shot["width"],
+            print(json.dumps(dict(platform=sys.platform, daemon=daemon, width=shot["width"],
                                   height=shot["height"], jpeg_bytes=len(data),
                                   text=field.get(), received=sorted(set(events)),
                                   handoff=final["message"], images=counts)))

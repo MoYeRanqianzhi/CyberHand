@@ -7,6 +7,7 @@ Only the disposable fixture is addressed.
 import ctypes as c
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,10 @@ import tempfile
 import threading
 import time
 
+from resident import service
+
 binary = str(Path(sys.argv[1]).resolve())
+daemon = "--daemon" in sys.argv[2:]
 title = f"CyberHand semantic fixture {os.getpid()}"
 labels = ["Blue task", "Green task"]
 ptr, integer, string = c.c_void_p, c.c_int, c.c_char_p
@@ -272,6 +276,8 @@ def run(env, palette):
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = json.loads(p.stdout)
         assert (p.returncode != 0) == fail, (args, result.get("error"), p.stderr)
+        if command == "use" and not fail:
+            assert result["execution"] == ("daemon" if daemon else "once"), result.get("error")
         return result
 
     windows = call("--no-cursor", "list-windows")["data"]
@@ -333,9 +339,11 @@ if __name__ == "__main__":
     drawn = set()
     palette = []
     samples = {initial}
-    with tempfile.TemporaryDirectory() as store, ThreadPoolExecutor(max_workers=1) as pool:
+    with tempfile.TemporaryDirectory() as store, ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
         env = dict(os.environ, CYBERHAND_HOME=store, AGENT_DESKTOP_HOME=str(Path(store) / "ad"))
         env.pop("CYBERHAND_SESSION", None)
+        if daemon:
+            stack.enter_context(service(binary, env))
         job = pool.submit(run, env, palette)
         count = 0
         while not job.done():
@@ -352,5 +360,5 @@ if __name__ == "__main__":
         assert len(samples) == 1, ("pointer deltas and foreground changes",
                                    [(x-initial[0], y-initial[1], focus != initial[2], focus == window)
                                     for x, y, focus in list(samples)[:10]])
-        print(json.dumps(dict(platform=sys.platform, checked=checked(), colors=colors,
+        print(json.dumps(dict(platform=sys.platform, daemon=daemon, checked=checked(), colors=colors,
                               custom="#ba4871", pointer_and_focus_samples=count)))

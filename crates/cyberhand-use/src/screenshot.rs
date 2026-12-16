@@ -49,6 +49,9 @@ impl Screenshot {
 }
 
 fn temporary_path(root: &Path, session_id: &str) -> Result<PathBuf> {
+    // A library caller or IPC peer can provide arbitrary text. The task
+    // component must be a single canonical ID before any directory is made.
+    ensure!(session::valid(session_id), "invalid screenshot session ID");
     ensure!(
         root.is_absolute(),
         "system temporary directory must be absolute"
@@ -133,6 +136,9 @@ mod tests {
         let other = temporary_path(root.path(), &Uuid::new_v4().to_string())?;
         assert_ne!(other.parent(), first.parent());
         assert!(temporary_path(Path::new("relative"), &id).is_err());
+        for invalid in ["", ".", "..", "../outside", "C:\\temp", "/tmp/other"] {
+            assert!(temporary_path(root.path(), invalid).is_err());
+        }
         Ok(())
     }
 

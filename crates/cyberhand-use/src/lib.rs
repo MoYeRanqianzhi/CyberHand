@@ -18,6 +18,7 @@ mod command;
 pub mod config;
 pub mod cursor;
 pub mod desktop;
+pub mod ipc;
 pub mod operator;
 pub mod screenshot;
 pub mod session;
@@ -98,15 +99,12 @@ impl Computer {
     }
 
     async fn dispatch(&self, request: Request, info: &mut Value) -> Result<Option<Vec<u8>>> {
+        request.validate()?;
         let Request {
             options,
             action,
             origin,
         } = request;
-        ensure!(
-            action.input() == options.input,
-            "action does not match input mode"
-        );
         let mut task = self
             .begin(&options, origin, Cursor::read(&self.home)?, None, info)
             .await?;

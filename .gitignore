@@ -19,3 +19,4 @@
 /target/
 /cyberhand
 /cyberhand.exe
+/tests/__pycache__/

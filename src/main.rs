@@ -5,7 +5,10 @@ use cyberhand::{
     agent::Request as ModelTask,
     config::{self, Config, Input, Vision},
 };
-use cyberhand_use::{Action, Computer, Options, Request, cursor};
+use cyberhand_use::{
+    Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
+};
+mod resident;
 use serde_json::{Value, json};
 use std::env;
 
@@ -34,6 +37,11 @@ enum Cli {
   cyberhand use --continue click 500 300
   cyberhand use --continue press ctrl+s
 
+Local service (optional)
+  cyberhand use daemon start|status|stop
+  cyberhand use connect      One JSON array of action arguments per line
+  By default, use connects to an existing service or runs once locally.
+
 Coordinate actions (screen pixels, positive scroll right/down)
   screenshot [--output FILE | FILE | --base64]
       Default: unique temporary JPEG. Returns absolute path, width and height.
@@ -48,30 +56,66 @@ Accessibility actions (use --session with refs from the same snapshot)
     Use {
         #[command(flatten)]
         options: Options,
+        /// Run in this process even when a desktop service is available.
+        #[arg(long)]
+        once: bool,
         #[arg(required = true, trailing_var_arg = true)]
         action: Vec<String>,
     },
 }
 
+fn deliver(
+    response: Response,
+    destination: Option<Screenshot>,
+    mode: &str,
+    out: &mut Value,
+) -> Result<()> {
+    *out = response.info;
+    out["execution"] = json!(mode);
+    if let Some(bytes) = response.jpeg {
+        let session = out["session"]
+            .as_str()
+            .context("missing capture session")?
+            .to_owned();
+        destination
+            .context("missing screenshot destination")?
+            .deliver(&session, &bytes, out)?;
+    }
+    Ok(())
+}
+
 async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     let home = config::home()?;
-    let computer = Computer::new(home.clone())?.with_cli_badges();
     match cli {
-        Cli::Use { options, action } => {
+        Cli::Use {
+            options,
+            once,
+            action,
+        } => {
+            match action[0].as_str() {
+                "daemon" => {
+                    resident::check_management_options(&options, once)?;
+                    *out = resident::manage(&home, &action[1..]).await?;
+                    return Ok(());
+                }
+                "connect" if action.len() == 1 => {
+                    resident::check_management_options(&options, once)?;
+                    resident::connect(&home).await?;
+                    *out = Value::Null;
+                    return Ok(());
+                }
+                _ => (),
+            }
             let (action, destination) = Action::parse(options.input, &action)?;
             let request = Request::new(action, options)?;
-            let response = computer.execute(request).await;
-            *out = response.info;
-            if let Some(bytes) = response.jpeg {
-                let session = out["session"]
-                    .as_str()
-                    .context("missing capture session")?
-                    .to_owned();
-                destination
-                    .context("missing screenshot destination")?
-                    .deliver(&session, &bytes, out)?;
+            if !once && let Some(mut client) = Client::connect(&home).await? {
+                let response = client.execute(request).await?;
+                deliver(response, destination, "daemon", out)
+            } else {
+                let computer = Computer::new(home)?.with_cli_badges();
+                let response = computer.execute(request).await;
+                deliver(response, destination, "once", out)
             }
-            Ok(())
         }
         Cli::Exec {
             mut options,
@@ -80,6 +124,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             task,
         } => {
             let mut cfg = Config::read(&home)?;
+            let computer = Computer::new(home)?.with_cli_badges();
             let style = std::mem::take(&mut cfg.cursor);
             let req = ModelTask::new(cfg.model(model.as_deref())?, options.input, vision, &task)?;
             let origin = options.resolve()?;
@@ -98,7 +143,20 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
 
 fn main() {
     let mut args = env::args().skip(1);
-    if args.next().as_deref() == Some("_cursor") {
+    let entry = args.next();
+    if entry.as_deref() == Some("_serve") {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(resident::serve()));
+        if let Err(e) = result {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if entry.as_deref() == Some("_cursor") {
         let result = args
             .next()
             .zip(args.next())
@@ -135,6 +193,9 @@ fn main() {
         out["status"] = json!("error");
         out["error"] = json!(format!("{e:#}"))
     }
+    if out.is_null() {
+        return;
+    }
     println!("{out}");
     if result.is_err() || out["status"] == "error" {
         std::process::exit(1)
@@ -149,7 +210,7 @@ mod tests {
     fn desktop_commands() {
         assert!(matches!(
             Cli::try_parse_from(["cyberhand", "use", "--continue", "click", "500", "300"]),
-            Ok(Cli::Use { options, action }) if options.resume && action == ["click", "500", "300"]
+            Ok(Cli::Use { options, action, once: false }) if options.resume && action == ["click", "500", "300"]
         ));
         assert!(matches!(
             Cli::try_parse_from(["cyberhand", "exec", "inspect the screen"]),

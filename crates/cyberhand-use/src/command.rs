@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env;
 
-#[derive(Args, Default, Serialize, Deserialize)]
+#[derive(Args, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     /// Resume a CyberHand task UUID. Defaults to CYBERHAND_SESSION, then a new task.
@@ -110,6 +110,12 @@ impl Options {
             self.app.is_none() || self.window_id.is_none(),
             "choose --app or --window-id"
         );
+        for target in self.app.iter().chain(&self.window_id) {
+            ensure!(
+                (1..=4096).contains(&target.len()) && !target.contains('\0'),
+                "invalid accessibility target"
+            );
+        }
         if self.input == Input::Coordinate {
             ensure!(
                 self.cursor_color.is_none(),
@@ -133,6 +139,24 @@ pub struct Request {
 }
 
 impl Request {
+    pub(crate) fn validate(&self) -> Result<()> {
+        // A peer supplies the origin as data for history matching. Neither
+        // string is ever resolved as a path or used as a service setting.
+        let Origin { caller, directory } = &self.origin;
+        ensure!(
+            caller.len() <= 4096
+                && !caller.contains('\0')
+                && (1..=128 * 1024).contains(&directory.len())
+                && !directory.contains('\0'),
+            "invalid desktop request origin"
+        );
+        ensure!(
+            self.action.input() == self.options.input,
+            "action does not match input mode"
+        );
+        Ok(())
+    }
+
     /// A typed action determines its backend. Reusing a task is always explicit.
     pub fn new(action: Action, mut options: Options) -> Result<Self> {
         options.input = action.input();

@@ -1,0 +1,281 @@
+//! CLI lifecycle and the line-oriented bridge for persistent callers. The
+//! desktop service itself lives in cyberhand-use and never parses shell text.
+use crate::{Cli, deliver};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use cyberhand_use::{
+    Action, Options, Request,
+    ipc::{Client, MAX_REQUEST, Server},
+};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, BufRead, Read, Write},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+use tokio::time::{Instant, sleep};
+
+fn launch(home: &Path) -> Result<impl FnMut() -> io::Result<Option<String>>> {
+    let mut command = Command::new(env::current_exe()?);
+    // A long-lived process must not inherit the invoking agent's credentials,
+    // session selectors, working directory, or terminal input/output handles.
+    command.env_clear().env("CYBERHAND_HOME", home);
+    for name in [
+        "HOME",
+        "PATH",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_SESSION_TYPE",
+        "DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GTK_MODULES",
+        "CYBERHAND_AGENT_DESKTOP",
+        "AGENT_DESKTOP_HOME",
+    ] {
+        if let Some(value) = env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    spawn_service(command).context("cannot start desktop service")
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_service(mut command: Command) -> Result<impl FnMut() -> io::Result<Option<String>>> {
+    use std::{os::unix::process::CommandExt, process::Stdio};
+    command
+        .arg("_serve")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and does not allocate. Do not
+    // retain the SSH/terminal session that happened to launch the service.
+    unsafe {
+        command.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
+    }
+    let mut child = command.spawn()?;
+    Ok(move || Ok(child.try_wait()?.map(|s| s.to_string())))
+}
+
+#[cfg(windows)]
+fn spawn_service(command: Command) -> Result<impl FnMut() -> io::Result<Option<String>>> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{Foundation::STILL_ACTIVE, System::Threading::*};
+
+    // Redirecting stdio alone still inherits the original pipe handles of
+    // a parent that captures the CLI's output. CreateProcessW can forbid
+    // *all* inheritance, including any unrelated file handles of that parent.
+    let wide = |v: &std::ffi::OsStr| v.encode_wide().chain([0]).collect::<Vec<_>>();
+    let exe = wide(command.get_program());
+    let system = wide(&env::var_os("SystemRoot").context("missing Windows system directory")?);
+    let mut args = wide("cyberhand _serve".as_ref());
+    let mut environment = Vec::new();
+    for (key, value) in command.get_envs() {
+        if let Some(value) = value {
+            environment.extend(
+                key.encode_wide()
+                    .chain([b'=' as u16])
+                    .chain(value.encode_wide())
+                    .chain([0]),
+            );
+        }
+    }
+    environment.push(0);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: the executable is an absolute OS path. The fixed argument
+    // buffer is writable, the environment is double-NUL terminated, and
+    // both returned handles are taken into ownership on success.
+    let child = unsafe {
+        if CreateProcessW(
+            exe.as_ptr(),
+            args.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
+            system.as_ptr(),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        drop(OwnedHandle::from_raw_handle(process.hThread));
+        OwnedHandle::from_raw_handle(process.hProcess)
+    };
+    Ok(move || {
+        let mut code = 0;
+        // SAFETY: the process handle is owned until the readiness check ends.
+        if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((code != STILL_ACTIVE as u32).then(|| code.to_string()))
+    })
+}
+
+pub async fn manage(home: &Path, args: &[String]) -> Result<Value> {
+    let [verb] = args else {
+        bail!("expected 'use daemon start|status|stop'")
+    };
+    ensure!(
+        matches!(verb.as_str(), "start" | "status" | "stop"),
+        "expected 'use daemon start|status|stop'"
+    );
+    let mut client = Client::connect(home).await?;
+    if verb == "start" && client.is_none() {
+        let mut exit_status = launch(home)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut backoff = Duration::from_millis(5);
+        loop {
+            // A successful authenticated handshake is the only readiness
+            // signal. Two simultaneous starts converge on the first binder.
+            client = Client::connect(home).await?;
+            if client.is_some() {
+                break;
+            }
+            if let Some(status) = exit_status()? {
+                bail!("desktop service exited during startup ({status})");
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "desktop service startup timed out"
+            );
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(100));
+        }
+    }
+    if verb == "stop"
+        && let Some(active) = client.take()
+    {
+        active.stop().await?;
+    }
+    Ok(json!({"status":"ok","running":client.is_some(),"pid":client.as_ref().map(Client::pid)}))
+}
+
+pub async fn serve() -> Result<()> {
+    let home = cyberhand_use::config::home()?;
+    let listener = Server::bind(&home)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = term.recv() => Ok(()),
+            _ = tokio::signal::ctrl_c() => Ok(()),
+            result = listener.serve() => result,
+        }
+    }
+    #[cfg(windows)]
+    {
+        listener.serve().await
+    }
+}
+
+// Read on a separate thread so Ctrl+C can drop a pending IPC request without
+// waiting for another line. At most one additional bounded line can be queued.
+fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("cyberhand-input".into())
+        .spawn(move || {
+            let mut reader = io::stdin().lock();
+            loop {
+                let mut line = Vec::new();
+                match reader
+                    .by_ref()
+                    .take(MAX_REQUEST as u64 + 1)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) => break,
+                    Ok(n) if n <= MAX_REQUEST => {
+                        if tx.blocking_send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = tx.blocking_send(Err(anyhow::anyhow!("input line too long")));
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e.into()));
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
+fn parse_line(line: &[u8]) -> Result<(Request, Option<cyberhand_use::screenshot::Screenshot>)> {
+    // An array is argv after "use". There is no interpolation, batching,
+    // service management or access to model commands on this channel.
+    let args: Vec<String> =
+        serde_json::from_slice(line).context("expected a JSON array of strings")?;
+    let prefix = ["cyberhand".to_owned(), "use".to_owned()];
+    let cli = Cli::try_parse_from(prefix.into_iter().chain(args))?;
+    let Cli::Use {
+        options,
+        action,
+        once: false,
+    } = cli
+    else {
+        bail!("expected one desktop action")
+    };
+    let (op, destination) = Action::parse(options.input, &action)?;
+    Ok((Request::new(op, options)?, destination))
+}
+
+pub async fn connect(home: &Path) -> Result<()> {
+    let mut client = Client::connect(home)
+        .await?
+        .context("start the desktop service with 'cyberhand use daemon start'")?;
+    let mut lines = input()?;
+    while let Some(line) = lines.recv().await {
+        let line = line?;
+        let mut out = json!({"cursor":false});
+        let result = match parse_line(&line) {
+            Ok((request, destination)) => {
+                let response = client.execute(request).await?;
+                deliver(response, destination, "daemon", &mut out)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            out["status"] = json!("error");
+            out["error"] = json!(format!("{e:#}"));
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{out}")?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+pub fn check_management_options(options: &Options, once: bool) -> Result<()> {
+    ensure!(
+        !once && *options == Options::default(),
+        "pass desktop options with an action, not a service command"
+    );
+    Ok(())
+}

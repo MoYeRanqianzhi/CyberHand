@@ -1,0 +1,146 @@
+"""Exercise both local delivery modes on an interactive desktop without clicks.
+
+The service is always scoped to a disposable home. Paths, session identity and
+the temporary directory must follow the client even if the service started in
+a different directory. No desktop images are printed.
+"""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def invoke(binary, env, *args, cwd=None, fail=False):
+    p = subprocess.run([binary, "use", *args], capture_output=True, cwd=cwd,
+                       env=env, timeout=25, creationflags=flags)
+    result = json.loads(p.stdout)
+    assert (p.returncode != 0) == fail, (args, result.get("error"), p.stderr)
+    assert (result["status"] == "error") == fail
+    return result
+
+
+@contextmanager
+def service(binary, env):
+    def manage(verb):
+        return invoke(binary, env, "daemon", verb)
+
+    assert not manage("status")["running"]
+    try:
+        start = manage("start")
+        assert start["running"] and start["pid"] > 0
+        assert manage("status") == start == manage("start")
+        yield start["pid"]
+    finally:
+        assert not manage("stop")["running"]
+        assert not manage("status")["running"]
+
+
+@contextmanager
+def connection(binary, env, cwd=None):
+    with subprocess.Popen([binary, "use", "connect"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, env=env, cwd=cwd, creationflags=flags) as p:
+        def request(*args):
+            p.stdin.write(json.dumps(args).encode() + b"\n")
+            p.stdin.flush()
+            line = p.stdout.readline()
+            assert line, ("bridge closed", p.poll())
+            return json.loads(line)
+
+        try:
+            yield request
+        finally:
+            p.stdin.close()
+            assert p.wait(timeout=10) == 0
+            assert not p.stdout.read(), "extra JSON result at EOF"
+
+
+def environment(root):
+    env = dict(os.environ, CYBERHAND_HOME=str(root), TMP=str(root),
+               TEMP=str(root), TMPDIR=str(root))
+    for name in ["CYBERHAND_SESSION", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "PI_SESSION_ID",
+                 "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID"]:
+        env.pop(name, None)
+    return env
+
+
+def exercise(binary):
+    with tempfile.TemporaryDirectory(prefix="cyberhand-ipc-") as name:
+        root = Path(name)
+        env = environment(root)
+        work = root / "client work"
+        temp = root / "client temp"
+        work.mkdir()
+        temp.mkdir()
+        client = dict(env, TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp), CODEX_THREAD_ID="thread-a")
+        first = invoke(binary, client, "screenshot", cwd=work)
+        assert first["execution"] == "once"
+        sid = first["session"]
+        other = dict(client, CODEX_THREAD_ID="thread-b")
+        with service(binary, dict(env, CODEX_THREAD_ID="launcher", CYBERHAND_SESSION="not-a-session")):
+            isolated = dict(env, CYBERHAND_HOME=str(root / "other"))
+            assert not invoke(binary, isolated, "daemon", "status")["running"]
+            assert invoke(binary, client, "--once", "--session", sid, "screenshot")["execution"] == "once"
+            b = invoke(binary, client, "--continue", "screenshot")
+            assert b["session"] == sid and b["execution"] == "daemon"
+            assert Path(b["path"]).is_relative_to(temp)
+            assert Path(b["path"]).read_bytes().startswith(b"\xff\xd8")
+            invoke(binary, other, "--continue", "screenshot", cwd=work, fail=True)
+            # An unidentified client must resume from its own working directory.
+            c = invoke(binary, env, "screenshot", cwd=work)
+            assert invoke(binary, env, "--continue", "screenshot", cwd=work)["session"] == c["session"]
+            invoke(binary, env, "--continue", "screenshot", cwd=temp, fail=True)
+            with connection(binary, client, cwd=work) as send:
+                saved = send("--session", sid, "screenshot", "--output", "new shot.jpg")
+                assert saved["execution"] == "daemon" and Path(saved["path"]) == work / "new shot.jpg"
+                original = Path(saved["path"]).read_bytes()
+                assert send("--session", sid, "screenshot", "new shot.jpg")["status"] == "error"
+                assert original == Path(saved["path"]).read_bytes()
+                inline = send("--continue", "screenshot", "--base64")
+                assert "path" not in inline and base64.b64decode(inline["jpeg_base64"], validate=True)[:2] == b"\xff\xd8"
+                for invalid in [("daemon", "stop"), ("connect",), ("exec", "text"),
+                                ("--once", "screenshot"), ("click", "-1", "0"), ()]:
+                    assert send(*invalid)["status"] == "error", invalid
+                # Settings remain user-owned and live for already connected clients.
+                cfg = root / "config.json"
+                cfg.write_text(json.dumps({"cursor": {"required": True}}))
+                assert "required" in send("--no-cursor", "screenshot")["error"]
+                cfg.write_text(json.dumps({"cursor": {"enabled": False}}))
+                assert send("screenshot")["cursor"] is False
+                assert send("--session", sid, "screenshot")["session"] == sid
+
+            def check_status(_):
+                return invoke(binary, env, "daemon", "status")["pid"]
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                assert len(set(pool.map(check_status, range(10)))) == 1
+            log = (root / "sessions" / (sid + ".jsonl")).read_text(encoding="utf-8")
+            assert "jpeg_base64" not in log and "new shot.jpg" not in log
+            # Stop during a real operation. The lost reply is never retried
+            # locally, and success of stop means the physical lease is free.
+            marker = root / "sessions" / (sid + ".cursor")
+            previous = marker.read_bytes()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(invoke, binary, client, "--session", sid, "wait", "10000", fail=True)
+                deadline = time.monotonic() + 4
+                while marker.read_bytes() == previous and time.monotonic() < deadline:
+                    time.sleep(.01)
+                assert not waiting.done() and marker.read_bytes() != previous
+                assert not invoke(binary, env, "daemon", "stop")["running"]
+                assert "response lost" in waiting.result(timeout=3)["error"]
+                assert invoke(binary, client, "--once", "--session", sid, "screenshot")["execution"] == "once"
+        last = invoke(binary, client, "--continue", "screenshot")
+        assert last["execution"] == "once" and last["session"] == sid
+        print(json.dumps(dict(platform=sys.platform, lifecycle="ok", sessions="ok",
+                              screenshots="ok", cursor_policy="ok", bridge="ok", shutdown="ok")))
+
+
+if __name__ == "__main__":
+    exercise(str(Path(sys.argv[1]).resolve()))

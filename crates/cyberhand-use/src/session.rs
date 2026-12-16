@@ -48,17 +48,50 @@ pub fn caller(get: impl Fn(&str) -> Option<String>) -> String {
 
 pub fn private_file(path: &Path, new: bool) -> Result<File> {
     let mut opts = OpenOptions::new();
-    #[cfg(unix)]
+    opts.read(true).write(true).create(true).create_new(new);
+    open_file(path, &mut opts)
+}
+
+// Logs, lock files and cursor generations can already exist. Opening a link
+// normally would redirect a later append or truncate to an unrelated file.
+fn open_file(path: &Path, opts: &mut OpenOptions) -> Result<File> {
+    #[cfg(target_os = "linux")]
     {
+        use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        // NONBLOCK prevents an unexpected FIFO from stalling the event loop.
+        opts.mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
     }
-    Ok(opts
-        .read(true)
-        .write(true)
-        .create(true)
-        .create_new(new)
-        .open(path)?)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "expected a regular file");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.nlink() == 1
+                && meta.mode() & 0o022 == 0,
+            "unsafe owner, link count or permissions on desktop state"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "unexpected file reparse point"
+        );
+    }
+    Ok(file)
 }
 
 // Keep locks separate from the JSONL streams: Windows mandatory file locking
@@ -69,7 +102,7 @@ pub fn lock(path: &Path, message: &str) -> Result<File> {
     Ok(f)
 }
 
-fn valid(id: &str) -> bool {
+pub(crate) fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
 }
 
@@ -85,7 +118,8 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
         if best.as_ref().is_some_and(|(last, _)| *last > modified) {
             continue;
         }
-        let Some(Ok(line)) = BufReader::new(File::open(&path)?).lines().next() else {
+        let f = open_file(&path, OpenOptions::new().read(true))?;
+        let Some(Ok(line)) = BufReader::new(f).lines().next() else {
             continue;
         };
         let Ok(m) = serde_json::from_str::<Metadata>(&line) else {
@@ -162,10 +196,7 @@ impl Session {
             writeln!(f, "{}", serde_json::to_string(&meta)?)?;
             f
         } else {
-            let f = OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(path)
+            let f = open_file(&path, OpenOptions::new().read(true).append(true))
                 .context("cannot open task")?;
             let mut lines = BufReader::new(&f).lines();
             let meta: Metadata = serde_json::from_str(&lines.next().context("empty task")??)?;
@@ -246,6 +277,20 @@ pub fn coordinate_lock() -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_state_cannot_redirect_writes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("original");
+        fs::write(&target, "keep")?;
+        let link = root.path().join("task.cursor");
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(private_file(&link, false).is_err());
+        fs::hard_link(&target, root.path().join("duplicate"))?;
+        assert!(private_file(&target, false).is_err());
+        assert_eq!(fs::read_to_string(&target)?, "keep");
+        Ok(())
+    }
     #[test]
     fn isolation_and_resume() -> Result<()> {
         let t = tempfile::tempdir()?;
