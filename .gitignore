@@ -16,5 +16,6 @@
 # Local upstream checkouts and cross-platform build outputs.
 /.ref/
 /bin/
+/target/
 /cyberhand
 /cyberhand.exe

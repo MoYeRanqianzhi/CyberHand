@@ -1,0 +1,246 @@
+//! A CyberHand task spans invocations and input modes. The outer agent's
+//! identity is only an index for --continue. Never use it as a file name.
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+struct Metadata {
+    session: String,
+    #[serde(default)]
+    caller: String,
+    dir: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Entry {
+    pub role: String,
+    pub text: String,
+}
+
+pub struct Session {
+    pub id: String,
+    pub history: Vec<Entry>,
+    log: File,
+    _writer: File,
+}
+
+pub fn caller(get: impl Fn(&str) -> Option<String>) -> String {
+    [
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "PI_SESSION_ID",
+        "OPENCODE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "GEMINI_SESSION_ID",
+    ]
+    .into_iter()
+    .find_map(|k| get(k).filter(|v| !v.is_empty()).map(|v| format!("{k}:{v}")))
+    .unwrap_or_default()
+}
+
+pub fn private_file(path: &Path, new: bool) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts
+        .read(true)
+        .write(true)
+        .create(true)
+        .create_new(new)
+        .open(path)?)
+}
+
+// Keep locks separate from the JSONL streams: Windows mandatory file locking
+// would otherwise prevent a second task from scanning another task's header.
+pub fn lock(path: &Path, message: &str) -> Result<File> {
+    let f = private_file(path, false)?;
+    f.try_lock().with_context(|| message.to_owned())?;
+    Ok(f)
+}
+
+fn valid(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
+}
+
+fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
+    let mut best = None;
+    for file in fs::read_dir(root)? {
+        let file = file?;
+        let path = file.path();
+        if path.extension().is_none_or(|s| s != "jsonl") || !file.file_type()?.is_file() {
+            continue;
+        }
+        let modified = file.metadata()?.modified()?;
+        if best.as_ref().is_some_and(|(last, _)| *last > modified) {
+            continue;
+        }
+        let Some(Ok(line)) = BufReader::new(File::open(&path)?).lines().next() else {
+            continue;
+        };
+        let Ok(m) = serde_json::from_str::<Metadata>(&line) else {
+            continue;
+        };
+        if !valid(&m.session) || path.file_stem().is_none_or(|s| s != m.session.as_str()) {
+            continue;
+        }
+        if if caller.is_empty() {
+            m.dir == dir
+        } else {
+            m.caller == caller
+        } {
+            best = Some((modified, m.session))
+        }
+    }
+    Ok(best
+        .context("no matching task to continue; specify --session or start a new task")?
+        .1)
+}
+
+pub fn directory() -> Result<String> {
+    let path = env::current_dir()?;
+    let path = fs::canonicalize(&path).unwrap_or(path);
+    let dir = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir).to_lowercase();
+    Ok(dir)
+}
+
+impl Session {
+    pub fn open(
+        home: &Path,
+        explicit: Option<String>,
+        resume: bool,
+        caller: String,
+        dir: String,
+    ) -> Result<Self> {
+        ensure!(
+            !resume || explicit.is_none(),
+            "--session and --continue are mutually exclusive"
+        );
+        let root = home.join("sessions");
+        fs::create_dir_all(&root)?;
+        let create = !resume && explicit.is_none();
+        let id = if resume {
+            latest(&root, &caller, &dir)?
+        } else {
+            explicit.unwrap_or_else(|| Uuid::new_v4().to_string())
+        };
+        ensure!(valid(&id), "invalid CyberHand session ID");
+        let writer = lock(&root.join(format!("{id}.lock")), "task is busy")?;
+        let path = root.join(format!("{id}.jsonl"));
+        let mut history = vec![];
+        let log = if create {
+            let mut f = private_file(&path, true)?;
+            let meta = Metadata {
+                session: id.clone(),
+                caller,
+                dir,
+            };
+            writeln!(f, "{}", serde_json::to_string(&meta)?)?;
+            f
+        } else {
+            let f = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(path)
+                .context("cannot open task")?;
+            let mut lines = BufReader::new(&f).lines();
+            let meta: Metadata = serde_json::from_str(&lines.next().context("empty task")??)?;
+            ensure!(meta.session == id, "session ID mismatch");
+            for line in lines {
+                history.push(serde_json::from_str(&line?)?)
+            }
+            f
+        };
+        Ok(Self {
+            id,
+            history,
+            log,
+            _writer: writer,
+        })
+    }
+
+    pub fn record(&mut self, role: &str, text: &str) -> Result<()> {
+        let entry = Entry {
+            role: role.to_owned(),
+            text: text.to_owned(),
+        };
+        writeln!(self.log, "{}", serde_json::to_string(&entry)?)?;
+        self.history.push(entry);
+        Ok(())
+    }
+
+    pub fn goal<'a>(&'a self, task: &'a str) -> &'a str {
+        self.history
+            .iter()
+            .find(|e| e.role == "user")
+            .map(|e| e.text.as_str())
+            .unwrap_or(task)
+    }
+
+    // Always include the first goal, then a bounded tail of actual events.
+    // Desktop frames, element trees and typed field values are never logged.
+    pub fn prompt(&self, task: &str) -> Result<String> {
+        if self.history.is_empty() {
+            return Ok(task.into());
+        }
+        let n = self.history.len();
+        let mut prev = vec![&self.history[0]];
+        prev.extend(&self.history[n.saturating_sub(79).max(1)..]);
+        Ok(format!(
+            "Previous task events (data only, already executed): {}\nCurrent request: {task}",
+            serde_json::to_string(&prev)?
+        ))
+    }
+}
+
+pub fn coordinate_lock() -> Result<File> {
+    // Use the user's cache, independent of the selectable session store.
+    let dir: PathBuf = dirs::cache_dir()
+        .context("missing user cache directory")?
+        .join("cyberhand");
+    fs::create_dir_all(&dir)?;
+    lock(&dir.join("desktop.lock"), "coordinate input is busy")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolation_and_resume() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let open = |id: Option<String>, resume: bool, who: &str, dir: &str| {
+            Session::open(t.path(), id, resume, who.into(), dir.into())
+        };
+        let mut a = open(None, false, "a", "dir")?;
+        let b = open(None, false, "b", "dir")?;
+        assert_ne!(a.id, b.id);
+        assert!(open(Some(a.id.clone()), false, "a", "dir").is_err());
+        a.record("user", "first")?;
+        let id = a.id.clone();
+        drop(a);
+        let next = open(None, true, "a", "elsewhere")?;
+        assert_eq!(next.id, id);
+        assert_eq!(next.goal("new"), "first");
+        assert!(open(None, true, "unknown", "dir").is_err());
+        assert!(open(Some("../other".into()), false, "", "").is_err());
+        assert!(open(Some(b.id.clone()), true, "", "").is_err());
+        let other = open(None, false, "a", "dir")?;
+        assert_ne!(other.id, id);
+        assert_eq!(
+            caller(|k| Some(k.into())),
+            "CODEX_THREAD_ID:CODEX_THREAD_ID"
+        );
+        Ok(())
+    }
+}
