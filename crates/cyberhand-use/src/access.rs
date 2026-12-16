@@ -98,6 +98,8 @@ pub struct Client {
     target: Option<String>,
     #[cfg(windows)]
     owner_file: PathBuf,
+    #[cfg(windows)]
+    _adapter: std::fs::File,
 }
 
 // On Windows invoke the actual executable. Passing arbitrary field text to
@@ -155,6 +157,69 @@ fn program() -> Result<PathBuf> {
     bail!("accessibility requires agent-desktop on PATH or CYBERHAND_AGENT_DESKTOP")
 }
 
+// Older Windows adapters enabled UIA AutoSetFocus. Check the executable
+// once per file revision, including when several agents arrive together.
+#[cfg(windows)]
+async fn verified_adapter(program: &std::path::Path) -> Result<std::fs::File> {
+    use std::{
+        fs::File,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, GetFileInformationByHandle,
+    };
+
+    #[derive(PartialEq)]
+    struct Revision {
+        path: PathBuf,
+        volume: u32,
+        index: [u32; 2],
+        modified: [u32; 2],
+        length: [u32; 2],
+    }
+    static VERIFIED: tokio::sync::Mutex<Option<Revision>> = tokio::sync::Mutex::const_new(None);
+
+    // Deny writes and replacement only while operating. No idle handle
+    // prevents an upgrade. The next file identity or revision needs a probe.
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(program)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns this handle for the entire query and action.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let revision = Revision {
+        path: program.into(),
+        volume: info.dwVolumeSerialNumber,
+        index: [info.nFileIndexHigh, info.nFileIndexLow],
+        modified: [
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+        ],
+        length: [info.nFileSizeHigh, info.nFileSizeLow],
+    };
+    let mut verified = VERIFIED.lock().await;
+    if verified.as_ref() != Some(&revision) {
+        let output = timeout(
+            Duration::from_secs(5),
+            Command::new(program)
+                .arg("--version")
+                .creation_flags(0x08000000)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success() && headless_version(&output.stdout),
+            "Windows accessibility requires agent-desktop 1.4.0 or newer to avoid stealing focus; set CYBERHAND_AGENT_DESKTOP to its absolute .exe path"
+        );
+        *verified = Some(revision);
+    }
+    Ok(file)
+}
+
 impl Client {
     pub async fn new(
         _home: &std::path::Path,
@@ -174,25 +239,9 @@ impl Client {
             .map(|a| format!("--app={a}"))
             .or_else(|| window.map(|w| format!("--window-id={w}")));
         let program = program()?;
-        #[cfg(windows)]
-        {
-            // Earlier Windows adapters left UIA AutoSetFocus on. Even a
-            // semantic checkbox toggle could then activate another window.
-            let output = timeout(
-                Duration::from_secs(5),
-                Command::new(&program)
-                    .arg("--version")
-                    .creation_flags(0x08000000)
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await??;
-            ensure!(
-                output.status.success() && headless_version(&output.stdout),
-                "Windows accessibility requires agent-desktop 1.4.0 or newer to avoid stealing focus; set CYBERHAND_AGENT_DESKTOP to its absolute .exe path"
-            );
-        }
         Ok(Self {
+            #[cfg(windows)]
+            _adapter: verified_adapter(&program).await?,
             program,
             session: session.into(),
             target,

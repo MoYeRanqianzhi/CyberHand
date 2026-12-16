@@ -107,17 +107,20 @@ pub(crate) fn valid(id: &str) -> bool {
 }
 
 fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
-    let mut best = None;
-    for file in fs::read_dir(root)? {
+    // Other CLI processes can update any log between calls. Build a heap
+    // from current timestamps in linear time, then open only the headers
+    // needed to find the newest match. A tied time keeps directory order.
+    let mut paths = Vec::new();
+    for (order, file) in fs::read_dir(root)?.enumerate() {
         let file = file?;
         let path = file.path();
         if path.extension().is_none_or(|s| s != "jsonl") || !file.file_type()?.is_file() {
             continue;
         }
-        let modified = file.metadata()?.modified()?;
-        if best.as_ref().is_some_and(|(last, _)| *last > modified) {
-            continue;
-        }
+        paths.push((file.metadata()?.modified()?, order, path));
+    }
+    let mut recent = std::collections::BinaryHeap::from(paths);
+    while let Some((_, _, path)) = recent.pop() {
         let f = open_file(&path, OpenOptions::new().read(true))?;
         let Some(Ok(line)) = BufReader::new(f).lines().next() else {
             continue;
@@ -128,17 +131,16 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
         if !valid(&m.session) || path.file_stem().is_none_or(|s| s != m.session.as_str()) {
             continue;
         }
-        if if caller.is_empty() {
+        let matches = if caller.is_empty() {
             m.dir == dir
         } else {
             m.caller == caller
-        } {
-            best = Some((modified, m.session))
+        };
+        if matches {
+            return Ok(m.session);
         }
     }
-    Ok(best
-        .context("no matching task to continue; specify --session or start a new task")?
-        .1)
+    anyhow::bail!("no matching task to continue; specify --session or start a new task")
 }
 
 pub fn directory() -> Result<String> {
@@ -316,6 +318,34 @@ mod tests {
             caller(|k| Some(k.into())),
             "CODEX_THREAD_ID:CODEX_THREAD_ID"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_observes_another_process_updating_an_older_task() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let create = |caller: &str| -> Result<String> {
+            Ok(Session::open(home.path(), None, false, caller.into(), "dir".into())?.id)
+        };
+        let older = create("a")?;
+        let newer = create("a")?;
+        let unrelated = create("b")?;
+        let root = home.path().join("sessions");
+        let touch = |id: &str, secs| -> Result<()> {
+            let log = File::options()
+                .write(true)
+                .open(root.join(format!("{id}.jsonl")))?;
+            log.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))?;
+            Ok(())
+        };
+        touch(&older, 10)?;
+        touch(&newer, 20)?;
+        touch(&unrelated, 30)?;
+        assert_eq!(latest(&root, "a", "elsewhere")?, newer);
+        assert_eq!(latest(&root, "", "dir")?, unrelated);
+        touch(&older, 40)?;
+        assert_eq!(latest(&root, "a", "elsewhere")?, older);
+        assert_eq!(latest(&root, "", "dir")?, older);
         Ok(())
     }
 
