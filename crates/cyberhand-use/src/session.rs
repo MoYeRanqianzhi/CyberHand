@@ -1,12 +1,12 @@
 //! A CyberHand task spans invocations and input modes. The outer agent's
 //! identity is only an index for --continue. Never use it as a file name.
-use crate::config::Detail;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     env,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -30,6 +30,49 @@ pub struct Session {
     pub history: Vec<Entry>,
     log: File,
     _writer: File,
+}
+
+/// Only the task UUID and a byte offset survive between desktop actions.
+/// No user instruction, caption, or open file is retained by the controller.
+#[derive(Default)]
+pub(crate) struct GoalIndex(Cell<Option<(Uuid, u64)>>);
+
+pub(crate) enum History<'a> {
+    Header,
+    FirstGoal(&'a GoalIndex),
+    All,
+}
+
+impl GoalIndex {
+    // Logs are append-only under the task lock. The first unexamined byte
+    // is either the first user event or the old EOF. Starting there also
+    // observes a goal appended by another process after many direct actions.
+    fn first(&self, id: &str, mut reader: BufReader<&File>) -> Result<Option<Entry>> {
+        let task = Uuid::parse_str(id)?;
+        let mut offset = reader.stream_position()?;
+        if let Some((previous, start)) = self.0.get()
+            && previous == task
+            && start > offset
+            && start <= reader.get_ref().metadata()?.len()
+        {
+            offset = reader.seek(SeekFrom::Start(start))?;
+        }
+        let mut line = String::new();
+        let found = loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break None;
+            }
+            let event: Entry = serde_json::from_str(&line)?;
+            if event.role == "user" {
+                break Some(event);
+            }
+            offset += n as u64;
+        };
+        self.0.set(Some((task, offset)));
+        Ok(found)
+    }
 }
 
 pub fn caller(get: impl Fn(&str) -> Option<String>) -> String {
@@ -161,7 +204,7 @@ impl Session {
         caller: String,
         dir: String,
     ) -> Result<Self> {
-        Self::open_for(home, explicit, resume, caller, dir, true, Detail::Name)
+        Self::open_for(home, explicit, resume, caller, dir, History::All)
     }
     pub(crate) fn open_for(
         home: &Path,
@@ -169,8 +212,7 @@ impl Session {
         resume: bool,
         caller: String,
         dir: String,
-        full_history: bool,
-        detail: Detail,
+        load: History<'_>,
     ) -> Result<Self> {
         ensure!(
             !resume || explicit.is_none(),
@@ -200,19 +242,19 @@ impl Session {
         } else {
             let f = open_file(&path, OpenOptions::new().read(true).append(true))
                 .context("cannot open task")?;
-            let mut lines = BufReader::new(&f).lines();
-            let meta: Metadata = serde_json::from_str(&lines.next().context("empty task")??)?;
+            let mut reader = BufReader::new(&f);
+            let mut header = String::new();
+            ensure!(reader.read_line(&mut header)? != 0, "empty task");
+            let meta: Metadata = serde_json::from_str(&header)?;
             ensure!(meta.session == id, "session ID mismatch");
             // A direct action only needs the first goal when it has a title.
             // Plain actions need the header, even after thousands of strokes.
-            if full_history || matches!(detail, Detail::Title | Detail::Summary) {
-                for line in lines {
-                    let event: Entry = serde_json::from_str(&line?)?;
-                    if full_history {
-                        history.push(event);
-                    } else if event.role == "user" {
-                        history.push(event);
-                        break;
+            match load {
+                History::Header => {}
+                History::FirstGoal(index) => history.extend(index.first(&id, reader)?),
+                History::All => {
+                    for line in reader.lines() {
+                        history.push(serde_json::from_str(&line?)?);
                     }
                 }
             }
@@ -346,6 +388,46 @@ mod tests {
         touch(&older, 40)?;
         assert_eq!(latest(&root, "a", "elsewhere")?, older);
         assert_eq!(latest(&root, "", "dir")?, older);
+        Ok(())
+    }
+
+    #[test]
+    fn title_offset_follows_appends_without_crossing_tasks() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let index = GoalIndex::default();
+        let open = |id: Option<String>, load| {
+            Session::open_for(home.path(), id, false, String::new(), "dir".into(), load)
+        };
+        let mut task = open(None, History::Header)?;
+        let id = task.id.clone();
+        for _ in 0..500 {
+            task.record("direct", "移动")?;
+        }
+        drop(task);
+        let title = || open(Some(id.clone()), History::FirstGoal(&index));
+        assert_eq!(title()?.goal("direct"), "direct");
+        let offset = index.0.get().unwrap().1;
+        assert_eq!(
+            offset,
+            fs::metadata(home.path().join(format!("sessions/{id}.jsonl")))?.len()
+        );
+        let mut other_writer = open(Some(id.clone()), History::All)?;
+        other_writer.record("direct", "wait")?;
+        other_writer.record("user", "编辑文档")?;
+        other_writer.record("user", "next")?;
+        drop(other_writer);
+        assert_eq!(title()?.goal(""), "编辑文档");
+        assert!(index.0.get().unwrap().1 > offset);
+        assert_eq!(title()?.history.len(), 1);
+
+        let mut other = open(None, History::Header)?;
+        other.record("user", "other")?;
+        let second = other.id.clone();
+        drop(other);
+        let task = open(Some(second), History::FirstGoal(&index))?;
+        assert_eq!(task.goal(""), "other");
+        assert_eq!(title()?.goal(""), "编辑文档");
+        assert_eq!(open(Some(id), History::All)?.history.len(), 503);
         Ok(())
     }
 

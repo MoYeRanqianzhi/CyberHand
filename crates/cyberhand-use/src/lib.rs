@@ -25,12 +25,12 @@ pub mod session;
 
 use anyhow::{Context, Result, ensure};
 pub use command::{Action, Options, Origin, Request};
-use config::{Cursor, Input};
+use config::{Cursor, Detail, Input};
 use cursor::Overlay;
 use desktop::{Desktop, Takeover};
 use operator::{Backend, Operator};
 use serde_json::{Value, json};
-use session::Session;
+use session::{GoalIndex, History, Session};
 use std::{cell::RefCell, fs::File, path::PathBuf, time::Duration};
 use tokio::sync::Mutex;
 
@@ -61,6 +61,7 @@ pub struct Computer {
     home: PathBuf,
     idle: RefCell<Option<Box<Desktop>>>,
     cursor: cursor::Cache,
+    goal_index: GoalIndex,
     external_badges: bool,
 }
 
@@ -74,6 +75,7 @@ impl Computer {
             home,
             idle: RefCell::new(None),
             cursor: cursor::Cache::default(),
+            goal_index: GoalIndex::default(),
             external_badges: false,
         })
     }
@@ -156,14 +158,20 @@ impl Computer {
             .map(cursor::parse_color)
             .transpose()?;
         let lease = physical.then(session::coordinate_lock).transpose()?;
+        let load = if goal.is_some() {
+            History::All
+        } else if visible && matches!(style.detail, Detail::Title | Detail::Summary) {
+            History::FirstGoal(&self.goal_index)
+        } else {
+            History::Header
+        };
         let session = Session::open_for(
             &self.home,
             options.session.clone(),
             options.resume,
             origin.caller,
             origin.directory,
-            goal.is_some(),
-            style.detail,
+            load,
         )?;
         info["session"] = json!(session.id);
         info["input"] = json!(options.input);

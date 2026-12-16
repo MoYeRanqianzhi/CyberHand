@@ -10,7 +10,7 @@
 
 ## 首批验证
 
-建议先验证 Codex 和 Pi。每次默认新建 CyberHand 任务。外部对话 ID 仅用于查找，和 `--session` 或 `CYBERHAND_SESSION` 指定的任务 UUID 分开。`--continue` 优先匹配当前对话，仅在无法识别时按目录恢复。现有索引见 `crates/cyberhand-use/src/session.rs:35`。
+建议先验证 Codex 和 Pi。每次默认新建 CyberHand 任务。外部对话 ID 仅用于查找，和 `--session` 或 `CYBERHAND_SESSION` 指定的任务 UUID 分开。`--continue` 优先匹配当前对话，仅在无法识别时按目录恢复。现有索引见 `crates/cyberhand-use/src/session.rs:78`。
 
 1. 验证调用方如何提供当前对话 ID，覆盖同目录并发对话、切换对话和缺失 ID。已识别的对话没有历史时不能误接其他任务。
 2. 分别验证宿主工具返回图片、通过协议向指定对话传图、按 ID 恢复已有会话。优先试能在当前轮返回图片的工具接口，检查是否额外启动一轮或重复执行命令。
