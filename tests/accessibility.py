@@ -1,7 +1,8 @@
 """Run two independent semantic operators against native Win32 or GTK controls.
 
-The test reads checkbox state through the toolkit and samples pointer position
-while both operators execute. Only the disposable fixture is addressed.
+Compare cursor positions with the pixels that change when the boxes are
+checked. The full accessibility rectangle also contains text and blank space.
+Only the disposable fixture is addressed. Windows needs Pillow 11.2.1+.
 """
 import ctypes as c
 from concurrent.futures import ThreadPoolExecutor
@@ -29,16 +30,20 @@ def bind(lib, name, result, *params):
 
 if os.name == "nt":
     import ctypes.wintypes as w
+    from PIL import ImageChops, ImageGrab
     u = c.windll.user32
     u.SetProcessDpiAwarenessContext(ptr(-4))
     create = bind(u, "CreateWindowExW", ptr, w.DWORD, w.LPCWSTR, w.LPCWSTR,
                   w.DWORD, integer, integer, integer, integer, ptr, ptr, ptr, ptr)
     window = create(0, "STATIC", title, 0x00CF0000, 80, 120, 400, 230, None, None, None, None)
     assert window
-    controls = [create(0, "BUTTON", label, 0x50010003, 25, 25+60*i, 255, 46,
+    # BS_LEFTTEXT puts the second indicator to the right of its label.
+    # Both rows are deliberately much wider than their contents.
+    controls = [create(0, "BUTTON", label, 0x50010003 | (0x20 if i else 0), 25, 25+60*i, 255, 46,
                        window, i+1, None, None) for i, label in enumerate(labels)]
     assert all(controls)
     u.ShowWindow(ptr(window), 4)
+    assert u.SetWindowPos(ptr(window), ptr(-1), 0, 0, 0, 0, 0x13)  # topmost, no activation
     msg = w.MSG()
 
     def pump():
@@ -59,7 +64,7 @@ if os.name == "nt":
         assert u.GetWindowRect(ptr(hwnd), c.byref(bounds))
         return bounds.left, bounds.top, bounds.right, bounds.bottom
 
-    def locations():
+    def locations(_palette=()):
         # Measure the visible native windows, not positions claimed in JSON.
         # The arrow tip lies eight scaled pixels inside its transparent margin.
         points = set()
@@ -72,8 +77,25 @@ if os.name == "nt":
                     points.add((bounds.left + offset, bounds.top + offset))
         return points
 
-    def expected():
-        return {((l+r)//2, (t+b)//2) for l, t, r, b in map(rect, controls)}
+    def capture():
+        # Read just the native button surfaces. The production overlay is
+        # excluded from Windows captures, so measure its HWND separately.
+        return [ImageGrab.grab(window=hwnd) for hwnd in controls]
+
+    def verify_tips(before, drawn):
+        boxes = []
+        for hwnd, off, on in zip(controls, before, capture()):
+            x, y, right, bottom = rect(hwnd)
+            assert off.size == on.size == (right - x, bottom - y)
+            diff = ImageChops.difference(off, on).point(lambda v: 255 if v > 48 else 0)
+            assert diff.getbbox(), "checkbox did not repaint"
+            l, t, r, b = diff.getbbox()
+            assert r - l <= bottom - y, "changes extend beyond the indicator"
+            boxes.append((x+l, y+t, x+r, y+b))
+        print("visible indicators", boxes, "overlay tips", drawn, flush=True)
+        assert len(drawn) == len(boxes)
+        for l, t, r, b in boxes:
+            assert any(l <= x < r and t <= y < b for x, y in drawn), (boxes, drawn)
 
 else:
     gtk = c.CDLL("libgtk-3.so.0")
@@ -112,6 +134,51 @@ else:
     def checked():
         return [bool(toggle(item)) for item in controls]
 
+    # Read the composed X11 pixels in the fixture only. GDK's RGB pixbuf
+    # exposes its row stride, which need not equal three times the width.
+    root = bind(gtk, "gdk_get_default_root_window", ptr)()
+    surface = bind(gtk, "gtk_widget_get_window", ptr, ptr)(window)
+    origin = bind(gtk, "gdk_window_get_origin", integer, ptr, ptr, ptr)
+    grab = bind(gtk, "gdk_pixbuf_get_from_window", ptr, ptr, integer, integer, integer, integer)
+    pixels = bind(gtk, "gdk_pixbuf_get_pixels", ptr, ptr)
+    byte_length = bind(gtk, "gdk_pixbuf_get_byte_length", c.c_size_t, ptr)
+    unref = bind(gtk, "g_object_unref", None, ptr)
+
+    def capture():
+        x, y = integer(), integer()
+        origin(surface, c.byref(x), c.byref(y))
+        # Both GTK rows are at the top of the 400-pixel-wide fixture.
+        buf = grab(root, x.value, y.value, 400, 100)
+        assert buf
+        try:
+            size = byte_length(buf)
+            assert size == 400 * 100 * 3, "expected the full RGB fixture crop"
+            return c.string_at(pixels(buf), size)
+        finally:
+            unref(buf)
+
+    def locations(palette):
+        # The first pair of opaque colored pixels lies just inside the arrow,
+        # above its badge. This detects the actual on-screen drawing on X11.
+        frame = capture()
+        points = set()
+        for color in palette:
+            i = frame.find(bytes.fromhex(color[1:]) * 2)
+            if i >= 0 and i % 3 == 0:
+                points.add((i // 3 % 400, i // 1200))
+        return points
+
+    def verify_tips(before, drawn):
+        after = capture()
+        print("visible X11 arrow pixels", drawn, flush=True)
+        assert len(drawn) == len(controls)
+        for x, y in drawn:
+            # Account for the white outline and for the theme's check mark.
+            # The indicator itself must have changed beside the arrow tip.
+            assert any(abs(after[i] - before[i]) > 48
+                       for row in range(max(0, y-3), min(100, y+4))
+                       for i in range(row*1200 + max(0, x-3)*3, row*1200 + min(400, x+4)*3)), (x, y)
+
 
 def nodes(data):
     if isinstance(data, list):
@@ -148,10 +215,9 @@ class SemanticModel(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(action)}}]}).encode())
 
 
-def run(env):
+def run(env, palette):
     def call(*args, fail=False, command="direct"):
-        p = subprocess.run([binary, command, "--input", "accessibility",
-                            "--cursor-detail", "pointer", *args],
+        p = subprocess.run([binary, command, "--input", "accessibility", *args],
                            capture_output=True, env=env, timeout=40,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = json.loads(p.stdout)
@@ -172,6 +238,7 @@ def run(env):
         tasks = list(pool.map(lambda _: snapshot(), range(2)))
         assert len({x["session"] for x in tasks}) == 2
         assert len({x["cursor_color"] for x in tasks}) == 2
+        palette.extend(x["cursor_color"] for x in tasks)
         refs = []
         for task, label in zip(tasks, labels):
             matched = [n for n in nodes(task["data"]) if n.get("name") == label and n.get("ref_id")]
@@ -215,26 +282,26 @@ if __name__ == "__main__":
         pump()
         time.sleep(.005)
     initial = state()
+    before = capture()
     drawn = set()
+    palette = []
     samples = {initial}
     with tempfile.TemporaryDirectory() as store, ThreadPoolExecutor(max_workers=1) as pool:
         env = dict(os.environ, CYBERHAND_HOME=store, AGENT_DESKTOP_HOME=str(Path(store) / "ad"))
         env.pop("CYBERHAND_SESSION", None)
-        job = pool.submit(run, env)
+        job = pool.submit(run, env, palette)
         count = 0
         while not job.done():
             pump()
             samples.add(state())
-            if os.name == "nt":
-                drawn.update(locations())
+            if os.name == "nt" or (palette and len(drawn) < 2 and count % 3 == 0):
+                drawn.update(locations(palette))
             count += 1
             time.sleep(.003)
         colors = job.result()
         pump()
         assert checked() == [True, True], checked()
-        if os.name == "nt":
-            print("physical control centers", expected(), "rendered tips", drawn, flush=True)
-            assert drawn == expected(), (drawn, expected())
+        verify_tips(before, drawn)
         assert len(samples) == 1, ("pointer deltas and foreground changes",
                                    [(x-initial[0], y-initial[1], focus != initial[2], focus == window)
                                     for x, y, focus in list(samples)[:10]])

@@ -118,7 +118,7 @@ $tree.data
 
 <img src="docs/cursors.png" alt="浅色和深色背景上的黑色坐标光标及蓝、绿、橙三种无障碍光标" width="640">
 
-坐标光标固定为黑色，跟随系统指针，结束时恢复原指针。无障碍光标按任务自动分色，有控件位置时才显示。使用 `--cursor-color '#BA4871'` 为该任务指定并记住颜色。
+坐标光标固定为黑色，跟随系统指针，结束时恢复原指针。无障碍光标按任务自动分色，有控件位置时才显示。普通按钮指向中心，复选框和单选按钮优先指向可见的方框或圆点。Windows 原生按钮会按布局识别右侧标记，Linux 按常见的左侧布局估算。使用 `--cursor-color '#BA4871'` 为该任务指定并记住颜色。
 
 默认显示光标和名称。用 `--cursor-detail pointer|name|title|summary` 选择仅指针、名称、自动标题或实时动作摘要。标题由本地规则从目标中提取类别。输入文字时摘要只显示字符数。配置 `cursor.required` 为 `true` 时始终启用，并拒绝 `--no-cursor`。
 
@@ -135,7 +135,7 @@ python tests/accessibility.py target/debug/cyberhand
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，实际移动鼠标和键盘。无障碍测试使用原生 Windows 控件或 GTK 3，Linux 需要 AT-SPI 会话。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
+后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，实际移动鼠标和键盘。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 需要 Pillow 11.2.1 或更高版本，Linux 需要 GTK 3 和 AT-SPI 会话。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
 
 ## 许可
 

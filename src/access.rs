@@ -236,17 +236,31 @@ impl Client {
     pub async fn windows(&self) -> Result<Value> {
         self.call(&["list-windows"], None).await
     }
+    async fn cursor_target(&self, id: &str) -> Option<Point> {
+        // A qualified ref survives across CLI invocations. Read its role and
+        // current bounds in one adapter process, without saving a second tree.
+        // Read geometry last so a moving window has less time to drift.
+        let batch = ["role", "bounds"].map(|property| {
+            serde_json::json!({"command": "get", "args": {"ref_id": id, "property": property}})
+        });
+        let args = serde_json::to_string(&batch).ok()?;
+        let data = self.call(&["batch", &args], None).await.ok()?;
+        let results = data["results"].as_array()?;
+        let role = results.first()?["data"]["value"].as_str()?;
+        let bounds = &results.get(1)?["data"];
+        // A cached rectangle can describe a window's previous position.
+        // Suppress the badge when the adapter reports that fallback.
+        if bounds["live"] == false {
+            return None;
+        }
+        cursor_point(&bounds["value"], role)
+    }
     pub async fn act(&self, action: &Action, ui: &mut Overlay) -> Result<Value> {
         let (op, id, label) = action.args()?;
         if ui.visible() {
             // Missing bounds are possible for semantic controls. Their actions
             // are still valid; never guess a physical click from a rectangle.
-            let bounds = self
-                .call(&["get", id, "--property", "bounds"], None)
-                .await
-                .ok();
-            let point = bounds.as_ref().and_then(|data| center(&data["value"]));
-            ui.show(point, label, true)?;
+            ui.show(self.cursor_target(id).await, label, true)?;
         }
         match action {
             Action::SetValue { text, .. } => self.call(&[op, id, "--stdin"], Some(text)).await,
@@ -284,16 +298,97 @@ fn headless_version(stdout: &[u8]) -> bool {
         (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) if (major,minor) >= (1,4))
 }
 
-fn center(v: &Value) -> Option<Point> {
+fn cursor_point(v: &Value, role: &str) -> Option<Point> {
     let (x, y, w, h) = (
         v["x"].as_f64()?,
         v["y"].as_f64()?,
         v["width"].as_f64()?,
         v["height"].as_f64()?,
     );
-    // The far edge of an accessibility rectangle is exclusive. Keep
-    // single-pixel controls inside their bounds even at odd dimensions.
-    (w > 0. && h > 0.).then(|| [(x + w / 2.).floor() as i32, (y + h / 2.).floor() as i32])
+    if w <= 0. || h <= 0. {
+        return None;
+    }
+    // A checkbox or radio can own the entire row, including blank space
+    // beyond its text. Aim at its indicator. Ordinary buttons, switches and
+    // fields have no separate glyph, so their center remains the target.
+    let center = [(x + w / 2.).floor() as i32, (y + h / 2.).floor() as i32];
+    if !matches!(role, "checkbox" | "radiobutton") {
+        return Some(center);
+    }
+    #[cfg(windows)]
+    let Some((extent, right)) = indicator_layout(center, [w, h], role) else {
+        return Some(center);
+    };
+    #[cfg(target_os = "linux")]
+    // AT-SPI includes the label in a GTK check button's allocation. Its
+    // leading square includes the indicator and the theme's outer padding.
+    let (extent, right) = (24., false);
+    let inset = w.min(h).min(extent) / 2.;
+    let tip = if right { x + w - inset } else { x + inset };
+    Some([tip.floor() as i32, center[1]])
+}
+
+#[cfg(windows)]
+fn indicator_layout([x, y]: Point, [width, height]: [f64; 2], role: &str) -> Option<(f64, bool)> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::{
+        Win32::{
+            Foundation::{POINT, RECT, SIZE},
+            UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
+        },
+        core::w,
+    };
+    // SAFETY: the point is already in physical pixels. These queries neither
+    // focus the window nor send input. A disappearing HWND yields no style.
+    unsafe {
+        // UIA bounds are physical. A DPI-virtualized caller can hit a different
+        // child (or even a different window) at a scaled desktop position.
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hwnd = WindowFromPoint(POINT { x, y });
+        let mut rect = RECT::default();
+        let measured = GetWindowRect(hwnd, &mut rect) != 0;
+        if !previous.is_null() {
+            SetThreadDpiAwarenessContext(previous);
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let mut class = [0; 32];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let mut right = false;
+        // An occluding control must not dictate the target's layout.
+        if measured
+            && rect.right - rect.left == width as i32
+            && rect.bottom - rect.top == height as i32
+            && rect.left + (width / 2.) as i32 == x
+            && rect.top + (height / 2.) as i32 == y
+            && String::from_utf16_lossy(&class[..len as usize]).eq_ignore_ascii_case("button")
+        {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            if style & BS_PUSHLIKE != 0 {
+                // A push-like toggle paints the whole face, without a box.
+                return None;
+            }
+            let mirrored = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL != 0;
+            right = (style & BS_LEFTTEXT != 0) ^ mirrored;
+        }
+        // Use the theme's actual glyph width at the target DPI. A null HWND
+        // keeps the theme handle independent of the application being marked.
+        let theme = OpenThemeDataForDpi(null_mut(), w!("Button"), dpi);
+        let mut size = SIZE::default();
+        if theme != 0 {
+            let (part, state) = if role == "checkbox" {
+                (BP_CHECKBOX, CBS_UNCHECKEDNORMAL)
+            } else {
+                (BP_RADIOBUTTON, RBS_UNCHECKEDNORMAL)
+            };
+            let ok = GetThemePartSize(theme, null_mut(), part, state, null(), TS_TRUE, &mut size);
+            CloseThemeData(theme);
+            if ok >= 0 && size.cx > 0 {
+                return Some((size.cx as f64, right));
+            }
+        }
+        // Classic Win32 check marks occupy 13 logical pixels at 96 DPI.
+        Some((13. * dpi as f64 / 96., right))
+    }
 }
 
 #[cfg(test)]
@@ -327,9 +422,24 @@ mod tests {
             text: "secret".into(),
         };
         assert!(!a.summary().unwrap().contains("secret"));
-        assert_eq!(
-            center(&serde_json::json!({"x":2,"y":3,"width":12,"height":10})),
-            Some([8, 8])
-        );
+    }
+    #[test]
+    fn indicator_targets_stay_inside_the_visible_end_of_a_wide_row() {
+        // Negative screen origins are valid on a monitor left of the primary
+        // display. The right/bottom edges of a UIA or AT-SPI rect are exclusive.
+        let wide = serde_json::json!({"x":-480,"y":5,"width":255,"height":21});
+        for role in ["button", "switch", "textfield"] {
+            assert_eq!(cursor_point(&wide, role), Some([-353, 15]));
+        }
+        for role in ["checkbox", "radiobutton"] {
+            let [x, y] = cursor_point(&wide, role).unwrap();
+            assert!((-480..-459).contains(&x));
+            assert_eq!(y, 15);
+            let tiny = serde_json::json!({"x":-5,"y":8,"width":1,"height":1});
+            assert_eq!(cursor_point(&tiny, role), Some([-5, 8]));
+        }
+        let empty = serde_json::json!({"x":1,"y":0,"width":0,"height":12});
+        assert_eq!(cursor_point(&empty, "checkbox"), None);
+        assert_eq!(cursor_point(&Value::Null, "button"), None);
     }
 }
