@@ -147,6 +147,9 @@ fn main() {
     if entry.as_deref() == Some("_serve") {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            // Do not keep JPEG worker stacks resident between bursts.
+            .thread_keep_alive(std::time::Duration::from_secs(2))
+            .max_blocking_threads(2)
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|rt| rt.block_on(resident::serve()));

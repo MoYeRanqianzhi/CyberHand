@@ -60,6 +60,7 @@ impl Response {
 pub struct Computer {
     home: PathBuf,
     idle: RefCell<Option<Box<Desktop>>>,
+    cursor: cursor::Cache,
     external_badges: bool,
 }
 
@@ -72,6 +73,7 @@ impl Computer {
         Ok(Self {
             home,
             idle: RefCell::new(None),
+            cursor: cursor::Cache::default(),
             external_badges: false,
         })
     }
@@ -202,6 +204,9 @@ impl Computer {
         if self.external_badges && !physical {
             ui.use_cli_helper();
         }
+        if !self.external_badges {
+            ui.reuse(&self.cursor);
+        }
         if goal.is_some() {
             ui.show(None, "准备操作", false)?;
         }
@@ -240,11 +245,15 @@ impl Task<'_> {
             self.operator.ui.get_mut().show(None, "已交还控制", false)?;
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
-        self.operator
-            .ui
-            .get_mut()
-            .finish()
-            .context("cannot close agent cursor")?;
+        let ui = self.operator.ui.get_mut();
+        // A handoff or failed operation ends the burst. Destroy its window
+        // before returning control, even when the controller remains alive.
+        if self.owner.external_badges || result.is_err() {
+            ui.finish()
+        } else {
+            ui.park(&self.owner.cursor)
+        }
+        .context("cannot close agent cursor")?;
         if !takeover {
             result?;
         }

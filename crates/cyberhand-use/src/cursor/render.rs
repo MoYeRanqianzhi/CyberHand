@@ -12,6 +12,34 @@ pub struct Renderer {
     font: Option<FontVec>,
 }
 
+// A window owns the last uploaded pixels. Moving it is enough until a
+// caption, pulse, or edge forces a different bitmap. Keep the exact rounded
+// hotspot used by the rasterizer, including at fractional DPI scales.
+pub struct Placement {
+    view: View,
+    offset: Point,
+    limit: [f32; 2],
+    flipped: [bool; 2],
+}
+
+impl Placement {
+    pub fn origin(&self, at: Point) -> Point {
+        [at[0] - self.offset[0], at[1] - self.offset[1]]
+    }
+
+    pub fn reuse(&self, view: &View, at: Point) -> Option<Point> {
+        let old = &self.view;
+        (old.follow == view.follow
+            && old.pulse == view.pulse
+            && old.name == view.name
+            && old.title == view.title
+            && old.summary == view.summary
+            && old.color == view.color
+            && self.flipped == std::array::from_fn(|i| at[i] as f32 > self.limit[i]))
+        .then(|| self.origin(at))
+    }
+}
+
 fn font(chinese: bool) -> Option<FontVec> {
     #[cfg(windows)]
     let fonts = {
@@ -90,14 +118,22 @@ fn rounded(pix: &mut Pixmap, [x, y, w, h]: [f32; 4], r: f32, color: Color, tr: T
 }
 
 impl Renderer {
+    // One renderer per font selection, never per label or per task.
+    pub fn slot(v: &View) -> usize {
+        if v.name.is_empty() {
+            0
+        } else if v.name.is_ascii() && v.title.is_empty() && v.summary.is_empty() {
+            1
+        } else {
+            2
+        }
+    }
     pub fn new(scale: f32, v: &View) -> Self {
-        let chinese = !v.name.is_ascii() || !v.title.is_empty() || !v.summary.is_empty();
         Self {
             scale,
-            font: if v.name.is_empty() {
-                None
-            } else {
-                font(chinese)
+            font: match Self::slot(v) {
+                0 => None,
+                slot => font(slot == 2),
             },
         }
     }
@@ -139,7 +175,7 @@ impl Renderer {
         }
     }
 
-    pub fn render(&self, v: &View, at: Point, screen: Point) -> Result<(Pixmap, Point)> {
+    pub fn render(&self, v: &View, at: Point, screen: Point) -> Result<(Pixmap, Placement)> {
         let s = self.scale;
         let mut name = v.name.clone();
         if self.width(&name) > 105. {
@@ -166,16 +202,17 @@ impl Renderer {
             (19., 6., 17., 12.)
         };
         let label = !name.is_empty() && self.font.is_some();
-        let x = if at[0] as f32 + (w + dx + 5.) * s > screen[0] as f32 {
-            -w - 6.
+        let limit = if label {
+            [
+                screen[0] as f32 - (w + dx + 5.) * s,
+                screen[1] as f32 - (h + dy + 5.) * s,
+            ]
         } else {
-            dx
+            [f32::INFINITY; 2]
         };
-        let y = if at[1] as f32 + (h + dy + 5.) * s > screen[1] as f32 {
-            -h - 6.
-        } else {
-            dy
-        };
+        let flipped = std::array::from_fn(|i| at[i] as f32 > limit[i]);
+        let x = if flipped[0] { -w - 6. } else { dx };
+        let y = if flipped[1] { -h - 6. } else { dy };
         let (ox, oy, right, bottom) = if label {
             (
                 (4. - x).max(8.),
@@ -186,10 +223,12 @@ impl Renderer {
         } else {
             (8., 8., 25., 25.)
         };
-        let origin = [
-            at[0] - (s * ox).round() as i32,
-            at[1] - (s * oy).round() as i32,
-        ];
+        let placement = Placement {
+            view: v.clone(),
+            offset: [(s * ox).round() as i32, (s * oy).round() as i32],
+            limit,
+            flipped,
+        };
         let mut pix = Pixmap::new(
             ((ox + right) * s).ceil() as u32,
             ((oy + bottom) * s).ceil() as u32,
@@ -253,7 +292,7 @@ impl Renderer {
                     .pre_scale(scale, scale),
             );
         }
-        Ok((pix, origin))
+        Ok((pix, placement))
     }
 }
 
@@ -269,6 +308,36 @@ pub fn bgra(pix: &Pixmap) -> Vec<u8> {
 mod tests {
     use super::*;
     #[test]
+    fn moves_reuse_only_the_matching_side_and_appearance() -> Result<()> {
+        let view = View {
+            follow: true,
+            name: "CyberHand".into(),
+            ..Default::default()
+        };
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let renderer = Renderer::new(scale, &view);
+            let screen = [1280, 800];
+            let (_, old) = renderer.render(&view, [300, 300], screen)?;
+            let next = [345, 298];
+            let (_, fresh) = renderer.render(&view, next, screen)?;
+            assert_eq!(old.reuse(&view, next), Some(fresh.origin(next)));
+            if renderer.font.is_some() {
+                for edge in [[1279, 250], [200, 799], [1279, 799]] {
+                    assert!(old.reuse(&view, edge).is_none());
+                    let (_, flipped) = renderer.render(&view, edge, screen)?;
+                    assert!(flipped.reuse(&view, next).is_none());
+                }
+            }
+            let mut other = view.clone();
+            other.pulse = true;
+            assert!(old.reuse(&other, next).is_none());
+            other.pulse = false;
+            other.name.push('!');
+            assert!(old.reuse(&other, next).is_none());
+        }
+        Ok(())
+    }
+    #[test]
     fn single_line_badge_fits_between_neighboring_labels() -> Result<()> {
         let view = View {
             name: "CyberHand".into(),
@@ -277,7 +346,8 @@ mod tests {
         };
         for scale in [1., 1.5, 2.] {
             let renderer = Renderer::new(scale, &view);
-            let (pix, [left, top]) = renderer.render(&view, [100, 100], [1280, 800])?;
+            let (pix, placement) = renderer.render(&view, [100, 100], [1280, 800])?;
+            let [left, top] = placement.origin([100, 100]);
             // In a compact list with 29-pixel row spacing, labels occupy
             // roughly five pixels above and below each row's center. Keep
             // the solid badge out of both lines, allowing a faint shadow.
@@ -305,7 +375,9 @@ mod tests {
             for scale in [1., 1.5, 2.] {
                 let r = Renderer::new(scale, &v);
                 for at in [[0, 0], [1279, 0], [0, 799], [1279, 799], [510, 310]] {
-                    let (pix, pos) = r.render(&v, at, [1280, 800])?;
+                    let (pix, placement) = r.render(&v, at, [1280, 800])?;
+                    let pos = placement.origin(at);
+                    assert_eq!(placement.reuse(&v, at), Some(pos));
                     let [x, y] = [at[0] - pos[0], at[1] - pos[1]];
                     assert!(pix.pixel(x as u32, y as u32).unwrap().alpha() > 100);
                     let sample = pix
@@ -373,7 +445,9 @@ mod tests {
             };
             let r = Renderer::new(2., &v);
             for y in [32, 208] {
-                let (im, pos) = r.render(&v, [[46, 292, 536, 906][i], y], [1280, 352])?;
+                let at = [[46, 292, 536, 906][i], y];
+                let (im, placement) = r.render(&v, at, [1280, 352])?;
+                let pos = placement.origin(at);
                 canvas.draw_pixmap(
                     pos[0],
                     pos[1],

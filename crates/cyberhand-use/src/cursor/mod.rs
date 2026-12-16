@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use linux::Window;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::HashSet,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -134,7 +135,8 @@ struct View {
 // a subprocess for a semantic badge that must outlive its short-lived parent.
 enum Worker {
     Local {
-        send: mpsc::SyncSender<View>,
+        // None restores the system pointer and parks the native UI thread.
+        send: mpsc::SyncSender<Option<View>>,
         ack: mpsc::Receiver<()>,
         thread: thread::JoinHandle<Result<()>>,
     },
@@ -143,6 +145,20 @@ enum Worker {
         input: ChildStdin,
         output: BufReader<ChildStdout>,
     },
+}
+
+/// Only the physical cursor is shared between actions on one controller.
+/// Semantic badges have independent lifetimes and may be visible together.
+#[derive(Default)]
+pub(crate) struct Cache(RefCell<Option<Worker>>);
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if let Some(Worker::Local { send, thread, .. }) = self.0.get_mut().take() {
+            drop(send);
+            let _ = thread.join();
+        }
+    }
 }
 
 pub struct Overlay {
@@ -200,6 +216,27 @@ impl Overlay {
     pub(crate) fn use_cli_helper(&mut self) {
         self.external = true;
     }
+    pub(crate) fn reuse(&mut self, cache: &Cache) {
+        if self.pending && self.view.follow {
+            self.worker = cache.0.take();
+        }
+    }
+    pub(crate) fn park(&mut self, cache: &Cache) -> Result<()> {
+        if self.view.follow
+            && let Some(Worker::Local { send, ack, .. }) = &self.worker
+        {
+            // An acknowledgement means the native pointer is back. The
+            // physical input lease must still be held until that point.
+            if send.send(None).is_err() || ack.recv().is_err() {
+                self.finish()?;
+                anyhow::bail!("could not restore the system cursor");
+            }
+            *cache.0.borrow_mut() = self.worker.take();
+            Ok(())
+        } else {
+            self.finish()
+        }
+    }
     pub fn visible(&self) -> bool {
         self.pending || self.worker.is_some()
     }
@@ -253,15 +290,20 @@ impl Overlay {
     pub fn send(&mut self, hide: bool) -> Result<()> {
         // Capture pixels before the first window is mapped. A tree read with
         // no target needs neither a renderer nor a placeholder cursor.
-        if self.pending && !hide && (self.view.follow || self.view.at.is_some()) {
-            self.worker = Some(self.start()?);
+        if self.pending && hide {
+            return Ok(());
+        }
+        if self.pending && (self.view.follow || self.view.at.is_some()) {
+            if self.worker.is_none() {
+                self.worker = Some(self.start()?);
+            }
             self.pending = false;
         }
         self.view.hide = hide;
         match &mut self.worker {
             None => (),
             Some(Worker::Local { send, ack, .. }) => {
-                if send.send(self.view.clone()).is_err() || ack.recv().is_err() {
+                if send.send(Some(self.view.clone())).is_err() || ack.recv().is_err() {
                     self.finish()?;
                     anyhow::bail!("cursor closed unexpectedly");
                 }
@@ -325,7 +367,7 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
             let Ok(view) = serde_json::from_str::<View>(&line) else {
                 break;
             };
-            if view.follow || tx.send(view).is_err() {
+            if view.follow || tx.send(Some(view)).is_err() {
                 break;
             }
         }
@@ -338,67 +380,131 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
     })
 }
 
+// The OS retains the composited bitmap. Keep at most one surface and two
+// fonts during a burst, independent of the number of tasks or captions.
+struct Surface {
+    window: Window,
+    renderers: [Option<render::Renderer>; 3],
+    placement: Option<render::Placement>,
+    last: Option<Point>,
+}
+
+impl Surface {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            window: Window::new()?,
+            renderers: Default::default(),
+            placement: None,
+            last: None,
+        })
+    }
+    fn display(&mut self, view: &View) -> Result<()> {
+        if view.hide || !view.follow && view.at.is_none() {
+            if self.last.take().is_some() {
+                self.window.hide(view.hide)?;
+            }
+            return Ok(());
+        }
+        let at = if view.follow {
+            self.window.point()?
+        } else {
+            view.at.expect("visible semantic cursors have a target")
+        };
+        if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
+            if self.last != Some(at) {
+                self.window
+                    .reposition(origin, view.follow, self.last.is_none())?;
+            }
+        } else {
+            let renderer = self.renderers[render::Renderer::slot(view)]
+                .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
+            let (pix, placement) = renderer.render(view, at, self.window.size)?;
+            self.window.show(&pix, placement.origin(at), view.follow)?;
+            self.placement = Some(placement);
+        }
+        self.last = Some(at);
+        Ok(())
+    }
+}
+
 fn render_loop(
-    rx: mpsc::Receiver<View>,
+    rx: mpsc::Receiver<Option<View>>,
     marker: &Path,
     token: &str,
     mut acknowledge: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let mut window = Window::new()?;
-    let mut renderer = None;
+    use mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    let mut surface: Option<Surface> = None;
+    let mut active = false;
     let mut v = View::default();
-    let mut last = None;
     let mut pulse = Instant::now();
     loop {
-        window.pump();
-        let update = match rx.recv_timeout(Duration::from_millis(8)) {
-            Ok(view) => {
+        let event = if active {
+            surface.as_ref().unwrap().window.pump();
+            rx.recv_timeout(Duration::from_millis(8))
+        } else if surface.is_some() {
+            // A single idle deadline drops the native window and fonts. No
+            // periodic pointer checks or message polling while parked.
+            rx.recv_timeout(Duration::from_secs(2))
+        } else {
+            rx.recv().map_err(|_| Disconnected)
+        };
+        let update = match event {
+            Ok(Some(view)) => {
+                if !active {
+                    // A display mode or DPI change invalidates the old layout.
+                    if !surface
+                        .as_ref()
+                        .is_some_and(|s| s.window.current().unwrap_or(false))
+                    {
+                        surface = Some(Surface::new()?);
+                    }
+                    active = true;
+                }
                 v = view;
                 if v.pulse {
                     pulse = Instant::now() + Duration::from_millis(150)
                 }
                 true
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if !v.follow && last.is_some() && !v.hide {
+            Ok(None) => {
+                if let Some(s) = &mut surface {
+                    s.window.park()?;
+                    s.last = None;
+                }
+                v = View::default();
+                active = false;
+                acknowledge()?;
+                continue;
+            }
+            Err(Timeout) if !active => {
+                surface = None;
+                continue;
+            }
+            Err(Timeout) => false,
+            Err(Disconnected) => {
+                if !v.follow
+                    && let Some(s) = &surface
+                    && s.last.is_some()
+                    && !v.hide
+                {
                     let end = Instant::now() + Duration::from_millis(650);
                     while Instant::now() < end
                         && fs::read_to_string(marker).is_ok_and(|s| s == token)
                     {
-                        window.pump();
+                        s.window.pump();
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
                 return Ok(());
             }
         };
-        if !update && renderer.is_none() {
-            continue;
-        }
         let clear = v.pulse && Instant::now() >= pulse;
         if clear {
             v.pulse = false;
         }
-        if v.hide || !v.follow && v.at.is_none() {
-            if update {
-                if last.is_some() {
-                    window.hide(v.hide)?;
-                }
-                last = None;
-            }
-        } else {
-            let at = if v.follow {
-                window.point()?
-            } else {
-                v.at.expect("visible semantic cursors have a target")
-            };
-            if update || clear || last != Some(at) {
-                let r = renderer.get_or_insert_with(|| render::Renderer::new(window.scale, &v));
-                let (pix, pos) = r.render(&v, at, window.size)?;
-                window.show(&pix, pos, v.follow)?;
-                last = Some(at);
-            }
+        if update || clear || v.follow && !v.hide {
+            surface.as_mut().unwrap().display(&v)?;
         }
         if update {
             acknowledge()?;

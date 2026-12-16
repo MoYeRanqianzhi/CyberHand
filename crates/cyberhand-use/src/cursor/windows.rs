@@ -1,30 +1,107 @@
 use super::render::bgra;
 use crate::desktop::{
     Point,
-    windows::{Bitmap, point, screen},
+    windows::{Bitmap, PhysicalPixels, point, screen},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::ptr::{null, null_mut};
 use tiny_skia::Pixmap;
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, POINT, SIZE},
+        Foundation::{FreeLibrary, HMODULE, HWND, POINT, SIZE},
         Graphics::Gdi::*,
-        UI::{HiDpi::GetDpiForSystem, Magnification::*, WindowsAndMessaging::*},
+        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
     core::w,
 };
+
+// The magnification library pulls in the graphics stack. Only a visible
+// coordinate cursor needs it. IPC clients and semantic badges never load it.
+struct Module(HMODULE);
+impl Drop for Module {
+    fn drop(&mut self) {
+        unsafe {
+            FreeLibrary(self.0);
+        }
+    }
+}
+
+type Switch = unsafe extern "system" fn(i32) -> i32;
+type Lifecycle = unsafe extern "system" fn() -> i32;
+
+struct Pointer {
+    _module: Module,
+    show: Switch,
+    uninitialize: Lifecycle,
+    hidden: bool,
+}
+
+impl Pointer {
+    fn new() -> Result<Self> {
+        // SAFETY: only load the OS copy. Each export uses its Win32 ABI and
+        // BOOL is a signed 32-bit value. The module outlives every call,
+        // including uninitialization on this same native UI thread.
+        unsafe {
+            let handle = LoadLibraryExW(
+                w!("magnification.dll"),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            ensure!(!handle.is_null(), "cannot load system cursor support");
+            let module = Module(handle);
+            let export = |name: &std::ffi::CStr| {
+                GetProcAddress(handle, name.as_ptr().cast())
+                    .context("system cursor function unavailable")
+            };
+            let initialize: Lifecycle = std::mem::transmute(export(c"MagInitialize")?);
+            let uninitialize: Lifecycle = std::mem::transmute(export(c"MagUninitialize")?);
+            let show: Switch = std::mem::transmute(export(c"MagShowSystemCursor")?);
+            ensure!(
+                initialize() != 0,
+                "cannot initialize system cursor visibility"
+            );
+            Ok(Self {
+                _module: module,
+                show,
+                uninitialize,
+                hidden: false,
+            })
+        }
+    }
+    fn set_hidden(&mut self, hidden: bool) -> Result<()> {
+        if self.hidden != hidden {
+            ensure!(
+                unsafe { (self.show)(i32::from(!hidden)) } != 0,
+                "cannot change system cursor visibility"
+            );
+            self.hidden = hidden;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pointer {
+    fn drop(&mut self) {
+        let _ = self.set_hidden(false);
+        unsafe {
+            (self.uninitialize)();
+        }
+    }
+}
 
 pub struct Window {
     hwnd: HWND,
     pub size: Point,
     pub scale: f32,
-    replaced: bool,
+    pointer: Option<Pointer>,
     excluded: bool,
+    _physical: PhysicalPixels,
 }
 
 impl Window {
     pub fn new() -> Result<Self> {
+        let physical = PhysicalPixels::enter()?;
         let size = screen()?;
         // SAFETY: the built-in STATIC class needs no custom window procedure.
         // WS_EX_TRANSPARENT on a layered window passes clicks through every pixel.
@@ -54,13 +131,41 @@ impl Window {
                 hwnd,
                 size,
                 scale: (GetDpiForSystem() as f32 / 96.).clamp(1., 3.),
-                replaced: false,
+                pointer: None,
                 excluded,
+                _physical: physical,
             })
         }
     }
     pub fn point(&self) -> Result<Point> {
         point()
+    }
+    pub fn current(&self) -> Result<bool> {
+        Ok(screen()? == self.size
+            && (unsafe { GetDpiForSystem() } as f32 / 96.).clamp(1., 3.) == self.scale)
+    }
+
+    pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {
+        // SAFETY: the layered window retains its surface across moves and
+        // short hidden intervals. Never activate or resize it on this path.
+        unsafe {
+            ensure!(
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    at[0],
+                    at[1],
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER
+                ) != 0,
+                "cannot move cursor"
+            );
+        }
+        if remap {
+            self.reveal(follow)?;
+        }
+        Ok(())
     }
     pub fn show(&mut self, pix: &Pixmap, at: Point, follow: bool) -> Result<()> {
         let size = SIZE {
@@ -92,20 +197,26 @@ impl Window {
                 ) != 0,
                 "cannot display cursor"
             );
+        }
+        self.reveal(follow)
+    }
+    fn reveal(&mut self, follow: bool) -> Result<()> {
+        unsafe {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            if follow && !self.replaced {
-                // Only the coordinate lock owner reaches here. Leave the
-                // user's registered pointer scheme and hotspots untouched.
-                ensure!(
-                    MagInitialize() != 0,
-                    "cannot initialize system cursor visibility"
-                );
-                if MagShowSystemCursor(0) == 0 {
-                    MagUninitialize();
-                    anyhow::bail!("cannot substitute the system cursor")
-                }
-                self.replaced = true;
+        }
+        if follow {
+            // Only the coordinate lease owner can replace the native cursor.
+            if self.pointer.is_none() {
+                self.pointer = Some(Pointer::new()?);
             }
+            self.pointer.as_mut().unwrap().set_hidden(true)?;
+        }
+        Ok(())
+    }
+    pub fn park(&mut self) -> Result<()> {
+        self.hide(false)?;
+        if let Some(pointer) = &mut self.pointer {
+            pointer.set_hidden(false)?;
         }
         Ok(())
     }
@@ -130,11 +241,8 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         // Restore native visibility on normal exit, broken pipes and errors.
+        drop(self.pointer.take());
         unsafe {
-            if self.replaced {
-                MagShowSystemCursor(1);
-                MagUninitialize();
-            }
             DestroyWindow(self.hwnd);
         }
     }

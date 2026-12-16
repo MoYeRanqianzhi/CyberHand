@@ -72,6 +72,26 @@ impl Window {
         let p = self.conn.query_pointer(self.root)?.reply()?;
         Ok([p.root_x.into(), p.root_y.into()])
     }
+    pub fn current(&self) -> Result<bool> {
+        let geometry = self.conn.get_geometry(self.root)?.reply()?;
+        Ok([i32::from(geometry.width), i32::from(geometry.height)] == self.size)
+    }
+    pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {
+        // The window keeps its background pixmap and input/bounding shapes.
+        self.conn
+            .configure_window(
+                self.id,
+                &ConfigureWindowAux::new()
+                    .x(at[0])
+                    .y(at[1])
+                    .stack_mode(StackMode::ABOVE),
+            )?
+            .check()?;
+        if remap {
+            self.reveal(follow)?;
+        }
+        Ok(())
+    }
     pub fn pump(&self) {}
     pub fn hide(&mut self, _for_capture: bool) -> Result<()> {
         self.conn.unmap_window(self.id)?.check()?;
@@ -141,6 +161,10 @@ impl Window {
         )?
         .check()?;
         c.clear_area(false, self.id, 0, 0, w, h)?.check()?;
+        self.reveal(follow)
+    }
+    fn reveal(&mut self, follow: bool) -> Result<()> {
+        let c = &self.conn;
         c.map_window(self.id)?.check()?;
         if follow && !self.replaced {
             let version = c.xfixes_query_version(4, 0)?.reply()?;
@@ -150,6 +174,14 @@ impl Window {
             );
             c.xfixes_hide_cursor(self.root)?.check()?;
             self.replaced = true;
+        }
+        Ok(())
+    }
+    pub fn park(&mut self) -> Result<()> {
+        self.hide(false)?;
+        if self.replaced {
+            self.conn.xfixes_show_cursor(self.root)?.check()?;
+            self.replaced = false;
         }
         Ok(())
     }

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 pub enum Backend {
     Coordinate(Box<Desktop>),
@@ -32,18 +32,28 @@ impl Operator {
         }
     }
     pub async fn capture(&self) -> Result<Vec<u8>> {
+        // Dropping an IPC request cannot interrupt a running JPEG encoder.
+        // Reserve space before obtaining pixels so abandoned clients cannot
+        // build an unbounded queue of raw, full-resolution desktop images.
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        let permit = SLOTS.acquire().await?;
         let d = self.desktop()?;
         let size = d.size();
-        // Keep the overlay hidden only for the raw screen read. Encoding and
-        // network transmission can run while the pointer remains visible.
-        let data = {
+        // On a cold capture the UI thread may be loading its fonts for the
+        // first time. Overlap that work with encoding the already-read pixels.
+        let encode = {
             let mut ui = self.ui.lock().await;
             ui.send(true)?;
-            let raw = d.pixels();
+            let frame = d.pixels().map(|data| {
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    desktop::jpeg(&data, size)
+                })
+            });
             ui.send(false)?;
-            raw?
+            frame?
         };
-        tokio::task::spawn_blocking(move || desktop::jpeg(&data, size)).await?
+        encode.await?
     }
     pub async fn act(&self, value: Value) -> Result<(String, Value)> {
         let action = match self.backend {

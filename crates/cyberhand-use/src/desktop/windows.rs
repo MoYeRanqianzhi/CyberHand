@@ -14,29 +14,46 @@ pub(crate) struct Native {
     pub size: Point,
 }
 
+// DPI awareness is a property of the host application. Enter physical
+// coordinates for a synchronous desktop call, then restore the host thread
+// before it can run any other work on its event loop.
+pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixels {
+    pub fn enter() -> Result<Self> {
+        // SAFETY: the previous context is an opaque OS value, valid for the
+        // matching restoration on the same thread. The raw pointer is !Send.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        ensure!(
+            !previous.is_null(),
+            "physical pixel coordinates require per-monitor DPI awareness"
+        );
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
 pub(crate) fn point() -> Result<Point> {
     let mut p = POINT::default();
     // SAFETY: the OS fills one writable POINT in the current desktop's space.
     ensure!(
-        unsafe { GetCursorPos(&mut p) } != 0,
+        unsafe { GetPhysicalCursorPos(&mut p) } != 0,
         "cannot read desktop pointer"
     );
     Ok([p.x, p.y])
 }
 
 pub(crate) fn screen() -> Result<Point> {
-    // SAFETY: establish physical pixel coordinates before creating any window.
-    let size = unsafe {
-        // UI Automation rectangles and captured pixels are already physical.
-        // Use the same space on the input thread and in the overlay process.
-        ensure!(
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0
-                || GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
-                    == DPI_AWARENESS_PER_MONITOR_AWARE,
-            "physical pixel coordinates require per-monitor DPI awareness"
-        );
-        [GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]
-    };
+    let _physical = PhysicalPixels::enter()?;
+    let size = unsafe { [GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)] };
     ensure!(
         size[0] > 0 && size[1] > 0,
         "an interactive Windows desktop is required"
@@ -142,6 +159,7 @@ impl Native {
         Ok(s)
     }
     pub fn pixels(&self) -> Result<Vec<u8>> {
+        let _physical = PhysicalPixels::enter()?;
         let bitmap = Bitmap::new(self.size)?;
         // SAFETY: release the screen DC regardless of the copy result. Flush
         // queued drawing before reading the DIB's owned memory.
@@ -166,7 +184,7 @@ impl Native {
     }
     pub fn move_to(&self, [x, y]: Point) -> Result<()> {
         ensure!(
-            unsafe { SetCursorPos(x, y) } != 0,
+            unsafe { SetPhysicalCursorPos(x, y) } != 0,
             "Windows rejected pointer movement"
         );
         Ok(())
