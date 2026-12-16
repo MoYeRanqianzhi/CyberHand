@@ -19,20 +19,29 @@ mod screenshot;
 #[derive(Parser)]
 #[command(version, about)]
 enum Cli {
-    /// Delegate a task. Model capabilities come from the selected user profile.
-    Run {
+    /// Delegate a desktop task to the configured model.
+    #[command(after_help = r#"Examples
+  cyberhand exec "Find the delivery date in the current document"
+  cyberhand exec --continue "Check the next page""#)]
+    Exec {
         #[command(flatten)]
         options: Options,
+        /// Select a model profile from the configuration file.
         #[arg(long)]
         model: Option<String>,
         /// Observation frequency for coordinate input (default continuous).
         #[arg(long, value_enum)]
         vision: Option<Vision>,
+        /// Describe what to do on the desktop in natural language.
         task: String,
     },
-    /// Execute one action, or inspect the current desktop or accessibility tree.
-    #[command(
-        after_help = "Coordinate actions (screen pixels, positive scroll right/down)
+    /// Use the computer directly without a model, one action per call.
+    #[command(after_help = "Examples
+  cyberhand use screenshot
+  cyberhand use --continue click 500 300
+  cyberhand use --continue press ctrl+s
+
+Coordinate actions (screen pixels, positive scroll right/down)
   screenshot [--output FILE | FILE | --base64]
       Default: unique temporary JPEG. Returns absolute path, width and height.
       FILE must be new. --base64 returns jpeg_base64 without writing a file.
@@ -42,9 +51,8 @@ enum Cli {
 Accessibility actions (use --session with refs from the same snapshot)
   list-windows   snapshot   click REF   set-value REF TEXT   toggle REF
   check REF   uncheck REF   expand REF   collapse REF   scroll-to REF
-  scroll REF up|down|left|right AMOUNT"
-    )]
-    Direct {
+  scroll REF up|down|left|right AMOUNT")]
+    Use {
         #[command(flatten)]
         options: Options,
         #[arg(required = true, trailing_var_arg = true)]
@@ -76,7 +84,7 @@ struct Options {
     window_id: Option<String>,
 }
 
-fn direct_value(mode: Input, args: &[String]) -> Result<Value> {
+fn action_value(mode: Input, args: &[String]) -> Result<Value> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     let n = |s: &str| s.parse::<i32>();
     Ok(match (mode, words.as_slice()) {
@@ -111,7 +119,7 @@ fn direct_value(mode: Input, args: &[String]) -> Result<Value> {
     })
 }
 
-async fn direct(
+async fn use_computer(
     operator: &Operator,
     s: &mut Session,
     mode: Input,
@@ -136,13 +144,14 @@ async fn direct(
             name.clone()
         }
         _ => {
-            let (summary, data) = operator.act(direct_value(mode, action)?).await?;
+            let (summary, data) = operator.act(action_value(mode, action)?).await?;
             if !data.is_null() {
                 out["data"] = data;
             }
             summary
         }
     };
+    // The event role identifies who acted and stays stable across CLI names.
     s.record("direct", &summary)?;
     out["status"] = json!("ok");
     Ok(())
@@ -153,8 +162,8 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     let mut cfg = Config::read(&home)?;
     let mut style = std::mem::take(&mut cfg.cursor);
     let (opts, goal, request, action) = match &cli {
-        Cli::Direct { options, action } => (options, "", None, action.as_slice()),
-        Cli::Run {
+        Cli::Use { options, action } => (options, "", None, action.as_slice()),
+        Cli::Exec {
             options,
             model,
             vision,
@@ -263,7 +272,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             if let Some(req) = request {
                 req.run(&operator,&mut s,out).await
             } else {
-                direct(&operator,&mut s,opts.input,action,out).await
+                use_computer(&operator,&mut s,opts.input,action,out).await
             }
         }=>result,
     };
@@ -317,6 +326,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_commands() {
+        assert!(matches!(
+            Cli::try_parse_from(["cyberhand", "use", "--continue", "click", "500", "300"]),
+            Ok(Cli::Use { options, action }) if options.resume && action == ["click", "500", "300"]
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cyberhand", "exec", "inspect the screen"]),
+            Ok(Cli::Exec { task, .. }) if task == "inspect the screen"
+        ));
+        // Reserve `run` for scripts and multi-step operations, and `agent`
+        // for the built-in planner. Neither should silently delegate a task.
+        for name in ["direct", "run", "agent"] {
+            assert!(matches!(
+                Cli::try_parse_from(["cyberhand", name, "screenshot"]),
+                Err(e) if e.kind() == clap::error::ErrorKind::InvalidSubcommand
+            ));
+        }
+    }
+
     #[test]
     fn coordinate_arguments() {
         let args = |a: &str| a.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
@@ -327,15 +357,13 @@ mod tests {
             "press ctrl+l",
             "text value",
         ] {
-            let value = direct_value(Input::Coordinate, &args(cmd)).unwrap();
+            let value = action_value(Input::Coordinate, &args(cmd)).unwrap();
             serde_json::from_value::<cyberhand::desktop::Action>(value).unwrap();
         }
-        assert!(direct_value(Input::Accessibility, &args("click 2 3")).is_err());
-        assert!(
-            Cli::try_parse_from(["cyberhand", "direct", "--skydive", "click", "0", "0"]).is_err()
-        );
+        assert!(action_value(Input::Accessibility, &args("click 2 3")).is_err());
+        assert!(Cli::try_parse_from(["cyberhand", "use", "--skydive", "click", "0", "0"]).is_err());
         for flag in ["--skydive", "--no-skydive", "--supports-skydive"] {
-            assert!(Cli::try_parse_from(["cyberhand", "run", flag, "test"]).is_err());
+            assert!(Cli::try_parse_from(["cyberhand", "exec", flag, "test"]).is_err());
         }
     }
 }

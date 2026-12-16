@@ -1,6 +1,16 @@
 # CyberHand
 
-CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows 和 Linux X11 上调用。主模型可以用 `run` 把目标交给快速执行模型，也可以用 `direct` 逐步观察、操作，再把同一任务交回执行模型。当前版本聚焦 CLI，内置主模型尚未实现。
+CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows 和 Linux X11 上调用。两种操作方式可以在同一任务中切换。
+
+| 命令 | 用途 |
+| --- | --- |
+| `cyberhand use screenshot` | 直接操作电脑，每次执行一个动作，无需模型 |
+| `cyberhand exec "找出当前文档的交付日期"` | 用自然语言描述任务，交给快速执行模型完成 |
+
+另有两个命令名预留给后续功能，当前版本尚未开放。
+
+- `cyberhand run` 用于执行脚本或预先编排的多步操作。
+- `cyberhand agent` 启动内置 Agent，由主模型规划任务并调度执行模型。
 
 ## 构建与试用
 
@@ -9,13 +19,13 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 ```powershell
 cargo build --release --locked
 $ch = ".\target\release\cyberhand.exe"
-& $ch direct --help
-$shot = & $ch direct screenshot | ConvertFrom-Json
+& $ch use --help
+$shot = & $ch use screenshot | ConvertFrom-Json
 $shot | Select-Object session, path, width, height
-& $ch direct --session $shot.session wait 200
+& $ch use --session $shot.session wait 200
 ```
 
-`direct` 不需要模型配置。坐标从主屏幕左上角开始，以截图原始像素为单位。如果调用方展示的是缩略图，应将坐标按原图宽高换算后再操作。
+`use` 不需要模型配置。坐标从主屏幕左上角开始，以截图原始像素为单位。如果调用方展示的是缩略图，应将坐标按原图宽高换算后再操作。
 
 | 用途 | 额外依赖 |
 | --- | --- |
@@ -28,28 +38,28 @@ $shot | Select-Object session, path, width, height
 
 ## 截图与读图
 
-外部 Agent 可将 `direct screenshot` 返回的绝对路径 `path` 直接交给本机读图工具。`width` 和 `height` 是 JPEG 原图的像素尺寸。每次截图使用独立文件名，同一任务连续截图也不会覆盖上一张。
+外部 Agent 可将 `use screenshot` 返回的绝对路径 `path` 直接交给本机读图工具。`width` 和 `height` 是 JPEG 原图的像素尺寸。每次截图使用独立文件名，同一任务连续截图也不会覆盖上一张。
 
 | 调用 | 保存方式 |
 | --- | --- |
-| `cyberhand direct screenshot` | 在系统临时目录按任务保存 JPEG，返回 `path` |
-| `cyberhand direct screenshot --output "review 1.jpg"` | 保存到指定的新文件，返回绝对路径。也可写成 `screenshot "review 1.jpg"` |
-| `cyberhand direct screenshot --base64` | 直接在 JSON 的 `jpeg_base64` 中返回图片，不写截图文件。适用于两端不共享文件系统的情况 |
+| `cyberhand use screenshot` | 在系统临时目录按任务保存 JPEG，返回 `path` |
+| `cyberhand use screenshot --output "review 1.jpg"` | 保存到指定的新文件，返回绝对路径。也可写成 `screenshot "review 1.jpg"` |
+| `cyberhand use screenshot --base64` | 直接在 JSON 的 `jpeg_base64` 中返回图片，不写截图文件。适用于两端不共享文件系统的情况 |
 
 默认目录在 Windows 上为系统临时目录下的 `cyberhand\screenshots\<任务 UUID>\`。Linux 使用 `$TMPDIR/cyberhand-<UID>/screenshots/<任务 UUID>/`，未设置 `TMPDIR` 时从 `/tmp` 开始。Linux 的专属目录和文件仅限当前用户访问。临时目录不可用时会报错，不会改写到项目目录。
 
-CyberHand 不主动删除截图。系统可能随时回收临时文件，也可能长期保留。需要长期保存时用 `--output` 指定文件名，父目录必须存在，已有文件不会被覆盖。需要避免截图落盘时用 `--base64`，并避免记录标准输出。`run` 内部的画面观察不写入截图目录。
+CyberHand 不主动删除截图。系统可能随时回收临时文件，也可能长期保留。需要长期保存时用 `--output` 指定文件名，父目录必须存在，已有文件不会被覆盖。需要避免截图落盘时用 `--base64`，并避免记录标准输出。`exec` 内部的画面观察不写入截图目录。
 
 ## 把任务交出去，再接手
 
 ```powershell
-$result = & $ch run "在当前文档中找到交付日期，遇到需要判断的内容就交接" | ConvertFrom-Json
+$result = & $ch exec "在当前文档中找到交付日期，遇到需要判断的内容就交接" | ConvertFrom-Json
 if ($result.status -eq "handoff") {
-    & $ch direct --session $result.session screenshot
+    & $ch use --session $result.session screenshot
 }
 ```
 
-主模型读图并完成需要判断的步骤后，可运行 `cyberhand run --session <UUID> "继续核对交付日期"`。如果是用户移动鼠标触发交接，应等待用户允许继续。
+主模型读图并完成需要判断的步骤后，可运行 `cyberhand exec --session <UUID> "继续核对交付日期"`。如果是用户移动鼠标触发交接，应等待用户允许继续。
 
 常规调用向标准输出写一个 JSON 对象，包含 `session`、`input`、`cursor` 和状态。委托结果还会报告实际传输方式、动作数和帧数。先看 `status` 再决定后续操作。
 
@@ -96,7 +106,7 @@ if ($result.status -eq "handoff") {
 
 `--model terra` 选择配置项。接口密钥只通过配置指定的环境变量读取。除回环地址外，接口必须使用 HTTPS 或 WSS。模型能力只能在配置中声明，CLI 没有覆盖开关。Skydive 连接失败会报错，避免将同一桌面画面自动转发到其他服务。
 
-| `run --vision` | 画面如何发送 |
+| `exec --vision` | 画面如何发送 |
 | --- | --- |
 | `continuous`（默认） | 支持 Skydive 时以 WebRTC 发送 H.264 单向屏幕视频，目标 15 FPS。否则持续采集 JPEG，目标 5 FPS |
 | `single` | 每轮自动发送一张新截图。同一轮可以执行多条动作 |
@@ -120,11 +130,11 @@ press ctrl+l              text "内容"      wait 毫秒
 **无障碍操作**通过 Windows UI Automation 或 Linux AT-SPI 操作控件。不同任务可以并行，且不会转为坐标点击。优先指定 `--window-id` 或 `--app` 限定观察范围。
 
 ```powershell
-& $ch direct --input accessibility list-windows
-$tree = & $ch direct --input accessibility --window-id $windowId snapshot | ConvertFrom-Json
+& $ch use --input accessibility list-windows
+$tree = & $ch use --input accessibility --window-id $windowId snapshot | ConvertFrom-Json
 $tree.data
-& $ch direct --input accessibility --session $tree.session check $ref
-& $ch run --input accessibility --window-id $windowId "查看复选框是否已勾选"
+& $ch use --input accessibility --session $tree.session check $ref
+& $ch exec --input accessibility --window-id $windowId "查看复选框是否已勾选"
 ```
 
 将 `$windowId` 设为窗口列表返回的 ID，将 `$ref` 设为快照中该控件的完整 `ref_id`。引用只在所属任务中使用，界面改变后应重新获取。可用动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。
@@ -139,7 +149,7 @@ $tree.data
 
 ## 数据边界与测试
 
-`run` 会把任务文本和所选观察发送到配置的服务。屏幕和控件树都可能含敏感信息。任务日志保留用户指令、操作摘要和模型结果，不保存截图、控件树或 `text` 与 `set-value` 的输入内容。显式指定的截图文件由调用者管理。避免在任务描述和命令行中填写密钥。
+`exec` 会把任务文本和所选观察发送到配置的服务。屏幕和控件树都可能含敏感信息。任务日志保留用户指令、操作摘要和模型结果，不保存截图、控件树或 `text` 与 `set-value` 的输入内容。显式指定的截图文件由调用者管理。避免在任务描述和命令行中填写密钥。
 
 ```sh
 cargo test --locked
@@ -150,7 +160,7 @@ python tests/accessibility.py target/debug/cyberhand
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，实际移动鼠标和键盘。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，Linux 需要 GTK 3 和 AT-SPI 会话。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
+后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
 
 ## 许可
 

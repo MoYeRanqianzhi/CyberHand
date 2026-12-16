@@ -28,7 +28,7 @@ async fn launch(home: &Path, model: Value, vision: Option<&str>) -> Result<Value
         .env("CYBERHAND_HOME", home)
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
-        .args(["run", "--no-cursor"])
+        .args(["exec", "--no-cursor"])
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);

@@ -266,7 +266,7 @@ class SemanticModel(BaseHTTPRequestHandler):
 
 
 def run(env, palette):
-    def call(*args, fail=False, command="direct"):
+    def call(*args, fail=False, command="use"):
         p = subprocess.run([binary, command, "--input", "accessibility", *args],
                            capture_output=True, env=env, timeout=40,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -314,8 +314,8 @@ def run(env, palette):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            call(*args, "--vision", "single", "inspect", fail=True, command="run")
-            result = call(*args, "inspect", command="run")
+            call(*args, "--vision", "single", "inspect", fail=True, command="exec")
+            result = call(*args, "inspect", command="exec")
             assert result["transport"] == "accessibility" and result["status"] == "done", result
             assert result["frames"] == 0 and result["actions"] == 2, result
             assert len(set(server.refs)) == 3, server.refs

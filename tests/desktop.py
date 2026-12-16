@@ -136,8 +136,8 @@ def exercise():
                 assert (p.returncode != 0) == fail, (args, result, p.stderr)
                 return result
 
-            def direct(*args, fail=False):
-                return call("direct", *args, fail=fail)
+            def use_computer(*args, fail=False):
+                return call("use", *args, fail=fail)
 
             def active():
                 # Never type if another window has taken focus.
@@ -151,14 +151,14 @@ def exercise():
                     user.GetWindowThreadProcessId(foreground, ctypes.byref(pid))
                     assert pid.value == os.getpid(), "test process lost foreground"
 
-            shot = direct("screenshot")
+            shot = use_computer("screenshot")
             assert shot["cursor"] and shot["cursor_color"] == "#000000"
-            assert not direct("--no-cursor", "wait", 1)["cursor"]
-            assert "always black" in direct("--cursor-color", "#006655", "wait", 1, fail=True)["error"]
+            assert not use_computer("--no-cursor", "wait", 1)["cursor"]
+            assert "always black" in use_computer("--cursor-color", "#006655", "wait", 1, fail=True)["error"]
             profile = Path(store) / "config.json"
             profile.write_text(json.dumps({"cursor": {"required": True, "enabled": False}}))
-            assert "required" in direct("--no-cursor", "wait", 1, fail=True)["error"]
-            assert direct("--cursor-detail", "summary", "wait", 1)["cursor"]
+            assert "required" in use_computer("--no-cursor", "wait", 1, fail=True)["error"]
+            assert use_computer("--cursor-detail", "summary", "wait", 1)["cursor"]
             task = shot["session"]
             root = "cyberhand" if os.name == "nt" else f"cyberhand-{os.geteuid()}"
             folder = Path(store) / root / "screenshots" / task
@@ -169,16 +169,16 @@ def exercise():
             assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
             if os.name != "nt":
                 assert first.stat().st_mode & 0o777 == 0o600
-            second = Path(direct("--session", task, "screenshot")["path"])
+            second = Path(use_computer("--session", task, "screenshot")["path"])
             assert second.parent == folder and second != first and first.read_bytes() == data
-            inline = direct("--session", task, "screenshot", "--base64")
+            inline = use_computer("--session", task, "screenshot", "--base64")
             assert "path" not in inline and base64.b64decode(inline["jpeg_base64"], validate=True).startswith(b"\xff\xd8")
             assert set(folder.iterdir()) == {first, second}
             file = Path(store) / "saved shot.jpg"
-            saved = direct("--session", task, "screenshot", "--output", file)
+            saved = use_computer("--session", task, "screenshot", "--output", file)
             assert Path(saved["path"]) == file
             original = file.read_bytes()
-            direct("--session", task, "screenshot", file, fail=True)
+            use_computer("--session", task, "screenshot", file, fail=True)
             assert original == file.read_bytes()
             x, y = field.winfo_rootx() + 30, field.winfo_rooty() + 20
             assert window.winfo_containing(x, y) == field, (x, y, window.geometry(), window.focus_get())
@@ -190,29 +190,29 @@ def exercise():
                 owner = ctypes.c_ulong()
                 user.GetWindowThreadProcessId(under, ctypes.byref(owner))
                 assert owner.value == os.getpid(), "test field is covered"
-            assert direct("--continue", "click", x, y)["session"] == task
+            assert use_computer("--continue", "click", x, y)["session"] == task
             active()
             assert window.focus_get() == field
-            direct("--continue", "text", "CyberHand 42!")
+            use_computer("--continue", "text", "CyberHand 42!")
             time.sleep(0.1)
             assert field.get() == "CyberHand 42!", repr(field.get())
             active()
-            direct("--continue", "press", "home")
+            use_computer("--continue", "press", "home")
             active()
-            direct("--continue", "press", "shift+end")
+            use_computer("--continue", "press", "shift+end")
             time.sleep(0.1)
             assert field.selection_present()
             active()
-            direct("--continue", "text", "Test")
+            use_computer("--continue", "text", "Test")
             active()
-            direct("--continue", "press", "enter")
+            use_computer("--continue", "press", "enter")
             time.sleep(0.1)
             assert field.get() == "Test", repr(field.get())
             x, y = pad.winfo_rootx() + 30, pad.winfo_rooty() + 30
             active()
             assert window.winfo_containing(x, y) == pad
-            direct("--continue", "drag", x, y, x+95, y+40)
-            direct("--continue", "scroll", 0, 1)
+            use_computer("--continue", "drag", x, y, x+95, y+40)
+            use_computer("--continue", "scroll", 0, 1)
             time.sleep(0.1)
             assert all(k in events for k in ("<ButtonPress-1>", "<ButtonRelease-1>",
                                                "<B1-Motion>", "<Return>")), events
@@ -226,7 +226,7 @@ def exercise():
 
             key = pad.bind("<ButtonPress-1>", interrupt, add=True)
             active()
-            cancelled = direct("--continue", "drag", x, y, x+140, y+35)
+            cancelled = use_computer("--continue", "drag", x, y, x+140, y+35)
             pad.unbind("<ButtonPress-1>", key)
             assert cancelled["status"] == "handoff", cancelled
             assert events.count("<ButtonRelease-1>") == releases + 1, events
@@ -236,7 +236,7 @@ def exercise():
             # Wait for a fresh marker so the second process cannot win startup.
             marker = Path(store) / "sessions" / (task + ".cursor")
             previous = marker.read_bytes()
-            with subprocess.Popen([binary, "direct", "--session", task, "--cursor-detail",
+            with subprocess.Popen([binary, "use", "--session", task, "--cursor-detail",
                                    "pointer", "wait", "8000"], env=env, stdout=subprocess.PIPE,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as waiting:
                 deadline = time.monotonic() + 6
@@ -244,7 +244,7 @@ def exercise():
                     time.sleep(.01)
                 assert waiting.poll() is None
                 other = dict(env, CYBERHAND_HOME=str(Path(store) / "other"))
-                conflict = subprocess.run([binary, "direct", "wait", "1"], env=other,
+                conflict = subprocess.run([binary, "use", "wait", "1"], env=other,
                                           capture_output=True, timeout=5,
                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 assert conflict.returncode and "coordinate input is busy" in json.loads(conflict.stdout)["error"]
@@ -265,7 +265,7 @@ def exercise():
                 assert not user.FindWindowW("STATIC", "CyberHand cursor")
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
             assert "CyberHand 42!" not in log and "jpeg_base64" not in log and first.name not in log
-            other = direct("screenshot")
+            other = use_computer("screenshot")
             assert other["session"] != task and Path(other["path"]).parent == folder.with_name(other["session"])
             with HTTPServer(("127.0.0.1", 0), LocalModel) as server:
                 server.scenario = "resume"
@@ -278,12 +278,12 @@ def exercise():
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    call("run", "--skydive", "test", fail=True)
-                    result = call("run", "--vision", "on-demand", "inspect")
+                    call("exec", "--skydive", "test", fail=True)
+                    result = call("exec", "--vision", "on-demand", "inspect")
                     assert result["status"] == "handoff", result
                     task = result["session"]
-                    assert direct("--continue", "screenshot")["session"] == task
-                    final = call("run", "--session", task, "--vision", "single", "continue")
+                    assert use_computer("--continue", "screenshot")["session"] == task
+                    final = call("exec", "--session", task, "--vision", "single", "continue")
                     assert final["status"] == "done" and final["session"] == task, final
                     assert server.counts == [0, 1, 1], server.counts
                     counts = {"resume": server.counts}
@@ -294,7 +294,7 @@ def exercise():
                         server.scenario = mode
                         server.counts = []
                         broken = mode == "broken"
-                        r = call("run", "--vision", "single" if broken else mode, "inspect", fail=broken)
+                        r = call("exec", "--vision", "single" if broken else mode, "inspect", fail=broken)
                         assert server.acted, ("first action delayed until end of stream", mode)
                         assert r["actions"] == (1 if broken else 2), r
                         assert r["frames"] == sum(expected) and server.counts == expected, (r, server.counts)
