@@ -1,5 +1,6 @@
 //! A CyberHand task spans invocations and input modes. The outer agent's
 //! identity is only an index for --continue. Never use it as a file name.
+use crate::config::Detail;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -116,12 +117,24 @@ pub fn directory() -> Result<String> {
 }
 
 impl Session {
-    pub fn open(
+    #[cfg(test)]
+    fn open(
         home: &Path,
         explicit: Option<String>,
         resume: bool,
         caller: String,
         dir: String,
+    ) -> Result<Self> {
+        Self::open_for(home, explicit, resume, caller, dir, true, Detail::Name)
+    }
+    pub(crate) fn open_for(
+        home: &Path,
+        explicit: Option<String>,
+        resume: bool,
+        caller: String,
+        dir: String,
+        full_history: bool,
+        detail: Detail,
     ) -> Result<Self> {
         ensure!(
             !resume || explicit.is_none(),
@@ -157,8 +170,18 @@ impl Session {
             let mut lines = BufReader::new(&f).lines();
             let meta: Metadata = serde_json::from_str(&lines.next().context("empty task")??)?;
             ensure!(meta.session == id, "session ID mismatch");
-            for line in lines {
-                history.push(serde_json::from_str(&line?)?)
+            // A direct action only needs the first goal when it has a title.
+            // Plain actions need the header, even after thousands of strokes.
+            if full_history || matches!(detail, Detail::Title | Detail::Summary) {
+                for line in lines {
+                    let event: Entry = serde_json::from_str(&line?)?;
+                    if full_history {
+                        history.push(event);
+                    } else if event.role == "user" {
+                        history.push(event);
+                        break;
+                    }
+                }
             }
             f
         };

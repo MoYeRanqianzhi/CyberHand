@@ -599,23 +599,38 @@ dependencies = [
 name = "cyberhand"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "cyberhand-use",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+ "webrtc",
+]
+
+[[package]]
+name = "cyberhand-use"
+version = "0.1.0"
+dependencies = [
  "ab_glyph",
  "anyhow",
  "base64 0.22.1",
  "clap",
  "dirs",
- "futures-util",
  "jpeg-encoder",
- "reqwest",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tiny-skia",
  "tokio",
- "tokio-tungstenite",
  "uuid",
- "webrtc",
  "windows-sys 0.61.2",
  "x11rb",
 ]

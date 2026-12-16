@@ -65,6 +65,19 @@ impl Native {
         })
     }
 
+    pub fn refresh(&mut self) -> Result<()> {
+        // A changed keymap makes cached codes unsafe, especially the spare
+        // code used for Unicode text. Reopen before injecting any events.
+        while let Some(event) = self.conn.poll_for_event()? {
+            ensure!(
+                !matches!(event, x11rb::protocol::Event::MappingNotify(_)),
+                "keyboard layout changed"
+            );
+        }
+        let geometry = self.conn.get_geometry(self.root)?.reply()?;
+        self.size = [geometry.width.into(), geometry.height.into()];
+        Ok(())
+    }
     pub fn point(&self) -> Result<Point> {
         let p = self.conn.query_pointer(self.root)?.reply()?;
         Ok([p.root_x.into(), p.root_y.into()])

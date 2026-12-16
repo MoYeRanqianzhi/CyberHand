@@ -1,9 +1,9 @@
 //! File delivery is exclusive to direct screenshots. Internal observations
 //! already have a consumer in memory and must never accumulate in temp storage.
+use crate::session;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
-use cyberhand::session;
 use serde_json::{Value, json};
 use std::{
     env, fs,

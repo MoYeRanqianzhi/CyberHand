@@ -1,0 +1,201 @@
+//! Desktop requests contain only validated action types and caller identity.
+//! File destinations stay with the caller, including when using IPC.
+use crate::{
+    access,
+    config::{Detail, Input},
+    desktop,
+    screenshot::Screenshot,
+    session,
+};
+use anyhow::{Result, bail, ensure};
+use clap::{Args, Parser};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::env;
+
+#[derive(Args, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Options {
+    /// Resume a CyberHand task UUID. Defaults to CYBERHAND_SESSION, then a new task.
+    #[arg(long, conflicts_with = "resume")]
+    pub session: Option<String>,
+    /// Resume the latest task for the calling agent, or this directory if unidentified.
+    #[arg(long = "continue")]
+    pub resume: bool,
+    #[arg(long, value_enum, default_value = "coordinate")]
+    pub input: Input,
+    /// Hide the agent cursor if allowed in the user configuration.
+    #[arg(long)]
+    pub no_cursor: bool,
+    #[arg(long, value_enum)]
+    pub cursor_detail: Option<Detail>,
+    /// Set and remember an accessibility cursor color in #RRGGBB format.
+    #[arg(long)]
+    pub cursor_color: Option<String>,
+    #[arg(long, conflicts_with = "window_id")]
+    pub app: Option<String>,
+    #[arg(long)]
+    pub window_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "action",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Action {
+    Screenshot,
+    Coordinate(desktop::Action),
+    Snapshot,
+    ListWindows,
+    Accessibility(access::Action),
+}
+
+impl Action {
+    pub fn input(&self) -> Input {
+        match self {
+            Self::Screenshot | Self::Coordinate(_) => Input::Coordinate,
+            Self::Snapshot | Self::ListWindows | Self::Accessibility(_) => Input::Accessibility,
+        }
+    }
+
+    /// The optional delivery policy is deliberately absent from the wire action.
+    pub fn parse(input: Input, args: &[String]) -> Result<(Self, Option<Screenshot>)> {
+        let name = args.first().map(String::as_str);
+        let action = match (input, name) {
+            (Input::Coordinate, Some("screenshot")) => {
+                return Ok((Self::Screenshot, Some(Screenshot::try_parse_from(args)?)));
+            }
+            (Input::Accessibility, Some("snapshot")) if args.len() == 1 => Self::Snapshot,
+            (Input::Accessibility, Some("list-windows")) if args.len() == 1 => Self::ListWindows,
+            (Input::Coordinate, _) => {
+                Self::Coordinate(serde_json::from_value(action_value(input, args)?)?)
+            }
+            (Input::Accessibility, _) => {
+                Self::Accessibility(serde_json::from_value(action_value(input, args)?)?)
+            }
+        };
+        Ok((action, None))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub(crate) caller: String,
+    pub(crate) directory: String,
+}
+
+impl Options {
+    // Resolve environment selectors in the invoking process. A service started
+    // in another repository or agent thread must never supply these defaults.
+    pub fn resolve(&mut self) -> Result<Origin> {
+        if self.session.is_none() && !self.resume {
+            self.session = env::var("CYBERHAND_SESSION").ok().filter(|s| !s.is_empty());
+        }
+        Ok(Origin {
+            caller: session::caller(|k| env::var(k).ok()),
+            directory: session::directory()?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !(self.resume && self.session.is_some()),
+            "--session and --continue are mutually exclusive"
+        );
+        ensure!(
+            self.app.is_none() || self.window_id.is_none(),
+            "choose --app or --window-id"
+        );
+        if self.input == Input::Coordinate {
+            ensure!(
+                self.cursor_color.is_none(),
+                "coordinate cursor is always black; --cursor-color requires accessibility"
+            );
+            ensure!(
+                self.app.is_none() && self.window_id.is_none(),
+                "--app and --window-id require accessibility"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub options: Options,
+    pub action: Action,
+    pub(crate) origin: Origin,
+}
+
+impl Request {
+    /// A typed action determines its backend. Reusing a task is always explicit.
+    pub fn new(action: Action, mut options: Options) -> Result<Self> {
+        options.input = action.input();
+        let origin = options.resolve()?;
+        Ok(Self {
+            options,
+            action,
+            origin,
+        })
+    }
+}
+
+fn action_value(mode: Input, args: &[String]) -> Result<Value> {
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let n = |s: &str| s.parse::<i32>();
+    Ok(match (mode, words.as_slice()) {
+        (Input::Coordinate, [op @ ("move" | "click" | "double"), x, y]) => {
+            json!({"type":op,"at":[n(x)?,n(y)?]})
+        }
+        (Input::Coordinate, ["click", x, y, b]) => {
+            json!({"type":"click","at":[n(x)?,n(y)?],"button":b})
+        }
+        (Input::Coordinate, ["drag", x, y, a, b]) => {
+            json!({"type":"drag","at":[n(x)?,n(y)?],"to":[n(a)?,n(b)?]})
+        }
+        (Input::Coordinate, ["scroll", dx, dy]) => json!({"type":"scroll","dx":n(dx)?,"dy":n(dy)?}),
+        (Input::Coordinate, ["press", key]) => json!({"type":"press","key":key}),
+        (Input::Coordinate, ["text", text]) => json!({"type":"text","text":text}),
+        (Input::Coordinate, ["wait", ms]) => json!({"type":"wait","ms":n(ms)?}),
+        (
+            Input::Accessibility,
+            [
+                op @ ("click" | "toggle" | "check" | "uncheck" | "expand" | "collapse"
+                | "scroll-to"),
+                id,
+            ],
+        ) => json!({"type":op,"ref":id}),
+        (Input::Accessibility, ["set-value", id, text]) => {
+            json!({"type":"set-value","ref":id,"text":text})
+        }
+        (Input::Accessibility, ["scroll", id, direction, amount]) => {
+            json!({"type":"scroll","ref":id,"direction":direction,"amount":n(amount)?})
+        }
+        _ => bail!("invalid action or arguments for selected input mode"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coordinate_arguments() {
+        let args = |a: &str| a.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        for cmd in [
+            "drag 3 1 5 8",
+            "click 0 0 right",
+            "scroll 0 -1",
+            "press ctrl+l",
+            "text value",
+        ] {
+            let value = action_value(Input::Coordinate, &args(cmd)).unwrap();
+            serde_json::from_value::<crate::desktop::Action>(value).unwrap();
+        }
+        assert!(action_value(Input::Accessibility, &args("click 2 3")).is_err());
+    }
+}

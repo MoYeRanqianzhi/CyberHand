@@ -165,6 +165,16 @@ impl Desktop {
     pub fn size(&self) -> Point {
         self.native.size
     }
+    // Rebase only between actions. Movement during an active operation still
+    // hands control back to the user, including on a reused connection.
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        self.native.refresh()?;
+        self.expected.set(State {
+            at: self.native.point()?,
+            ..State::default()
+        });
+        Ok(())
+    }
     pub fn pixels(&self) -> Result<Vec<u8>> {
         self.native.pixels()
     }
@@ -213,6 +223,7 @@ impl Desktop {
         }
         match a {
             Action::Move { .. } => (),
+            Action::Wait { ms: 0 } => (),
             Action::Wait { ms } => sleep(Duration::from_millis(*ms)).await,
             Action::Press { key } => {
                 self.check()?;

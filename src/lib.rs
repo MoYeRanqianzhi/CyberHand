@@ -1,8 +1,4 @@
-//! Shared boundaries for a direct operator and a delegated model task.
-pub mod access;
+//! Model transports share the same guarded desktop operations as the CLI.
 pub mod agent;
 pub mod config;
-pub mod cursor;
-pub mod desktop;
-pub mod operator;
-pub mod session;
+pub use cyberhand_use::{desktop, operator, session};

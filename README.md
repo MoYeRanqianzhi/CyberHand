@@ -12,6 +12,8 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 - `cyberhand run` 用于执行脚本或预先编排的多步操作。
 - `cyberhand agent` 启动内置 Agent，由主模型规划任务并调度执行模型。
 
+在其他 Rust 项目里可以直接嵌入 [cyberhand-use](crates/cyberhand-use/README.md)。该包独立提供操作、截图、光标、标签和会话管理，无需引入模型传输依赖。
+
 ## 构建与试用
 
 使用 Rust 1.95 或更高版本，在有桌面的当前用户会话中运行。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。

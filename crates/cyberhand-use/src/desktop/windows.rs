@@ -114,6 +114,10 @@ impl Native {
     pub fn open() -> Result<Self> {
         Ok(Self { size: screen()? })
     }
+    pub fn refresh(&mut self) -> Result<()> {
+        self.size = screen()?;
+        Ok(())
+    }
     pub fn point(&self) -> Result<Point> {
         point()
     }

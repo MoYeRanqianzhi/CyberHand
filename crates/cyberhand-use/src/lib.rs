@@ -1,0 +1,258 @@
+//! Model-free desktop operations on Windows and Linux X11.
+//!
+//! Keep a [Computer] in the current task to reuse native resources. No model,
+//! background process or network endpoint is required for local use.
+//!
+//! ```no_run
+//! use cyberhand_use::{Action, Computer, Options, Request, config};
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! let computer = Computer::new(config::home()?)?;
+//! let request = Request::new(Action::Screenshot, Options::default())?;
+//! let frame = computer.execute(request).await.into_result()?;
+//! assert!(frame.jpeg.is_some());
+//! # Ok(()) }
+//! ```
+pub mod access;
+mod command;
+pub mod config;
+pub mod cursor;
+pub mod desktop;
+pub mod operator;
+pub mod screenshot;
+pub mod session;
+
+use anyhow::{Context, Result, ensure};
+pub use command::{Action, Options, Origin, Request};
+use config::{Cursor, Input};
+use cursor::Overlay;
+use desktop::{Desktop, Takeover};
+use operator::{Backend, Operator};
+use serde_json::{Value, json};
+use session::Session;
+use std::{cell::RefCell, fs::File, path::PathBuf, time::Duration};
+use tokio::sync::Mutex;
+
+/// A screenshot stays in memory until its recipient chooses how to deliver it.
+/// Metadata remains available on errors, including the task ID after dispatch.
+pub struct Response {
+    pub info: Value,
+    pub jpeg: Option<Vec<u8>>,
+}
+
+impl Response {
+    pub fn into_result(self) -> Result<Self> {
+        if self.info["status"] == "error" {
+            anyhow::bail!(
+                "{}",
+                self.info["error"]
+                    .as_str()
+                    .unwrap_or("desktop operation failed")
+            );
+        }
+        Ok(self)
+    }
+}
+
+/// A controller owns no physical input lease while idle. Only a cleanly
+/// completed operation can put its native connection back into the cache.
+pub struct Computer {
+    home: PathBuf,
+    idle: RefCell<Option<Box<Desktop>>>,
+    external_badges: bool,
+}
+
+impl Computer {
+    pub fn new(home: PathBuf) -> Result<Self> {
+        ensure!(
+            home.is_absolute(),
+            "desktop state directory must be absolute"
+        );
+        Ok(Self {
+            home,
+            idle: RefCell::new(None),
+            external_badges: false,
+        })
+    }
+
+    /// The standalone CLI supplies a short-lived helper for semantic badges
+    /// that remain visible after it exits. Embedded applications need no helper.
+    pub fn with_cli_badges(mut self) -> Self {
+        self.external_badges = true;
+        self
+    }
+
+    /// Run one operation. Access to the same task or to the physical pointer
+    /// is exclusive across processes, even if the caller changes its home.
+    pub async fn execute(&self, request: Request) -> Response {
+        let mut info = json!({"cursor":false});
+        let jpeg = match self.dispatch(request, &mut info).await {
+            Ok(data) => data,
+            Err(e) => {
+                info["status"] = json!("error");
+                info["error"] = json!(format!("{e:#}"));
+                None
+            }
+        };
+        Response { info, jpeg }
+    }
+
+    async fn dispatch(&self, request: Request, info: &mut Value) -> Result<Option<Vec<u8>>> {
+        let Request {
+            options,
+            action,
+            origin,
+        } = request;
+        ensure!(
+            action.input() == options.input,
+            "action does not match input mode"
+        );
+        let mut task = self
+            .begin(&options, origin, Cursor::read(&self.home)?, None, info)
+            .await?;
+        let watch = options.input == Input::Coordinate && !matches!(action, Action::Screenshot);
+        let op = &task.operator;
+        let result = tokio::select! {
+            biased;
+            err = async { op.desktop()?.monitor().await }, if watch => err.map(|_| unreachable!()),
+            value = op.perform(action) => value,
+        };
+        let mut jpeg = None;
+        let status = match result {
+            Ok((summary, data, image)) => {
+                if !data.is_null() {
+                    info["data"] = data;
+                }
+                jpeg = image;
+                task.session.record("direct", &summary)?;
+                info["status"] = json!("ok");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        task.finish(status, info).await?;
+        Ok(jpeg)
+    }
+
+    /// Start a guarded task for an action or a longer observation loop. Only
+    /// model-driven operations need the full text history of the previous run.
+    pub async fn begin<'a>(
+        &'a self,
+        options: &Options,
+        origin: Origin,
+        mut style: Cursor,
+        goal: Option<&str>,
+        info: &mut Value,
+    ) -> Result<Task<'a>> {
+        options.validate()?;
+        let visible = style.visible(options.no_cursor)?;
+        if let Some(detail) = options.cursor_detail {
+            style.detail = detail;
+        }
+        let physical = options.input == Input::Coordinate;
+        let requested = options
+            .cursor_color
+            .as_deref()
+            .map(cursor::parse_color)
+            .transpose()?;
+        let lease = physical.then(session::coordinate_lock).transpose()?;
+        let session = Session::open_for(
+            &self.home,
+            options.session.clone(),
+            options.resume,
+            origin.caller,
+            origin.directory,
+            goal.is_some(),
+            style.detail,
+        )?;
+        info["session"] = json!(session.id);
+        info["input"] = json!(options.input);
+        let backend = if physical {
+            let cached = self.idle.borrow_mut().take();
+            let device = match cached.and_then(|mut d| d.refresh().ok().map(|_| d)) {
+                Some(d) => d,
+                _ => Box::new(Desktop::open()?),
+            };
+            let [w, h] = device.size();
+            info["width"] = json!(w);
+            info["height"] = json!(h);
+            Backend::Coordinate(device)
+        } else {
+            Backend::Accessibility(
+                access::Client::new(
+                    &session.id,
+                    options.app.as_deref(),
+                    options.window_id.as_deref(),
+                )
+                .await?,
+            )
+        };
+        let color = if physical || !visible && requested.is_none() {
+            0
+        } else {
+            cursor::assign(&self.home, &session.id, requested)?
+        };
+        let mut ui = Overlay::new(
+            &self.home,
+            &session.id,
+            options.input,
+            &style,
+            visible,
+            color,
+            session.goal(goal.unwrap_or_default()),
+        )?;
+        if self.external_badges && !physical {
+            ui.use_cli_helper();
+        }
+        if goal.is_some() {
+            ui.show(None, "准备操作", false)?;
+        }
+        info["cursor"] = json!(visible);
+        if visible {
+            info["cursor_color"] = json!(format!("#{color:06x}"));
+        }
+        Ok(Task {
+            operator: Operator {
+                backend,
+                ui: Mutex::new(ui),
+            },
+            session,
+            owner: self,
+            _lease: lease,
+        })
+    }
+}
+
+/// Drop order matters on cancellation. The UI and held buttons must be
+/// released before any other process can acquire the physical lease.
+pub struct Task<'a> {
+    pub operator: Operator,
+    pub session: Session,
+    owner: &'a Computer,
+    _lease: Option<File>,
+}
+
+impl Task<'_> {
+    pub async fn finish(mut self, result: Result<()>, info: &mut Value) -> Result<()> {
+        let takeover = result.as_ref().err().is_some_and(|e| e.is::<Takeover>());
+        if takeover {
+            info["status"] = json!("handoff");
+            info["message"] = json!(Takeover.to_string());
+            self.session.record("handoff", &Takeover.to_string())?;
+            self.operator.ui.get_mut().show(None, "已交还控制", false)?;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+        self.operator
+            .ui
+            .get_mut()
+            .finish()
+            .context("cannot close agent cursor")?;
+        if !takeover {
+            result?;
+        }
+        if let Backend::Coordinate(device) = self.operator.backend {
+            *self.owner.idle.borrow_mut() = Some(device);
+        }
+        Ok(())
+    }
+}

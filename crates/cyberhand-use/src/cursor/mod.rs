@@ -20,7 +20,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
@@ -118,7 +118,7 @@ fn clean_name(s: &str) -> String {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct View {
     follow: bool,
     color: u32,
@@ -130,14 +130,27 @@ struct View {
     hide: bool,
 }
 
-struct Pipe {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+// An embedded controller uses a native UI thread. The CLI can opt into
+// a subprocess for a semantic badge that must outlive its short-lived parent.
+enum Worker {
+    Local {
+        send: mpsc::SyncSender<View>,
+        ack: mpsc::Receiver<()>,
+        thread: thread::JoinHandle<Result<()>>,
+    },
+    External {
+        child: Child,
+        input: ChildStdin,
+        output: BufReader<ChildStdout>,
+    },
 }
+
 pub struct Overlay {
-    pending: Option<Command>,
-    pipe: Option<Pipe>,
+    pending: bool,
+    worker: Option<Worker>,
+    external: bool,
+    marker: PathBuf,
+    token: String,
     view: View,
     summarize: bool,
 }
@@ -152,59 +165,80 @@ impl Overlay {
         color: u32,
         goal: &str,
     ) -> Result<Self> {
-        let follow = input == Input::Coordinate;
+        ensure!(
+            Uuid::parse_str(id)?.to_string() == id,
+            "invalid cursor task"
+        );
+        let marker = home.join("sessions").join(format!("{id}.cursor"));
         let token = Uuid::new_v4().to_string();
-        // Retire only this task's previous badge. Another accessibility agent
-        // may have a live pointer in a different window.
-        fs::write(home.join("sessions").join(format!("{id}.cursor")), &token)?;
-        let mut ui = Self {
-            pending: None,
-            pipe: None,
-            view: View {
-                follow,
-                color,
-                ..Default::default()
-            },
-            summarize: style.detail == Detail::Summary,
+        // Supersede only this task's previous badge. Coordinate actions also
+        // publish a fresh generation for observers waiting on a new action.
+        let mut file = private_file(&marker, false)?;
+        file.set_len(0)?;
+        file.write_all(token.as_bytes())?;
+        let mut view = View {
+            follow: input == Input::Coordinate,
+            color,
+            ..View::default()
         };
-        if !active {
-            return Ok(ui);
+        if active && style.detail != Detail::Pointer {
+            view.name = clean_name(&style.name);
         }
-        if style.detail != Detail::Pointer {
-            ui.view.name = clean_name(&style.name)
+        if active && matches!(style.detail, Detail::Title | Detail::Summary) {
+            view.title = title(goal).into();
         }
-        if matches!(style.detail, Detail::Title | Detail::Summary) {
-            ui.view.title = title(goal).into()
-        }
-        let mut command = Command::new(std::env::current_exe()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        // The helper receives captions and colors, never raw prompts or typed
-        // text. EOF restores native visibility even if the parent exits early.
-        command
-            .args(["_cursor", id, &token])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        ui.pending = Some(command);
-        Ok(ui)
+        Ok(Self {
+            pending: active,
+            worker: None,
+            external: false,
+            marker,
+            token,
+            view,
+            summarize: style.detail == Detail::Summary,
+        })
+    }
+    pub(crate) fn use_cli_helper(&mut self) {
+        self.external = true;
     }
     pub fn visible(&self) -> bool {
-        self.pending.is_some() || self.pipe.is_some()
+        self.pending || self.worker.is_some()
     }
-    fn open_pipe(&mut self, mut command: Command) -> Result<()> {
-        let mut child = command.spawn()?;
-        let input = child.stdin.take().unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        self.pipe = Some(Pipe {
-            child,
-            input,
-            output,
-        });
-        Ok(())
+    fn start(&self) -> Result<Worker> {
+        if self.external {
+            let mut cmd = Command::new(std::env::current_exe()?);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let id = self.marker.file_stem().context("missing cursor task")?;
+            let mut child = cmd
+                .args(["_cursor".as_ref(), id, self.token.as_ref()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let input = child.stdin.take().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            Ok(Worker::External {
+                child,
+                input,
+                output,
+            })
+        } else {
+            let (send, rx) = mpsc::sync_channel(1);
+            let (tx, ack) = mpsc::sync_channel(1);
+            let marker = self.marker.clone();
+            let token = self.token.clone();
+            let thread = thread::Builder::new()
+                .name("cyberhand-cursor".into())
+                .spawn(move || {
+                    render_loop(rx, &marker, &token, || {
+                        tx.send(()).context("cursor owner closed")
+                    })
+                })?;
+            Ok(Worker::Local { send, ack, thread })
+        }
     }
     pub fn show(&mut self, at: Option<Point>, summary: &str, pulse: bool) -> Result<()> {
         if self.summarize {
@@ -217,39 +251,50 @@ impl Overlay {
         self.send(false)
     }
     pub fn send(&mut self, hide: bool) -> Result<()> {
-        // A first screenshot must read the desktop before mapping a window.
-        // On an uncomposited X11 desktop, unmapping it acknowledges the
-        // request but the exposed application may not have repainted yet.
-        // Pure tree reads have no cursor target and need no helper either.
-        if !hide
-            && (self.view.follow || self.view.at.is_some())
-            && let Some(command) = self.pending.take()
-        {
-            self.open_pipe(command)?;
+        // Capture pixels before the first window is mapped. A tree read with
+        // no target needs neither a renderer nor a placeholder cursor.
+        if self.pending && !hide && (self.view.follow || self.view.at.is_some()) {
+            self.worker = Some(self.start()?);
+            self.pending = false;
         }
-        let Some(p) = &mut self.pipe else {
-            return Ok(());
-        };
         self.view.hide = hide;
-        writeln!(p.input, "{}", serde_json::to_string(&self.view)?)?;
-        let mut reply = String::new();
-        ensure!(
-            p.output.read_line(&mut reply)? > 0,
-            "cursor closed unexpectedly"
-        );
-        ensure!(reply.trim() == "ok", "cursor: {}", reply.trim());
+        match &mut self.worker {
+            None => (),
+            Some(Worker::Local { send, ack, .. }) => {
+                if send.send(self.view.clone()).is_err() || ack.recv().is_err() {
+                    self.finish()?;
+                    anyhow::bail!("cursor closed unexpectedly");
+                }
+            }
+            Some(Worker::External { input, output, .. }) => {
+                writeln!(input, "{}", serde_json::to_string(&self.view)?)?;
+                let mut reply = String::new();
+                ensure!(
+                    output.read_line(&mut reply)? > 0,
+                    "cursor closed unexpectedly"
+                );
+                ensure!(reply.trim() == "ok", "cursor: {}", reply.trim());
+            }
+        }
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
-        if let Some(Pipe {
-            mut child, input, ..
-        }) = self.pipe.take()
-        {
-            drop(input);
-            if self.view.follow {
-                // Wait for the restore before releasing the coordinate lease.
-                ensure!(child.wait()?.success(), "cursor failed to close cleanly");
-            } else {
+        match self.worker.take() {
+            None => (),
+            Some(Worker::Local { send, thread, .. }) => {
+                drop(send);
+                // A semantic badge owns no system pointer and may fade after
+                // the action. Coordinate visibility is restored before unlock.
+                if self.view.follow || thread.is_finished() {
+                    thread
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("cursor thread panicked"))??;
+                }
+            }
+            Some(Worker::External {
+                mut child, input, ..
+            }) => {
+                drop(input);
                 thread::spawn(move || {
                     let _ = child.wait();
                 });
@@ -273,16 +318,33 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
         .join("sessions")
         .join(format!("{id}.cursor"));
     ensure!(fs::read_to_string(&marker)? == token, "cursor superseded");
-    let mut window = Window::new()?;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
+            let Ok(view) = serde_json::from_str::<View>(&line) else {
+                break;
+            };
+            if view.follow || tx.send(view).is_err() {
                 break;
             }
         }
     });
+    render_loop(rx, &marker, token, || {
+        let mut out = io::stdout().lock();
+        writeln!(out, "ok")?;
+        out.flush()?;
+        Ok(())
+    })
+}
+
+fn render_loop(
+    rx: mpsc::Receiver<View>,
+    marker: &Path,
+    token: &str,
+    mut acknowledge: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut window = Window::new()?;
     let mut renderer = None;
     let mut v = View::default();
     let mut last = None;
@@ -290,8 +352,8 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
     loop {
         window.pump();
         let update = match rx.recv_timeout(Duration::from_millis(8)) {
-            Ok(line) => {
-                v = serde_json::from_str(&line)?;
+            Ok(view) => {
+                v = view;
                 if v.pulse {
                     pulse = Instant::now() + Duration::from_millis(150)
                 }
@@ -302,7 +364,7 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
                 if !v.follow && last.is_some() && !v.hide {
                     let end = Instant::now() + Duration::from_millis(650);
                     while Instant::now() < end
-                        && fs::read_to_string(&marker).is_ok_and(|s| s == token)
+                        && fs::read_to_string(marker).is_ok_and(|s| s == token)
                     {
                         window.pump();
                         thread::sleep(Duration::from_millis(20));
@@ -339,9 +401,7 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
             }
         }
         if update {
-            let mut out = io::stdout().lock();
-            writeln!(out, "ok")?;
-            out.flush()?;
+            acknowledge()?;
         }
     }
 }
@@ -363,7 +423,7 @@ mod tests {
             "inspect",
         )?;
         ui.show(None, "查看控件", false)?;
-        assert!(ui.visible() && ui.pipe.is_none());
+        assert!(ui.visible() && ui.worker.is_none());
         Ok(())
     }
     #[test]
@@ -381,7 +441,7 @@ mod tests {
         )?;
         ui.send(true)?;
         // The configured pointer still has to appear after the screen read.
-        assert!(ui.pending.is_some() && ui.pipe.is_none());
+        assert!(ui.pending && ui.worker.is_none());
         Ok(())
     }
     #[test]

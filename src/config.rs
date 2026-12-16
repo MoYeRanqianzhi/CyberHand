@@ -2,14 +2,10 @@
 //! observe the desktop, never which protocol the model claims to implement.
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
+pub use cyberhand_use::config::{Cursor, Input, home};
 use reqwest::Url;
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    env, fs,
-    net::IpAddr,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, env, fs, net::IpAddr, path::Path};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -30,38 +26,12 @@ pub struct Model {
     pub api_key_env: String,
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Detail {
-    Pointer,
-    #[default]
-    Name,
-    Title,
-    Summary,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Cursor {
-    pub enabled: Option<bool>,
-    pub required: bool,
-    pub name: String,
-    pub detail: Detail,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default)]
 pub enum Vision {
     #[default]
     Continuous,
     Single,
     OnDemand,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default)]
-pub enum Input {
-    #[default]
-    Coordinate,
-    Accessibility,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,17 +56,6 @@ impl Route {
     }
 }
 
-pub fn home() -> Result<PathBuf> {
-    if let Some(dir) = env::var_os("CYBERHAND_HOME").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(dir);
-        ensure!(path.is_absolute(), "CYBERHAND_HOME must be absolute");
-        return Ok(path);
-    }
-    Ok(dirs::config_dir()
-        .context("missing user config directory")?
-        .join("cyberhand"))
-}
-
 impl Config {
     // Never read executable paths, credentials or model endpoints from an
     // untrusted project directory.
@@ -112,16 +71,6 @@ impl Config {
             .get(profile.unwrap_or(&self.default))
             .filter(|m| !m.model.trim().is_empty())
             .context("select a configured model profile")
-    }
-}
-
-impl Cursor {
-    pub fn visible(&self, disable: bool) -> Result<bool> {
-        ensure!(
-            !disable || !self.required,
-            "cursor.required forbids --no-cursor"
-        );
-        Ok(self.required || (!disable && self.enabled.unwrap_or(true)))
     }
 }
 
@@ -219,13 +168,5 @@ mod tests {
             m.image_url = bad.into();
             assert!(m.route(Input::Accessibility, None).is_err());
         }
-        let mut c = Cursor::default();
-        assert!(c.visible(false).unwrap());
-        assert!(!c.visible(true).unwrap());
-        c.enabled = Some(false);
-        assert!(!c.visible(false).unwrap());
-        c.required = true;
-        assert!(c.visible(true).is_err());
-        assert!(c.visible(false).unwrap());
     }
 }

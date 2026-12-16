@@ -46,15 +46,42 @@ impl Operator {
         tokio::task::spawn_blocking(move || desktop::jpeg(&data, size)).await?
     }
     pub async fn act(&self, value: Value) -> Result<(String, Value)> {
-        match &self.backend {
-            Backend::Accessibility(client) => {
-                let a: access::Action = serde_json::from_value(value)?;
-                let summary = a.summary()?;
-                let data = client.act(&a, &mut *self.ui.lock().await).await?;
-                Ok((summary, data))
+        let action = match self.backend {
+            Backend::Accessibility(_) => {
+                crate::Action::Accessibility(serde_json::from_value(value)?)
             }
-            Backend::Coordinate(d) => {
-                let a: Action = serde_json::from_value(value)?;
+            Backend::Coordinate(_) => crate::Action::Coordinate(serde_json::from_value(value)?),
+        };
+        let (summary, result, _) = self.perform(action).await?;
+        Ok((summary, result))
+    }
+
+    // Screenshots are binary, distinct from potentially large control trees.
+    // Only a sanitized summary can reach the session log.
+    pub(crate) async fn perform(
+        &self,
+        action: crate::Action,
+    ) -> Result<(String, Value, Option<Vec<u8>>)> {
+        use crate::Action as Op;
+        match action {
+            Op::Screenshot => Ok((
+                "screenshot".into(),
+                Value::Null,
+                Some(self.capture().await?),
+            )),
+            Op::Snapshot => Ok(("snapshot".into(), self.observe().await?, None)),
+            Op::ListWindows => Ok((
+                "list-windows".into(),
+                self.controls()?.windows().await?,
+                None,
+            )),
+            Op::Accessibility(a) => {
+                let summary = a.summary()?;
+                let data = self.controls()?.act(&a, &mut *self.ui.lock().await).await?;
+                Ok((summary, data, None))
+            }
+            Op::Coordinate(a) => {
+                let d = self.desktop()?;
                 a.validate(d.size())?;
                 let caption = a.caption();
                 let pulse = matches!(
@@ -66,7 +93,7 @@ impl Operator {
                 if a.at().is_some() {
                     self.ui.lock().await.show(None, &caption, pulse)?;
                 }
-                Ok((a.summary(), Value::Null))
+                Ok((a.summary(), Value::Null, None))
             }
         }
     }
