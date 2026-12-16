@@ -12,14 +12,18 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 
+	"cyberhand/internal/agent"
 	"cyberhand/internal/config"
 	"cyberhand/internal/desktop"
 	"cyberhand/internal/session"
 )
 
 const usage = `CyberHand
+  cyberhand run [--model PROFILE] [--vision continuous|single|on-demand]
+                [--session ID | --continue] "TASK"
   cyberhand direct [--session ID | --continue] ACTION [ARGS...]
 
 Actions use screen pixels, with positive scroll deltas going right/down.
@@ -31,8 +35,8 @@ Without a selector each invocation creates a task. CYBERHAND_SESSION supplies
 an explicit task ID when no selector is passed. JSON goes to stdout.`
 
 type result struct {
+	agent.Outcome
 	Session string `json:"session,omitempty"`
-	Status  string `json:"status"`
 	Error   string `json:"error,omitempty"`
 	Width   int    `json:"width,omitempty"`
 	Height  int    `json:"height,omitempty"`
@@ -59,25 +63,40 @@ func main() {
 }
 
 func execute(ctx context.Context, args []string, out *result) (err error) {
-	if len(args) == 0 || args[0] != "direct" {
-		return errors.New("expected direct; see cyberhand --help")
+	if len(args) == 0 || args[0] != "direct" && args[0] != "run" {
+		return errors.New("expected run or direct; see cyberhand --help")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	sel := session.Selector{EnvID: os.Getenv("CYBERHAND_SESSION"), Caller: session.Caller(os.Getenv)}
 	flags.StringVar(&sel.ID, "session", "", "CyberHand task ID")
 	flags.BoolVar(&sel.Continue, "continue", false, "resume most recent task")
+	var profile, vision string
+	if args[0] == "run" {
+		flags.StringVar(&profile, "model", "", "configured model profile")
+		flags.StringVar(&vision, "vision", config.Continuous, "observation policy")
+	}
 	if err = flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return errors.New("missing action")
+		return errors.New("missing action or task")
 	}
-	a, path, err := parseDirect(flags.Args())
+	home, err := config.Home()
 	if err != nil {
 		return err
 	}
-	home, err := config.Home()
+	var a desktop.Action
+	var path string
+	var m config.Model
+	if args[0] == "direct" {
+		a, path, err = parseDirect(flags.Args())
+	} else {
+		m, err = config.Load(home, profile)
+		if err == nil {
+			_, err = m.Route(vision)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -93,6 +112,10 @@ func execute(ctx context.Context, args []string, out *result) (err error) {
 	}
 	out.Session = s.ID
 	defer func() { err = errors.Join(err, s.Close()) }()
+	if args[0] == "run" {
+		fmt.Fprintln(os.Stderr, "session", s.ID)
+		return agent.Run(ctx, d, s, m, vision, strings.Join(flags.Args(), " "), &out.Outcome)
+	}
 	if a.Type == "screenshot" {
 		err = takeScreenshot(d, path, out)
 	} else {
