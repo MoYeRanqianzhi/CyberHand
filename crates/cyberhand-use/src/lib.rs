@@ -180,6 +180,7 @@ impl Computer {
         } else {
             Backend::Accessibility(
                 access::Client::new(
+                    &self.home,
                     &session.id,
                     options.app.as_deref(),
                     options.window_id.as_deref(),

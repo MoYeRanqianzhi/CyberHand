@@ -190,7 +190,7 @@ def exercise():
             use_computer("--session", task, "screenshot", file, fail=True)
             assert original == file.read_bytes()
             x, y = field.winfo_rootx() + 30, field.winfo_rooty() + 20
-            assert window.winfo_containing(x, y) == field, (x, y, window.geometry(), window.focus_get())
+            hit = window.winfo_containing(x, y)
             if os.name == "nt":
                 # A newly started background program may have no foreground
                 # permission. Only click if the OS hit test finds our field.
@@ -198,7 +198,10 @@ def exercise():
                 under = user.WindowFromPoint(ctypes.c_int64((y << 32) | x))
                 owner = ctypes.c_ulong()
                 user.GetWindowThreadProcessId(under, ctypes.byref(owner))
-                assert owner.value == os.getpid(), "test field is covered"
+                class_name = ctypes.create_unicode_buffer(128)
+                user.GetClassNameW(under, class_name, len(class_name))
+                assert owner.value == os.getpid(), ("test field is covered", class_name.value)
+            assert hit == field, (x, y, window.geometry(), window.focus_get(), hit, field.winfo_viewable())
             assert use_computer("--continue", "click", x, y)["session"] == task
             active()
             assert window.focus_get() == field

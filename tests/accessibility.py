@@ -138,6 +138,14 @@ if os.name == "nt":
         assert checked() == [False, False]
         u.ShowWindow(ptr(window), 4)
         assert u.SetWindowPos(ptr(window), ptr(-1), 0, 0, 0, 0, 0x13)  # topmost, no activation
+        if "--cover" in sys.argv[2:]:
+            # Both controls remain accessible, but a desktop hit test now
+            # finds this unrelated window instead of the right-aligned box.
+            blocker = create(0x08000080, "STATIC", "Cover", 0x80000000, 80, 120,
+                             400, 230, None, None, None, None)
+            assert blocker
+            u.ShowWindow(ptr(blocker), 4)
+            assert u.SetWindowPos(ptr(blocker), ptr(-1), 0, 0, 0, 0, 0x13)
         settle()
         return boxes
 
@@ -300,6 +308,9 @@ def run(env, palette):
             matched = [n for n in nodes(task["data"]) if n.get("name") == label and n.get("ref_id")]
             assert len(matched) == 1, task["data"]
             refs.append(matched[0]["ref_id"])
+            if os.name == "nt":
+                owner = Path(env["CYBERHAND_HOME"]) / "sessions" / (task["session"] + ".window")
+                assert owner.read_text().split() == [refs[-1].split(":")[0][1:], str(window)]
         # A reference belonging to the other snapshot namespace cannot land.
         call("--session", tasks[1]["session"], "check", refs[0], fail=True)
 

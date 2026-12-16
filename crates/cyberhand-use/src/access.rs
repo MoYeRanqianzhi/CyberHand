@@ -96,6 +96,8 @@ pub struct Client {
     program: PathBuf,
     session: String,
     target: Option<String>,
+    #[cfg(windows)]
+    owner_file: PathBuf,
 }
 
 // On Windows invoke the actual executable. Passing arbitrary field text to
@@ -154,7 +156,16 @@ fn program() -> Result<PathBuf> {
 }
 
 impl Client {
-    pub async fn new(session: &str, app: Option<&str>, window: Option<&str>) -> Result<Self> {
+    pub async fn new(
+        _home: &std::path::Path,
+        session: &str,
+        app: Option<&str>,
+        window: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(
+            crate::session::valid(session),
+            "invalid accessibility session ID"
+        );
         ensure!(
             app.is_none() || window.is_none(),
             "choose --app or --window-id"
@@ -185,6 +196,8 @@ impl Client {
             program,
             session: session.into(),
             target,
+            #[cfg(windows)]
+            owner_file: _home.join("sessions").join(format!("{session}.window")),
         })
     }
     async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value> {
@@ -231,7 +244,23 @@ impl Client {
         if let Some(target) = &self.target {
             args.push(target)
         }
-        self.call(&args, None).await
+        let data = self.call(&args, None).await?;
+        #[cfg(windows)]
+        if let (Some(snapshot), Some(window)) =
+            (data["snapshot_id"].as_str(), data["window"]["id"].as_str())
+            && let Some(hwnd) = window
+                .strip_prefix("w-")
+                .and_then(|s| s.parse::<isize>().ok())
+                .filter(|h| *h > 0)
+        {
+            // A ref may be used by another process. Keep only one owner per
+            // task, never the window title, UI tree or cached pixel bounds.
+            use std::io::Write;
+            let mut file = crate::session::private_file(&self.owner_file, false)?;
+            file.set_len(0)?;
+            write!(file, "{snapshot} {hwnd}")?;
+        }
+        Ok(data)
     }
     pub async fn windows(&self) -> Result<Value> {
         self.call(&["list-windows"], None).await
@@ -253,7 +282,27 @@ impl Client {
         if bounds["live"] == false {
             return None;
         }
-        cursor_point(&bounds["value"], role)
+        #[cfg(windows)]
+        let owner = if matches!(role, "checkbox" | "radiobutton") {
+            self.snapshot_owner(id)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let owner = None;
+        cursor_point(&bounds["value"], role, owner)
+    }
+    #[cfg(windows)]
+    fn snapshot_owner(&self, id: &str) -> Option<isize> {
+        use std::io::Read;
+        let mut text = String::new();
+        let file = crate::session::private_file(&self.owner_file, false).ok()?;
+        file.take(256).read_to_string(&mut text).ok()?;
+        let (snapshot, hwnd) = text.split_once(' ')?;
+        if id.strip_prefix('@')?.split_once(':')?.0 != snapshot {
+            return None;
+        }
+        hwnd.parse().ok().filter(|h| *h > 0)
     }
     pub async fn act(&self, action: &Action, ui: &mut Overlay) -> Result<Value> {
         let (op, id, label) = action.args()?;
@@ -298,7 +347,7 @@ fn headless_version(stdout: &[u8]) -> bool {
         (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) if (major,minor) >= (1,4))
 }
 
-fn cursor_point(v: &Value, role: &str) -> Option<Point> {
+fn cursor_point(v: &Value, role: &str, _owner: Option<isize>) -> Option<Point> {
     let (x, y, w, h) = (
         v["x"].as_f64()?,
         v["y"].as_f64()?,
@@ -316,7 +365,7 @@ fn cursor_point(v: &Value, role: &str) -> Option<Point> {
         return Some(center);
     }
     #[cfg(windows)]
-    let Some((extent, right)) = indicator_layout(center, [w, h], role) else {
+    let Some((extent, right)) = indicator_layout(center, [w, h], role, _owner) else {
         return Some(center);
     };
     #[cfg(target_os = "linux")]
@@ -329,12 +378,22 @@ fn cursor_point(v: &Value, role: &str) -> Option<Point> {
 }
 
 #[cfg(windows)]
-fn indicator_layout([x, y]: Point, [width, height]: [f64; 2], role: &str) -> Option<(f64, bool)> {
+fn indicator_layout(
+    [x, y]: Point,
+    [width, height]: [f64; 2],
+    role: &str,
+    owner: Option<isize>,
+) -> Option<(f64, bool)> {
     use std::ptr::{null, null_mut};
     use windows_sys::{
         Win32::{
-            Foundation::{POINT, RECT, SIZE},
-            UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
+            Foundation::{HWND, POINT, RECT, SIZE},
+            Graphics::Gdi::ScreenToClient,
+            UI::{
+                Controls::*,
+                HiDpi::{GetDpiForWindow, OpenThemeDataForDpi},
+                WindowsAndMessaging::*,
+            },
         },
         core::w,
     };
@@ -343,13 +402,29 @@ fn indicator_layout([x, y]: Point, [width, height]: [f64; 2], role: &str) -> Opt
     unsafe {
         // UIA bounds are physical. A DPI-virtualized caller can hit a different
         // child (or even a different window) at a scaled desktop position.
-        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let hwnd = WindowFromPoint(POINT { x, y });
+        let _physical = crate::desktop::windows::PhysicalPixels::enter().ok()?;
+        let hwnd = if let Some(owner) = owner {
+            // Walk the snapshot's window even if another app is in front.
+            // This is a read-only style lookup, independent of input delivery.
+            let mut parent = owner as HWND;
+            for _ in 0..32 {
+                let mut point = POINT { x, y };
+                if ScreenToClient(parent, &mut point) == 0 {
+                    break;
+                }
+                let child =
+                    ChildWindowFromPointEx(parent, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+                if child.is_null() || child == parent {
+                    break;
+                }
+                parent = child;
+            }
+            parent
+        } else {
+            WindowFromPoint(POINT { x, y })
+        };
         let mut rect = RECT::default();
         let measured = GetWindowRect(hwnd, &mut rect) != 0;
-        if !previous.is_null() {
-            SetThreadDpiAwarenessContext(previous);
-        }
         let dpi = GetDpiForWindow(hwnd).max(96);
         let mut class = [0; 32];
         let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
@@ -429,17 +504,17 @@ mod tests {
         // display. The right/bottom edges of a UIA or AT-SPI rect are exclusive.
         let wide = serde_json::json!({"x":-480,"y":5,"width":255,"height":21});
         for role in ["button", "switch", "textfield"] {
-            assert_eq!(cursor_point(&wide, role), Some([-353, 15]));
+            assert_eq!(cursor_point(&wide, role, None), Some([-353, 15]));
         }
         for role in ["checkbox", "radiobutton"] {
-            let [x, y] = cursor_point(&wide, role).unwrap();
+            let [x, y] = cursor_point(&wide, role, None).unwrap();
             assert!((-480..-459).contains(&x));
             assert_eq!(y, 15);
             let tiny = serde_json::json!({"x":-5,"y":8,"width":1,"height":1});
-            assert_eq!(cursor_point(&tiny, role), Some([-5, 8]));
+            assert_eq!(cursor_point(&tiny, role, None), Some([-5, 8]));
         }
         let empty = serde_json::json!({"x":1,"y":0,"width":0,"height":12});
-        assert_eq!(cursor_point(&empty, "checkbox"), None);
-        assert_eq!(cursor_point(&Value::Null, "button"), None);
+        assert_eq!(cursor_point(&empty, "checkbox", None), None);
+        assert_eq!(cursor_point(&Value::Null, "button", None), None);
     }
 }
