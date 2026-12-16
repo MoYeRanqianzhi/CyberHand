@@ -38,9 +38,61 @@ $shot | Select-Object session, path, width, height
 
 无障碍程序可以用 `CYBERHAND_AGENT_DESKTOP` 指定绝对路径，也可放入 PATH。Windows 支持与 CyberHand 同目录的 `agent-desktop.exe`，也会检查 npm 安装目录中的原生二进制。旧版 Windows 适配器会让部分控件自动获得焦点，CyberHand 会拒绝使用它。
 
+## 单次操作与常驻服务
+
+偶尔操作时直接运行 `cyberhand use screenshot`。没有后台时，当前进程完成动作后退出，不会自动启动服务。需要连续操作时，先在目标桌面启动后台。之后普通 `use` 命令会自动连接，返回的 `execution` 字段为 `once` 或 `daemon`。服务运行期间仍可用 `--once` 强制单次执行。两种方式共用任务记录和输入锁。
+
+```sh
+cyberhand use --once screenshot
+cyberhand use daemon start
+cyberhand use daemon status
+cyberhand use screenshot
+cyberhand use --continue wait 100
+cyberhand use daemon stop
+```
+
+重复启动会返回已有服务的 PID。停止服务会取消正在处理的动作，释放输入锁并断开所有长连接。只有找不到服务时，普通命令才会选择单次执行。服务忙、身份校验失败或响应丢失都会报错。已经发出的输入可能生效，重试前先观察桌面。
+
+### 高频调用
+
+频繁启动 CLI 仍有进程开销。外部 Agent 可以在启动后台后保留一个 `cyberhand use connect` 子进程，通过标准输入逐行写入 JSON 字符串数组，参数与 `use` 后面的动作参数一致。读完一行 JSON 结果再发送下一条。关闭标准输入会结束这个连接，后台仍在运行。
+
+```python
+import json
+import subprocess
+
+with subprocess.Popen(
+    ["cyberhand", "use", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    text=True, encoding="utf-8",
+) as client:
+    def action(*args):
+        print(json.dumps(args), file=client.stdin, flush=True)
+        line = client.stdout.readline()
+        if not line:
+            raise RuntimeError("CyberHand connection closed")
+        result = json.loads(line)
+        if result["status"] != "ok":
+            raise RuntimeError(result.get("error") or result.get("message") or result["status"])
+        return result
+
+    shot = action("screenshot")
+    print(shot["path"], shot["width"], shot["height"])
+    action("--session", shot["session"], "wait", "100")
+```
+
+连接只复用进程和通信通道。每行仍按自己的 `--session`、`--continue` 或客户端环境变量选择任务，默认新建。动作、截图交付和参数错误都有各自的返回行，调用方应检查每行的 `status`。不要在连接中发送 `daemon`、`connect`、`--once` 或模型命令。单行和包含会话信息的 IPC 请求各限 512 KiB。
+
+### 隔离与空闲行为
+
+后台只接受本机连接。Windows 使用禁止远程访问的命名管道，核对用户、登录会话、完整性级别和提权状态。Linux 使用抽象 Unix 套接字，双方核对 UID。请在同一个配置目录和桌面环境中启动与使用服务。更换无障碍程序路径或桌面环境后重新启动服务。光标配置会在每个动作开始时重新读取。
+
+同一用户、同一权限范围内的其他程序也能调用服务并操作桌面，任务 UUID 和调用方对话 ID 只用于选择任务。请在受信任的用户环境中运行。服务允许 32 个操作连接，另留两个短时连接用于查询和停止。空闲时不采集屏幕、不轮询指针。坐标动作结束时立即恢复系统指针，窗口和字体最多保留 2 秒供下次动作复用。
+
 ## 截图与读图
 
 外部 Agent 可将 `use screenshot` 返回的绝对路径 `path` 直接交给本机读图工具。`width` 和 `height` 是 JPEG 原图的像素尺寸。每次截图使用独立文件名，同一任务连续截图也不会覆盖上一张。
+
+常驻服务通过本机 IPC 返回二进制 JPEG。客户端按自己的临时目录、工作目录和输出参数保存或编码图片，服务不接收输出路径。
 
 | 调用 | 保存方式 |
 | --- | --- |
@@ -147,6 +199,8 @@ $tree.data
 
 坐标光标固定为黑色，跟随系统指针，结束时恢复原指针。无障碍光标按任务自动分色，有控件位置时才显示。普通按钮指向中心，复选框和单选按钮优先指向可见的方框或圆点。Windows 原生按钮会按布局识别右侧标记，Linux 按常见的左侧布局估算。使用 `--cursor-color '#BA4871'` 为该任务指定并记住颜色。
 
+无障碍操作结束后，光标会在目标旁短暂停留约 650 毫秒。同一任务的新操作会替换上一个标记。单次 CLI 用短时辅助进程完成这段显示，辅助进程自行退出。常驻和嵌入模式直接在进程内绘制。
+
 默认显示光标和名称。用 `--cursor-detail pointer|name|title|summary` 选择仅指针、名称、自动标题或实时动作摘要。标题由本地规则从目标中提取类别。输入文字时摘要只显示字符数。配置 `cursor.required` 为 `true` 时始终启用，并拒绝 `--no-cursor`。
 
 ## 数据边界与测试
@@ -154,15 +208,42 @@ $tree.data
 `exec` 会把任务文本和所选观察发送到配置的服务。屏幕和控件树都可能含敏感信息。任务日志保留用户指令、操作摘要和模型结果，不保存截图、控件树或 `text` 与 `set-value` 的输入内容。显式指定的截图文件由调用者管理。避免在任务描述和命令行中填写密钥。
 
 ```sh
-cargo test --locked
-cargo clippy --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked
+python tests/resident.py target/debug/cyberhand
 python tests/desktop.py target/debug/cyberhand
+python tests/desktop.py target/debug/cyberhand --daemon
 python tests/accessibility.py target/debug/cyberhand
+python tests/accessibility.py target/debug/cyberhand --daemon
+cargo test --locked -p cyberhand-use disconnect_cancels -- --ignored
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
+Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用 FFmpeg 和本地回环对端，无需在线模型或 API 密钥。
+
+## 性能实测
+
+用发布版在同一任务内各执行 24 次，跳过每组首个请求。下表为单次请求的端到端中位耗时，单位为毫秒。前两列每次新建 CLI 进程，长连接列复用 `use connect`。截图包含 JPEG 编码和临时文件写入。`wait 0` 只测调度和光标开销。鼠标移动在隔离的 X11 桌面上交替移动一个像素。
+
+| 平台和动作 | 单次进程 | 后台加新 CLI 进程 | 后台加长连接 |
+| --- | ---: | ---: | ---: |
+| Windows 2560×1600，禁用光标的 `wait 0` | 95.94 | 84.00 | 2.27 |
+| Windows，默认光标的 `wait 0` | 114.13 | 87.02 | 6.51 |
+| Windows，截图 | 164.46 | 152.33 | 76.93 |
+| Linux Xvfb 1280×800，禁用光标的 `wait 0` | 24.04 | 2.20 | 0.54 |
+| Linux，默认光标的 `wait 0` | 26.15 | 2.49 | 0.76 |
+| Linux，截图 | 38.83 | 15.33 | 13.08 |
+| Linux，鼠标移动 | 26.78 | 2.61 | 0.97 |
+
+额外切换 500 次指针、名称和中文摘要后，Windows 服务的句柄数保持在 184，Linux 服务的文件描述符数保持在 13。关闭长连接并等待 3 秒，再观察 10 秒，两端进程的 CPU 计时增量均为 0 毫秒，结束时驻留内存分别为 29.8 MiB 和 7.6 MiB。这些数值受系统计时精度、桌面内容、机器性能和分辨率影响，未测量实际功耗。
+
+可用以下命令在自己的机器上复测。Windows 资源采样需要 Python 的 `psutil`。仅在隔离桌面上加 `--move`，该参数会实际移动指针。
+
+```sh
+cargo build --release --locked
+python tests/benchmark.py target/release/cyberhand --samples 24 --stress 500 --idle 10
+```
 
 ## 许可
 

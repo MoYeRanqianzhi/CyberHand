@@ -2,13 +2,17 @@
 
 在 Windows 和 Linux X11 上执行单个桌面动作、获取截图、操作无障碍控件并显示带标签的光标。这个 Rust 库可直接嵌入应用，无需 CyberHand CLI 或模型服务。
 
+需要 Rust 1.95 或更高版本。将下面的 `path` 改为本机包目录。Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
+
 ```toml
 [dependencies]
 cyberhand-use = { path = "crates/cyberhand-use" }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-在启用了时间和 I/O 的 Tokio 运行时中使用。下面的示例用同一个控制器截取两张图，JPEG 只在内存中传递。
+## 进程内调用
+
+在启用了时间和 I/O 的 Tokio 运行时中使用。单次操作创建一个 `Computer` 即可。连续操作时在同一线程上复用它，可保留桌面连接及短期光标资源。下面的示例用同一个控制器截取两张图，JPEG 只在内存中传递。
 
 ```rust
 use cyberhand_use::{Action, Computer, Options, Request, config};
@@ -32,4 +36,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Action::Snapshot` 和 `Action::Accessibility` 使用本机的 `agent-desktop`。Windows 需要 1.4.0 及以上版本，Linux 需要用户会话总线和 AT-SPI。操作控件时传入创建引用的任务 ID。
 
+## 跨进程调用
+
+可以自行托管服务，或连接同一桌面上由 `cyberhand use daemon start` 启动的服务。自行托管时，让一个进程在运行时线程上执行下面的程序。`serve` 会一直运行到收到停止请求或发生错误。它使用线程本地任务，适合直接在 `main` 中等待。
+
+```rust
+use cyberhand_use::{config, ipc::Server};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = Server::bind(&config::home()?)?;
+    server.serve().await?;
+    Ok(())
+}
+```
+
+在另一个进程中建立一次连接并复用 `Client`。每次等待响应后再发下一个动作。只在要关闭整个服务时调用 `client.stop().await?`。正常结束客户端时，直接释放 `Client` 即可。
+
+```rust
+use cyberhand_use::{Action, Options, Request, config, ipc::Client};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = Client::connect(&config::home()?).await?
+        .ok_or("CyberHand service is not running")?;
+    if !client.can_execute() {
+        return Err("CyberHand service is at capacity".into());
+    }
+    let request = Request::new(Action::Screenshot, Options::default())?;
+    let frame = client.execute(request).await?.into_result()?;
+    println!("{} bytes", frame.jpeg.unwrap().len());
+    Ok(())
+}
+```
+
+`Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、协议不兼容或传输中断会返回错误。取消已发出的请求会关闭这条连接，服务检测到断连后会中断后续操作并释放输入锁。已经送出的动作无法撤销。若响应丢失，应先检查桌面状态。
+
+## 任务、光标与信任边界
+
 使用绝对路径指定本地状态目录。目录中的 `config.json` 可配置 `cursor.name`、`cursor.detail`、`cursor.enabled` 和 `cursor.required`。颜色、任务、光标标记都在该目录下。物理输入锁由同一用户的进程共享。控制器不持有空闲任务的锁，不在空闲时捕获屏幕。
+
+`Request::new` 在调用进程中解析会话选择、外部 Agent 对话 ID 和工作目录。默认创建新任务。设置 `Options.session` 可指定任务 UUID，设置 `Options.resume` 可按对话或目录恢复。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针固定为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
+
+Windows 命名管道和 Linux 抽象 Unix 套接字只服务本机同用户进程。拥有相同用户权限的其他程序也可能调用服务。只在受信任的桌面运行服务，保护好状态目录和无障碍适配器。IPC 不传递模型设置、程序路径或图片保存路径。截图以二进制 JPEG 返回，由接收方决定是否落盘。
+
+## 许可
+
+[MIT](LICENSE)
