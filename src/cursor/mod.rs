@@ -106,8 +106,11 @@ fn title(task: &str) -> &'static str {
     "桌面任务"
 }
 fn clean_name(s: &str) -> String {
-    let name:String=s.split_whitespace().collect::<Vec<_>>().join(" ").chars()
-        .filter(|c|!c.is_control()&&!matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(32).collect();
+    let name: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(32).collect();
     if name.is_empty() {
         "CyberHand".into()
     } else {
@@ -133,6 +136,7 @@ struct Pipe {
     output: BufReader<ChildStdout>,
 }
 pub struct Overlay {
+    pending: Option<Command>,
     pipe: Option<Pipe>,
     view: View,
     summarize: bool,
@@ -154,6 +158,7 @@ impl Overlay {
         // may have a live pointer in a different window.
         fs::write(home.join("sessions").join(format!("{id}.cursor")), &token)?;
         let mut ui = Self {
+            pending: None,
             pipe: None,
             view: View {
                 follow,
@@ -179,24 +184,28 @@ impl Overlay {
         }
         // The helper receives captions and colors, never raw prompts or typed
         // text. EOF restores native visibility even if the parent exits early.
-        let mut child = command
+        command
             .args(["_cursor", id, &token])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let input = child.stdin.take().unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        ui.pipe = Some(Pipe {
-            child,
-            input,
-            output,
-        });
+            .stderr(Stdio::null());
+        ui.pending = Some(command);
         ui.show(None, "准备操作", false)?;
         Ok(ui)
     }
     pub fn visible(&self) -> bool {
-        self.pipe.is_some()
+        self.pending.is_some() || self.pipe.is_some()
+    }
+    fn open_pipe(&mut self, mut command: Command) -> Result<()> {
+        let mut child = command.spawn()?;
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        self.pipe = Some(Pipe {
+            child,
+            input,
+            output,
+        });
+        Ok(())
     }
     pub fn show(&mut self, at: Option<Point>, summary: &str, pulse: bool) -> Result<()> {
         if self.summarize {
@@ -209,6 +218,13 @@ impl Overlay {
         self.send(false)
     }
     pub fn send(&mut self, hide: bool) -> Result<()> {
+        // Pure tree reads never draw. Launching an idle window for every
+        // snapshot would add process startup to the observation path.
+        if (self.view.follow || self.view.at.is_some())
+            && let Some(command) = self.pending.take()
+        {
+            self.open_pipe(command)?;
+        }
         let Some(p) = &mut self.pipe else {
             return Ok(());
         };
@@ -331,6 +347,23 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_observation_without_a_target_never_spawns_a_pointer() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::create_dir(home.path().join("sessions"))?;
+        let mut ui = Overlay::start(
+            home.path(),
+            &Uuid::new_v4().to_string(),
+            Input::Accessibility,
+            &Cursor::default(),
+            true,
+            PALETTE[0],
+            "inspect",
+        )?;
+        ui.show(None, "查看控件", false)?;
+        assert!(ui.visible() && ui.pipe.is_none());
+        Ok(())
+    }
     #[test]
     fn concurrent_colors_and_override() -> Result<()> {
         let home = tempfile::tempdir()?;
