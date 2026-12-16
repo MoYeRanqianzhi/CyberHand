@@ -179,7 +179,12 @@ async fn rtc(server: &TcpListener) -> Result<()> {
         .to_string(),
     )
     .await?;
-    let last = rx.recv().await.context("no completion receipt")?;
+    // The connection may go away immediately after finish. A missing final
+    // acknowledgement must be distinguishable from a negotiation timeout.
+    let last = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("timed out waiting for the completion receipt")?
+        .context("no completion receipt")?;
     ensure!(
         last["results"].as_array().unwrap().len() == 1 && last["results"][0]["command_id"] == "end",
         "action after finish"

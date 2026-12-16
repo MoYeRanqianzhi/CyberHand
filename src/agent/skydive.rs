@@ -198,14 +198,35 @@ async fn connect(
         }
         Box::pin(async {})
     }));
-    tokio::select! {
+    let finish = tokio::select! {
         biased;
         error=failure.recv()=>bail!("{}",error.unwrap_or("Skydive disconnected")),
         result=async {
             let remote=timeout(STARTUP,negotiate(turn,pc)).await.context("Skydive signaling timed out")??;
             events(turn,&mut rx,&dc,&track,&remote).await
         } => result
+    }?;
+    // send_text queues SCTP data. Closing the peer immediately can discard
+    // the completion receipt before the writer runs. No more frames or input
+    // are produced here. Register before checking, so a drain cannot be lost.
+    let drained = Arc::new(tokio::sync::Notify::new());
+    let signal = drained.clone();
+    dc.on_buffered_amount_low(Box::new(move || {
+        signal.notify_one();
+        Box::pin(async {})
+    }))
+    .await;
+    if dc.buffered_amount().await != 0 {
+        tokio::select! {
+            // The peer can close as soon as it receives the receipt, even
+            // before sending the final transport acknowledgement.
+            _ = failure.recv() => (),
+            result = timeout(Duration::from_secs(3), drained.notified()) => {
+                result.context("timed out flushing the Skydive completion receipt")?;
+            }
+        }
     }
+    Ok(finish)
 }
 
 pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
