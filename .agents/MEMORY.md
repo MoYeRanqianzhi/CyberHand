@@ -1,0 +1,1 @@
+- [Verifying visible cursor targets](memory/cursor-verification.md) -- Windows hides the overlay from captures and a checkbox can own an entire row.
