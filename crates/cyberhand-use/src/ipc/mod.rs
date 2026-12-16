@@ -25,6 +25,9 @@ pub const MAX_REQUEST: usize = 512 * 1024;
 const MAX_INFO: usize = 16 * 1024 * 1024;
 const MAX_JPEG: usize = 64 * 1024 * 1024;
 const MAX_CLIENTS: usize = 32;
+// Short-lived connections can still query or stop a service whose normal
+// slots are occupied by idle bridges. They cannot submit desktop actions.
+const CONTROL_SLOTS: usize = 2;
 const CONNECT: Duration = Duration::from_secs(3);
 const TRANSFER: Duration = Duration::from_secs(10);
 const ACTION: Duration = Duration::from_secs(120);
@@ -118,11 +121,13 @@ async fn receive_reply(stream: &mut (impl AsyncRead + Unpin)) -> Result<Response
 pub struct Client {
     pipe: Option<native::Pipe>,
     pid: u32,
+    control_only: bool,
 }
 
 impl Client {
-    /// Only an absent endpoint returns None. Permission errors, busy endpoints
-    /// and incompatible services must never start a second local operation.
+    /// Only an absent endpoint returns None. A full service still accepts
+    /// short-lived management clients. Check [Client::can_execute] before
+    /// waiting for interactive input on a newly established connection.
     pub async fn connect(home: &Path) -> Result<Option<Self>> {
         ensure!(
             home.is_absolute(),
@@ -135,6 +140,7 @@ impl Client {
             let mut client = Self {
                 pipe: Some(pipe),
                 pid: 0,
+                control_only: false,
             };
             let response = client.exchange(Call::Status).await?;
             ensure!(
@@ -145,6 +151,7 @@ impl Client {
                 .as_u64()
                 .context("missing desktop service pid")?
                 .try_into()?;
+            client.control_only = response.info["control_only"] == true;
             Ok(Some(client))
         })
         .await
@@ -153,6 +160,12 @@ impl Client {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Local eligibility, without a network probe. A cancelled exchange loses
+    /// its pipe, while rejection before sending leaves it available for reuse.
+    pub fn can_execute(&self) -> bool {
+        !self.control_only && self.pipe.is_some()
     }
 
     async fn exchange(&mut self, call: Call) -> Result<Response> {
@@ -175,9 +188,13 @@ impl Client {
     }
 
     pub async fn execute(&mut self, request: Request) -> Result<Response> {
-        self.exchange(Call::Use(Box::new(request)))
-            .await
-            .context("desktop response lost; inspect the desktop before retrying")
+        ensure!(!self.control_only, "desktop service is at capacity");
+        let result = self.exchange(Call::Use(Box::new(request))).await;
+        if self.pipe.is_none() {
+            result.context("desktop response lost; inspect the desktop before retrying")
+        } else {
+            result
+        }
     }
 
     pub async fn stop(mut self) -> Result<()> {
@@ -200,9 +217,19 @@ fn status(running: bool) -> Response {
 async fn serve_client(
     mut pipe: native::Connection,
     computer: Rc<Computer>,
+    control_only: bool,
 ) -> Result<Option<native::Connection>> {
     let mut call = timeout(CONNECT, receive_call(&mut pipe)).await??;
     ensure!(matches!(call, Call::Status), "expected a desktop handshake");
+    if control_only {
+        // Enforce the restriction here even for peers that ignore the
+        // handshake flag. A stalled management peer cannot hold a slot.
+        let mut response = status(true);
+        response.info["control_only"] = json!(true);
+        timeout(CONNECT, reply(&mut pipe, &response)).await??;
+        let next = timeout(CONNECT, receive_call(&mut pipe)).await??;
+        return Ok(matches!(next, Call::Stop).then_some(pipe));
+    }
     loop {
         let response = match call {
             Call::Status => status(true),
@@ -254,8 +281,9 @@ impl Server {
                         }
                         pipe = self.listener.accept() => {
                             let pipe = pipe?;
-                            if clients.len() < MAX_CLIENTS {
-                                clients.spawn_local(serve_client(pipe, self.computer.clone()));
+                            if clients.len() < MAX_CLIENTS + CONTROL_SLOTS {
+                                let control_only = clients.len() >= MAX_CLIENTS;
+                                clients.spawn_local(serve_client(pipe, self.computer.clone(), control_only));
                             }
                         }
                     }
@@ -359,6 +387,102 @@ mod tests {
             };
             assert!(service.execute(*request).await.into_result().is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an idle interactive desktop and the physical input lease"]
+    async fn disconnect_cancels_pending_input_and_releases_both_locks() -> Result<()> {
+        use crate::{desktop, session};
+        use std::fs;
+        use tokio::time::sleep;
+
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let server = Server::bind(path)?;
+        let clients = async {
+            let mut client = Client::connect(path).await?.unwrap();
+            let wait = |ms, session| {
+                Request::new(
+                    Action::Coordinate(desktop::Action::Wait { ms }),
+                    Options {
+                        no_cursor: true,
+                        session,
+                        ..Options::default()
+                    },
+                )
+            };
+            let mut first = wait(0, None)?;
+            // Keep the test independent of a parent agent's task selector.
+            first.options.session = None;
+            let first = client.execute(first).await?.into_result()?;
+            let id = first.info["session"].as_str().unwrap().to_owned();
+            let marker = path.join("sessions").join(format!("{id}.cursor"));
+            let log = marker.with_extension("jsonl");
+            let before = fs::read(&log)?;
+            let generation = fs::read(&marker)?;
+            // Poll the real client until the new generation proves that the
+            // service holds the task and physical leases, then drop the future.
+            tokio::select! {
+                reply = client.execute(wait(10_000, Some(id.clone()))?) => {
+                    anyhow::bail!("wait finished before disconnect: {}", reply?.info)
+                }
+                _ = async {
+                    while fs::read(&marker).unwrap() == generation {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            assert!(
+                !client.can_execute(),
+                "cancelled connection must be discarded"
+            );
+            timeout(Duration::from_secs(2), async {
+                while session::coordinate_lock().is_err() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("physical lease survived disconnect")?;
+            assert_eq!(fs::read(&log)?, before, "cancelled input was recorded");
+            let mut next = Client::connect(path).await?.unwrap();
+            let reply = next.execute(wait(0, Some(id))?).await?.into_result()?;
+            assert_eq!(reply.info["status"], "ok");
+            next.stop().await
+        };
+        timeout(Duration::from_secs(6), async {
+            tokio::try_join!(server.serve(), clients)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_service_still_accepts_status_and_stop() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let server = Server::bind(path)?;
+        let clients = async {
+            let mut idle = Vec::new();
+            for _ in 0..MAX_CLIENTS {
+                let client = Client::connect(path).await?.unwrap();
+                assert!(client.can_execute());
+                idle.push(client);
+            }
+            let mut extra = Client::connect(path).await?.unwrap();
+            assert!(!extra.can_execute());
+            let request = Request::new(Action::Screenshot, Options::default())?;
+            let error = extra.execute(request).await.err().unwrap();
+            assert!(error.to_string().contains("capacity"));
+            assert!(!path.join("sessions").exists());
+            Client::connect(path).await?.unwrap().stop().await?;
+            assert!(idle[0].exchange(Call::Status).await.is_err());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::try_join!(server.serve(), clients)
+        })
+        .await??;
         Ok(())
     }
 

@@ -106,6 +106,11 @@ impl Options {
             !(self.resume && self.session.is_some()),
             "--session and --continue are mutually exclusive"
         );
+        // Reject malformed selectors before competing for physical input.
+        // The store also checks IDs at the point where they become paths.
+        if let Some(id) = &self.session {
+            ensure!(session::valid(id), "invalid CyberHand session ID");
+        }
         ensure!(
             self.app.is_none() || self.window_id.is_none(),
             "choose --app or --window-id"

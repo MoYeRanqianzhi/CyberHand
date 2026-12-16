@@ -208,14 +208,19 @@ fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
                     .read_until(b'\n', &mut line)
                 {
                     Ok(0) => break,
-                    Ok(n) if n <= MAX_REQUEST => {
+                    Ok(n) => {
+                        // Discard the rest of an oversized line without growing
+                        // the buffer or interpreting a suffix as another action.
+                        if n > MAX_REQUEST
+                            && !line.ends_with(b"\n")
+                            && let Err(e) = reader.skip_until(b'\n')
+                        {
+                            let _ = tx.blocking_send(Err(e.into()));
+                            break;
+                        }
                         if tx.blocking_send(Ok(line)).is_err() {
                             break;
                         }
-                    }
-                    Ok(_) => {
-                        let _ = tx.blocking_send(Err(anyhow::anyhow!("input line too long")));
-                        break;
                     }
                     Err(e) => {
                         let _ = tx.blocking_send(Err(e.into()));
@@ -228,6 +233,7 @@ fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
 }
 
 fn parse_line(line: &[u8]) -> Result<(Request, Option<cyberhand_use::screenshot::Screenshot>)> {
+    ensure!(line.len() <= MAX_REQUEST, "input line too long");
     // An array is argv after "use". There is no interpolation, batching,
     // service management or access to model commands on this channel.
     let args: Vec<String> =
@@ -250,15 +256,19 @@ pub async fn connect(home: &Path) -> Result<()> {
     let mut client = Client::connect(home)
         .await?
         .context("start the desktop service with 'cyberhand use daemon start'")?;
+    ensure!(client.can_execute(), "desktop service is at capacity");
     let mut lines = input()?;
     while let Some(line) = lines.recv().await {
         let line = line?;
         let mut out = json!({"cursor":false});
         let result = match parse_line(&line) {
-            Ok((request, destination)) => {
-                let response = client.execute(request).await?;
-                deliver(response, destination, "daemon", &mut out)
-            }
+            Ok((request, destination)) => match client.execute(request).await {
+                Ok(response) => deliver(response, destination, "daemon", &mut out),
+                // A local serialization limit cannot have delivered an action.
+                // A transport error ends the bridge with no attempt at replay.
+                Err(e) if client.can_execute() => Err(e),
+                Err(e) => return Err(e),
+            },
             Err(e) => Err(e),
         };
         if let Err(e) = result {

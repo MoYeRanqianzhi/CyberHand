@@ -125,6 +125,12 @@ def exercise(binary):
                 for invalid in [("daemon", "stop"), ("connect",), ("exec", "text"),
                                 ("--once", "screenshot"), ("click", "-1", "0"), ()]:
                     assert send(*invalid)["status"] == "error", invalid
+                # The line limit and serialized request limit differ by the
+                # session and origin metadata. Neither error poisons the pipe.
+                limit = 512 * 1024
+                assert "line too long" in send("text", "a" * limit)["error"]
+                assert "request too large" in send("text", "b" * (limit - 32))["error"]
+                assert send("--session", sid, "wait", "0")["status"] == "ok"
                 # Settings remain user-owned and live for already connected clients.
                 cfg = root / "config.json"
                 cfg.write_text(json.dumps({"cursor": {"required": True}}))
