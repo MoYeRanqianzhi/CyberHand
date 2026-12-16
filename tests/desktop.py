@@ -61,6 +61,11 @@ class LocalModel(BaseHTTPRequestHandler):
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.counts.append(data.count(b"data:image/jpeg;base64,"))
+        scenario = self.server.scenario
+        request = json.loads(data)
+        if scenario != "resume":
+            self.stream(request)
+            return
         if len(self.server.counts) == 1:
             action = {"type": "screenshot"}
         elif len(self.server.counts) == 2:
@@ -74,6 +79,45 @@ class LocalModel(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(response).encode())
+
+    def stream(self, request):
+        """Do not finish the event stream until the first action has landed."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def send(delta, reason=None):
+            chunk = {"choices": [{"delta": delta, "finish_reason": reason}]}
+            self.wfile.write(("data: " + json.dumps(chunk) + "\r\n\r\n").encode())
+            self.wfile.flush()
+
+        mode = self.server.scenario
+        turn = len(self.server.counts)
+        assert ("tools" in request) == (mode == "on-demand")
+        if mode == "on-demand" and turn == 1:
+            send({"tool_calls": [{"index": 0, "id": "capture1", "type": "function",
+                                  "function": {"name": "screenshot", "arguments": "{"}}]})
+            send({"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}, "tool_calls")
+        elif turn == (2 if mode == "on-demand" else 1):
+            if mode == "on-demand":
+                assert request["messages"][-2]["tool_call_id"] == "capture1"
+            send({"content": '{"type":"wa'})
+            send({"content": 'it","ms":1}\n'})
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                if any('"role":"action"' in path.read_text(encoding="utf-8")
+                       for path in self.server.root.glob("*.jsonl") if path not in self.server.before):
+                    self.server.acted = True
+                    break
+                time.sleep(.01)
+            if mode == "broken":
+                send({"content": '{"type":"wait","ms":1}'})
+                return
+            send({"content": '{"type":"wait","ms":2}'}, "stop")
+        else:
+            assert "Already executed" in request["messages"][1]["content"]
+            send({"content": '{"type":"done","text":"ok"}'}, "stop")
+        self.wfile.write(b"data: [DONE]\r\n\r\n")
 
 
 def exercise():
@@ -207,13 +251,10 @@ def exercise():
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
             assert "CyberHand 42!" not in log and "jpeg_base64" not in log
             assert direct("screenshot")["session"] != task
-            if "--direct-only" in sys.argv:
-                print(json.dumps(dict(platform=sys.platform, text=field.get(),
-                                      cursor=shot["cursor_color"], interrupted=cancelled["status"],
-                                      lock_and_restore=True, received=sorted(set(events)))))
-                return
             with HTTPServer(("127.0.0.1", 0), LocalModel) as server:
+                server.scenario = "resume"
                 server.counts = []
+                server.root = Path(store) / "sessions"
                 model = dict(model="gpt-6.1-terra", supports_skydive=False,
                              image_url=f"http://127.0.0.1:{server.server_port}/chat/completions")
                 config = dict(default="test", models={"test": model})
@@ -229,13 +270,30 @@ def exercise():
                     final = call("run", "--session", task, "--vision", "single", "continue")
                     assert final["status"] == "done" and final["session"] == task, final
                     assert server.counts == [0, 1, 1], server.counts
+                    counts = {"resume": server.counts}
+                    for mode, expected in [("on-demand", [0, 1, 0]), ("single", [1, 1]),
+                                           ("continuous", [1, 1]), ("broken", [1])]:
+                        server.acted = False
+                        server.before = set(server.root.glob("*.jsonl"))
+                        server.scenario = mode
+                        server.counts = []
+                        broken = mode == "broken"
+                        r = call("run", "--vision", "single" if broken else mode, "inspect", fail=broken)
+                        assert server.acted, ("first action delayed until end of stream", mode)
+                        assert r["actions"] == (1 if broken else 2), r
+                        assert r["frames"] == sum(expected) and server.counts == expected, (r, server.counts)
+                        if broken:
+                            assert "without [DONE]" in r["error"], r
+                        else:
+                            assert r["status"] == "done", r
+                        counts[mode] = server.counts
                 finally:
                     server.shutdown()
                     thread.join()
             print(json.dumps(dict(platform=sys.platform, width=shot["width"],
                                   height=shot["height"], jpeg_bytes=len(data),
                                   text=field.get(), received=sorted(set(events)),
-                                  handoff=final["message"], images=server.counts)))
+                                  handoff=final["message"], images=counts)))
     except Exception:
         failures.append(traceback.format_exc())
     finally:

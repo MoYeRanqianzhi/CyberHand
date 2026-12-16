@@ -4,7 +4,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Parser};
 use cyberhand::{
     access,
-    config::{self, Config, Detail, Input},
+    agent::Request,
+    config::{self, Config, Detail, Input, Vision},
     cursor::{self, Overlay},
     desktop::{Desktop, Takeover},
     operator::{Backend, Operator},
@@ -17,7 +18,28 @@ use tokio::sync::Mutex;
 #[derive(Parser)]
 #[command(version, about)]
 enum Cli {
+    /// Delegate a task. Model capabilities come from the selected user profile.
+    Run {
+        #[command(flatten)]
+        options: Options,
+        #[arg(long)]
+        model: Option<String>,
+        /// Observation frequency for coordinate input (default continuous).
+        #[arg(long, value_enum)]
+        vision: Option<Vision>,
+        task: String,
+    },
     /// Execute one action, or inspect the current desktop or accessibility tree.
+    #[command(
+        after_help = "Coordinate actions (screen pixels, positive scroll right/down)
+  screenshot [new.jpg]   move X Y   click X Y [left|middle|right]   double X Y
+  drag X Y TO_X TO_Y     scroll DX DY   press CTRL+L   text TEXT   wait MS
+
+Accessibility actions (use --session with refs from the same snapshot)
+  list-windows   snapshot   click REF   set-value REF TEXT   toggle REF
+  check REF   uncheck REF   expand REF   collapse REF   scroll-to REF
+  scroll REF up|down|left|right AMOUNT"
+    )]
     Direct {
         #[command(flatten)]
         options: Options,
@@ -28,12 +50,15 @@ enum Cli {
 
 #[derive(Args)]
 struct Options {
+    /// Resume a CyberHand task UUID. Defaults to CYBERHAND_SESSION, then a new task.
     #[arg(long, conflicts_with = "resume")]
     session: Option<String>,
+    /// Resume the latest task for the calling agent, or this directory if unidentified.
     #[arg(long = "continue")]
     resume: bool,
     #[arg(long, value_enum, default_value = "coordinate")]
     input: Input,
+    /// Hide the agent cursor if allowed in the user configuration.
     #[arg(long)]
     no_cursor: bool,
     #[arg(long, value_enum)]
@@ -125,15 +150,24 @@ async fn direct(
 }
 
 async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
-    let Cli::Direct {
-        options: opts,
-        action,
-    } = &cli;
     let home = config::home()?;
     let mut cfg = Config::read(&home)?;
-    let visible = cfg.cursor.visible(opts.no_cursor)?;
+    let mut style = std::mem::take(&mut cfg.cursor);
+    let (opts, goal, request, action) = match &cli {
+        Cli::Direct { options, action } => (options, "", None, action.as_slice()),
+        Cli::Run {
+            options,
+            model,
+            vision,
+            task,
+        } => {
+            let req = Request::new(cfg.model(model.as_deref())?, options.input, *vision, task)?;
+            (options, task.as_str(), Some(req), &[][..])
+        }
+    };
+    let visible = style.visible(opts.no_cursor)?;
     if let Some(detail) = opts.cursor_detail {
-        cfg.cursor.detail = detail
+        style.detail = detail
     }
     let physical = opts.input == Input::Coordinate;
     ensure!(
@@ -194,10 +228,10 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         &home,
         &s.id,
         opts.input,
-        &cfg.cursor,
+        &style,
         visible,
         color,
-        s.goal(""),
+        s.goal(goal),
     )?;
     out["cursor"] = json!(visible);
     if visible {
@@ -209,7 +243,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     };
     // A screenshot never injects input. Human movement during a read-only
     // capture must not turn a file error into a successful handoff.
-    let watch = physical && action[0] != "screenshot";
+    let watch = physical && action.first().is_none_or(|op| op != "screenshot");
     let monitor = async {
         if watch {
             operator.desktop()?.monitor().await
@@ -221,7 +255,13 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         biased;
         _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("interrupted")),
         err=monitor=>err,
-        result=direct(&operator,&mut s,opts.input,action,out)=>result,
+        result=async {
+            if let Some(req) = request {
+                req.run(&operator,&mut s,out).await
+            } else {
+                direct(&operator,&mut s,opts.input,action,out).await
+            }
+        }=>result,
     };
     let takeover = result.as_ref().err().is_some_and(|e| e.is::<Takeover>());
     if takeover {
@@ -290,5 +330,8 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cyberhand", "direct", "--skydive", "click", "0", "0"]).is_err()
         );
+        for flag in ["--skydive", "--no-skydive", "--supports-skydive"] {
+            assert!(Cli::try_parse_from(["cyberhand", "run", flag, "test"]).is_err());
+        }
     }
 }

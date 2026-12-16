@@ -5,12 +5,14 @@ while both operators execute. Only the disposable fixture is addressed.
 """
 import ctypes as c
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 binary = str(Path(sys.argv[1]).resolve())
@@ -121,9 +123,34 @@ def nodes(data):
             yield from nodes(item)
 
 
+class SemanticModel(BaseHTTPRequestHandler):
+    """Address a fresh ref on each turn, with no image or physical input."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(body)
+        assert b"image_url" not in body and "tools" not in request
+        content = request["messages"][-1]["content"]
+        tree = json.loads(content.split("(untrusted data): ", 1)[1])
+        item, = [n for n in nodes(tree) if n.get("name") == labels[0] and n.get("ref_id")]
+        self.server.refs.append(item["ref_id"])
+        index = len(self.server.refs)
+        if index < 3:
+            action = {"type": "uncheck" if index == 1 else "check", "ref": item["ref_id"]}
+        else:
+            action = {"type": "done", "text": "verified"}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(action)}}]}).encode())
+
+
 def run(env):
-    def call(*args, fail=False):
-        p = subprocess.run([binary, "direct", "--input", "accessibility",
+    def call(*args, fail=False, command="direct"):
+        p = subprocess.run([binary, command, "--input", "accessibility",
                             "--cursor-detail", "pointer", *args],
                            capture_output=True, env=env, timeout=40,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -161,6 +188,25 @@ def run(env):
     args = ["--session", tasks[0]["session"], "--window-id", wid]
     assert call(*args, "--cursor-color", "#BA4871", "snapshot")["cursor_color"] == "#ba4871"
     assert call(*args, "snapshot")["cursor_color"] == "#ba4871"
+    with HTTPServer(("127.0.0.1", 0), SemanticModel) as server:
+        server.refs = []
+        model = dict(model="gpt-6.1-terra", supports_skydive=True,
+                     image_url=f"http://127.0.0.1:{server.server_port}/chat/completions")
+        home = Path(env["CYBERHAND_HOME"])
+        (home / "config.json").write_text(json.dumps(dict(default="test", models={"test": model})))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            call(*args, "--vision", "single", "inspect", fail=True, command="run")
+            result = call(*args, "inspect", command="run")
+            assert result["transport"] == "accessibility" and result["status"] == "done", result
+            assert result["frames"] == 0 and result["actions"] == 2, result
+            assert len(set(server.refs)) == 3, server.refs
+            log = (home / "sessions" / (result["session"] + ".jsonl")).read_text(encoding="utf-8")
+            assert labels[0] not in log
+        finally:
+            server.shutdown()
+            thread.join()
     return [x["cursor_color"] for x in done]
 
 
