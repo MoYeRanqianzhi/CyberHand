@@ -155,17 +155,26 @@ impl Renderer {
             13. + self.width(&v.title)
         };
         let w = (nw + tw).max(self.width(&v.summary)).ceil() + 16.;
-        let h = if v.summary.is_empty() { 20. } else { 35. };
+        // A semantic pointer often marks one of several tightly stacked rows.
+        // Tuck a single caption beside the arrow, in the gap below the text.
+        // A second line needs the full badge and its original vertical offset.
+        let (dx, dy, h, baseline) = if !v.summary.is_empty() {
+            (17., 17., 35., 14.)
+        } else if v.follow {
+            (17., 17., 20., 14.)
+        } else {
+            (19., 6., 17., 12.)
+        };
         let label = !name.is_empty() && self.font.is_some();
-        let x = if at[0] as f32 + (w + 22.) * s > screen[0] as f32 {
+        let x = if at[0] as f32 + (w + dx + 5.) * s > screen[0] as f32 {
             -w - 6.
         } else {
-            17.
+            dx
         };
-        let y = if at[1] as f32 + (h + 22.) * s > screen[1] as f32 {
+        let y = if at[1] as f32 + (h + dy + 5.) * s > screen[1] as f32 {
             -h - 6.
         } else {
-            17.
+            dy
         };
         let (ox, oy, right, bottom) = if label {
             (
@@ -200,16 +209,16 @@ impl Renderer {
             }
             rounded(&mut pix, [x, y, w, h], 8., rgb(v.color, 255), tr);
             let fg = ink(v.color);
-            self.text(&mut pix, &name, ox + x + 8., oy + y + 14., fg);
+            self.text(&mut pix, &name, ox + x + 8., oy + y + baseline, fg);
             if !v.title.is_empty() {
                 rounded(
                     &mut pix,
-                    [x + nw + 14., y + 6., 0.9, 9.],
+                    [x + nw + 14., y + baseline - 8., 0.9, 9.],
                     0.3,
                     rgb(fg, 100),
                     tr,
                 );
-                self.text(&mut pix, &v.title, ox + x + nw + 21., oy + y + 14., fg);
+                self.text(&mut pix, &v.title, ox + x + nw + 21., oy + y + baseline, fg);
             }
             self.text(&mut pix, &v.summary, ox + x + 8., oy + y + 28., fg);
         }
@@ -259,6 +268,30 @@ pub fn bgra(pix: &Pixmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_line_badge_fits_between_neighboring_labels() -> Result<()> {
+        let view = View {
+            name: "CyberHand".into(),
+            color: 0x2563eb,
+            ..Default::default()
+        };
+        for scale in [1., 1.5, 2.] {
+            let renderer = Renderer::new(scale, &view);
+            let (pix, [left, top]) = renderer.render(&view, [100, 100], [1280, 800])?;
+            // In a compact list with 29-pixel row spacing, labels occupy
+            // roughly five pixels above and below each row's center. Keep
+            // the solid badge out of both lines, allowing a faint shadow.
+            for (i, p) in pix.pixels().iter().enumerate() {
+                let x = left + (i % pix.width() as usize) as i32;
+                let y = top + (i / pix.width() as usize) as i32;
+                if (x - 100) as f32 > 19. * scale && p.alpha() >= 128 {
+                    assert!((5.0..24.0).contains(&((y - 100) as f32 / scale)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn hotspot_and_palette() -> Result<()> {
         for color in [0, 0x2563eb, 0xc2410c, 0xffffff] {
