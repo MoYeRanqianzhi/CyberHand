@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A session-aware computer use CLI for Windows and X11"
+license = "MIT"
 
 [dependencies]
 ab_glyph = "0.2"
