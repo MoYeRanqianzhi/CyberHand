@@ -191,7 +191,7 @@ impl Computer {
         let color = if physical || !visible && requested.is_none() {
             0
         } else {
-            cursor::assign(&self.home, &session.id, requested)?
+            cursor::assign(&self.home, &session.id, requested).await?
         };
         let mut ui = Overlay::new(
             &self.home,

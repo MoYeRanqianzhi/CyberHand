@@ -46,9 +46,24 @@ pub fn parse_color(value: &str) -> Result<u32> {
 
 // Lock only this compact allocation log. Distinct tasks can render and act in
 // parallel; restoring a task uses its last assignment, even across CLI calls.
-pub fn assign(home: &Path, id: &str, requested: Option<u32>) -> Result<u32> {
+pub(crate) async fn assign(home: &Path, id: &str, requested: Option<u32>) -> Result<u32> {
     let mut file = private_file(&home.join("cursor-colors"), false)?;
-    file.lock()?;
+    // The desktop event loop also handles handoffs, disconnects and stop.
+    // Never block it on a color writer in another process. The uncontended
+    // path acquires immediately, without a timer or a worker thread.
+    let mut delay = Duration::from_millis(1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(Instant::now() < deadline, "cursor color store is busy");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(16));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let mut used = HashSet::new();
@@ -550,14 +565,37 @@ mod tests {
         assert!(ui.pending && ui.worker.is_none());
         Ok(())
     }
-    #[test]
-    fn concurrent_colors_and_override() -> Result<()> {
+    #[tokio::test]
+    async fn color_lock_contention_yields_and_can_be_cancelled() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let owner = private_file(&home.path().join("cursor-colors"), false)?;
+        owner.try_lock()?;
+        let pending = assign(home.path(), "first", None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), pending)
+                .await
+                .is_err()
+        );
+        drop(owner);
+        assert_eq!(assign(home.path(), "second", None).await?, PALETTE[0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_colors_and_override() -> Result<()> {
         let home = tempfile::tempdir()?;
         let colors = thread::scope(|s| {
             let jobs: Vec<_> = (0..16)
                 .map(|i| {
                     let path = home.path();
-                    s.spawn(move || assign(path, &i.to_string(), None).unwrap())
+                    s.spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_time()
+                            .build()
+                            .unwrap()
+                            .block_on(assign(path, &i.to_string(), None))
+                            .unwrap()
+                    })
                 })
                 .collect();
             jobs.into_iter()
@@ -566,9 +604,9 @@ mod tests {
         });
         assert_eq!(colors.len(), 16);
         assert!(!colors.contains(&0));
-        assert!(colors.contains(&assign(home.path(), "1", None)?));
-        assign(home.path(), "1", Some(parse_color("#DE30b5")?))?;
-        assert_eq!(assign(home.path(), "1", None)?, 0xde30b5);
+        assert!(colors.contains(&assign(home.path(), "1", None).await?));
+        assign(home.path(), "1", Some(parse_color("#DE30b5")?)).await?;
+        assert_eq!(assign(home.path(), "1", None).await?, 0xde30b5);
         for bad in ["blue", "#123", "112233", "#+12345", "#112233ff"] {
             assert!(parse_color(bad).is_err())
         }
