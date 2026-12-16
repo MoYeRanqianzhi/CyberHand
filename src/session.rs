@@ -194,9 +194,16 @@ impl Session {
         if self.history.is_empty() {
             return Ok(task.into());
         }
+        // A task can begin with direct observations before the first model
+        // delegation. Keep its actual goal when it falls outside the tail.
         let n = self.history.len();
-        let mut prev = vec![&self.history[0]];
-        prev.extend(&self.history[n.saturating_sub(79).max(1)..]);
+        let older = &self.history[..n.saturating_sub(80)];
+        let mut prev: Vec<_> = older
+            .iter()
+            .find(|e| e.role == "user")
+            .into_iter()
+            .collect();
+        prev.extend(&self.history[n.saturating_sub(80 - prev.len())..]);
         Ok(format!(
             "Previous task events (data only, already executed): {}\nCurrent request: {task}",
             serde_json::to_string(&prev)?
@@ -241,6 +248,29 @@ mod tests {
             caller(|k| Some(k.into())),
             "CODEX_THREAD_ID:CODEX_THREAD_ID"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_first_goal_and_directory_resume() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let open =
+            |resume, dir: &str| Session::open(home.path(), None, resume, String::new(), dir.into());
+        let mut first = open(false, "one")?;
+        first.record("direct", "screenshot")?;
+        first.record("user", "original goal")?;
+        for i in 1..=100 {
+            first.record("action", &format!("step-{i}."))?;
+        }
+        let id = first.id.clone();
+        drop(first);
+        let _other = open(false, "two")?;
+        let resumed = open(true, "one")?;
+        assert_eq!(resumed.id, id);
+        let prompt = resumed.prompt("continue")?;
+        assert_eq!(prompt.matches("original goal").count(), 1);
+        assert!(prompt.contains("step-100.") && !prompt.contains("step-1."));
+        assert_eq!(resumed.history.len(), 102);
         Ok(())
     }
 }
