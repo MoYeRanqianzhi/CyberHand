@@ -60,7 +60,7 @@ func Run(ctx context.Context, d desktop.Device, s *session.Session, m config.Mod
 	case config.Skydive:
 		err = t.skydive(ctx)
 	default:
-		return errors.New("image transport not installed")
+		err = t.images(ctx)
 	}
 	if err != nil {
 		return err

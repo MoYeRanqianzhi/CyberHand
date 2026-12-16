@@ -5,6 +5,7 @@ The window checks delivered events, independent of CLI exit status.
 """
 import base64
 import ctypes
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,29 @@ for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>",
     window.bind(sequence, lambda event, name=sequence: events.append(name))
 failures = []
 
+class LocalModel(BaseHTTPRequestHandler):
+    """Observe real JPEG requests and drive a handoff without a cloud model."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.counts.append(data.count(b"data:image/jpeg;base64,"))
+        if len(self.server.counts) == 1:
+            action = {"type": "screenshot"}
+        elif len(self.server.counts) == 2:
+            action = {"type": "handoff", "text": "Please verify the test entry"}
+        elif b"Please verify the test entry" in data and b"direct" in data:
+            action = {"type": "done", "text": "resumed"}
+        else:
+            action = {"type": "handoff", "text": "missing history"}
+        response = {"choices": [{"message": {"content": json.dumps(action)}}]}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(response).encode())
+
 
 def exercise():
     try:
@@ -40,13 +64,16 @@ def exercise():
             env = dict(os.environ, CYBERHAND_HOME=store)
             env.pop("CYBERHAND_SESSION", None)
 
-            def direct(*args, fail=False):
-                p = subprocess.run([binary, "direct", *map(str, args)], env=env,
+            def call(*args, fail=False):
+                p = subprocess.run([binary, *map(str, args)], env=env,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                    capture_output=True, timeout=12)
                 result = json.loads(p.stdout)
                 assert (p.returncode != 0) == fail, (args, result, p.stderr)
                 return result
+
+            def direct(*args, fail=False):
+                return call("direct", *args, fail=fail)
 
             def active():
                 # Never type if another window has taken focus.
@@ -109,9 +136,30 @@ def exercise():
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
             assert "CyberHand 42!" not in log and "jpeg_base64" not in log
             assert direct("screenshot")["session"] != task
+            with HTTPServer(("127.0.0.1", 0), LocalModel) as server:
+                server.counts = []
+                model = dict(model="gpt-6.1-terra", supports_skydive=False,
+                             image_url=f"http://127.0.0.1:{server.server_port}/chat/completions")
+                config = dict(default="test", models={"test": model})
+                (Path(store) / "config.json").write_text(json.dumps(config))
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    call("run", "--skydive", "test", fail=True)
+                    result = call("run", "--vision", "on-demand", "inspect")
+                    assert result["status"] == "handoff", result
+                    task = result["session"]
+                    assert direct("--continue", "screenshot")["session"] == task
+                    final = call("run", "--session", task, "--vision", "single", "continue")
+                    assert final["status"] == "done" and final["session"] == task, final
+                    assert server.counts == [0, 1, 1], server.counts
+                finally:
+                    server.shutdown()
+                    thread.join()
             print(json.dumps(dict(platform=sys.platform, width=shot["width"],
                                   height=shot["height"], jpeg_bytes=len(data),
-                                  text=field.get(), received=sorted(set(events)))))
+                                  text=field.get(), received=sorted(set(events)),
+                                  handoff=final["message"], images=server.counts)))
     except Exception:
         failures.append(traceback.format_exc())
     finally:

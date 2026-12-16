@@ -3,6 +3,7 @@ module cyberhand
 go 1.26.0
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/gofrs/flock v0.13.2
 	github.com/google/uuid v1.6.0
 	github.com/jezek/xgb v1.3.1
