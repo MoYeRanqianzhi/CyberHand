@@ -135,7 +135,7 @@ python tests/accessibility.py target/debug/cyberhand
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，实际移动鼠标和键盘。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 需要 Pillow 11.2.1 或更高版本，Linux 需要 GTK 3 和 AT-SPI 会话。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
+后三项需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，实际移动鼠标和键盘。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，Linux 需要 GTK 3 和 AT-SPI 会话。传输测试使用 FFmpeg 和本地回环对端，不需要在线模型或 API 密钥。
 
 ## 许可
 

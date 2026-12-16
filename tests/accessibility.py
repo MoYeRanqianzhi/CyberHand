@@ -2,7 +2,7 @@
 
 Compare cursor positions with the pixels that change when the boxes are
 checked. The full accessibility rectangle also contains text and blank space.
-Only the disposable fixture is addressed. Windows needs Pillow 11.2.1+.
+Only the disposable fixture is addressed.
 """
 import ctypes as c
 from concurrent.futures import ThreadPoolExecutor
@@ -28,9 +28,16 @@ def bind(lib, name, result, *params):
     return f
 
 
+def settle():
+    # Pump toolkit messages until the disposable window has been mapped.
+    for _ in range(120):
+        pump()
+        time.sleep(.005)
+
+
 if os.name == "nt":
     import ctypes.wintypes as w
-    from PIL import ImageChops, ImageGrab
+    import struct
     u = c.windll.user32
     u.SetProcessDpiAwarenessContext(ptr(-4))
     create = bind(u, "CreateWindowExW", ptr, w.DWORD, w.LPCWSTR, w.LPCWSTR,
@@ -42,8 +49,6 @@ if os.name == "nt":
     controls = [create(0, "BUTTON", label, 0x50010003 | (0x20 if i else 0), 25, 25+60*i, 255, 46,
                        window, i+1, None, None) for i, label in enumerate(labels)]
     assert all(controls)
-    u.ShowWindow(ptr(window), 4)
-    assert u.SetWindowPos(ptr(window), ptr(-1), 0, 0, 0, 0, 0x13)  # topmost, no activation
     msg = w.MSG()
 
     def pump():
@@ -64,7 +69,7 @@ if os.name == "nt":
         assert u.GetWindowRect(ptr(hwnd), c.byref(bounds))
         return bounds.left, bounds.top, bounds.right, bounds.bottom
 
-    def locations(_palette=()):
+    def locations(_palette):
         # Measure the visible native windows, not positions claimed in JSON.
         # The arrow tip lies eight scaled pixels inside its transparent margin.
         points = set()
@@ -77,21 +82,62 @@ if os.name == "nt":
                     points.add((bounds.left + offset, bounds.top + offset))
         return points
 
-    def capture():
-        # Read just the native button surfaces. The production overlay is
-        # excluded from Windows captures, so measure its HWND separately.
-        return [ImageGrab.grab(window=hwnd) for hwnd in controls]
+    gdi = c.windll.gdi32
+    memory_dc = bind(gdi, "CreateCompatibleDC", ptr, ptr)
+    dib = bind(gdi, "CreateDIBSection", ptr, ptr, string, w.UINT, ptr, ptr, w.DWORD)
+    select = bind(gdi, "SelectObject", ptr, ptr, ptr)
 
-    def verify_tips(before, drawn):
+    def button_pixels(hwnd):
+        # Ask the real control to paint its client area into a top-down
+        # 32-bit bitmap. Screen crops can include a window transition or
+        # another application. The cursor is measured independently.
+        l, t, r, b = rect(hwnd)
+        info = struct.pack("<IiiHH24x", 40, r-l, t-b, 1, 32)
+        data = ptr()
+        dc = memory_dc(None)
+        assert dc
+        try:
+            bmp = dib(dc, info, 0, c.byref(data), None, 0)
+            assert bmp and data
+            previous = select(dc, bmp)
+            try:
+                assert previous
+                # WM_PRINTCLIENT asks the child itself to erase the background
+                # and draw the client area, without capturing a top-level frame.
+                u.SendMessageW(ptr(hwnd), 0x318, ptr(dc), 0x0C)
+                assert gdi.GdiFlush()
+                return c.string_at(data, (r-l)*(b-t)*4)
+            finally:
+                select(dc, previous)
+                gdi.DeleteObject(ptr(bmp))
+        finally:
+            gdi.DeleteDC(ptr(dc))
+
+    def reference():
+        # Calibrate while hidden so both paints have identical focus, hover
+        # and animation state. UIA can also redraw a focus cue around the
+        # text, which would make a later screenshot diff include the label.
         boxes = []
-        for hwnd, off, on in zip(controls, before, capture()):
+        for hwnd in controls:
             x, y, right, bottom = rect(hwnd)
-            assert off.size == on.size == (right - x, bottom - y)
-            diff = ImageChops.difference(off, on).point(lambda v: 255 if v > 48 else 0)
-            assert diff.getbbox(), "checkbox did not repaint"
-            l, t, r, b = diff.getbbox()
-            assert r - l <= bottom - y, "changes extend beyond the indicator"
-            boxes.append((x+l, y+t, x+r, y+b))
+            off = button_pixels(hwnd)
+            u.SendMessageW(ptr(hwnd), 0xF1, 1, 0)  # BM_SETCHECK
+            on = button_pixels(hwnd)
+            u.SendMessageW(ptr(hwnd), 0xF1, 0, 0)
+            # Only compare BGR. The fourth byte of a BI_RGB bitmap is unused.
+            changed = [divmod(i//4, right-x) for i, (a, b) in enumerate(zip(off, on))
+                       if i % 4 != 3 and abs(a-b) > 48]
+            assert changed, "checkbox did not repaint"
+            ys, xs = zip(*changed)
+            assert max(xs)-min(xs) < bottom-y, (min(xs), max(xs), min(ys), max(ys))
+            boxes.append((x+min(xs), y+min(ys), x+max(xs)+1, y+max(ys)+1))
+        assert checked() == [False, False]
+        u.ShowWindow(ptr(window), 4)
+        assert u.SetWindowPos(ptr(window), ptr(-1), 0, 0, 0, 0, 0x13)  # topmost, no activation
+        settle()
+        return boxes
+
+    def verify_tips(boxes, drawn):
         print("visible indicators", boxes, "overlay tips", drawn, flush=True)
         assert len(drawn) == len(boxes)
         for l, t, r, b in boxes:
@@ -134,8 +180,8 @@ else:
     def checked():
         return [bool(toggle(item)) for item in controls]
 
-    # Read the composed X11 pixels in the fixture only. GDK's RGB pixbuf
-    # exposes its row stride, which need not equal three times the width.
+    # Read the composed X11 pixels in the fixture only. The 400-pixel width
+    # gives an aligned RGB row without padding.
     root = bind(gtk, "gdk_get_default_root_window", ptr)()
     surface = bind(gtk, "gtk_widget_get_window", ptr, ptr)(window)
     origin = bind(gtk, "gdk_window_get_origin", integer, ptr, ptr, ptr)
@@ -156,6 +202,10 @@ else:
             return c.string_at(pixels(buf), size)
         finally:
             unref(buf)
+
+    def reference():
+        settle()
+        return capture()
 
     def locations(palette):
         # The first pair of opaque colored pixels lies just inside the arrow,
@@ -278,11 +328,8 @@ def run(env, palette):
 
 
 if __name__ == "__main__":
-    for _ in range(120):
-        pump()
-        time.sleep(.005)
+    before = reference()
     initial = state()
-    before = capture()
     drawn = set()
     palette = []
     samples = {initial}
