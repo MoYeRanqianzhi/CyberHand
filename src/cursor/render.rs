@@ -1,0 +1,357 @@
+//! Both native windows consume the same small premultiplied bitmap. The tip
+//! stays on a physical pixel even when the label switches sides at an edge.
+use super::View;
+use crate::desktop::Point;
+use ab_glyph::{Font, FontVec, ScaleFont, point};
+use anyhow::{Context, Result};
+use std::fs;
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
+
+pub struct Renderer {
+    scale: f32,
+    font: Option<FontVec>,
+}
+
+fn font(chinese: bool) -> Option<FontVec> {
+    #[cfg(windows)]
+    let fonts = {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        [
+            (format!("{root}/Fonts/msyh.ttc"), 0),
+            (format!("{root}/Fonts/segoeui.ttf"), 0),
+        ]
+    };
+    #[cfg(target_os = "linux")]
+    let fonts = [
+        (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
+            2,
+        ),
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
+            0,
+        ),
+    ];
+    // Short name-only invocations avoid loading a large CJK collection.
+    let start = usize::from(!chinese);
+    fonts
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(fonts.len())
+        .find_map(|(path, index)| {
+            FontVec::try_from_vec_and_index(fs::read(path).ok()?, *index).ok()
+        })
+}
+
+fn rgb(n: u32, a: u8) -> Color {
+    Color::from_rgba8((n >> 16) as u8, (n >> 8) as u8, n as u8, a)
+}
+fn ink(fill: u32) -> u32 {
+    let linear = |n: u32| {
+        let x = (n & 255) as f32 / 255.;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    if linear(fill >> 16) * 0.2126 + linear(fill >> 8) * 0.7152 + linear(fill) * 0.0722 > 0.179 {
+        0x08090a
+    } else {
+        0xffffff
+    }
+}
+fn shape(pix: &mut Pixmap, builder: PathBuilder, color: Color, transform: Transform) {
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    pix.fill_path(
+        &builder.finish().unwrap(),
+        &paint,
+        FillRule::Winding,
+        transform,
+        None,
+    );
+}
+
+fn rounded(pix: &mut Pixmap, [x, y, w, h]: [f32; 4], r: f32, color: Color, tr: Transform) {
+    let mut b = PathBuilder::new();
+    b.move_to(x + r, y);
+    b.line_to(x + w - r, y);
+    b.quad_to(x + w, y, x + w, y + r);
+    b.line_to(x + w, y + h - r);
+    b.quad_to(x + w, y + h, x + w - r, y + h);
+    b.line_to(x + r, y + h);
+    b.quad_to(x, y + h, x, y + h - r);
+    b.line_to(x, y + r);
+    b.quad_to(x, y, x + r, y);
+    b.close();
+    shape(pix, b, color, tr);
+}
+
+impl Renderer {
+    pub fn new(scale: f32, v: &View) -> Self {
+        let chinese = !v.name.is_ascii() || !v.title.is_empty() || !v.summary.is_empty();
+        Self {
+            scale,
+            font: if v.name.is_empty() {
+                None
+            } else {
+                font(chinese)
+            },
+        }
+    }
+    // Use the same scale for measurement and rasterization. ab_glyph's
+    // pixel height includes ascent and descent, unlike the CSS em size.
+    fn width(&self, s: &str) -> f32 {
+        let Some(font) = &self.font else { return 0.0 };
+        let f = font.as_scaled(14. * self.scale);
+        s.chars().map(|c| f.h_advance(f.glyph_id(c))).sum::<f32>() / self.scale
+    }
+    fn text(&self, pix: &mut Pixmap, s: &str, x: f32, y: f32, color: u32) {
+        let Some(font) = &self.font else { return };
+        let f = font.as_scaled(14. * self.scale);
+        let mut pos = point((x * self.scale).round(), (y * self.scale).round());
+        let (w, h) = (pix.width() as i32, pix.height() as i32);
+        for c in s.chars() {
+            let id = f.glyph_id(c);
+            if let Some(g) = font.outline_glyph(id.with_scale_and_position(f.scale(), pos)) {
+                let start = g.px_bounds().min;
+                g.draw(|dx, dy, alpha| {
+                    let (i, j) = (start.x as i32 + dx as i32, start.y as i32 + dy as i32);
+                    if i < 0 || j < 0 || i >= w || j >= h {
+                        return;
+                    }
+                    let p = &mut pix.pixels_mut()[(j * w + i) as usize];
+                    let blend = |c: u8, v: u32| {
+                        (c as f32 * (1. - alpha) + (v & 255) as f32 * alpha).round() as u8
+                    };
+                    *p = PremultipliedColorU8::from_rgba(
+                        blend(p.red(), color >> 16),
+                        blend(p.green(), color >> 8),
+                        blend(p.blue(), color),
+                        255,
+                    )
+                    .unwrap();
+                });
+            }
+            pos.x += f.h_advance(id);
+        }
+    }
+
+    pub fn render(&self, v: &View, at: Point, screen: Point) -> Result<(Pixmap, Point)> {
+        let s = self.scale;
+        let mut name = v.name.clone();
+        if self.width(&name) > 105. {
+            while !name.is_empty() && self.width(&name) > 94. {
+                name.pop();
+            }
+            name.push('…');
+        }
+        let nw = self.width(&name);
+        let tw = if v.title.is_empty() {
+            0.
+        } else {
+            13. + self.width(&v.title)
+        };
+        let w = (nw + tw).max(self.width(&v.summary)).ceil() + 16.;
+        let h = if v.summary.is_empty() { 20. } else { 35. };
+        let label = !name.is_empty() && self.font.is_some();
+        let x = if at[0] as f32 + (w + 22.) * s > screen[0] as f32 {
+            -w - 6.
+        } else {
+            17.
+        };
+        let y = if at[1] as f32 + (h + 22.) * s > screen[1] as f32 {
+            -h - 6.
+        } else {
+            17.
+        };
+        let (ox, oy, right, bottom) = if label {
+            (
+                (4. - x).max(8.),
+                (4. - y).max(8.),
+                (x + w + 4.).max(25.),
+                (y + h + 5.).max(25.),
+            )
+        } else {
+            (8., 8., 25., 25.)
+        };
+        let origin = [
+            at[0] - (s * ox).round() as i32,
+            at[1] - (s * oy).round() as i32,
+        ];
+        let mut pix = Pixmap::new(
+            ((ox + right) * s).ceil() as u32,
+            ((oy + bottom) * s).ceil() as u32,
+        )
+        .context("invalid cursor size")?;
+        let tr = Transform::from_row(s, 0., 0., s, (ox * s).round(), (oy * s).round());
+        if label {
+            for i in 1..=3 {
+                let a = i as f32;
+                rounded(
+                    &mut pix,
+                    [x - a, y - a + 1., w + 2. * a, h + 2. * a],
+                    8. + a,
+                    rgb(0, 14),
+                    tr,
+                );
+            }
+            rounded(&mut pix, [x, y, w, h], 8., rgb(v.color, 255), tr);
+            let fg = ink(v.color);
+            self.text(&mut pix, &name, ox + x + 8., oy + y + 14., fg);
+            if !v.title.is_empty() {
+                rounded(
+                    &mut pix,
+                    [x + nw + 14., y + 6., 0.9, 9.],
+                    0.3,
+                    rgb(fg, 100),
+                    tr,
+                );
+                self.text(&mut pix, &v.title, ox + x + nw + 21., oy + y + 14., fg);
+            }
+            self.text(&mut pix, &v.summary, ox + x + 8., oy + y + 28., fg);
+        }
+        // The glow is the only click feedback; the black system pointer and
+        // each accessibility cursor retain their identity during a press.
+        let glow = if v.follow { 0x388aff } else { v.color };
+        for radius in 8..=14 {
+            let mut b = PathBuilder::new();
+            b.push_circle(6., 6., radius as f32);
+            shape(&mut pix, b, rgb(glow, if v.pulse { 17 } else { 6 }), tr);
+        }
+        for (scale, offset, drop, fill) in [
+            (1.06, -0.45, 1., rgb(0, 54)),
+            (1., 0., 0., rgb(0xffffff, 255)),
+            (0.79, 1.6, 0., rgb(v.color, 255)),
+        ] {
+            let mut b = PathBuilder::new();
+            b.move_to(0., 2.4);
+            b.quad_to(-1.1, -1.1, 2.4, 0.);
+            b.line_to(15.3, 4.9);
+            b.quad_to(18.8, 6.6, 15.2, 8.3);
+            b.line_to(10.9, 9.5);
+            b.quad_to(9.8, 9.8, 9.5, 10.9);
+            b.line_to(8.3, 15.2);
+            b.quad_to(6.6, 18.8, 4.9, 15.3);
+            b.close();
+            shape(
+                &mut pix,
+                b,
+                fill,
+                tr.pre_translate(offset, offset + drop)
+                    .pre_scale(scale, scale),
+            );
+        }
+        Ok((pix, origin))
+    }
+}
+
+pub fn bgra(pix: &Pixmap) -> Vec<u8> {
+    let mut bytes = pix.data().to_vec();
+    for p in bytes.as_chunks_mut::<4>().0 {
+        p.swap(0, 2)
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hotspot_and_palette() -> Result<()> {
+        for color in [0, 0x2563eb, 0xc2410c, 0xffffff] {
+            let v = View {
+                color,
+                name: "CyberHand".into(),
+                title: "检查界面".into(),
+                summary: "单击".into(),
+                ..Default::default()
+            };
+            for scale in [1., 1.5, 2.] {
+                let r = Renderer::new(scale, &v);
+                for at in [[0, 0], [1279, 0], [0, 799], [1279, 799], [510, 310]] {
+                    let (pix, pos) = r.render(&v, at, [1280, 800])?;
+                    let [x, y] = [at[0] - pos[0], at[1] - pos[1]];
+                    assert!(pix.pixel(x as u32, y as u32).unwrap().alpha() > 100);
+                    let sample = pix
+                        .pixel(
+                            (x as f32 + 6. * scale) as u32,
+                            (y as f32 + 6. * scale) as u32,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        [sample.red(), sample.green(), sample.blue()],
+                        [(color >> 16) as u8, (color >> 8) as u8, color as u8]
+                    );
+                    // The entire label must fit; the arrow itself can extend
+                    // past the monitor edge just like a native mouse pointer.
+                    for (i, p) in pix.pixels().iter().enumerate() {
+                        let (dx, dy) = (
+                            (i % pix.width() as usize) as i32,
+                            (i / pix.width() as usize) as i32,
+                        );
+                        if p.alpha() > 220
+                            && ((dx - x).abs().max((dy - y).abs()) as f32) > 19. * scale
+                        {
+                            assert!(
+                                (0..1280).contains(&(pos[0] + dx))
+                                    && (0..800).contains(&(pos[1] + dy))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn preview() -> Result<()> {
+        let Some(path) = std::env::var_os("CYBERHAND_PREVIEW") else {
+            return Ok(());
+        };
+        let mut canvas = Pixmap::new(1280, 352).unwrap();
+        canvas.fill(rgb(0xf5f6f8, 255));
+        rounded(
+            &mut canvas,
+            [0., 176., 1280., 176.],
+            0.,
+            rgb(0x222529, 255),
+            Transform::identity(),
+        );
+        for (i, color) in [0, 0x2563eb, 0x007963, 0xc2410c].into_iter().enumerate() {
+            let v = View {
+                color,
+                follow: i == 0,
+                name: "CyberHand".into(),
+                title: if i > 1 {
+                    "检查界面".into()
+                } else {
+                    String::new()
+                },
+                summary: if i == 3 {
+                    "向下滚动".into()
+                } else {
+                    String::new()
+                },
+                pulse: i == 3,
+                ..Default::default()
+            };
+            let r = Renderer::new(2., &v);
+            for y in [32, 208] {
+                let (im, pos) = r.render(&v, [[46, 292, 536, 906][i], y], [1280, 352])?;
+                canvas.draw_pixmap(
+                    pos[0],
+                    pos[1],
+                    im.as_ref(),
+                    &Default::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        canvas.save_png(path)?;
+        Ok(())
+    }
+}

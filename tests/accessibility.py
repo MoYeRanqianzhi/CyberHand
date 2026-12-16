@@ -1,0 +1,196 @@
+"""Run two independent semantic operators against native Win32 or GTK controls.
+
+The test reads checkbox state through the toolkit and samples pointer position
+while both operators execute. Only the disposable fixture is addressed.
+"""
+import ctypes as c
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+title = f"CyberHand semantic fixture {os.getpid()}"
+labels = ["Blue task", "Green task"]
+ptr, integer, string = c.c_void_p, c.c_int, c.c_char_p
+
+
+def bind(lib, name, result, *params):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = result, list(params)
+    return f
+
+
+if os.name == "nt":
+    import ctypes.wintypes as w
+    u = c.windll.user32
+    u.SetProcessDpiAwarenessContext(ptr(-4))
+    create = bind(u, "CreateWindowExW", ptr, w.DWORD, w.LPCWSTR, w.LPCWSTR,
+                  w.DWORD, integer, integer, integer, integer, ptr, ptr, ptr, ptr)
+    window = create(0, "STATIC", title, 0x00CF0000, 80, 120, 400, 230, None, None, None, None)
+    assert window
+    controls = [create(0, "BUTTON", label, 0x50010003, 25, 25+60*i, 255, 46,
+                       window, i+1, None, None) for i, label in enumerate(labels)]
+    assert all(controls)
+    u.ShowWindow(ptr(window), 4)
+    msg = w.MSG()
+
+    def pump():
+        while u.PeekMessageW(c.byref(msg), None, 0, 0, 1):
+            u.TranslateMessage(c.byref(msg))
+            u.DispatchMessageW(c.byref(msg))
+
+    def state():
+        point = w.POINT()
+        assert u.GetCursorPos(c.byref(point))
+        return point.x, point.y, u.GetForegroundWindow()
+
+    def checked():
+        return [u.SendMessageW(ptr(hwnd), 0xF0, 0, 0) == 1 for hwnd in controls]
+
+    def rect(hwnd):
+        bounds = w.RECT()
+        assert u.GetWindowRect(ptr(hwnd), c.byref(bounds))
+        return bounds.left, bounds.top, bounds.right, bounds.bottom
+
+    def locations():
+        # Measure the visible native windows, not positions claimed in JSON.
+        # The arrow tip lies eight scaled pixels inside its transparent margin.
+        points = set()
+        hwnd = 0
+        while hwnd := u.FindWindowExW(None, ptr(hwnd), "STATIC", "CyberHand cursor"):
+            if u.IsWindowVisible(ptr(hwnd)):
+                bounds = w.RECT()
+                if u.GetWindowRect(ptr(hwnd), c.byref(bounds)):
+                    offset = round(8 * u.GetDpiForWindow(ptr(hwnd)) / 96)
+                    points.add((bounds.left + offset, bounds.top + offset))
+        return points
+
+    def expected():
+        return {((l+r)//2, (t+b)//2) for l, t, r, b in map(rect, controls)}
+
+else:
+    gtk = c.CDLL("libgtk-3.so.0")
+    bind(gtk, "g_set_prgname", None, string)(b"cyberhand-fixture")
+    bind(gtk, "g_set_application_name", None, string)(b"CyberHand Fixture")
+    bind(gtk, "gtk_init", None, ptr, ptr)(None, None)
+    window = bind(gtk, "gtk_window_new", ptr, integer)(0)
+    bind(gtk, "gtk_window_set_title", None, ptr, string)(window, title.encode())
+    bind(gtk, "gtk_window_set_default_size", None, ptr, integer, integer)(window, 400, 200)
+    box = bind(gtk, "gtk_box_new", ptr, integer, integer)(1, 8)
+    add = bind(gtk, "gtk_container_add", None, ptr, ptr)
+    add(window, box)
+    button = bind(gtk, "gtk_check_button_new_with_label", ptr, string)
+    controls = [button(label.encode()) for label in labels]
+    for item in controls:
+        add(box, item)
+    bind(gtk, "gtk_widget_show_all", None, ptr)(window)
+    iterate = bind(gtk, "gtk_main_iteration_do", integer, integer)
+    pending = bind(gtk, "gtk_events_pending", integer)
+    toggle = bind(gtk, "gtk_toggle_button_get_active", integer, ptr)
+    display = bind(gtk, "gdk_display_get_default", ptr)()
+    seat = bind(gtk, "gdk_display_get_default_seat", ptr, ptr)(display)
+    pointer = bind(gtk, "gdk_seat_get_pointer", ptr, ptr)(seat)
+    position = bind(gtk, "gdk_device_get_position", None, ptr, ptr, ptr, ptr)
+    active = bind(gtk, "gtk_window_is_active", integer, ptr)
+
+    def pump():
+        while pending():
+            iterate(0)
+
+    def state():
+        x, y = integer(), integer()
+        position(pointer, None, c.byref(x), c.byref(y))
+        return x.value, y.value, active(window)
+
+    def checked():
+        return [bool(toggle(item)) for item in controls]
+
+
+def nodes(data):
+    if isinstance(data, list):
+        for item in data:
+            yield from nodes(item)
+    elif isinstance(data, dict):
+        yield data
+        for item in data.values():
+            yield from nodes(item)
+
+
+def run(env):
+    def call(*args, fail=False):
+        p = subprocess.run([binary, "direct", "--input", "accessibility",
+                            "--cursor-detail", "pointer", *args],
+                           capture_output=True, env=env, timeout=40,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = json.loads(p.stdout)
+        assert (p.returncode != 0) == fail, (args, result.get("error"), p.stderr)
+        return result
+
+    windows = call("--no-cursor", "list-windows")["data"]
+    matches = [item for item in nodes(windows) if item.get("title") == title]
+    assert len(matches) == 1, matches
+    target = matches[0]
+    wid = target.get("window_id") or target.get("id")
+    assert wid, target
+
+    def snapshot():
+        return call("--window-id", wid, "snapshot")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = list(pool.map(lambda _: snapshot(), range(2)))
+        assert len({x["session"] for x in tasks}) == 2
+        assert len({x["cursor_color"] for x in tasks}) == 2
+        refs = []
+        for task, label in zip(tasks, labels):
+            matched = [n for n in nodes(task["data"]) if n.get("name") == label and n.get("ref_id")]
+            assert len(matched) == 1, task["data"]
+            refs.append(matched[0]["ref_id"])
+        # A reference belonging to the other snapshot namespace cannot land.
+        call("--session", tasks[1]["session"], "check", refs[0], fail=True)
+
+        def operate(i):
+            return call("--session", tasks[i]["session"], "check", refs[i])
+
+        done = list(pool.map(operate, range(2)))
+        assert [x["cursor_color"] for x in done] == [x["cursor_color"] for x in tasks]
+    args = ["--session", tasks[0]["session"], "--window-id", wid]
+    assert call(*args, "--cursor-color", "#BA4871", "snapshot")["cursor_color"] == "#ba4871"
+    assert call(*args, "snapshot")["cursor_color"] == "#ba4871"
+    return [x["cursor_color"] for x in done]
+
+
+if __name__ == "__main__":
+    for _ in range(120):
+        pump()
+        time.sleep(.005)
+    initial = state()
+    drawn = set()
+    samples = {initial}
+    with tempfile.TemporaryDirectory() as store, ThreadPoolExecutor(max_workers=1) as pool:
+        env = dict(os.environ, CYBERHAND_HOME=store, AGENT_DESKTOP_HOME=str(Path(store) / "ad"))
+        env.pop("CYBERHAND_SESSION", None)
+        job = pool.submit(run, env)
+        count = 0
+        while not job.done():
+            pump()
+            samples.add(state())
+            if os.name == "nt":
+                drawn.update(locations())
+            count += 1
+            time.sleep(.003)
+        colors = job.result()
+        pump()
+        assert checked() == [True, True], checked()
+        if os.name == "nt":
+            print("physical control centers", expected(), "rendered tips", drawn, flush=True)
+            assert drawn == expected(), (drawn, expected())
+        assert len(samples) == 1, ("pointer deltas and foreground changes",
+                                   [(x-initial[0], y-initial[1], focus != initial[2], focus == window)
+                                    for x, y, focus in list(samples)[:10]])
+        print(json.dumps(dict(platform=sys.platform, checked=checked(), colors=colors,
+                              custom="#ba4871", pointer_and_focus_samples=count)))

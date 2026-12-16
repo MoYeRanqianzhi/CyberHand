@@ -19,7 +19,25 @@ import traceback
 
 binary = str(Path(sys.argv[1]).resolve())
 if os.name == "nt":
-    ctypes.windll.user32.SetProcessDPIAware()
+    import ctypes.wintypes as wt
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+
+    def assert_cursor_tip(where):
+        # Read the actual window geometry in the same physical pixel space
+        # as the test target. The presented overlay may trail one refresh.
+        user = ctypes.windll.user32
+        end = time.monotonic() + .15
+        tip = None
+        while time.monotonic() < end:
+            overlay = user.FindWindowW("STATIC", "CyberHand cursor")
+            rect = wt.RECT()
+            if overlay and user.IsWindowVisible(overlay) and user.GetWindowRect(overlay, ctypes.byref(rect)):
+                margin = round(8 * user.GetDpiForWindow(overlay) / 96)
+                tip = (rect.left + margin, rect.top + margin)
+                if tip == where:
+                    return
+            time.sleep(.004)
+        raise AssertionError(("actual pointer", where, "rendered tip", tip))
 window = tk.Tk()
 window.title("CyberHand input test")
 window.geometry("480x300+40+40")
@@ -88,6 +106,13 @@ def exercise():
                     assert pid.value == os.getpid(), "test process lost foreground"
 
             shot = direct("screenshot")
+            assert shot["cursor"] and shot["cursor_color"] == "#000000"
+            assert not direct("--no-cursor", "wait", 1)["cursor"]
+            assert "always black" in direct("--cursor-color", "#006655", "wait", 1, fail=True)["error"]
+            profile = Path(store) / "config.json"
+            profile.write_text(json.dumps({"cursor": {"required": True, "enabled": False}}))
+            assert "required" in direct("--no-cursor", "wait", 1, fail=True)["error"]
+            assert direct("--cursor-detail", "summary", "wait", 1)["cursor"]
             data = base64.b64decode(shot["jpeg_base64"], validate=True)
             assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
             task = shot["session"]
@@ -97,7 +122,7 @@ def exercise():
             direct("--session", task, "screenshot", file, fail=True)
             assert original == file.read_bytes()
             x, y = field.winfo_rootx() + 30, field.winfo_rooty() + 20
-            assert window.winfo_containing(x, y) == field
+            assert window.winfo_containing(x, y) == field, (x, y, window.geometry(), window.focus_get())
             if os.name == "nt":
                 # A newly started background program may have no foreground
                 # permission. Only click if the OS hit test finds our field.
@@ -133,9 +158,60 @@ def exercise():
             assert all(k in events for k in ("<ButtonPress-1>", "<ButtonRelease-1>",
                                                "<B1-Motion>", "<Return>")), events
             assert "<MouseWheel>" in events or "<Button-5>" in events, events
+            # Interrupt a running action from outside the operator. A real
+            # motion must release the held button without completing the drag.
+            releases = events.count("<ButtonRelease-1>")
+
+            def interrupt(event):
+                pad.event_generate("<Motion>", warp=True, x=310, y=65)
+
+            key = pad.bind("<ButtonPress-1>", interrupt, add=True)
+            active()
+            cancelled = direct("--continue", "drag", x, y, x+140, y+35)
+            pad.unbind("<ButtonPress-1>", key)
+            assert cancelled["status"] == "handoff", cancelled
+            assert events.count("<ButtonRelease-1>") == releases + 1, events
+            assert window.winfo_pointerxy() == (pad.winfo_rootx()+310, pad.winfo_rooty()+65)
+
+            # A different storage directory cannot bypass the physical lock.
+            # Wait for a fresh marker so the second process cannot win startup.
+            marker = Path(store) / "sessions" / (task + ".cursor")
+            previous = marker.read_bytes()
+            with subprocess.Popen([binary, "direct", "--session", task, "--cursor-detail",
+                                   "pointer", "wait", "8000"], env=env, stdout=subprocess.PIPE,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as waiting:
+                deadline = time.monotonic() + 6
+                while marker.read_bytes() == previous and time.monotonic() < deadline:
+                    time.sleep(.01)
+                assert waiting.poll() is None
+                other = dict(env, CYBERHAND_HOME=str(Path(store) / "other"))
+                conflict = subprocess.run([binary, "direct", "wait", "1"], env=other,
+                                          capture_output=True, timeout=5,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                assert conflict.returncode and "coordinate input is busy" in json.loads(conflict.stdout)["error"]
+                if os.name == "nt":
+                    assert_cursor_tip(window.winfo_pointerxy())
+                pad.event_generate("<Motion>", warp=True, x=280, y=35)
+                if os.name == "nt":
+                    assert_cursor_tip((pad.winfo_rootx()+280, pad.winfo_rooty()+35))
+                stop = json.loads(waiting.communicate(timeout=5)[0])
+                assert waiting.returncode == 0 and stop["status"] == "handoff", stop
+            if os.name == "nt":
+                class CursorInfo(ctypes.Structure):
+                    _fields_ = [("size", ctypes.c_uint), ("flags", ctypes.c_uint),
+                                ("cursor", ctypes.c_void_p), ("point", ctypes.c_long * 2)]
+                info = CursorInfo()
+                info.size = ctypes.sizeof(info)
+                assert user.GetCursorInfo(ctypes.byref(info)) and info.flags & 1
+                assert not user.FindWindowW("STATIC", "CyberHand cursor")
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
             assert "CyberHand 42!" not in log and "jpeg_base64" not in log
             assert direct("screenshot")["session"] != task
+            if "--direct-only" in sys.argv:
+                print(json.dumps(dict(platform=sys.platform, text=field.get(),
+                                      cursor=shot["cursor_color"], interrupted=cancelled["status"],
+                                      lock_and_restore=True, received=sorted(set(events)))))
+                return
             with HTTPServer(("127.0.0.1", 0), LocalModel) as server:
                 server.counts = []
                 model = dict(model="gpt-6.1-terra", supports_skydive=False,
