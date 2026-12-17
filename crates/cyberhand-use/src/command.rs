@@ -24,6 +24,9 @@ pub struct Options {
     pub resume: bool,
     #[arg(long, value_enum, default_value = "coordinate")]
     pub input: Input,
+    /// Select a display for this request. Pointer coordinates start at its top left.
+    #[arg(long)]
+    pub display: Option<String>,
     /// Hide the agent cursor if allowed in the user configuration.
     #[arg(long)]
     pub no_cursor: bool,
@@ -46,6 +49,7 @@ pub struct Options {
     deny_unknown_fields
 )]
 pub enum Action {
+    ListDisplays,
     Screenshot,
     Coordinate(desktop::Action),
     Snapshot,
@@ -56,7 +60,7 @@ pub enum Action {
 impl Action {
     pub fn input(&self) -> Input {
         match self {
-            Self::Screenshot | Self::Coordinate(_) => Input::Coordinate,
+            Self::ListDisplays | Self::Screenshot | Self::Coordinate(_) => Input::Coordinate,
             Self::Snapshot | Self::ListWindows | Self::Accessibility(_) => Input::Accessibility,
         }
     }
@@ -65,6 +69,7 @@ impl Action {
     pub fn parse(input: Input, args: &[String]) -> Result<(Self, Option<Screenshot>)> {
         let name = args.first().map(String::as_str);
         let action = match (input, name) {
+            (Input::Coordinate, Some("list-displays")) if args.len() == 1 => Self::ListDisplays,
             (Input::Coordinate, Some("screenshot")) => {
                 return Ok((Self::Screenshot, Some(Screenshot::try_parse_from(args)?)));
             }
@@ -119,6 +124,16 @@ impl Options {
             ensure!(
                 (1..=4096).contains(&target.len()) && !target.contains('\0'),
                 "invalid accessibility target"
+            );
+        }
+        if let Some(id) = &self.display {
+            ensure!(
+                self.input == Input::Coordinate,
+                "--display requires coordinate input"
+            );
+            ensure!(
+                !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control),
+                "invalid display ID"
             );
         }
         if self.input == Input::Coordinate {

@@ -1,7 +1,7 @@
 //! The encoder borrows a native screen surface directly. The RTC writer
 //! requests one access unit at a time, so a slow peer cannot build a queue
 //! of stale frames or force a reference frame to be discarded mid-stream.
-use crate::desktop::{Point, ScreenCapture};
+use crate::desktop::{Display, Point, ScreenCapture};
 use anyhow::{Context, Result, ensure};
 use openh264::{
     OpenH264API, Timestamp,
@@ -101,15 +101,14 @@ impl Video {
 }
 
 pub(super) async fn stream(
-    size: Point,
+    display: Display,
     track: &TrackLocalStaticSample,
     frames: &Cell<usize>,
 ) -> Result<super::Finish> {
     let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut screen = ScreenCapture::open()?;
-        ensure!(screen.size() == size, "display changed before streaming");
-        let mut video = Video::new(size)?;
+        let mut screen = ScreenCapture::for_display(&display)?;
+        let mut video = Video::new(screen.size())?;
         let start = Instant::now();
         // COM/GDI and X11 state stay on one thread. Dropping the stream
         // wakes blocking_recv immediately and cancels any unsent request.
@@ -163,7 +162,7 @@ mod tests {
             let mut video = Video::new([w, h])?;
             assert_eq!(video.padding.is_empty(), w == 96 && h == 64);
             let mut input = vec![0u8; (w * h * 4) as usize];
-            for (i, pixel) in input.chunks_exact_mut(4).enumerate() {
+            for (i, pixel) in input.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 pixel[if i < (w * h / 2) as usize { 2 } else { 0 }] = 255;
             }
             let bytes = video.encode(&input, Duration::ZERO)?;

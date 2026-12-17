@@ -40,14 +40,14 @@ $shot | Select-Object session, path, width, height
 & $ch use --session $shot.session wait 200
 ```
 
-`use` 不需要模型配置。坐标从主屏幕左上角开始，以截图原始像素为单位。如果调用方展示的是缩略图，应将坐标按原图宽高换算后再操作。
+`use` 不需要模型配置。坐标以物理像素为单位。如果调用方展示的是缩略图，应将坐标按原图宽高换算后再操作。
 
 | 用途 | 额外依赖 |
 | --- | --- |
 | Windows 坐标操作 | 交互式 Windows 桌面，目标程序需允许当前进程输入 |
 | Linux 坐标操作 | X11 与 XTEST。光标还使用 SHAPE 和 XFixes 4。暂不支持原生 Wayland |
 | 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线。目标应用须暴露对应控件和操作 |
-| Skydive | 进程内采集和 H.264 编码。主屏长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，绝对坐标沿用原始屏幕 |
+| Skydive | 进程内采集和 H.264 编码。所选屏幕长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，坐标仍以原始画面为准 |
 
 桌面采集、输入、无障碍协议和光标均由 CyberHand 直接实现。Linux 版本将 D-Bus 客户端库编入可执行文件。使用 `exec` 时还需配置可访问的模型服务。
 
@@ -116,6 +116,31 @@ with subprocess.Popen(
 默认目录在 Windows 上为系统临时目录下的 `cyberhand\screenshots\<任务 UUID>\`。Linux 使用 `$TMPDIR/cyberhand-<UID>/screenshots/<任务 UUID>/`，未设置 `TMPDIR` 时从 `/tmp` 开始。Linux 的专属目录和文件仅限当前用户访问。临时目录不可用时会报错，不会改写到项目目录。
 
 CyberHand 不主动删除截图。系统可能随时回收临时文件，也可能长期保留。需要长期保存时用 `--output` 指定文件名，父目录必须存在，已有文件不会被覆盖。需要避免截图落盘时用 `--base64`，并避免记录标准输出。`exec` 内部的画面观察不写入截图目录。
+
+## 多显示器与坐标
+
+`cyberhand use list-displays` 在 `data.displays` 中列出每块屏幕的 `id`、桌面原点 `origin`、像素宽高和主屏标记 `primary`。查询不占用鼠标，不创建任务，也不影响 `--continue`。重新连接或调整布局后请重新枚举和截图。
+
+| 调用 | 截图和视频 | 鼠标坐标 |
+| --- | --- | --- |
+| `use` | 默认截主屏 | 全桌面物理坐标，允许负坐标和跨屏拖动 |
+| `exec` | 默认看主屏 | 仅使用当前画面的局部坐标 |
+| `use --display ID` 或 `exec --display ID` | 指定屏幕 | 该屏左上角为 `(0,0)`，指针目标和拖动路径限于该屏 |
+
+截图结果中的 `display` 和 `origin` 描述图片覆盖的屏幕。转为全桌面坐标时，把原点加到图片坐标上。例如，副屏原点为 `[2560,0]`，图中 `(128,144)` 对应全桌面的 `(2688,144)`。指定 `--display` 时直接使用图中坐标，无需自己加偏移或乘系统缩放比例。
+
+```powershell
+$screens = (& $ch use list-displays | ConvertFrom-Json).data.displays
+$screen = $screens | Where-Object { -not $_.primary } | Select-Object -First 1
+if ($screen) {
+    $shot = & $ch use --display $screen.id screenshot | ConvertFrom-Json
+    & $ch use --session $shot.session --display $screen.id move 128 144
+}
+```
+
+选屏只对本次调用生效。用 `--session`、`--continue` 或长连接继续操作时，请再次传入 `--display`。坐标落在屏幕之间的空白区域会报错。限定单屏后，在滚动前应先把鼠标移到该屏的目标上。键盘输入仍发往系统当前焦点，选屏不会转移焦点或隔离应用。无障碍操作按窗口和控件定位，请使用 `--window-id` 或 `--app`。
+
+X11 使用 RandR 1.5 枚举显示器。没有显式主屏时优先选择包含桌面原点的屏幕，再回退到第一块活动屏幕。缺少 RandR 1.5 时只能把整个 X11 根窗口当作一块屏幕。
 
 ## 把任务交出去，再接手
 
@@ -209,6 +234,7 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 **坐标操作**默认占用真实鼠标和键盘。每个用户同时只能有一个坐标操作者。检测到用户移动指针、按键或鼠标按下状态变化时，停止后续输入并释放拖动中的按键。状态检查依靠采样，极短的按键或滚轮事件可能不会触发接管。
 
 ```text
+list-displays
 screenshot [--output 文件 | 文件 | --base64]
 move X Y                  click X Y [left|middle|right]
 double X Y                drag X Y X2 Y2  scroll DX DY
@@ -259,6 +285,12 @@ cargo test --locked --test transport -- --ignored --nocapture
 ```
 
 Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
+
+双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试会设置虚拟显示器并发送拖动事件，只在专用的 Xvfb 中执行。
+
+```sh
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/displays.py target/release/cyberhand --xvfb
+```
 
 ## 性能实测
 

@@ -32,7 +32,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。按原图像素给出坐标。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
+通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
+
+### 选择显示器
+
+`desktop::displays()?` 返回当前显示器列表。通过 IPC 时可发送 `Action::ListDisplays` 并读取 `info["data"]["displays"]`。枚举不创建任务，也不申请物理输入锁。
+
+默认截主屏，指针使用可跨屏的全桌面物理坐标。截图结果的 `display`、`origin`、`width` 和 `height` 描述图片在桌面中的位置。主屏原点也可能偏离 `[0, 0]`。传入 `Options { display: Some(output.id.clone()), ..Options::default() }` 可将截图和指针动作绑定到同一块屏幕，坐标从该屏左上角开始。每个请求独立选屏，恢复任务不会恢复屏幕选择。选屏不改变键盘焦点。
+
+`Display::contains` 接受全桌面坐标，`Display::desktop_point` 将屏内坐标转换为全桌面坐标。它会拒绝超出图像的点。已经通过 `Options.display` 指定屏幕时，直接传入图像坐标即可。X11 缺少 RandR 1.5 时只提供根窗口这一块逻辑屏幕。
 
 `Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。无障碍操作不注入键鼠事件。
 
@@ -42,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 需要自行编码或分析像素时，在采集线程上创建 `let mut screen = cyberhand_use::desktop::ScreenCapture::open()?`。先取 `screen.size()`，再重复调用 `screen.frame()?`。返回的借用切片按从上到下、每像素四字节 BGRA 排列，第四个字节不用作透明度。下一帧会复用采集内存，需要长期保存时请自行复制。显示尺寸变化后重新打开采集器并更新坐标范围。
 
-这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
+这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
 
 ## 跨进程调用
 

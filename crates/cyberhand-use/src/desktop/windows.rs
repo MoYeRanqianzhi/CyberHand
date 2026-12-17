@@ -1,17 +1,17 @@
-use super::{Button, Point, State, chord, key_index};
+use super::{Button, Display, Point, State, chord, key_index};
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
     ptr::{copy_nonoverlapping, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::POINT,
+    Foundation::{POINT, RECT},
     Graphics::Gdi::*,
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 pub(crate) struct Native {
-    pub size: Point,
+    primary: Display,
 }
 
 // DPI awareness is a property of the host application. Enter physical
@@ -55,14 +55,84 @@ pub(crate) fn point() -> Result<Point> {
     Ok([p.x, p.y])
 }
 
-pub(crate) fn screen() -> Result<Point> {
+fn primary_display() -> Result<Display> {
     let _physical = PhysicalPixels::enter()?;
-    let size = unsafe { [GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)] };
+    monitor_info(monitor_at([0, 0]))
+}
+
+// A device name survives changes in enumeration order. A numeric monitor
+// index can silently select the wrong desktop after a hotplug.
+fn query_monitor(monitor: HMONITOR) -> Result<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: MONITORINFOEXW starts with MONITORINFO. The size above tells
+    // Windows to fill the trailing UTF-16 device name as well.
     ensure!(
-        size[0] > 0 && size[1] > 0,
-        "an interactive Windows desktop is required"
+        unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } != 0,
+        "display is unavailable"
     );
-    Ok(size)
+    Ok(info)
+}
+
+fn device_name(info: &MONITORINFOEXW) -> &[u16] {
+    let name = info.szDevice.split(|&c| c == 0).next().unwrap();
+    name.strip_prefix(&[92, 92, 46, 92]).unwrap_or(name)
+}
+
+fn monitor_info(monitor: HMONITOR) -> Result<Display> {
+    let info = query_monitor(monitor)?;
+    let rect = info.monitorInfo.rcMonitor;
+    Ok(Display {
+        id: String::from_utf16(device_name(&info))?,
+        origin: [rect.left, rect.top],
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+    })
+}
+
+fn monitor_at([x, y]: Point) -> HMONITOR {
+    // A virtual desktop's bounding rectangle can include gaps. Returning
+    // the nearest monitor would turn an invalid click into a real one.
+    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }
+}
+
+fn verify_display(display: &Display) -> Result<()> {
+    // Compare the fixed-size OS buffer in place on the video path. The
+    // origin alone can point to a different device after a rearrangement.
+    let info = query_monitor(monitor_at(display.origin))?;
+    let rect = info.monitorInfo.rcMonitor;
+    ensure!(
+        [rect.left, rect.top] == display.origin
+            && rect.right - rect.left == display.width
+            && rect.bottom - rect.top == display.height
+            && (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0) == display.primary
+            && device_name(&info)
+                .iter()
+                .copied()
+                .eq(display.id.encode_utf16()),
+        "display changed. Run list-displays again"
+    );
+    Ok(())
+}
+
+/// Enumerate current monitor rectangles in signed physical desktop pixels.
+pub fn displays() -> Result<Vec<Display>> {
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: isize) -> i32 {
+        // SAFETY: enumeration is synchronous and exclusively borrows this
+        // vector for the lifetime of each callback.
+        unsafe { (&mut *(data as *mut Vec<HMONITOR>)).push(monitor) };
+        1
+    }
+    let _physical = PhysicalPixels::enter()?;
+    let mut handles = Vec::<HMONITOR>::new();
+    let data = (&mut handles as *mut Vec<HMONITOR>) as isize;
+    ensure!(
+        unsafe { EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(collect), data) } != 0
+            && !handles.is_empty(),
+        "cannot enumerate displays"
+    );
+    handles.into_iter().map(monitor_info).collect()
 }
 
 // Own the selected bitmap together with its memory DC. Restore the previous
@@ -134,41 +204,47 @@ impl Drop for Bitmap {
 /// A read-only stream of top-down BGRA frames in physical pixels. Keep the
 /// surface on its creating thread. It owns no input device or pointer lease.
 pub struct ScreenCapture {
-    size: Point,
+    display: Display,
     bitmap: Bitmap,
 }
 
 impl ScreenCapture {
     pub fn open() -> Result<Self> {
-        let size = screen()?;
+        Self::for_display(&primary_display()?)
+    }
+
+    /// Capture only this output. Recheck the geometry before allocating
+    /// the bitmap and on every frame so an old selection cannot drift.
+    pub fn for_display(display: &Display) -> Result<Self> {
+        let _physical = PhysicalPixels::enter()?;
+        verify_display(display)?;
         Ok(Self {
-            size,
-            bitmap: Bitmap::new(size)?,
+            display: display.clone(),
+            bitmap: Bitmap::new(display.size())?,
         })
     }
 
     pub fn size(&self) -> Point {
-        self.size
+        self.display.size()
     }
 
     /// The next capture reuses this storage. Refuse a display resize so a
     /// previously negotiated coordinate space never refers to another image.
     pub fn frame(&mut self) -> Result<&[u8]> {
         let _physical = PhysicalPixels::enter()?;
-        let [w, h] = self.size;
+        let [w, h] = self.size();
+        verify_display(&self.display)?;
+        let [x, y] = self.display.origin;
         // SAFETY: the selected bitmap belongs to this thread. Release the
         // screen DC on every path and flush pending writes before borrowing
         // the pixels. The mutable receiver prevents another blit meanwhile.
         unsafe {
-            ensure!(
-                GetSystemMetrics(SM_CXSCREEN) == w && GetSystemMetrics(SM_CYSCREEN) == h,
-                "display size changed during capture"
-            );
             let dc = GetDC(null_mut());
             ensure!(!dc.is_null(), "cannot acquire screen");
-            let ok = BitBlt(self.bitmap.dc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            let ok = BitBlt(self.bitmap.dc, 0, 0, w, h, dc, x, y, SRCCOPY);
             ReleaseDC(null_mut(), dc);
             ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
+            verify_display(&self.display)?;
             Ok(std::slice::from_raw_parts(
                 self.bitmap.data,
                 self.bitmap.len,
@@ -179,11 +255,22 @@ impl ScreenCapture {
 
 impl Native {
     pub fn open() -> Result<Self> {
-        Ok(Self { size: screen()? })
+        Ok(Self {
+            primary: primary_display()?,
+        })
     }
     pub fn refresh(&mut self) -> Result<()> {
-        self.size = screen()?;
+        self.primary = primary_display()?;
         Ok(())
+    }
+    pub fn primary(&self) -> &Display {
+        &self.primary
+    }
+    pub fn find_display(&self, id: &str) -> Result<Option<Display>> {
+        if self.primary.id == id {
+            return Ok(Some(self.primary.clone()));
+        }
+        Ok(displays()?.into_iter().find(|d| d.id == id))
     }
     pub fn point(&self) -> Result<Point> {
         point()
@@ -208,13 +295,19 @@ impl Native {
         }
         Ok(s)
     }
-    pub fn pixels(&self) -> Result<Vec<u8>> {
-        let mut capture = ScreenCapture::open()?;
-        ensure!(
-            capture.size() == self.size,
-            "display size changed during capture"
-        );
+    pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
+        let mut capture = ScreenCapture::for_display(display)?;
         Ok(capture.frame()?.to_vec())
+    }
+    pub fn verify(&self, display: &Display) -> Result<()> {
+        let _physical = PhysicalPixels::enter()?;
+        verify_display(display)
+    }
+    pub fn contains(&self, at: Point) -> bool {
+        let Ok(_physical) = PhysicalPixels::enter() else {
+            return false;
+        };
+        !monitor_at(at).is_null()
     }
     pub fn move_to(&self, [x, y]: Point) -> Result<()> {
         // Keep the scope synchronous. At 150% scaling a virtualized write

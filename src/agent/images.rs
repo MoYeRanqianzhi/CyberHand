@@ -50,7 +50,9 @@ Actions: {{"type":"click","ref":"@s…:e1"}}, {{"type":"set-value","ref":"@s…:
     };
     Ok(format!(
         r#"{instructions}
-{observation} Use physical pixels from the top left of the {w}x{h} screen. Actions:
+{observation} Use physical pixels from the top left of the {w}x{h} image. Keep pointer
+actions inside this image. Move onto a visible target before scrolling. Verify
+keyboard focus before typing. Actions:
 {{"type":"move","at":[x,y]}} {{"type":"click","at":[x,y],"button":"left"}} {{"type":"double","at":[x,y]}}
 {{"type":"drag","at":[x,y],"to":[x,y]}} {{"type":"scroll","dx":0,"dy":1}} (steps, positive down or right)
 {{"type":"press","key":"ctrl+l"}} {{"type":"text","text":"..."}} {{"type":"wait","ms":200}}"#

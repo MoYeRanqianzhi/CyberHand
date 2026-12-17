@@ -63,7 +63,7 @@ def connection(binary, env, cwd=None):
 
 
 def environment(root):
-    env = dict(os.environ, CYBERHAND_HOME=str(root), TMP=str(root),
+    env = dict(os.environ, CYBERHAND_HOME=str(root), TMP=str(root), PATH="",
                TEMP=str(root), TMPDIR=str(root))
     for name in ["CYBERHAND_SESSION", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "PI_SESSION_ID",
                  "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID"]:
@@ -123,7 +123,7 @@ def exercise(binary):
                 inline = send("--continue", "screenshot", "--base64")
                 assert "path" not in inline and base64.b64decode(inline["jpeg_base64"], validate=True)[:2] == b"\xff\xd8"
                 for invalid in [("daemon", "stop"), ("connect",), ("exec", "text"),
-                                ("--once", "screenshot"), ("click", "-1", "0"), ()]:
+                                ("--once", "screenshot"), ("move", "-2147483648", "0"), ()]:
                     assert send(*invalid)["status"] == "error", invalid
                 # The line limit and serialized request limit differ by the
                 # session and origin metadata. Neither error poisons the pipe.
@@ -156,6 +156,11 @@ def exercise(binary):
                 while marker.read_bytes() == previous and time.monotonic() < deadline:
                     time.sleep(.01)
                 assert not waiting.done() and marker.read_bytes() != previous
+                # Read-only display discovery must remain available even
+                # while another client owns the physical keyboard and mouse.
+                listing = invoke(binary, env, "list-displays")
+                assert listing["data"]["displays"] and "session" not in listing
+                assert not waiting.done()
                 assert not invoke(binary, env, "daemon", "stop")["running"]
                 assert "response lost" in waiting.result(timeout=3)["error"]
                 assert invoke(binary, client, "--once", "--session", sid, "screenshot")["execution"] == "once"

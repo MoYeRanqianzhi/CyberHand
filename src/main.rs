@@ -18,7 +18,12 @@ enum Cli {
     /// Delegate a desktop task to the configured model.
     #[command(after_help = r#"Examples
   cyberhand exec "Find the delivery date in the current document"
-  cyberhand exec --continue "Check the next page""#)]
+  cyberhand exec --continue "Check the next page"
+  cyberhand exec --display DISPLAY5 "Inspect the second screen"
+
+Pointer actions use the observed image, on the primary display by default.
+Use "cyberhand use list-displays" for IDs. Select the display again on resume.
+Keyboard actions go to the focused application."#)]
     Exec {
         #[command(flatten)]
         options: Options,
@@ -34,6 +39,8 @@ enum Cli {
     /// Use the computer directly without a model, one action per call.
     #[command(after_help = "Examples
   cyberhand use screenshot
+  cyberhand use --display DISPLAY5 screenshot
+  cyberhand use --display DISPLAY5 --continue click 500 300
   cyberhand use --continue click 500 300
   cyberhand use --continue press ctrl+s
 
@@ -42,9 +49,15 @@ Local service (optional)
   cyberhand use connect      One JSON array of action arguments per line
   By default, use connects to an existing service or runs once locally.
 
-Coordinate actions (screen pixels, positive scroll right/down)
+Coordinate actions (physical pixels, positive scroll right/down)
+  list-displays    Read output IDs, origins and dimensions without starting a task.
+  Default          Capture the primary display. Use signed desktop coordinates
+                   for pointer actions, including drags between displays.
+  --display ID     Capture this output and use its local pixels for this call.
+                   Repeat on resume. Keyboard input still follows focus.
   screenshot [--output FILE | FILE | --base64]
-      Default: unique temporary JPEG. Returns absolute path, width and height.
+      Returns display ID, desktop origin, width and height.
+      Default: unique temporary JPEG with an absolute path.
       FILE must be new. --base64 returns jpeg_base64 without writing a file.
   move X Y   click X Y [left|middle|right]   double X Y
   drag X Y TO_X TO_Y     scroll DX DY   press CTRL+L   text TEXT   wait MS

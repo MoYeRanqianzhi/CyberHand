@@ -1,16 +1,23 @@
-use super::{Button, Point, State, chord, key_index};
+use super::{Button, Display, Point, State, chord, key_index};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, thread::sleep, time::Duration};
 use x11rb::{
-    connection::Connection,
-    protocol::{shm::ConnectionExt as _, xproto::*, xtest::ConnectionExt as _},
+    connection::{Connection, RequestConnection},
+    protocol::{
+        Event,
+        randr::{self, ConnectionExt as _, NotifyMask},
+        shm::ConnectionExt as _,
+        xproto::*,
+        xtest::ConnectionExt as _,
+    },
     rust_connection::RustConnection,
 };
 
 pub(crate) struct Native {
     conn: RustConnection,
     root: Window,
-    pub size: Point,
+    size: Point,
+    monitors: Vec<Display>,
     keys: HashMap<u32, (u8, bool)>,
     spare: Option<u8>,
     columns: u8,
@@ -49,13 +56,90 @@ fn display() -> Result<(RustConnection, Window, Point)> {
     Ok((conn, root, size))
 }
 
-fn read_image(conn: &RustConnection, root: Window, [w, h]: Point) -> Result<Vec<u8>> {
+/// RandR 1.5 supplies an output's geometry and its stable name together.
+/// Older X servers expose just one addressable root surface.
+pub fn displays() -> Result<Vec<Display>> {
+    let (conn, root, size) = display()?;
+    monitors(&conn, root, size, false)
+}
+
+pub(crate) fn monitors(
+    conn: &RustConnection,
+    root: Window,
+    size: Point,
+    watch: bool,
+) -> Result<Vec<Display>> {
+    if conn
+        .extension_information(randr::X11_EXTENSION_NAME)?
+        .is_some()
+    {
+        let version = conn.randr_query_version(1, 5)?.reply()?;
+        if (version.major_version, version.minor_version) >= (1, 5) {
+            if watch {
+                // Subscribe before reading geometry. A DPI or layout change
+                // can move outputs even when the root size is unchanged.
+                conn.randr_select_input(
+                    root,
+                    NotifyMask::SCREEN_CHANGE
+                        | NotifyMask::CRTC_CHANGE
+                        | NotifyMask::OUTPUT_CHANGE
+                        | NotifyMask::RESOURCE_CHANGE,
+                )?
+                .check()?;
+            }
+            let reply = conn.randr_get_monitors(root, true)?.reply()?;
+            // Pipeline the atom-name lookups on a single connection. A
+            // monitor's numeric atom has no meaning on another X server.
+            let names = reply
+                .monitors
+                .iter()
+                .map(|m| conn.get_atom_name(m.name))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut result = Vec::with_capacity(reply.monitors.len());
+            for (m, name) in reply.monitors.into_iter().zip(names) {
+                let id = String::from_utf8(name.reply()?.name)?;
+                result.push(Display {
+                    id,
+                    origin: [m.x.into(), m.y.into()],
+                    width: m.width.into(),
+                    height: m.height.into(),
+                    primary: m.primary,
+                });
+            }
+            ensure!(!result.is_empty(), "X11 has no active monitors");
+            // X11 permits a layout with no designated primary. Prefer the
+            // output containing the root origin, then the first active one.
+            let primary = result
+                .iter()
+                .position(|d| d.primary)
+                .or_else(|| result.iter().position(|d| d.contains([0, 0])))
+                .unwrap_or(0);
+            result.swap(0, primary);
+            result[0].primary = true;
+            return Ok(result);
+        }
+    }
+    Ok(vec![Display {
+        id: "root".into(),
+        origin: [0, 0],
+        width: size[0],
+        height: size[1],
+        primary: true,
+    }])
+}
+
+fn read_image(
+    conn: &RustConnection,
+    root: Window,
+    [x, y]: Point,
+    [w, h]: Point,
+) -> Result<Vec<u8>> {
     let frame = conn
         .get_image(
             ImageFormat::Z_PIXMAP,
             root,
-            0,
-            0,
+            x.try_into()?,
+            y.try_into()?,
             w as u16,
             h as u16,
             u32::MAX,
@@ -124,17 +208,37 @@ pub struct ScreenCapture {
     conn: RustConnection,
     root: Window,
     size: Point,
+    root_size: Point,
+    selected: Display,
     shared: Option<SharedFrame>,
     owned: Vec<u8>,
 }
 impl ScreenCapture {
     pub fn open() -> Result<Self> {
-        let (conn, root, size) = display()?;
+        Self::open_region(None)
+    }
+
+    /// Bind the stream to one physical monitor in the X11 root.
+    pub fn for_display(display: &Display) -> Result<Self> {
+        Self::open_region(Some(display.clone()))
+    }
+
+    fn open_region(selected: Option<Display>) -> Result<Self> {
+        let (conn, root, root_size) = display()?;
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
         )?
         .check()?;
+        let mut outputs = monitors(&conn, root, root_size, true)?;
+        let selected = match selected {
+            Some(d) => {
+                ensure!(outputs.contains(&d), "display changed before capture");
+                d
+            }
+            None => outputs.swap_remove(0),
+        };
+        let size = selected.size();
         let bytes = size[0] as u64 * size[1] as u64 * 4;
         ensure!(
             bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
@@ -145,6 +249,8 @@ impl ScreenCapture {
             conn,
             root,
             size,
+            root_size,
+            selected,
             shared,
             owned: Vec::new(),
         })
@@ -154,25 +260,39 @@ impl ScreenCapture {
         self.size
     }
 
-    /// The slice is valid until the next frame. Stop on resize rather than
-    /// transmitting a cropped image with obsolete coordinate bounds.
-    pub fn frame(&mut self) -> Result<&[u8]> {
+    fn check_layout(&self) -> Result<()> {
         while let Some(event) = self.conn.poll_for_event()? {
-            if let x11rb::protocol::Event::ConfigureNotify(e) = event {
-                ensure!(
-                    self.size == [i32::from(e.width), i32::from(e.height)],
+            match event {
+                Event::ConfigureNotify(e) => ensure!(
+                    self.root_size == [i32::from(e.width), i32::from(e.height)],
                     "display size changed during capture"
-                );
+                ),
+                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
+                    ensure!(
+                        monitors(&self.conn, self.root, self.root_size, false)?
+                            .contains(&self.selected),
+                        "display changed during capture"
+                    );
+                }
+                _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// The slice is valid until the next frame. A reply also drains earlier
+    /// events from the server, including any layout change during the read.
+    pub fn frame(&mut self) -> Result<&[u8]> {
+        self.check_layout()?;
+        let origin = self.selected.origin;
         if let Some(frame) = &self.shared {
             let [w, h] = self.size;
             let image = self
                 .conn
                 .shm_get_image(
                     self.root,
-                    0,
-                    0,
+                    origin[0].try_into()?,
+                    origin[1].try_into()?,
                     w as u16,
                     h as u16,
                     u32::MAX,
@@ -185,11 +305,13 @@ impl ScreenCapture {
                 image.size as usize == frame.len,
                 "unexpected shared pixel format"
             );
+            self.check_layout()?;
             // SAFETY: the reply completes the server write. The next
             // request requires an exclusive borrow of this same stream.
             Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), frame.len) })
         } else {
-            self.owned = read_image(&self.conn, self.root, self.size)?;
+            self.owned = read_image(&self.conn, self.root, origin, self.size)?;
+            self.check_layout()?;
             Ok(&self.owned)
         }
     }
@@ -198,6 +320,7 @@ impl ScreenCapture {
 impl Native {
     pub fn open() -> Result<Self> {
         let (conn, root, size) = display()?;
+        let monitors = monitors(&conn, root, size, true)?;
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("XTEST is required")?;
@@ -225,6 +348,7 @@ impl Native {
             root,
             conn,
             size,
+            monitors,
             keys,
             spare,
             columns,
@@ -234,15 +358,32 @@ impl Native {
     pub fn refresh(&mut self) -> Result<()> {
         // A changed keymap makes cached codes unsafe, especially the spare
         // code used for Unicode text. Reopen before injecting any events.
+        let geometry = self.conn.get_geometry(self.root)?.reply()?;
+        let size = [geometry.width.into(), geometry.height.into()];
+        let mut changed = self.size != size;
         while let Some(event) = self.conn.poll_for_event()? {
+            if matches!(
+                event,
+                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_)
+            ) {
+                changed = true;
+            }
             ensure!(
                 !matches!(event, x11rb::protocol::Event::MappingNotify(_)),
                 "keyboard layout changed"
             );
         }
-        let geometry = self.conn.get_geometry(self.root)?.reply()?;
-        self.size = [geometry.width.into(), geometry.height.into()];
+        if changed {
+            self.monitors = monitors(&self.conn, self.root, size, false)?;
+            self.size = size;
+        }
         Ok(())
+    }
+    pub fn primary(&self) -> &Display {
+        &self.monitors[0]
+    }
+    pub fn find_display(&self, id: &str) -> Result<Option<Display>> {
+        Ok(self.monitors.iter().find(|d| d.id == id).cloned())
     }
     pub fn point(&self) -> Result<Point> {
         let p = self.conn.query_pointer(self.root)?.reply()?;
@@ -258,8 +399,20 @@ impl Native {
             key: keys.reply()?.keys.iter().any(|v| *v != 0),
         })
     }
-    pub fn pixels(&self) -> Result<Vec<u8>> {
-        read_image(&self.conn, self.root, self.size)
+    pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
+        let data = read_image(&self.conn, self.root, display.origin, display.size())?;
+        self.verify(display)?;
+        Ok(data)
+    }
+    pub fn verify(&self, display: &Display) -> Result<()> {
+        ensure!(
+            monitors(&self.conn, self.root, self.size, false)?.contains(display),
+            "display changed. Run list-displays again"
+        );
+        Ok(())
+    }
+    pub fn contains(&self, at: Point) -> bool {
+        self.monitors.iter().any(|d| d.contains(at))
     }
     fn send(&self, kind: u8, detail: u8, [x, y]: Point) -> Result<()> {
         self.conn

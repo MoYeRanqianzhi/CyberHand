@@ -1,10 +1,11 @@
 use super::render::bgra;
-use crate::desktop::Point;
+use crate::desktop::{Display, Point, linux::monitors};
 use anyhow::{Result, ensure};
 use tiny_skia::Pixmap;
 use x11rb::{
     connection::Connection,
     protocol::{
+        Event,
         shape::{ConnectionExt as _, SK, SO},
         xfixes::ConnectionExt as _,
         xproto::*,
@@ -18,7 +19,9 @@ pub struct Window {
     id: u32,
     gc: u32,
     depth: u8,
-    pub size: Point,
+    size: Point,
+    outputs: Vec<Display>,
+    edge: Point,
     pub scale: f32,
     replaced: bool,
 }
@@ -37,6 +40,7 @@ impl Window {
             screen.width_in_pixels.into(),
             screen.height_in_pixels.into(),
         ];
+        let outputs = monitors(&conn, root, size, true)?;
         let (id, gc) = (conn.generate_id()?, conn.generate_id()?);
         conn.create_window(
             depth,
@@ -64,6 +68,8 @@ impl Window {
             gc,
             depth,
             size,
+            outputs,
+            edge: size,
             scale: 1.,
             replaced: false,
         })
@@ -77,7 +83,32 @@ impl Window {
         Ok([i32::from(geometry.width), i32::from(geometry.height)] == self.size)
     }
     pub fn edge(&self) -> Point {
-        self.size
+        self.edge
+    }
+    pub fn layout(&mut self, at: Point, _refresh: bool) -> Result<bool> {
+        // A label beside a seam or a shorter display must turn inward even
+        // when the root still has room. Only RandR changes require a new map.
+        let mut changed = false;
+        while let Some(event) = self.conn.poll_for_event()? {
+            changed |= matches!(
+                event,
+                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_)
+            );
+        }
+        if changed {
+            let geometry = self.conn.get_geometry(self.root)?.reply()?;
+            self.size = [geometry.width.into(), geometry.height.into()];
+            self.outputs = monitors(&self.conn, self.root, self.size, false)?;
+        }
+        let previous = self.edge;
+        self.edge = self
+            .outputs
+            .iter()
+            .find(|d| d.contains(at))
+            .map_or(self.size, |d| {
+                [d.origin[0] + d.width, d.origin[1] + d.height]
+            });
+        Ok(self.edge != previous)
     }
     pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {
         // The window keeps its background pixmap and input/bounding shapes.

@@ -1,7 +1,9 @@
 //! Opt-in desktop integration. The CLI sends a real screen only to a local
 //! mock peer. It can issue a timed wait, never a click or keystroke.
 use anyhow::{Context, Result, ensure};
+use cyberhand_use::desktop::{self, Display};
 use futures_util::{SinkExt, StreamExt};
+use openh264::{decoder::Decoder, formats::YUVSource};
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -16,6 +18,7 @@ use webrtc::{
     api::{APIBuilder, media_engine::MediaEngine},
     data_channel::data_channel_init::RTCDataChannelInit,
     peer_connection::sdp::session_description::RTCSessionDescription,
+    rtp::{codecs::h264::H264Packet, packetizer::Depacketizer},
 };
 
 async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
@@ -221,7 +224,7 @@ async fn memory_loopback() -> Result<()> {
     Ok(())
 }
 
-async fn rtc(server: &TcpListener) -> Result<()> {
+async fn rtc(server: &TcpListener, display: &Display) -> Result<()> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
     let pc = APIBuilder::new()
@@ -259,9 +262,16 @@ async fn rtc(server: &TcpListener) -> Result<()> {
         let frames = frames.clone();
         Box::pin(async move {
             let codec = track.codec().capability.mime_type;
+            // Decode the first complete picture at the peer. A marker bit
+            // alone cannot detect a stream bound to a different monitor.
+            let mut first = Some((H264Packet::default(), Vec::new()));
             while let Ok((packet, _)) = track.read_rtp().await {
+                if let Some((parser, bytes)) = &mut first {
+                    bytes.extend_from_slice(&parser.depacketize(&packet.payload).unwrap());
+                }
                 if packet.header.marker && !packet.payload.is_empty() {
-                    let _ = frames.try_send((codec.clone(), packet.header.timestamp));
+                    let frame = first.take().map(|(_, bytes)| bytes);
+                    let _ = frames.try_send((codec.clone(), packet.header.timestamp, frame));
                 }
             }
         })
@@ -298,12 +308,19 @@ async fn rtc(server: &TcpListener) -> Result<()> {
         prompt["type"] == "input.text.append" && prompt["text"] == "inspect test desktop",
         "missing typed task"
     );
-    let (codec, t1) = video.recv().await.context("no first frame")?;
-    let (_, t2) = video.recv().await.context("no second frame")?;
+    let (codec, t1, picture) = video.recv().await.context("no first frame")?;
+    let (_, t2, _) = video.recv().await.context("no second frame")?;
     ensure!(
         codec.eq_ignore_ascii_case("video/H264") && t1 != t2,
         "invalid video timestamps or codec"
     );
+    let [width, height] = display.size().map(|n| (n as usize).next_multiple_of(2));
+    let decoded = Decoder::new()?
+        .decode(&picture.context("no keyframe bytes")?)?
+        .context("invalid first H.264 picture")?
+        .dimensions();
+    ensure!(decoded == (width, height), "wrong video size: {decoded:?}");
+    println!("Decoded {} at {width}x{height}", display.id);
     // The private label never touches the keyboard. Retrying the same
     // command ID after an edit must return the original receipt without
     // replacing the edited note. inspect presents the latest actual result.
@@ -343,6 +360,11 @@ async fn rtc(server: &TcpListener) -> Result<()> {
     )
     .await?;
     let inspected = rx.recv().await.context("missing inspection")?;
+    let output = &inspected["results"][0]["output"];
+    ensure!(
+        output["width"] == display.width && output["height"] == display.height,
+        "inspect must preserve the unpadded input bounds"
+    );
     ensure!(
         inspected["results"][0]["output"]["memory"]["result"]["content"] == "beta",
         "missing memory inspection"
@@ -480,19 +502,34 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let addr = server.local_addr()?;
     let model = json!({"model":"gpt-6.1-terra","supports_skydive":true,"skydive_url":format!("http://{addr}/rtc")});
-    let (result, ()) = timeout(Duration::from_secs(40), async {
-        tokio::try_join!(launch(home.path(), model, &[]), rtc(&server))
-    })
-    .await
-    .context("RTC timeout")??;
-    println!("RTC {result}");
-    ensure!(
-        result["transport"] == "skydive"
-            && result["status"] == "done"
-            && result["actions"] == 1
-            && result["frames"].as_u64().unwrap() >= 2,
-        "unexpected RTC outcome"
-    );
+    let displays = desktop::displays()?;
+    let primary = displays
+        .iter()
+        .find(|d| d.primary)
+        .context("no primary display")?;
+    let secondary = displays.iter().find(|d| !d.primary);
+    for display in std::iter::once(primary).chain(secondary) {
+        let selected = ["--display", display.id.as_str()];
+        let args: &[&str] = if display.primary { &[] } else { &selected };
+        let (result, ()) = timeout(Duration::from_secs(40), async {
+            tokio::try_join!(
+                launch(home.path(), model.clone(), args),
+                rtc(&server, display)
+            )
+        })
+        .await
+        .context("RTC timeout")??;
+        println!("RTC {result}");
+        ensure!(
+            result["transport"] == "skydive"
+                && result["display"] == display.id
+                && result["origin"] == json!(display.origin)
+                && result["status"] == "done"
+                && result["actions"] == 1
+                && result["frames"].as_u64().unwrap() >= 2,
+            "unexpected RTC outcome"
+        );
+    }
     let model = json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")});
     let (jpeg, peer) = timeout(Duration::from_secs(20), async {
         // A desktop takeover closes the socket immediately. Preserve the

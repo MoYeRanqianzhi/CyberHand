@@ -109,10 +109,22 @@ impl Computer {
             action,
             origin,
         } = request;
+        if matches!(action, Action::ListDisplays) {
+            // Inspect the layout during a live task without reserving input,
+            // touching its cursor, or changing what --continue will resume.
+            options.validate()?;
+            ensure!(
+                options.display.is_none(),
+                "list-displays takes no display ID"
+            );
+            info["data"] = json!({"displays": desktop::displays()?});
+            info["status"] = json!("ok");
+            return Ok(None);
+        }
         let mut task = self
             .begin(&options, origin, Cursor::read(&self.home)?, None, info)
             .await?;
-        let watch = options.input == Input::Coordinate && !matches!(action, Action::Screenshot);
+        let watch = matches!(action, Action::Coordinate(_));
         let op = &task.operator;
         let result = tokio::select! {
             biased;
@@ -177,13 +189,20 @@ impl Computer {
         info["input"] = json!(options.input);
         let backend = if physical {
             let cached = self.idle.borrow_mut().take();
-            let device = match cached.and_then(|mut d| d.refresh().ok().map(|_| d)) {
+            let mut device = match cached.and_then(|mut d| d.refresh().ok().map(|_| d)) {
                 Some(d) => d,
                 _ => Box::new(Desktop::open()?),
             };
-            let [w, h] = device.size();
-            info["width"] = json!(w);
-            info["height"] = json!(h);
+            if let Some(id) = &options.display {
+                device.select_display(id)?;
+            } else if goal.is_some() {
+                device.select_primary();
+            }
+            let capture = device.capture_display();
+            info["display"] = json!(capture.id);
+            info["origin"] = json!(capture.origin);
+            info["width"] = json!(capture.width);
+            info["height"] = json!(capture.height);
             Backend::Coordinate(device)
         } else {
             Backend::Accessibility(

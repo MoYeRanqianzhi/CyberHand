@@ -74,6 +74,7 @@ impl Operator {
     ) -> Result<(String, Value, Option<Vec<u8>>)> {
         use crate::Action as Op;
         match action {
+            Op::ListDisplays => unreachable!("display enumeration does not open an operator"),
             Op::Screenshot => Ok((
                 "screenshot".into(),
                 Value::Null,
@@ -92,7 +93,6 @@ impl Operator {
             }
             Op::Coordinate(a) => {
                 let d = self.desktop()?;
-                a.validate(d.size())?;
                 let caption = a.caption();
                 let pulse = matches!(
                     a,

@@ -108,7 +108,7 @@ async fn events(
     })
     .await
     .context("Skydive session did not become ready")??;
-    let size = turn.operator.desktop()?.size();
+    let display = turn.operator.desktop()?.capture_display().clone();
     let frames = turn.frames;
     let commands = async {
         send(
@@ -148,7 +148,7 @@ async fn events(
     // Video keeps flowing while an acknowledged action awaits its timer.
     // Cancellation releases held input and closes the capture request queue.
     tokio::select! {
-        r=video::stream(size,track,frames)=>r,
+        r=video::stream(display,track,frames)=>r,
         r=commands=>r,
     }
 }
