@@ -339,8 +339,8 @@ fn action_value(mode: Input, args: &[String]) -> Result<Value> {
         (
             Input::Accessibility,
             [
-                op @ ("read" | "click" | "toggle" | "check" | "uncheck" | "expand" | "collapse"
-                | "scroll-to"),
+                op @ ("read" | "focus" | "select" | "click" | "toggle" | "check" | "uncheck"
+                | "expand" | "collapse" | "scroll-to"),
                 id,
             ],
         ) => json!({"type":op,"ref":id}),
@@ -377,10 +377,13 @@ mod tests {
             serde_json::from_value::<Action>(wire)?,
             Action::Accessibility(access::Action::Find(_))
         ));
-        assert_eq!(
-            serde_json::to_value(parse("read @sabc:e2")?.0)?,
-            json!({"kind":"accessibility","action":{"type":"read","ref":"@sabc:e2"}})
-        );
+        for op in ["read", "focus", "select"] {
+            assert_eq!(
+                serde_json::to_value(parse(&format!("{op} @sabc:e2"))?.0)?,
+                json!({"kind":"accessibility","action":{"type":op,"ref":"@sabc:e2"}})
+            );
+            assert!(parse(&format!("{op} 1 2")).is_err());
+        }
         for invalid in [
             "find",
             "find --name",

@@ -26,6 +26,7 @@ const ACTION: &str = "org.a11y.atspi.Action";
 const VALUE: &str = "org.a11y.atspi.Value";
 const EDIT: &str = "org.a11y.atspi.EditableText";
 const TEXT: &str = "org.a11y.atspi.Text";
+const SELECTION: &str = "org.a11y.atspi.Selection";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const TIMEOUT: Duration = Duration::from_millis(1500);
 type Object = (String, Path<'static>);
@@ -443,7 +444,7 @@ impl Backend {
         job: &Job,
     ) -> Result<()> {
         let app = &owner.app;
-        let (element, info) = self.resolve(target, owner, key, job)?;
+        let (mut element, mut info) = self.resolve(target, owner, key, job)?;
         ensure!(has(&info.state, ENABLED), "control disabled");
         if let Some(preview) = preview {
             let at = if has(&info.state, SHOWING) {
@@ -452,10 +453,61 @@ impl Backend {
                 None
             };
             preview.show(at)?;
+            if matches!(action, Action::Focus { .. } | Action::Select { .. }) {
+                // A toolkit may have replaced the list or changed the
+                // destination while the cursor was being presented.
+                (element, info) = self.resolve(target, owner, key, job)?;
+                ensure!(has(&info.state, ENABLED), "control disabled");
+            }
         }
         job.check()?;
         match action {
             Action::Read { .. } | Action::Find(_) => unreachable!("read-only operation"),
+            Action::Focus { .. } => {
+                ensure!(
+                    has(&info.state, FOCUSABLE) && has(&info.state, SHOWING),
+                    "control cannot accept keyboard focus"
+                );
+                let window = self.element(app, &owner.path)?;
+                ensure_idle_input()?;
+                ensure!(
+                    has(&states(&window)?, ACTIVE),
+                    "focus requires the foreground window"
+                );
+                job.check()?;
+                let (ok,): (bool,) = element.method_call(COMPONENT, "GrabFocus", ())?;
+                ensure!(ok, "control rejected keyboard focus");
+                job.confirm(|| {
+                    Ok(has(&states(&element)?, FOCUSED) && has(&states(&window)?, ACTIVE))
+                })?;
+            }
+            Action::Select { .. } => {
+                ensure!(
+                    has(&info.state, SELECTABLE),
+                    "control is not a selectable item"
+                );
+                if has(&info.state, SELECTED) {
+                    return Ok(());
+                }
+                // SelectChild addresses the current parent by index. Check
+                // the reverse mapping immediately before sending the one
+                // mutation, since an insertion can move a live sibling.
+                let (dest, parent): Object = element.get(ACCESSIBLE, "Parent")?;
+                ensure!(
+                    dest == *app && &*parent != ROOT,
+                    "invalid selection container"
+                );
+                let parent = self.element(app, &parent)?;
+                let (index,): (i32,) = element.method_call(ACCESSIBLE, "GetIndexInParent", ())?;
+                ensure!(index >= 0, "item left its selection container");
+                let ((dest, path),): (Object,) =
+                    parent.method_call(ACCESSIBLE, "GetChildAtIndex", (index,))?;
+                ensure!(dest == *app && *path == key.path, "selection item moved");
+                job.check()?;
+                let (ok,): (bool,) = parent.method_call(SELECTION, "SelectChild", (index,))?;
+                ensure!(ok, "selection rejected");
+                job.confirm(|| Ok(has(&states(&element)?, SELECTED)))?;
+            }
             Action::Click { .. } => invoke(
                 &element,
                 &["click", "press", "activate", "toggle", "jump", "open"],
@@ -585,6 +637,28 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+// Observe held buttons and keys without opening a physical input device
+// or relying on XTEST. Xwayland cannot report native Wayland input.
+fn ensure_idle_input() -> Result<()> {
+    use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
+    ensure!(
+        env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
+            && env::var_os("WAYLAND_DISPLAY").is_none(),
+        "focus requires verifiable X11 input"
+    );
+    let (conn, screen) = x11rb::connect(None).context("focus requires verifiable X11 input")?;
+    let pointer = conn.query_pointer(conn.setup().roots[screen].root)?;
+    let keys = conn.query_keymap()?;
+    let pointer = pointer.reply()?;
+    if !pointer.same_screen
+        || u16::from(pointer.mask) >> 8 != 0
+        || keys.reply()?.keys.iter().any(|k| *k != 0)
+    {
+        return Err(crate::desktop::Takeover.into());
+    }
+    Ok(())
 }
 
 fn states(e: &Element<'_>) -> Result<Vec<u32>> {

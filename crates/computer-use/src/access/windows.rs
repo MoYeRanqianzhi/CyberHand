@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
-    UI::WindowsAndMessaging::*,
+    UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
 };
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -314,7 +314,7 @@ impl Backend {
     ) -> Result<()> {
         let _physical = PhysicalPixels::enter()?;
         let hwnd = expected.hwnd;
-        let element = self
+        let mut element = self
             .resolve(target, expected, key)
             .context("control unavailable. Take a new snapshot")?;
         // SAFETY: the single-element request cached the enabled bit. A
@@ -337,8 +337,17 @@ impl Backend {
                 }
             };
             preview.show(at)?;
+            if matches!(action, Action::Focus { .. } | Action::Select { .. }) {
+                // Re-check the identity if drawing gave the application
+                // time to replace a list, a field or the whole window.
+                element = self.resolve(target, expected, key)?;
+                ensure!(
+                    unsafe { element.CachedIsEnabled()? }.as_bool(),
+                    "control disabled"
+                );
+            }
         }
-        deliver(&element, action, job)
+        deliver(&element, hwnd, action, job)
     }
 }
 
@@ -544,7 +553,7 @@ impl Info {
     }
 }
 
-fn deliver(e: &IUIAutomationElement, action: &Action, job: &Job) -> Result<()> {
+fn deliver(e: &IUIAutomationElement, hwnd: isize, action: &Action, job: &Job) -> Result<()> {
     job.check()?;
     // SAFETY: all interfaces are obtained from the verified live element
     // on the same apartment. A pattern failure has unknown delivery status.
@@ -552,6 +561,51 @@ fn deliver(e: &IUIAutomationElement, action: &Action, job: &Job) -> Result<()> {
     unsafe {
         match action {
             Action::Read { .. } | Action::Find(_) => unreachable!("read-only operation"),
+            Action::Focus { .. } => {
+                ensure!(
+                    e.CachedIsKeyboardFocusable()?.as_bool() && !e.CachedIsOffscreen()?.as_bool(),
+                    "control cannot accept keyboard focus"
+                );
+                // GetAsyncKeyState also returns zero outside the input
+                // desktop. Verify desktop access before accepting silence.
+                crate::desktop::windows::point()?;
+                if (1..=254).any(|key| GetAsyncKeyState(key) < 0) {
+                    return Err(crate::desktop::Takeover.into());
+                }
+                ensure!(
+                    GetForegroundWindow() == hwnd as _,
+                    "focus requires the foreground window"
+                );
+                job.check()?;
+                e.SetFocus()?;
+                job.confirm(|| {
+                    Ok(
+                        e.CurrentHasKeyboardFocus()?.as_bool()
+                            && GetForegroundWindow() == hwnd as _,
+                    )
+                })?;
+            }
+            Action::Select { .. } => {
+                let item: IUIAutomationSelectionItemPattern = e
+                    .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+                    .context("control is not a selectable item")?;
+                if item.CurrentIsSelected()?.as_bool() {
+                    return Ok(());
+                }
+                // Select replaces every existing choice in a multi-select
+                // list. Preserve those choices as AT-SPI SelectChild does.
+                let selection: IUIAutomationSelectionPattern = item
+                    .CurrentSelectionContainer()?
+                    .GetCurrentPatternAs(UIA_SelectionPatternId)?;
+                let multiple = selection.CurrentCanSelectMultiple()?.as_bool();
+                job.check()?;
+                if multiple {
+                    item.AddToSelection()?;
+                } else {
+                    item.Select()?;
+                }
+                job.confirm(|| Ok(item.CurrentIsSelected()?.as_bool()))?;
+            }
             Action::Click { .. } => {
                 if let Ok(invoke) =
                     e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)

@@ -77,6 +77,14 @@ pub enum Action {
     Read {
         r#ref: String,
     },
+    /// Move keyboard focus within the existing foreground window.
+    Focus {
+        r#ref: String,
+    },
+    /// Select this item, retaining existing choices in multi-select lists.
+    Select {
+        r#ref: String,
+    },
     Click {
         r#ref: String,
     },
@@ -114,6 +122,8 @@ impl Action {
         let (op, id, label) = match self {
             Self::Find(_) => anyhow::bail!("find does not use a control ref"),
             Self::Read { r#ref } => ("read", r#ref, "读取控件"),
+            Self::Focus { r#ref } => ("focus", r#ref, "聚焦控件"),
+            Self::Select { r#ref } => ("select", r#ref, "选择项目"),
             Self::Click { r#ref } => ("click", r#ref, "单击控件"),
             Self::SetValue { r#ref, text } => {
                 ensure!(
@@ -500,6 +510,12 @@ impl Client {
         let (ack, shown) = std::sync::mpsc::sync_channel(1);
         let preview = ui.visible().then_some(Preview { point, shown });
         let operation = native_call(move |backend, job| {
+            // Focus redirects keyboard input. Keep the physical lease in
+            // the worker until the provider returns, even if the calling
+            // future is cancelled while a native request is in flight.
+            let _lease = matches!(action, Action::Focus { .. })
+                .then(crate::session::coordinate_lock)
+                .transpose()?;
             backend.act(&target, &owner, &key, &action, preview, job)
         });
         tokio::pin!(operation);

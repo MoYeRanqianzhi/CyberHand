@@ -24,6 +24,9 @@ daemon = "--daemon" in sys.argv[2:]
 title = f"CyberHand semantic fixture {os.getpid()}"
 labels = ["Blue task", "Green task"]
 field_text = 'CyberHand 中文 "quoted" & test'
+dialog_title = title + " details"
+protected = "fixture-password-471"
+extended_text = "验证✓" * 250
 ptr, integer, string = c.c_void_p, c.c_int, c.c_char_p
 
 
@@ -334,7 +337,7 @@ class SemanticModel(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"choices": [{"message": message}]}).encode())
 
 
-def run(env, palette):
+def caller(env):
     def call(*args, fail=False, command="use"):
         p = subprocess.run([binary, command, "--input", "accessibility", *args],
                            capture_output=True, env=env, timeout=40,
@@ -344,6 +347,11 @@ def run(env, palette):
         if command == "use" and not fail:
             assert result["execution"] == ("daemon" if daemon else "once"), result.get("error")
         return result
+    return call
+
+
+def run(env, palette):
+    call = caller(env)
 
     windows = call("--no-cursor", "list-windows")["data"]
     matches = [item for item in nodes(windows) if item.get("title") == title]
@@ -455,6 +463,135 @@ def run(env, palette):
     return [x["cursor_color"] for x in done]
 
 
+def details():
+    """Create a second, overlapping window only for the control tests."""
+    if os.name == "nt":
+        panel = create(0, "STATIC", dialog_title, 0x00CF0000, left + 90, top + 60,
+                       420, 310, window, None, None, None)
+        assert panel
+        password = create(0, "EDIT", protected, 0x508100A0, 12, 12, 330, 28,
+                          panel, 1, None, None)
+        disabled = create(0, "EDIT", "Disabled", 0x58810080, 12, 50, 330, 28,
+                          panel, 2, None, None)
+        field = create(0, "EDIT", extended_text, 0x50810080, 12, 88, 330, 28,
+                       panel, 3, None, None)
+        choices = create(0, "LISTBOX", "", 0x50810001 | (0x800 if daemon else 0), 12, 128, 330, 114,
+                         panel, 4, None, None)
+        assert password and disabled and field and choices
+        for i, name in enumerate(["First", "Second"]):
+            assert u.SendMessageW(ptr(choices), 0x180, 0, c.c_wchar_p(name)) == i
+        if daemon:
+            # In the multi-select fixture keep the first choice as well.
+            assert u.SendMessageW(ptr(choices), 0x185, 1, 0) == 0  # LB_SETSEL
+
+        def selected():
+            if daemon:
+                return all(u.SendMessageW(ptr(choices), 0x187, i, 0) == 1 for i in range(2))
+            return u.SendMessageW(ptr(choices), 0x188, 0, 0) == 1  # LB_GETCURSEL
+
+        u.ShowWindow(ptr(panel), 4)  # Never activate the test on the user's behalf.
+        focused = bind(u, "GetFocus", ptr)
+        return selected, lambda: focused() == field, lambda: u.DestroyWindow(ptr(panel))
+
+    panel = gtk.gtk_window_new(0)
+    gtk.gtk_window_set_title(panel, dialog_title.encode())
+    bind(gtk, "gtk_window_set_transient_for", None, ptr, ptr)(panel, window)
+    rows = gtk.gtk_box_new(1, 6)
+    add(panel, rows)
+    password, disabled, field = (gtk.gtk_entry_new() for _ in range(3))
+    set_text = bind(gtk, "gtk_entry_set_text", None, ptr, string)
+    bind(gtk, "gtk_entry_set_visibility", None, ptr, integer)(password, 0)
+    bind(gtk, "gtk_widget_set_sensitive", None, ptr, integer)(disabled, 0)
+    accessible = bind(gtk, "gtk_widget_get_accessible", ptr, ptr)
+    set_name = bind(gtk, "atk_object_set_name", None, ptr, string)
+    # A careless provider can put private text in the accessible name too.
+    set_name(accessible(password), protected.encode())
+    for control, value in [(password, protected), (disabled, "Disabled"), (field, extended_text)]:
+        set_text(control, value.encode())
+        add(rows, control)
+    choices = bind(gtk, "gtk_list_box_new", ptr)()
+    add(rows, choices)
+    if daemon:
+        bind(gtk, "gtk_list_box_set_selection_mode", None, ptr, integer)(choices, 3)
+    make_row = bind(gtk, "gtk_list_box_row_new", ptr)
+    label = bind(gtk, "gtk_label_new", ptr, string)
+    items = []
+    for name in [b"First", b"Second"]:
+        row = make_row()
+        items.append(row)
+        add(row, label(name))
+        add(choices, row)
+        set_name(accessible(row), name)
+    if daemon:
+        bind(gtk, "gtk_list_box_select_row", None, ptr, ptr)(choices, items[0])
+    selected = bind(gtk, "gtk_list_box_row_is_selected", integer, ptr)
+    focused = bind(gtk, "gtk_widget_has_focus", integer, ptr)
+    destroy = bind(gtk, "gtk_widget_destroy", None, ptr)
+    gtk.gtk_widget_show_all(panel)
+    return (lambda: [bool(selected(row)) for row in items] == [daemon, True],
+            lambda: bool(focused(field)), lambda: destroy(panel))
+
+
+def exercise_details(env):
+    call = caller(env)
+    windows = call("--no-cursor", "--app", title, "list-windows")["data"]["windows"]
+    pair = {w["title"]: w for w in windows}
+    assert len(windows) == 2 and set(pair) == {title, dialog_title}, windows
+    call("--no-cursor", "--app", title, "snapshot", fail=True)
+    panel = pair[dialog_title]
+    if not pair[title]["active"]:
+        background = call("--window-id", pair[title]["id"], "--no-cursor", "find", "--role", "textfield")
+        target, = background["data"]["nodes"]
+        call("--session", background["session"], "--no-cursor", "focus", target["ref_id"], fail=True)
+    result = call("--window-id", panel["id"], "--no-cursor", "snapshot")
+    sid = result["session"]
+    args = ["--session", sid, "--window-id", panel["id"], "--no-cursor"]
+    fields = [n for n in result["data"]["nodes"] if n["role"] == "textfield"]
+    assert len(fields) == 3, result["data"]
+    password, = [n for n in fields if n.get("password")]
+    disabled, = [n for n in fields if not n["enabled"]]
+    field, = [n for n in fields if n["enabled"] and not n.get("password")]
+    assert protected not in json.dumps(result) and "name" not in password and "value" not in password
+    assert field["value_truncated"] and extended_text.startswith(field["value"])
+
+    def read(item):
+        return call(*args, "read", item["ref_id"])["data"]["node"]
+
+    hidden = read(password)
+    assert hidden["password"] and "name" not in hidden and "value" not in hidden
+    assert not read(disabled)["enabled"] and read(field)["value"] == extended_text
+    call(*args, "set-value", disabled["ref_id"], "must not change", fail=True)
+    call(*args, "focus", disabled["ref_id"], fail=True)
+    call(*args, "select", field["ref_id"], fail=True)
+    call("--session", sid, "--no-cursor", "--window-id", pair[title]["id"],
+         "read", field["ref_id"], fail=True)
+    item, = [n for n in result["data"]["nodes"] if n["role"] == "listitem" and n.get("name") == "Second"]
+    for _ in range(2):
+        call(*args, "select", item["ref_id"])
+        assert read(item)["selected"]
+    if panel["active"]:
+        if os.name != "nt" and "XDG_CACHE_HOME" in env:
+            import fcntl
+            lock = Path(env["XDG_CACHE_HOME"]) / "cyberhand" / "desktop.lock"
+            with lock.open("rb") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert read(field)["enabled"]
+                error = call(*args, "focus", field["ref_id"], fail=True)["error"]
+                assert "coordinate input is busy" in error, error
+        call(*args, "focus", field["ref_id"])
+        assert read(field)["focused"]
+        focused = call(*args, "find", "--role", "textfield", "--focused")["data"]["nodes"]
+        assert len(focused) == 1 and focused[0]["value"] == field["value"]
+    else:
+        call(*args, "focus", field["ref_id"], fail=True)
+    # A query cannot disclose even the accessible name of a password.
+    assert call(*args, "find", "--name", protected)["data"]["nodes"] == []
+    for suffix in [".refs", ".jsonl"]:
+        assert protected not in (Path(env["CYBERHAND_HOME"]) / "sessions" / (sid + suffix)).read_text()
+    found = call(*args, "find", "--role", "textfield")["data"]["nodes"]
+    return panel["active"], [*args, "read", found[0]["ref_id"]]
+
+
 if __name__ == "__main__":
     before = reference()
     initial = state()
@@ -483,5 +620,23 @@ if __name__ == "__main__":
         assert len(samples) == 1, ("pointer deltas and foreground changes",
                                    [(x-initial[0], y-initial[1], focus != initial[2], focus == window)
                                     for x, y, focus in list(samples)[:10]])
+        selected, focused, close = details()
+        settle()
+
+        def responsive(fn, *args, **kwargs):
+            future = pool.submit(fn, *args, **kwargs)
+            while not future.done():
+                pump()
+                time.sleep(.002)
+            return future.result()
+
+        was_active, stale = responsive(exercise_details, env)
+        pump()
+        assert selected() and focused() == was_active
+        assert state()[:2] == initial[:2] and field_value() == field_text
+        close()
+        settle()
+        responsive(caller(env), *stale, fail=True)
         print(json.dumps(dict(platform=sys.platform, daemon=daemon, checked=checked(), colors=colors,
-                              custom="#ba4871", pointer_and_focus_samples=count)))
+                              custom="#ba4871", pointer_and_focus_samples=count,
+                              verified_selection=True, verified_focus=was_active)))
