@@ -142,7 +142,8 @@ async fn receive_reply(stream: &mut (impl AsyncRead + Unpin)) -> Result<Response
 }
 
 /// A persistent client for other Rust applications. A failed or cancelled
-/// exchange poisons this connection. Never replay an action on a fresh socket.
+/// exchange, or a user stop, ends the connection. Never replay an action
+/// on a fresh socket.
 pub struct Client {
     pipe: Option<native::Pipe>,
     pid: u32,
@@ -187,8 +188,8 @@ impl Client {
         self.pid
     }
 
-    /// Local eligibility, without a network probe. A cancelled exchange loses
-    /// its pipe, while rejection before sending leaves it available for reuse.
+    /// Local eligibility, without a network probe. Cancellation and user
+    /// stops close the pipe. Rejection before sending leaves it reusable.
     pub fn can_execute(&self) -> bool {
         !self.control_only && self.pipe.is_some()
     }
@@ -205,12 +206,17 @@ impl Client {
         })
         .await
         .context("IPC exchange timed out")??;
-        self.pipe = Some(pipe);
+        // Return the final receipt normally, but never admit another action
+        // from a queue whose owner has not yet handled the stop.
+        if !response.user_stopped() {
+            self.pipe = Some(pipe);
+        }
         Ok(response)
     }
 
     pub async fn execute(&mut self, request: Request) -> Result<Response> {
         ensure!(!self.control_only, "desktop service is at capacity");
+        ensure!(self.pipe.is_some(), "desktop connection closed");
         let result = self.exchange(Call::Use(Box::new(request))).await;
         if self.pipe.is_none() {
             result.context("desktop response lost; inspect the desktop before retrying")
@@ -234,6 +240,14 @@ fn status(running: bool) -> Response {
         info: json!({"status":"ok", "pid":std::process::id(), "running":running}),
         jpeg: None,
     }
+}
+
+// A final reply must reach its reader before the Windows pipe disappears.
+// Wait for the peer to close its end, but never decode another request.
+async fn final_reply(pipe: &mut native::Connection, response: &Response) -> Result<()> {
+    timeout(TRANSFER, reply(pipe, response)).await??;
+    let _ = timeout(CONNECT, pipe.read_u8()).await;
+    Ok(())
 }
 
 async fn serve_client(
@@ -268,6 +282,10 @@ async fn serve_client(
                 }
             }
         };
+        if response.user_stopped() {
+            final_reply(&mut pipe, &response).await?;
+            return Ok(None);
+        }
         timeout(TRANSFER, reply(&mut pipe, &response)).await??;
         // A long-lived client must not keep the last screen or tree in RAM.
         drop(response);
@@ -323,11 +341,7 @@ impl Server {
                 drop(self.listener);
                 clients.shutdown().await;
                 drop(self.computer);
-                timeout(TRANSFER, reply(&mut stop, &status(false))).await??;
-                // Closing a Windows pipe can discard an unread write. Let the
-                // requester consume the acknowledgement and close its end.
-                let _ = timeout(CONNECT, stop.read_u8()).await;
-                Ok(())
+                final_reply(&mut stop, &status(false)).await
             })
             .await
     }
@@ -403,6 +417,46 @@ mod tests {
             Call::Status
         ));
         assert!(frame(&image.info, Some(MAX_JPEG + 1)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn user_stop_delivers_one_final_receipt_and_disables_queued_requests() -> Result<()> {
+        // Use the real OS transport without acquiring desktop input. An
+        // ordinary action error leaves the connection available for a fix.
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let mut listener = native::Listener::bind(path)?;
+        let server = async {
+            let mut pipe = listener.accept().await?;
+            assert!(matches!(receive_call(&mut pipe).await?, Call::Status));
+            reply(&mut pipe, &status(true)).await?;
+            assert!(matches!(receive_call(&mut pipe).await?, Call::Use(_)));
+            let mut response = Response {
+                info: json!({"status":"error","error":"invalid target"}),
+                jpeg: None,
+            };
+            reply(&mut pipe, &response).await?;
+            assert!(matches!(receive_call(&mut pipe).await?, Call::Use(_)));
+            response.info = json!({"status":"handoff","reason":"user_stop","message":"Stopped."});
+            final_reply(&mut pipe, &response).await
+        };
+        let client = async {
+            let mut client = Client::connect(path).await?.unwrap();
+            let request = || Request::new(Action::Pointer, Options::default());
+            let error = client.execute(request()?).await?;
+            assert!(!error.user_stopped() && client.can_execute());
+            let last = client.execute(request()?).await?.into_result()?;
+            assert!(last.user_stopped() && !client.can_execute());
+            assert_eq!(last.info["message"], "Stopped.");
+            let err = client.execute(request()?).await.err().unwrap();
+            assert_eq!(err.to_string(), "desktop connection closed");
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
         Ok(())
     }
 

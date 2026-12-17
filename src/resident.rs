@@ -284,6 +284,11 @@ pub async fn connect(home: &Path) -> Result<()> {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{out}")?;
         stdout.flush()?;
+        // The reader may already have buffered another line. Return the
+        // stop receipt before closing stdout and discard all unread input.
+        if !client.can_execute() {
+            break;
+        }
     }
     Ok(())
 }

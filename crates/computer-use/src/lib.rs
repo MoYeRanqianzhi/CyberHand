@@ -51,6 +51,13 @@ fn describe_region(info: &mut Value, id: &str, region: desktop::Region) {
 }
 
 impl Response {
+    /// A user stop ends the current sequence of actions, even if cleanup
+    /// also reported an error. A normal model handoff has no such effect.
+    /// Discard queued actions and wait for new user instructions.
+    pub fn user_stopped(&self) -> bool {
+        self.info.get("reason").and_then(Value::as_str) == Some("user_stop")
+    }
+
     pub fn into_result(self) -> Result<Self> {
         if self.info["status"] == "error" {
             anyhow::bail!(

@@ -56,6 +56,7 @@ To stop, tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_m
 Local service (optional)
   cyberhand use daemon start|status|stop
   cyberhand use connect      One JSON array of action arguments per line
+                            A user stop returns one final receipt and closes this connection.
   By default, use connects to an existing service or runs once locally.
   To stop an action, tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms).
 

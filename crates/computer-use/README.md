@@ -180,6 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、协议不兼容或传输中断会返回错误。取消已发出的请求会关闭这条连接，服务检测到断连后会中断后续操作并释放输入锁。已经送出的动作无法撤销。若响应丢失，应先检查桌面状态。
 
+收到响应后先检查 `response.user_stopped()`。它为真时，`Client::can_execute()` 已转为 `false`，服务仅结束这条连接。宿主应丢弃尚未执行的动作，等用户允许后再连接。直接在进程内使用 `Computer::execute` 时也应检查此标志并停止自己的操作循环。
+
 ## 任务、光标与信任边界
 
 使用绝对路径指定本地状态目录。目录中的 `config.json` 可配置 `cursor.name`、`cursor.detail`、`cursor.enabled` 和 `cursor.required`。颜色、任务、光标标记都在该目录下。物理输入锁由同一用户的进程共享。控制器不持有空闲任务的锁，不在空闲时捕获屏幕。
