@@ -1,6 +1,6 @@
 //! Keep the native surface and JPEG encoder on the same thread. A frame can
 //! then go directly from GDI or MIT-SHM to the codec without a BGRA copy.
-use super::{Desktop, Display, Region, ScreenCapture, jpeg};
+use super::{Desktop, Display, JpegEncoder, Region, ScreenCapture, bgra};
 use anyhow::{Context, Result};
 use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
@@ -54,8 +54,10 @@ impl Desktop {
             .name("cyberhand-screenshot".into())
             .spawn(move || {
                 let _permit = permit;
-                let mut screen = match ScreenCapture::for_region(&output, region) {
-                    Ok(screen) => screen,
+                let setup = ScreenCapture::for_region(&output, region)
+                    .and_then(|screen| Ok((screen, JpegEncoder::new()?)));
+                let (mut screen, mut encoder) = match setup {
+                    Ok(pair) => pair,
                     Err(e) => {
                         let _ = request.send(Err(e));
                         return;
@@ -76,7 +78,11 @@ impl Desktop {
                     if request.send(Ok(result)).is_err() || image.is_closed() {
                         break;
                     }
-                    if image.send(jpeg(pixels, region.size)).is_err() {
+                    let encoded = bgra(pixels, region.size).and_then(|frame| encoder.encode(frame));
+                    // A failed codec need not be reusable. Retire it along
+                    // with the surface after delivering the error.
+                    let failed = encoded.is_err();
+                    if image.send(encoded).is_err() || failed {
                         break;
                     }
                     // A burst may reuse one surface. Keep the other slot
@@ -103,6 +109,64 @@ impl Desktop {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    // Run with cargo test --release -p cyberhand-computer-use --lib
+    // measure_jpeg_reuse -- --ignored --nocapture --test-threads=1
+    #[cfg(not(debug_assertions))]
+    #[test]
+    #[ignore = "compares JPEG allocation strategies on synthetic frames"]
+    fn measure_jpeg_reuse() -> Result<()> {
+        use crate::desktop::jpeg;
+        use std::{hint::black_box, time::Instant};
+
+        for size @ [w, h] in [[320, 200], [1280, 800], [2560, 1600]] {
+            let mut encoder = JpegEncoder::new()?;
+            let mut pixels = vec![245; (w * h * 4) as usize];
+            // Text-sized features and a gradient exercise buffer growth.
+            // The solid frame exposes any extra overhead on tiny outputs.
+            for pattern in ["solid", "mixed"] {
+                if pattern == "mixed" {
+                    for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (x, y) = (i % w as usize, i / w as usize);
+                        if x < w as usize / 2 {
+                            if x % 9 < 5 && y % 15 < 10 {
+                                p[..3].fill(27);
+                            }
+                        } else {
+                            let fine = (i.wrapping_mul(2_654_435_761) >> 24) & 31;
+                            p[..3].copy_from_slice(&[(x / 3 + fine) as u8, (y / 2) as u8, 95]);
+                        }
+                    }
+                }
+                let reference = jpeg(&pixels, size)?;
+                assert_eq!(encoder.encode(bgra(&pixels, size)?)?, reference);
+                let mut times = [Vec::new(), Vec::new()];
+                for _ in 0..20 {
+                    for i in [0, 1, 1, 0] {
+                        let start = Instant::now();
+                        let result = if i == 0 {
+                            jpeg(black_box(&pixels), size)?
+                        } else {
+                            encoder.encode(bgra(black_box(&pixels), size)?)?
+                        };
+                        times[i].push(start.elapsed());
+                        assert_eq!(result, reference);
+                    }
+                }
+                for (label, mut samples) in ["fresh", "reuse"].into_iter().zip(times) {
+                    samples.sort_unstable();
+                    let ms = |i: usize| samples[i].as_secs_f64() * 1000.;
+                    println!(
+                        "{w}x{h} {pattern} {label} bytes={} n=40 p50_ms={:.3} p95_ms={:.3}",
+                        reference.len(),
+                        ms(19),
+                        ms(37)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     // The controller stays alive throughout. Recovering both permits proves
     // that an idle or abandoned worker dropped its surface, even if a stale

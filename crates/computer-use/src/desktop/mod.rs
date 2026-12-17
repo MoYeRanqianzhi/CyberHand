@@ -777,7 +777,12 @@ impl Drop for Hold<'_> {
 
 /// Encode a tightly packed, top-down BGRA frame at quality 85 with 4:2:0
 /// chroma sampling. The fourth channel is padding, independent of opacity.
-pub fn jpeg(data: &[u8], [w, h]: Point) -> Result<Vec<u8>> {
+pub fn jpeg(data: &[u8], size: Point) -> Result<Vec<u8>> {
+    let image = bgra(data, size)?;
+    JpegEncoder::new()?.encode(image)
+}
+
+fn bgra(data: &[u8], [w, h]: Point) -> Result<turbojpeg::Image<&[u8]>> {
     // Validate the public slice before passing it to the codec, which
     // asserts its stride and length invariants even in release builds.
     let width = usize::from(u16::try_from(w)?);
@@ -787,16 +792,40 @@ pub fn jpeg(data: &[u8], [w, h]: Point) -> Result<Vec<u8>> {
         width != 0 && height != 0 && pitch.checked_mul(height) == Some(data.len()),
         "unexpected desktop pixel format"
     );
-    let image = turbojpeg::Image {
+    Ok(turbojpeg::Image {
         pixels: data,
         width,
         pitch,
         height,
         format: turbojpeg::PixelFormat::BGRA,
-    };
-    // TurboJPEG owns its allocation and releases it through tj3Free. Copy
-    // only the compressed bytes into the embedding application's allocator.
-    Ok(turbojpeg::compress(image, 85, turbojpeg::Subsamp::Sub2x2)?.to_vec())
+    })
+}
+
+// TurboJPEG remembers the allocated capacity when given the same buffer
+// and compressor. Keep the pair local to one burst so a detailed frame
+// doesn't force repeated buffer growth or leave a persistent allocation.
+struct JpegEncoder {
+    codec: turbojpeg::Compressor,
+    output: turbojpeg::OutputBuf<'static>,
+}
+
+impl JpegEncoder {
+    fn new() -> Result<Self> {
+        let mut codec = turbojpeg::Compressor::new()?;
+        codec.set_quality(85)?;
+        codec.set_subsamp(turbojpeg::Subsamp::Sub2x2)?;
+        Ok(Self {
+            codec,
+            output: turbojpeg::OutputBuf::new_owned(),
+        })
+    }
+
+    fn encode(&mut self, image: turbojpeg::Image<&[u8]>) -> Result<Vec<u8>> {
+        self.codec.compress(image, &mut self.output)?;
+        // TurboJPEG releases its own allocation through tj3Free. Only the
+        // compressed bytes move to the embedding application's allocator.
+        Ok(self.output.to_vec())
+    }
 }
 
 fn resolve_keys<'a>(
@@ -878,6 +907,24 @@ mod tests {
         }
         assert!(jpeg(&[0; 3], [1, 1]).is_err());
         assert!(jpeg(&[0; 5], [1, 1]).is_err());
+    }
+
+    #[test]
+    fn jpeg_reuse_preserves_independent_images_as_output_grows_and_shrinks() -> Result<()> {
+        let size = [161, 113];
+        let solid = vec![220; 161 * 113 * 4];
+        let detail: Vec<_> = (0..solid.len())
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 20) as u8)
+            .collect();
+        let mut encoder = JpegEncoder::new()?;
+        let first = encoder.encode(bgra(&solid, size)?)?;
+        let second = encoder.encode(bgra(&detail, size)?)?;
+        let third = encoder.encode(bgra(&solid, size)?)?;
+        assert!(second.len() > first.len() * 4);
+        assert_eq!(first, jpeg(&solid, size)?);
+        assert_eq!(second, jpeg(&detail, size)?);
+        assert_eq!(third, first);
+        Ok(())
     }
 
     #[test]
