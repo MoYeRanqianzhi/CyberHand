@@ -2,8 +2,8 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use cyberhand::{
-    agent::Request as ModelTask,
     config::{self, Config, Input, Vision},
+    exec,
 };
 use cyberhand_use::{
     Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
@@ -144,7 +144,8 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             let mut cfg = Config::read(&home)?;
             let computer = Computer::new(home)?.with_cli_badges();
             let style = std::mem::take(&mut cfg.cursor);
-            let req = ModelTask::new(cfg.model(model.as_deref())?, options.input, vision, &task)?;
+            let req =
+                exec::Request::new(cfg.model(model.as_deref())?, options.input, vision, &task)?;
             let origin = options.resolve()?;
             let mut state = computer
                 .begin(&options, origin, style, Some(&task), out)

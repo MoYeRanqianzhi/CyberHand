@@ -1,4 +1,5 @@
-//! A delegated run has one action consumer, even while video is flowing.
+//! `exec` handles one delegated desktop task and returns control to its caller.
+//! A task has one action consumer, even while video is flowing.
 //! Transport adapters cannot choose another endpoint or a different input
 //! backend after a task has started.
 mod commands;
