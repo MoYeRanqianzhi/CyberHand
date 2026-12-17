@@ -307,7 +307,9 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 }
 ```
 
-可用动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。任务目录中的 `.refs` 文件只记录最新快照的原生身份和校验信息，不保存控件树、屏幕坐标或输入文本。应用报告为密码的控件会隐藏名称和值。
+`focus REF` 将键盘焦点移到前台窗口内可聚焦的控件。它和坐标操作共用输入锁，不会把后台窗口带到前台。检测到按键或鼠标按钮按下时会交还控制。Linux 需要能核验输入状态的 X11 会话。`select REF` 通过应用的原生选择接口选择列表项，单选时替换原项，多选时保留已有选项。已选项可重复选择。
+
+其他动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。任务目录中的 `.refs` 文件只记录最新快照的原生身份和校验信息，不保存控件树、屏幕坐标或输入文本。应用报告为密码的控件会隐藏名称和值。
 
 ## Agent 光标
 

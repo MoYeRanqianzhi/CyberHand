@@ -78,7 +78,8 @@ Coordinate actions (physical pixels, positive scroll right/down)
 Accessibility actions (use --session with refs from the same snapshot)
   list-windows   snapshot   find [--role ROLE] [--name TEXT] [--focused]
   find requires at least one filter and replaces the previous snapshot.
-  read REF   click REF   set-value REF TEXT   toggle REF
+  read REF   focus REF   select REF   click REF   set-value REF TEXT   toggle REF
+  focus requires the foreground window and exclusive access to physical input.
   check REF   uncheck REF   expand REF   collapse REF   scroll-to REF
   scroll REF up|down|left|right AMOUNT")]
     Use {

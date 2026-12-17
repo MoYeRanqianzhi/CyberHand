@@ -124,6 +124,17 @@ def exercise(ui, root, pool):
                 assert step(*controls, "read", ref)["node"]["focused"]
 
             focused()
+            # Move focus away and back through the native provider. A no-op
+            # that reports success on an already focused field cannot pass.
+            refreshed = step(*controls, "snapshot")["nodes"]
+            box, = [n for n in refreshed if n.get("name") == ui.labels[0] and n.get("ref_id")]
+            field, = [n for n in refreshed if n.get("role") == "textfield"]
+            ref = field["ref_id"]
+            step(*controls, "focus", box["ref_id"])
+            assert step(*controls, "read", box["ref_id"])["node"]["focused"]
+            assert not step(*controls, "read", ref)["node"]["focused"]
+            step(*controls, "focus", ref)
+            focused()
             step(*task, "press", "end")
             focused()
             step(*task, "text", suffix)

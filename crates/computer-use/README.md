@@ -112,6 +112,8 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 在 `Options.input` 设置 `config::Input::Accessibility`。按角色、名称子串或焦点过滤时，将 `access::Action::Find(access::Query { role: Some("textfield".into()), ..Default::default() })` 包在 `Action::Accessibility` 中。它会生成一批新引用。要核验一次修改，传入 `access::Action::Read { r#ref: id }`，从 `info["data"]["node"]` 读取最新属性，其他引用仍然可用。
 
+使用 `access::Action::Focus { r#ref: id }` 在前台窗口内聚焦控件。它和坐标操作共享输入锁，等待中的原生调用结束前不会提前释放锁。用 `access::Action::Select { r#ref: id }` 选择列表项，多选列表会保留已有选项。两种操作都要核验应用报告的最终状态。
+
 ### 连续读取原始帧
 
 需要自行编码或分析像素时，在采集线程上创建 `let mut screen = cyberhand_computer_use::desktop::ScreenCapture::open()?`。先取 `screen.size()`，再重复调用 `screen.frame()?`。返回的借用切片按从上到下、每像素四字节 BGRA 排列，第四个字节不用作透明度。下一帧会复用采集内存，需要长期保存时请自行复制。显示尺寸变化后重新打开采集器并更新坐标范围。
