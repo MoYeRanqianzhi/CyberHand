@@ -144,6 +144,7 @@ def exercise(binary):
             invoke(binary, env, "--continue", "screenshot", cwd=temp, fail=True)
             with connection(binary, client, cwd=work) as send:
                 saved = send("--session", sid, "screenshot", "--output", "new shot.jpg")
+                assert saved["status"] == "ok", saved.get("error", saved["status"])
                 assert saved["execution"] == "daemon" and Path(saved["path"]) == work / "new shot.jpg"
                 original = Path(saved["path"]).read_bytes()
                 assert send("--session", sid, "screenshot", "new shot.jpg")["status"] == "error"

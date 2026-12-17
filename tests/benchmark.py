@@ -44,6 +44,21 @@ def log(**fields):
     print(json.dumps(fields), flush=True)
 
 
+def capture_workers(pid):
+    """Sample between bursts, keeping process discovery out of request timing."""
+    if os.name != "nt":
+        return {}
+    import psutil
+    workers = {}
+    for child in psutil.Process(pid).children():
+        try:
+            # Include creation time so a reused PID cannot join two counters.
+            workers[(child.pid, child.create_time())] = resources(child.pid)
+        except psutil.NoSuchProcess:
+            return None  # Expiry raced discovery. Do not report a zero cost.
+    return workers
+
+
 def benchmark(binary, samples, stress, idle, move):
     with tempfile.TemporaryDirectory(prefix="cyberhand-bench-") as home:
         env = environment(home)
@@ -75,9 +90,12 @@ def benchmark(binary, samples, stress, idle, move):
                 # The OS high-water mark covers transient capture allocations
                 # missed by sampling the resident set after each operation.
                 usage = {}
+                capture = pid is not None and case[0] == "screenshot" and os.name == "nt"
                 for i in range(samples + 1):
                     if pid is not None and i == 1:
                         before = resources(pid)
+                        if capture:
+                            workers = capture_workers(pid)
                     if case[0] == "move":
                         case[1] = str(100 + i % 2)
                     begin = time.perf_counter_ns()
@@ -100,6 +118,19 @@ def benchmark(binary, samples, stress, idle, move):
                     after = resources(pid)
                     usage = dict(service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
                                  service=after)
+                    if capture:
+                        ends = capture_workers(pid)
+                        usage["workers"] = list(ends.values()) if ends is not None else None
+                        # A high-water mark belongs to one process. Simultaneous
+                        # RSS samples can be summed, independent peaks cannot.
+                        if ends is not None:
+                            usage["group_rss_mib"] = round(after["rss_mib"] + sum(
+                                w["rss_mib"] for w in ends.values()), 2)
+                        if workers is not None and ends is not None and workers.keys() == ends.keys():
+                            usage["group_cpu_ms"] = round(usage["service_cpu_ms"] + sum(
+                                ends[k]["cpu_ms"] - w["cpu_ms"] for k, w in workers.items()), 3)
+                        else:
+                            usage["group_cpu_ms"] = None
                 log(mode=mode, action=" ".join(case), samples=samples,
                     first_ms=round(first_ms, 3), **usage,
                     median_ms=round(statistics.median(times), 3),

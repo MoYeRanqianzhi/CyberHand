@@ -203,6 +203,23 @@ fn measure_capture_stages() -> Result<()> {
         }
         report(&format!("{label} borrowed"), borrowed);
         report(&format!("{label} jpeg"), encode);
+        #[cfg(windows)]
+        if size == display.size() {
+            // Include startup and fallback reads. A static output or an
+            // unsupported driver may serve every request through GDI.
+            stream.prepare_stream();
+            let mut prepared = Vec::new();
+            for _ in 0..40 {
+                let start = Instant::now();
+                let data = stream.frame()?;
+                prepared.push(start.elapsed());
+                assert_eq!(data.len(), (size[0] * size[1]) as usize * 4);
+                // Consume the bytes just as in the baseline. The interval
+                // between reads affects whether a new presentation exists.
+                std::hint::black_box(jpeg(data, size)?);
+            }
+            report(&format!("{label} prepared"), prepared);
+        }
     }
     // Isolate the separately owned path. Its allocations should not evict
     // the borrowed stream's surface from cache between repeated reads.
