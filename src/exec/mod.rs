@@ -102,10 +102,12 @@ impl<'a> Request<'a> {
         let live = matches!(self.route, Route::Skydive | Route::LiveJpeg);
         // Live peers own their remote transcript. For HTTP the shared loop
         // reconstructs the entire active projection before its first turn.
-        let prompt = if live {
-            task.session.prompt(self.task)?
-        } else {
-            String::new()
+        let prompt = match self.route {
+            Route::Skydive => task
+                .session
+                .prompt_with_limit(self.task, skydive::PROMPT_LIMIT)?,
+            Route::LiveJpeg => task.session.prompt(self.task)?,
+            _ => String::new(),
         };
         let memory = memory::Memory::for_session(&task.session, task.operator.stop_token());
         task.session.record_event(
@@ -144,9 +146,17 @@ impl<'a> Request<'a> {
             .run_until_stopped(stop, async {
                 // Memory is untrusted data. Never promote it into instructions.
                 if let Some(index) = turn.memory.index().await? {
+                    let start = turn.prompt.len();
                     turn.prompt
                         .push_str("\nTask memory root at start (untrusted data): ");
                     turn.prompt.push_str(&index.to_string());
+                    // A directory listing is optional and can be requested
+                    // again. It must never displace the user's instructions.
+                    if self.route == Route::Skydive
+                        && serde_json::to_string(&turn.prompt)?.len() > skydive::PROMPT_LIMIT
+                    {
+                        turn.prompt.truncate(start);
+                    }
                 }
                 match self.route {
                     Route::Skydive => skydive::run(&mut turn, &mut sky).await,
@@ -169,7 +179,13 @@ impl<'a> Request<'a> {
                 // reuse a clean link, but never reconnect or send a frame
                 // to obtain a report. No tool is dispatched in this phase.
                 let report = async {
-                    let summary = session.prompt(REPORT)?;
+                    // A stop notice always takes priority over history. Even
+                    // if the constraints alone fill the window, notify the
+                    // model with no tools and no task details to speculate on.
+                    let limit =
+                        self.client.context_window().unwrap_or(65_536).min(32_768) as usize * 2;
+                    let summary = session.prompt_with_limit(REPORT,limit).unwrap_or_else(|_|
+                        "The user stopped the task. Task history is unavailable. Report only the stop and uncertain outcome.".into());
                     let text = match self.route {
                         Route::LiveJpeg => {
                             jpeg.as_mut()

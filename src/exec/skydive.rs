@@ -28,6 +28,9 @@ use webrtc::{
 
 const STARTUP: Duration = Duration::from_secs(25);
 const MAX_EVENT: usize = 65536;
+// Two UUIDs and the fixed fields of input.text.append precede the task.
+// Account for the escaped JSON string itself in the session projection.
+pub(super) const PROMPT_LIMIT: usize = MAX_EVENT - 160;
 
 pub(super) struct Connection {
     pc: RTCPeerConnection,
@@ -126,12 +129,53 @@ async fn negotiate(turn: &Turn<'_>, pc: &RTCPeerConnection) -> Result<String> {
 
 async fn send(dc: &RTCDataChannel, mut v: Value) -> Result<()> {
     v["event_id"] = json!(Uuid::new_v4().to_string());
-    let data = v.to_string();
+    send_encoded(dc, v.to_string()).await
+}
+
+async fn send_encoded(dc: &RTCDataChannel, data: String) -> Result<()> {
     ensure!(data.len() <= MAX_EVENT, "Skydive event exceeds 64 KiB");
     timeout(Duration::from_secs(15), dc.send_text(data))
         .await
         .context("Skydive send timed out")??;
     Ok(())
+}
+
+// Assemble only complete, already serialized results. Include the UUID,
+// delimiters and JSON escaping in the channel limit. At most one finished
+// packet and the next result are staged while SCTP accepts the write.
+#[derive(Default)]
+struct Packet(String);
+
+impl Packet {
+    fn push(&mut self, item: &str) -> Result<Option<String>> {
+        let full = if self.0.len() + item.len() + 3 > MAX_EVENT {
+            self.finish()
+        } else {
+            None
+        };
+        if self.0.is_empty() {
+            self.0 = format!(
+                r#"{{"type":"computer.command.results","event_id":"{}","results":["#,
+                Uuid::new_v4()
+            );
+        } else {
+            self.0.push(',');
+        }
+        ensure!(
+            self.0.len() + item.len() + 2 <= MAX_EVENT,
+            "oversized Skydive command result"
+        );
+        self.0.push_str(item);
+        Ok(full)
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.push_str("]}");
+        Some(std::mem::take(&mut self.0))
+    }
 }
 
 async fn receive(rx: &mut mpsc::Receiver<Vec<u8>>) -> Result<Value> {
@@ -185,13 +229,16 @@ async fn events(
                 "session.created" => bail!("duplicate Skydive session creation"),
                 "computer.commands" => {
                     let (results, finish) = state.apply(turn, &v["updates"]).await?;
-                    if !results.is_empty() {
+                    let mut packet = Packet::default();
+                    for item in results.encoded() {
+                        if let Some(data) = packet.push(&item?)? {
+                            turn.operator.stop_token().check()?;
+                            send_encoded(dc, data).await?;
+                        }
+                    }
+                    if let Some(data) = packet.finish() {
                         turn.operator.stop_token().check()?;
-                        send(
-                            dc,
-                            json!({"type":"computer.command.results","results":results}),
-                        )
-                        .await?;
+                        send_encoded(dc, data).await?;
                     }
                     if let Some(result) = finish {
                         return Ok(result);
@@ -336,4 +383,40 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
     ));
     let connection = link.insert(Connection { pc, channel: None });
     connect(turn, connection, track).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_escaped_receipts_without_dropping_or_reordering_any() -> Result<()> {
+        let mut packet = Packet::default();
+        let mut events = vec![];
+        for i in 0..30 {
+            let item = json!({"command_id":i,"output":"中\"\n".repeat(1000)});
+            events.extend(packet.push(&item.to_string())?);
+        }
+        events.extend(packet.finish());
+        assert!(events.len() > 1);
+        let mut next = 0;
+        for data in events {
+            assert!(data.len() <= MAX_EVENT);
+            let event: Value = serde_json::from_str(&data)?;
+            assert!(event["event_id"].is_string());
+            for receipt in event["results"].as_array().unwrap() {
+                assert_eq!(receipt["command_id"], next);
+                next += 1;
+            }
+        }
+        assert_eq!(next, 30);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_size_prompt_fits_the_submission_envelope() {
+        let event = json!({"type":"input.text.append","source":"typed","text":"a".repeat(PROMPT_LIMIT-2),
+            "event_id":Uuid::new_v4().to_string(),"submission_id":Uuid::new_v4().to_string()});
+        assert!(event.to_string().len() <= MAX_EVENT);
+    }
 }

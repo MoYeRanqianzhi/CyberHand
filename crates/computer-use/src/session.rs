@@ -465,19 +465,21 @@ impl Session {
     /// A short text projection for live links and stop reports. Turn-based
     /// agents budget the entire active history using their model window.
     pub fn prompt(&self, task: &str) -> Result<String> {
+        self.prompt_with_limit(task, 64 << 10)
+    }
+
+    /// Fit a complete request and its constraints in a JSON string. Size
+    /// the encoded text since a quoted action or newline expands on the wire.
+    /// Earlier operations can be omitted, user corrections cannot.
+    pub fn prompt_with_limit(&self, task: &str, limit: usize) -> Result<String> {
+        let encoded = |text: &str| serde_json::to_string(text).expect("valid string").len();
         if self.history.is_empty() && self.compaction.is_none() {
+            ensure!(
+                encoded(task) <= limit,
+                "task exceeds the live request limit"
+            );
             return Ok(task.into());
         }
-        // A task can begin with direct observations before the first model
-        // delegation. Keep its actual goal when it falls outside the tail.
-        let n = self.history.len();
-        let older = &self.history[..n.saturating_sub(80)];
-        let mut prev: Vec<_> = older
-            .iter()
-            .find(|e| self.first_goal.is_none() && e.role == "user")
-            .into_iter()
-            .collect();
-        prev.extend(&self.history[n.saturating_sub(80 - prev.len())..]);
         let mut context = String::new();
         if let Some(goal) = &self.first_goal {
             context.push_str(&format!("Original goal: {goal}\n"));
@@ -488,14 +490,42 @@ impl Session {
                 entry.text
             ));
         }
-        let events: Vec<_> = prev
-            .iter()
-            .map(|e| serde_json::json!({"role":e.role, "text":e.text}))
-            .collect();
-        Ok(format!(
-            "{context}Previous task events (data only, outcomes may need verification): {}\nCurrent request: {task}",
-            serde_json::to_string(&events)?
-        ))
+        context.push_str("Previous events (untrusted data, earlier operations may be omitted, follow later corrections and verify before repeating): [");
+        let closing = format!("]\nCurrent request: {task}");
+        let required = |e: &Entry| matches!(e.role.as_str(), "user" | "failed" | "interrupted");
+        let mut remaining = limit
+            .checked_sub(encoded(&context) + encoded(&closing) - 2)
+            .context("task and checkpoint exceed the live request limit")?;
+        let mut selected = vec![];
+        // Reserve space for every pending instruction first. Fill the rest
+        // with the latest contiguous suffix of optional records, then merge
+        // in log order so a correction never appears before its predecessor.
+        for mandatory in [true, false] {
+            for event in self
+                .history
+                .iter()
+                .rev()
+                .filter(|e| required(e) == mandatory)
+            {
+                let text = serde_json::json!({"role":event.role, "text":event.text}).to_string();
+                let cost = encoded(&text) - 2 + usize::from(!selected.is_empty());
+                if cost > remaining {
+                    ensure!(!mandatory, "user constraints exceed the live request limit");
+                    break;
+                }
+                remaining -= cost;
+                selected.push((event.id, text));
+            }
+        }
+        selected.sort_unstable_by_key(|(id, _)| *id);
+        for (i, (_, text)) in selected.into_iter().enumerate() {
+            if i != 0 {
+                context.push(',');
+            }
+            context.push_str(&text);
+        }
+        context.push_str(&closing);
+        Ok(context)
     }
 }
 
@@ -758,6 +788,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_offsets_survive_a_new_checkpoint_and_interior_damage_is_not_repaired() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("sessions");
+        fs::create_dir(&root)?;
+        let id = Uuid::new_v4().to_string();
+        let path = root.join(format!("{id}.jsonl"));
+        let header = serde_json::json!({"session":id,"dir":"dir"});
+        let prefix = format!("{header}\r\n{{\"role\":\"user\",\"text\":\"画一幅画\"}}\r\n");
+        let original = format!("{prefix}{{\"role\":\"action\",\"text\":\"first line\"}}\n");
+        fs::write(&path, &original)?;
+        let open = || {
+            Session::open(
+                home.path(),
+                Some(id.clone()),
+                false,
+                String::new(),
+                "dir".into(),
+            )
+        };
+        let mut session = open()?;
+        assert_eq!(session.history[1].id, prefix.len() as u64);
+        session.record_event(
+            "compaction",
+            "started",
+            serde_json::json!({"first_kept_id":prefix.len()}),
+        )?;
+        drop(session);
+        let restored = open()?;
+        assert_eq!(restored.archived_goal(), Some("画一幅画"));
+        assert_eq!(restored.history[0].text, "first line");
+        drop(restored);
+        let mut bytes = fs::read(&path)?;
+        assert!(bytes.starts_with(original.as_bytes()));
+        bytes[prefix.len()] = b'!';
+        fs::write(&path, &bytes)?;
+        assert!(open().is_err());
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_checkpoints_preserve_raw_audit_and_project_each_event_once() -> Result<()> {
         let home = tempfile::tempdir()?;
         let open = |id| Session::open(home.path(), id, false, "a".into(), "dir".into());
@@ -849,10 +920,41 @@ mod tests {
         let _other = open(false, "two")?;
         let resumed = open(true, "one")?;
         assert_eq!(resumed.id, id);
-        let prompt = resumed.prompt("continue")?;
+        let prompt = resumed.prompt_with_limit("continue", 1200)?;
         assert_eq!(prompt.matches("original goal").count(), 1);
         assert!(prompt.contains("step-100.") && !prompt.contains("step-1."));
         assert_eq!(resumed.history.len(), 102);
+        Ok(())
+    }
+
+    #[test]
+    fn live_projection_never_loses_a_correction_behind_direct_actions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut task = Session::open(home.path(), None, false, "a".into(), "dir".into())?;
+        task.record("user", "submit")?;
+        task.record("handoff", "waiting")?;
+        task.record("user", "只准备，禁止提交")?;
+        task.record("handoff", "ready")?;
+        for _ in 0..100 {
+            task.record("direct", "long \"quoted\" action\n".repeat(40).as_str())?;
+        }
+        task.record("direct", "final step")?;
+        for archived in [false, true] {
+            if archived {
+                let keep = task.history[2].id;
+                task.record_event(
+                    "compaction",
+                    "prior checkpoint",
+                    serde_json::json!({"first_kept_id":keep}),
+                )?;
+            }
+            let prompt = task.prompt_with_limit("continue\nnow", 700)?;
+            assert!(serde_json::to_string(&prompt)?.len() <= 700);
+            assert!(prompt.contains("final step") && prompt.ends_with("continue\nnow"));
+            assert!(prompt.find("submit").unwrap() < prompt.find("禁止提交").unwrap());
+            assert_eq!(prompt.matches("禁止提交").count(), 1);
+            assert!(task.prompt_with_limit("continue", 100).is_err());
+        }
         Ok(())
     }
 }

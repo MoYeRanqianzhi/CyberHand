@@ -5,12 +5,42 @@ use super::{Finish, Turn, memory};
 use crate::desktop::{Action, Point};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+
+// An evicted command ID would make an old click executable again. End the
+// delegation at a bounded ledger instead. The limits apply independently
+// to many small commands and to commands returning large memory pages.
+const RECEIPT_COUNT: usize = 65_536;
+const RECEIPT_BYTES: usize = 8 << 20;
+
+#[derive(serde::Serialize)]
+struct ResultItem<'a> {
+    command_id: &'a str,
+    #[serde(flatten)]
+    receipt: &'a Value,
+}
+
+/// Store only references in the outgoing batch. Hundreds of repeated
+/// inspections can otherwise expand one small packet into many megabytes.
+pub(super) struct ResultBatch<'a>(Vec<(&'a str, Arc<Value>)>);
+
+impl ResultBatch<'_> {
+    pub fn encoded(&self) -> impl Iterator<Item = Result<String>> {
+        self.0.iter().map(|(command_id, receipt)| {
+            Ok(serde_json::to_string(&ResultItem {
+                command_id,
+                receipt,
+            })?)
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Commands {
-    receipts: HashMap<String, Value>,
+    receipts: HashMap<String, Arc<Value>>,
+    bytes: usize,
     last_memory: Option<Value>,
+    inspection: Option<Arc<Value>>,
     pub paused: bool,
 }
 
@@ -171,11 +201,25 @@ fn updates(input: &Value) -> Result<Vec<Update<'_>>> {
 }
 
 impl Commands {
-    pub async fn apply(
+    fn remember(&mut self, id: &str, receipt: Arc<Value>) -> Option<Finish> {
+        // Charge the encoded result even if its page is shared. No entry
+        // can be forgotten while another update is eligible to execute.
+        self.bytes += id.len() + receipt.to_string().len();
+        if self.receipts.len() + 1 >= RECEIPT_COUNT || self.bytes >= RECEIPT_BYTES {
+            return Some(Finish {
+                status: "handoff",
+                message: "The Skydive command history is full. Verify progress before continuing in a new connection.".into(),
+            });
+        }
+        self.receipts.insert(id.into(), receipt);
+        None
+    }
+
+    pub async fn apply<'a>(
         &mut self,
         turn: &mut Turn<'_>,
-        input: &Value,
-    ) -> Result<(Vec<Value>, Option<Finish>)> {
+        input: &'a Value,
+    ) -> Result<(ResultBatch<'a>, Option<Finish>)> {
         ensure!(!self.paused, "desktop control is paused for review");
         let size = turn.operator.desktop()?.size();
         let mut results = vec![];
@@ -187,25 +231,30 @@ impl Commands {
             command: c,
         } in updates(input)?
         {
-            if op == "cancelled" {
-                self.receipts.entry(id.into()).or_insert_with(
-                    || json!({"command_id":id,"status":"failed","code":"cancelled"}),
-                );
+            if op == "cancelled" && !self.receipts.contains_key(id) {
+                let receipt = Arc::new(json!({"status":"failed","code":"cancelled"}));
+                if let Some(limit) = self.remember(id, receipt) {
+                    finish = Some(limit);
+                    break;
+                }
             }
             if op != "ready" {
                 continue;
             }
             if let Some(saved) = self.receipts.get(id) {
-                results.push(saved.clone());
+                results.push((id, saved.clone()));
                 continue;
             }
-            let mut receipt = json!({"command_id":id,"status":"succeeded"});
+            let mut receipt = json!({"status":"succeeded"});
             match kind {
                 "inspect" => {
-                    receipt["output"] =
-                        json!({"width":size[0],"height":size[1],"os":std::env::consts::OS});
-                    if let Some(result) = &self.last_memory {
-                        receipt["output"]["memory"] = result.clone();
+                    if self.inspection.is_none() {
+                        receipt["output"] =
+                            json!({"width":size[0],"height":size[1],"os":std::env::consts::OS});
+                        if let Some(result) = self.last_memory.take() {
+                            receipt["output"]["memory"] = result;
+                        }
+                        self.inspection = Some(Arc::new(receipt.take()));
                     }
                 }
                 // Only the reserved label is intercepted. Normal computer.text
@@ -224,6 +273,7 @@ impl Commands {
                     };
                     receipt["output"] = result.clone();
                     self.last_memory = Some(result);
+                    self.inspection = None;
                 }
                 "task.activate" | "task.dismiss" => (),
                 "stop" | "hangup" | "task.finish" => {
@@ -260,19 +310,40 @@ impl Commands {
                     }
                 },
             }
-            self.receipts.insert(id.into(), receipt.clone());
-            results.push(receipt);
+            let receipt = if kind == "inspect" {
+                self.inspection.as_ref().unwrap().clone()
+            } else {
+                Arc::new(receipt)
+            };
+            if finish.is_none() {
+                finish = self.remember(id, receipt.clone());
+            }
+            results.push((id, receipt));
             if finish.is_some() {
                 break;
             }
         }
-        Ok((results, finish))
+        Ok((ResultBatch(results), finish))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_ledgers_hand_back_control_without_evicting_earlier_results() {
+        let mut commands = Commands::default();
+        let first = Arc::new(json!({"status":"failed","code":"cancelled"}));
+        assert!(commands.remember("old", first.clone()).is_none());
+        commands.bytes = RECEIPT_BYTES - 1;
+        assert_eq!(
+            commands.remember("new", first.clone()).unwrap().status,
+            "handoff"
+        );
+        assert!(Arc::ptr_eq(&commands.receipts["old"], &first));
+        assert!(!commands.receipts.contains_key("new"));
+    }
 
     #[test]
     fn points_have_no_implicit_origin() {
