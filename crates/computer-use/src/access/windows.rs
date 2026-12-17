@@ -1,7 +1,8 @@
 //! UI Automation runs on COM MTA workers. A cache request batches native
 //! properties for observation. Mutations always reacquire a live element.
 use super::{
-    Action, Job, MAX_CONTROLS, MAX_DEPTH, Preview, Snapshot, Target, Window, cursor_point, short,
+    Action, Job, MAX_CONTROLS, MAX_DEPTH, Preview, Query, Snapshot, Target, Window, cursor_point,
+    short, text_value,
 };
 use crate::desktop::windows::{PhysicalPixels, cloak_state};
 use anyhow::{Context, Result, bail, ensure};
@@ -45,7 +46,7 @@ pub(super) struct Key {
 
 // HWNDs and PIDs can both be recycled. The process creation timestamp
 // distinguishes a new application instance even when both numbers match.
-fn owner(hwnd: isize) -> Result<Owner> {
+fn owner(hwnd: isize, app: Option<&mut String>) -> Result<Owner> {
     let mut pid = 0;
     let mut created = FILETIME::default();
     let mut exit = FILETIME::default();
@@ -58,6 +59,14 @@ fn owner(hwnd: isize) -> Result<Owner> {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         ensure!(!handle.is_null(), "cannot identify target window process");
         let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user);
+        if let Some(app) = app {
+            let mut path = [0u16; 1024];
+            let mut len = path.len() as u32;
+            if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) != 0 {
+                let name = String::from_utf16_lossy(&path[..len as usize]);
+                *app = name.rsplit('\\').next().unwrap_or_default().into();
+            }
+        }
         CloseHandle(handle);
         ensure!(ok != 0, "cannot verify target window process");
     }
@@ -68,11 +77,9 @@ fn owner(hwnd: isize) -> Result<Owner> {
     })
 }
 
-fn window(hwnd: isize) -> Option<Window> {
+fn window(hwnd: isize) -> Option<(Window, Owner)> {
     let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
     let mut title = [0u16; 1024];
-    let mut path = [0u16; 1024];
-    let mut pid = 0;
     // SAFETY: the Win32 queries validate the handle. Fixed-size buffers
     // bound text retrieved from arbitrary desktop applications.
     unsafe {
@@ -85,24 +92,31 @@ fn window(hwnd: isize) -> Option<Window> {
         if n == 0 || cloak_state(hwnd).is_some_and(|mask| mask != 0) {
             return None;
         }
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         let mut app = String::new();
-        if !process.is_null() {
-            let mut len = path.len() as u32;
-            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-            CloseHandle(process);
-            if ok != 0 {
-                let name = String::from_utf16_lossy(&path[..len as usize]);
-                app = name.rsplit('\\').next().unwrap_or_default().into();
-            }
-        }
-        Some(Window {
-            id: format!("w-{}", hwnd as isize),
-            title: String::from_utf16_lossy(&title[..n as usize]),
-            app,
-            active: GetForegroundWindow() == hwnd,
-        })
+        let process = owner(hwnd as isize, Some(&mut app)).ok()?;
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        let bounds = (IsIconic(hwnd) == 0
+            && GetWindowRect(hwnd, &mut rect) != 0
+            && rect.right > rect.left
+            && rect.bottom > rect.top)
+            .then(|| {
+                bounds(RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                })
+            });
+        Some((
+            Window {
+                id: format!("w-{:x}-{:x}-{:x}", process.pid, process.born, hwnd as usize),
+                title: String::from_utf16_lossy(&title[..n as usize]),
+                app,
+                active: GetForegroundWindow() == hwnd,
+                bounds,
+            },
+            process,
+        ))
     }
 }
 
@@ -146,6 +160,13 @@ impl Backend {
                 UIA_BoundingRectanglePropertyId,
                 UIA_IsOffscreenPropertyId,
                 UIA_IsPasswordPropertyId,
+                UIA_HasKeyboardFocusPropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_ToggleToggleStatePropertyId,
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_ValueValuePropertyId,
+                UIA_RangeValueValuePropertyId,
             ] {
                 single.AddProperty(property)?;
             }
@@ -153,14 +174,6 @@ impl Backend {
             tree.SetTreeScope(TreeScope_Subtree)?;
             tree.SetTreeFilter(&automation.ControlViewCondition()?)?;
             tree.SetAutomationElementMode(AutomationElementMode_None)?;
-            for property in [
-                UIA_ToggleToggleStatePropertyId,
-                UIA_ExpandCollapseExpandCollapseStatePropertyId,
-                UIA_SelectionItemIsSelectedPropertyId,
-                UIA_ValueValuePropertyId,
-            ] {
-                tree.AddProperty(property)?;
-            }
             Ok(Self {
                 automation,
                 tree,
@@ -170,7 +183,8 @@ impl Backend {
         }
     }
 
-    pub(super) fn windows(&self, job: &Job) -> Result<Vec<(Window, isize)>> {
+    pub(super) fn windows(&self, job: &Job) -> Result<Vec<(Window, Owner)>> {
+        let _physical = PhysicalPixels::enter()?;
         unsafe extern "system" fn collect(
             hwnd: windows_sys::Win32::Foundation::HWND,
             data: isize,
@@ -192,26 +206,32 @@ impl Backend {
         for hwnd in handles {
             job.check()?;
             if let Some(w) = window(hwnd) {
-                windows.push((w, hwnd));
+                windows.push(w);
             }
         }
         Ok(windows)
     }
 
-    pub(super) fn snapshot(&self, target: &Target, job: &Job) -> Result<Snapshot> {
+    pub(super) fn snapshot(
+        &self,
+        target: &Target,
+        query: Option<Query>,
+        job: &Job,
+    ) -> Result<Snapshot> {
         let _physical = PhysicalPixels::enter()?;
-        let (w, hwnd) = if let Some(id) = &target.window {
-            let hwnd: isize = id
-                .strip_prefix("w-")
-                .context("invalid window ID")?
-                .parse()?;
-            let w = window(hwnd).context("target window disappeared")?;
+        let (w, process) = if let Some(id) = &target.window {
+            // The handle is only a fast lookup hint. Verify the complete
+            // ID, including the process generation, before traversing UIA.
+            let (_, handle) = id.rsplit_once('-').context("invalid window ID")?;
+            let hwnd = usize::from_str_radix(handle, 16)? as isize;
+            let (w, process) = window(hwnd).context("target window disappeared")?;
             ensure!(target.matches(&w), "window ID mismatch");
-            (w, hwnd)
+            (w, process)
         } else {
             target.select(self.windows(job)?)?
         };
-        let mut snapshot = Snapshot::new(w, owner(hwnd)?);
+        let hwnd = process.hwnd;
+        let mut snapshot = Snapshot::new(w, process, query);
         // SAFETY: the request and every element live in this worker's MTA.
         // Only the selected top-level window is queried, never the desktop
         // root's entire descendant tree.
@@ -221,18 +241,28 @@ impl Backend {
         };
         collect_nodes(&mut snapshot, &root, 0, job)?;
         ensure!(
-            owner(hwnd)? == snapshot.index.owner,
+            owner(hwnd, None)? == snapshot.index.owner,
             "window changed during snapshot"
         );
         Ok(snapshot)
     }
 
-    fn resolve(&self, owner: &Owner, key: &Key) -> Result<IUIAutomationElement> {
+    fn resolve(
+        &self,
+        target: &Target,
+        expected: &Owner,
+        key: &Key,
+    ) -> Result<IUIAutomationElement> {
+        let hwnd = expected.hwnd;
+        ensure!(
+            window(hwnd).is_some_and(|(w, process)| process == *expected && target.matches(&w)),
+            "window changed or does not match the snapshot"
+        );
         // SAFETY: only handles belonging to this window may take the fast
         // path. Virtual elements are found by the full runtime ID inside
         // the same window. No title, screen point or sibling-index lookup.
         unsafe {
-            let root = HWND(owner.hwnd as _);
+            let root = HWND(hwnd as _);
             let element = if key.hwnd != 0 {
                 ensure!(
                     GetAncestor(key.hwnd as _, GA_ROOT) == root.0,
@@ -254,9 +284,23 @@ impl Backend {
                 identity(&element)? == *key,
                 "control identity changed. Take a new snapshot"
             );
-            ensure!(element.CachedIsEnabled()?.as_bool(), "control disabled");
             Ok(element)
         }
+    }
+
+    pub(super) fn read(
+        &self,
+        target: &Target,
+        owner: &Owner,
+        key: &Key,
+        job: &Job,
+    ) -> Result<Value> {
+        let _physical = PhysicalPixels::enter()?;
+        let element = self
+            .resolve(target, owner, key)
+            .context("control unavailable. Take a new snapshot")?;
+        job.check()?;
+        Info::read(&element)?.describe(&element, true)
     }
 
     pub(super) fn act(
@@ -270,13 +314,15 @@ impl Backend {
     ) -> Result<()> {
         let _physical = PhysicalPixels::enter()?;
         let hwnd = expected.hwnd;
-        ensure!(
-            owner(hwnd)? == *expected && window(hwnd).is_some_and(|w| target.matches(&w)),
-            "window changed or does not match the snapshot"
-        );
         let element = self
-            .resolve(expected, key)
+            .resolve(target, expected, key)
             .context("control unavailable. Take a new snapshot")?;
+        // SAFETY: the single-element request cached the enabled bit. A
+        // disabled control can be inspected but must not receive actions.
+        ensure!(
+            unsafe { element.CachedIsEnabled()? }.as_bool(),
+            "control disabled"
+        );
         if let Some(preview) = preview {
             // UIA rectangles are already physical pixels. An invisible
             // element can still support ScrollIntoView without a badge.
@@ -310,7 +356,9 @@ fn identity(e: &IUIAutomationElement) -> Result<Key> {
         let mut hash = Sha256::new();
         hash.update(e.CachedAutomationId()?.to_string().as_bytes());
         hash.update([0, 0]);
-        if !e.CachedIsPassword()?.as_bool() {
+        let password = e.CachedIsPassword()?.as_bool();
+        hash.update([u8::from(password)]);
+        if !password {
             hash.update(e.CachedName()?.to_string().as_bytes());
         }
         Ok(Key {
@@ -385,56 +433,24 @@ fn collect_nodes(
     job: &Job,
 ) -> Result<()> {
     job.check()?;
-    if depth > MAX_DEPTH || snapshot.nodes.len() >= MAX_CONTROLS {
+    if depth > MAX_DEPTH || snapshot.visited >= MAX_CONTROLS {
         snapshot.truncated = true;
         return Ok(());
     }
     // SAFETY: these are cache-only getters. A provider that cannot supply
     // an identity can be observed, but never receives an actionable ref.
     unsafe {
-        let kind = element.CachedControlType()?.0;
-        let password = element.CachedIsPassword().ok().is_none_or(|v| v.as_bool());
-        let mut node = json!({"role": role(kind),
-            "enabled":element.CachedIsEnabled()?.as_bool(),
-            "offscreen":element.CachedIsOffscreen()?.as_bool()});
-        if let Ok(rect) = element.CachedBoundingRectangle() {
-            node["bounds"] = bounds(rect);
+        let info = Info::read(element)?;
+        if snapshot.accepts(info.role, info.name.as_deref(), info.focused) {
+            snapshot.push(
+                info.describe(element, false)?,
+                identity(element).ok(),
+                depth,
+            );
         }
-        if !password {
-            if let Ok(name) = element.CachedName() {
-                node["name"] = json!(short(&name.to_string()));
-            }
-            if let Ok(v) = element.GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true)
-                && v.vt() == VT_BSTR
-                && let Ok(s) = BSTR::try_from(&v)
-            {
-                node["value"] = json!(short(&s.to_string()));
-            }
-        } else {
-            node["password"] = json!(true);
-        }
-        for (property, field) in [
-            (UIA_ToggleToggleStatePropertyId, "checked"),
-            (UIA_ExpandCollapseExpandCollapseStatePropertyId, "expanded"),
-            (UIA_SelectionItemIsSelectedPropertyId, "selected"),
-        ] {
-            if let Ok(v) = element.GetCachedPropertyValueEx(property, true) {
-                if v.vt() == VT_I4
-                    && let Ok(n) = i32::try_from(&v)
-                    && (0..=1).contains(&n)
-                {
-                    node[field] = json!(n == 1);
-                } else if v.vt() == VT_BOOL
-                    && let Ok(flag) = bool::try_from(&v)
-                {
-                    node[field] = json!(flag);
-                }
-            }
-        }
-        snapshot.push(node, identity(element).ok(), depth);
         if let Ok(children) = element.GetCachedChildren() {
             for i in 0..children.Length()? {
-                if snapshot.nodes.len() >= MAX_CONTROLS || depth == MAX_DEPTH {
+                if snapshot.visited >= MAX_CONTROLS || depth == MAX_DEPTH {
                     snapshot.truncated = true;
                     break;
                 }
@@ -445,6 +461,89 @@ fn collect_nodes(
     Ok(())
 }
 
+// Query matching uses only the cached public attributes. For unmatched
+// controls avoid constructing JSON, copying text values or hashing IDs.
+struct Info {
+    role: &'static str,
+    name: Option<String>,
+    focused: bool,
+    password: bool,
+}
+
+impl Info {
+    fn read(element: &IUIAutomationElement) -> Result<Self> {
+        // SAFETY: the cache was populated in this thread's COM apartment.
+        // A provider that cannot tell us if text is protected is redacted.
+        unsafe {
+            let password = element.CachedIsPassword().ok().is_none_or(|v| v.as_bool());
+            Ok(Self {
+                role: role(element.CachedControlType()?.0),
+                name: if password {
+                    None
+                } else {
+                    element.CachedName().ok().map(|s| s.to_string())
+                },
+                focused: element.CachedHasKeyboardFocus()?.as_bool(),
+                password,
+            })
+        }
+    }
+
+    fn describe(self, element: &IUIAutomationElement, detail: bool) -> Result<Value> {
+        // SAFETY: both requests include all of these properties. The single
+        // element cache is populated anew for each read, including disabled UI.
+        unsafe {
+            let mut node = json!({"role": self.role,
+            "enabled":element.CachedIsEnabled()?.as_bool(),
+            "focusable":element.CachedIsKeyboardFocusable()?.as_bool(),
+            "focused":self.focused,
+            "offscreen":element.CachedIsOffscreen()?.as_bool()});
+            if let Ok(rect) = element.CachedBoundingRectangle() {
+                node["bounds"] = bounds(rect);
+            }
+            if !self.password {
+                if let Some(name) = self.name {
+                    node["name"] = json!(short(&name));
+                }
+                if let Ok(v) = element.GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true)
+                    && v.vt() == VT_BSTR
+                    && let Ok(s) = BSTR::try_from(&v)
+                {
+                    text_value(&mut node, &s.to_string(), detail);
+                } else if let Ok(v) =
+                    element.GetCachedPropertyValueEx(UIA_RangeValueValuePropertyId, true)
+                    && v.vt() == windows::Win32::System::Variant::VT_R8
+                    && let Ok(value) = f64::try_from(&v)
+                    && value.is_finite()
+                {
+                    node["value"] = json!(value);
+                }
+            } else {
+                node["password"] = json!(true);
+            }
+            for (property, field) in [
+                (UIA_ToggleToggleStatePropertyId, "checked"),
+                (UIA_ExpandCollapseExpandCollapseStatePropertyId, "expanded"),
+                (UIA_SelectionItemIsSelectedPropertyId, "selected"),
+            ] {
+                if let Ok(v) = element.GetCachedPropertyValueEx(property, true) {
+                    if v.vt() == VT_I4
+                        && let Ok(n) = i32::try_from(&v)
+                        && (0..=1).contains(&n)
+                    {
+                        node[field] = json!(n == 1);
+                    } else if v.vt() == VT_BOOL
+                        && let Ok(flag) = bool::try_from(&v)
+                    {
+                        node[field] = json!(flag);
+                    }
+                }
+            }
+            Ok(node)
+        }
+    }
+}
+
 fn deliver(e: &IUIAutomationElement, action: &Action, job: &Job) -> Result<()> {
     job.check()?;
     // SAFETY: all interfaces are obtained from the verified live element
@@ -452,6 +551,7 @@ fn deliver(e: &IUIAutomationElement, action: &Action, job: &Job) -> Result<()> {
     // Only absence of a pattern may select a different semantic operation.
     unsafe {
         match action {
+            Action::Read { .. } | Action::Find(_) => unreachable!("read-only operation"),
             Action::Click { .. } => {
                 if let Ok(invoke) =
                     e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)

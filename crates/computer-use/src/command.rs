@@ -172,6 +172,11 @@ impl Action {
             }
             (Input::Accessibility, Some("snapshot")) if args.len() == 1 => Self::Snapshot,
             (Input::Accessibility, Some("list-windows")) if args.len() == 1 => Self::ListWindows,
+            (Input::Accessibility, Some("find")) => {
+                let query = access::Query::try_parse_from(args)?;
+                query.validate()?;
+                Self::Accessibility(access::Action::Find(query))
+            }
             (Input::Coordinate, _) => Self::Coordinate(coordinate(args)?),
             (Input::Accessibility, _) => {
                 Self::Accessibility(serde_json::from_value(action_value(input, args)?)?)
@@ -308,7 +313,7 @@ fn action_value(mode: Input, args: &[String]) -> Result<Value> {
         (
             Input::Accessibility,
             [
-                op @ ("click" | "toggle" | "check" | "uncheck" | "expand" | "collapse"
+                op @ ("read" | "click" | "toggle" | "check" | "uncheck" | "expand" | "collapse"
                 | "scroll-to"),
                 id,
             ],
@@ -326,6 +331,43 @@ fn action_value(mode: Input, args: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_queries_round_trip_over_the_same_wire_as_cli_requests() -> Result<()> {
+        let parse = |cmd: &str| {
+            let words = cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
+            Action::parse(Input::Accessibility, &words)
+        };
+        let (find, None) = parse("find --role Button --name Blue --focused")? else {
+            unreachable!()
+        };
+        let wire = serde_json::to_value(find)?;
+        assert_eq!(
+            wire,
+            json!({"kind":"accessibility","action":{
+                "type":"find","role":"Button","name":"Blue","focused":true
+            }})
+        );
+        assert!(matches!(
+            serde_json::from_value::<Action>(wire)?,
+            Action::Accessibility(access::Action::Find(_))
+        ));
+        assert_eq!(
+            serde_json::to_value(parse("read @sabc:e2")?.0)?,
+            json!({"kind":"accessibility","action":{"type":"read","ref":"@sabc:e2"}})
+        );
+        for invalid in [
+            "find",
+            "find --name",
+            "find --value secret",
+            "find --role a --role b",
+            "read",
+            "read a b",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn pointer_is_a_read_only_coordinate_query() -> Result<()> {
         let args = ["pointer".to_owned()];

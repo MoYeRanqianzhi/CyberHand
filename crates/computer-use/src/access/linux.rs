@@ -2,7 +2,8 @@
 //! bus name, bus generation and object path bind a ref to one live app.
 //! No AT-SPI client daemon, shell, XTEST or physical pointer is involved.
 use super::{
-    Action, Job, MAX_CONTROLS, MAX_DEPTH, Preview, Snapshot, Target, Window, cursor_point, short,
+    Action, Job, MAX_CONTROLS, MAX_DEPTH, Preview, Query, READ_LIMIT, SUMMARY_LIMIT, Snapshot,
+    Target, Window, cursor_point, short, text_value,
 };
 use anyhow::{Context, Result, bail, ensure};
 use dbus::{
@@ -24,6 +25,7 @@ const COMPONENT: &str = "org.a11y.atspi.Component";
 const ACTION: &str = "org.a11y.atspi.Action";
 const VALUE: &str = "org.a11y.atspi.Value";
 const EDIT: &str = "org.a11y.atspi.EditableText";
+const TEXT: &str = "org.a11y.atspi.Text";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const TIMEOUT: Duration = Duration::from_millis(1500);
 type Object = (String, Path<'static>);
@@ -38,6 +40,8 @@ const EDITABLE: usize = 7;
 const ENABLED: usize = 8;
 const EXPANDABLE: usize = 9;
 const EXPANDED: usize = 10;
+const FOCUSABLE: usize = 11;
+const FOCUSED: usize = 12;
 const HORIZONTAL: usize = 14;
 const SELECTABLE: usize = 22;
 const SELECTED: usize = 23;
@@ -126,16 +130,22 @@ impl Backend {
         Ok(self.bus.with_proxy(name, path, TIMEOUT))
     }
 
-    fn window(&self, app: &str, path: &str, name: &str) -> Result<Window> {
+    fn window(&self, app: &str, path: &str, name: &str, geometry: bool) -> Result<Window> {
         let win = self.element(app, path)?;
         let title: String = win.get(ACCESSIBLE, "Name")?;
         let state = states(&win)?;
-        ensure!(!has(&state, DEFUNCT), "window closed");
+        ensure!(
+            !has(&state, DEFUNCT) && !has(&state, STALE),
+            "window closed"
+        );
         Ok(Window {
-            id: format!("{app}{path}"),
+            // A new bus can assign the same unique name and object path
+            // to an unrelated window. Never accept a previous bus's ID.
+            id: format!("{}:{app}{path}", self.generation),
             title: short(&title).into(),
             app: short(name).into(),
             active: has(&state, ACTIVE),
+            bounds: geometry.then(|| bounds(&win)).flatten(),
         })
     }
 
@@ -159,7 +169,7 @@ impl Backend {
                 if dest != app {
                     continue;
                 }
-                if let Ok(w) = self.window(&app, &path, &name) {
+                if let Ok(w) = self.window(&app, &path, &name, true) {
                     result.push((
                         w,
                         Owner {
@@ -178,14 +188,19 @@ impl Backend {
         let Some(id) = &target.window else {
             return target.select(self.windows(job)?);
         };
+        let (generation, id) = id.split_once(':').context("invalid AT-SPI window ID")?;
+        ensure!(
+            generation == self.generation,
+            "AT-SPI bus changed. List windows again"
+        );
         let (app, _) = id.split_once('/').context("invalid AT-SPI window ID")?;
         let root = self.element(app, ROOT)?;
         let (_, path) = children(&root)?
             .into_iter()
-            .find(|(dest, path)| dest == app && format!("{dest}{path}") == *id)
+            .find(|(dest, path)| dest == app && format!("{dest}{path}") == id)
             .context("window no longer belongs to this application")?;
         let name: String = root.get(ACCESSIBLE, "Name").unwrap_or_default();
-        let window = self.window(app, &path, &name)?;
+        let window = self.window(app, &path, &name, true)?;
         Ok((
             window,
             Owner {
@@ -196,11 +211,16 @@ impl Backend {
         ))
     }
 
-    pub(super) fn snapshot(&self, target: &Target, job: &Job) -> Result<Snapshot> {
+    pub(super) fn snapshot(
+        &self,
+        target: &Target,
+        query: Option<Query>,
+        job: &Job,
+    ) -> Result<Snapshot> {
         let (w, owner) = self.select(target, job)?;
         let app = &owner.app.clone();
         let mut pending = vec![(owner.path.clone(), 0)];
-        let mut snapshot = Snapshot::new(w, owner);
+        let mut snapshot = Snapshot::new(w, owner, query);
         let mut visited = HashSet::new();
         // GetItems batches metadata for conforming providers. Older Qt
         // and virtualized controls may expose only the ordinary Accessible
@@ -211,7 +231,7 @@ impl Backend {
             if !visited.insert(path.clone()) {
                 continue;
             }
-            if snapshot.nodes.len() >= MAX_CONTROLS {
+            if visited.len() > MAX_CONTROLS {
                 snapshot.truncated = true;
                 break;
             }
@@ -230,13 +250,19 @@ impl Backend {
             if has(&info.state, DEFUNCT) || has(&info.state, STALE) {
                 continue;
             }
-            let key = Key {
-                path,
-                role: info.role,
-                identity: identity(info.role, &info.name),
-            };
-            let node = info.describe(&e);
-            snapshot.push(node, Some(key), depth);
+            if snapshot.accepts(
+                info.role_name(),
+                (info.role != 40).then_some(&info.name),
+                has(&info.state, FOCUSED),
+            ) {
+                let key = Key {
+                    path,
+                    role: info.role,
+                    identity: identity(info.role, &info.name),
+                };
+                let node = info.describe(&e, false);
+                snapshot.push(node, Some(key), depth);
+            }
             if info.count == 0 {
                 continue;
             }
@@ -264,12 +290,12 @@ impl Backend {
                 snapshot.truncated = true;
                 continue;
             };
-            let room = MAX_CONTROLS.saturating_sub(pending.len() + snapshot.nodes.len());
+            let room = MAX_CONTROLS.saturating_sub(pending.len() + visited.len());
             snapshot.truncated |= paths.len() > room;
             pending.extend(paths.into_iter().take(room).rev().map(|p| (p, depth + 1)));
         }
         ensure!(
-            !snapshot.nodes.is_empty(),
+            snapshot.visited != 0,
             "window disappeared during observation"
         );
         Ok(snapshot)
@@ -336,15 +362,13 @@ impl Backend {
         Ok(map)
     }
 
-    pub(super) fn act(
+    fn resolve(
         &self,
         target: &Target,
         owner: &Owner,
         key: &Key,
-        action: &Action,
-        preview: Option<Preview>,
         job: &Job,
-    ) -> Result<()> {
+    ) -> Result<(Element<'_>, Info)> {
         ensure!(
             owner.bus == self.generation,
             "AT-SPI bus restarted. Take a new snapshot"
@@ -356,7 +380,14 @@ impl Backend {
         } else {
             String::new()
         };
-        let window = self.window(app, &owner.path, &name)?;
+        // A formerly top-level panel can survive its removal from the
+        // application's window list. Its old controls are no longer valid.
+        let (dest, parent): Object = self.element(app, &owner.path)?.get(ACCESSIBLE, "Parent")?;
+        ensure!(
+            dest == *app && &*parent == ROOT,
+            "target window was detached"
+        );
+        let window = self.window(app, &owner.path, &name, false)?;
         ensure!(
             target.matches(&window),
             "target does not match the control window"
@@ -370,8 +401,6 @@ impl Backend {
                 && !has(&info.state, STALE),
             "control identity changed. Take a new snapshot"
         );
-        ensure!(has(&info.state, ENABLED), "control disabled");
-
         // A live object may have been reparented. Only walk unique bus
         // names belonging to the original app and bound the ancestor walk.
         let mut path = key.path.clone();
@@ -388,6 +417,34 @@ impl Backend {
             path = parent.to_string();
         }
         ensure!(path == owner.path, "control left the target window");
+        Ok((element, info))
+    }
+
+    pub(super) fn read(
+        &self,
+        target: &Target,
+        owner: &Owner,
+        key: &Key,
+        job: &Job,
+    ) -> Result<Value> {
+        // A disabled control remains observable. Resolve its live object
+        // rather than trusting a value or state from the application's cache.
+        let (element, info) = self.resolve(target, owner, key, job)?;
+        Ok(info.describe(&element, true))
+    }
+
+    pub(super) fn act(
+        &self,
+        target: &Target,
+        owner: &Owner,
+        key: &Key,
+        action: &Action,
+        preview: Option<Preview>,
+        job: &Job,
+    ) -> Result<()> {
+        let app = &owner.app;
+        let (element, info) = self.resolve(target, owner, key, job)?;
+        ensure!(has(&info.state, ENABLED), "control disabled");
         if let Some(preview) = preview {
             let at = if has(&info.state, SHOWING) {
                 bounds(&element).and_then(|b| cursor_point(&b, role(key.role), None))
@@ -398,6 +455,7 @@ impl Backend {
         }
         job.check()?;
         match action {
+            Action::Read { .. } | Action::Find(_) => unreachable!("read-only operation"),
             Action::Click { .. } => invoke(
                 &element,
                 &["click", "press", "activate", "toggle", "jump", "open"],
@@ -586,7 +644,11 @@ impl Info {
         let (role,) = e.method_call(ACCESSIBLE, "GetRole", ())?;
         let (interfaces,) = e.method_call(ACCESSIBLE, "GetInterfaces", ())?;
         Ok(Self {
-            name: e.get(ACCESSIBLE, "Name")?,
+            name: if role == 40 {
+                String::new()
+            } else {
+                e.get(ACCESSIBLE, "Name")?
+            },
             state: states(e)?,
             role,
             interfaces,
@@ -600,29 +662,32 @@ impl Info {
     fn checkable(&self) -> bool {
         matches!(self.role, 7 | 8 | 44 | 45 | 62 | 130) || has(&self.state, CHECKABLE)
     }
-    fn describe(&self, e: &Element<'_>) -> Value {
+    fn role_name(&self) -> &'static str {
         // GTK 3 can report a single-line entry as ROLE_TEXT. Retain the
         // native ID for identity checks and normalize only its public role.
-        let semantic = if self.role == 61 && has(&self.state, EDITABLE) && self.supports(EDIT) {
+        if self.role == 61 && has(&self.state, EDITABLE) && self.supports(EDIT) {
             "textfield"
         } else {
             role(self.role)
-        };
-        let mut node = json!({"role":semantic, "enabled":has(&self.state, ENABLED),
+        }
+    }
+    fn describe(&self, e: &Element<'_>, detail: bool) -> Value {
+        let mut node = json!({"role":self.role_name(), "enabled":has(&self.state, ENABLED),
+            "focusable":has(&self.state, FOCUSABLE), "focused":has(&self.state, FOCUSED),
             "offscreen":!has(&self.state,SHOWING)});
         if self.role == 40 {
             node["password"] = json!(true);
         } else {
             node["name"] = json!(short(&self.name));
-            if has(&self.state, EDITABLE)
-                && self.supports("org.a11y.atspi.Text")
-                && let Ok((text,)) = e.method_call::<(String,), _, _, _>(
-                    "org.a11y.atspi.Text",
-                    "GetText",
-                    (0i32, 1024i32),
-                )
+            // AT-SPI offsets count characters, while the output cap counts
+            // bytes. Ask for one extra character to detect a clipped value.
+            let end = if detail { READ_LIMIT } else { SUMMARY_LIMIT } as i32 + 1;
+            if (detail || has(&self.state, EDITABLE))
+                && self.supports(TEXT)
+                && let Ok((text,)) =
+                    e.method_call::<(String,), _, _, _>(TEXT, "GetText", (0i32, end))
             {
-                node["value"] = json!(short(&text));
+                text_value(&mut node, &text, detail);
             } else if self.supports(VALUE)
                 && let Ok(value) = e.get::<f64>(VALUE, "CurrentValue")
             {

@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from resident import cursor_presented, service
+from resident import connection, cursor_presented, service
 
 binary = str(Path(sys.argv[1]).resolve())
 daemon = "--daemon" in sys.argv[2:]
@@ -349,8 +349,12 @@ def run(env, palette):
     matches = [item for item in nodes(windows) if item.get("title") == title]
     assert len(matches) == 1, matches
     target = matches[0]
-    wid = target.get("window_id") or target.get("id")
-    assert wid, target
+    wid = target["id"]
+    assert wid and target["bounds"]["width"] > 0 and target["bounds"]["height"] > 0, target
+    for selector in [("--window-id", wid), ("--app", title.swapcase())]:
+        listed = call("--no-cursor", *selector, "list-windows")["data"]["windows"]
+        assert [w["id"] for w in listed] == [wid], listed
+    assert call("--no-cursor", "--window-id", "missing", "list-windows")["data"]["windows"] == []
 
     def snapshot():
         return call("--window-id", wid, "snapshot")
@@ -374,6 +378,7 @@ def run(env, palette):
                 assert saved["owner"]["hwnd"] == window
         # A reference belonging to the other snapshot namespace cannot land.
         call("--session", tasks[1]["session"], "check", refs[0], fail=True)
+        call("--session", tasks[1]["session"], "read", refs[0], fail=True)
 
         def operate(i):
             return call("--session", tasks[i]["session"], "check", refs[i])
@@ -391,7 +396,15 @@ def run(env, palette):
     fields = [n for n in nodes(fresh["data"]) if n.get("role") == "textfield"]
     assert len(fields) == 1, fresh["data"]
     field = fields[0]
+    assert all(key in field for key in ("bounds", "focusable", "focused", "enabled", "offscreen"))
     call(*args, "--no-cursor", "set-value", field["ref_id"], field_text)
+    # The live value changes without refreshing the tree or invalidating
+    # sibling controls. Neither read nor find needs physical input.
+    value = call(*args, "--no-cursor", "read", field["ref_id"])["data"]
+    assert value["action"] == "read" and value["node"]["ref_id"] == field["ref_id"]
+    assert value["node"]["value"] == field_text, value
+    call("--session", fresh["session"], "--window-id", "missing", "--no-cursor",
+         "read", field["ref_id"], fail=True)
     call(*args, "--no-cursor", "check", field["ref_id"], fail=True)
     call(*args, "--no-cursor", "check", boxes[0]["ref_id"])
     call(*args, "--no-cursor", "toggle", boxes[0]["ref_id"])
@@ -401,8 +414,25 @@ def run(env, palette):
          "toggle", boxes[0]["ref_id"], fail=True)
     verified = call(*args, "--no-cursor", "snapshot")
     assert all(n["checked"] for n in nodes(verified["data"]) if n.get("role") == "checkbox")
+    query = "bLuE tAsK"
+    found = call(*args, "--no-cursor", "find", "--role", "CheckBox", "--name", query)["data"]
+    item, = found["nodes"]
+    assert item["name"] == labels[0] and found["window"]["id"] == wid and not found["truncated"]
+    assert call(*args, "--no-cursor", "read", item["ref_id"])["data"]["node"]["checked"]
+    empty = call(*args, "--no-cursor", "find", "--role", "button", "--name", query)["data"]
+    assert empty["nodes"] == [] and empty["snapshot_id"] != found["snapshot_id"]
+    call(*args, "--no-cursor", "read", item["ref_id"], fail=True)
+    if daemon:
+        with connection(binary, env) as send:
+            prefix = ["--input", "accessibility", *args, "--no-cursor"]
+            match = send(*prefix, "find", "--role", "textfield")
+            control, = match["data"]["nodes"]
+            node = send(*prefix, "read", control["ref_id"])["data"]["node"]
+            assert node["value"] == field_text, node
     used_index = Path(env["CYBERHAND_HOME"]) / "sessions" / (fresh["session"] + ".refs")
-    assert field_text not in used_index.read_text(encoding="utf-8")
+    for path in [used_index, used_index.with_suffix(".jsonl")]:
+        content = path.read_text(encoding="utf-8")
+        assert field_text not in content and query not in content
     with HTTPServer(("127.0.0.1", 0), SemanticModel) as server:
         server.refs = []
         model = dict(model="gpt-6.1-terra", supports_skydive=True,

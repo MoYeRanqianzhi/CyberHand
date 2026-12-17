@@ -26,9 +26,57 @@ use tokio::{
     time::timeout,
 };
 
+/// A conjunctive search of a fresh, window-scoped accessibility tree.
+/// Match the public role exactly and the accessible name by substring,
+/// both case-insensitively. Values and password names are never searched.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, clap::Parser)]
+#[command(name = "find", disable_help_flag = true)]
+#[serde(default, deny_unknown_fields)]
+pub struct Query {
+    #[arg(long)]
+    pub role: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub focused: bool,
+}
+
+impl Query {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.role.is_some() || self.name.is_some() || self.focused,
+            "find requires --role, --name or --focused"
+        );
+        for term in self.role.iter().chain(&self.name) {
+            ensure!(
+                !term.trim().is_empty() && term.len() <= SUMMARY_LIMIT && !term.contains('\0'),
+                "invalid control query"
+            );
+        }
+        Ok(())
+    }
+
+    fn matches(&self, role: &str, name: Option<&str>, focused: bool) -> bool {
+        (!self.focused || focused)
+            && self
+                .role
+                .as_ref()
+                .is_none_or(|r| role.eq_ignore_ascii_case(r))
+            && self.name.as_ref().is_none_or(|needle| {
+                name.is_some_and(|name| short(name).to_lowercase().contains(needle))
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
+    /// Publish a new generation of references for matching controls only.
+    Find(Query),
+    /// Read the current properties of a verified control, preserving refs.
+    Read {
+        r#ref: String,
+    },
     Click {
         r#ref: String,
     },
@@ -64,10 +112,12 @@ pub enum Action {
 impl Action {
     fn args(&self) -> Result<(&str, &str, &str)> {
         let (op, id, label) = match self {
+            Self::Find(_) => anyhow::bail!("find does not use a control ref"),
+            Self::Read { r#ref } => ("read", r#ref, "读取控件"),
             Self::Click { r#ref } => ("click", r#ref, "单击控件"),
             Self::SetValue { r#ref, text } => {
                 ensure!(
-                    text.len() <= 65536 && !text.contains('\0'),
+                    text.len() <= READ_LIMIT && !text.contains('\0'),
                     "invalid field text"
                 );
                 ("set-value", r#ref, "填写控件")
@@ -106,6 +156,12 @@ impl Action {
         Ok((op, id, label))
     }
     pub fn summary(&self) -> Result<String> {
+        if let Self::Find(query) = self {
+            query.validate()?;
+            // A query can itself contain private UI text. Session history
+            // records only the operation, as it does for unfiltered trees.
+            return Ok(r#"{"type":"find"}"#.into());
+        }
         let (op, id, _) = self.args()?;
         Ok(serde_json::json!({"type":op,"ref":id}).to_string())
     }
@@ -125,6 +181,8 @@ struct Window {
     title: String,
     app: String,
     active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds: Option<Value>,
 }
 impl Target {
     fn matches(&self, w: &Window) -> bool {
@@ -190,9 +248,16 @@ struct Snapshot {
     nodes: Vec<Value>,
     index: Index,
     truncated: bool,
+    query: Option<Query>,
+    visited: usize,
 }
 impl Snapshot {
-    fn new(window: Window, owner: native::Owner) -> Self {
+    fn new(window: Window, owner: native::Owner, query: Option<Query>) -> Self {
+        // Normalize the search term once, before visiting any controls.
+        let query = query.map(|mut q| {
+            q.name = q.name.map(|s| s.to_lowercase());
+            q
+        });
         Self {
             window,
             nodes: Vec::new(),
@@ -202,7 +267,18 @@ impl Snapshot {
                 keys: Vec::new(),
             },
             truncated: false,
+            query,
+            visited: 0,
         }
+    }
+
+    // Bound the walk by the number examined, even for a query with no
+    // matches. Filter before fetching values, bounds and native identities.
+    fn accepts(&mut self, role: &str, name: Option<&str>, focused: bool) -> bool {
+        self.visited += 1;
+        self.query
+            .as_ref()
+            .is_none_or(|q| q.matches(role, name, focused))
     }
 
     fn push(&mut self, mut node: Value, key: Option<native::Key>, depth: usize) {
@@ -227,15 +303,28 @@ impl Snapshot {
         let mut file = crate::session::private_file(path, false)?;
         file.set_len(0)?;
         file.write_all(&bytes)?;
-        Ok(
-            json!({"snapshot_id": self.index.snapshot, "window":self.window,
-            "nodes": self.nodes, "truncated":self.truncated}),
-        )
+        let mut data = json!({"snapshot_id": self.index.snapshot, "window":self.window,
+            "truncated":self.truncated});
+        data["nodes"] = Value::Array(self.nodes);
+        Ok(data)
     }
 }
 
 fn short(text: &str) -> &str {
-    &text[..text.floor_char_boundary(1024)]
+    &text[..text.floor_char_boundary(SUMMARY_LIMIT)]
+}
+
+// Keep trees compact. An explicit read can retrieve as much text as one
+// set-value request writes. A partial value is never presented as complete.
+const READ_LIMIT: usize = 65536;
+const SUMMARY_LIMIT: usize = 1024;
+fn text_value(node: &mut Value, text: &str, detail: bool) {
+    let limit = if detail { READ_LIMIT } else { SUMMARY_LIMIT };
+    let end = text.floor_char_boundary(limit);
+    node["value"] = json!(&text[..end]);
+    if end < text.len() {
+        node["value_truncated"] = json!(true);
+    }
 }
 
 // A provider call already in flight cannot always be interrupted. Bound
@@ -363,22 +452,32 @@ impl Client {
         })
     }
     pub async fn snapshot(&self) -> Result<Value> {
+        self.observe(None).await
+    }
+    async fn observe(&self, query: Option<Query>) -> Result<Value> {
         let target = self.target.clone();
-        let snapshot = native_call(move |backend, job| backend.snapshot(&target, job)).await?;
+        let snapshot =
+            native_call(move |backend, job| backend.snapshot(&target, query, job)).await?;
         snapshot.publish(&self.index)
     }
     pub async fn windows(&self) -> Result<Value> {
-        native_call(|backend, job| {
+        let target = self.target.clone();
+        native_call(move |backend, job| {
             let windows = backend
                 .windows(job)?
                 .into_iter()
                 .map(|(w, _)| w)
+                .filter(|w| target.matches(w))
                 .collect::<Vec<_>>();
             Ok(json!({"windows": windows}))
         })
         .await
     }
     pub async fn act(&self, action: &Action, ui: &mut Overlay) -> Result<Value> {
+        if let Action::Find(query) = action {
+            query.validate()?;
+            return self.observe(Some(query.clone())).await;
+        }
         let (op, id, label) = action.args()?;
         let file = crate::session::private_file(&self.index, false)?;
         let mut bytes = Vec::new();
@@ -388,6 +487,14 @@ impl Client {
             .context("missing or invalid snapshot. Take a new snapshot")?;
         let (owner, key) = index.resolve(id)?;
         let target = self.target.clone();
+        if matches!(action, Action::Read { .. }) {
+            let mut node =
+                native_call(move |backend, job| backend.read(&target, &owner, &key, job)).await?;
+            node["ref_id"] = json!(id);
+            let mut data = json!({"action": op, "ref_id": id});
+            data["node"] = node;
+            return Ok(data);
+        }
         let action = action.clone();
         let (point, position) = oneshot::channel();
         let (ack, shown) = std::sync::mpsc::sync_channel(1);
@@ -532,6 +639,83 @@ fn indicator_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn find_requires_a_public_attribute_and_keeps_the_query_out_of_history() -> Result<()> {
+        let search: Action = serde_json::from_value(json!({
+            "type":"find", "role":"BUTton", "name":"蓝色a", "focused":true
+        }))?;
+        assert_eq!(search.summary()?, r#"{"type":"find"}"#);
+        let Action::Find(query) = search else {
+            unreachable!()
+        };
+        assert!(query.matches("button", Some("蓝色A"), true));
+        assert!(!query.matches("button", Some("蓝色A"), false));
+        assert!(!query.matches("textbox", Some("蓝色A"), true));
+        assert!(!query.matches("button", None, true));
+        for invalid in [
+            json!({"type":"find"}),
+            json!({"type":"find","role":" "}),
+            json!({"type":"find","name":"a\0b"}),
+            json!({"type":"find","name":"a".repeat(1025)}),
+            json!({"type":"find","value":"private"}),
+            json!({"type":"find","focused":false}),
+        ] {
+            assert!(
+                serde_json::from_value::<Action>(invalid)
+                    .ok()
+                    .and_then(|a| a.summary().ok())
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_control_reads_extend_the_preview_at_utf8_boundaries() {
+        let input = "界".repeat(READ_LIMIT / 3 + 1);
+        for (detail, limit) in [(false, SUMMARY_LIMIT), (true, READ_LIMIT)] {
+            let mut node = json!({});
+            text_value(&mut node, &input, detail);
+            assert_eq!(node["value"], &input[..limit / 3 * 3]);
+            assert_eq!(node["value_truncated"], true);
+            let mut exact = json!({});
+            text_value(&mut exact, &"a".repeat(limit), detail);
+            assert!(exact.get("value_truncated").is_none());
+        }
+    }
+
+    #[test]
+    fn application_matches_are_narrowed_by_window_identity() -> Result<()> {
+        let windows = || {
+            ["one", "two"]
+                .map(|id| {
+                    (
+                        Window {
+                            id: id.into(),
+                            title: "Same title".into(),
+                            app: "App.exe".into(),
+                            active: id == "one",
+                            bounds: None,
+                        },
+                        id,
+                    )
+                })
+                .into()
+        };
+        let all = Target {
+            app: Some("app".into()),
+            window: None,
+        };
+        assert!(all.select(windows()).is_err());
+        let exact = Target {
+            app: None,
+            window: Some("two".into()),
+        };
+        assert_eq!(exact.select(windows())?.1, "two");
+        assert_eq!(Target::default().select(windows())?.1, "one");
+        Ok(())
+    }
+
     #[test]
     fn semantic_input_cannot_select_physical_delivery() {
         for s in [
