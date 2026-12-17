@@ -13,7 +13,7 @@ pub fn image_url(data: &[u8]) -> String {
 }
 
 impl Client {
-    pub(super) fn payload(&self, p: &Prompt<'_>) -> Result<Value> {
+    pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
         let mut items = vec![];
         if self.api == Api::Chat {
             items.push(json!({"role":"system","content":p.instructions}));
@@ -34,11 +34,17 @@ impl Client {
                     if !call.reasoning_text.is_empty() {
                         assistant["reasoning_content"] = json!(call.reasoning_text);
                     }
+                    if !call.text.is_empty() {
+                        assistant["content"] = json!(call.text);
+                    }
                     items.push(assistant);
                     items.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
                 }
                 Api::Openai => {
                     items.extend_from_slice(&call.reasoning);
+                    if !call.text.is_empty() {
+                        items.push(json!({"role":"assistant","content":call.text}));
+                    }
                     items.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments}));
                     items.push(
                         json!({"type":"function_call_output","call_id":call.id,"output":output}),
@@ -46,6 +52,9 @@ impl Client {
                 }
                 Api::Anthropic => {
                     let mut blocks = call.reasoning.clone();
+                    if !call.text.is_empty() {
+                        blocks.push(json!({"type":"text","text":call.text}));
+                    }
                     let input: Value = serde_json::from_str(&call.arguments)?;
                     blocks.push(
                         json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}),
@@ -95,7 +104,7 @@ impl Client {
                 if let Some(level) = self.effort() {
                     body["reasoning_effort"] = json!(level);
                 }
-                if let Some(limit) = self.max_tokens {
+                if let Some(limit) = limit {
                     body["max_completion_tokens"] = json!(limit);
                 }
             }
@@ -107,14 +116,14 @@ impl Client {
                     body["reasoning"] = json!({"effort":level});
                     body["include"] = json!(["reasoning.encrypted_content"]);
                 }
-                if let Some(limit) = self.max_tokens {
+                if let Some(limit) = limit {
                     body["max_output_tokens"] = json!(limit);
                 }
             }
             Api::Anthropic => {
                 body["system"] = json!(p.instructions);
                 body["messages"] = Value::Array(items);
-                body["max_tokens"] = json!(self.max_tokens.unwrap_or(8192));
+                body["max_tokens"] = json!(limit.unwrap_or(8192));
                 if let Some(level) = self.effort() {
                     body["thinking"] = json!({"type":"adaptive"});
                     body["output_config"] = json!({"effort":level});

@@ -190,7 +190,16 @@ async fn native_computer_loopback() -> Result<()> {
                     message["tool_calls"] = json!([{"id":format!("c{i}"),"type":"function",
                         "function":{"name":name,"arguments":args.to_string()}}]);
                 }
-                respond(&mut socket, json!({"choices":[{"message":message}]})).await?;
+                let stop = if scenario == "text" {
+                    "stop"
+                } else {
+                    "tool_calls"
+                };
+                respond(
+                    &mut socket,
+                    json!({"choices":[{"message":message,"finish_reason":stop}]}),
+                )
+                .await?;
                 if scenario != "complete" {
                     break;
                 }
@@ -304,7 +313,7 @@ async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
                 let item = json!({"choices":[{"delta":delta}]});
                 text.push_str(&format!("data: {item}\r\n\r\n"));
             }
-            text.push_str("data: [DONE]\r\n\r\n");
+            text.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\r\n\r\ndata: [DONE]\r\n\r\n");
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len()).as_bytes()).await?;
         } else {
             respond(&mut socket,json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
@@ -1162,7 +1171,7 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
                 {"type":"hold","key":"f8","duration_ms":10000},
                 {"type":"wait","ms":10000}
             ]});
-            let call = json!({"choices":[{"message":{"tool_calls":[{"id":"hold","type":"function",
+            let call = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"hold","type":"function",
                 "function":{"name":"computer","arguments":arguments.to_string()}}]}}]});
             respond(&mut socket, call.clone()).await?;
             while !held()? {

@@ -20,6 +20,33 @@ pub use stream::Stream;
 
 pub const MAX_RESPONSE: usize = 2 << 20;
 
+/// A provider explicitly rejected the input size. Callers may shrink the
+/// context before resubmitting a turn that has produced no side effects.
+/// Never attach the provider body: diagnostics can echo private prompts.
+#[derive(Debug)]
+pub struct ContextOverflow;
+
+impl std::fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("model input exceeds the context window or request size limit")
+    }
+}
+
+impl std::error::Error for ContextOverflow {}
+
+/// An output limit can truncate otherwise valid tool arguments. Only an
+/// early cutoff below a known output ceiling is a candidate for recovery.
+#[derive(Debug)]
+pub struct OutputLimit(pub Usage);
+
+impl std::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("model output was truncated")
+    }
+}
+
+impl std::error::Error for OutputLimit {}
+
 #[derive(Serialize)]
 pub struct Tool {
     pub name: String,
@@ -34,6 +61,9 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// Visible assistant prose addressing this call. This has no authority
+    /// to invoke a tool and is separate from private continuation data.
+    pub text: String,
     reasoning: Vec<Value>,
     reasoning_text: String,
 }
@@ -50,6 +80,7 @@ impl Exchange {
         self.output.len()
             + self.call.as_ref().map_or(0, |c| {
                 c.arguments.len()
+                    + c.text.len()
                     + c.reasoning_text.len()
                     + c.reasoning
                         .iter()
@@ -108,6 +139,7 @@ pub struct Client {
     model: String,
     effort: Option<String>,
     max_tokens: Option<u32>,
+    context_window: Option<u64>,
 }
 
 fn endpoint(model: &Model, route: Route) -> Result<(Url, bool)> {
@@ -223,6 +255,7 @@ impl Client {
             model: model.id.clone(),
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
+            context_window: model.context_window,
         })
     }
 
@@ -237,6 +270,13 @@ impl Client {
     }
     pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window
+    }
+    pub fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens
+            .or((self.api == Api::Anthropic).then_some(8192))
     }
 
     /// WebSocket and HTTP handshakes use the same task identity. This is
@@ -256,12 +296,15 @@ impl Client {
             .headers(self.headers(session)?)
             .json(&payload);
         drop(payload);
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
-        ensure!(
-            response.status() == 200,
-            "model endpoint returned HTTP {}",
-            response.status()
-        );
+        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        if status == 413
+            || (matches!(status.as_u16(), 400 | 422)
+                && stream::overflow_response(&mut response).await)
+        {
+            return Err(ContextOverflow.into());
+        }
+        ensure!(status == 200, "model endpoint returned HTTP {status}");
         Ok(response)
     }
 
@@ -272,7 +315,23 @@ impl Client {
     }
 
     pub async fn stream(&self, session: &str, prompt: &Prompt<'_>) -> Result<Stream> {
-        let response = self.post(session, self.payload(prompt)?).await?;
+        self.stream_with_limit(session, prompt, None).await
+    }
+
+    /// A per-request budget can lower, but never raise, the configured
+    /// provider ceiling. The same model and authenticated route are used.
+    pub async fn stream_with_limit(
+        &self,
+        session: &str,
+        prompt: &Prompt<'_>,
+        limit: Option<u32>,
+    ) -> Result<Stream> {
+        let limit = match (self.max_tokens(), limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        ensure!(limit != Some(0), "empty output budget");
+        let response = self.post(session, self.payload(prompt, limit)?).await?;
         Stream::new(self.api, response).await
     }
 }

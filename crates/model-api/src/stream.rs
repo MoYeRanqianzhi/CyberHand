@@ -5,6 +5,23 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Response;
 use serde_json::Value;
 
+/// Inspect only bounded error responses from input-validation statuses.
+/// Proxies sometimes send a plain-text error instead of a JSON envelope.
+pub(super) async fn overflow_response(response: &mut Response) -> bool {
+    let mut data = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if data.len() + chunk.len() > 16 << 10 {
+            return false;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+        super::decode::overflow(value.get("error").unwrap_or(&value))
+    } else {
+        super::decode::overflow(&Value::String(String::from_utf8_lossy(&data).into_owned()))
+    }
+}
+
 pub(super) async fn body(mut response: Response) -> Result<Value> {
     let mut data = Vec::new();
     while let Some(bytes) = response

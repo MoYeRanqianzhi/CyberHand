@@ -335,7 +335,8 @@ class SemanticModel(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps({"choices": [{"message": message}]}).encode())
+        reason = "tool_calls" if "tool_calls" in message else "stop"
+        self.wfile.write(json.dumps({"choices": [{"message": message, "finish_reason": reason}]}).encode())
 
 
 def caller(env):

@@ -1,16 +1,56 @@
 //! Validate stop reasons and reassemble one native function call per turn.
 //! Only ordinary assistant text may become desktop action lines. Thinking,
 //! signatures and reasoning summaries must never enter the action parser.
-use super::{Api, Event, MAX_RESPONSE, ToolCall, Usage};
+use super::{Api, ContextOverflow, Event, MAX_RESPONSE, OutputLimit, ToolCall, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+
+/// Inspect the error envelope only. A successful completion may itself
+/// quote a provider error, and a rate limit must never start compaction.
+pub(super) fn overflow(error: &Value) -> bool {
+    let message = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let code = error["code"].as_str().unwrap_or_default();
+    let kind = error["type"].as_str().unwrap_or_default();
+    if [code, kind, &message].iter().any(|s| {
+        s.contains("rate_limit") || s.contains("rate limit") || s.contains("too many requests")
+    }) {
+        return false;
+    }
+    [code, kind].iter().any(|s| {
+        matches!(
+            *s,
+            "context_length_exceeded"
+                | "context_window_exceeded"
+                | "request_too_large"
+                | "model_context_window_exceeded"
+                | "input_too_long"
+        )
+    }) || [
+        "prompt is too long",
+        "prompt too long",
+        "prompt exceeds max length",
+        "exceeds the context window",
+        "maximum context length",
+        "context window exceeded",
+        "context_length_exceeded",
+        "exceeds the maximum allowed input length",
+    ]
+    .iter()
+    .any(|s| message.contains(s))
+}
 
 pub(super) struct Decoder {
     api: Api,
     pub queue: VecDeque<Event>,
     pub finished: bool,
     usage: Usage,
+    uncached: u64,
+    cache_written: u64,
     call: ToolCall,
     has_call: bool,
     text_bytes: usize,
@@ -40,6 +80,8 @@ impl Decoder {
             queue: VecDeque::new(),
             finished: false,
             usage: Usage::default(),
+            uncached: 0,
+            cache_written: 0,
             call: ToolCall::default(),
             has_call: false,
             text_bytes: 0,
@@ -98,6 +140,12 @@ impl Decoder {
     }
 
     pub fn consume(&mut self, v: Value, stream: bool) -> Result<()> {
+        if (!v["error"].is_null() && overflow(&v["error"]))
+            || (v["type"] == "error" && overflow(&v))
+            || (v["type"] == "response.failed" && overflow(&v["response"]["error"]))
+        {
+            return Err(ContextOverflow.into());
+        }
         ensure!(v["error"].is_null(), "model rejected request");
         match self.api {
             Api::Chat => self.chat(&v, stream),
@@ -118,8 +166,12 @@ impl Decoder {
 
     pub fn chat_done(&mut self) -> Result<()> {
         ensure!(self.api == Api::Chat, "unexpected end of stream");
+        if self.stop.as_deref() == Some("length") {
+            return Err(OutputLimit(self.usage).into());
+        }
         ensure!(
-            !self.has_call || self.chat_kind == "function",
+            !self.has_call
+                || (self.chat_kind == "function" && self.stop.as_deref() == Some("tool_calls")),
             "invalid tool call"
         );
         ensure!(
@@ -152,10 +204,15 @@ impl Decoder {
                 .as_str()
                 .context("invalid stop reason")?;
             ensure!(
-                matches!(reason, "stop" | "tool_calls"),
+                matches!(reason, "stop" | "tool_calls" | "length"),
                 "model response interrupted"
             );
             self.stop = Some(reason.into());
+        }
+        // The final streaming usage block follows the finish reason.
+        // Hold truncated calls until [DONE] and never expose their content.
+        if self.stop.as_deref() == Some("length") {
+            return if stream { Ok(()) } else { self.chat_done() };
         }
         let msg = &choice[if stream { "delta" } else { "message" }];
         ensure!(msg.is_object(), "missing model reply");
@@ -200,7 +257,16 @@ impl Decoder {
                     self.items.push(v["item"].take());
                     return Ok(());
                 }
-                Some("response.completed") => v = v["response"].take(),
+                Some("response.completed") => {
+                    v = v["response"].take();
+                    ensure!(v["status"] == "completed", "model response interrupted");
+                }
+                Some("response.incomplete")
+                    if v["response"]["incomplete_details"]["reason"] == "max_output_tokens" =>
+                {
+                    v = v["response"].take();
+                    v["status"] = json!("incomplete");
+                }
                 Some(
                     "response.failed" | "response.incomplete" | "response.cancelled" | "error",
                 ) => bail!("model response interrupted"),
@@ -210,10 +276,6 @@ impl Decoder {
                 _ => return Ok(()),
             }
         }
-        ensure!(
-            v["status"] == "completed" && v["error"].is_null(),
-            "model response interrupted"
-        );
         let usage = &v["usage"];
         self.usage = Usage {
             input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
@@ -222,6 +284,13 @@ impl Decoder {
                 .as_u64()
                 .unwrap_or_default(),
         };
+        if v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens" {
+            return Err(OutputLimit(self.usage).into());
+        }
+        ensure!(
+            v["status"] == "completed" && v["error"].is_null(),
+            "model response interrupted"
+        );
         if let Some(output) = v["output"].as_array_mut()
             && !output.is_empty()
         {
@@ -263,14 +332,21 @@ impl Decoder {
     }
 
     fn message_usage(&mut self, v: &Value) {
+        // Delta usage is cumulative, but providers omit unchanged fields.
+        // Recompute the inclusive input sum without losing cached tokens.
         if let Some(n) = v["input_tokens"].as_u64() {
-            let read = v["cache_read_input_tokens"].as_u64().unwrap_or_default();
-            let write = v["cache_creation_input_tokens"]
-                .as_u64()
-                .unwrap_or_default();
-            self.usage.input_tokens = n.saturating_add(read).saturating_add(write);
-            self.usage.cached_input_tokens = read;
+            self.uncached = n;
         }
+        if let Some(n) = v["cache_read_input_tokens"].as_u64() {
+            self.usage.cached_input_tokens = n;
+        }
+        if let Some(n) = v["cache_creation_input_tokens"].as_u64() {
+            self.cache_written = n;
+        }
+        self.usage.input_tokens = self
+            .uncached
+            .saturating_add(self.cache_written)
+            .saturating_add(self.usage.cached_input_tokens);
         if let Some(n) = v["output_tokens"].as_u64() {
             self.usage.output_tokens = n;
         }
@@ -369,6 +445,11 @@ impl Decoder {
 
     fn message_done(&mut self) -> Result<()> {
         ensure!(self.block.is_none(), "unterminated message block");
+        match self.stop.as_deref() {
+            Some("model_context_window_exceeded") => return Err(ContextOverflow.into()),
+            Some("max_tokens") => return Err(OutputLimit(self.usage).into()),
+            _ => (),
+        }
         ensure!(
             matches!(
                 (self.stop.as_deref(), self.has_call),
@@ -385,6 +466,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn classify_input_pressure_without_retrying_quota_or_partial_tools() -> Result<()> {
+        for (api, v) in [
+            (
+                Api::Chat,
+                json!({"error":{"code":"context_length_exceeded"}}),
+            ),
+            (
+                Api::Openai,
+                json!({"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}),
+            ),
+            (
+                Api::Anthropic,
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 9000 tokens"}}),
+            ),
+        ] {
+            let error = Decoder::new(api).consume(v, true).unwrap_err();
+            assert!(error.is::<ContextOverflow>());
+        }
+        assert!(!overflow(
+            &json!({"code":"rate_limit_exceeded","message":"prompt too long"})
+        ));
+        let mut decoder = Decoder::new(Api::Chat);
+        decoder.consume(
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+            true,
+        )?;
+        decoder.consume(
+            json!({"choices":[],"usage":{"prompt_tokens":910,"completion_tokens":90}}),
+            true,
+        )?;
+        let err = decoder.chat_done().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<OutputLimit>().unwrap().0.output_tokens,
+            90
+        );
+        assert!(decoder.queue.is_empty());
+        let mut decoder = Decoder::new(Api::Chat);
+        let call = json!({"id":"x","type":"function","function":{"name":"tool","arguments":"{}"}});
+        assert!(
+            decoder
+                .consume(
+                    json!({"choices":[{"message":{"tool_calls":[call]}}]}),
+                    false
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn message_deltas_preserve_omitted_cache_fields() {
+        let mut d = Decoder::new(Api::Anthropic);
+        d.message_usage(&json!({"input_tokens":100,"cache_read_input_tokens":8000,"cache_creation_input_tokens":100}));
+        d.message_usage(&json!({"input_tokens":100,"output_tokens":3}));
+        assert_eq!(d.usage.input_tokens, 8200);
+        d.message_usage(&json!({"cache_read_input_tokens":7900}));
+        assert_eq!(
+            d.usage,
+            Usage {
+                input_tokens: 8100,
+                cached_input_tokens: 7900,
+                output_tokens: 3
+            }
+        );
+    }
+
+    #[test]
     fn chat_fragments_stay_private_until_the_terminal_event() -> Result<()> {
         let mut decoder = Decoder::new(Api::Chat);
         for delta in [
@@ -395,6 +543,10 @@ mod tests {
             decoder.consume(json!({"choices":[{"delta":delta}]}), true)?;
             assert!(decoder.queue.is_empty());
         }
+        decoder.consume(
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            true,
+        )?;
         decoder.consume(
             json!({"choices":[],"usage":{"prompt_tokens":24,"completion_tokens":8}}),
             true,
@@ -472,10 +624,6 @@ mod tests {
     #[test]
     fn interruptions_and_parallel_calls_cannot_complete() {
         for (api, event) in [
-            (
-                Api::Chat,
-                json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
-            ),
             (
                 Api::Chat,
                 json!({"choices":[{"delta":{"tool_calls":[{"index":1}]}}]}),
