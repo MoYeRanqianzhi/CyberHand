@@ -167,8 +167,20 @@ def exercise():
                     user.GetWindowThreadProcessId(foreground, ctypes.byref(pid))
                     assert pid.value == os.getpid(), "test process lost foreground"
 
+            def assert_pointer(target):
+                # Measure independently from the DPI-aware fixture. A large
+                # control can receive a click even when scaling has shifted
+                # both the CLI's input and its own pointer readback.
+                actual = window.winfo_pointerxy()
+                assert actual == target, ("target", target, "pointer", actual)
+
             shot = use_computer("screenshot")
             assert shot["cursor"] and shot["cursor_color"] == "#000000"
+            if os.name == "nt":
+                # Refuse to compare virtualized fixture coordinates against
+                # a capture from another pixel space.
+                metrics = ctypes.windll.user32.GetSystemMetrics
+                assert (metrics(0), metrics(1)) == (shot["width"], shot["height"])
             assert not use_computer("--no-cursor", "wait", 1)["cursor"]
             assert "always black" in use_computer("--cursor-color", "#006655", "wait", 1, fail=True)["error"]
             profile = Path(store) / "config.json"
@@ -209,8 +221,12 @@ def exercise():
                 user.GetClassNameW(under, class_name, len(class_name))
                 assert owner.value == os.getpid(), ("test field is covered", class_name.value)
             assert hit == field, (x, y, window.geometry(), window.focus_get(), hit, field.winfo_viewable())
+            # Check the coordinate mapping before the first button press.
+            use_computer("--continue", "move", x+7, y+3)
+            assert_pointer((x+7, y+3))
             assert use_computer("--continue", "click", x, y)["session"] == task
             active()
+            assert_pointer((x, y))
             assert window.focus_get() == field
             use_computer("--continue", "text", "CyberHand 42!")
             time.sleep(0.1)
@@ -231,6 +247,7 @@ def exercise():
             active()
             assert window.winfo_containing(x, y) == pad
             use_computer("--continue", "drag", x, y, x+95, y+40)
+            assert_pointer((x+95, y+40))
             use_computer("--continue", "scroll", 0, 1)
             time.sleep(0.1)
             assert all(k in events for k in ("<ButtonPress-1>", "<ButtonRelease-1>",
@@ -318,7 +335,7 @@ def exercise():
                         assert server.acted, ("first action delayed until end of stream", mode)
                         assert r["actions"] == (1 if broken else 2), r
                         if mode == "single":
-                            assert window.winfo_pointerxy() == server.target
+                            assert_pointer(server.target)
                             assert not (server.root / (r["session"] + ".sqlite")).exists()
                         assert r["frames"] == sum(expected) and server.counts == expected, (r, server.counts)
                         if broken:

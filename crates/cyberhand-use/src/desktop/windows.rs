@@ -42,6 +42,10 @@ impl Drop for PhysicalPixels {
 }
 
 pub(crate) fn point() -> Result<Point> {
+    // Even GetPhysicalCursorPos can return virtualized coordinates on a
+    // DPI-unaware host thread. Read in the same space as BitBlt and the
+    // overlay so takeover detection compares actual screen pixels.
+    let _physical = PhysicalPixels::enter()?;
     let mut p = POINT::default();
     // SAFETY: the OS fills one writable POINT in the current desktop's space.
     ensure!(
@@ -183,6 +187,9 @@ impl Native {
         }
     }
     pub fn move_to(&self, [x, y]: Point) -> Result<()> {
+        // Keep the scope synchronous. At 150% scaling a virtualized write
+        // and read can otherwise agree while the pointer misses its target.
+        let _physical = PhysicalPixels::enter()?;
         ensure!(
             unsafe { SetPhysicalCursorPos(x, y) } != 0,
             "Windows rejected pointer movement"
