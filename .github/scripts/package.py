@@ -1,9 +1,50 @@
-"""Package a native release build and smoke-test the extracted CLI."""
+"""Check the executable in isolation, both in CI and after extraction."""
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+
+def check_cli(binary):
+    # A successful launch on a developer machine can hide runtime libraries
+    # installed by an SDK. Inspect imports before running with an empty PATH.
+    if sys.platform == "win32":
+        binary = binary.with_suffix(".exe")
+        report = subprocess.check_output(["llvm-readobj", "--coff-imports", binary], text=True)
+        imports = {s.lower() for s in re.findall(r"^\s*Name: (\S+)", report, re.M)}
+        system = {
+            "kernel32.dll", "ntdll.dll", "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll",
+            "combase.dll", "gdi32.dll", "iphlpapi.dll", "ole32.dll", "oleaut32.dll",
+            "propsys.dll", "shell32.dll", "user32.dll", "uxtheme.dll", "ws2_32.dll",
+        }
+        unexpected = {s for s in imports - system if not s.startswith("api-ms-win-core-")}
+    else:
+        report = subprocess.check_output(["readelf", "-dW", binary], text=True,
+                                         env=dict(os.environ, LC_ALL="C"))
+        imports = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", report))
+        unexpected = imports - {"libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.so.0",
+                                "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2"}
+    if not imports or unexpected:
+        raise SystemExit(f"Missing import report or unexpected runtime libraries: {sorted(unexpected)}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Copy just the executable, without the archive's documentation or
+        # any build outputs. Both argument parsing and local IPC discovery
+        # must work without a companion executable or installed service.
+        cli = Path(tmp) / binary.name
+        shutil.copy2(binary, cli)
+        env = dict(os.environ, PATH="", CYBERHAND_HOME=str(Path(tmp) / "profile"))
+        def run(*args):
+            return subprocess.check_output([cli, *args], text=True, stderr=subprocess.STDOUT,
+                                           env=env, cwd=tmp, timeout=15).strip()
+        version = run("--version")
+        run("use", "--help")
+        run("use", "daemon", "status")
+        print(version, "system imports:", ", ".join(sorted(imports)))
+        return version
 
 
 def package(tag):
@@ -25,7 +66,7 @@ def package(tag):
         root = Path(temp) / name
         root.mkdir()
         shutil.copy2(Path("target/release") / binary, root / binary)
-        for path in ("README.md", "LICENSE", "docs/cursors.png",
+        for path in ("README.md", "LICENSE", "docs/cursors.png", "docs/native-notices.txt",
                      "crates/cyberhand-use/README.md", "crates/cyberhand-use/LICENSE"):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, root / path)
@@ -38,14 +79,14 @@ def package(tag):
         cli = extracted / name / binary
         # Loader warnings can accompany a successful exit and pollute every
         # invocation. Surface them alongside the version in a failed check.
-        version = subprocess.check_output(
-            [cli, "--version"], text=True, stderr=subprocess.STDOUT
-        ).strip()
+        version = check_cli(cli)
         if version != f"cyberhand {tag.removeprefix('v')}":
             raise SystemExit(f"Unexpected binary version for {tag}: {version}")
-        subprocess.run([cli, "use", "--help"], check=True, stdout=subprocess.DEVNULL)
         print(archive)
 
 
 if __name__ == "__main__":
-    package(sys.argv[1])
+    if sys.argv[1] == "--check-cli":
+        check_cli(Path(sys.argv[2]))
+    else:
+        package(sys.argv[1])

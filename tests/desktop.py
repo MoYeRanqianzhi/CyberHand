@@ -136,7 +136,7 @@ def exercise():
         with tempfile.TemporaryDirectory() as store, ExitStack() as stack:
             # Route the platform temp lookup to a disposable directory so the
             # caller can check the exact layout without touching other tasks.
-            env = dict(os.environ, CYBERHAND_HOME=store, TMPDIR=store, TMP=store, TEMP=store)
+            env = dict(os.environ, CYBERHAND_HOME=store, TMPDIR=store, TMP=store, TEMP=store, PATH="")
             env.pop("CYBERHAND_SESSION", None)
             if daemon:
                 stack.enter_context(service(binary, env))
