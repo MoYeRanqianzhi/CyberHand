@@ -54,6 +54,44 @@ enum Call {
     Use(Box<Request>),
 }
 
+// Serialize into the final wire buffer. Reserve space for the header first
+// so large accessibility trees and text actions never need a second copy.
+// The response's binary JPEG stays in its original allocation.
+fn frame(value: &impl Serialize, jpeg: Option<usize>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(384);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&[0; 4]);
+    if let Some(size) = jpeg {
+        ensure!(size <= MAX_JPEG, "desktop result exceeds transport limit");
+        bytes.extend_from_slice(&(size as u32).to_le_bytes());
+    }
+    let header = bytes.len();
+    serde_json::to_writer(&mut bytes, value)?;
+    let size = bytes.len() - header;
+    if jpeg.is_some() {
+        ensure!(size <= MAX_INFO, "desktop result exceeds transport limit");
+    } else {
+        ensure!(size <= MAX_REQUEST, "desktop request too large");
+    }
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    Ok(bytes)
+}
+
+// Keep the socket bounded to exactly this field even when the allocator
+// rounds up capacity. read_buf fills spare capacity without clearing a
+// multi-megabyte image first, and exposes only bytes actually received.
+async fn payload(stream: &mut (impl AsyncRead + Unpin), size: usize) -> Result<Vec<u8>> {
+    let mut input = stream.take(size as u64);
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
+        ensure!(
+            input.read_buf(&mut bytes).await? != 0,
+            "truncated desktop payload"
+        );
+    }
+    Ok(bytes)
+}
+
 async fn receive_call(stream: &mut (impl AsyncRead + Unpin)) -> Result<Call> {
     // An idle, established connection blocks on the kernel. Apply the deadline
     // only after the first byte arrives, including partial length headers.
@@ -64,8 +102,7 @@ async fn receive_call(stream: &mut (impl AsyncRead + Unpin)) -> Result<Call> {
         ensure!(header[..4] == MAGIC, "incompatible desktop protocol");
         let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
         ensure!((1..=MAX_REQUEST).contains(&len), "invalid request length");
-        let mut bytes = vec![0; len];
-        stream.read_exact(&mut bytes).await?;
+        let bytes = payload(stream, len).await?;
         Ok(serde_json::from_slice(&bytes)?)
     })
     .await
@@ -74,17 +111,9 @@ async fn receive_call(stream: &mut (impl AsyncRead + Unpin)) -> Result<Call> {
 
 async fn reply(stream: &mut (impl AsyncWrite + Unpin), response: &Response) -> Result<()> {
     let jpeg = response.jpeg.as_deref().unwrap_or_default();
-    let info = serde_json::to_vec(&response.info)?;
-    ensure!(
-        info.len() <= MAX_INFO && jpeg.len() <= MAX_JPEG,
-        "desktop result exceeds transport limit"
-    );
-    let mut frame = Vec::with_capacity(12 + info.len());
-    frame.extend_from_slice(&MAGIC);
-    frame.extend_from_slice(&(info.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&info);
-    stream.write_all(&frame).await?;
+    stream
+        .write_all(&frame(&response.info, Some(jpeg.len()))?)
+        .await?;
     // Do not turn a screenshot into Base64 just to transfer it locally.
     if !jpeg.is_empty() {
         stream.write_all(jpeg).await?;
@@ -103,13 +132,9 @@ async fn receive_reply(stream: &mut (impl AsyncRead + Unpin)) -> Result<Response
         (1..=MAX_INFO).contains(&meta) && size <= MAX_JPEG,
         "invalid response length"
     );
-    let mut data = vec![0; meta];
-    stream.read_exact(&mut data).await?;
-    let info = serde_json::from_slice(&data)?;
+    let info = serde_json::from_slice(&payload(stream, meta).await?)?;
     let jpeg = if size > 0 {
-        let mut bytes = vec![0; size];
-        stream.read_exact(&mut bytes).await?;
-        Some(bytes)
+        Some(payload(stream, size).await?)
     } else {
         None
     };
@@ -169,15 +194,12 @@ impl Client {
     }
 
     async fn exchange(&mut self, call: Call) -> Result<Response> {
-        let data = serde_json::to_vec(&call)?;
-        ensure!(data.len() <= MAX_REQUEST, "desktop request too large");
-        let mut bytes = Vec::with_capacity(data.len() + 8);
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&data);
+        let bytes = frame(&call, None)?;
+        drop(call);
         let mut pipe = self.pipe.take().context("desktop connection closed")?;
         let response = timeout(ACTION + TRANSFER, async {
             pipe.write_all(&bytes).await?;
+            drop(bytes);
             pipe.flush().await?;
             receive_reply(&mut pipe).await
         })
@@ -347,6 +369,30 @@ mod tests {
         assert_eq!(receive_reply(&mut input).await?.jpeg, Some(jpeg));
         let next = receive_reply(&mut input).await?;
         assert!(next.jpeg.is_none() && next.info["running"] == false && input.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fragmented_payloads_and_incomplete_images_are_distinct() -> Result<()> {
+        // A tiny duplex capacity forces repeated partial reads of the
+        // header, metadata and JPEG, including the last unaligned bytes.
+        let (mut writer, mut reader) = tokio::io::duplex(11);
+        let mut image = status(true);
+        image.jpeg = Some((0..4097).map(|i| i as u8).collect());
+        let (_, received) =
+            tokio::try_join!(reply(&mut writer, &image), receive_reply(&mut reader))?;
+        assert_eq!(received.jpeg, image.jpeg);
+        assert_eq!(received.info, image.info);
+
+        let mut truncated = frame(&image.info, Some(4))?;
+        truncated.extend_from_slice(&[1, 2, 3]);
+        assert!(receive_reply(&mut &truncated[..]).await.is_err());
+        let packet = frame(&Call::Status, None)?;
+        assert!(matches!(
+            receive_call(&mut &packet[..]).await?,
+            Call::Status
+        ));
+        assert!(frame(&image.info, Some(MAX_JPEG + 1)).is_err());
         Ok(())
     }
 

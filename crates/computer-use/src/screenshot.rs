@@ -28,7 +28,9 @@ pub struct Screenshot {
 impl Screenshot {
     pub fn deliver(self, session_id: &str, jpeg: &[u8], out: &mut Value) -> Result<()> {
         if self.base64 {
-            out["jpeg_base64"] = json!(STANDARD.encode(jpeg));
+            // Move the encoder's String into the result. Serializing through
+            // json! would allocate and copy the entire Base64 frame again.
+            out["jpeg_base64"] = Value::String(STANDARD.encode(jpeg));
             return Ok(());
         }
         let file = match self.output.or(self.file) {
