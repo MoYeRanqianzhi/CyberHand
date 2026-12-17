@@ -50,7 +50,8 @@ def check_cli(binary):
         shutil.copy2(binary, cli)
         env = dict(os.environ, PATH="", CYBERHAND_HOME=str(Path(tmp) / "profile"))
         def run(*args):
-            return subprocess.check_output([cli, *args], text=True, stderr=subprocess.STDOUT,
+            # Rust writes UTF-8 to a pipe even on a legacy Windows code page.
+            return subprocess.check_output([cli, *args], encoding="utf-8", stderr=subprocess.STDOUT,
                                            env=env, cwd=tmp, timeout=15).strip()
         version = run("--version")
         run("use", "--help")
