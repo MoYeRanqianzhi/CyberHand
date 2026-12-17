@@ -748,6 +748,12 @@ impl Desktop {
         let target = matches!(a, Action::Hold { .. })
             .then(|| self.native.keyboard_target())
             .transpose()?;
+        // A passive listener can join while a chord is being held across
+        // awaits. Publish ownership before pressing and drop it *after*
+        // releasing, including on cancellation. A tap never spans an await.
+        let _ownership = (!keys.is_empty() && !matches!(a, Action::Press { .. }))
+            .then(|| self.native.publish_hold(&keys))
+            .transpose()?;
         // The button guard inside stroke drops first. A cancelling client
         // must never leave Ctrl held or release it before the drag finishes.
         let mut held = HeldKeys::press(keys, |key, down| {

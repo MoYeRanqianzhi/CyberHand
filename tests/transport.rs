@@ -670,7 +670,8 @@ fn xvfb_f8() -> Result<impl Fn() -> Result<bool>> {
 #[ignore = "requires a private Xvfb desktop"]
 async fn stopped_cli_discards_prefetched_lines_and_keeps_the_service_available() -> Result<()> {
     use cyberhand_computer_use::{
-        Action, Options, Request,
+        Action, Computer, Options, Request,
+        config::{Input, Stop},
         ipc::{Client, Server},
     };
     use std::process::Stdio;
@@ -704,14 +705,40 @@ async fn stopped_cli_discards_prefetched_lines_and_keeps_the_service_available()
         while !held()? {
             sleep(Duration::from_millis(5)).await;
         }
-        // Two slow presses must leave the real hold active. The next
-        // quick press pairs with the second one, even with stdin open.
+        // Start a passive listener *after* the real hold is visible.
+        // Its initial key snapshot must not treat F8 as a user chord.
+        let observer = Computer::new(home.path().into())?;
+        let mut options = Options {
+            no_cursor: true,
+            input: Input::Accessibility,
+            ..Options::default()
+        };
+        let origin = options.resolve()?;
+        let task = observer
+            .begin(&options, origin, Default::default(), None, &mut json!({}))
+            .await?;
+        let stop = Stop::default();
+        let passive = task.operator.monitor(&stop);
+        tokio::pin!(passive);
+        tokio::select! {
+            biased;
+            result = &mut passive => anyhow::bail!("passive listener stopped too soon: {result:?}"),
+            result = async {
+                // Slow taps leave the hold active. The next quick press
+                // pairs with the second one, even with stdin still open.
+                xvfb_escape(1)?;
+                sleep(Duration::from_millis(550)).await;
+                xvfb_escape(1)?;
+                sleep(Duration::from_millis(75)).await;
+                ensure!(held()?, "slow Escape presses cancelled the hold");
+                Ok::<_, anyhow::Error>(())
+            } => result?,
+        }
         xvfb_escape(1)?;
-        sleep(Duration::from_millis(550)).await;
-        xvfb_escape(1)?;
-        sleep(Duration::from_millis(75)).await;
-        ensure!(held()?, "slow Escape presses cancelled the hold");
-        xvfb_escape(1)?;
+        let stopped = timeout(Duration::from_secs(1), passive)
+            .await
+            .context("a CyberHand hold blocked the passive stop shortcut")?;
+        ensure!(stopped.is_err_and(|e| e.is::<desktop::Takeover>()));
         let output = cli.wait_with_output().await?;
         drop(input);
         ensure!(
@@ -727,6 +754,28 @@ async fn stopped_cli_discards_prefetched_lines_and_keeps_the_service_available()
                 && !forbidden.exists(),
             "bad final receipt: {result}"
         );
+
+        // The same key held by a different XTEST client is a user chord.
+        // A stale ownership marker would incorrectly let the taps through.
+        use x11rb::protocol::{
+            xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT},
+            xtest::ConnectionExt as _,
+        };
+        let (conn, root, f8) = xvfb_key(0xffc5)?;
+        conn.xtest_fake_input(KEY_PRESS_EVENT, f8, 0, root, 0, 0, 0)?
+            .check()?;
+        let chord = tokio::select! {
+            biased;
+            result = task.operator.monitor(&stop) => Err(anyhow::anyhow!("external chord triggered stop: {result:?}")),
+            result = async {
+                xvfb_stop()?;
+                sleep(Duration::from_millis(80)).await;
+                Ok(())
+            } => result,
+        };
+        conn.xtest_fake_input(KEY_RELEASE_EVENT, f8, 0, root, 0, 0, 0)?
+            .check()?;
+        chord?;
 
         let mut next = Client::connect(home.path())
             .await?

@@ -72,6 +72,51 @@ const PRESS_MARKER: &[u8] = b"_CYBERHAND_XTEST_PRESS_V1";
 // shortcut interval and never applies to unmarked or physical presses.
 const MARKER_LIMIT_MS: u32 = 32;
 
+// A transition marker cannot tell a new listener who already owns a
+// pressed key. The physical lease permits one active chord. Attach its
+// bitmap to an unmapped, connection-owned window for the hold alone.
+// Closing the connection destroys the window and its selection together.
+const HELD_KEYS: &[u8] = b"_CYBERHAND_HELD_KEYS_V1";
+
+pub(super) struct ActiveHold<'a> {
+    conn: &'a RustConnection,
+    window: Window,
+}
+
+impl Drop for ActiveHold<'_> {
+    fn drop(&mut self) {
+        if let Ok(request) = self.conn.destroy_window(self.window) {
+            request.ignore_error();
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+fn exclude_hold(conn: &RustConnection, held: &mut State) -> Result<()> {
+    let atom = conn.intern_atom(true, HELD_KEYS)?.reply()?.atom;
+    if atom == x11rb::NONE {
+        return Ok(());
+    }
+    let owner = conn.get_selection_owner(atom)?.reply()?.owner;
+    if owner == x11rb::NONE {
+        return Ok(());
+    }
+    // A release may destroy the owner during the lookup. Its raw key-up
+    // is already subscribed and will clear the snapshot in that case.
+    if let Ok(reply) = conn
+        .get_property(false, owner, atom, AtomEnum::INTEGER, 0, 8)?
+        .reply()
+        && reply.format == 8
+        && reply.bytes_after == 0
+        && reply.value.len() == held.keys.len()
+    {
+        for (snapshot, owned) in held.keys.iter_mut().zip(reply.value) {
+            *snapshot &= !owned;
+        }
+    }
+    Ok(())
+}
+
 struct PeerKeys {
     marker: Atom,
     xtest: Atom,
@@ -811,11 +856,14 @@ impl Native {
         // between the two. Earlier transitions are already in the bitmap.
         let held = self.conn.query_keymap()?;
         let since = held.sequence_number();
-        let held = State {
+        let mut held = State {
             keys: held.reply()?.keys,
             ..Default::default()
         };
         selected.check()?;
+        if peers.is_some() && held.keys != [0; 32] {
+            exclude_hold(&self.conn, &mut held)?;
+        }
         let sequence = Sequence::new(stop, |name| layout.resolve(name), held)?;
         self.stop.replace(Some(sequence));
         self.stopped.set(false);
@@ -1078,6 +1126,44 @@ impl Native {
         self.mouse(n, true)?;
         self.mouse(n, false)
     }
+    pub(super) fn publish_hold(&self, keys: &[u8]) -> Result<ActiveHold<'_>> {
+        use x11rb::wrapper::ConnectionExt as _;
+        let conn = &self.conn;
+        let atom = conn.intern_atom(false, HELD_KEYS)?;
+        let window = conn.generate_id()?;
+        let created = conn.create_window(
+            0,
+            window,
+            self.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::default(),
+        )?;
+        let hold = ActiveHold { conn, window };
+        let mut owned = State::default();
+        for &key in keys {
+            owned.set_key(key, true);
+        }
+        let atom = atom.reply()?.atom;
+        let bitmap = conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            atom,
+            AtomEnum::INTEGER,
+            &owned.keys,
+        )?;
+        let selected = conn.set_selection_owner(window, atom, x11rb::CURRENT_TIME)?;
+        selected.check()?;
+        bitmap.check()?;
+        created.check()?;
+        Ok(hold)
+    }
+
     pub(super) fn key(&self, n: u8, down: bool) -> Result<()> {
         let kind = if down {
             KEY_PRESS_EVENT

@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use std::{
     cell::Cell,
     mem::size_of,
+    os::windows::io::{FromRawHandle, OwnedHandle},
     ptr::{copy_nonoverlapping, null_mut},
     sync::mpsc,
     time::Duration,
@@ -493,6 +494,9 @@ impl Native {
     pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
         super::resolve_keys(names, |name| Ok(virtual_key(name)?.try_into()?))
     }
+    pub(super) fn publish_hold(&self, keys: &[u8]) -> Result<Vec<OwnedHandle>> {
+        keys.iter().copied().map(mark_hold).collect()
+    }
     pub(super) fn key(&self, code: u8, down: bool) -> Result<()> {
         let k = u16::from(code);
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
@@ -586,6 +590,41 @@ fn mouse(flags: u32, data: i32, [dx, dy]: Point) -> Result<()> {
 // embedded tasks. An injected key from an assistive device can still stop us.
 const KEY_SOURCE: usize = 0x43484b59;
 
+// Low-level hooks have no history. Session-local events identify just the
+// keys deliberately held across a wait or gesture, so a newly armed hook
+// can exclude them from the initial snapshot. The OS retires the names on
+// last close, even on process exit. No key log or polling is involved.
+fn hold_name(key: u8) -> Vec<u16> {
+    format!("Local\\CyberHand.HeldKey.v1.{key}\0")
+        .encode_utf16()
+        .collect()
+}
+
+fn mark_hold(key: u8) -> Result<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    // SAFETY: the name is NUL-terminated and a successful, non-inheritable
+    // event handle is transferred to one owner for the entire gesture.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, hold_name(key).as_ptr()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
+fn held_by_cyberhand(key: u8) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    // SAFETY: only probe the lifetime of the event. There is no wait or
+    // state change, and an absent or inaccessible name proves nothing.
+    unsafe {
+        let event = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, hold_name(key).as_ptr());
+        if event.is_null() {
+            return false;
+        }
+        drop(OwnedHandle::from_raw_handle(event));
+        true
+    }
+}
+
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -677,6 +716,7 @@ impl Watch {
             for key in 8..=254u8 {
                 if !matches!(u16::from(key), VK_CONTROL | VK_MENU | VK_SHIFT)
                     && GetAsyncKeyState(key.into()) < 0
+                    && !held_by_cyberhand(key)
                 {
                     self.listener.sequence.mark_held(key);
                 }
@@ -806,6 +846,18 @@ fn virtual_key(s: &str) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_marker_is_key_specific_and_expires_on_drop() -> Result<()> {
+        // No keyboard input is sent. These codes are outside the F1–F12
+        // range accepted by the desktop command parser.
+        let marker = mark_hold(VK_F24 as u8)?;
+        assert!(held_by_cyberhand(VK_F24 as u8));
+        assert!(!held_by_cyberhand(VK_F23 as u8));
+        drop(marker);
+        assert!(!held_by_cyberhand(VK_F24 as u8));
+        Ok(())
+    }
 
     #[test]
     fn only_tagged_injected_presses_are_ignored() -> Result<()> {
