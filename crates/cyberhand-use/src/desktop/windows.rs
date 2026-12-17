@@ -5,13 +5,32 @@ use std::{
     ptr::{copy_nonoverlapping, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{POINT, RECT},
-    Graphics::Gdi::*,
+    Foundation::{HWND, POINT, RECT},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Gdi::*,
+    },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 pub(crate) struct Native {
     primary: Display,
+}
+
+// A cloaked top-level window retains WS_VISIBLE but the compositor does
+// not present it. Keep a failed query distinct from a confirmed zero mask.
+pub(crate) fn cloak_state(hwnd: HWND) -> Option<u32> {
+    let mut state = 0u32;
+    // SAFETY: DWMWA_CLOAKED returns a DWORD into the supplied stack slot.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut state).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    (result >= 0).then_some(state)
 }
 
 // DPI awareness is a property of the host application. Enter physical
