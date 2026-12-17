@@ -668,6 +668,66 @@ fn xvfb_f8() -> Result<impl Fn() -> Result<bool>> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a private Xvfb desktop"]
+async fn synchronous_stop_prevents_input_and_follows_a_remapped_key() -> Result<()> {
+    use cyberhand_computer_use::{Computer, Options, config::Stop};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let _lease = DESKTOP.lock().await;
+    let (conn, root, esc) = xvfb_key(0xff1b)?;
+    let (_, _, f8) = xvfb_key(0xffc5)?;
+    let home = tempfile::tempdir()?;
+    let computer = Computer::new(home.path().into())?;
+    let mut options = Options {
+        no_cursor: true,
+        ..Options::default()
+    };
+    let origin = options.resolve()?;
+    let task = computer
+        .begin(&options, origin, Default::default(), None, &mut json!({}))
+        .await?;
+    let op = &task.operator;
+    let original = conn.query_pointer(root)?.reply()?;
+    let destination = [i32::from(original.root_x) ^ 1, i32::from(original.root_y)];
+    // Swap complete rows, preserving all other mappings. Never leave the
+    // isolated server remapped if the action or the assertions fail.
+    let first = esc.min(f8);
+    let count = esc.abs_diff(f8) + 1;
+    let map = conn.get_keyboard_mapping(first, count)?.reply()?;
+    let width = usize::from(map.keysyms_per_keycode);
+    let mut swapped = map.keysyms.clone();
+    for i in 0..width {
+        swapped.swap(i, (usize::from(count) - 1) * width + i);
+    }
+    let change = |rows: &[u32]| -> Result<()> {
+        conn.change_keyboard_mapping(count, first, map.keysyms_per_keycode, rows)?
+            .check()?;
+        Ok(())
+    };
+    let result = op
+        .run_until_stopped(&Stop::default(), async {
+            change(&swapped)?;
+            ensure!(xvfb_key(0xff1b)?.2 == f8, "test layout did not change");
+            xvfb_stop()?;
+            // No yield between the external presses and a synchronous move.
+            // The native input boundary must drain events in this very poll.
+            op.act(json!({"type":"move","at":destination})).await
+        })
+        .await;
+    change(&map.keysyms)?;
+    ensure!(
+        result.is_err_and(|e| e.is::<desktop::Takeover>()),
+        "missing user stop"
+    );
+    let current = conn.query_pointer(root)?.reply()?;
+    ensure!(
+        (current.root_x, current.root_y) == (original.root_x, original.root_y),
+        "moved after stop"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
 async fn stopped_cli_discards_prefetched_lines_and_keeps_the_service_available() -> Result<()> {
     use cyberhand_computer_use::{
         Action, Computer, Options, Request,

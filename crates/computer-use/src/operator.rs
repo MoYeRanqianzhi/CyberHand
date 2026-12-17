@@ -3,7 +3,7 @@
 use crate::{
     access,
     cursor::Overlay,
-    desktop::{Action, Desktop, Display, Region},
+    desktop::{Action, Desktop, Display, Region, StopToken},
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -45,21 +45,46 @@ pub(crate) struct Captured {
 }
 
 impl Operator {
-    /// Run for the lifetime of a desktop action or a whole model loop.
-    /// Accessibility actions share the shortcut without reserving input.
-    pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
-        if let Backend::Coordinate(device) = &self.backend {
-            return device.monitor(stop).await;
+    /// A worker may keep this token while a guarded operation is pending.
+    /// Checking it does not poll the OS or install a listener.
+    pub fn stop_token(&self) -> StopToken {
+        match &self.backend {
+            Backend::Coordinate(device) => device.stop_token(),
+            Backend::Accessibility(client) => client.interrupt.token(),
         }
+    }
+
+    /// Guard one operation or an entire model loop. A stop received during
+    /// a synchronous native call takes priority even if the work finishes
+    /// in the same poll. Both futures drop before the final token check.
+    pub async fn run_until_stopped<T>(
+        &self,
+        stop: &crate::config::Stop,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let token = self.stop_token();
+        token.check()?;
+        guarded(&token, self.monitor(stop), work).await
+    }
+
+    /// Low-level task-scoped listener. Prefer [Self::run_until_stopped]
+    /// when an operation can complete synchronously with a stop.
+    pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
+        let client = match &self.backend {
+            Backend::Coordinate(device) => return device.monitor(stop).await,
+            Backend::Accessibility(client) => client,
+        };
+        client.interrupt.arm();
+        let token = client.interrupt.token();
         #[cfg(windows)]
         {
             crate::desktop::windows::Keyboard::default()
-                .monitor(stop)
+                .monitor(stop, token)
                 .await
         }
         #[cfg(target_os = "linux")]
         {
-            crate::desktop::linux::monitor_accessibility(stop).await
+            crate::desktop::linux::monitor_accessibility(stop, token).await
         }
     }
 
@@ -167,5 +192,43 @@ impl Operator {
         let data = self.controls()?.snapshot().await?;
         ensure!(!data.is_null(), "empty accessibility snapshot");
         Ok(data)
+    }
+}
+
+async fn guarded<T>(
+    token: &StopToken,
+    listener: impl Future<Output = Result<()>>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let result = tokio::select! {
+        biased;
+        stopped = listener => stopped.map(|_| unreachable!()),
+        value = work => value,
+    };
+    token.check()?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn synchronous_completion_cannot_hide_a_stop_during_unsubscribe() {
+        struct Unsubscribe(StopToken);
+        impl Drop for Unsubscribe {
+            fn drop(&mut self) {
+                self.0.trigger();
+            }
+        }
+        let token = StopToken::default();
+        let listener = async {
+            let _armed = Unsubscribe(token.clone());
+            std::future::pending().await
+        };
+        let error = guarded(&token, listener, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::desktop::Takeover>());
     }
 }

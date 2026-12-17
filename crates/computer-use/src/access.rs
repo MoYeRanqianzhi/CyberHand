@@ -7,7 +7,10 @@ mod native;
 #[path = "access/linux.rs"]
 mod native;
 
-use crate::{cursor::Overlay, desktop::Point};
+use crate::{
+    cursor::Overlay,
+    desktop::{Point, StopSource, StopToken},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -340,11 +343,15 @@ fn text_value(node: &mut Value, text: &str, detail: bool) {
 // A provider call already in flight cannot always be interrupted. Bound
 // concurrency across cancelled requests and check again immediately before
 // every mutating call, including repeated scroll steps.
-struct Job(Arc<AtomicBool>);
+struct Job {
+    cancelled: Arc<AtomicBool>,
+    stop: StopToken,
+}
 impl Job {
     fn check(&self) -> Result<()> {
+        self.stop.check()?;
         ensure!(
-            !self.0.load(Ordering::Acquire),
+            !self.cancelled.load(Ordering::Acquire),
             "accessibility operation cancelled"
         );
         Ok(())
@@ -375,6 +382,7 @@ impl Drop for Cancel {
 }
 
 async fn native_call<T: Send + 'static>(
+    stop: StopToken,
     f: impl FnOnce(&native::Backend, &Job) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     static SLOTS: Semaphore = Semaphore::const_new(4);
@@ -384,7 +392,10 @@ async fn native_call<T: Send + 'static>(
         static CONNECTION: RefCell<Option<native::Backend>> = const { RefCell::new(None) };
     }
     let cancel = Cancel(Arc::new(AtomicBool::new(false)));
-    let job = Job(cancel.0.clone());
+    let job = Job {
+        cancelled: cancel.0.clone(),
+        stop,
+    };
     timeout(DEADLINE, async move {
         let slot = SLOTS.acquire().await?;
         tokio::task::spawn_blocking(move || {
@@ -432,6 +443,7 @@ impl Preview {
 pub struct Client {
     index: PathBuf,
     target: Target,
+    pub(crate) interrupt: StopSource,
 }
 impl Client {
     pub async fn new(
@@ -456,6 +468,7 @@ impl Client {
         );
         Ok(Self {
             index: home.join("sessions").join(format!("{session}.refs")),
+            interrupt: StopSource::default(),
             target: Target {
                 app: app.map(str::to_owned),
                 window: window.map(str::to_owned),
@@ -467,13 +480,16 @@ impl Client {
     }
     async fn observe(&self, query: Option<Query>) -> Result<Value> {
         let target = self.target.clone();
-        let snapshot =
-            native_call(move |backend, job| backend.snapshot(&target, query, job)).await?;
+        let snapshot = native_call(self.interrupt.token(), move |backend, job| {
+            backend.snapshot(&target, query, job)
+        })
+        .await?;
+        self.interrupt.check()?;
         snapshot.publish(&self.index)
     }
     pub async fn windows(&self) -> Result<Value> {
         let target = self.target.clone();
-        native_call(move |backend, job| {
+        native_call(self.interrupt.token(), move |backend, job| {
             let windows = backend
                 .windows(job)?
                 .into_iter()
@@ -499,8 +515,10 @@ impl Client {
         let (owner, key) = index.resolve(id)?;
         let target = self.target.clone();
         if matches!(action, Action::Read { .. }) {
-            let mut node =
-                native_call(move |backend, job| backend.read(&target, &owner, &key, job)).await?;
+            let mut node = native_call(self.interrupt.token(), move |backend, job| {
+                backend.read(&target, &owner, &key, job)
+            })
+            .await?;
             node["ref_id"] = json!(id);
             let mut data = json!({"action": op, "ref_id": id});
             data["node"] = node;
@@ -510,7 +528,7 @@ impl Client {
         let (point, position) = oneshot::channel();
         let (ack, shown) = std::sync::mpsc::sync_channel(1);
         let preview = ui.visible().then_some(Preview { point, shown });
-        let operation = native_call(move |backend, job| {
+        let operation = native_call(self.interrupt.token(), move |backend, job| {
             // Focus redirects keyboard input. Keep the physical lease in
             // the worker until the provider returns, even if the calling
             // future is cancelled while a native request is in flight.

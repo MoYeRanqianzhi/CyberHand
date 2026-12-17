@@ -5,6 +5,8 @@ mod stop;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use capture::capture_helper;
+pub(crate) use stop::StopSource;
+pub use stop::StopToken;
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]
@@ -440,6 +442,36 @@ impl std::fmt::Display for Takeover {
 }
 impl std::error::Error for Takeover {}
 
+// A cancelled future cannot return a release error through its normal
+// result. Retain the first failure per resource until the stop receipt is
+// assembled, without allocating anything for successful releases.
+#[derive(Default)]
+struct ReleaseErrors {
+    key: Cell<Option<String>>,
+    button: Cell<Option<String>>,
+    #[cfg(target_os = "linux")]
+    layout: Cell<Option<String>>,
+}
+
+impl ReleaseErrors {
+    fn note(slot: &Cell<Option<String>>, error: &anyhow::Error) {
+        slot.set(Some(slot.take().unwrap_or_else(|| format!("{error:#}"))));
+    }
+
+    fn report(&self, info: &mut serde_json::Value) {
+        for (name, error) in [
+            ("release_key", self.key.take()),
+            ("release_button", self.button.take()),
+            #[cfg(target_os = "linux")]
+            ("restore_layout", self.layout.take()),
+        ] {
+            if let Some(error) = error {
+                info["cleanup_errors"][name] = error.into();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct State {
     at: Point,
@@ -543,6 +575,8 @@ impl Desktop {
     // Reuse only the physical connection, never a previous gesture's state.
     pub(crate) fn refresh(&mut self) -> Result<()> {
         self.native.refresh()?;
+        self.native.interrupt = StopSource::default();
+        self.native.releases = ReleaseErrors::default();
         self.selected = None;
         self.expected.set(State {
             at: self.native.point()?,
@@ -585,7 +619,16 @@ impl Desktop {
     /// Race this task-scoped listener against the action or model loop.
     /// Dropping it unregisters keyboard events, including on cancellation.
     pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
+        self.native.interrupt.arm();
         self.native.monitor(stop).await
+    }
+
+    pub(crate) fn stop_token(&self) -> StopToken {
+        self.native.interrupt.token()
+    }
+
+    pub(crate) fn report_releases(&self, info: &mut serde_json::Value) {
+        self.native.releases.report(info);
     }
 
     async fn move_to(&self, at: Point) -> Result<()> {
@@ -678,6 +721,7 @@ impl Desktop {
         hold.release()
     }
     pub async fn act(&self, a: &Action) -> Result<()> {
+        self.native.interrupt.check()?;
         let (a, modifiers) = a.gesture()?;
         let endpoints;
         let path: &[Point] = match a {
@@ -763,6 +807,9 @@ impl Desktop {
             self.expected.set(state);
             Ok(())
         })?;
+        // A checked native press can itself read a stop event. The guard
+        // must already own the successful press before we can return it.
+        self.native.interrupt.check()?;
         match a {
             Action::Modified { .. } | Action::Text { .. } => unreachable!("handled above"),
             Action::Move { .. } => (),
@@ -823,7 +870,8 @@ impl Desktop {
                 self.stroke(path, *duration_ms, *button, outputs).await?;
             }
         }
-        held.release()
+        held.release()?;
+        self.native.interrupt.check()
     }
 }
 
@@ -839,7 +887,10 @@ impl Hold<'_> {
         self.try_release()
     }
     fn try_release(&mut self) -> Result<()> {
-        self.device.native.button(self.button, false)?;
+        let native = &self.device.native;
+        native
+            .button(self.button, false)
+            .inspect_err(|error| ReleaseErrors::note(&native.releases.button, error))?;
         self.held = false;
         self.device.expected.set(State {
             buttons: 0,
@@ -1314,6 +1365,48 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn stop_between_chord_keys_reports_failed_cleanup_and_skips_remaining_downs() {
+        let token = StopToken::default();
+        let errors = ReleaseErrors::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = HeldKeys::press(vec![1, 2, 3], |key, down| {
+            if down {
+                token.check()?;
+            }
+            sent.borrow_mut().push((key, down));
+            if down && key == 2 {
+                token.trigger();
+            }
+            if !down {
+                let error = anyhow::anyhow!("key {key} release rejected");
+                ReleaseErrors::note(&errors.key, &error);
+                return Err(error);
+            }
+            Ok(())
+        });
+        assert!(result.is_err_and(|error| error.is::<Takeover>()));
+        assert_eq!(
+            *sent.borrow(),
+            [(1, true), (2, true), (2, false), (1, false)]
+        );
+        ReleaseErrors::note(&errors.button, &anyhow::anyhow!("button release rejected"));
+        let mut receipt = serde_json::json!({"reason":"user_stop"});
+        errors.report(&mut receipt);
+        assert_eq!(receipt["reason"], "user_stop");
+        assert_eq!(
+            receipt["cleanup_errors"]["release_key"],
+            "key 2 release rejected"
+        );
+        assert_eq!(
+            receipt["cleanup_errors"]["release_button"],
+            "button release rejected"
+        );
+        let mut next = serde_json::json!({});
+        errors.report(&mut next);
+        assert_eq!(next, serde_json::json!({}));
     }
 
     #[test]

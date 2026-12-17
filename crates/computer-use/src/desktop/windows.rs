@@ -1,5 +1,6 @@
 use super::{
-    Button, Display, Point, Region, State, Takeover, key_index, stop::Sequence, text_chars,
+    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, Takeover,
+    key_index, stop::Sequence, text_chars,
 };
 use crate::config::Stop;
 use anyhow::{Result, ensure};
@@ -23,6 +24,8 @@ mod duplication;
 
 pub(crate) struct Native {
     primary: Display,
+    pub(super) interrupt: StopSource,
+    pub(super) releases: ReleaseErrors,
     // Cache at most one unhooked message thread per physical connection.
     // There is no shared sequence state between tasks or watch windows.
     keyboard: Keyboard,
@@ -338,11 +341,13 @@ impl Native {
     pub fn open() -> Result<Self> {
         Ok(Self {
             primary: primary_display()?,
+            interrupt: StopSource::default(),
+            releases: ReleaseErrors::default(),
             keyboard: Keyboard::default(),
         })
     }
     pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
-        self.keyboard.monitor(stop).await
+        self.keyboard.monitor(stop, self.interrupt.token()).await
     }
     pub fn refresh(&mut self) -> Result<()> {
         self.primary = primary_display()?;
@@ -467,6 +472,7 @@ impl Native {
                 )?,
             ]
         };
+        self.interrupt.check()?;
         mouse(
             MOUSEEVENTF_MOVE
                 | MOUSEEVENTF_ABSOLUTE
@@ -477,6 +483,9 @@ impl Native {
         )
     }
     pub fn button(&self, button: Button, down: bool) -> Result<()> {
+        if down {
+            self.interrupt.check()?;
+        }
         let flag = match button {
             Button::Left => MOUSEEVENTF_LEFTDOWN,
             Button::Middle => MOUSEEVENTF_MIDDLEDOWN,
@@ -485,6 +494,7 @@ impl Native {
         mouse(if down { flag } else { flag << 1 }, 0, [0, 0])
     }
     pub fn wheel(&self, horizontal: bool, delta: i32) -> Result<()> {
+        self.interrupt.check()?;
         if horizontal {
             mouse(MOUSEEVENTF_HWHEEL, 120 * delta, [0, 0])
         } else {
@@ -503,7 +513,12 @@ impl Native {
         if (VK_PRIOR..=VK_DOWN).contains(&k) || matches!(k, VK_INSERT | VK_DELETE | VK_LWIN) {
             flags |= KEYEVENTF_EXTENDEDKEY
         }
-        send(&[key(k, 0, flags)])
+        if down {
+            self.interrupt.check()?;
+            send(&[key(k, 0, flags)])
+        } else {
+            send(&[key(k, 0, flags)]).inspect_err(|e| ReleaseErrors::note(&self.releases.key, e))
+        }
     }
     pub(super) async fn type_text(
         &self,
@@ -532,6 +547,7 @@ impl Native {
             events[2 * i] = key(0, *u, KEYEVENTF_UNICODE);
             events[2 * i + 1] = key(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
         }
+        self.interrupt.check()?;
         send(&events[..encoded.len() * 2])
     }
 }
@@ -645,6 +661,7 @@ fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
 // the async runtime. The callback never consumes keys or writes event data.
 struct Listener {
     sequence: Sequence,
+    token: StopToken,
     signal: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -654,15 +671,18 @@ impl Listener {
             return;
         };
         let down = event.flags & LLKHF_UP == 0;
-        // A second task can start while the first is holding a key. Its
-        // initial GetAsyncKeyState snapshot includes that key, so releases
-        // must retire it even if we never saw the corresponding press.
-        if down && event.flags & LLKHF_INJECTED != 0 && event.dwExtraInfo == KEY_SOURCE {
+        // A tagged key-up can end a tap caught in the startup snapshot.
+        // It cannot end an independently observed user's hold of that key.
+        if event.flags & LLKHF_INJECTED != 0 && event.dwExtraInfo == KEY_SOURCE {
+            if !down {
+                self.sequence.release_snapshot(key);
+            }
             return;
         }
         if self.sequence.event(key, down, event.time)
             && let Some(signal) = self.signal.take()
         {
+            self.token.trigger();
             let _ = signal.send(());
         }
     }
@@ -779,7 +799,7 @@ impl Keyboard {
         Ok(send)
     }
 
-    pub(crate) async fn monitor(&self, stop: &Stop) -> Result<()> {
+    pub(crate) async fn monitor(&self, stop: &Stop, token: StopToken) -> Result<()> {
         let sequence = Sequence::new(
             stop,
             |name| Ok(virtual_key(name)?.try_into()?),
@@ -790,6 +810,7 @@ impl Keyboard {
         let jobs = self.start(Watch {
             listener: Listener {
                 sequence,
+                token,
                 signal: Some(signal),
             },
             ready,
@@ -865,6 +886,7 @@ mod tests {
 
         let (signal, mut stopped) = channel();
         let mut listener = Listener {
+            token: StopToken::default(),
             sequence: Sequence::new(
                 &Stop::default(),
                 |name| Ok(virtual_key(name)?.try_into()?),
@@ -891,6 +913,22 @@ mod tests {
             ));
         }
         assert_eq!(stopped.try_recv(), Err(TryRecvError::Empty));
+        // A tagged release during a physical hold cannot turn repeat into
+        // a second tap. The same rule keeps an unrelated modifier down.
+        for key in [VK_LCONTROL, VK_ESCAPE] {
+            listener.input(&event(key, 0, 0, 210));
+            listener.input(&event(key, LLKHF_INJECTED | LLKHF_UP, KEY_SOURCE, 220));
+            listener.input(&event(VK_ESCAPE, 0, 0, 230));
+            if key == VK_LCONTROL {
+                listener.input(&event(VK_ESCAPE, LLKHF_UP, 0, 231));
+            }
+            listener.input(&event(VK_ESCAPE, 0, 0, 240));
+            assert_eq!(stopped.try_recv(), Err(TryRecvError::Empty));
+            listener.input(&event(VK_ESCAPE, LLKHF_UP, 0, 250));
+            listener.input(&event(key, LLKHF_UP, 0, 251));
+            listener.input(&event(VK_F8, 0, 0, 252));
+            listener.input(&event(VK_F8, LLKHF_UP, 0, 253));
+        }
         // A remote keyboard can inject input, and a physical event can
         // carry extra data. Neither fact alone identifies a CyberHand key.
         listener.input(&event(VK_ESCAPE, LLKHF_INJECTED, 0, 300));
@@ -898,6 +936,7 @@ mod tests {
         assert_eq!(stopped.try_recv(), Err(TryRecvError::Empty));
         listener.input(&event(VK_ESCAPE, 0, KEY_SOURCE, 700));
         assert_eq!(stopped.try_recv(), Ok(()));
+        assert!(listener.token.check().unwrap_err().is::<Takeover>());
         Ok(())
     }
 

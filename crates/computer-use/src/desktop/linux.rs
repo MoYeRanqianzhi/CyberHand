@@ -1,5 +1,6 @@
 use super::{
-    Button, Display, Point, Region, State, Takeover, key_index, stop::Sequence, text_chars,
+    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, key_index,
+    stop::Sequence, text_chars,
 };
 use crate::config::Stop;
 use anyhow::{Context, Result, ensure};
@@ -34,8 +35,15 @@ pub(crate) struct Native {
     mapping: RefCell<Vec<u32>>,
     map_changed: Cell<bool>,
     press_marker: Cell<Atom>,
-    stop: RefCell<Option<Sequence>>,
-    stopped: Cell<bool>,
+    stop: RefCell<Option<Binding>>,
+    pub(super) interrupt: StopSource,
+    pub(super) releases: ReleaseErrors,
+}
+
+struct Binding {
+    sequence: Sequence,
+    policy: Stop,
+    changed: bool,
 }
 
 // A layout belongs to a single keyboard operation. Switching the active
@@ -49,7 +57,7 @@ struct Layout {
 
 // An accessibility task needs only a passive X11 keyboard subscription.
 // Do not require XTEST, screen capture or a physical input lease for it.
-pub(crate) async fn monitor_accessibility(stop: &Stop) -> Result<()> {
+pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Result<()> {
     ensure!(
         std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland"),
         "global stop keys require an X11 session"
@@ -57,7 +65,7 @@ pub(crate) async fn monitor_accessibility(stop: &Stop) -> Result<()> {
     let (conn, index) = x11rb::connect(None).context("stop keys require an X11 desktop")?;
     let root = conn.setup().roots[index].root;
     let peers = PeerKeys::subscribe(&conn, root)?;
-    Native::connect(conn, root, Vec::new())?
+    Native::connect(conn, root, Vec::new(), StopSource::shared(token))?
         .watch(stop, Some(peers))
         .await
 }
@@ -702,10 +710,15 @@ impl Native {
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("XTEST is required")?;
-        Self::connect(conn, root, monitors)
+        Self::connect(conn, root, monitors, StopSource::default())
     }
 
-    fn connect(conn: RustConnection, root: Window, monitors: Vec<Monitor>) -> Result<Self> {
+    fn connect(
+        conn: RustConnection,
+        root: Window,
+        monitors: Vec<Monitor>,
+        interrupt: StopSource,
+    ) -> Result<Self> {
         // XKB reports group switches that have no corresponding core map
         // change. Older servers can continue using their one core layout.
         let xkb = conn
@@ -720,7 +733,10 @@ impl Native {
                 xkb::EventType::MAP_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY,
                 xkb::MapPart::KEY_SYMS,
                 xkb::MapPart::KEY_SYMS,
-                &Default::default(),
+                &xkb::SelectEventsAux::default().state_notify(xkb::SelectEventsAuxStateNotify {
+                    affect_state: xkb::StatePart::GROUP_STATE,
+                    state_details: xkb::StatePart::GROUP_STATE,
+                }),
             )?
             .check()?;
         }
@@ -733,7 +749,8 @@ impl Native {
             map_changed: Cell::new(false),
             press_marker: Cell::new(x11rb::NONE),
             stop: RefCell::default(),
-            stopped: Cell::new(false),
+            interrupt,
+            releases: ReleaseErrors::default(),
         })
     }
 
@@ -746,11 +763,41 @@ impl Native {
     }
 
     fn observe(&self, key: u8, down: bool, time: Timestamp) {
-        if let Some(sequence) = self.stop.borrow_mut().as_mut()
-            && sequence.event(key, down, time)
+        if let Some(binding) = self.stop.borrow_mut().as_mut()
+            && binding.sequence.event(key, down, time)
         {
-            self.stopped.set(true);
+            self.interrupt.token().trigger();
         }
+    }
+
+    // Coalesce notifications, including temporary Unicode rows. Resolve
+    // before the next external press without changing the map against which
+    // a pending text operation validates its original destination.
+    fn binding_changed(&self) {
+        if let Some(binding) = self.stop.borrow_mut().as_mut() {
+            binding.changed = true;
+        }
+    }
+
+    fn refresh_binding(&self) -> Result<()> {
+        if let Some(binding) = self.stop.borrow_mut().as_mut()
+            && binding.changed
+        {
+            let (layout, _) = self.read_layout()?;
+            binding
+                .sequence
+                .rebind(&binding.policy, |name| layout.resolve(name))?;
+            binding.changed = false;
+        }
+        Ok(())
+    }
+
+    // Synchronous X11 replies can pull events off the socket without
+    // waking the async listener. Check the buffered events at the point
+    // of injection, even within a single poll of a multi-key gesture.
+    fn before_input(&self) -> Result<()> {
+        self.drain(None)?;
+        self.interrupt.check()
     }
 
     fn drain_keys(
@@ -771,10 +818,16 @@ impl Native {
                 }
                 Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
                     self.map_changed.set(true);
+                    self.binding_changed();
+                    continue;
+                }
+                Event::XkbStateNotify(_) => {
+                    self.binding_changed();
                     continue;
                 }
                 Event::MappingNotify(e) if e.request != Mapping::POINTER => {
                     self.map_changed.set(true);
+                    self.binding_changed();
                     continue;
                 }
                 _ => continue,
@@ -788,6 +841,9 @@ impl Native {
             }
             if serial < since || event.flags.contains(xinput::KeyEventFlags::KEY_REPEAT) {
                 continue;
+            }
+            if down {
+                self.refresh_binding()?;
             }
             if let Some(peer) = &mut peers {
                 if down
@@ -822,7 +878,7 @@ impl Native {
         self.watch(stop, None).await
     }
 
-    async fn watch(&self, stop: &Stop, mut peers: Option<PeerKeys>) -> Result<()> {
+    async fn watch(&self, stop: &Stop, peers: Option<PeerKeys>) -> Result<()> {
         use tokio::io::{Interest, unix::AsyncFd};
         use xinput::XIEventMask as Mask;
         let version = self
@@ -842,41 +898,59 @@ impl Native {
         }
         .map_err(std::io::Error::from)?;
         let selected = self.select_keys(Mask::RAW_KEY_PRESS | Mask::RAW_KEY_RELEASE)?;
-        struct Armed<'a>(&'a Native);
+        struct Armed<'a> {
+            native: &'a Native,
+            peers: Option<PeerKeys>,
+            since: u64,
+        }
         impl Drop for Armed<'_> {
             fn drop(&mut self) {
-                self.0.stop.take();
-                if let Ok(request) = self.0.select_keys(Mask::default()) {
+                // The checked unsubscribe is a server-side barrier. Drain
+                // the events it buffered before discarding the matcher.
+                if let Ok(request) = self.native.select_keys(Mask::default()) {
                     let _ = request.check();
                 }
+                let _ = self
+                    .native
+                    .drain_keys(None, self.peers.as_mut(), self.since);
+                if let Some(peer) = &mut self.peers {
+                    peer.flush(self.native);
+                }
+                self.native.stop.take();
             }
         }
-        let _armed = Armed(self);
+        let mut armed = Armed {
+            native: self,
+            peers,
+            since: 0,
+        };
         // Subscribe before the snapshot so that no release can fall
         // between the two. Earlier transitions are already in the bitmap.
         let held = self.conn.query_keymap()?;
-        let since = held.sequence_number();
+        armed.since = held.sequence_number();
         let mut held = State {
             keys: held.reply()?.keys,
             ..Default::default()
         };
         selected.check()?;
-        if peers.is_some() && held.keys != [0; 32] {
+        if armed.peers.is_some() && held.keys != [0; 32] {
             exclude_hold(&self.conn, &mut held)?;
         }
         let sequence = Sequence::new(stop, |name| layout.resolve(name), held)?;
-        self.stop.replace(Some(sequence));
-        self.stopped.set(false);
+        self.stop.replace(Some(Binding {
+            sequence,
+            policy: stop.clone(),
+            changed: false,
+        }));
         // Synchronous X11 replies may have already buffered keyboard events
         // in x11rb. Drain on *every* poll, even without a fresh socket edge.
         let mut expiry = None;
         std::future::poll_fn(|cx| {
-            use std::task::Poll;
             loop {
-                self.drain_keys(None, peers.as_mut(), since)?;
+                self.drain_keys(None, armed.peers.as_mut(), armed.since)?;
                 // A split socket read can end between the raw press and
                 // its closing marker. Only that case needs a deadline.
-                if let Some(peer) = &mut peers {
+                if let Some(peer) = &mut armed.peers {
                     if peer.pending.is_some() {
                         let timer = expiry.get_or_insert_with(|| {
                             Box::pin(sleep(Duration::from_millis(MARKER_LIMIT_MS.into())))
@@ -889,9 +963,7 @@ impl Native {
                         expiry = None;
                     }
                 }
-                if self.stopped.get() {
-                    return Poll::Ready(Err(Takeover.into()));
-                }
+                self.interrupt.check()?;
                 std::task::ready!(fd.poll_read_ready(cx))?.clear_ready();
             }
         })
@@ -985,6 +1057,13 @@ impl Native {
     fn layout(&self) -> Result<Layout> {
         self.drain(None)?;
         self.map_changed.set(false);
+        let (layout, symbols) = self.read_layout()?;
+        *self.mapping.borrow_mut() = symbols;
+        self.check_mapping(None)?;
+        Ok(layout)
+    }
+
+    fn read_layout(&self) -> Result<(Layout, Vec<u32>)> {
         let setup = self.conn.setup();
         let map = self
             .conn
@@ -1043,9 +1122,7 @@ impl Native {
                 layout.insert(map.first_key_sym + i as u8, group_symbols(row, group));
             }
         }
-        *self.mapping.borrow_mut() = map.keysyms;
-        self.check_mapping(None)?;
-        Ok(layout)
+        Ok((layout, map.keysyms))
     }
     pub fn primary(&self) -> &Display {
         &self.monitors[0].display
@@ -1099,6 +1176,9 @@ impl Native {
         self.monitors.iter().any(|m| m.display.contains(at))
     }
     fn send(&self, kind: u8, detail: u8, [x, y]: Point) -> Result<()> {
+        if kind != BUTTON_RELEASE_EVENT {
+            self.before_input()?;
+        }
         self.conn
             .xtest_fake_input(kind, detail, 0, self.root, x.try_into()?, y.try_into()?, 0)?
             .check()?;
@@ -1125,6 +1205,7 @@ impl Native {
         let n = if horizontal { 6 } else { 4 } + u8::from(delta > 0);
         self.mouse(n, true)?;
         self.mouse(n, false)
+            .inspect_err(|e| ReleaseErrors::note(&self.releases.button, e))
     }
     pub(super) fn publish_hold(&self, keys: &[u8]) -> Result<ActiveHold<'_>> {
         use x11rb::wrapper::ConnectionExt as _;
@@ -1165,6 +1246,15 @@ impl Native {
     }
 
     pub(super) fn key(&self, n: u8, down: bool) -> Result<()> {
+        if down {
+            self.key_transition(n, true)
+        } else {
+            self.key_transition(n, false)
+                .inspect_err(|e| ReleaseErrors::note(&self.releases.key, e))
+        }
+    }
+
+    fn key_transition(&self, n: u8, down: bool) -> Result<()> {
         let kind = if down {
             KEY_PRESS_EVENT
         } else {
@@ -1177,6 +1267,7 @@ impl Native {
                 self.press_marker
                     .set(self.conn.intern_atom(false, PRESS_MARKER)?.reply()?.atom);
             }
+            self.before_input()?;
             self.conn.set_selection_owner(
                 self.root,
                 self.press_marker.get(),
@@ -1193,7 +1284,13 @@ impl Native {
         }
         let serial = request.sequence_number();
         request.check()?;
-        self.drain(Some((serial, n, down)))
+        // A successful down belongs to the caller only once this returns
+        // Ok. Roll it back locally if processing the reply itself fails.
+        let result = self.drain(Some((serial, n, down)));
+        if down && result.is_err() {
+            let _ = self.key(n, false);
+        }
+        result
     }
     pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
         let layout = self.layout()?;
@@ -1375,6 +1472,7 @@ impl TemporaryKeys<'_> {
         // be recognized unambiguously when restoring the layout.
         let mut row = vec![0; columns as usize];
         row[..usize::from(columns.min(2))].fill(sym);
+        self.native.before_input()?;
         let change = self
             .native
             .conn
@@ -1402,7 +1500,9 @@ impl TemporaryKeys<'_> {
     fn restore(&mut self) -> Result<()> {
         let mut result = Ok(());
         while let Some((code, sym)) = self.rows.pop() {
-            let cleared = self.clear(code, sym);
+            let cleared = self
+                .clear(code, sym)
+                .inspect_err(|e| ReleaseErrors::note(&self.native.releases.layout, e));
             if result.is_ok() {
                 result = cleared;
             }

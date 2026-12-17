@@ -58,6 +58,8 @@ impl Response {
         self.info.get("reason").and_then(Value::as_str) == Some("user_stop")
     }
 
+    /// Convert a desktop error to `Err`. An intentional stop is an `Ok`
+    /// handoff. Check [Self::user_stopped] before dispatching further work.
     pub fn into_result(self) -> Result<Self> {
         if self.info["status"] == "error" {
             anyhow::bail!(
@@ -180,10 +182,11 @@ impl Computer {
             .await?;
         let watch = matches!(action, Action::Coordinate(_) | Action::Accessibility(_));
         let op = &task.operator;
-        let result = tokio::select! {
-            biased;
-            err = op.monitor(&settings.stop), if watch => err.map(|_| unreachable!()),
-            value = op.perform(action) => value,
+        let result = if watch {
+            op.run_until_stopped(&settings.stop, op.perform(action))
+                .await
+        } else {
+            op.perform(action).await
         };
         let mut jpeg = None;
         let status = match result {
@@ -331,6 +334,9 @@ impl Task<'_> {
         info["status"] = json!("handoff");
         info["reason"] = json!("user_stop");
         info["message"] = json!(Takeover.to_string());
+        if let Backend::Coordinate(device) = &self.operator.backend {
+            device.report_releases(info);
+        }
         let cursor = self.operator.ui.get_mut();
         // An ordinary semantic badge can linger after a successful action.
         // Clear its target and still close the worker if the update failed.
