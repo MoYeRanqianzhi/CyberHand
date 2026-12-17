@@ -43,12 +43,42 @@ def configure(home, api, vision):
     # header and default effort. Only the transport and key source change.
     provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
                     api_key_env="CYBERHAND_TEST_KEY")
+    if args.compact:
+        # Make the trigger reproducible without spending a full production
+        # context window. Keep all other model capabilities and settings.
+        provider["models"] = [{"id": model, "context_window": 8192}]
     (home / "models.json").write_text(json.dumps({"providers": {"opencode-go": provider}}))
     (home / "config.json").write_text(json.dumps({"exec": {"model": "opencode-go/" + model,
                                                             "vision": vision}}))
     env = dict(os.environ, CYBERHAND_HOME=str(home), PATH="")
     env.pop("CYBERHAND_SESSION", None)
     return env
+
+
+def prior_actions(binary, env):
+    """Build real receipts in an isolated session without physical input."""
+    if not args.compact:
+        return []
+    from resident import service, connection
+    with service(binary, env), connection(binary, env) as send:
+        select = []
+        for _ in range(420):
+            result = send("--no-cursor", *select, "wait", "0")
+            assert result["status"] == "ok", result
+            select = ["--session", result["session"]]
+    return select
+
+
+def check_compaction(home, result):
+    if not args.compact:
+        return
+    path = home / "sessions" / (result["session"] + ".jsonl")
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()[1:]]
+    checkpoints = [e for e in events if e["role"] == "compaction"]
+    assert len(checkpoints) == result["compactions"] >= 1
+    assert sum(e["role"] == "direct" for e in events) == 420
+    assert checkpoints[0]["details"]["reason"] == "threshold"
+    assert checkpoints[0]["text"].strip()
 
 
 def controls(binary, api, vision, effort, home):
@@ -63,7 +93,7 @@ def controls(binary, api, vision, effort, home):
     choose = not fixture.checked()[0]
     code = str(100000 + secrets.randbelow(900000))
     state = "checked" if choose else "unchecked"
-    result = run_task(binary, env, fixture.pump, "--input", "accessibility",
+    result = run_task(binary, env, fixture.pump, *prior_actions(binary, env), "--input", "accessibility",
                       "--window-id", wid, "--no-cursor", "--effort", effort,
                       f"Set Blue task to {state}. Leave Green task unchecked. "
                       f"Replace the entire editable field with {code}. "
@@ -71,6 +101,7 @@ def controls(binary, api, vision, effort, home):
     assert result["api"] == api and result["model"] == model and result["effort"] == effort
     assert result["transport"] == "accessibility" and result["frames"] == 0
     assert fixture.checked() == [choose, False] and fixture.field_value() == code
+    check_compaction(home, result)
 
 
 def exercise(binary, api, vision, effort, home):
@@ -90,7 +121,7 @@ def exercise(binary, api, vision, effort, home):
                  anchor="center", width=280, height=112)
     window.update()
     try:
-        first = run_task(binary, env, window.update, "--effort", effort,
+        first = run_task(binary, env, window.update, *prior_actions(binary, env), "--effort", effort,
                          "Click the blue Verify button once. Read the new six-digit receipt "
                          "from the screen after the click. Use write to store just those digits "
                          "in receipt.txt. Confirm the write, then handoff with only the word Recorded. "
@@ -100,7 +131,9 @@ def exercise(binary, api, vision, effort, home):
         assert first["frames"] >= 2 and first["actions"] >= 1
         path = home / "sessions" / (first["session"] + ".jsonl")
         log = path.read_text(encoding="utf-8")
-        assert receipt not in log and "receipt.txt" in log.splitlines()[1]
+        assert receipt not in log and any("receipt.txt" in e["text"] for e in
+            map(json.loads, log.splitlines()[1:]) if e["role"] == "user")
+        check_compaction(home, first)
         assert path.with_suffix(".sqlite").is_file()
         second = run_task(binary, env, window.update, "--continue", "--vision", "on-demand",
                           "Read receipt.txt using the read tool. Do not look at the desktop. "
@@ -126,6 +159,8 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--api", choices=["chat", "openai", "anthropic"])
+    parser.add_argument("--compact", action="store_true",
+                        help="resume a long use session with an 8192-token context budget")
     args = parser.parse_args()
     if not __debug__ or not all(os.environ.get(k) for k in ("CYBERHAND_TEST_KEY", "CYBERHAND_TEST_URL")):
         raise SystemExit("Enable Python assertions and set CYBERHAND_TEST_KEY and CYBERHAND_TEST_URL")
