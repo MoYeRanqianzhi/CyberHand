@@ -1,5 +1,6 @@
 //! Common physical input boundary. Mouse and key events are only issued here,
 //! never by an accessibility target or an untrusted transport command.
+mod capture;
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]
@@ -315,6 +316,7 @@ pub struct Desktop {
     native: Native,
     expected: Cell<State>,
     selected: Option<Display>,
+    screenshots: Cell<Option<capture::Worker>>,
 }
 
 impl Desktop {
@@ -324,6 +326,7 @@ impl Desktop {
         Ok(Self {
             native,
             selected: None,
+            screenshots: Cell::new(None),
             expected: Cell::new(State {
                 at,
                 ..State::default()

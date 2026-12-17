@@ -16,8 +16,7 @@ use x11rb::{
 pub(crate) struct Native {
     conn: RustConnection,
     root: Window,
-    size: Point,
-    monitors: Vec<Display>,
+    monitors: Vec<Monitor>,
     keys: HashMap<u32, (u8, bool)>,
     spare: Option<u8>,
     columns: u8,
@@ -69,6 +68,114 @@ pub(crate) fn monitors(
     size: Point,
     watch: bool,
 ) -> Result<Vec<Display>> {
+    Ok(open_monitors(conn, root, size, watch)?
+        .into_iter()
+        .map(|m| m.display)
+        .collect())
+}
+
+// Atom names only need resolving when the layout changes. Keep the output
+// IDs too, since RandR can rebind a logical monitor to a different device.
+struct Monitor {
+    display: Display,
+    atom: Option<Atom>,
+    outputs: Vec<randr::Output>,
+}
+
+impl Monitor {
+    fn root(size: Point) -> Self {
+        Self {
+            display: Display {
+                id: "root".into(),
+                origin: [0, 0],
+                width: size[0],
+                height: size[1],
+                primary: true,
+            },
+            atom: None,
+            outputs: Vec::new(),
+        }
+    }
+
+    fn matches(&self, m: &randr::MonitorInfo) -> bool {
+        self.atom == Some(m.name)
+            && self.outputs == m.outputs
+            && self.display.primary == m.primary
+            && self.display.origin == [i32::from(m.x), i32::from(m.y)]
+            && self.display.size() == [i32::from(m.width), i32::from(m.height)]
+    }
+
+    // SetMonitor can change an origin without a root resize or a RandR
+    // event. One live query checks the binding even on such X servers.
+    fn current(&self, conn: &RustConnection, root: Window) -> Result<bool> {
+        if self.atom.is_some() {
+            Ok(active_monitors(conn, root)?.iter().any(|m| self.matches(m)))
+        } else {
+            Ok(self.display.size() == root_size(conn, root)?)
+        }
+    }
+}
+
+fn root_size(conn: &RustConnection, root: Window) -> Result<Point> {
+    let geometry = conn.get_geometry(root)?.reply()?;
+    Ok([geometry.width.into(), geometry.height.into()])
+}
+
+fn active_monitors(conn: &RustConnection, root: Window) -> Result<Vec<randr::MonitorInfo>> {
+    let mut outputs = conn.randr_get_monitors(root, true)?.reply()?.monitors;
+    ensure!(!outputs.is_empty(), "X11 has no active monitors");
+    // A layout can omit a primary. Apply the same fallback on discovery,
+    // input and capture, including when the root origin lies in a gap.
+    let primary = outputs
+        .iter()
+        .position(|m| m.primary)
+        .or_else(|| {
+            outputs.iter().position(|m| {
+                m.x <= 0
+                    && m.y <= 0
+                    && i32::from(m.x) + i32::from(m.width) > 0
+                    && i32::from(m.y) + i32::from(m.height) > 0
+            })
+        })
+        .unwrap_or(0);
+    outputs.swap(0, primary);
+    outputs[0].primary = true;
+    Ok(outputs)
+}
+
+fn resolve_monitors(
+    conn: &RustConnection,
+    outputs: Vec<randr::MonitorInfo>,
+) -> Result<Vec<Monitor>> {
+    // Pipeline the atom-name lookups on a single connection. A monitor's
+    // numeric atom has no meaning on another X server.
+    let names = outputs
+        .iter()
+        .map(|m| conn.get_atom_name(m.name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut result = Vec::with_capacity(outputs.len());
+    for (m, name) in outputs.into_iter().zip(names) {
+        result.push(Monitor {
+            display: Display {
+                id: String::from_utf8(name.reply()?.name)?,
+                origin: [m.x.into(), m.y.into()],
+                width: m.width.into(),
+                height: m.height.into(),
+                primary: m.primary,
+            },
+            atom: Some(m.name),
+            outputs: m.outputs,
+        });
+    }
+    Ok(result)
+}
+
+fn open_monitors(
+    conn: &RustConnection,
+    root: Window,
+    size: Point,
+    watch: bool,
+) -> Result<Vec<Monitor>> {
     if conn
         .extension_information(randr::X11_EXTENSION_NAME)?
         .is_some()
@@ -87,45 +194,10 @@ pub(crate) fn monitors(
                 )?
                 .check()?;
             }
-            let reply = conn.randr_get_monitors(root, true)?.reply()?;
-            // Pipeline the atom-name lookups on a single connection. A
-            // monitor's numeric atom has no meaning on another X server.
-            let names = reply
-                .monitors
-                .iter()
-                .map(|m| conn.get_atom_name(m.name))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut result = Vec::with_capacity(reply.monitors.len());
-            for (m, name) in reply.monitors.into_iter().zip(names) {
-                let id = String::from_utf8(name.reply()?.name)?;
-                result.push(Display {
-                    id,
-                    origin: [m.x.into(), m.y.into()],
-                    width: m.width.into(),
-                    height: m.height.into(),
-                    primary: m.primary,
-                });
-            }
-            ensure!(!result.is_empty(), "X11 has no active monitors");
-            // X11 permits a layout with no designated primary. Prefer the
-            // output containing the root origin, then the first active one.
-            let primary = result
-                .iter()
-                .position(|d| d.primary)
-                .or_else(|| result.iter().position(|d| d.contains([0, 0])))
-                .unwrap_or(0);
-            result.swap(0, primary);
-            result[0].primary = true;
-            return Ok(result);
+            return resolve_monitors(conn, active_monitors(conn, root)?);
         }
     }
-    Ok(vec![Display {
-        id: "root".into(),
-        origin: [0, 0],
-        width: size[0],
-        height: size[1],
-        primary: true,
-    }])
+    Ok(vec![Monitor::root(size)])
 }
 
 fn read_image(
@@ -208,8 +280,7 @@ pub struct ScreenCapture {
     conn: RustConnection,
     root: Window,
     size: Point,
-    root_size: Point,
-    selected: Display,
+    selected: Monitor,
     shared: Option<SharedFrame>,
     owned: Vec<u8>,
 }
@@ -225,20 +296,15 @@ impl ScreenCapture {
 
     fn open_region(selected: Option<Display>) -> Result<Self> {
         let (conn, root, root_size) = display()?;
-        conn.change_window_attributes(
-            root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
-        )?
-        .check()?;
-        let mut outputs = monitors(&conn, root, root_size, true)?;
+        let mut outputs = open_monitors(&conn, root, root_size, false)?;
         let selected = match selected {
-            Some(d) => {
-                ensure!(outputs.contains(&d), "display changed before capture");
-                d
-            }
+            Some(d) => outputs
+                .into_iter()
+                .find(|m| m.display == d)
+                .context("display changed before capture")?,
             None => outputs.swap_remove(0),
         };
-        let size = selected.size();
+        let size = selected.display.size();
         let bytes = size[0] as u64 * size[1] as u64 * 4;
         ensure!(
             bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
@@ -249,7 +315,6 @@ impl ScreenCapture {
             conn,
             root,
             size,
-            root_size,
             selected,
             shared,
             owned: Vec::new(),
@@ -261,30 +326,21 @@ impl ScreenCapture {
     }
 
     fn check_layout(&self) -> Result<()> {
-        while let Some(event) = self.conn.poll_for_event()? {
-            match event {
-                Event::ConfigureNotify(e) => ensure!(
-                    self.root_size == [i32::from(e.width), i32::from(e.height)],
-                    "display size changed during capture"
-                ),
-                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
-                    ensure!(
-                        monitors(&self.conn, self.root, self.root_size, false)?
-                            .contains(&self.selected),
-                        "display changed during capture"
-                    );
-                }
-                _ => {}
-            }
-        }
+        ensure!(
+            self.selected.current(&self.conn, self.root)?,
+            "display changed during capture"
+        );
         Ok(())
     }
 
-    /// The slice is valid until the next frame. A reply also drains earlier
-    /// events from the server, including any layout change during the read.
+    /// The slice is valid until the next frame. Check the selected output
+    /// on both sides of the read before handing its pixels to the encoder.
     pub fn frame(&mut self) -> Result<&[u8]> {
+        // MappingNotify is broadcast even to a read-only connection. A
+        // long-lived video stream must not accumulate keyboard map events.
+        while self.conn.poll_for_event()?.is_some() {}
         self.check_layout()?;
-        let origin = self.selected.origin;
+        let origin = self.selected.display.origin;
         if let Some(frame) = &self.shared {
             let [w, h] = self.size;
             let image = self
@@ -320,7 +376,7 @@ impl ScreenCapture {
 impl Native {
     pub fn open() -> Result<Self> {
         let (conn, root, size) = display()?;
-        let monitors = monitors(&conn, root, size, true)?;
+        let monitors = open_monitors(&conn, root, size, false)?;
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("XTEST is required")?;
@@ -347,7 +403,6 @@ impl Native {
         Ok(Self {
             root,
             conn,
-            size,
             monitors,
             keys,
             spare,
@@ -358,32 +413,40 @@ impl Native {
     pub fn refresh(&mut self) -> Result<()> {
         // A changed keymap makes cached codes unsafe, especially the spare
         // code used for Unicode text. Reopen before injecting any events.
-        let geometry = self.conn.get_geometry(self.root)?.reply()?;
-        let size = [geometry.width.into(), geometry.height.into()];
-        let mut changed = self.size != size;
-        while let Some(event) = self.conn.poll_for_event()? {
-            if matches!(
-                event,
-                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_)
-            ) {
-                changed = true;
+        if self.monitors[0].atom.is_some() {
+            let current = active_monitors(&self.conn, self.root)?;
+            if self.monitors.len() != current.len()
+                || self
+                    .monitors
+                    .iter()
+                    .zip(&current)
+                    .any(|(a, b)| !a.matches(b))
+            {
+                self.monitors = resolve_monitors(&self.conn, current)?;
             }
+        } else {
+            let size = root_size(&self.conn, self.root)?;
+            if self.monitors[0].display.size() != size {
+                self.monitors[0] = Monitor::root(size);
+            }
+        }
+        while let Some(event) = self.conn.poll_for_event()? {
             ensure!(
-                !matches!(event, x11rb::protocol::Event::MappingNotify(_)),
+                !matches!(event, Event::MappingNotify(_)),
                 "keyboard layout changed"
             );
-        }
-        if changed {
-            self.monitors = monitors(&self.conn, self.root, size, false)?;
-            self.size = size;
         }
         Ok(())
     }
     pub fn primary(&self) -> &Display {
-        &self.monitors[0]
+        &self.monitors[0].display
     }
     pub fn find_display(&self, id: &str) -> Result<Option<Display>> {
-        Ok(self.monitors.iter().find(|d| d.id == id).cloned())
+        Ok(self
+            .monitors
+            .iter()
+            .find(|m| m.display.id == id)
+            .map(|m| m.display.clone()))
     }
     pub fn point(&self) -> Result<Point> {
         let p = self.conn.query_pointer(self.root)?.reply()?;
@@ -405,14 +468,19 @@ impl Native {
         Ok(data)
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
+        let monitor = self
+            .monitors
+            .iter()
+            .find(|m| m.display == *display)
+            .context("display changed. Run list-displays again")?;
         ensure!(
-            monitors(&self.conn, self.root, self.size, false)?.contains(display),
+            monitor.current(&self.conn, self.root)?,
             "display changed. Run list-displays again"
         );
         Ok(())
     }
     pub fn contains(&self, at: Point) -> bool {
-        self.monitors.iter().any(|d| d.contains(at))
+        self.monitors.iter().any(|m| m.display.contains(at))
     }
     fn send(&self, kind: u8, detail: u8, [x, y]: Point) -> Result<()> {
         self.conn
@@ -527,5 +595,114 @@ impl Native {
             .change_keyboard_mapping(1, spare, self.columns, &row)?
             .check()?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::Desktop;
+
+    #[test]
+    fn monitor_binding_includes_physical_outputs_and_primary() {
+        let mut logical = randr::MonitorInfo {
+            name: 11,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            outputs: vec![22],
+            ..Default::default()
+        };
+        let monitor = Monitor {
+            display: Display {
+                id: "display".into(),
+                origin: [0, 0],
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            atom: Some(logical.name),
+            outputs: logical.outputs.clone(),
+        };
+        assert!(monitor.matches(&logical));
+        logical.primary = false;
+        assert!(!monitor.matches(&logical));
+        logical.primary = true;
+        logical.outputs[0] = 33;
+        assert!(!monitor.matches(&logical));
+    }
+
+    // Only run on a fresh, explicitly opted-in Xvfb server. The layout is
+    // owned by that disposable server for the duration of this test.
+    #[tokio::test]
+    #[ignore = "requires CYBERHAND_TEST_XVFB=1 and a dedicated 1600x900 Xvfb"]
+    async fn reject_moved_or_replaced_monitor_without_resize() -> Result<()> {
+        ensure!(std::env::var("CYBERHAND_TEST_XVFB").as_deref() == Ok("1"));
+        let (conn, root, size) = display()?;
+        ensure!(size == [1600, 900]);
+        let original = active_monitors(&conn, root)?;
+        let atom =
+            |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+        ensure!(original.len() == 1 && original[0].name == atom(b"screen")?);
+        ensure!(original[0].outputs.len() == 1);
+        let left = randr::MonitorInfo {
+            name: atom(b"left")?,
+            width: 900,
+            height: 900,
+            width_in_millimeters: 240,
+            height_in_millimeters: 180,
+            outputs: original[0].outputs.clone(),
+            ..Default::default()
+        };
+        let mut right = randr::MonitorInfo {
+            name: atom(b"right")?,
+            primary: true,
+            x: 900,
+            y: 40,
+            width: 700,
+            height: 600,
+            width_in_millimeters: 240,
+            height_in_millimeters: 180,
+            ..Default::default()
+        };
+        conn.randr_set_monitor(root, left)?.check()?;
+        conn.randr_set_monitor(root, right.clone())?.check()?;
+        let mut desktop = Desktop::open()?;
+        assert_eq!(desktop.capture_display().origin, [900, 40]);
+        let secondary = desktop.native.find_display("left")?.unwrap();
+        desktop.native.verify(&secondary)?;
+        for change_origin in [true, false] {
+            let target = desktop.capture_display().clone();
+            let mut stream = ScreenCapture::for_display(&target)?;
+            stream.frame()?;
+            desktop.native.verify(&target)?;
+            desktop.capture_jpeg().await?.await??;
+
+            conn.randr_delete_monitor(root, right.name)?.check()?;
+            if change_origin {
+                right.y = 120;
+            } else {
+                right.name = atom(b"replacement")?;
+            }
+            conn.randr_set_monitor(root, right.clone())?.check()?;
+            assert!(stream.frame().is_err());
+            assert!(desktop.native.verify(&target).is_err());
+            desktop.native.verify(&secondary)?;
+            assert!(desktop.capture_jpeg().await.is_err());
+            desktop.refresh()?;
+            let updated = desktop.capture_display();
+            assert_eq!(updated.size(), target.size());
+            assert_eq!(updated.origin, [900, 120]);
+            assert_eq!(
+                updated.id,
+                if change_origin {
+                    "right"
+                } else {
+                    "replacement"
+                }
+            );
+        }
+        desktop.capture_jpeg().await?.await??;
+        Ok(())
     }
 }
