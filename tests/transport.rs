@@ -25,6 +25,7 @@ async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
     let mut cmd = Command::new(exe);
     cmd.env_remove("CYBERHAND_SESSION")
+        .env("PATH", "")
         .env("CYBERHAND_HOME", home)
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
@@ -472,7 +473,7 @@ async fn live_jpeg(server: &TcpListener) -> Result<()> {
 // Serialize all desktop consumers in this test to exercise the real exclusive
 // lock without introducing contention between independent test cases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "captures the real screen, requires FFmpeg and an idle desktop"]
+#[ignore = "captures the real screen and requires an idle desktop"]
 async fn video_and_jpeg_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;
     let home = tempfile::tempdir()?;
@@ -493,11 +494,15 @@ async fn video_and_jpeg_loopback() -> Result<()> {
         "unexpected RTC outcome"
     );
     let model = json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")});
-    let (jpeg, ()) = timeout(Duration::from_secs(20), async {
-        tokio::try_join!(launch(home.path(), model, &[]), live_jpeg(&server))
+    let (jpeg, peer) = timeout(Duration::from_secs(20), async {
+        // A desktop takeover closes the socket immediately. Preserve the
+        // CLI's reason for exiting even if the peer sees EOF first.
+        tokio::join!(launch(home.path(), model, &[]), live_jpeg(&server))
     })
     .await
-    .context("JPEG timeout")??;
+    .context("JPEG timeout")?;
+    let jpeg = jpeg?;
+    peer?;
     println!("JPEG {jpeg}");
     ensure!(
         jpeg["transport"] == "jpeg"

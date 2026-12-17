@@ -25,11 +25,11 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 | Windows | `x86_64-pc-windows-msvc.zip` | 用 PowerShell 运行 `Get-FileHash .\cyberhand-*.zip -Algorithm SHA256`，与清单中同名文件的摘要比对 |
 | Linux X11 | `x86_64-unknown-linux-gnu.tar.gz` | 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认下载的文件显示 `OK` |
 
-压缩包包含 CLI、说明和 MIT 许可证。FFmpeg 和无障碍适配器按需另装。Linux 预编译包在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
+压缩包包含 CLI、说明和许可证。Linux 预编译包在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
 
 ### 从源码构建
 
-使用 Rust 1.95 或更高版本，在有桌面的当前用户会话中运行。完整 CLI 会编译随包提供的 SQLite，需要本机 C 编译工具链。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
+使用 Rust 1.95 或更高版本，在仓库根目录构建。源码构建需要 C、C++ 工具链，建议安装 NASM 以编译视频编码器的汇编优化。SQLite 和 OpenH264 在构建时编入 CLI。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
 
 ```powershell
 cargo build --release --locked
@@ -47,7 +47,7 @@ $shot | Select-Object session, path, width, height
 | Windows 坐标操作 | 交互式 Windows 桌面，目标程序需允许当前进程输入 |
 | Linux 坐标操作 | X11 与 XTEST。光标还使用 SHAPE 和 XFixes 4。暂不支持原生 Wayland |
 | 无障碍操作 | `agent-desktop` 原生程序。Windows 要求 1.4.0 及以上，Linux 需要 AT-SPI 与用户会话总线 |
-| Skydive | PATH 中的 FFmpeg，需有 libx264 和 gdigrab 或 x11grab |
+| Skydive | 进程内采集和 H.264 编码。主屏长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，绝对坐标沿用原始屏幕 |
 
 无障碍程序可以用 `CYBERHAND_AGENT_DESKTOP` 指定绝对路径，也可放入 PATH。Windows 支持与 CyberHand 同目录的 `agent-desktop.exe`，也会检查 npm 安装目录中的原生二进制。旧版 Windows 适配器会让部分控件自动获得焦点，CyberHand 会拒绝使用它。
 
@@ -256,7 +256,7 @@ cargo test --locked -p cyberhand-use disconnect_cancels -- --ignored
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用 FFmpeg 和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
+Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
 ## 性能实测
 

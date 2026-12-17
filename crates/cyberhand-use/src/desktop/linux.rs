@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, thread::sleep, time::Duration};
 use x11rb::{
     connection::Connection,
-    protocol::{xproto::*, xtest::ConnectionExt as _},
+    protocol::{shm::ConnectionExt as _, xproto::*, xtest::ConnectionExt as _},
     rust_connection::RustConnection,
 };
 
@@ -16,26 +16,192 @@ pub(crate) struct Native {
     columns: u8,
 }
 
+// Only input connections need XTEST and the keyboard map. A frame producer
+// can use its own socket without queuing reads ahead of takeover checks.
+fn display() -> Result<(RustConnection, Window, Point)> {
+    ensure!(
+        std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland"),
+        "desktop capture and coordinate input require an X11 session"
+    );
+    let (conn, index) = x11rb::connect(None).context("an X11 desktop or Xvfb is required")?;
+    let setup = conn.setup();
+    let screen = &setup.roots[index];
+    ensure!(
+        matches!(screen.root_depth, 24 | 32)
+            && setup.image_byte_order == ImageOrder::LSB_FIRST
+            && setup
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == screen.root_depth && f.bits_per_pixel == 32)
+            && screen
+                .allowed_depths
+                .iter()
+                .flat_map(|d| &d.visuals)
+                .any(|v| v.visual_id == screen.root_visual
+                    && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)),
+        "expected a BGRA-compatible X11 root visual"
+    );
+    let size = [
+        screen.width_in_pixels.into(),
+        screen.height_in_pixels.into(),
+    ];
+    let root = screen.root;
+    Ok((conn, root, size))
+}
+
+fn read_image(conn: &RustConnection, root: Window, [w, h]: Point) -> Result<Vec<u8>> {
+    let frame = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            root,
+            0,
+            0,
+            w as u16,
+            h as u16,
+            u32::MAX,
+        )?
+        .reply()?;
+    ensure!(
+        frame.data.len() == w as usize * h as usize * 4,
+        "unexpected X11 pixel format"
+    );
+    Ok(frame.data)
+}
+
+// A private, anonymous segment shared only with the X server. No globally
+// addressable SysV ID, filesystem path, or stale segment after a disconnect.
+struct SharedFrame {
+    id: u32,
+    data: *mut std::ffi::c_void,
+    len: usize,
+}
+impl SharedFrame {
+    fn attach(conn: &RustConnection, len: usize) -> Result<Self> {
+        use rustix::{fs::*, mm::*};
+        let version = conn.shm_query_version()?.reply()?;
+        ensure!(
+            (version.major_version, version.minor_version) >= (1, 2),
+            "MIT-SHM fd transfer unavailable"
+        );
+        let fd = memfd_create(
+            c"cyberhand-frame",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?;
+        ftruncate(&fd, len as u64)?;
+        fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+        let id = conn.generate_id()?;
+        // SAFETY: the sealed length cannot shrink. Only the server writes,
+        // between the request and reply. Drop closes our mapping even if
+        // the server refuses fd passing (for example over remote X11).
+        let data = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )?
+        };
+        let frame = Self { id, data, len };
+        conn.shm_attach_fd(id, fd, false)?.check()?;
+        Ok(frame)
+    }
+}
+impl Drop for SharedFrame {
+    fn drop(&mut self) {
+        // SAFETY: this object uniquely owns the complete mapping. The
+        // dedicated connection releases the server's reference on close.
+        unsafe {
+            let _ = rustix::mm::munmap(self.data, self.len);
+        }
+    }
+}
+
+/// Read-only X11 desktop stream. Local servers can write BGRA pixels
+/// directly into a reusable surface. Plain GetImage also works remotely.
+pub struct ScreenCapture {
+    conn: RustConnection,
+    root: Window,
+    size: Point,
+    shared: Option<SharedFrame>,
+    owned: Vec<u8>,
+}
+impl ScreenCapture {
+    pub fn open() -> Result<Self> {
+        let (conn, root, size) = display()?;
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )?
+        .check()?;
+        let bytes = size[0] as u64 * size[1] as u64 * 4;
+        ensure!(
+            bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
+            "desktop frame too large"
+        );
+        let shared = SharedFrame::attach(&conn, bytes as usize).ok();
+        Ok(Self {
+            conn,
+            root,
+            size,
+            shared,
+            owned: Vec::new(),
+        })
+    }
+
+    pub fn size(&self) -> Point {
+        self.size
+    }
+
+    /// The slice is valid until the next frame. Stop on resize rather than
+    /// transmitting a cropped image with obsolete coordinate bounds.
+    pub fn frame(&mut self) -> Result<&[u8]> {
+        while let Some(event) = self.conn.poll_for_event()? {
+            if let x11rb::protocol::Event::ConfigureNotify(e) = event {
+                ensure!(
+                    self.size == [i32::from(e.width), i32::from(e.height)],
+                    "display size changed during capture"
+                );
+            }
+        }
+        if let Some(frame) = &self.shared {
+            let [w, h] = self.size;
+            let image = self
+                .conn
+                .shm_get_image(
+                    self.root,
+                    0,
+                    0,
+                    w as u16,
+                    h as u16,
+                    u32::MAX,
+                    ImageFormat::Z_PIXMAP.into(),
+                    frame.id,
+                    0,
+                )?
+                .reply()?;
+            ensure!(
+                image.size as usize == frame.len,
+                "unexpected shared pixel format"
+            );
+            // SAFETY: the reply completes the server write. The next
+            // request requires an exclusive borrow of this same stream.
+            Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), frame.len) })
+        } else {
+            self.owned = read_image(&self.conn, self.root, self.size)?;
+            Ok(&self.owned)
+        }
+    }
+}
+
 impl Native {
     pub fn open() -> Result<Self> {
-        ensure!(
-            std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland"),
-            "coordinate input requires an X11 session"
-        );
-        let (conn, index) = x11rb::connect(None).context("an X11 desktop or Xvfb is required")?;
+        let (conn, root, size) = display()?;
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("XTEST is required")?;
         let setup = conn.setup();
-        let screen = &setup.roots[index];
-        ensure!(
-            matches!(screen.root_depth, 24 | 32) && setup.image_byte_order == ImageOrder::LSB_FIRST,
-            "expected little-endian 24/32 bit X11 desktop"
-        );
-        let size = [
-            screen.width_in_pixels.into(),
-            screen.height_in_pixels.into(),
-        ];
         let map = conn
             .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
             .reply()?;
@@ -56,7 +222,7 @@ impl Native {
             }
         }
         Ok(Self {
-            root: screen.root,
+            root,
             conn,
             size,
             keys,
@@ -93,24 +259,7 @@ impl Native {
         })
     }
     pub fn pixels(&self) -> Result<Vec<u8>> {
-        let [w, h] = self.size;
-        let frame = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.root,
-                0,
-                0,
-                w as u16,
-                h as u16,
-                u32::MAX,
-            )?
-            .reply()?;
-        ensure!(
-            frame.data.len() == w as usize * h as usize * 4,
-            "unexpected X11 pixel format"
-        );
-        Ok(frame.data)
+        read_image(&self.conn, self.root, self.size)
     }
     fn send(&self, kind: u8, detail: u8, [x, y]: Point) -> Result<()> {
         self.conn

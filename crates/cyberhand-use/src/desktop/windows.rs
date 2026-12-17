@@ -131,6 +131,52 @@ impl Drop for Bitmap {
     }
 }
 
+/// A read-only stream of top-down BGRA frames in physical pixels. Keep the
+/// surface on its creating thread. It owns no input device or pointer lease.
+pub struct ScreenCapture {
+    size: Point,
+    bitmap: Bitmap,
+}
+
+impl ScreenCapture {
+    pub fn open() -> Result<Self> {
+        let size = screen()?;
+        Ok(Self {
+            size,
+            bitmap: Bitmap::new(size)?,
+        })
+    }
+
+    pub fn size(&self) -> Point {
+        self.size
+    }
+
+    /// The next capture reuses this storage. Refuse a display resize so a
+    /// previously negotiated coordinate space never refers to another image.
+    pub fn frame(&mut self) -> Result<&[u8]> {
+        let _physical = PhysicalPixels::enter()?;
+        let [w, h] = self.size;
+        // SAFETY: the selected bitmap belongs to this thread. Release the
+        // screen DC on every path and flush pending writes before borrowing
+        // the pixels. The mutable receiver prevents another blit meanwhile.
+        unsafe {
+            ensure!(
+                GetSystemMetrics(SM_CXSCREEN) == w && GetSystemMetrics(SM_CYSCREEN) == h,
+                "display size changed during capture"
+            );
+            let dc = GetDC(null_mut());
+            ensure!(!dc.is_null(), "cannot acquire screen");
+            let ok = BitBlt(self.bitmap.dc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            ReleaseDC(null_mut(), dc);
+            ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
+            Ok(std::slice::from_raw_parts(
+                self.bitmap.data,
+                self.bitmap.len,
+            ))
+        }
+    }
+}
+
 impl Native {
     pub fn open() -> Result<Self> {
         Ok(Self { size: screen()? })
@@ -163,28 +209,12 @@ impl Native {
         Ok(s)
     }
     pub fn pixels(&self) -> Result<Vec<u8>> {
-        let _physical = PhysicalPixels::enter()?;
-        let bitmap = Bitmap::new(self.size)?;
-        // SAFETY: release the screen DC regardless of the copy result. Flush
-        // queued drawing before reading the DIB's owned memory.
-        unsafe {
-            let dc = GetDC(null_mut());
-            ensure!(!dc.is_null(), "cannot acquire screen");
-            let ok = BitBlt(
-                bitmap.dc,
-                0,
-                0,
-                self.size[0],
-                self.size[1],
-                dc,
-                0,
-                0,
-                SRCCOPY,
-            );
-            ReleaseDC(null_mut(), dc);
-            ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
-            Ok(std::slice::from_raw_parts(bitmap.data, bitmap.len).to_vec())
-        }
+        let mut capture = ScreenCapture::open()?;
+        ensure!(
+            capture.size() == self.size,
+            "display size changed during capture"
+        );
+        Ok(capture.frame()?.to_vec())
     }
     pub fn move_to(&self, [x, y]: Point) -> Result<()> {
         // Keep the scope synchronous. At 150% scaling a virtualized write

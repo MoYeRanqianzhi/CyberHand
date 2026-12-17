@@ -4,11 +4,15 @@
 pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Native;
+#[cfg(windows)]
+pub use windows::ScreenCapture;
 #[cfg(target_os = "linux")]
 mod linux;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Native;
+#[cfg(target_os = "linux")]
+pub use linux::ScreenCapture;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
 use tokio::time::sleep;

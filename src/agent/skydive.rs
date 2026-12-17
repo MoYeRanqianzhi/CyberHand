@@ -146,7 +146,7 @@ async fn events(
         }
     };
     // Video keeps flowing while an acknowledged action awaits its timer.
-    // Cancellation drops both the held input and this task's FFmpeg child.
+    // Cancellation releases held input and closes the capture request queue.
     tokio::select! {
         r=video::stream(size,track,frames)=>r,
         r=commands=>r,

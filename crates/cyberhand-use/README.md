@@ -36,6 +36,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Action::Snapshot` 和 `Action::Accessibility` 使用本机的 `agent-desktop`。Windows 需要 1.4.0 及以上版本，Linux 需要用户会话总线和 AT-SPI。操作控件时传入创建引用的任务 ID。
 
+### 连续读取原始帧
+
+需要自行编码或分析像素时，在采集线程上创建 `let mut screen = cyberhand_use::desktop::ScreenCapture::open()?`。先取 `screen.size()`，再重复调用 `screen.frame()?`。返回的借用切片按从上到下、每像素四字节 BGRA 排列，第四个字节不用作透明度。下一帧会复用采集内存，需要长期保存时请自行复制。显示尺寸变化后重新打开采集器并更新坐标范围。
+
+这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
+
 ## 跨进程调用
 
 可以自行托管服务，或连接同一桌面上由 `cyberhand use daemon start` 启动的服务。自行托管时，让一个进程在运行时线程上执行下面的程序。`serve` 会一直运行到收到停止请求或发生错误。它使用线程本地任务，适合直接在 `main` 中等待。
