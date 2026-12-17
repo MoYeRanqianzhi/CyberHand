@@ -43,4 +43,11 @@ tempfile = "3"
 debug = 0
 
 [profile.release]
+# Optimize across crate boundaries while keeping the shipped CPU baseline.
+# Unwinding lets input and cursor guards clean up after a thread panic.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "unwind"
 strip = true
