@@ -84,6 +84,11 @@ jobs:
           /usr/bin/python3 tests/displays.py "$CYBERHAND_TEST_BINARY" --xvfb
           cargo test --locked --test transport video_and_jpeg_loopback -- --ignored
           TESTS
+          # Dense text produces a much larger initial H.264 picture than a
+          # bare desktop. Check packet continuity and decoding on loopback.
+          xvfb-run -a -s "-noreset -screen 0 2560x1600x24" \
+            /usr/bin/python3 -B tests/dense_video.py --xvfb \
+            cargo test --locked --test transport video_and_jpeg_loopback -- --ignored
           # These fixtures replace RandR monitors. Each needs the server's
           # original single output and a fresh root with no existing clients.
           CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
