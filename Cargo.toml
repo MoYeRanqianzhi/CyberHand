@@ -39,6 +39,10 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 tempfile = "3"
 
+# The isolated transport fixture plays the user on a separate X connection.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
+
 [profile.dev]
 debug = 0
 

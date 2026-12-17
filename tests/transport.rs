@@ -1,5 +1,6 @@
 //! Opt-in desktop integration. The CLI sends a real screen only to a local
-//! mock peer. It can issue a timed wait, never a click or keystroke.
+//! mock peer. The model can issue a timed wait. Only the isolated Xvfb
+//! fixture simulates a user tapping Escape on an independent connection.
 use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::desktop::{self, Display};
 use futures_util::{SinkExt, StreamExt};
@@ -357,7 +358,11 @@ async fn memory_loopback() -> Result<()> {
     Ok(())
 }
 
-async fn rtc(server: &TcpListener, display: &Display) -> Result<()> {
+async fn rtc(
+    server: &TcpListener,
+    display: &Display,
+    stop: Option<fn() -> Result<()>>,
+) -> Result<()> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
     let pc = APIBuilder::new()
@@ -476,6 +481,35 @@ async fn rtc(server: &TcpListener, display: &Display) -> Result<()> {
         .dimensions();
     ensure!(decoded == (width, height), "wrong video size: {decoded:?}");
     println!("Decoded {} at {width}x{height}", display.id);
+    if let Some(stop) = stop {
+        let (closed, mut done) = mpsc::channel(1);
+        dc.on_close(Box::new(move || {
+            let _ = closed.try_send(());
+            Box::pin(async {})
+        }));
+        stop()?;
+        let notice = rx.recv().await.context("no stop notice")?;
+        let id = notice["submission_id"].as_str().context("no report ID")?;
+        ensure!(
+            notice["type"] == "input.text.append"
+                && notice["text"].as_str().unwrap().contains("user stopped"),
+            "missing RTC stop"
+        );
+        // The model may still deliver an old finish and extra commands.
+        // Only the text bound to this exact stop request can survive.
+        dc.send_text(json!({"type":"computer.commands","updates":[
+            {"id":"old","op":"ready","command":{"type":"computer.hangup","text":"done"}},
+            {"id":"late","op":"ready","command":{"type":"computer.sleep","ms":5000}},
+            {"id":"report","op":"ready","command":{"type":"computer.hangup","text":format!("[{id}] Stopped.")}}
+        ]}).to_string()).await?;
+        // Leave the transport open until the client consumes the message.
+        tokio::select! {
+            result = timeout(Duration::from_secs(3), done.recv()) => { result?.context("missing RTC close")?; }
+            _ = rx.recv() => anyhow::bail!("RTC executed a command after stop"),
+        }
+        pc.close().await?;
+        return Ok(());
+    }
     // The private label never touches the keyboard. Retrying the same
     // command ID after an edit must return the original receipt without
     // replacing the edited note. inspect presents the latest actual result.
@@ -562,7 +596,149 @@ async fn rtc(server: &TcpListener, display: &Display) -> Result<()> {
     Ok(())
 }
 
-async fn live_jpeg(server: &TcpListener) -> Result<()> {
+// Refuse to generate test keystrokes on a normal interactive display even
+// when the ignored integration tests were explicitly selected.
+#[cfg(target_os = "linux")]
+fn xvfb_stop() -> Result<()> {
+    use x11rb::{
+        connection::Connection,
+        protocol::{xproto::*, xtest::ConnectionExt as _},
+    };
+    let name = env::var("DISPLAY")?;
+    let display: u32 = name
+        .strip_prefix(':')
+        .context("need local Xvfb")?
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()?;
+    let pid: u32 = fs::read_to_string(format!("/tmp/.X{display}-lock"))?
+        .trim()
+        .parse()?;
+    ensure!(
+        fs::read_link(format!("/proc/{pid}/exe"))?.ends_with("Xvfb"),
+        "requires isolated Xvfb"
+    );
+    let (conn, index) = x11rb::connect(None)?;
+    let setup = conn.setup();
+    let start = setup.min_keycode;
+    let map = conn
+        .get_keyboard_mapping(start, setup.max_keycode - start + 1)?
+        .reply()?;
+    let esc = map
+        .keysyms
+        .chunks(usize::from(map.keysyms_per_keycode))
+        .position(|row| row[0] == 0xff1b)
+        .context("no Escape key")? as u8
+        + start;
+    for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT].repeat(2) {
+        conn.xtest_fake_input(kind, esc, 0, setup.roots[index].root, 0, 0, 0)?
+            .check()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a private Xvfb desktop"]
+async fn stopped_transports_and_parent_routing() -> Result<()> {
+    use cyberhand::{
+        config::{Config, Vision},
+        exec::{Request, StopRecipient},
+    };
+    use cyberhand_computer_use::{Computer, Options};
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = server.local_addr()?;
+    let primary = desktop::displays()?
+        .into_iter()
+        .find(|d| d.primary)
+        .context("no primary display")?;
+    for video in [true, false] {
+        let model = if video {
+            json!({"model":"gpt-6.1-terra","supports_skydive":true,"skydive_url":format!("http://{addr}/rtc")})
+        } else {
+            json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")})
+        };
+        fs::write(
+            home.path().join("config.json"),
+            json!({"default":"test","models":{"test":model}}).to_string(),
+        )?;
+        let peer = async {
+            if video {
+                rtc(&server, &primary, Some(xvfb_stop)).await
+            } else {
+                live_jpeg(&server, Some(xvfb_stop)).await
+            }
+        };
+        let (out, ()) = timeout(Duration::from_secs(35), async {
+            tokio::try_join!(execute(home.path(), &[]), peer)
+        })
+        .await??;
+        ensure!(
+            out["reason"] == "user_stop"
+                && out["status"] == "handoff"
+                && out["report"] == "Stopped."
+                && out["actions"] == 0,
+            "unexpected stop receipt {out}"
+        );
+    }
+    // Run the library exactly as a host agent would, leaving the worker's
+    // pending HTTP request unanswered. A second worker request is a defect.
+    let model = json!({"model":"test","base_url":format!("http://{addr}/v1")});
+    fs::write(
+        home.path().join("config.json"),
+        json!({"default":"test","models":{"test":model}}).to_string(),
+    )?;
+    let config = Config::read(home.path())?;
+    let mut options = Options {
+        no_cursor: true,
+        ..Options::default()
+    };
+    let worker = Request::new(
+        &config.models["test"],
+        options.input,
+        Some(Vision::OnDemand),
+        None,
+        home.path(),
+        "inspect",
+    )?;
+    let computer = Computer::new(home.path().to_owned())?;
+    let mut out = json!({});
+    let origin = options.resolve()?;
+    let task = computer
+        .begin(&options, origin, config.cursor, Some("inspect"), &mut out)
+        .await?;
+    let peer = async {
+        let (_socket, _) = request(&server).await?;
+        xvfb_stop()?;
+        ensure!(
+            timeout(Duration::from_millis(250), server.accept())
+                .await
+                .is_err(),
+            "worker received the parent's notification"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(4), async {
+        tokio::try_join!(
+            worker.run(task, &config.stop, StopRecipient::MainAgent, &mut out),
+            peer
+        )
+    })
+    .await??;
+    ensure!(
+        out["reason"] == "user_stop"
+            && out["message"].as_str().unwrap().contains("user stopped")
+            && out.get("report").is_none()
+            && out.get("report_error").is_none(),
+        "unexpected parent receipt {out}"
+    );
+    Ok(())
+}
+
+async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Result<()> {
     let mut ws = accept_async(server.accept().await?.0).await?;
     let mut images = 0;
     let mut creates = 0;
@@ -595,6 +771,41 @@ async fn live_jpeg(server: &TcpListener) -> Result<()> {
         creates == 1,
         "should keep sending frames during a single response"
     );
+    if let Some(stop) = stop {
+        stop()?;
+        let mut cancelled = false;
+        let metadata = loop {
+            let data = ws.next().await.context("missing JPEG stop")??;
+            let item: Value = serde_json::from_slice(&data.into_data())?;
+            if item["type"] == "response.cancel" {
+                cancelled = true;
+            } else if cancelled {
+                let request = &item["response"];
+                ensure!(
+                    item["type"] == "response.create"
+                        && request["conversation"] == "none"
+                        && request["tool_choice"] == "none"
+                        && request["tools"] == json!([])
+                        && request["instructions"]
+                            .as_str()
+                            .unwrap()
+                            .contains("user stopped")
+                        && !request.to_string().contains("input_image"),
+                    "invalid stop request"
+                );
+                break request["metadata"].clone();
+            }
+        };
+        for event in [
+            json!({"type":"response.output_text.delta","delta":"{\"type\":\"wait\",\"ms\":5000}\n"}),
+            json!({"type":"response.done","response":{"status":"cancelled"}}),
+            json!({"type":"response.done","response":{"status":"completed","metadata":metadata,
+                "output":[{"type":"message","content":[{"type":"output_text","text":"Stopped."}]}]}}),
+        ] {
+            ws.send(Message::Text(event.to_string().into())).await?;
+        }
+        return Ok(());
+    }
     for action in [
         json!({"type":"write","path":"video.md","content":"invoice-42"}),
         json!({"type":"move","from":"video.md","to":"invoice.md","at":[-1,-1]}),
@@ -669,7 +880,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
         let (result, ()) = timeout(Duration::from_secs(40), async {
             tokio::try_join!(
                 launch(home.path(), model.clone(), args),
-                rtc(&server, display)
+                rtc(&server, display, None)
             )
         })
         .await
@@ -687,9 +898,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     }
     let model = json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")});
     let (jpeg, peer) = timeout(Duration::from_secs(20), async {
-        // A desktop takeover closes the socket immediately. Preserve the
-        // CLI's reason for exiting even if the peer sees EOF first.
-        tokio::join!(launch(home.path(), model, &[]), live_jpeg(&server))
+        tokio::join!(launch(home.path(), model, &[]), live_jpeg(&server, None))
     })
     .await
     .context("JPEG timeout")?;

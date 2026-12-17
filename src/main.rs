@@ -175,15 +175,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             let req = exec::Request::new(profile, options.input, vision, level, &home, &task)?;
             let computer = Computer::new(home)?.with_cli_badges();
             let origin = options.resolve()?;
-            let mut state = computer
+            let state = computer
                 .begin(&options, origin, style, Some(&task), out)
                 .await?;
-            let result = tokio::select! {
-                biased;
-                err=state.operator.monitor(&cfg.stop) => err,
-                result=req.run(&state.operator, &mut state.session, out)=>result,
-            };
-            state.finish(result, out).await
+            req.run(state, &cfg.stop, exec::StopRecipient::ExecutionModel, out)
+                .await
         }
     }
 }

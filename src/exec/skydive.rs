@@ -29,6 +29,65 @@ use webrtc::{
 const STARTUP: Duration = Duration::from_secs(25);
 const MAX_EVENT: usize = 65536;
 
+pub(super) struct Connection {
+    pc: RTCPeerConnection,
+    channel: Option<Channel>,
+}
+
+struct Channel {
+    dc: Arc<RTCDataChannel>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    ready: bool,
+}
+
+impl Connection {
+    // The media producer is already gone. Only the ordered channel survives.
+    // A unique prefix distinguishes this report from a buffered task finish.
+    // Never dispatch a computer command or evaluate a memory label here.
+    pub async fn report(&mut self) -> Result<String> {
+        let channel = self
+            .channel
+            .as_mut()
+            .filter(|c| c.ready)
+            .context("Skydive not ready")?;
+        let id = Uuid::new_v4().to_string();
+        let prompt = format!(
+            "{} Use only the computer.hangup text field for this reply. Begin the field with the exact prefix [{id}].",
+            super::REPORT
+        );
+        send(
+            &channel.dc,
+            json!({"type":"input.text.append","text":prompt,"source":"typed","submission_id":id}),
+        )
+        .await?;
+        let prefix = format!("[{id}]");
+        loop {
+            let event = receive(&mut channel.rx).await?;
+            match event["type"].as_str() {
+                Some("computer.commands") => {
+                    for update in event["updates"].as_array().context("missing updates")? {
+                        let command = &update["command"];
+                        if update["op"] == "ready"
+                            && command["type"] == "computer.hangup"
+                            && let Some(text) = command["text"]
+                                .as_str()
+                                .and_then(|s| s.strip_prefix(&prefix))
+                        {
+                            return Ok(text.into());
+                        }
+                    }
+                }
+                Some("session.closed" | "error") => bail!("Skydive closed during stop report"),
+                _ => (),
+            }
+        }
+    }
+
+    pub async fn close(self) {
+        let _ = self.pc.close().await;
+    }
+}
+
 async fn negotiate(turn: &Turn<'_>, pc: &RTCPeerConnection) -> Result<String> {
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_offer(None).await?)
@@ -83,11 +142,11 @@ async fn receive(rx: &mut mpsc::Receiver<Vec<u8>>) -> Result<Value> {
 
 async fn events(
     turn: &mut Turn<'_>,
-    rx: &mut mpsc::Receiver<Vec<u8>>,
-    dc: &RTCDataChannel,
+    channel: &mut Channel,
     track: &TrackLocalStaticRTP,
     remote: &str,
 ) -> Result<Finish> {
+    let Channel { dc, rx, ready } = channel;
     timeout(STARTUP, async {
         loop {
             let v = receive(rx).await?;
@@ -97,6 +156,7 @@ async fn events(
                         v["session"]["id"] == remote,
                         "unexpected Skydive session ID"
                     );
+                    *ready = true;
                     return Ok::<_, anyhow::Error>(());
                 }
                 "computer.commands" | "computer.safety.started" | "session.closed" | "error" => {
@@ -155,9 +215,10 @@ async fn events(
 
 async fn connect(
     turn: &mut Turn<'_>,
-    pc: &RTCPeerConnection,
+    connection: &mut Connection,
     track: Arc<TrackLocalStaticRTP>,
 ) -> Result<Finish> {
+    let pc = &connection.pc;
     let tr = pc
         .add_transceiver_from_track(
             track.clone(),
@@ -180,7 +241,7 @@ async fn connect(
             }),
         )
         .await?;
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(64);
     let (failed, mut failure) = mpsc::channel(1);
     let closed = failed.clone();
     dc.on_close(Box::new(move || {
@@ -205,12 +266,17 @@ async fn connect(
         }
         Box::pin(async {})
     }));
+    let channel = connection.channel.insert(Channel {
+        dc,
+        rx,
+        ready: false,
+    });
     let finish = tokio::select! {
         biased;
         error=failure.recv()=>bail!("{}",error.unwrap_or("Skydive disconnected")),
         result=async {
             let remote=timeout(STARTUP,negotiate(turn,pc)).await.context("Skydive signaling timed out")??;
-            events(turn,&mut rx,&dc,&track,&remote).await
+            events(turn,channel,&track,&remote).await
         } => result
     }?;
     // send_text queues SCTP data. Closing the peer immediately can discard
@@ -218,6 +284,7 @@ async fn connect(
     // are produced here. Register before checking, so a drain cannot be lost.
     let drained = Arc::new(tokio::sync::Notify::new());
     let signal = drained.clone();
+    let dc = &channel.dc;
     dc.on_buffered_amount_low(Box::new(move || {
         signal.notify_one();
         Box::pin(async {})
@@ -236,7 +303,7 @@ async fn connect(
     Ok(finish)
 }
 
-pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
+pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> Result<Finish> {
     // Register only the packetization mode produced by the screen encoder.
     let codec = RTCRtpCodecCapability {
         mime_type: MIME_TYPE_H264.into(),
@@ -265,7 +332,6 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
         "screen".into(),
         "skydive".into(),
     ));
-    let outcome = connect(turn, &pc, track).await;
-    let _ = pc.close().await;
-    outcome
+    let connection = link.insert(Connection { pc, channel: None });
+    connect(turn, connection, track).await
 }

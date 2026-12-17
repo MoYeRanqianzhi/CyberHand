@@ -85,9 +85,13 @@ class LocalModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
-        self.server.counts.append(data.count(b"data:image/jpeg;base64,"))
+        # The Messages API carries the same pixels in a base64 source.
+        self.server.counts.append(data.count(b"image/jpeg"))
         scenario = self.server.scenario
         request = json.loads(data)
+        if scenario == "stop":
+            self.interrupt(request)
+            return
         if scenario != "resume":
             self.stream(request)
             return
@@ -100,6 +104,52 @@ class LocalModel(BaseHTTPRequestHandler):
         else:
             action = {"type": "handoff", "completed": False, "text": "missing history"}
         response = {"choices": [{"message": {"content": json.dumps(action)}}]}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(response).encode())
+
+    def interrupt(self, request):
+        """Keep the original stream open until the CLI cancels it. The
+        second request must wait here without holding the desktop lease."""
+        server = self.server
+        server.requests.append(request)
+        if len(server.requests) == 1:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if server.case == "lines":
+                # Two presses from the model itself must never look like
+                # the user's shortcut. The wait forces a later monitor poll.
+                actions = [{"type": "press", "key": "esc"}] * 2 + [{"type": "wait", "ms": 30}]
+                lines = "".join(json.dumps(a) + "\n" for a in actions)
+                chunk = {"choices": [{"delta": {"content": lines}}]}
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.flush()
+            server.waiting.set()
+            self.connection.settimeout(5)
+            try:
+                server.cancelled = self.connection.recv(1) == b""
+            except ConnectionResetError:
+                server.cancelled = True
+            return
+        server.reporting.set()
+        assert server.released.wait(4)
+        text = "Stopped by the user. No further actions."
+        if server.case == "openai":
+            response = {"status": "completed", "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": text}]}]}
+        elif server.case == "anthropic":
+            response = {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
+        elif server.case == "tool":
+            call = {"id": "late", "type": "function", "function": {"name": "computer",
+                    "arguments": json.dumps({"actions": [{"type": "wait", "ms": 5000}]})}}
+            response = {"choices": [{"message": {"tool_calls": [call]}}]}
+        elif server.case == "failure":
+            self.send_error(503)
+            return
+        else:
+            response = {"choices": [{"message": {"content": text}}]}
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -450,9 +500,14 @@ def exercise():
                 class CursorInfo(ctypes.Structure):
                     _fields_ = [("size", ctypes.c_uint), ("flags", ctypes.c_uint),
                                 ("cursor", ctypes.c_void_p), ("point", ctypes.c_long * 2)]
-                info = CursorInfo()
-                info.size = ctypes.sizeof(info)
-                assert user.GetCursorInfo(ctypes.byref(info)) and info.flags & 1
+                def assert_native_cursor():
+                    # cbSize is an input on each call. It can be zero in the
+                    # returned structure, even when the query succeeded.
+                    info = CursorInfo(ctypes.sizeof(CursorInfo))
+                    assert user.GetCursorInfo(ctypes.byref(info)), "cannot read cursor state"
+                    assert info.flags & 1, ("native cursor hidden", info.flags)
+
+                assert_native_cursor()
                 assert not user.FindWindowW("STATIC", "CyberHand cursor")
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
             assert log.count('"role":"interrupted"') == 2
@@ -500,6 +555,68 @@ def exercise():
                         else:
                             assert r["status"] == "done", r
                         counts[mode] = server.counts
+                    server.scenario = "stop"
+                    for case in ("lines", "chat", "openai", "anthropic", "tool", "failure"):
+                        server.case = case
+                        server.requests = []
+                        server.counts = []
+                        server.cancelled = False
+                        server.waiting = threading.Event()
+                        server.reporting = threading.Event()
+                        server.released = threading.Event()
+                        if case != "lines":
+                            api = case if case in ("openai", "anthropic") else "chat"
+                            config["models"]["test"] = dict(model="test", api=api,
+                                base_url=f"http://127.0.0.1:{server.server_port}/v1")
+                        profile.write_text(json.dumps(config))
+                        before = set(server.root.glob("*.jsonl"))
+                        active()
+                        with subprocess.Popen([binary, "exec", *select, "--vision", "single", "inspect"],
+                                              env=env, stdout=subprocess.PIPE,
+                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+                            try:
+                                assert server.waiting.wait(4), case
+                                if case == "lines":
+                                    log, = set(server.root.glob("*.jsonl")) - before
+                                    deadline = time.monotonic() + 2
+                                    while log.read_text().count('"role":"action"') != 3:
+                                        assert time.monotonic() < deadline, "model interrupted itself"
+                                        time.sleep(.01)
+                                assert not server.reporting.is_set()
+                                tap("esc", "esc")
+                                assert server.reporting.wait(3) and server.cancelled, case
+                                # A second process must acquire the physical input
+                                # lock before the report has even been written.
+                                assert use_computer("--no-cursor", "wait", 0)["status"] == "ok"
+                                if os.name == "nt":
+                                    # A different daemon may retain a hidden
+                                    # surface between requests. Check every
+                                    # owner and the actual compositor state.
+                                    user.FindWindowExW.restype = wt.HWND
+                                    user.FindWindowExW.argtypes = [wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR]
+                                    hwnd = None
+                                    while hwnd := user.FindWindowExW(None, hwnd, "STATIC", "CyberHand cursor"):
+                                        owner = wt.DWORD()
+                                        user.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(owner))
+                                        assert owner.value != child.pid and not cursor_presented(hwnd), owner.value
+                                    assert_native_cursor()
+                            finally:
+                                server.released.set()
+                                output = child.communicate(timeout=3)[0]
+                            result = json.loads(output)
+                        assert child.returncode == 0 and result["status"] == "handoff", result
+                        assert result["reason"] == "user_stop" and result["frames"] == 1, result
+                        assert result["actions"] == (3 if case == "lines" else 0), result
+                        original, report = server.requests
+                        assert "tools" in original and "tools" not in report
+                        body = json.dumps(report)
+                        assert "user stopped" in body and "interrupted" in body and "inspect" in body
+                        assert "image/" not in body and "base64" not in body
+                        if case in ("tool", "failure"):
+                            assert result["report_error"] == "unavailable" and "report" not in result, result
+                        else:
+                            assert result["report"].startswith("Stopped by the user"), result
+                        counts["stop-" + case] = server.counts
                 finally:
                     server.shutdown()
                     thread.join()

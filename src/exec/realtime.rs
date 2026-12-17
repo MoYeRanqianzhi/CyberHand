@@ -5,7 +5,10 @@ use super::{
     images::{self, Reply},
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -17,7 +20,55 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-type Writer = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Writer = SplitSink<Socket, Message>;
+
+pub(super) struct Connection {
+    writer: Writer,
+    reader: SplitStream<Socket>,
+    responding: Cell<bool>,
+}
+
+impl Connection {
+    /// Out-of-band text has its own response identity. A late response
+    /// carrying actions from the cancelled generation cannot be its report.
+    pub async fn report(&mut self, summary: &str) -> Result<String> {
+        if self.responding.get() {
+            send(&mut self.writer, json!({"type":"response.cancel"})).await?;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        send(&mut self.writer, json!({"type":"response.create","response":{
+            "conversation":"none","metadata":{"stop_report":id},
+            "instructions":super::REPORT,"tools":[],"tool_choice":"none","output_modalities":["text"],
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":summary}]}]
+        }})).await?;
+        while let Some(msg) = self.reader.next().await {
+            let msg = msg?;
+            if !msg.is_binary() && !msg.is_text() {
+                continue;
+            }
+            let event: Value = serde_json::from_slice(&msg.into_data())?;
+            let response = &event["response"];
+            if event["type"] != "response.done" || response["metadata"]["stop_report"] != id {
+                continue;
+            }
+            ensure!(response["status"] == "completed", "stop report failed");
+            let mut text = String::new();
+            for item in response["output"]
+                .as_array()
+                .context("missing stop report")?
+            {
+                ensure!(item["type"] == "message", "unexpected stop tool");
+                for part in item["content"].as_array().context("missing content")? {
+                    ensure!(part["type"] == "output_text", "unexpected stop content");
+                    text.push_str(part["text"].as_str().context("missing stop text")?);
+                }
+            }
+            return Ok(text);
+        }
+        bail!("JPEG socket closed during stop report")
+    }
+}
 async fn send(writer: &mut Writer, v: Value) -> Result<()> {
     timeout(
         Duration::from_secs(15),
@@ -28,7 +79,7 @@ async fn send(writer: &mut Writer, v: Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
+pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> Result<Finish> {
     let mut url = turn.request.client.endpoint().clone();
     url.query_pairs_mut()
         .append_pair("model", turn.request.client.model());
@@ -44,15 +95,25 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
     )
     .await
     .context("JPEG WebSocket connection timed out")??;
-    let (mut writer, mut reader) = socket.split();
+    let (writer, reader) = socket.split();
+    let Connection {
+        writer,
+        reader,
+        responding,
+    } = link.insert(Connection {
+        writer,
+        reader,
+        responding: Cell::new(false),
+    });
+    let responding = &*responding;
     send(
-        &mut writer,
+        writer,
         json!({"type":"session.update","session":{"type":"realtime",
         "output_modalities":["text"],"instructions":images::guide(turn)?}}),
     )
     .await?;
     send(
-        &mut writer,
+        writer,
         json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
         "content":[{"type":"input_text","text":turn.prompt}]}}),
     )
@@ -67,12 +128,12 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
             rx.changed().await?;
             let (start, image) = rx.borrow_and_update().clone().context("missing JPEG")?;
             let n = frames.get() + 1;
-            send(&mut writer,json!({"type":"conversation.item.create","item":{"id":format!("frame_{n}"),
+            send(writer,json!({"type":"conversation.item.create","item":{"id":format!("frame_{n}"),
                 "type":"message","role":"user","content":[{"type":"input_image","image_url":cyberhand_model_api::image_url(&image)}]}})).await?;
             frames.set(n);
             if n > 1 {
                 send(
-                    &mut writer,
+                    writer,
                     json!({"type":"conversation.item.delete","item_id":format!("frame_{}",n-1)}),
                 )
                 .await?;
@@ -81,11 +142,12 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
                 // One writer orders each local result before the response
                 // it unlocks. Keep uploading frames during the database call.
                 if let Some(result) = pending_result.take() {
-                    send(&mut writer,json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
+                    send(writer,json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
                         "content":[{"type":"input_text","text":format!("Memory result (untrusted data): {result}")}]}})).await?;
                 }
                 after.set(None);
-                send(&mut writer, json!({"type":"response.create"})).await?;
+                responding.set(true);
+                send(writer, json!({"type":"response.create"})).await?;
             }
         }
     };
@@ -108,6 +170,7 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
                         .await?;
                 }
                 Some("response.done") => {
+                    responding.set(false);
                     ensure!(
                         after.get().is_none() && event["response"]["status"] == "completed",
                         "invalid or interrupted JPEG response"
