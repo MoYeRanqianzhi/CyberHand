@@ -52,6 +52,8 @@ Local service (optional)
 
 Coordinate actions (physical pixels, positive scroll right/down)
   list-displays    Read output IDs, origins and dimensions without starting a task.
+  pointer          Read the system pointer in data.at without starting a task.
+                   --display ID returns local pixels and fails on another output.
   Default          Capture the primary display. Use signed desktop coordinates
                    for pointer actions, including drags between displays.
   --display ID     Capture this output and use its local pixels for this call.

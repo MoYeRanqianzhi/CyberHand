@@ -6,14 +6,14 @@ pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Native;
 #[cfg(windows)]
-pub use windows::{ScreenCapture, displays};
+pub use windows::{ScreenCapture, displays, pointer};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
-pub use linux::{ScreenCapture, displays};
+pub use linux::{ScreenCapture, displays, pointer};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -47,6 +47,13 @@ impl Display {
                 .checked_sub(self.origin[i])
                 .is_some_and(|offset| (0..self.size()[i]).contains(&offset))
         })
+    }
+
+    /// Convert a physical desktop point back to this display's image.
+    /// Containment checks both subtractions, including at negative origins.
+    pub fn local_point(&self, [x, y]: Point) -> Result<Point> {
+        ensure!(self.contains([x, y]), "point outside display");
+        Ok([x - self.origin[0], y - self.origin[1]])
     }
 
     /// Convert a pixel inside this output to its desktop position. Reject
@@ -695,9 +702,11 @@ mod tests {
         assert_eq!(left.desktop_point([1919, 1079])?, [-1, 999]);
         for p in [[-1920, -80], [-1, 999]] {
             assert!(left.contains(p));
+            assert_eq!(left.desktop_point(left.local_point(p)?)?, p);
         }
         for p in [[0, 0], [-1921, 0], [-1, 1000], [i32::MAX, i32::MIN]] {
             assert!(!left.contains(p));
+            assert!(left.local_point(p).is_err());
         }
         for p in [[-1, 0], [1920, 0], [0, 1080]] {
             assert!(left.desktop_point(p).is_err());

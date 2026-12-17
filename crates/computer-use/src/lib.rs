@@ -41,6 +41,15 @@ pub struct Response {
     pub jpeg: Option<Vec<u8>>,
 }
 
+// Coordinates in screenshots and pointer observations share the same
+// physical monitor metadata. The primary need not start at the origin.
+fn describe_display(info: &mut Value, display: &desktop::Display) {
+    info["display"] = json!(display.id);
+    info["origin"] = json!(display.origin);
+    info["width"] = json!(display.width);
+    info["height"] = json!(display.height);
+}
+
 impl Response {
     pub fn into_result(self) -> Result<Self> {
         if self.info["status"] == "error" {
@@ -109,17 +118,37 @@ impl Computer {
             action,
             origin,
         } = request;
-        if matches!(action, Action::ListDisplays) {
-            // Inspect the layout during a live task without reserving input,
-            // touching its cursor, or changing what --continue will resume.
-            options.validate()?;
-            ensure!(
-                options.display.is_none(),
-                "list-displays takes no display ID"
-            );
-            info["data"] = json!({"displays": desktop::displays()?});
-            info["status"] = json!("ok");
-            return Ok(None);
+        // Query the live desktop during an action without reserving input,
+        // touching its cursor, or changing what --continue will resume.
+        match action {
+            Action::ListDisplays => {
+                options.validate()?;
+                ensure!(
+                    options.display.is_none(),
+                    "list-displays takes no display ID"
+                );
+                info["data"] = json!({"displays": desktop::displays()?});
+                info["status"] = json!("ok");
+                return Ok(None);
+            }
+            Action::Pointer => {
+                options.validate()?;
+                let (mut at, output) = desktop::pointer()?;
+                if let Some(id) = options.display.as_deref() {
+                    let selected = output
+                        .as_ref()
+                        .filter(|d| d.id == id)
+                        .context("pointer is outside the selected display")?;
+                    at = selected.local_point(at)?;
+                }
+                if let Some(display) = output {
+                    describe_display(info, &display);
+                }
+                info["data"] = json!({"at": at});
+                info["status"] = json!("ok");
+                return Ok(None);
+            }
+            _ => {}
         }
         let mut task = self
             .begin(&options, origin, Cursor::read(&self.home)?, None, info)
@@ -198,11 +227,7 @@ impl Computer {
             } else if goal.is_some() {
                 device.select_primary();
             }
-            let capture = device.capture_display();
-            info["display"] = json!(capture.id);
-            info["origin"] = json!(capture.origin);
-            info["width"] = json!(capture.width);
-            info["height"] = json!(capture.height);
+            describe_display(info, device.capture_display());
             Backend::Coordinate(device)
         } else {
             Backend::Accessibility(

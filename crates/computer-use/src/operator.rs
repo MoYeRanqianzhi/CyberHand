@@ -80,7 +80,9 @@ impl Operator {
     ) -> Result<(String, Value, Option<Vec<u8>>)> {
         use crate::Action as Op;
         match action {
-            Op::ListDisplays => unreachable!("display enumeration does not open an operator"),
+            Op::ListDisplays | Op::Pointer => {
+                unreachable!("read-only desktop queries do not open an operator")
+            }
             Op::Screenshot => Ok((
                 "screenshot".into(),
                 Value::Null,

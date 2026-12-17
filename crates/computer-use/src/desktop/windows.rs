@@ -116,6 +116,18 @@ fn monitor_at([x, y]: Point) -> HMONITOR {
     unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }
 }
 
+/// Read the actual pointer and the output at that desktop pixel. A gap
+/// has no output. Never substitute the nearest monitor or a cached target.
+pub fn pointer() -> Result<(Point, Option<Display>)> {
+    let at = point()?;
+    let _physical = PhysicalPixels::enter()?;
+    let monitor = monitor_at(at);
+    let output = (!monitor.is_null())
+        .then(|| monitor_info(monitor))
+        .transpose()?;
+    Ok((at, output))
+}
+
 fn verify_display(display: &Display) -> Result<()> {
     // Compare the fixed-size OS buffer in place on the video path. The
     // origin alone can point to a different device after a rearrangement.

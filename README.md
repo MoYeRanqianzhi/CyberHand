@@ -128,7 +128,11 @@ CyberHand 不主动删除截图。系统可能随时回收临时文件，也可�
 
 ## 多显示器与坐标
 
-`cyberhand use list-displays` 在 `data.displays` 中列出每块屏幕的 `id`、桌面原点 `origin`、像素宽高和主屏标记 `primary`。查询不占用鼠标，不创建任务，也不影响 `--continue`。重新连接或调整布局后请重新枚举和截图。
+`cyberhand use list-displays` 在 `data.displays` 中列出每块屏幕的 `id`、桌面原点 `origin`、像素宽高和主屏标记 `primary`。重新连接或调整布局后请重新枚举和截图。
+
+`cyberhand use pointer` 在 `data.at` 中返回真实系统指针的全桌面坐标 `[x, y]`。指针位于某块屏幕时，结果还包含该屏的 `display`、`origin`、`width` 和 `height`。用 `cyberhand use --display ID pointer` 直接读该屏的局部坐标。指针不在指定屏幕时会报错，不会移动鼠标。
+
+两种查询均可在其他任务占用鼠标时使用。查询不显示光标，不创建任务，也不影响 `--continue`。
 
 | 调用 | 截图和视频 | 鼠标坐标 |
 | --- | --- | --- |
@@ -243,7 +247,7 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 **坐标操作**默认占用真实鼠标和键盘。每个用户同时只能有一个坐标操作者。检测到用户移动指针、按键或鼠标按下状态变化时，停止后续输入并释放拖动中的按键。状态检查依靠采样，极短的按键或滚轮事件可能不会触发接管。
 
 ```text
-list-displays
+list-displays             pointer
 screenshot [--output 文件 | 文件 | --base64]
 move X Y                  click X Y [BUTTON]
 double X Y [BUTTON]       drag X Y X2 Y2 [BUTTON]

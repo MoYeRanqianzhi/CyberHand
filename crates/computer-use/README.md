@@ -70,9 +70,11 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 
 `desktop::displays()?` 返回当前显示器列表。通过 IPC 时可发送 `Action::ListDisplays` 并读取 `info["data"]["displays"]`。枚举不创建任务，也不申请物理输入锁。
 
+`desktop::pointer()?` 返回系统指针的全桌面坐标和所在的 `Option<Display>`。X11 根窗口的空隙可能没有对应屏幕。通过 `Action::Pointer` 可在其他任务操作鼠标时读取 `info["data"]["at"]`，不会启动任务。指定 `Options.display` 后返回该屏的局部坐标，指针在其他屏幕时会报错。
+
 默认截主屏，指针使用可跨屏的全桌面物理坐标。截图结果的 `display`、`origin`、`width` 和 `height` 描述图片在桌面中的位置。主屏原点也可能偏离 `[0, 0]`。传入 `Options { display: Some(output.id.clone()), ..Options::default() }` 可将截图和指针动作绑定到同一块屏幕，坐标从该屏左上角开始。每个请求独立选屏，恢复任务不会恢复屏幕选择。选屏不改变键盘焦点。
 
-`Display::contains` 接受全桌面坐标，`Display::desktop_point` 将屏内坐标转换为全桌面坐标。它会拒绝超出图像的点。已经通过 `Options.display` 指定屏幕时，直接传入图像坐标即可。X11 缺少 RandR 1.5 时只提供根窗口这一块逻辑屏幕。
+`Display::contains` 接受全桌面坐标，`Display::desktop_point` 将屏内坐标转换为全桌面坐标，`Display::local_point` 执行逆向转换。两种转换均拒绝超出该屏的点。已经通过 `Options.display` 指定屏幕时，直接传入图像坐标即可。X11 缺少 RandR 1.5 时只提供根窗口这一块逻辑屏幕。
 
 `Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。无障碍操作不注入键鼠事件。
 

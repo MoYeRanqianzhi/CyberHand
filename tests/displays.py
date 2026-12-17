@@ -257,6 +257,9 @@ def exercise(binary, env):
     check_frame(shot, secondary, False)
     task = shot["session"]
     invoke(binary, env, "list-displays")
+    observed = invoke(binary, env, "pointer")
+    assert "session" not in observed and not observed["cursor"]
+    assert tuple(observed["data"]["at"]) == point()
     with service(binary, env), connection(binary, env) as send:
         assert send("list-displays")["data"] == listing["data"]
         resumed = send("--continue", *select, *capture)
@@ -281,6 +284,18 @@ def exercise(binary, env):
                 assert move["status"] == "ok", move
                 previous = target
                 assert point() == target, (display, target, point())
+                # Compare against a separate OS query, including a nonzero
+                # primary origin. A read must not move or clamp the pointer.
+                for scope, expected in [((), target), (("--display", display["id"]), (128, 144))]:
+                    observed = send(*scope, "pointer")
+                    assert "session" not in observed and not observed["cursor"]
+                    assert tuple(observed["data"]["at"]) == expected, observed
+                    assert observed["display"] == display["id"]
+                    for key in ("origin", "width", "height"):
+                        assert observed[key] == display[key]
+                other = primary if display == secondary else secondary
+                assert "outside" in send("--display", other["id"], "pointer")["error"]
+                assert point() == target
                 print("move", coords, "->", target, flush=True)
             assert "before scrolling" in send("--display", primary["id"], "scroll", "0", "1")["error"]
             assert point() == previous

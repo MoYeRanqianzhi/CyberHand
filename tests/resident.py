@@ -183,6 +183,11 @@ def exercise(binary):
                 # while another client owns the physical keyboard and mouse.
                 listing = invoke(binary, env, "list-displays")
                 assert listing["data"]["displays"] and "session" not in listing
+                # Even a client naming the locked task can observe the real
+                # pointer without changing its history or drawing a cursor.
+                observed = invoke(binary, client, "--session", sid, "pointer")
+                assert "session" not in observed and not observed["cursor"]
+                assert len(observed["data"]["at"]) == 2
                 assert not waiting.done()
                 assert not invoke(binary, env, "daemon", "stop")["running"]
                 assert "response lost" in waiting.result(timeout=3)["error"]

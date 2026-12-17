@@ -65,6 +65,23 @@ pub fn displays() -> Result<Vec<Display>> {
         .collect())
 }
 
+/// Read the pointer in root pixels and locate its monitor on the same X11
+/// connection. The query needs neither XTEST nor a keyboard mapping. A root
+/// pixel can lie in a gap between the active RandR monitors.
+pub fn pointer() -> Result<(Point, Option<Display>)> {
+    let (conn, root, size) = display()?;
+    let pending = conn.query_pointer(root)?;
+    let outputs = open_monitors(&conn, root, size, false)?;
+    let p = pending.reply()?;
+    ensure!(p.same_screen, "pointer is on a different X11 screen");
+    let at = [p.root_x.into(), p.root_y.into()];
+    let output = outputs
+        .into_iter()
+        .map(|m| m.display)
+        .find(|d| d.contains(at));
+    Ok((at, output))
+}
+
 // Atom names only need resolving when the layout changes. Keep the output
 // IDs too, since RandR can rebind a logical monitor to a different device.
 pub(crate) struct Monitor {

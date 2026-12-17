@@ -50,6 +50,8 @@ pub struct Options {
 )]
 pub enum Action {
     ListDisplays,
+    /// Inspect the live system pointer without acquiring physical input.
+    Pointer,
     Screenshot,
     Coordinate(desktop::Action),
     Snapshot,
@@ -89,7 +91,9 @@ impl Stroke {
 impl Action {
     pub fn input(&self) -> Input {
         match self {
-            Self::ListDisplays | Self::Screenshot | Self::Coordinate(_) => Input::Coordinate,
+            Self::ListDisplays | Self::Pointer | Self::Screenshot | Self::Coordinate(_) => {
+                Input::Coordinate
+            }
             Self::Snapshot | Self::ListWindows | Self::Accessibility(_) => Input::Accessibility,
         }
     }
@@ -99,6 +103,7 @@ impl Action {
         let name = args.first().map(String::as_str);
         let action = match (input, name) {
             (Input::Coordinate, Some("list-displays")) if args.len() == 1 => Self::ListDisplays,
+            (Input::Coordinate, Some("pointer")) if args.len() == 1 => Self::Pointer,
             (Input::Coordinate, Some("screenshot")) => {
                 return Ok((Self::Screenshot, Some(Screenshot::try_parse_from(args)?)));
             }
@@ -263,6 +268,18 @@ fn action_value(mode: Input, args: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pointer_is_a_read_only_coordinate_query() -> Result<()> {
+        let args = ["pointer".to_owned()];
+        let (action, delivery) = Action::parse(Input::Coordinate, &args)?;
+        assert!(matches!(action, Action::Pointer));
+        assert!(delivery.is_none());
+        assert_eq!(serde_json::to_value(action)?, json!({"kind":"pointer"}));
+        assert!(Action::parse(Input::Accessibility, &args).is_err());
+        assert!(Action::parse(Input::Coordinate, &["pointer".into(), "1".into()]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn coordinate_arguments() {
         let args = |a: &str| a.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
