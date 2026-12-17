@@ -23,7 +23,7 @@ use webrtc::{
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
-    track::track_local::track_local_static_sample::TrackLocalStaticSample,
+    track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
 
 const STARTUP: Duration = Duration::from_secs(25);
@@ -85,7 +85,7 @@ async fn events(
     turn: &mut Turn<'_>,
     rx: &mut mpsc::Receiver<Vec<u8>>,
     dc: &RTCDataChannel,
-    track: &TrackLocalStaticSample,
+    track: &TrackLocalStaticRTP,
     remote: &str,
 ) -> Result<Finish> {
     timeout(STARTUP, async {
@@ -156,7 +156,7 @@ async fn events(
 async fn connect(
     turn: &mut Turn<'_>,
     pc: &RTCPeerConnection,
-    track: Arc<TrackLocalStaticSample>,
+    track: Arc<TrackLocalStaticRTP>,
 ) -> Result<Finish> {
     let tr = pc
         .add_transceiver_from_track(
@@ -260,7 +260,7 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
         .with_interceptor_registry(registry)
         .build();
     let pc = api.new_peer_connection(Default::default()).await?;
-    let track = Arc::new(TrackLocalStaticSample::new(
+    let track = Arc::new(TrackLocalStaticRTP::new(
         codec,
         "screen".into(),
         "skydive".into(),

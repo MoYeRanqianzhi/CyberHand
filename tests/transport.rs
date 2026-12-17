@@ -265,12 +265,23 @@ async fn rtc(server: &TcpListener, display: &Display) -> Result<()> {
             // Decode the first complete picture at the peer. A marker bit
             // alone cannot detect a stream bound to a different monitor.
             let mut first = Some((H264Packet::default(), Vec::new()));
+            let mut expected = None;
+            let mut gaps = 0;
             while let Ok((packet, _)) = track.read_rtp().await {
                 if let Some((parser, bytes)) = &mut first {
+                    // A dropped fragment can look like an encoder failure
+                    // to OpenH264. Track continuity without logging pixels.
+                    let header = &packet.header;
+                    if expected
+                        .is_some_and(|next| next != (header.timestamp, header.sequence_number))
+                    {
+                        gaps += 1;
+                    }
+                    expected = Some((header.timestamp, header.sequence_number.wrapping_add(1)));
                     bytes.extend_from_slice(&parser.depacketize(&packet.payload).unwrap());
                 }
                 if packet.header.marker && !packet.payload.is_empty() {
-                    let frame = first.take().map(|(_, bytes)| bytes);
+                    let frame = first.take().map(|(_, bytes)| (bytes, gaps));
                     let _ = frames.try_send((codec.clone(), packet.header.timestamp, frame));
                 }
             }
@@ -315,8 +326,19 @@ async fn rtc(server: &TcpListener, display: &Display) -> Result<()> {
         "invalid video timestamps or codec"
     );
     let [width, height] = display.size().map(|n| (n as usize).next_multiple_of(2));
+    let (picture, gaps) = picture.context("no keyframe bytes")?;
+    ensure!(
+        gaps == 0,
+        "first H.264 picture has {gaps} RTP discontinuities"
+    );
     let decoded = Decoder::new()?
-        .decode(&picture.context("no keyframe bytes")?)?
+        .decode(&picture)
+        .with_context(|| {
+            format!(
+                "decoding first {width}×{height} picture ({} bytes)",
+                picture.len()
+            )
+        })?
         .context("invalid first H.264 picture")?
         .dimensions();
     ensure!(decoded == (width, height), "wrong video size: {decoded:?}");

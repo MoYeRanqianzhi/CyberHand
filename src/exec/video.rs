@@ -19,11 +19,21 @@ use tokio::{
     time::MissedTickBehavior,
 };
 use webrtc::{
-    media::Sample, track::track_local::track_local_static_sample::TrackLocalStaticSample,
+    rtp::{
+        packetizer::{Packetizer, new_packetizer},
+        sequence::new_random_sequencer,
+    },
+    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
 };
 
 const FPS: u32 = 15;
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
+// A dense desktop keyframe can overflow a UDP receive queue in a single
+// burst. Bound the burst independently of the encoder's average bitrate.
+// Small updates go out immediately, with no timer or background sender.
+const RTP_MTU: usize = 1200;
+const BURST_PACKETS: usize = 12;
+const BURST_INTERVAL: Duration = Duration::from_micros(1500);
 
 #[cfg(test)]
 mod benchmark;
@@ -72,7 +82,7 @@ impl Video {
 
 pub(super) async fn stream(
     display: Display,
-    track: &TrackLocalStaticSample,
+    track: &TrackLocalStaticRTP,
     frames: &Cell<usize>,
 ) -> Result<super::Finish> {
     let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
@@ -93,28 +103,60 @@ pub(super) async fn stream(
         }
         Ok(())
     });
+    // One packetizer per track preserves the H.264 parameter sets and RTP
+    // sequence across frames. The negotiated binding fills in PT and SSRC.
+    let codec = track.codec();
+    let mut packetizer = new_packetizer(
+        RTP_MTU,
+        0,
+        0,
+        codec.payloader_for_codec()?,
+        Box::new(new_random_sequencer()),
+        codec.clock_rate,
+    );
     let mut clock = tokio::time::interval(PERIOD);
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last = None;
-    loop {
+    let epoch = Instant::now();
+    let mut previous = 0u32;
+    'frames: loop {
         clock.tick().await;
+        if track.all_binding_paused().await {
+            continue;
+        }
+        let timestamp =
+            (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
         let (reply, frame) = oneshot::channel();
         if request.send(reply).await.is_err() {
             break;
         }
         let Ok(data) = frame.await else { break };
-        if data.is_empty() {
+        if data.is_empty() || track.all_binding_paused().await {
             continue;
         }
-        let now = Instant::now();
-        let duration = last.replace(now).map_or(PERIOD, |t| now.duration_since(t));
-        track
-            .write_sample(&Sample {
-                data: data.into(),
-                duration,
-                ..Default::default()
-            })
-            .await?;
+        // Advance before packetizing so skips and slow reads are reflected
+        // in this picture's timestamp. The RTP clock wraps modulo 2^32.
+        packetizer.skip_samples(timestamp.wrapping_sub(previous));
+        previous = timestamp;
+        let packets = packetizer.packetize(&data.into(), 0)?;
+        if packets.is_empty() {
+            continue;
+        }
+        let mut next = tokio::time::Instant::now();
+        for burst in packets.chunks(BURST_PACKETS) {
+            if next > tokio::time::Instant::now() {
+                tokio::time::sleep_until(next).await;
+            }
+            // Charge time spent writing to the current burst. A delayed
+            // wakeup must not flush all overdue fragments back-to-back.
+            next = tokio::time::Instant::now() + BURST_INTERVAL;
+            for packet in burst {
+                // A binding can pause while a burst is waiting. The track
+                // reports zero bytes in that case, not a delivered frame.
+                if track.write_rtp(packet).await? == 0 {
+                    continue 'frames;
+                }
+            }
+        }
         frames.set(frames.get() + 1);
     }
     worker.await.context("screen encoder thread failed")??;
