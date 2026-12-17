@@ -165,7 +165,8 @@ fn main() {
     if entry.as_deref() == Some("_serve") {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            // Do not keep JPEG worker stacks resident between bursts.
+            // Retire idle accessibility connections with their blocking
+            // threads. Screenshot workers own a separate, shorter lifetime.
             .thread_keep_alive(std::time::Duration::from_secs(2))
             .max_blocking_threads(2)
             .build()

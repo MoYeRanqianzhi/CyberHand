@@ -29,7 +29,14 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 ### 从源码构建
 
-使用 Rust 1.95 或更高版本，在仓库根目录构建。源码构建需要 C、C++ 工具链，建议安装 NASM 以编译视频编码器的汇编优化。SQLite 和 OpenH264 在构建时编入 CLI。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
+在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
+
+- Windows MSVC 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将环境变量 `CMAKE` 指向配套的 `cmake.exe`。仓库为 MSVC 启用静态 C 运行库。嵌入其他项目时请核对[宿主的链接设置](crates/cyberhand-use/README.md)。
+- Linux x86-64 GNU 构建需要提供静态 `libstdc++.a` 的 C++ 工具链。在 Ubuntu 上可安装 `build-essential cmake nasm`。X11 协议和 D-Bus 客户端随程序编译。
+
+平台后端和链接选项按编译目标选择。x86-64 的视频颜色转换在运行时检测 AVX2，缺少该指令集时使用标量路径。发布构建无需指定 `target-cpu=native`。
+
+下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
 
 ```powershell
 cargo build --release --locked
