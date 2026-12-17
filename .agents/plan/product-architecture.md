@@ -8,6 +8,19 @@
 - `src/agent/mod.rs` 实现 `exec` 的委托执行循环。快速、低成本的执行模型负责具体操作，`handoff` 结束本次委托并返回结果。调用方决定接下来怎么做。
 - 外部 Agent 和未来的内置 Agent 处于同一层，都能直接操作电脑或委托执行。先确认两类调用需要共享的接口，再确定包的拆分和命名。桌面产品通过包依赖直接复用这些能力。
 
+## 通过 C 接口嵌入桌面核心
+
+后续为其他语言提供独立的 C ABI 包。它直接依赖 `cyberhand-use`，与 CLI 共用桌面实现。宿主在进程内调用，不需要安装 CLI、启动服务或引入模型、WebRTC、H.264、记忆数据库及产品外壳。CLI 继续直接链接 Rust 核心，单独分发的 C 库不会成为它的运行依赖。
+
+建议先提供动态库和配套的 C 头文件，用 C 和 Python `ctypes` 验证。需要静态嵌入时，再检查各目标的系统链接参数、运行库和导出符号冲突。以下接口细节在实现前确定。
+
+- 加载时核对 ABI 主版本。用不透明句柄复用 `Computer`，让宿主独立选择新任务、指定任务或恢复任务。库内管理异步运行时和原生资源，明确句柄的线程归属、并发、取消和销毁顺序。
+- 将桌面请求转换为 `Action` 和 `Options`，通过 `Request::new` 与 `Computer::execute` 执行。保留多屏坐标、无障碍引用、光标策略、物理输入互斥和用户接管。单独的采集接口复用 `ScreenCapture`。
+- 截图在内存里交付。JPEG 由结果句柄持有，宿主借用只读指针和长度，随结果读取尺寸、显示器和原点。连续采集的 BGRA 帧会复用存储，借用只持续到下一次采集或销毁。跨帧保留时由宿主复制。所有库分配的对象由库提供释放函数。
+- 在 ABI 边界校验参数和长度，区分成功、接管、取消和错误。保留栈展开，捕获可展开的 Rust panic，禁止异常越过 C 边界。不要暴露 Rust 内部类型的内存布局。
+
+验收时对照 `.github/scripts/embedding.py` 的独立 Rust 宿主。用仓库外的 C 和 Python 程序检查版本不匹配、重复取图不落盘、无障碍操作、跨屏定位、取消和接管后松键，以及多次创建和释放后的资源占用。核对头文件与导出符号，在空 PATH 下运行，比较直接 Rust 调用与 C 接口的首次和连续调用耗时。
+
 ## 内置 Agent
 
 默认由强模型负责理解目标、规划、选择工具和检查结果。参考 Pi 与 FreeHand 的极简工具设计，支持 MCP 和 Skill。保留 `agent` 作为内置 Agent 入口，`run` 留给脚本或预编排操作。
@@ -34,3 +47,4 @@
 - Pi（`f1b8aff`）的 `packages/agent/src/agent-loop.ts`、`packages/coding-agent/src/core/skills.ts`，关注工具循环与 Skill 加载。
 - FreeHand（`f0e2395`）的 `src/freehand/runtime/agent.py`、`src/freehand/attachments.py`、`src/freehand/mcp.py`，关注工具暴露、图片附件与 MCP。
 - Codex（`3cf6869`）的 `codex-rs/core/src/mcp_tool_exposure.rs`，关注如何向模型提供 MCP 工具。
+- agent-desktop（`a2a9967`）的 `crates/ffi/`，参考独立动态库、`include/agent_desktop.h`、`src/abi_version.rs`、`src/ffi_try.rs` 和 `src/screenshot/` 的版本校验、错误边界与缓冲区所有权。该版本构建 `cdylib` 和 `rlib`，后者供 Rust 使用。
