@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # A release must pass the same checks on the tagged commit, even if the
+  # tag points to a commit that has never been pushed to main.
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        id: rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: ci-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Lint all targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace and documentation
+        run: cargo test --workspace --locked
+      - name: Exercise the CLI on an isolated X11 desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-tk ffmpeg fonts-dejavu-core
+          cargo build --locked --bin cyberhand
+          # Keep one display alive between CLI processes. All fixtures share
+          # the physical input lease, so they must run sequentially.
+          xvfb-run -a -s "-noreset -screen 0 1280x800x24" bash -euo pipefail <<'TESTS'
+          /usr/bin/python3 tests/resident.py target/debug/cyberhand
+          /usr/bin/python3 tests/desktop.py target/debug/cyberhand
+          /usr/bin/python3 tests/desktop.py target/debug/cyberhand --daemon
+          cargo test --locked --workspace -- --ignored --test-threads=1
+          TESTS
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the locked workspace on the declared compiler
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cyberhand") | .rust_version')
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          cargo "+$version" check --workspace --all-targets --locked
