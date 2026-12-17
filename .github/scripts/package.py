@@ -8,12 +8,11 @@ import sys
 import tempfile
 
 
-def check_cli(binary):
+def check_imports(binary):
     # A successful launch on a developer machine can hide runtime libraries
     # installed by an SDK. Check the actual machine type too, since a runner
     # can execute a different architecture through OS compatibility layers.
     if sys.platform == "win32":
-        binary = binary.with_suffix(".exe")
         report = subprocess.check_output(
             ["llvm-readobj", "--file-headers", "--coff-imports", binary], text=True)
         if not re.search(r"^\s*Machine: IMAGE_FILE_MACHINE_AMD64\b", report, re.M):
@@ -35,6 +34,13 @@ def check_cli(binary):
                                 "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2"}
     if not imports or unexpected:
         raise SystemExit(f"Missing import report or unexpected runtime libraries: {sorted(unexpected)}")
+    return imports
+
+
+def check_cli(binary):
+    if sys.platform == "win32":
+        binary = binary.with_suffix(".exe")
+    imports = check_imports(binary)
 
     with tempfile.TemporaryDirectory() as tmp:
         # Copy just the executable, without the archive's documentation or
