@@ -372,6 +372,10 @@ impl Native {
     }
     pub(super) fn pointer_window(&self) -> Result<(usize, u32)> {
         let [x, y] = point()?;
+        // The point read restores the host DPI context. WindowFromPhysicalPoint
+        // can still virtualize its argument on an unaware thread, selecting
+        // a different window or missing the desktop near a scaled edge.
+        let _physical = PhysicalPixels::enter()?;
         // Track the source top level, not a child that may be replaced as
         // part of the drag. HWND is opaque and can be recycled after exit.
         let root = unsafe { GetAncestor(WindowFromPhysicalPoint(POINT { x, y }), GA_ROOT) };
@@ -427,14 +431,34 @@ impl Native {
         !monitor_at(at).is_null()
     }
     pub fn move_to(&self, [x, y]: Point) -> Result<()> {
-        // Keep the scope synchronous. At 150% scaling a virtualized write
-        // and read can otherwise agree while the pointer misses its target.
+        // A cursor warp can generate WM_MOUSEMOVE without WM_POINTERUPDATE.
+        // Use one input stream for hover, button transitions and every held
+        // sample so pointer-aware canvases see the entire path.
         let _physical = PhysicalPixels::enter()?;
-        ensure!(
-            unsafe { SetPhysicalCursorPos(x, y) } != 0,
-            "Windows rejected pointer movement"
-        );
-        Ok(())
+        // SAFETY: these metrics have no pointer arguments. Read the live
+        // virtual bounds, including monitors above or left of the primary.
+        let absolute = unsafe {
+            [
+                absolute_axis(
+                    x,
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                )?,
+                absolute_axis(
+                    y,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )?,
+            ]
+        };
+        mouse(
+            MOUSEEVENTF_MOVE
+                | MOUSEEVENTF_ABSOLUTE
+                | MOUSEEVENTF_VIRTUALDESK
+                | MOUSEEVENTF_MOVE_NOCOALESCE,
+            0,
+            absolute,
+        )
     }
     pub fn button(&self, button: Button, down: bool) -> Result<()> {
         let flag = match button {
@@ -442,13 +466,13 @@ impl Native {
             Button::Middle => MOUSEEVENTF_MIDDLEDOWN,
             Button::Right => MOUSEEVENTF_RIGHTDOWN,
         };
-        mouse(if down { flag } else { flag << 1 }, 0)
+        mouse(if down { flag } else { flag << 1 }, 0, [0, 0])
     }
     pub fn wheel(&self, horizontal: bool, delta: i32) -> Result<()> {
         if horizontal {
-            mouse(MOUSEEVENTF_HWHEEL, 120 * delta)
+            mouse(MOUSEEVENTF_HWHEEL, 120 * delta, [0, 0])
         } else {
-            mouse(MOUSEEVENTF_WHEEL, -120 * delta)
+            mouse(MOUSEEVENTF_WHEEL, -120 * delta, [0, 0])
         }
     }
     pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
@@ -505,11 +529,33 @@ fn send(events: &[INPUT]) -> Result<()> {
     );
     Ok(())
 }
-fn mouse(flags: u32, data: i32) -> Result<()> {
+
+// Windows maps absolute input u to floor(u * span / 65536). Choose the
+// middle of the integer interval for this pixel. Mapping endpoints with
+// 65535 / (span - 1) can land one pixel off and trigger a false takeover.
+fn absolute_axis(pixel: i32, origin: i32, span: i32) -> Result<i32> {
+    let offset = i64::from(pixel) - i64::from(origin);
+    ensure!(
+        (0..i64::from(span)).contains(&offset),
+        "point outside virtual desktop"
+    );
+    let boundary = |n: u64| (n << 16).div_ceil(span as u64);
+    let first = boundary(offset as u64);
+    let end = boundary(offset as u64 + 1);
+    ensure!(
+        first < end,
+        "pixel cannot be addressed by absolute mouse input"
+    );
+    Ok(((first + end - 1) / 2) as i32)
+}
+
+fn mouse(flags: u32, data: i32, [dx, dy]: Point) -> Result<()> {
     send(&[INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
+                dx,
+                dy,
                 dwFlags: flags,
                 mouseData: data as u32,
                 ..Default::default()
@@ -567,4 +613,34 @@ fn virtual_key(s: &str) -> Result<u16> {
         _ if s.as_bytes() == [96] => 0xc0,
         _ => VK_F1 + key_index(s)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_mouse_coordinates_round_trip_every_desktop_pixel() {
+        // Include odd extents, virtual origins on either side of zero and
+        // the limit where a single input unit corresponds to one pixel.
+        for (origin, span) in [
+            (0, 1),
+            (-160, 1600),
+            (-2560, 5120),
+            (11, 3841),
+            (-32767, 65535),
+            (-32768, 65536),
+        ] {
+            for offset in 0..span {
+                let unit = absolute_axis(origin + offset, origin, span).unwrap();
+                assert!((0..65536).contains(&unit));
+                assert_eq!((i64::from(unit) * i64::from(span)) >> 16, i64::from(offset));
+            }
+            assert!(absolute_axis(origin - 1, origin, span).is_err());
+            assert!(absolute_axis(origin + span, origin, span).is_err());
+        }
+        assert!(absolute_axis(0, 0, 0).is_err());
+        assert!(absolute_axis(65536, 0, 65537).is_err());
+        assert!(absolute_axis(i32::MAX, i32::MIN, i32::MAX).is_err());
+    }
 }

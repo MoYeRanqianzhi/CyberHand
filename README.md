@@ -436,6 +436,8 @@ cargo test --locked --test transport -- --ignored --nocapture
 
 请在空闲的交互式桌面上运行桌面测试。Windows 路径加 `.exe`。`tests/desktop.py` 使用 Tk 和 Pillow，会移动鼠标、发送按键并在画布上画一笔。用 `--output pad.png` 可以只保存画布区域，文件名须未使用。Windows 可加 `--secondary` 在副屏测试全桌面输入、局部截图和模型坐标。
 
+在空闲的 Windows 桌面运行 `python tests/windows_pointer.py target/release/cyberhand.exe --interactive`，可加 `--secondary` 在副屏运行。测试窗口通过 `WM_POINTER` 消息核对闭合笔画的每个拐点、拖动和点击，覆盖单次调用、后台服务和长连接，每种方式都分别开启和关闭 Agent 光标。测试还会在按住鼠标时关闭起始窗口，检查指针是否停止移动并释放按键。
+
 无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
 真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务根路径（含版本前缀），用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api chat`、`--api openai` 或 `--api anthropic` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。

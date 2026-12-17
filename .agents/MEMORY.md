@@ -1,4 +1,5 @@
 - [Verifying visible cursor targets](memory/cursor-verification.md) -- Windows hides the overlay from captures and a checkbox can own an entire row.
 - [Windows pointer coordinates](memory/windows-pointer-dpi.md) -- At 150% scaling, an unaware thread could read back the requested point while missing the physical target.
+- [Windows drawing input](memory/windows-drawing-input.md) -- A Tk canvas can receive every corner while a pointer-aware drawing app receives only the endpoints.
 - [Windows capture checks](memory/windows-capture.md) -- A queued presentation can predate a screenshot request. Account for the capture process and shared GDI mappings.
 - [Cargo in nested worktrees](memory/cargo-worktrees.md) -- Compare the resolved release flags before attributing a rebuild or link difference to a code change.
