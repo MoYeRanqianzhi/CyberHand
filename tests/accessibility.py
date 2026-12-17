@@ -82,7 +82,8 @@ if os.name == "nt":
     assert entry
 
     def field_value():
-        buf = c.create_unicode_buffer(256)
+        # Count UTF-16 code units, including surrogate pairs in long input.
+        buf = c.create_unicode_buffer(u.GetWindowTextLengthW(ptr(entry)) + 1)
         u.GetWindowTextW(ptr(entry), buf, len(buf))
         return buf.value
 
@@ -475,16 +476,20 @@ def details():
                           panel, 2, None, None)
         field = create(0, "EDIT", extended_text, 0x50810080, 12, 88, 330, 28,
                        panel, 3, None, None)
-        choices = create(0, "LISTBOX", "", 0x50810001 | (0x800 if daemon else 0), 12, 128, 330, 114,
+        choices = create(0, "LISTBOX", "", 0x50810001 | (0x800 if daemon else 0), 12, 128, 160, 114,
                          panel, 4, None, None)
-        assert password and disabled and field and choices
-        for i, name in enumerate(["First", "Second"]):
-            assert u.SendMessageW(ptr(choices), 0x180, 0, c.c_wchar_p(name)) == i
-        if daemon:
-            # In the multi-select fixture keep the first choice as well.
-            assert u.SendMessageW(ptr(choices), 0x185, 1, 0) == 0  # LB_SETSEL
+        multiple = create(0, "LISTBOX", "", 0x50810009, 190, 128, 160, 114,
+                          panel, 5, None, None)
+        assert password and disabled and field and choices and multiple
+        for control, names in [(choices, ("First", "Second")), (multiple, ("Third", "Fourth"))]:
+            for i, name in enumerate(names):
+                assert u.SendMessageW(ptr(control), 0x180, 0, c.c_wchar_p(name)) == i
+            if control == multiple or daemon:
+                # Keep the first choice for both LBS_MULTIPLESEL and LBS_EXTENDEDSEL.
+                assert u.SendMessageW(ptr(control), 0x185, 1, 0) == 0  # LB_SETSEL
 
         def selected():
+            assert all(u.SendMessageW(ptr(multiple), 0x187, i, 0) == 1 for i in range(2))
             if daemon:
                 return all(u.SendMessageW(ptr(choices), 0x187, i, 0) == 1 for i in range(2))
             return u.SendMessageW(ptr(choices), 0x188, 0, 0) == 1  # LB_GETCURSEL
@@ -572,10 +577,17 @@ def exercise_details(env):
     call(*args, "select", field["ref_id"], fail=True)
     call("--session", sid, "--no-cursor", "--window-id", pair[title]["id"],
          "read", field["ref_id"], fail=True)
-    item, = [n for n in result["data"]["nodes"] if n["role"] == "listitem" and n.get("name") == "Second"]
-    for _ in range(2):
-        call(*args, "select", item["ref_id"])
-        assert read(item)["selected"]
+    rows = {n["name"]: n for n in result["data"]["nodes"] if n["role"] == "listitem"}
+    lists = [("First", "Second", daemon)]
+    if os.name == "nt":
+        lists.append(("Third", "Fourth", True))
+    for first, second, multi in lists:
+        if multi:
+            assert read(rows[first])["selected"]
+        for _ in range(2):
+            call(*args, "select", rows[second]["ref_id"])
+            assert read(rows[second])["selected"]
+            assert read(rows[first])["selected"] == multi, (first, second)
     if panel["active"]:
         if os.name != "nt" and "XDG_CACHE_HOME" in env:
             import fcntl

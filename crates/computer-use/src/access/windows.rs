@@ -638,10 +638,11 @@ fn deliver(e: &IUIAutomationElement, hwnd: isize, action: &Action, job: &Job) ->
                 }
                 // Select replaces every existing choice in a multi-select
                 // list. Preserve those choices as AT-SPI SelectChild does.
-                let selection: IUIAutomationSelectionPattern = item
-                    .CurrentSelectionContainer()?
-                    .GetCurrentPatternAs(UIA_SelectionPatternId)?;
-                let multiple = selection.CurrentCanSelectMultiple()?.as_bool();
+                let container = item.CurrentSelectionContainer()?;
+                let selection: IUIAutomationSelectionPattern =
+                    container.GetCurrentPatternAs(UIA_SelectionPatternId)?;
+                let multiple = selection.CurrentCanSelectMultiple()?.as_bool()
+                    || multi_select_list_box(&container)?;
                 job.check()?;
                 if multiple {
                     item.AddToSelection()?;
@@ -758,4 +759,25 @@ fn deliver(e: &IUIAutomationElement, hwnd: isize, action: &Action, job: &Job) ->
         }
     }
     Ok(())
+}
+
+// The Win32 accessibility proxy can report a single-select container
+// for an extended-selection list box. Check the native style too, only
+// on that exact window class. Other controls reuse these style bits.
+fn multi_select_list_box(container: &IUIAutomationElement) -> Result<bool> {
+    // SAFETY: the query reads a live container and writes to a bounded
+    // local class buffer. A virtual container has no HWND to inspect.
+    unsafe {
+        let hwnd = container.CurrentNativeWindowHandle()?.0;
+        if hwnd.is_null() {
+            return Ok(false);
+        }
+        let mut class = [0u16; 32];
+        let size = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        ensure!(size > 0, "selection container disappeared");
+        Ok(
+            String::from_utf16_lossy(&class[..size as usize]).eq_ignore_ascii_case("ListBox")
+                && GetWindowLongW(hwnd, GWL_STYLE) & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL) != 0,
+        )
+    }
 }
