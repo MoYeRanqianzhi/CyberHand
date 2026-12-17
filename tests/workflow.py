@@ -137,6 +137,23 @@ def exercise(ui, root, pool):
             assert not step(*controls, "read", ref)["node"]["focused"]
             step(*controls, "focus", ref)
             focused()
+            if os.name == "nt":
+                # Both children belong to one top-level window. Checking
+                # only the foreground HWND would leave Shift held after
+                # the application's own focus change.
+                shift = 0x10
+                holding = pool.submit(send, *task, "press", "shift", "--duration-ms", "4000")
+                wait(lambda: holding.done() or ui.u.GetAsyncKeyState(shift) < 0, "Shift down", 3)
+                assert not holding.done()
+                assert ui.u.GetForegroundWindow() == ui.window
+                focus = ui.bind(ui.u, "SetFocus", ui.ptr, ui.ptr)
+                assert focus(ui.controls[0]) == ui.entry
+                wait(holding.done, "interrupted key hold", 2)
+                result = holding.result()
+                assert result["status"] == "error" and "focus" in result["error"], result
+                assert ui.u.GetAsyncKeyState(shift) >= 0
+                step(*controls, "focus", ref)
+                focused()
             step(*task, "press", "end")
             focused()
             step(*task, "text", suffix)
