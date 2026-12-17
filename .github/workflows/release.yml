@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # A manual run exercises the same builds and checks without publishing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Validate version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
+        with:
+          persist-credentials: false
+      - name: Match the CLI version and release tag
+        id: version
+        run: |
+          tag="v$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cyberhand") | .version')"
+          number='(0|[1-9][0-9]*)'
+          pattern="^v$number[.]$number[.]$number(-(alpha|beta|rc)[.]$number)?$"
+          if [[ ! "$tag" =~ $pattern ]]; then
+            echo "::error::Unsupported CyberHand release version"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+            echo "::error::Expected the tag $tag from Cargo.toml"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Package (${{ matrix.os }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the native CLI
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo build --release --locked --bin cyberhand
+      - name: Package and test the extracted executable
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        shell: bash
+        run: python .github/scripts/package.py "$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cyberhand-${{ runner.os }}
+          path: target/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  checksums:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cyberhand-*
+          merge-multiple: true
+      - name: Require both native archives and record their digests
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          sha256sum "cyberhand-$TAG-x86_64-pc-windows-msvc.zip" \
+                    "cyberhand-$TAG-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cyberhand-checksums
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    # Only this job can write to the repository. It never checks out or runs
+    # project code, and a manual dispatch cannot publish even on a tag.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, checks, checksums]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cyberhand-*
+          merge-multiple: true
+      - name: Publish the verified tag and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$COMMIT" ]]; then
+            echo "::error::The release tag no longer points to the tested commit"
+            exit 1
+          fi
+          flags=()
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "CyberHand $TAG" --generate-notes "${flags[@]}" \
+            "cyberhand-$TAG-x86_64-pc-windows-msvc.zip" \
+            "cyberhand-$TAG-x86_64-unknown-linux-gnu.tar.gz" SHA256SUMS
