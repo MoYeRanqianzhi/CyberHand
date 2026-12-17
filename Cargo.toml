@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/computer-use", "crates/config", "crates/model-api"]
-default-members = [".", "crates/computer-use", "crates/config", "crates/model-api"]
+members = ["crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
+default-members = [".", "crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
 resolver = "3"
 
 [package]
@@ -13,6 +13,7 @@ repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 license = "MIT"
 
 [dependencies]
+cyberhand-agent-core = { path = "crates/agent-core", version = "0.1.0" }
 cyberhand-computer-use = { path = "crates/computer-use", version = "0.1.0" }
 cyberhand-config = { path = "crates/config", version = "0.1.0" }
 cyberhand-model-api = { path = "crates/model-api", version = "0.1.0" }

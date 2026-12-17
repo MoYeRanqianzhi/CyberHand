@@ -1,0 +1,282 @@
+//! A turn-based agent loop independent of the CLI, desktop and session store.
+//! The host owns tools, observation policy and cancellation. Dropping the run
+//! future cancels inference, including a summary in progress.
+mod compact;
+
+use anyhow::{Context as _, Result, ensure};
+use compact::{Budget, Transcript};
+use cyberhand_model_api::{
+    Client, ContextOverflow, Event, Exchange, Observation, OutputLimit, Prompt, Tool, ToolCall,
+    Usage,
+};
+use std::{collections::VecDeque, sync::Arc};
+
+/// A replay-safe description of a complete turn or tool exchange. The host
+/// chooses its stable log position and strips any sensitive arguments and
+/// private results before handing the description to the summarizer.
+pub struct Record {
+    pub id: u64,
+    pub text: String,
+}
+
+/// Only the latest summary and its retained suffix participate in a new
+/// run. A caller can reconstruct these from any append-only store.
+#[derive(Default)]
+pub struct History {
+    pub goal: Option<String>,
+    pub summary: String,
+    pub records: VecDeque<Record>,
+}
+
+/// The active request stays verbatim even when a single long turn spans
+/// a checkpoint. Ephemeral local context is excluded from summary requests.
+pub struct Context {
+    pub instructions: String,
+    pub request: String,
+    pub local_context: String,
+    pub tools: Vec<Tool>,
+    pub history: History,
+}
+
+/// The current observation lives for one inference request. A retry takes
+/// a new observation, never a stale frame from before compaction.
+pub enum View {
+    None,
+    Text(String),
+    Jpeg(Arc<Vec<u8>>),
+}
+
+impl View {
+    fn observation(&self) -> Option<Observation<'_>> {
+        match self {
+            Self::None => None,
+            Self::Text(text) => Some(Observation::Text(text)),
+            Self::Jpeg(image) => Some(Observation::Jpeg(image)),
+        }
+    }
+
+    fn tokens(&self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Text(text) => estimate(text),
+            Self::Jpeg(_) => 1200,
+        }
+    }
+}
+
+/// A result stays paired with the native call that produced it. One-shot
+/// results are for tools whose actual payload is the next observation.
+pub enum Step<T> {
+    Finish(T),
+    Continue {
+        output: String,
+        record: Record,
+        one_shot: bool,
+    },
+}
+
+/// Commit the boundary and the summary together. A missing first retained
+/// ID means the entire supplied suffix was folded into this checkpoint.
+pub struct Checkpoint<'a> {
+    pub summary: &'a str,
+    pub first_kept_id: Option<u64>,
+    pub includes_current_turn: bool,
+    pub tokens_before: u64,
+    pub reason: &'static str,
+    pub usage: Usage,
+}
+
+/// A host may run on a single-threaded UI executor. No background task is
+/// spawned and no callback can execute concurrently with another one.
+#[allow(async_fn_in_trait)]
+pub trait Runtime {
+    type Output;
+
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn observe(&mut self, _available_tokens: u64) -> Result<View> {
+        Ok(View::None)
+    }
+
+    /// Only protocols that execute incremental text should consume deltas.
+    /// Once consumed, even a late overflow cannot replay this response.
+    async fn consume_delta(&mut self, _text: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Invoked only on successful provider completion. Plain text has no
+    /// inherent execution authority. A host may return it as a final answer.
+    async fn respond(
+        &mut self,
+        text: &str,
+        call: Option<&ToolCall>,
+        usage: Usage,
+    ) -> Result<Step<Self::Output>>;
+
+    /// A failed commit leaves the previous projection intact.
+    fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()>;
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub usage: Usage,
+    pub compactions: usize,
+}
+
+/// Approximate text only when the provider has not measured it yet. UTF-8
+/// bytes give non-ASCII text more weight than an English character count.
+pub fn estimate(text: &str) -> u64 {
+    (text.len() as u64).div_ceil(4)
+}
+
+/// Stream a strictly text-only response over the same authenticated route.
+/// This path never exposes a tool to the host, including on line protocols.
+pub async fn complete_text(
+    client: &Client,
+    session: &str,
+    instructions: &str,
+    user: &str,
+    max_bytes: usize,
+    usage: &mut Usage,
+) -> Result<String> {
+    let request = Prompt {
+        instructions,
+        user,
+        exchanges: &VecDeque::new(),
+        observation: None,
+        tools: &[],
+    };
+    let budget = Budget::new(client);
+    let input = estimate(instructions) + estimate(user) + 16;
+    let limit = budget
+        .output_limit(input)
+        .unwrap_or(u32::MAX)
+        .min(budget.summary_limit());
+    let mut stream = client
+        .stream_with_limit(session, &request, Some(limit))
+        .await?;
+    let mut text = String::new();
+    loop {
+        match stream.next().await? {
+            Event::Text(delta) => {
+                ensure!(
+                    text.len() + delta.len() <= max_bytes,
+                    "text-only response too long"
+                );
+                text.push_str(&delta);
+            }
+            Event::Done { call, usage: total } => {
+                usage.add(total);
+                ensure!(call.is_none(), "unexpected tool in text-only response");
+                ensure!(!text.trim().is_empty(), "empty text-only response");
+                return Ok(text);
+            }
+        }
+    }
+}
+
+/// One run owns one logical user request. Each successful turn can append
+/// exactly one complete exchange before re-entering model inference.
+pub async fn run<R: Runtime>(
+    client: &Client,
+    session: &str,
+    context: Context,
+    runtime: &mut R,
+    stats: &mut Stats,
+) -> Result<R::Output> {
+    let Context {
+        instructions,
+        request,
+        local_context,
+        tools,
+        history,
+    } = context;
+    let budget = Budget::new(client);
+    let fixed = estimate(&instructions) + estimate(&serde_json::to_string(&tools)?) + 32;
+    let mut transcript = Transcript::new(history, request, local_context, fixed);
+    let mut recovering = false;
+    loop {
+        runtime.check()?;
+        if !recovering && transcript.pressure() > budget.threshold() {
+            transcript
+                .compact(client, session, runtime, stats, &budget, false)
+                .await?;
+        }
+        runtime.check()?;
+        let available = budget.threshold().saturating_sub(transcript.estimated());
+        let view = runtime.observe(available).await?;
+        runtime.check()?;
+        let input = transcript.estimated().saturating_add(view.tokens());
+        let limit = budget.output_limit(input);
+        let prompt = Prompt {
+            instructions: &instructions,
+            user: transcript.user(),
+            exchanges: transcript.exchanges(),
+            observation: view.observation(),
+            tools: &tools,
+        };
+        let mut consumed = false;
+        let response = async {
+            let mut stream = client.stream_with_limit(session, &prompt, limit).await?;
+            let mut text = String::new();
+            loop {
+                match stream.next().await? {
+                    Event::Text(delta) => {
+                        if runtime.consume_delta(&delta).await? {
+                            consumed = true;
+                        } else {
+                            text.push_str(&delta);
+                        }
+                    }
+                    Event::Done { call, usage } => {
+                        return Ok::<_, anyhow::Error>((text, call, usage));
+                    }
+                }
+            }
+        }
+        .await;
+        drop(view);
+        let (text, mut call, usage) = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let truncated = error.downcast_ref::<OutputLimit>().is_some_and(|e| {
+                    stats.usage.add(e.0);
+                    budget.early_cutoff(client, e.0)
+                });
+                if consumed || recovering || !(error.is::<ContextOverflow>() || truncated) {
+                    return Err(error);
+                }
+                // Only the inference request is retried. The last successful
+                // tool result stays in context and is never executed again.
+                runtime.check()?;
+                if !transcript
+                    .compact(client, session, runtime, stats, &budget, true)
+                    .await?
+                {
+                    return Err(error).context("no earlier context available to compact");
+                }
+                recovering = true;
+                continue;
+            }
+        };
+        recovering = false;
+        stats.usage.add(usage);
+        runtime.check()?;
+        let step = runtime.respond(&text, call.as_ref(), usage).await?;
+        match step {
+            Step::Finish(result) => return Ok(result),
+            Step::Continue {
+                output,
+                record,
+                one_shot,
+            } => {
+                if let Some(call) = &mut call {
+                    call.text = text;
+                }
+                transcript.push(Exchange { call, output }, record, usage, one_shot);
+            }
+        }
+    }
+}

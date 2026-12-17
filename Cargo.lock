@@ -622,6 +622,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "cyberhand-agent-core",
  "cyberhand-computer-use",
  "cyberhand-config",
  "cyberhand-model-api",
@@ -640,6 +641,18 @@ dependencies = [
  "webrtc",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "cyberhand-agent-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cyberhand-config",
+ "cyberhand-model-api",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
