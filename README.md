@@ -296,13 +296,17 @@ cargo test --locked -p cyberhand-use disconnect_cancels -- --ignored
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
+请在空闲的交互式桌面上运行桌面测试。Windows 路径加 `.exe`。`tests/desktop.py` 使用 Tk 和 Pillow，会移动鼠标、发送按键并在画布上画一笔。用 `--output pad.png` 可以只保存画布区域，文件名须未使用。Windows 可加 `--secondary` 在副屏测试全桌面输入、局部截图和模型坐标。
+
+无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
 双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试会设置虚拟显示器并发送拖动事件，只在专用的 Xvfb 中执行。
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/displays.py target/release/cyberhand --xvfb
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/gestures.py target/release/cyberhand --xvfb
+CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+  cargo test --locked -p cyberhand-use --lib reject_moved_or_replaced_monitor_without_resize -- --ignored
 ```
 
 `tests/gestures.py` 在 Tk 画布中绘制三条轨迹，用控件收到的事件和截图像素检查路径，并验证接管、取消和显示器切换时能松开鼠标。可加 `--output drawing.jpg` 保存画布截图，文件名须未使用。

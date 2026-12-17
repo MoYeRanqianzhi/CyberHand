@@ -1,6 +1,8 @@
 """Exercise the real CLI against a disposable Tk window on Windows or X11.
 
-Use an idle interactive desktop or xvfb-run. Screenshots stay in the test directory.
+Use an idle interactive desktop or xvfb-run, with Tk and Pillow installed.
+On Windows, --secondary puts the entire fixture on a second monitor.
+Pass --output FILE to retain only a PNG crop of the disposable drawing pad.
 The window checks delivered events, independent of CLI exit status.
 """
 import base64
@@ -18,10 +20,15 @@ import time
 import tkinter as tk
 import traceback
 
+from PIL import Image
 from resident import service
+
+if not __debug__:
+    raise SystemExit("The focus and hit-test guards require Python assertions")
 
 binary = str(Path(sys.argv[1]).resolve())
 daemon = "--daemon" in sys.argv[2:]
+origin = (0, 0)
 if os.name == "nt":
     import ctypes.wintypes as wt
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -46,6 +53,20 @@ window = tk.Tk()
 window.title("CyberHand input test")
 window.geometry("480x300+40+40")
 window.attributes("-topmost", True)
+if "--secondary" in sys.argv:
+    assert os.name == "nt"
+    from displays import windows
+    # Independent Win32 enumeration keeps a wrong CLI origin observable.
+    # SetWindowPos also handles negative physical origins, for which a Tk
+    # geometry string would mean an offset from the opposite screen edge.
+    bounds, _, _, _ = windows()
+    origin = bounds[1][:2]
+    window.update_idletasks()
+    user = ctypes.windll.user32
+    user.GetAncestor.restype = ctypes.c_void_p
+    frame = user.GetAncestor(ctypes.c_void_p(window.winfo_id()), 2)
+    assert frame and user.SetWindowPos(ctypes.c_void_p(frame), None, origin[0]+40, origin[1]+40,
+                                       0, 0, 0x15)
 field = tk.Entry(window, font=("Arial", 14))
 field.place(x=20, y=20, width=430, height=50)
 pad = tk.Canvas(window, background="#376da0")
@@ -174,6 +195,13 @@ def exercise():
                 actual = window.winfo_pointerxy()
                 assert actual == target, ("target", target, "pointer", actual)
 
+            select = ()
+            if origin != (0, 0):
+                screens = use_computer("list-displays")["data"]["displays"]
+                selected = next(d for d in screens if tuple(d["origin"]) == origin)
+                select = ("--display", selected["id"])
+                assert origin[0] <= pad.winfo_rootx() < origin[0] + selected["width"]
+                assert origin[1] <= pad.winfo_rooty() < origin[1] + selected["height"]
             shot = use_computer("screenshot")
             assert shot["cursor"] and shot["cursor_color"] == "#000000"
             if os.name == "nt":
@@ -214,7 +242,8 @@ def exercise():
                 # A newly started background program may have no foreground
                 # permission. Only click if the OS hit test finds our field.
                 user = ctypes.windll.user32
-                under = user.WindowFromPoint(ctypes.c_int64((y << 32) | x))
+                user.WindowFromPoint.argtypes = [wt.POINT]
+                under = user.WindowFromPoint(wt.POINT(x, y))
                 owner = ctypes.c_ulong()
                 user.GetWindowThreadProcessId(under, ctypes.byref(owner))
                 class_name = ctypes.create_unicode_buffer(128)
@@ -253,6 +282,49 @@ def exercise():
             assert all(k in events for k in ("<ButtonPress-1>", "<ButtonRelease-1>",
                                                "<B1-Motion>", "<Return>")), events
             assert "<MouseWheel>" in events or "<Button-5>" in events, events
+            # Draw only from native mouse events. Pause at each corner so a
+            # window system that coalesces motion can present each vertex.
+            path = [(x + dx, y + dy) for dx, dy in
+                    [(0, 72), (71, 0), (114, 47), (174, -6), (246, 69), (299, 21), (355, 72)]]
+            received = []
+
+            def paint(event):
+                if received:
+                    a, b = received[-1]
+                    pad.create_line(a - pad.winfo_rootx(), b - pad.winfo_rooty(), event.x, event.y,
+                                    fill="#ffdf64", width=7, capstyle=tk.ROUND)
+                received.append((event.x_root, event.y_root))
+
+            keys = [(name, pad.bind(name, paint, add=True)) for name in ("<ButtonPress-1>", "<B1-Motion>")]
+            presses, releases = (events.count(k) for k in ("<ButtonPress-1>", "<ButtonRelease-1>"))
+            active()
+            assert all(window.winfo_containing(*p) == pad for p in path)
+            points = [n for p in path for _ in range(2) for n in p]
+            result = use_computer("--session", task, "stroke", "--duration-ms", 780, *points)
+            assert result["status"] == "ok", result
+            window.update_idletasks()
+            for name, key in keys:
+                pad.unbind(name, key)
+            assert_pointer(path[-1])
+            assert events.count("<ButtonPress-1>") == presses + 1
+            assert events.count("<ButtonRelease-1>") == releases + 1
+            observed = iter(received)
+            assert all(p in observed for p in path), (path, received)
+            # Independently inspect the resulting pixels in a fresh JPEG.
+            # Limit any retained artifact to the canvas, even on a real desktop.
+            active()
+            frame = use_computer("--session", task, *select, "screenshot")
+            assert tuple(frame["origin"]) == origin
+            with Image.open(frame["path"]) as image:
+                for px, py in path:
+                    p = (px - origin[0], py - origin[1])
+                    r, g, b = image.getpixel(p)
+                    assert r > 190 and g > 170 and b < 150, (p, r, g, b)
+                if "--output" in sys.argv:
+                    left, top = pad.winfo_rootx() - origin[0], pad.winfo_rooty() - origin[1]
+                    board = image.crop((left, top, left + pad.winfo_width(), top + pad.winfo_height()))
+                    with Path(sys.argv[sys.argv.index("--output") + 1]).open("xb") as f:
+                        board.save(f, format="PNG")
             # Interrupt a running action from outside the operator. A real
             # motion must release the held button without completing the drag.
             releases = events.count("<ButtonRelease-1>")
@@ -307,7 +379,8 @@ def exercise():
                 server.scenario = "resume"
                 server.counts = []
                 server.root = Path(store) / "sessions"
-                server.target = (pad.winfo_rootx() + 75, pad.winfo_rooty() + 45)
+                target = (pad.winfo_rootx() + 75, pad.winfo_rooty() + 45)
+                server.target = (target[0] - origin[0], target[1] - origin[1])
                 model = dict(model="gpt-6.1-terra", supports_skydive=False,
                              image_url=f"http://127.0.0.1:{server.server_port}/chat/completions")
                 config = dict(default="test", models={"test": model})
@@ -331,11 +404,11 @@ def exercise():
                         server.scenario = mode
                         server.counts = []
                         broken = mode == "broken"
-                        r = call("exec", "--vision", "single" if broken else mode, "inspect", fail=broken)
+                        r = call("exec", *select, "--vision", "single" if broken else mode, "inspect", fail=broken)
                         assert server.acted, ("first action delayed until end of stream", mode)
                         assert r["actions"] == (1 if broken else 2), r
                         if mode == "single":
-                            assert_pointer(server.target)
+                            assert_pointer(target)
                             assert not (server.root / (r["session"] + ".sqlite")).exists()
                         assert r["frames"] == sum(expected) and server.counts == expected, (r, server.counts)
                         if broken:

@@ -70,7 +70,8 @@ jobs:
           /usr/bin/python3 tests/resident.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY" --daemon
-          cargo test --locked --workspace -- --ignored --test-threads=1
+          cargo test --locked --workspace -- --ignored --test-threads=1 \
+            --skip reject_moved_or_replaced_monitor_without_resize
           TESTS
           # Keep the RandR layout created by the pixel fixture alive while
           # decoding a real H.264 frame from each output over loopback.
@@ -78,6 +79,12 @@ jobs:
           /usr/bin/python3 tests/displays.py "$CYBERHAND_TEST_BINARY" --xvfb
           cargo test --locked --test transport video_and_jpeg_loopback -- --ignored
           TESTS
+          # These fixtures replace RandR monitors. Each needs the server's
+          # original single output and a fresh root with no existing clients.
+          CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+            cargo test --locked -p cyberhand-use --lib reject_moved_or_replaced_monitor_without_resize -- --ignored
+          xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+            /usr/bin/python3 tests/gestures.py "$CYBERHAND_TEST_BINARY" --xvfb
           # Give GTK its own accessibility registry and window manager.
           xvfb-run -a -s "-noreset -screen 0 1281x801x24" dbus-run-session -- bash -euo pipefail <<'TESTS'
           export NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
