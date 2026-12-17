@@ -79,6 +79,10 @@ pub struct Model {
     pub jpeg_stream_url: String,
     #[serde(default, skip_serializing)]
     pub api_key_env: Option<String>,
+    // A custom destination must opt in to a key source. A stored secret
+    // indexed only by provider name belongs to the original destination.
+    #[serde(skip)]
+    pub(crate) separate_auth: bool,
     #[serde(default, skip_serializing)]
     pub session_header: Option<String>,
 }
@@ -99,6 +103,8 @@ struct Provider {
     api_key_env: Option<String>,
     session_header: Option<String>,
     models: Vec<Fields>,
+    #[serde(skip)]
+    redirected: bool,
 }
 
 fn unique<T: PartialEq>(values: &[T]) -> bool {
@@ -125,6 +131,17 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     fields.entry("output").or_insert(json!(["text"]));
     let mut model: Model = serde_json::from_value(Value::Object(fields))?;
     model.provider = provider.into();
+    // A complete image_url enables the original Chat action-line protocol.
+    // Catalog entries always use native functions, regardless of API family.
+    ensure!(
+        model.image_url.is_empty()
+            || (legacy && model.api == Api::Chat && model.base_url.is_empty()),
+        "image_url is reserved for inline Chat profiles, use base_url in models.json"
+    );
+    if legacy {
+        model.separate_auth = true;
+        model.api_key_env = model.api_key_env.filter(|key| !key.is_empty());
+    }
     ensure!(
         !model.id.trim().is_empty() && !model.kind.trim().is_empty(),
         "empty model id or type"
@@ -174,6 +191,12 @@ pub(crate) fn catalog(
     let mut providers = builtin.providers;
     for (name, user) in custom.providers {
         let p = providers.entry(name).or_default();
+        if let (Some(old), Some(new)) = (&p.base_url, &user.base_url)
+            && old.trim_end_matches('/') != new.trim_end_matches('/')
+        {
+            p.redirected = true;
+            p.api_key_env = None;
+        }
         p.api = user.api.or(p.api);
         p.base_url = user.base_url.or(p.base_url.take());
         p.api_key_env = user.api_key_env.or(p.api_key_env.take());
@@ -205,20 +228,35 @@ pub(crate) fn catalog(
             "invalid provider name"
         );
         for mut fields in p.models {
+            // Compare the model override before filling in provider defaults.
+            // A model naming its own destination can opt into an explicit
+            // key variable at that same level.
+            let own_url = fields
+                .get("base_url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| {
+                    p.base_url
+                        .as_deref()
+                        .is_none_or(|base| base.trim_end_matches('/') != url.trim_end_matches('/'))
+                });
+            let own_destination = own_url
+                || fields.contains_key("skydive_url")
+                || fields.contains_key("jpeg_stream_url");
             if let Some(api) = p.api {
                 fields.entry("api").or_insert(json!(api));
             }
             if let Some(url) = &p.base_url {
                 fields.entry("base_url").or_insert(json!(url));
             }
-            if let Some(key) = &p.api_key_env {
+            if !own_destination && let Some(key) = &p.api_key_env {
                 fields.entry("api_key_env").or_insert(json!(key));
             }
             if let Some(header) = &p.session_header {
                 fields.entry("session_header").or_insert(json!(header));
             }
-            let model = resolve(&name, fields, false)
+            let mut model = resolve(&name, fields, false)
                 .with_context(|| format!("invalid model under {name}"))?;
+            model.separate_auth = p.redirected || own_destination;
             models.insert(format!("{name}/{}", model.id), model);
         }
     }

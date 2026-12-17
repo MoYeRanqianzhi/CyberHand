@@ -146,19 +146,26 @@ impl Model {
                 return Ok(Some(key));
             }
         }
-        let mut auth: BTreeMap<String, Credential> = jsonc::read(home, "auth")?;
-        if let Some(entry) = auth.remove(&self.provider) {
-            ensure!(
-                !entry.api_key.trim().is_empty(),
-                "empty provider key in auth.json"
-            );
-            return Ok(Some(entry.api_key));
+        if !self.separate_auth {
+            let mut auth: BTreeMap<String, Credential> = jsonc::read(home, "auth")?;
+            if let Some(entry) = auth.remove(&self.provider) {
+                ensure!(
+                    !entry.api_key.trim().is_empty(),
+                    "empty provider key in auth.json"
+                );
+                return Ok(Some(entry.api_key));
+            }
         }
         ensure!(
             self.api_key_env.is_none(),
-            "missing API key for {} (set {} or use auth.json)",
+            "missing API key for {} (set {}{})",
             self.provider,
-            self.api_key_env.as_deref().unwrap_or_default()
+            self.api_key_env.as_deref().unwrap_or_default(),
+            if self.separate_auth {
+                ""
+            } else {
+                " or use auth.json"
+            }
         );
         Ok(None)
     }

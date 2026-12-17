@@ -108,6 +108,7 @@ fn malformed_models_fail_closed_but_do_not_disable_direct_control() -> Result<()
         r#"[{"id":"a","input":["text","text"]}]"#,
         r#"[{"id":"a","output":[]}]"#,
         r#"[{"id":"a","api":"unsupported"}]"#,
+        r#"[{"id":"a","image_url":"https://test.invalid/chat"}]"#,
         r#"[{"id":"a"},{"id":"a"}]"#,
     ] {
         fs::write(
@@ -117,5 +118,39 @@ fn malformed_models_fail_closed_but_do_not_disable_direct_control() -> Result<()
         assert!(Config::read(dir.path()).is_err());
         assert!(Cursor::read(dir.path())?.visible(false)?);
     }
+    Ok(())
+}
+
+#[test]
+fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    fs::write(
+        home.join("auth.json"),
+        r#"{
+        "opencode-go":{"api_key":"original-only"},
+        "lab":{"api_key":"provider-only"}
+    }"#,
+    )?;
+    fs::write(
+        home.join("models.json"),
+        r#"{"providers":{
+        "opencode-go":{"base_url":"http://127.0.0.1:9000/v1"},
+        "lab":{"base_url":"https://lab.invalid/v1","api_key_env":"CYBERHAND_TEST_MISSING_52A28",
+            "models":[{"id":"default"},{"id":"other","base_url":"https://other.invalid/v1"},
+                      {"id":"video","skydive_url":"https://video.invalid/signal"},
+                      {"id":"relay","base_url":"https://other.invalid/v1","api_key_env":"CYBERHAND_TEST_MISSING_52A29"}]}
+    }}"#,
+    )?;
+    let cfg = Config::read(home)?;
+    for name in ["opencode-go/deepseek-v4.1-flash", "lab/other", "lab/video"] {
+        assert!(cfg.models[name].api_key_env.is_none());
+        assert!(cfg.models[name].key(home)?.is_none());
+    }
+    assert_eq!(
+        cfg.models["lab/default"].key(home)?.as_deref(),
+        Some("provider-only")
+    );
+    assert!(cfg.models["lab/relay"].key(home).is_err());
     Ok(())
 }
