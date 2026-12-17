@@ -1,5 +1,5 @@
 - Project name: CyberHand
-- Core purpose: CyberHand is a Rust CLI that lets agents control Windows and Linux (X11) desktops directly or delegate tasks to a fast, low-cost model within the same session.
+- Core purpose: CyberHand is a Rust CLI that lets agents delegate desktop tasks to a fast, low-cost model and take direct control in the same session.
 
 # doing_tasks
 
