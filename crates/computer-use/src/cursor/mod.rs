@@ -204,9 +204,7 @@ impl Overlay {
         let token = Uuid::new_v4().to_string();
         // Supersede only this task's previous badge. Coordinate actions also
         // publish a fresh generation for observers waiting on a new action.
-        let mut file = private_file(&marker, false)?;
-        file.set_len(0)?;
-        file.write_all(token.as_bytes())?;
+        crate::session::publish_cursor(&marker, &token)?;
         let mut view = View {
             follow: input == Input::Coordinate,
             color,

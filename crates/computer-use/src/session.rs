@@ -96,9 +96,27 @@ pub fn private_file(path: &Path, new: bool) -> Result<File> {
     open_file(path, &mut opts)
 }
 
+// Each generation is one canonical UUID. Write directly over the previous
+// value so a concurrent badge reader does not see an empty marker between
+// a truncate and the write. Repair unexpected trailing bytes only after
+// validating the existing handle, never by truncating at open time.
+pub(crate) fn publish_cursor(path: &Path, generation: &str) -> Result<()> {
+    let (mut file, len) =
+        checked_file(path, OpenOptions::new().read(true).write(true).create(true))?;
+    file.write_all(generation.as_bytes())?;
+    if len > generation.len() as u64 {
+        file.set_len(generation.len() as u64)?;
+    }
+    Ok(())
+}
+
+fn open_file(path: &Path, opts: &mut OpenOptions) -> Result<File> {
+    checked_file(path, opts).map(|(file, _)| file)
+}
+
 // Logs, lock files and cursor generations can already exist. Opening a link
 // normally would redirect a later append or truncate to an unrelated file.
-fn open_file(path: &Path, opts: &mut OpenOptions) -> Result<File> {
+fn checked_file(path: &Path, opts: &mut OpenOptions) -> Result<(File, u64)> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::OFlags;
@@ -135,7 +153,7 @@ fn open_file(path: &Path, opts: &mut OpenOptions) -> Result<File> {
             "unexpected file reparse point"
         );
     }
-    Ok(file)
+    Ok((file, meta.len()))
 }
 
 // Keep locks separate from the JSONL streams: Windows mandatory file locking
@@ -220,7 +238,11 @@ impl Session {
             "--session and --continue are mutually exclusive"
         );
         let root = home.join("sessions");
-        fs::create_dir_all(&root)?;
+        // An explicit ID must refer to an existing task. Avoid a redundant
+        // directory creation attempt on every action in a long-lived task.
+        if explicit.is_none() {
+            fs::create_dir_all(&root)?;
+        }
         let create = !resume && explicit.is_none();
         let id = if resume {
             latest(&root, &caller, &dir)?
@@ -238,7 +260,7 @@ impl Session {
                 caller,
                 dir,
             };
-            writeln!(f, "{}", serde_json::to_string(&meta)?)?;
+            write_record(&mut f, &meta)?;
             f
         } else {
             let f = open_file(&path, OpenOptions::new().read(true).append(true))
@@ -281,7 +303,7 @@ impl Session {
             role: role.to_owned(),
             text: text.to_owned(),
         };
-        writeln!(self.log, "{}", serde_json::to_string(&entry)?)?;
+        write_record(&mut self.log, &entry)?;
         self.history.push(entry);
         Ok(())
     }
@@ -317,18 +339,56 @@ impl Session {
     }
 }
 
+// Include the newline in the same write as its JSON body. A File is
+// unbuffered and formatting the two parts separately issues two appends.
+fn write_record(file: &mut File, record: &impl Serialize) -> Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
+    Ok(())
+}
+
 pub fn coordinate_lock() -> Result<File> {
     // Use the user's cache, independent of the selectable session store.
     let dir: PathBuf = dirs::cache_dir()
         .context("missing user cache directory")?
         .join("cyberhand");
-    fs::create_dir_all(&dir)?;
-    lock(&dir.join("desktop.lock"), "coordinate input is busy")
+    let path = dir.join("desktop.lock");
+    let acquire = || lock(&path, "coordinate input is busy");
+    match acquire() {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            fs::create_dir_all(&dir)?;
+            acquire()
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_generation_replaces_the_entire_previous_value() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("task.cursor");
+        for previous in [
+            "",
+            "incomplete",
+            "an unexpected longer marker with an invalid suffix",
+        ] {
+            fs::write(&path, previous)?;
+            for _ in 0..2 {
+                let generation = Uuid::new_v4().to_string();
+                publish_cursor(&path, &generation)?;
+                assert_eq!(fs::read_to_string(&path)?, generation);
+            }
+        }
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn existing_state_cannot_redirect_writes() -> Result<()> {
