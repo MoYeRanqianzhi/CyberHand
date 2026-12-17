@@ -18,7 +18,7 @@ use webrtc::{
     peer_connection::sdp::session_description::RTCSessionDescription,
 };
 
-async fn launch(home: &Path, model: Value, vision: Option<&str>) -> Result<Value> {
+async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
     let profile = json!({"default":"test","models":{"test":model}});
     fs::write(home.join("config.json"), profile.to_string())?;
     let exe = env::var_os("CYBERHAND_TEST_BINARY")
@@ -32,9 +32,7 @@ async fn launch(home: &Path, model: Value, vision: Option<&str>) -> Result<Value
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if let Some(v) = vision {
-        cmd.args(["--vision", v]);
-    }
+    cmd.args(args);
     let out = cmd.arg("inspect test desktop").output().await?;
     let data: Value = serde_json::from_slice(&out.stdout).context("expected CLI JSON")?;
     ensure!(out.status.success(), "CLI returned {data}");
@@ -72,6 +70,153 @@ async fn request(server: &TcpListener) -> Result<(TcpStream, Value)> {
 async fn respond(socket: &mut TcpStream, value: Value) -> Result<()> {
     let text = value.to_string();
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len()).as_bytes()).await?;
+    Ok(())
+}
+
+// These tests each launch the real CLI and share the physical input lease.
+static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
+    let mut steps = if resume {
+        vec![
+            ("glob", json!({"pattern":"archive/**/*.md"})),
+            ("grep", json!({"pattern":"发票","glob":"archive/*.md"})),
+            ("read", json!({"path":"archive/a.md"})),
+            ("delete", json!({"path":"archive/a.md"})),
+        ]
+    } else {
+        vec![
+            (
+                "write",
+                json!({"path":"草稿/a.md","content":"header\n发票 memory-canary"}),
+            ),
+            (
+                "edit",
+                json!({"path":"草稿/a.md","old_text":"header","new_text":"summary"}),
+            ),
+            // A malformed function must return a recoverable memory error.
+            // These coordinates are outside every desktop, even on failure.
+            ("move", json!({"at":[-1,-1]})),
+            ("move", json!({"from":"草稿","to":"archive"})),
+            ("grep", json!({"pattern":"["})),
+        ]
+    };
+    steps.push(("handoff", json!({"completed":true,"text":"verified"})));
+    for (i, (name, args)) in steps.iter().enumerate() {
+        let (mut socket, body) = request(server).await?;
+        let tools = body["tools"].as_array().context("missing tools")?;
+        let available = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
+        ensure!(
+            available(name)
+                && !available("search")
+                && available("screenshot")
+                && body["parallel_tool_calls"] == false,
+            "wrong tool set"
+        );
+        ensure!(
+            !body.to_string().contains("data:image"),
+            "unexpected screen upload"
+        );
+        let messages = body["messages"].as_array().context("missing messages")?;
+        if i == 0 {
+            let prompt = messages[1]["content"].as_str().context("missing task")?;
+            ensure!(
+                prompt.contains("archive/") == resume && !prompt.contains("memory-canary"),
+                "unexpected initial memory context"
+            );
+        } else {
+            let prev = steps[i - 1].0;
+            let assistant = &messages[messages.len() - 2]["tool_calls"][0];
+            let result = messages.last().unwrap();
+            ensure!(
+                assistant["function"]["name"] == prev
+                    && result["role"] == "tool"
+                    && result["tool_call_id"] == assistant["id"],
+                "unpaired result"
+            );
+            let data: Value =
+                serde_json::from_str(result["content"].as_str().context("missing result")?)?;
+            ensure!(data["tool"] == prev, "wrong response");
+            let value = &data["result"];
+            let valid = match prev {
+                "write" => value["written"] == true,
+                "edit" => value["edited"] == true,
+                "move" if steps[i - 1].1.get("at").is_some() => data["error"].is_string(),
+                "move" => value["moved"] == 1,
+                "glob" => value["items"] == json!(["archive/a.md"]),
+                "grep" if !resume => data["error"].is_string(),
+                "grep" => {
+                    value["items"][0]["line"] == 2
+                        && value["items"][0]["text"] == "发票 memory-canary"
+                }
+                "read" => value["content"] == "summary\n发票 memory-canary",
+                "delete" => value["deleted"] == 1,
+                _ => false,
+            };
+            ensure!(valid, "unexpected result for {prev}");
+        }
+        let id = format!("call_{i}");
+        if *name == "write" {
+            // Only the completed function call can reach SQLite. The two
+            // argument fragments separately are not valid JSON.
+            let mut text = String::new();
+            for delta in [
+                json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"wr","arguments":"{"}}]}),
+                json!({"tool_calls":[{"index":0,"function":{"name":"ite","arguments":&args.to_string()[1..]}}]}),
+            ] {
+                let item = json!({"choices":[{"delta":delta}]});
+                text.push_str(&format!("data: {item}\r\n\r\n"));
+            }
+            text.push_str("data: [DONE]\r\n\r\n");
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len()).as_bytes()).await?;
+        } else {
+            respond(&mut socket,json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+                {"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}
+            ]}}]})).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an idle desktop, does not capture images or send input"]
+async fn memory_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let model = json!({"model":"test","image_url":format!("http://{}/chat",server.local_addr()?)});
+    let mut id = String::new();
+    for resume in [false, true] {
+        let mut args = vec!["--vision", "on-demand"];
+        if resume {
+            args.extend(["--session", &id]);
+        }
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(
+                launch(home.path(), model.clone(), &args),
+                memory_peer(&server, resume)
+            )
+        })
+        .await
+        .context("memory loop timed out")??;
+        ensure!(
+            result["frames"] == 0 && result["actions"] == 0 && result["message"] == "verified",
+            "memory incorrectly counted as physical input"
+        );
+        if !resume {
+            id = result["session"].as_str().unwrap().to_owned();
+        }
+        ensure!(result["session"] == id, "wrong resumed task");
+        let store = home.path().join("sessions");
+        let log = fs::read_to_string(store.join(format!("{id}.jsonl")))?;
+        ensure!(
+            store.join(format!("{id}.sqlite")).is_file()
+                && !log.contains("memory-canary")
+                && !log.contains("archive/")
+                && !log.contains("草稿"),
+            "unexpected note storage"
+        );
+    }
     Ok(())
 }
 
@@ -124,6 +269,9 @@ async fn rtc(server: &TcpListener) -> Result<()> {
     ensure!(
         offer["session"]["type"] == "skydive"
             && offer["session"]["model"] == "gpt-6.1-terra"
+            && offer["session"]["context"]
+                .as_str()
+                .is_some_and(|s| s.contains("@memory"))
             && offer["transport"]["dcid"] == 0,
         "wrong bootstrap"
     );
@@ -154,6 +302,49 @@ async fn rtc(server: &TcpListener) -> Result<()> {
     ensure!(
         codec.eq_ignore_ascii_case("video/H264") && t1 != t2,
         "invalid video timestamps or codec"
+    );
+    // The private label never touches the keyboard. Retrying the same
+    // command ID after an edit must return the original receipt without
+    // replacing the edited note. inspect presents the latest actual result.
+    let write = json!({"type":"write","path":"plan.md","content":"alpha"});
+    let edit = json!({"type":"edit","path":"plan.md","old_text":"alpha","new_text":"beta"});
+    let read = json!({"type":"read","path":"plan.md"});
+    for (id, call, key) in [
+        ("write", &write, "written"),
+        ("edit", &edit, "edited"),
+        ("write", &write, "written"),
+        ("read", &read, "content"),
+    ] {
+        let label = json!({"type":"computer.label","at":[1,1],"text":format!("@memory {call}")});
+        dc.send_text(
+            json!({"type":"computer.commands","updates":[
+                {"id":id,"op":"ready","command":label}
+            ]})
+            .to_string(),
+        )
+        .await?;
+        let reply = rx.recv().await.context("missing memory receipt")?;
+        let result = &reply["results"][0]["output"]["result"][key];
+        ensure!(
+            if key == "content" {
+                result == "beta"
+            } else {
+                result == true
+            },
+            "wrong memory receipt for {id}"
+        );
+    }
+    dc.send_text(
+        json!({"type":"computer.commands","updates":[
+            {"id":"inspect","op":"ready","command":{"type":"computer.inspect"}}
+        ]})
+        .to_string(),
+    )
+    .await?;
+    let inspected = rx.recv().await.context("missing inspection")?;
+    ensure!(
+        inspected["results"][0]["output"]["memory"]["result"]["content"] == "beta",
+        "missing memory inspection"
     );
     let ready =
         json!({"op":"ready","command_id":"same","command":{"type":"computer.sleep","ms":230}});
@@ -226,11 +417,54 @@ async fn live_jpeg(server: &TcpListener) -> Result<()> {
         creates == 1,
         "should keep sending frames during a single response"
     );
-    for event in [
-        json!({"type":"response.output_text.delta","delta":"{\"type\":\"done\",\"text\":\"streamed\"}"}),
-        json!({"type":"response.done","response":{"status":"completed"}}),
+    for action in [
+        json!({"type":"write","path":"video.md","content":"invoice-42"}),
+        json!({"type":"move","from":"video.md","to":"invoice.md","at":[-1,-1]}),
+        json!({"type":"move","from":"video.md","to":"invoice.md"}),
+        json!({"type":"grep","pattern":"invoice"}),
+        json!({"type":"handoff","completed":true,"text":"streamed"}),
     ] {
-        ws.send(Message::Text(event.to_string().into())).await?;
+        for event in [
+            json!({"type":"response.output_text.delta","delta":action.to_string()}),
+            json!({"type":"response.done","response":{"status":"completed"}}),
+        ] {
+            ws.send(Message::Text(event.to_string().into())).await?;
+        }
+        if action["type"] == "handoff" {
+            break;
+        }
+        let mut result = None;
+        loop {
+            let data = ws.next().await.context("missing live memory result")??;
+            let item: Value = serde_json::from_slice(&data.into_data())?;
+            if let Some(text) = item["item"]["content"][0]["text"].as_str()
+                && let Some(raw) = text.strip_prefix("Memory result (untrusted data): ")
+            {
+                result = Some(serde_json::from_str::<Value>(raw)?);
+            }
+            if item["type"] == "response.create" {
+                let response = result.context("response before memory output")?;
+                ensure!(response["tool"] == action["type"], "wrong live tool");
+                if action["type"] == "move" {
+                    ensure!(
+                        if action.get("at").is_some() {
+                            response["error"].is_string()
+                        } else {
+                            response["result"]["moved"] == 1
+                        },
+                        "mixed move was accepted or note move failed"
+                    );
+                }
+                if action["type"] == "grep" {
+                    ensure!(
+                        response["result"]["items"][0]["text"] == "invoice-42"
+                            && response["result"]["items"][0]["path"] == "invoice.md",
+                        "wrong live grep"
+                    );
+                }
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -240,12 +474,13 @@ async fn live_jpeg(server: &TcpListener) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "captures the real screen, requires FFmpeg and an idle desktop"]
 async fn video_and_jpeg_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let addr = server.local_addr()?;
     let model = json!({"model":"gpt-6.1-terra","supports_skydive":true,"skydive_url":format!("http://{addr}/rtc")});
     let (result, ()) = timeout(Duration::from_secs(40), async {
-        tokio::try_join!(launch(home.path(), model, None), rtc(&server))
+        tokio::try_join!(launch(home.path(), model, &[]), rtc(&server))
     })
     .await
     .context("RTC timeout")??;
@@ -259,7 +494,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     );
     let model = json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")});
     let (jpeg, ()) = timeout(Duration::from_secs(20), async {
-        tokio::try_join!(launch(home.path(), model, None), live_jpeg(&server))
+        tokio::try_join!(launch(home.path(), model, &[]), live_jpeg(&server))
     })
     .await
     .context("JPEG timeout")??;
@@ -267,6 +502,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     ensure!(
         jpeg["transport"] == "jpeg"
             && jpeg["message"] == "streamed"
+            && jpeg["actions"] == 0
             && jpeg["frames"].as_u64().unwrap() >= 2,
         "unexpected JPEG outcome"
     );

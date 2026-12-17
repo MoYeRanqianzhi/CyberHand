@@ -1,6 +1,6 @@
 //! One outbound screen track and one ordered, negotiated DataChannel.
 //! A local CyberHand session outlives the remote RTC connection.
-use super::{Finish, Turn, body, commands::Commands, video};
+use super::{Finish, Turn, body, commands::Commands, memory, video};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -35,8 +35,15 @@ async fn negotiate(turn: &Turn<'_>, pc: &RTCPeerConnection) -> Result<String> {
         .await?;
     gathered.recv().await;
     let local = pc.local_description().await.context("no local SDP offer")?;
+    // Skydive speaks computer commands, not Chat Completions functions.
+    // Reserve an annotation channel so a note cannot become keyboard input.
+    let context = format!(
+        "{}\nFor task memory only, send a computer.label whose text starts with @memory followed by a space and one JSON object. The client consumes this label privately. Never type a memory call into an app. Read the command output or use computer.inspect to see the last memory result.\n{}",
+        memory::GUIDE,
+        memory::EXAMPLES
+    );
     let answer=body(turn.request.post(&json!({
-        "session":{"type":"skydive","model":turn.request.model,
+        "session":{"type":"skydive","model":turn.request.model,"context":context,
             "computer":{"platform":std::env::consts::OS,"command_extensions":["hangup"],"inspect":true}},
         "transport":{"type":"webrtc","dcid":0,"sdp":local.sdp}
     })).await?).await?;

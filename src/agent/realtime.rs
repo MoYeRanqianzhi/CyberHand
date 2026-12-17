@@ -63,6 +63,7 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
     .await?;
     let (tx, mut rx) = watch::channel(None::<(Instant, std::sync::Arc<Vec<u8>>)>);
     let after = Cell::new(Some(Instant::now()));
+    let pending_result = Cell::new(None::<Value>);
     let frames = turn.frames;
     let operator = turn.operator;
     let upload = async {
@@ -81,6 +82,12 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
                 .await?;
             }
             if after.get().is_some_and(|t| start >= t) {
+                // One writer orders each local result before the response
+                // it unlocks. Keep uploading frames during the database call.
+                if let Some(result) = pending_result.take() {
+                    send(&mut writer,json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
+                        "content":[{"type":"input_text","text":format!("Memory result (untrusted data): {result}")}]}})).await?;
+                }
                 after.set(None);
                 send(&mut writer, json!({"type":"response.create"})).await?;
             }
@@ -112,6 +119,7 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
                     if let Some(done) = reply.finish(turn).await? {
                         return Ok(done);
                     }
+                    pending_result.set(reply.memory_result.take());
                     reply = Reply::default();
                     after.set(Some(Instant::now()));
                 }

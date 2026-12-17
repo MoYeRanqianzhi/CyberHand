@@ -73,11 +73,11 @@ class LocalModel(BaseHTTPRequestHandler):
         if len(self.server.counts) == 1:
             action = {"type": "screenshot"}
         elif len(self.server.counts) == 2:
-            action = {"type": "handoff", "text": "Please verify the test entry"}
+            action = {"type": "handoff", "completed": False, "text": "Please verify the test entry"}
         elif b"Please verify the test entry" in data and b"direct" in data:
-            action = {"type": "done", "text": "resumed"}
+            action = {"type": "handoff", "completed": True, "text": "resumed"}
         else:
-            action = {"type": "handoff", "text": "missing history"}
+            action = {"type": "handoff", "completed": False, "text": "missing history"}
         response = {"choices": [{"message": {"content": json.dumps(action)}}]}
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -97,7 +97,9 @@ class LocalModel(BaseHTTPRequestHandler):
 
         mode = self.server.scenario
         turn = len(self.server.counts)
-        assert ("tools" in request) == (mode == "on-demand")
+        names = {tool["function"]["name"] for tool in request["tools"]}
+        assert {"glob", "grep", "handoff"} <= names and "search" not in names
+        assert ("screenshot" in names) == (mode == "on-demand")
         if mode == "on-demand" and turn == 1:
             send({"tool_calls": [{"index": 0, "id": "capture1", "type": "function",
                                   "function": {"name": "screenshot", "arguments": "{"}}]})
@@ -117,10 +119,15 @@ class LocalModel(BaseHTTPRequestHandler):
             if mode == "broken":
                 send({"content": '{"type":"wait","ms":1}'})
                 return
-            send({"content": '{"type":"wait","ms":2}'}, "stop")
+            # A desktop move shares its name with the note operation. Verify
+            # the real pointer on the test canvas after the stream ends.
+            if mode == "single":
+                send({"content": json.dumps({"type": "move", "at": self.server.target})}, "stop")
+            else:
+                send({"content": '{"type":"wait","ms":2}'}, "stop")
         else:
             assert "Already executed" in request["messages"][1]["content"]
-            send({"content": '{"type":"done","text":"ok"}'}, "stop")
+            send({"content": '{"type":"handoff","completed":true,"text":"ok"}'}, "stop")
         self.wfile.write(b"data: [DONE]\r\n\r\n")
 
 
@@ -283,6 +290,7 @@ def exercise():
                 server.scenario = "resume"
                 server.counts = []
                 server.root = Path(store) / "sessions"
+                server.target = (pad.winfo_rootx() + 75, pad.winfo_rooty() + 45)
                 model = dict(model="gpt-6.1-terra", supports_skydive=False,
                              image_url=f"http://127.0.0.1:{server.server_port}/chat/completions")
                 config = dict(default="test", models={"test": model})
@@ -309,6 +317,9 @@ def exercise():
                         r = call("exec", "--vision", "single" if broken else mode, "inspect", fail=broken)
                         assert server.acted, ("first action delayed until end of stream", mode)
                         assert r["actions"] == (1 if broken else 2), r
+                        if mode == "single":
+                            assert window.winfo_pointerxy() == server.target
+                            assert not (server.root / (r["session"] + ".sqlite")).exists()
                         assert r["frames"] == sum(expected) and server.counts == expected, (r, server.counts)
                         if broken:
                             assert "without [DONE]" in r["error"], r

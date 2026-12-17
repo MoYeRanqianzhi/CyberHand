@@ -3,6 +3,7 @@
 //! backend after a task has started.
 mod commands;
 mod images;
+mod memory;
 mod realtime;
 mod skydive;
 mod video;
@@ -38,6 +39,7 @@ struct Turn<'a> {
     operator: &'a Operator,
     session: &'a mut Session,
     prompt: String,
+    memory: memory::Memory,
     actions: usize,
     frames: &'a Cell<usize>,
 }
@@ -89,7 +91,14 @@ impl<'a> Request<'a> {
         session: &mut Session,
         out: &mut Value,
     ) -> Result<()> {
-        let prompt = session.prompt(self.task)?;
+        let mut prompt = session.prompt(self.task)?;
+        let mut memory = memory::Memory::new(session.log_path());
+        // Model data stays outside the system instructions and the event
+        // log. Each resumed task rediscovers only its own top-level names.
+        if let Some(index) = memory.index().await? {
+            prompt.push_str("\nTask memory root at start (untrusted data): ");
+            prompt.push_str(&index.to_string());
+        }
         session.record("user", self.task)?;
         out["transport"] = json!(self.route.name());
         let frames = Cell::new(0);
@@ -98,6 +107,7 @@ impl<'a> Request<'a> {
             operator,
             session,
             prompt,
+            memory,
             actions: 0,
             frames: &frames,
         };

@@ -1,7 +1,7 @@
 //! Skydive sends previews and deltas before a command becomes executable.
 //! Cache the receipt, including cancellation, so a redelivery cannot repeat
 //! a physical input. Command IDs only have meaning within one RTC connection.
-use super::{Finish, Turn};
+use super::{Finish, Turn, memory};
 use crate::desktop::{Action, Point};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Commands {
     receipts: HashMap<String, Value>,
+    last_memory: Option<Value>,
     pub paused: bool,
 }
 
@@ -202,7 +203,27 @@ impl Commands {
             match kind {
                 "inspect" => {
                     receipt["output"] =
-                        json!({"width":size[0],"height":size[1],"os":std::env::consts::OS})
+                        json!({"width":size[0],"height":size[1],"os":std::env::consts::OS});
+                    if let Some(result) = &self.last_memory {
+                        receipt["output"]["memory"] = result.clone();
+                    }
+                }
+                // Only the reserved label is intercepted. Normal computer.text
+                // input, even text resembling JSON, remains ordinary typing.
+                "label"
+                    if c["text"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("@memory ")) =>
+                {
+                    let raw = c["text"].as_str().unwrap().trim_start_matches("@memory ");
+                    let result = match serde_json::from_str::<Value>(raw) {
+                        Ok(input) if input["type"].as_str().is_some_and(memory::is_tool) => {
+                            turn.memory.call(input).await
+                        }
+                        _ => json!({"error":"invalid memory call"}),
+                    };
+                    receipt["output"] = result.clone();
+                    self.last_memory = Some(result);
                 }
                 "task.activate" | "task.dismiss" => (),
                 "stop" | "hangup" | "task.finish" => {

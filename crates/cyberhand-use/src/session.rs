@@ -28,6 +28,7 @@ pub struct Entry {
 pub struct Session {
     pub id: String,
     pub history: Vec<Entry>,
+    log_path: PathBuf,
     log: File,
     _writer: File,
 }
@@ -263,9 +264,16 @@ impl Session {
         Ok(Self {
             id,
             history,
+            log_path: path,
             log,
             _writer: writer,
         })
+    }
+
+    /// The resolved log location keeps task-specific companion files in the
+    /// same store even when an embedded controller uses its own home path.
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
     }
 
     pub fn record(&mut self, role: &str, text: &str) -> Result<()> {

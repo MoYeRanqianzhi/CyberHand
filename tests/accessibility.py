@@ -261,20 +261,37 @@ class SemanticModel(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         request = json.loads(body)
-        assert b"image_url" not in body and "tools" not in request
+        assert b"image_url" not in body
+        names = {tool["function"]["name"] for tool in request["tools"]}
+        assert {"glob", "grep", "handoff"} <= names and "screenshot" not in names
         content = request["messages"][-1]["content"]
         tree = json.loads(content.split("(untrusted data): ", 1)[1])
         item, = [n for n in nodes(tree) if n.get("name") == labels[0] and n.get("ref_id")]
         self.server.refs.append(item["ref_id"])
         index = len(self.server.refs)
-        if index < 3:
-            action = {"type": "uncheck" if index == 1 else "check", "ref": item["ref_id"]}
+        # Interleave note calls with live controls. A new tree must follow
+        # the paired tool result, and only control changes count as input.
+        if index in (1, 3):
+            name, args = (("write", {"path": "check.md", "content": labels[0]}) if index == 1
+                          else ("grep", {"pattern": labels[0], "glob": "*.md"}))
+            message = {"tool_calls": [{"id": f"call_{index}", "type": "function",
+                                       "function": {"name": name, "arguments": json.dumps(args)}}]}
+        elif index in (2, 4):
+            receipt = request["messages"][-2]
+            assert receipt["role"] == "tool" and receipt["tool_call_id"] == f"call_{index-1}"
+            result = json.loads(receipt["content"])["result"]
+            if index == 2:
+                assert result["written"]
+            else:
+                assert result["items"][0]["text"] == labels[0]
+            action = {"type": "uncheck" if index == 2 else "check", "ref": item["ref_id"]}
+            message = {"content": json.dumps(action)}
         else:
-            action = {"type": "done", "text": "verified"}
+            message = {"content": json.dumps({"type": "handoff", "completed": True, "text": "verified"})}
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(action)}}]}).encode())
+        self.wfile.write(json.dumps({"choices": [{"message": message}]}).encode())
 
 
 def run(env, palette):
@@ -335,7 +352,7 @@ def run(env, palette):
             result = call(*args, "inspect", command="exec")
             assert result["transport"] == "accessibility" and result["status"] == "done", result
             assert result["frames"] == 0 and result["actions"] == 2, result
-            assert len(set(server.refs)) == 3, server.refs
+            assert len(set(server.refs)) == 5, server.refs
             log = (home / "sessions" / (result["session"] + ".jsonl")).read_text(encoding="utf-8")
             assert labels[0] not in log
         finally:
