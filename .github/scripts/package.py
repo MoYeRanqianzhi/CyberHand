@@ -10,10 +10,14 @@ import tempfile
 
 def check_cli(binary):
     # A successful launch on a developer machine can hide runtime libraries
-    # installed by an SDK. Inspect imports before running with an empty PATH.
+    # installed by an SDK. Check the actual machine type too, since a runner
+    # can execute a different architecture through OS compatibility layers.
     if sys.platform == "win32":
         binary = binary.with_suffix(".exe")
-        report = subprocess.check_output(["llvm-readobj", "--coff-imports", binary], text=True)
+        report = subprocess.check_output(
+            ["llvm-readobj", "--file-headers", "--coff-imports", binary], text=True)
+        if not re.search(r"^\s*Machine: IMAGE_FILE_MACHINE_AMD64\b", report, re.M):
+            raise SystemExit("Expected an x86-64 Windows executable")
         imports = {s.lower() for s in re.findall(r"^\s*Name: (\S+)", report, re.M)}
         system = {
             "kernel32.dll", "ntdll.dll", "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll",
@@ -22,8 +26,10 @@ def check_cli(binary):
         }
         unexpected = {s for s in imports - system if not s.startswith("api-ms-win-core-")}
     else:
-        report = subprocess.check_output(["readelf", "-dW", binary], text=True,
+        report = subprocess.check_output(["readelf", "-h", "-dW", binary], text=True,
                                          env=dict(os.environ, LC_ALL="C"))
+        if not re.search(r"^\s*Machine:\s+Advanced Micro Devices X86-64\s*$", report, re.M):
+            raise SystemExit("Expected an x86-64 Linux executable")
         imports = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", report))
         unexpected = imports - {"libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.so.0",
                                 "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2"}

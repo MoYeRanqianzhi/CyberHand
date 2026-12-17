@@ -10,3 +10,11 @@ rustflags = ["-C", "link-arg=-l:libstdc++.a"]
 
 [env]
 CXXSTDLIB_x86_64_unknown_linux_gnu = ""
+
+# These target-prefixed settings are read by turbojpeg-sys only when
+# compiling that target. A local SDK or a host pkg-config installation
+# must not silently turn a standalone release into a shared-library client.
+X86_64_PC_WINDOWS_MSVC_TURBOJPEG_SOURCE = { value = "vendor", force = true }
+X86_64_PC_WINDOWS_MSVC_TURBOJPEG_STATIC = { value = "1", force = true }
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_SOURCE = { value = "vendor", force = true }
+X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_STATIC = { value = "1", force = true }
