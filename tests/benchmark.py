@@ -1,17 +1,20 @@
-"""Measure end-to-end use latency and the idle service in a disposable profile.
+"""Measure desktop performance or session recovery in a disposable profile.
 
 Run on an idle desktop. Only --move changes the pointer position, so reserve
 that option for a disposable display. Windows resource counters require psutil.
 """
 import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import math
 import os
 from pathlib import Path
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 from resident import connection, environment, invoke, service
 
@@ -42,6 +45,83 @@ def resources(pid):
 
 def log(**fields):
     print(json.dumps(fields), flush=True)
+
+
+class ResumePeer(BaseHTTPRequestHandler):
+    """Stop the clock when the first prompt arrives, before any inference."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        elapsed = (time.perf_counter_ns() - self.server.started) / 1e6
+        peak = resources(self.server.pid)["peak_rss_mib"]
+        # The two journals should present the same live task. An accidental
+        # summary request or replay of archived events invalidates the sample.
+        assert b"old-operation-" not in data and b"data:image" not in data
+        assert all(data.count(tag) == 1 for tag in
+                   (b"pinned-indicator", b"fresh-indicator", b"summary-indicator"))
+        call = dict(type="function", id="test", function=dict(
+            name="handoff", arguments=json.dumps(dict(completed=True, text="ok"))))
+        answer = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}]}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(answer).encode())
+        self.server.sample = elapsed, peak
+
+
+def benchmark_resume(binary, samples):
+    """Time a new exec process against a synthetic, already compacted task."""
+    with tempfile.TemporaryDirectory(prefix="cyberhand-resume-") as home, \
+            HTTPServer(("127.0.0.1", 0), ResumePeer) as server:
+        root = Path(home)
+        (root / "sessions").mkdir()
+        env = environment(home)
+        server.timeout = 10
+        provider = dict(base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                        models=[dict(id="test", input=["text", "image"])])
+        (root / "models.json").write_text(json.dumps({"providers": {"local": provider}}))
+        (root / "config.json").write_text('{"exec":{"model":"local/test","vision":"on-demand"}}')
+        for count in (100, 100_000):
+            sid = str(uuid.uuid4())
+            path = root / "sessions" / (sid + ".jsonl")
+            # Generate the archive outside the timed region. Each subsequent
+            # run appends a short, verified handoff to this same task.
+            with path.open("wb") as file:
+                def line(record):
+                    file.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+                def event(role, text, **extra):
+                    line(dict(id=file.tell(), timestamp_ms=1100000000000, role=role, text=text, **extra))
+
+                line(dict(version=2, timestamp_ms=1000000000000, session=sid, caller="a", dir="test"))
+                event("user", "pinned-indicator")
+                for i in range(count):
+                    event("direct", f"old-operation-{i}")
+                keep = file.tell()
+                event("direct", "fresh-indicator")
+                event("compaction", "summary-indicator", details=dict(first_kept_id=keep))
+                event("done", "finished")
+            results = []
+            for i in range(samples + 1):
+                server.sample = None
+                server.started = time.perf_counter_ns()
+                with subprocess.Popen([binary, "exec", "--session", sid, "--no-cursor", "check"],
+                                      env=env, stdout=subprocess.PIPE,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                    server.pid = proc.pid
+                    server.handle_request()
+                    result = json.loads(proc.communicate(timeout=15)[0])
+                    assert result["status"] == "done" and result["actions"] == 0, result
+                    assert server.sample is not None
+                    if i:
+                        results.append(server.sample)
+            times, peaks = zip(*results)
+            log(archive_events=count, samples=samples, median_ms=round(statistics.median(times), 3),
+                p95_ms=round(sorted(times)[math.ceil(.95 * samples) - 1], 3),
+                median_peak_rss_mib=round(statistics.median(peaks), 2))
 
 
 def capture_workers(pid):
@@ -185,7 +265,11 @@ if __name__ == "__main__":
     parser.add_argument("--stress", type=int, default=200)
     parser.add_argument("--idle", type=float, default=8)
     parser.add_argument("--move", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="only benchmark exec journal recovery")
     args = parser.parse_args()
     if args.samples < 1 or args.stress < 0 or args.idle < 0:
         parser.error("expected at least one sample and non-negative stress and idle durations")
-    benchmark(str(args.binary.resolve()), args.samples, args.stress, args.idle, args.move)
+    if args.resume:
+        benchmark_resume(str(args.binary.resolve()), args.samples)
+    else:
+        benchmark(str(args.binary.resolve()), args.samples, args.stress, args.idle, args.move)

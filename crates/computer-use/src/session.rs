@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     cell::Cell,
     env,
     fs::{self, File, OpenOptions},
@@ -66,17 +67,22 @@ impl Entry {
     fn parse(line: &[u8], offset: u64) -> Result<Self> {
         let mut entry: Self = serde_json::from_slice(line)
             .with_context(|| format!("invalid task record at byte {offset}"))?;
-        // Pre-versioned records contain only role and text. Assign their
-        // real positions in memory without rewriting any previous records.
-        ensure!(
-            entry.id == 0 || entry.id == offset,
-            "invalid task record position"
-        );
+        Self::validate_position(entry.id, offset)?;
         entry.id = offset;
         Ok(entry)
     }
 
-    fn cut(&self, history: &[Entry]) -> Result<usize> {
+    fn validate_position(id: u64, offset: u64) -> Result<()> {
+        // Pre-versioned records contain only role and text. Assign their
+        // real positions in memory without rewriting any previous records.
+        ensure!(
+            id == 0 || id == offset,
+            "invalid task record position at byte {offset}"
+        );
+        Ok(())
+    }
+
+    fn cut<T>(&self, history: &[T], id: impl Fn(&T) -> u64) -> Result<usize> {
         let first = self.details["first_kept_id"]
             .as_u64()
             .context("missing compaction boundary")?;
@@ -85,8 +91,104 @@ impl Entry {
             return Ok(history.len());
         }
         history
-            .binary_search_by_key(&first, |e| e.id)
+            .binary_search_by_key(&first, id)
             .map_err(|_| anyhow::anyhow!("invalid compaction boundary"))
+    }
+}
+
+/// A long journal can have many more archived operations than live ones.
+/// Validate every line, but borrow strings from the current read buffer and
+/// drop old receipts immediately. Only the first goal, the newest summary
+/// and the byte offsets still eligible for retention survive the scan.
+#[derive(Deserialize)]
+struct IndexedEntry<'a> {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    timestamp_ms: u64,
+    #[serde(borrow)]
+    role: Cow<'a, str>,
+    #[serde(borrow)]
+    text: Cow<'a, str>,
+    // Ignoring this field would skip UTF-8 validation of strings in the
+    // archive. Decode it under the same rules as an active receipt.
+    #[serde(default)]
+    details: Value,
+}
+
+#[derive(Default)]
+struct Projection {
+    history: Vec<Entry>,
+    compaction: Option<Entry>,
+    first_goal: Option<String>,
+}
+
+impl Projection {
+    /// Small logs fit comfortably in one pass. For long ones, find the
+    /// surviving range first so a checkpoint at EOF never requires keeping
+    /// every preceding action in memory. The task lock covers both reads.
+    fn read(file: &mut File, start: u64, end: u64) -> Result<Self> {
+        const BLOCK: usize = 64 << 10;
+        let mut result = Self::default();
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = BufReader::with_capacity(BLOCK, file);
+        let mut offset = start;
+        let mut line = Vec::new();
+        if end - start > BLOCK as u64 {
+            let mut positions = Vec::<u64>::new();
+            let mut goal = None;
+            while offset < end {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line)?;
+                let event: IndexedEntry<'_> = serde_json::from_slice(&line)
+                    .with_context(|| format!("invalid task record at byte {offset}"))?;
+                Entry::validate_position(event.id, offset)?;
+                if event.role == "compaction" {
+                    let checkpoint = Entry {
+                        id: offset,
+                        timestamp_ms: event.timestamp_ms,
+                        role: event.role.into_owned(),
+                        text: event.text.into_owned(),
+                        details: event.details,
+                    };
+                    let count = checkpoint.cut(&positions, |id| *id)?;
+                    positions.drain(..count);
+                    result.compaction = Some(checkpoint);
+                } else {
+                    if goal.is_none() && event.role == "user" {
+                        goal = Some((offset, event.text.into_owned()));
+                    }
+                    positions.push(offset);
+                }
+                offset += n as u64;
+            }
+            offset = positions.first().copied().unwrap_or(end);
+            if let Some((id, text)) = goal
+                && id < offset
+            {
+                result.first_goal = Some(text);
+            }
+            result.history.reserve_exact(positions.len());
+            reader.seek(SeekFrom::Start(offset))?;
+        }
+        // A retained range can span older checkpoints. The index has
+        // already applied all of them, including those before this range.
+        let indexed = result.compaction.is_some();
+        while offset < end {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            let event = Entry::parse(&line, offset)?;
+            offset += n as u64;
+            if event.role != "compaction" {
+                result.history.push(event);
+            } else if !indexed {
+                let count = event.cut(&result.history, |e| e.id)?;
+                save_goal(&mut result.first_goal, &result.history[..count]);
+                result.history.drain(..count);
+                result.compaction = Some(event);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -318,9 +420,7 @@ impl Session {
         ensure!(valid(&id), "invalid CyberHand session ID");
         let writer = lock(&root.join(format!("{id}.lock")), "task is busy")?;
         let path = root.join(format!("{id}.jsonl"));
-        let mut history = vec![];
-        let mut compaction = None;
-        let mut first_goal = None;
+        let mut projection = Projection::default();
         let (log, end) = if create {
             let mut f = private_file(&path, true)?;
             let meta = Metadata {
@@ -353,37 +453,22 @@ impl Session {
                 History::Header => {}
                 History::FirstGoal(index) => {
                     f.seek(SeekFrom::Start(start))?;
-                    history.extend(index.first(&id, BufReader::new(&f))?);
+                    projection
+                        .history
+                        .extend(index.first(&id, BufReader::new(&f))?);
                     f.seek(SeekFrom::Start(end))?;
                 }
                 History::All => {
-                    f.seek(SeekFrom::Start(start))?;
-                    let mut reader = BufReader::new(&f);
-                    let mut offset = start;
-                    let mut line = Vec::new();
-                    while offset < end {
-                        line.clear();
-                        let n = reader.read_until(b'\n', &mut line)?;
-                        let event = Entry::parse(&line, offset)?;
-                        offset += n as u64;
-                        if event.role == "compaction" {
-                            let count = event.cut(&history)?;
-                            save_goal(&mut first_goal, &history[..count]);
-                            history.drain(..count);
-                            compaction = Some(event);
-                        } else {
-                            history.push(event);
-                        }
-                    }
+                    projection = Projection::read(&mut f, start, end)?;
                 }
             }
             (f, end)
         };
         Ok(Self {
             id,
-            history,
-            compaction,
-            first_goal,
+            history: projection.history,
+            compaction: projection.compaction,
+            first_goal: projection.first_goal,
             end,
             failed_write: false,
             log_path: path,
@@ -429,7 +514,7 @@ impl Session {
             details,
         };
         let cut = (role == "compaction")
-            .then(|| entry.cut(&self.history))
+            .then(|| entry.cut(&self.history, |e| e.id))
             .transpose()?;
         self.failed_write = true;
         self.end += write_record(&mut self.log, &entry)?;
@@ -563,7 +648,21 @@ fn prepare_append(file: &mut File, path: &Path, header: u64, len: u64) -> Result
     let mut suffix = Vec::new();
     file.seek(SeekFrom::Start(start))?;
     file.read_to_end(&mut suffix)?;
-    if suffix.is_empty() || Entry::parse(&suffix, start).is_ok() {
+    // A complete JSON object with an invalid ID or missing fields is a
+    // damaged record, not a torn write. Do not turn it into a new event.
+    let incomplete = if suffix.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<Entry>(&suffix) {
+            Ok(entry) => {
+                Entry::validate_position(entry.id, start)?;
+                false
+            }
+            Err(error) if error.is_eof() => true,
+            Err(error) => return Err(error).context("invalid final task record"),
+        }
+    };
+    if !incomplete {
         file.write_all(b"\n")?;
         return Ok(len + 1);
     }
@@ -861,6 +960,79 @@ mod tests {
         assert_eq!(task.goal(""), "原始目标");
         assert_eq!(task.history.len(), 2);
         assert_eq!(task.history[0].id, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn large_journals_validate_the_archive_and_only_materialize_the_active_range() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let open = |id| Session::open(home.path(), id, false, "a".into(), "dir".into());
+        let mut task = open(None)?;
+        let id = task.id.clone();
+        let path = task.log_path().to_owned();
+        task.record_event(
+            "user",
+            "画图\n只预览",
+            serde_json::json!({"model":"test-model"}),
+        )?;
+        let old = task.next_id();
+        for _ in 0..1024 {
+            task.record("direct", "earlier step")?;
+        }
+        let keep = task.next_id();
+        task.record("user", "keep this correction")?;
+        let checkpoint = |first| serde_json::json!({"first_kept_id":first});
+        task.record_event("compaction", "first", checkpoint(keep))?;
+        task.record("action", "kept")?;
+        task.record_event("compaction", "second", checkpoint(keep))?;
+        task.record("done", "complete")?;
+        drop(task);
+
+        let resume = || open(Some(id.clone()));
+        let mut task = resume()?;
+        assert_eq!(task.archived_goal(), Some("画图\n只预览"));
+        assert_eq!(task.compaction.as_ref().unwrap().text, "second");
+        assert_eq!(task.history.len(), 3);
+        assert_eq!(task.history[0].id, keep);
+        assert_eq!(task.history[1].text, "kept");
+        assert_eq!(task.history[2].text, "complete");
+        assert!(task.history.capacity() < 1024);
+        task.record_event("compaction", "all", checkpoint(task.next_id()))?;
+        drop(task);
+        let mut task = resume()?;
+        assert!(task.history.is_empty());
+        task.record("direct", "new")?;
+        drop(task);
+        assert_eq!(resume()?.history[0].text, "new");
+
+        let original = fs::read(&path)?;
+        let model = std::str::from_utf8(&original)?.find("test-model").unwrap();
+        for (position, invalid) in [(old as usize, b'!'), (model, 0xff)] {
+            let mut bytes = original.clone();
+            bytes[position] = invalid;
+            fs::write(&path, &bytes)?;
+            assert!(
+                resume().is_err(),
+                "corruption before a checkpoint must surface at {position}"
+            );
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_complete_but_misplaced_tail_is_never_truncated() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let open = |id| Session::open(home.path(), id, false, "a".into(), "dir".into());
+        let mut task = open(None)?;
+        let path = task.log_path().to_owned();
+        let id = task.id.clone();
+        task.log
+            .write_all(br#"{"id":1,"role":"user","text":"keep me"}"#)?;
+        drop(task);
+        let bytes = fs::read(&path)?;
+        assert!(open(Some(id)).is_err());
+        assert_eq!(fs::read(path)?, bytes);
         Ok(())
     }
 
