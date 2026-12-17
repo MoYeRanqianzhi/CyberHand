@@ -25,7 +25,10 @@ use windows_sys::Win32::{
     System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
-    UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled},
+        WindowsAndMessaging::*,
+    },
 };
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -263,28 +266,50 @@ impl Backend {
         // the same window. No title, screen point or sibling-index lookup.
         unsafe {
             let root = HWND(hwnd as _);
-            let element = if key.hwnd != 0 {
+            if key.hwnd != 0 {
                 ensure!(
                     GetAncestor(key.hwnd as _, GA_ROOT) == root.0,
                     "control left the target window"
                 );
-                self.automation
-                    .ElementFromHandleBuildCache(HWND(key.hwnd as _), &self.single)?
-            } else {
-                ensure!((1..=128).contains(&key.runtime.len()), "invalid runtime ID");
-                let id = InitVariantFromInt32Array(&key.runtime)?;
-                let condition = self
+                let element = self
                     .automation
-                    .CreatePropertyCondition(UIA_RuntimeIdPropertyId, &id)?;
-                self.automation
-                    .ElementFromHandle(root)?
-                    .FindFirstBuildCache(TreeScope_Subtree, &condition, &self.single)?
-            };
+                    .ElementFromHandleBuildCache(HWND(key.hwnd as _), &self.single)?;
+                ensure!(
+                    identity(&element)? == *key,
+                    "control identity changed. Take a new snapshot"
+                );
+                return Ok(element);
+            }
+            ensure!((1..=128).contains(&key.runtime.len()), "invalid runtime ID");
+            let id = InitVariantFromInt32Array(&key.runtime)?;
+            let condition = self
+                .automation
+                .CreatePropertyCondition(UIA_RuntimeIdPropertyId, &id)?;
+            let element = self
+                .automation
+                .ElementFromHandle(root)?
+                .FindFirstBuildCache(TreeScope_Subtree, &condition, &self.single)?;
             ensure!(
                 identity(&element)? == *key,
                 "control identity changed. Take a new snapshot"
             );
-            Ok(element)
+            // UIA nests owned popups below their owner. Reparenting into
+            // one can leave a virtual item's runtime ID unchanged. Verify
+            // its nearest native ancestor on the live tree as well.
+            let walker = self.automation.RawViewWalker()?;
+            let mut ancestor = element.clone();
+            for _ in 0..MAX_DEPTH {
+                ancestor = walker.GetParentElement(&ancestor)?;
+                let handle = ancestor.CurrentNativeWindowHandle()?;
+                if !handle.0.is_null() {
+                    ensure!(
+                        GetAncestor(handle.0, GA_ROOT) == root.0,
+                        "control left the target window"
+                    );
+                    return Ok(element);
+                }
+            }
+            bail!("control has no verified native ancestor")
         }
     }
 
@@ -347,6 +372,13 @@ impl Backend {
                 );
             }
         }
+        // A modal dialog disables its owner, but providers may still report
+        // enabled child controls. A modeless owned popup leaves it enabled.
+        // SAFETY: IsWindowEnabled also fails closed if the HWND disappeared.
+        ensure!(
+            unsafe { IsWindowEnabled(hwnd as _) } != 0,
+            "target window is disabled or blocked by a modal dialog"
+        );
         deliver(&element, hwnd, action, job)
     }
 }
@@ -449,6 +481,18 @@ fn collect_nodes(
     // SAFETY: these are cache-only getters. A provider that cannot supply
     // an identity can be observed, but never receives an actionable ref.
     unsafe {
+        // UIA includes owned dialogs in a top-level window's control view.
+        // GA_ROOT (unlike GA_ROOTOWNER) keeps each popup and its virtual
+        // descendants in the window selected by their own opaque ID.
+        if depth > 0 {
+            let handle = element.CachedNativeWindowHandle()?;
+            if !handle.0.is_null()
+                && GetAncestor(handle.0, GA_ROOT) != snapshot.index.owner.hwnd as _
+            {
+                snapshot.visited += 1;
+                return Ok(());
+            }
+        }
         let info = Info::read(element)?;
         if snapshot.accepts(info.role, info.name.as_deref(), info.focused) {
             snapshot.push(

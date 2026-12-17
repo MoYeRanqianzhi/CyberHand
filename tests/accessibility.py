@@ -491,7 +491,13 @@ def details():
 
         u.ShowWindow(ptr(panel), 4)  # Never activate the test on the user's behalf.
         focused = bind(u, "GetFocus", ptr)
-        return selected, lambda: focused() == field, lambda: u.DestroyWindow(ptr(panel))
+        def modal(enabled):
+            # A Win32 modal loop disables the owner but leaves its child
+            # styles alone. Change only the fixture's own top-level window.
+            u.EnableWindow(ptr(window), not enabled)
+            assert bool(u.IsWindowEnabled(ptr(window))) != enabled
+
+        return selected, lambda: focused() == field, modal, lambda: u.DestroyWindow(ptr(panel))
 
     panel = gtk.gtk_window_new(0)
     gtk.gtk_window_set_title(panel, dialog_title.encode())
@@ -527,9 +533,10 @@ def details():
     selected = bind(gtk, "gtk_list_box_row_is_selected", integer, ptr)
     focused = bind(gtk, "gtk_widget_has_focus", integer, ptr)
     destroy = bind(gtk, "gtk_widget_destroy", None, ptr)
+    modal = bind(gtk, "gtk_window_set_modal", None, ptr, integer)
     gtk.gtk_widget_show_all(panel)
     return (lambda: [bool(selected(row)) for row in items] == [daemon, True],
-            lambda: bool(focused(field)), lambda: destroy(panel))
+            lambda: bool(focused(field)), lambda enabled: modal(panel, enabled), lambda: destroy(panel))
 
 
 def exercise_details(env):
@@ -620,9 +627,6 @@ if __name__ == "__main__":
         assert len(samples) == 1, ("pointer deltas and foreground changes",
                                    [(x-initial[0], y-initial[1], focus != initial[2], focus == window)
                                     for x, y, focus in list(samples)[:10]])
-        selected, focused, close = details()
-        settle()
-
         def responsive(fn, *args, **kwargs):
             future = pool.submit(fn, *args, **kwargs)
             while not future.done():
@@ -630,10 +634,27 @@ if __name__ == "__main__":
                 time.sleep(.002)
             return future.result()
 
+        # Keep a verified ref across the transition. Modality must block
+        # updates to the original window, even if the old field still
+        # reports enabled. A modeless popup must not block that same ref.
+        call = caller(env)
+        owner = responsive(call, "--app", title, "--no-cursor", "find", "--role", "textfield")
+        target, = owner["data"]["nodes"]
+        original = ["--session", owner["session"], "--no-cursor"]
+        selected, focused, modal, close = details()
+        modal(True)
+        settle()
+        assert responsive(call, *original, "read", target["ref_id"])["data"]["node"]["value"] == field_text
+        responsive(call, *original, "set-value", target["ref_id"], "blocked", fail=True)
+        assert field_value() == field_text
         was_active, stale = responsive(exercise_details, env)
         pump()
         assert selected() and focused() == was_active
         assert state()[:2] == initial[:2] and field_value() == field_text
+        modal(False)
+        settle()
+        responsive(call, *original, "set-value", target["ref_id"], "modeless")
+        assert field_value() == "modeless"
         close()
         settle()
         responsive(caller(env), *stale, fail=True)

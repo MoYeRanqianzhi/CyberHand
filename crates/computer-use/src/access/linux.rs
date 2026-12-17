@@ -44,11 +44,13 @@ const EXPANDED: usize = 10;
 const FOCUSABLE: usize = 11;
 const FOCUSED: usize = 12;
 const HORIZONTAL: usize = 14;
+const MODAL: usize = 16;
 const SELECTABLE: usize = 22;
 const SELECTED: usize = 23;
 const SHOWING: usize = 25;
 const STALE: usize = 27;
 const VERTICAL: usize = 29;
+const VISIBLE: usize = 30;
 const INDETERMINATE: usize = 32;
 const CHECKABLE: usize = 41;
 const READ_ONLY: usize = 43;
@@ -434,6 +436,44 @@ impl Backend {
         Ok(info.describe(&element, true))
     }
 
+    // GTK can keep the owner and every field enabled while a modal dialog
+    // blocks user interaction. Inspect only top-level siblings in this
+    // application, after any preview. Ordinary background windows remain
+    // actionable. Two nested modal dialogs need an unambiguous active one.
+    fn check_modal(&self, owner: &Owner, job: &Job) -> Result<()> {
+        let app = &owner.app;
+        let windows = children(&self.element(app, ROOT)?)?;
+        ensure!(
+            windows.len() <= MAX_CONTROLS,
+            "too many application windows"
+        );
+        ensure!(
+            windows
+                .iter()
+                .any(|(dest, path)| dest == app && **path == owner.path),
+            "target window was detached"
+        );
+        for (dest, path) in windows {
+            if dest != *app || *path == owner.path {
+                continue;
+            }
+            job.check()?;
+            let state = states(&self.element(app, &path)?)?;
+            if has(&state, MODAL)
+                && (has(&state, SHOWING) || has(&state, VISIBLE) || has(&state, ACTIVE))
+                && !has(&state, DEFUNCT)
+                && !has(&state, STALE)
+            {
+                let current = states(&self.element(app, &owner.path)?)?;
+                ensure!(
+                    has(&current, MODAL) && has(&current, ACTIVE) && !has(&state, ACTIVE),
+                    "a modal dialog blocks the target window"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn act(
         &self,
         target: &Target,
@@ -460,6 +500,7 @@ impl Backend {
                 ensure!(has(&info.state, ENABLED), "control disabled");
             }
         }
+        self.check_modal(owner, job)?;
         job.check()?;
         match action {
             Action::Read { .. } | Action::Find(_) => unreachable!("read-only operation"),
@@ -652,8 +693,10 @@ fn ensure_idle_input() -> Result<()> {
     let pointer = conn.query_pointer(conn.setup().roots[screen].root)?;
     let keys = conn.query_keymap()?;
     let pointer = pointer.reply()?;
+    // Core buttons 1..5 occupy bits 8..12. The upper bits can encode the
+    // active XKB layout group even when no button or key is depressed.
     if !pointer.same_screen
-        || u16::from(pointer.mask) >> 8 != 0
+        || u16::from(pointer.mask) & 0x1f00 != 0
         || keys.reply()?.keys.iter().any(|k| *k != 0)
     {
         return Err(crate::desktop::Takeover.into());
