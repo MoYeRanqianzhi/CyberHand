@@ -1,2 +1,3 @@
 - [Verifying visible cursor targets](memory/cursor-verification.md) -- Windows hides the overlay from captures and a checkbox can own an entire row.
 - [Windows pointer coordinates](memory/windows-pointer-dpi.md) -- At 150% scaling, an unaware thread could read back the requested point while missing the physical target.
+- [Cargo in nested worktrees](memory/cargo-worktrees.md) -- Compare the resolved release flags before attributing a rebuild or link difference to a code change.
