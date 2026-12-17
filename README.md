@@ -16,7 +16,7 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 
 ## 构建与试用
 
-使用 Rust 1.95 或更高版本，在有桌面的当前用户会话中运行。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
+使用 Rust 1.95 或更高版本，在有桌面的当前用户会话中运行。完整 CLI 会编译随包提供的 SQLite，需要本机 C 编译工具链。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
 
 ```powershell
 cargo build --release --locked
@@ -113,7 +113,7 @@ if ($result.status -eq "handoff") {
 }
 ```
 
-主模型读图并完成需要判断的步骤后，可运行 `cyberhand exec --session <UUID> "继续核对交付日期"`。如果是用户移动鼠标触发交接，应等待用户允许继续。
+调用方读图并完成需要判断的步骤后，可运行 `cyberhand exec --session <UUID> "继续核对交付日期"`。如果是用户移动鼠标触发交接，应等待用户允许继续。
 
 常规调用向标准输出写一个 JSON 对象，包含 `session`、`input`、`cursor` 和状态。委托结果还会报告实际传输方式、动作数和帧数。先看 `status` 再决定后续操作。
 
@@ -121,7 +121,7 @@ if ($result.status -eq "handoff") {
 | --- | --- |
 | `ok` | 直接操作完成 |
 | `done` | 执行模型报告任务完成 |
-| `handoff` | 需要主模型判断、用户确认或用户已接管。退出码为 0，任务未必完成 |
+| `handoff` | 执行受阻、需要确认或用户已接管。退出码为 0，调用方根据 `message` 决定下一步 |
 | `error` | 失败，退出码非零。部分动作可能已经送达，先检查当前状态再决定是否重试 |
 
 每次调用默认创建独立的任务。跨调用操作同一任务时，优先显式传递返回的 UUID。
@@ -130,6 +130,29 @@ if ($result.status -eq "handoff") {
 - `--continue` 恢复当前调用方对话的最近任务。如果没有识别到调用方对话，则按当前目录查找。已识别对话但没有匹配记录时会报错，防止误接其他 Agent 的任务。
 - 依次检查 `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID` 和 `GEMINI_SESSION_ID`。只有调用方确实传入这些变量时才可识别。
 - 同一任务同时只允许一个写入者。恢复时保留初始目标及最近的文字事件，重新观察桌面。每个会话的 JSONL 记录保存在配置目录的 `sessions/` 中。
+
+## exec 的任务记忆
+
+执行模型可以按需在当前任务中记下跨页面信息、计划和进度。首次使用记忆工具时，CyberHand 在配置目录中打开 `sessions/<UUID>.sqlite`，与操作记录 `sessions/<UUID>.jsonl` 分开。恢复时只自动提供根目录的第一页，模型按需读取正文。新任务不会继承其他任务的笔记。`use` 不打开记忆数据库。
+
+以下工具供执行模型调用。路径指向数据库里的文本笔记，区分大小写，使用 `/` 分隔，根目录写作 `.`。目录名末尾的 `/` 可保留，例如 `read` 列出的 `orders/` 可以直接传给 `move`。工具不访问这些名字对应的本机文件。
+
+| 工具 | 参数和行为 |
+|---|---|
+| `read` | 用 `path` 读取笔记或列出一层目录。每页最多 2,048 个 Unicode 字符或 32 个目录项 |
+| `write` | 用 `path` 和 `content` 创建或覆盖笔记，自动形成父目录。每篇正文上限为 256 KiB |
+| `edit` | 在 `path` 中将唯一匹配的 `old_text` 替换为 `new_text`，按字面匹配 |
+| `glob` | 用 `pattern` 匹配路径。例如 `*.md` 只查根目录，`**/*.md` 同时查子目录 |
+| `grep` | 用 `pattern` 正则按行查正文。可用 `glob` 限定路径，返回路径、从 1 开始的行号、摘录及其字符偏移 |
+| `move` | 用 `from` 和 `to` 移动或重命名笔记或目录。目标已存在时保留原内容并报错 |
+| `delete` | 删除 `path` 指定的笔记。删除整个目录须提供 `recursive=true` |
+| `handoff` | 结束执行并在 `text` 中说明结果。`completed=true` 对应 CLI 状态 `done`，`false` 对应 `handoff`，由调用方决定下一步 |
+
+`read`、`glob` 和 `grep` 的结果带有 `next_offset`。有下一页时，使用相同参数并将该值作为 `offset` 传入。目录和检索按结果条数计，正文按字符计。比如查某批笔记里的发票，可用 `grep` 传入 `{"pattern":"发票","glob":"orders/**/*.md"}`，再把命中项的 `path` 和 `offset` 交给 `read` 查看上下文。
+
+图片和无障碍模式使用 Chat Completions 的函数调用，每轮至多调用一个函数。实时 JPEG 通过 JSON 动作行传递请求。移动笔记用 `move(from, to)`，移动鼠标用桌面动作 `{"type":"move","at":[x,y]}`。记忆操作不计入桌面动作数。
+
+Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@memory ` 前缀传递一条 JSON 记忆请求，结果通过命令回执和 `computer.inspect` 返回。键盘输入不会触发记忆调用。该约定已通过本地回环测试，接入真实服务时还需确认模型能发送标签并读取回执。
 
 ## 模型和观察方式
 
@@ -205,7 +228,7 @@ $tree.data
 
 ## 数据边界与测试
 
-`exec` 会把任务文本和所选观察发送到配置的服务。屏幕和控件树都可能含敏感信息。任务日志保留用户指令、操作摘要和模型结果，不保存截图、控件树或 `text` 与 `set-value` 的输入内容。显式指定的截图文件由调用者管理。避免在任务描述和命令行中填写密钥。
+`exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。任务日志保留用户指令、操作摘要和模型结果，不单独记录记忆工具参数或回执，也不保存截图、控件树或 `text` 与 `set-value` 的输入内容。SQLite 笔记在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
 
 ```sh
 cargo test --workspace --locked
@@ -220,7 +243,7 @@ cargo test --locked -p cyberhand-use disconnect_cancels -- --ignored
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
-Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用 FFmpeg 和本地回环对端，无需在线模型或 API 密钥。
+Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Windows 路径加 `.exe`。桌面测试使用 Tk，会移动鼠标并发送按键。无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用 FFmpeg 和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
 ## 性能实测
 
