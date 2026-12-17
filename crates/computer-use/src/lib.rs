@@ -69,6 +69,8 @@ impl Response {
 pub struct Computer {
     home: PathBuf,
     idle: RefCell<Option<Box<Desktop>>>,
+    #[cfg(target_os = "linux")]
+    observer: RefCell<desktop::linux::Observer>,
     cursor: cursor::Cache,
     goal_index: GoalIndex,
     external_badges: bool,
@@ -83,6 +85,8 @@ impl Computer {
         Ok(Self {
             home,
             idle: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            observer: RefCell::default(),
             cursor: cursor::Cache::default(),
             goal_index: GoalIndex::default(),
             external_badges: false,
@@ -127,12 +131,19 @@ impl Computer {
                     options.display.is_none(),
                     "list-displays takes no display ID"
                 );
-                info["data"] = json!({"displays": desktop::displays()?});
+                #[cfg(target_os = "linux")]
+                let outputs = self.observer.borrow_mut().displays()?;
+                #[cfg(windows)]
+                let outputs = desktop::displays()?;
+                info["data"] = json!({"displays": outputs});
                 info["status"] = json!("ok");
                 return Ok(None);
             }
             Action::Pointer => {
                 options.validate()?;
+                #[cfg(target_os = "linux")]
+                let (mut at, output) = self.observer.borrow_mut().pointer()?;
+                #[cfg(windows)]
                 let (mut at, output) = desktop::pointer()?;
                 if let Some(id) = options.display.as_deref() {
                     let selected = output

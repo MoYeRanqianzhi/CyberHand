@@ -100,6 +100,8 @@ def xvfb(warm_cursor=None):
         # Keep a parked cursor at a spot that will become the right edge of
         # the left display. RandR can split the root without resizing it.
         assert warm_cursor("--cursor-detail", "name", "move", "866", "236")["status"] == "ok"
+        assert warm_cursor("pointer")["display"] == "screen"
+        assert len(warm_cursor("list-displays")["data"]["displays"]) == 1
     # Deliberately place the primary away from (0,0). The two uncovered
     # bands on the right are inside the root and outside every monitor.
     bounds = [(900, 40, 700, 600), (0, 0, 900, 900)]
@@ -127,6 +129,12 @@ def xvfb(warm_cursor=None):
         return a.value, b.value
 
     if warm_cursor:
+        # Reuse the same observation socket after a silent layout change.
+        # The point did not move but now belongs to a narrower output.
+        found = warm_cursor("pointer")
+        assert found["data"]["at"] == [866, 236] and found["display"] == "left"
+        assert found["width"] == 900 and found["height"] == 900
+        assert {d["id"] for d in warm_cursor("list-displays")["data"]["displays"]} == {"left", "right"}
         # Two white patches make the label's side visible independently of
         # the renderer. Sample just inside the rounded black ends, away from
         # the text and the arrow. A stale layout paints on the right patch.

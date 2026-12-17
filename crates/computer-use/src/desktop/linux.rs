@@ -58,28 +58,78 @@ fn display() -> Result<(RustConnection, Window, Point)> {
 /// RandR 1.5 supplies an output's geometry and its stable name together.
 /// Older X servers expose just one addressable root surface.
 pub fn displays() -> Result<Vec<Display>> {
-    let (conn, root, size) = display()?;
-    Ok(open_monitors(&conn, root, size, false)?
-        .into_iter()
-        .map(|m| m.display)
-        .collect())
+    Observer::default().displays()
 }
 
 /// Read the pointer in root pixels and locate its monitor on the same X11
 /// connection. The query needs neither XTEST nor a keyboard mapping. A root
 /// pixel can lie in a gap between the active RandR monitors.
 pub fn pointer() -> Result<(Point, Option<Display>)> {
-    let (conn, root, size) = display()?;
-    let pending = conn.query_pointer(root)?;
-    let outputs = open_monitors(&conn, root, size, false)?;
-    let p = pending.reply()?;
+    Observer::default().pointer()
+}
+
+// An observation can arrive during a drag. Its connection must neither
+// wait for the input lease nor consume events from the input connection.
+// Retain at most one socket per controller, without an idle task or timer.
+#[derive(Default)]
+pub(crate) struct Observer(Option<Box<Screen>>);
+
+struct Screen {
+    conn: RustConnection,
+    root: Window,
+    monitors: Vec<Monitor>,
+}
+
+impl Observer {
+    // Query the pointer and the layout in the same round trip when warm.
+    // Atom names are stable for the connection, geometry is not. Discard a
+    // failed connection so a subsequent request can discover a new server.
+    fn query(&mut self, pointer: bool) -> Result<(Option<Point>, &[Monitor])> {
+        let (mut screen, initial_size) = match self.0.take() {
+            Some(screen) => (screen, None),
+            None => {
+                let (conn, root, size) = display()?;
+                (
+                    Box::new(Screen {
+                        conn,
+                        root,
+                        monitors: Vec::new(),
+                    }),
+                    Some(size),
+                )
+            }
+        };
+        let pending = pointer
+            .then(|| screen.conn.query_pointer(screen.root))
+            .transpose()?;
+        if let Some(size) = initial_size {
+            screen.monitors = open_monitors(&screen.conn, screen.root, size, false)?;
+        } else {
+            refresh_monitors(&screen.conn, screen.root, &mut screen.monitors)?;
+        }
+        let at = pending.map(|p| pointer_point(p.reply()?)).transpose()?;
+        // X11 can broadcast MappingNotify even without an event subscription.
+        // No read-only observation needs to retain keyboard mapping events.
+        while screen.conn.poll_for_event()?.is_some() {}
+        Ok((at, &self.0.insert(screen).monitors))
+    }
+
+    pub fn displays(&mut self) -> Result<Vec<Display>> {
+        let (_, monitors) = self.query(false)?;
+        Ok(monitors.iter().map(|m| m.display.clone()).collect())
+    }
+
+    pub fn pointer(&mut self) -> Result<(Point, Option<Display>)> {
+        let (at, monitors) = self.query(true)?;
+        let at = at.expect("requested pointer coordinates");
+        let output = monitors.iter().find(|m| m.display.contains(at));
+        Ok((at, output.map(|m| m.display.clone())))
+    }
+}
+
+fn pointer_point(p: QueryPointerReply) -> Result<Point> {
     ensure!(p.same_screen, "pointer is on a different X11 screen");
-    let at = [p.root_x.into(), p.root_y.into()];
-    let output = outputs
-        .into_iter()
-        .map(|m| m.display)
-        .find(|d| d.contains(at));
-    Ok((at, output))
+    Ok([p.root_x.into(), p.root_y.into()])
 }
 
 // Atom names only need resolving when the layout changes. Keep the output
