@@ -1,5 +1,7 @@
 # CyberHand
 
+[![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
+
 CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows 和 Linux X11 上调用。两种操作方式可以在同一任务中切换。
 
 | 命令 | 用途 |
@@ -14,7 +16,18 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 
 在其他 Rust 项目里可以直接嵌入 [cyberhand-use](crates/cyberhand-use/README.md)。该包独立提供操作、截图、光标、标签和会话管理，无需引入模型传输依赖。
 
-## 构建与试用
+## 安装与试用
+
+有已发布版本时，从 [GitHub Releases](https://github.com/MoYeRanqianzhi/CyberHand/releases) 下载对应的 x86-64 压缩包和同一版本的 `SHA256SUMS`。在下载目录校验文件后解压，把可执行文件所在目录加入 `PATH`，用 `cyberhand --version` 检查安装。
+
+| 平台 | 文件名后缀 | 校验方法 |
+| --- | --- | --- |
+| Windows | `x86_64-pc-windows-msvc.zip` | 用 PowerShell 运行 `Get-FileHash .\cyberhand-*.zip -Algorithm SHA256`，与清单中同名文件的摘要比对 |
+| Linux X11 | `x86_64-unknown-linux-gnu.tar.gz` | 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认下载的文件显示 `OK` |
+
+压缩包包含 CLI、说明和 MIT 许可证。FFmpeg 和无障碍适配器按需另装。Linux 预编译包在 Ubuntu 24.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
+
+### 从源码构建
 
 使用 Rust 1.95 或更高版本，在有桌面的当前用户会话中运行。完整 CLI 会编译随包提供的 SQLite，需要本机 C 编译工具链。下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
 
@@ -267,6 +280,21 @@ Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Win
 cargo build --release --locked
 python tests/benchmark.py target/release/cyberhand --samples 24 --stress 500 --idle 10
 ```
+
+## 持续集成与发布
+
+推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 和 Ubuntu 上运行 Clippy 和工作区测试，并在 Linux 上用项目声明的最低 Rust 版本检查编译。Ubuntu 另用 Xvfb 验证单次操作、常驻服务、用户接管和本地模型回环。CI 无需模型密钥。真实 Windows 桌面和无障碍适配器仍需按上面的测试说明单独验证。
+
+维护者可以在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择 `Run workflow`，或运行 `gh workflow run release.yml --ref main` 预演。预演会重新运行 CI，构建并解压试运行两端的 CLI，在该次运行的 Artifacts 中提供两个压缩包和校验清单。手动运行不会创建标签或发布版本。
+
+正式发布前，在根目录 `Cargo.toml` 更新 CLI 的 `version`，用 `cargo check --workspace` 同步 `Cargo.lock`，提交到 `main` 并确认 CI 通过。下面的命令会给当前提交打上 `0.1.0` 对应的标签并推送，触发发布。
+
+```sh
+git tag -a v0.1.0 -m "CyberHand v0.1.0"
+git push origin refs/tags/v0.1.0
+```
+
+标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应 CLI 版本 `0.2.0-rc.1`，会标记为预发布。标签版本匹配且所有检查通过后，工作流会自动生成 GitHub Release 说明并附上两个压缩包和 `SHA256SUMS`。此流程不发布到 crates.io。
 
 ## 许可
 

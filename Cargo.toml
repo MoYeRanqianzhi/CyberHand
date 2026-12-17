@@ -9,6 +9,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A session-aware computer use CLI for Windows and X11"
+repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 license = "MIT"
 
 [dependencies]

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Local desktop actions, screenshots and agent cursors on Windows and Linux X11"
+repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 license = "MIT"
 
 [dependencies]
