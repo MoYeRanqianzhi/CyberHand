@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, thread::sleep, time::Duration};
 use x11rb::{
     connection::{Connection, RequestConnection},
+    cookie::Cookie,
     protocol::{
         Event,
         randr::{self, ConnectionExt as _, NotifyMask},
@@ -166,10 +167,35 @@ impl Monitor {
     // SetMonitor can change an origin without a root resize or a RandR
     // event. One live query checks the binding even on such X servers.
     fn current(&self, conn: &RustConnection, root: Window) -> Result<bool> {
-        if self.atom.is_some() {
-            Ok(active_monitors(conn, root)?.iter().any(|m| self.matches(m)))
+        self.query(conn, root)?.matches(self)
+    }
+
+    fn query<'a>(&self, conn: &'a RustConnection, root: Window) -> Result<Layout<'a>> {
+        Ok(if self.atom.is_some() {
+            Layout::Monitors(conn.randr_get_monitors(root, true)?)
         } else {
-            Ok(self.display.size() == root_size(conn, root)?)
+            Layout::Root(conn.get_geometry(root)?)
+        })
+    }
+}
+
+// Separate request submission from reply validation. X11 processes requests
+// on one connection in order even when all three share a socket flush.
+enum Layout<'a> {
+    Monitors(Cookie<'a, RustConnection, randr::GetMonitorsReply>),
+    Root(Cookie<'a, RustConnection, GetGeometryReply>),
+}
+
+impl Layout<'_> {
+    fn matches(self, selected: &Monitor) -> Result<bool> {
+        match self {
+            Self::Monitors(query) => Ok(primary_first(query.reply()?.monitors)?
+                .iter()
+                .any(|m| selected.matches(m))),
+            Self::Root(query) => {
+                let root = query.reply()?;
+                Ok(selected.display.size() == [i32::from(root.width), i32::from(root.height)])
+            }
         }
     }
 }
@@ -180,7 +206,10 @@ fn root_size(conn: &RustConnection, root: Window) -> Result<Point> {
 }
 
 fn active_monitors(conn: &RustConnection, root: Window) -> Result<Vec<randr::MonitorInfo>> {
-    let mut outputs = conn.randr_get_monitors(root, true)?.reply()?.monitors;
+    primary_first(conn.randr_get_monitors(root, true)?.reply()?.monitors)
+}
+
+fn primary_first(mut outputs: Vec<randr::MonitorInfo>) -> Result<Vec<randr::MonitorInfo>> {
     ensure!(!outputs.is_empty(), "X11 has no active monitors");
     // A layout can omit a primary. Apply the same fallback on discovery,
     // input and capture, including when the root origin lies in a gap.
@@ -284,28 +313,38 @@ pub(crate) fn refresh_monitors(
     Ok(true)
 }
 
-fn read_image(
+fn request_image(
     conn: &RustConnection,
     root: Window,
     [x, y]: Point,
     [w, h]: Point,
-) -> Result<Vec<u8>> {
-    let frame = conn
-        .get_image(
-            ImageFormat::Z_PIXMAP,
-            root,
-            x.try_into()?,
-            y.try_into()?,
-            w as u16,
-            h as u16,
-            u32::MAX,
-        )?
-        .reply()?;
+) -> Result<Cookie<'_, RustConnection, GetImageReply>> {
+    Ok(conn.get_image(
+        ImageFormat::Z_PIXMAP,
+        root,
+        x.try_into()?,
+        y.try_into()?,
+        w as u16,
+        h as u16,
+        u32::MAX,
+    )?)
+}
+
+// A GetImage reply is a fixed 32-byte X11 header followed by the ZPixmap.
+// The generated GetImageReply parser copies the entire payload into a
+// second Vec. Keep the connection's complete, checked packet instead.
+const IMAGE_HEADER: usize = 32;
+
+fn image_packet(bytes: &[u8], [w, h]: Point) -> Result<&[u8]> {
+    let pixels = w as usize * h as usize;
     ensure!(
-        frame.data.len() == w as usize * h as usize * 4,
+        bytes.len() >= IMAGE_HEADER
+            && bytes[0] == 1
+            && u32::from_ne_bytes(bytes[4..8].try_into().unwrap()) as usize == pixels
+            && pixels.checked_mul(4) == Some(bytes.len() - IMAGE_HEADER),
         "unexpected X11 pixel format"
     );
-    Ok(frame.data)
+    Ok(&bytes[IMAGE_HEADER..])
 }
 
 // A private, anonymous segment shared only with the X server. No globally
@@ -423,50 +462,54 @@ impl ScreenCapture {
         self.region.size
     }
 
-    fn check_layout(&self) -> Result<()> {
-        ensure!(
-            self.selected.current(&self.conn, self.root)?,
-            "display changed during capture"
-        );
-        Ok(())
-    }
-
     /// The slice is valid until the next frame. Check the selected output
     /// on both sides of the read before handing its pixels to the encoder.
     pub fn frame(&mut self) -> Result<&[u8]> {
         // MappingNotify is broadcast even to a read-only connection. A
         // long-lived video stream must not accumulate keyboard map events.
         while self.conn.poll_for_event()?.is_some() {}
-        self.check_layout()?;
+        let before = self.selected.query(&self.conn, self.root)?;
+        // Enqueue the second snapshot immediately after the image request.
+        // Consume both replies before exposing any pixels, including when a
+        // logical monitor moves without changing the root's dimensions.
+        let validate = || -> Result<()> {
+            let after = self.selected.query(&self.conn, self.root)?;
+            ensure!(
+                before.matches(&self.selected)? && after.matches(&self.selected)?,
+                "display changed during capture"
+            );
+            Ok(())
+        };
         let origin = self.region.at;
         if let Some(frame) = &self.shared {
             let [w, h] = self.region.size;
-            let image = self
-                .conn
-                .shm_get_image(
-                    self.root,
-                    origin[0].try_into()?,
-                    origin[1].try_into()?,
-                    w as u16,
-                    h as u16,
-                    u32::MAX,
-                    ImageFormat::Z_PIXMAP.into(),
-                    frame.id,
-                    0,
-                )?
-                .reply()?;
+            let image = self.conn.shm_get_image(
+                self.root,
+                origin[0].try_into()?,
+                origin[1].try_into()?,
+                w as u16,
+                h as u16,
+                u32::MAX,
+                ImageFormat::Z_PIXMAP.into(),
+                frame.id,
+                0,
+            )?;
+            validate()?;
+            let image = image.reply()?;
             ensure!(
                 image.size as usize == frame.len,
                 "unexpected shared pixel format"
             );
-            self.check_layout()?;
             // SAFETY: the reply completes the server write. The next
             // request requires an exclusive borrow of this same stream.
             Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), frame.len) })
         } else {
-            self.owned = read_image(&self.conn, self.root, origin, self.region.size)?;
-            self.check_layout()?;
-            Ok(&self.owned)
+            // Release the previous packet before reading another full frame.
+            self.owned = Vec::new();
+            let image = request_image(&self.conn, self.root, origin, self.region.size)?;
+            validate()?;
+            self.owned = image.raw_reply()?;
+            image_packet(&self.owned, self.region.size)
         }
     }
 }
@@ -545,8 +588,13 @@ impl Native {
         })
     }
     pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
-        let data = read_image(&self.conn, self.root, display.origin, display.size())?;
+        let mut data =
+            request_image(&self.conn, self.root, display.origin, display.size())?.raw_reply()?;
+        image_packet(&data, display.size())?;
         self.verify(display)?;
+        // An owned frame must start at offset zero. Shift over the header
+        // in place instead of allocating another desktop-sized buffer.
+        data.drain(..IMAGE_HEADER);
         Ok(data)
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
@@ -681,6 +729,28 @@ impl Native {
 mod tests {
     use super::*;
     use crate::desktop::Desktop;
+
+    #[test]
+    fn borrowed_image_matches_the_protocol_and_rejects_bad_lengths() -> Result<()> {
+        use x11rb::x11_utils::Serialize;
+        let reply = GetImageReply {
+            depth: 24,
+            sequence: 42,
+            visual: 17,
+            data: (0..60).collect(),
+        };
+        let mut packet = reply.serialize();
+        assert_eq!(image_packet(&packet, [5, 3])?, reply.data);
+        assert!(image_packet(&packet, [3, 4]).is_err());
+        assert!(image_packet(&packet[..31], [5, 3]).is_err());
+        assert!(image_packet(&packet[..packet.len() - 1], [5, 3]).is_err());
+        packet[0] = 0;
+        assert!(image_packet(&packet, [5, 3]).is_err());
+        packet[0] = 1;
+        packet[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(image_packet(&packet, [5, 3]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn monitor_binding_includes_physical_outputs_and_primary() {
