@@ -110,7 +110,7 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 从 `info["data"]["windows"]` 中取得窗口 `id`，通过 `Options.window_id` 指定快照目标。操作控件时将快照的任务 ID 传入 `Options.session`，使用 `info["data"]["nodes"]` 中的完整 `ref_id`。每个任务仅保留最新快照的引用。控件不可用或身份改变时重新观察，避免重复提交已经生效的动作。
 
-在 `Options.input` 设置 `config::Input::Accessibility`。按角色、名称子串或焦点过滤时，将 `access::Action::Find(access::Query { role: Some("textfield".into()), ..Default::default() })` 包在 `Action::Accessibility` 中。它会生成一批新引用。要核验一次修改，传入 `access::Action::Read { r#ref: id }`，从 `info["data"]["node"]` 读取最新属性，其他引用仍然可用。
+`Request::new` 根据动作自动设置 `Options.input`。按角色、名称子串或焦点过滤时，将 `access::Action::Find(access::Query { role: Some("textfield".into()), ..Default::default() })` 包在 `Action::Accessibility` 中。它会生成一批新引用。要核验一次修改，传入 `access::Action::Read { r#ref: id }`，从 `info["data"]["node"]` 读取最新属性，其他引用仍然可用。
 
 使用 `access::Action::Focus { r#ref: id }` 在前台窗口内聚焦控件。它和坐标操作共享输入锁，等待中的原生调用结束前不会提前释放锁。用 `access::Action::Select { r#ref: id }` 选择列表项，多选列表会保留已有选项。两种操作都要核验应用报告的最终状态。
 
@@ -126,6 +126,16 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 ```sh
 cargo test --release -p cyberhand-computer-use --test capture compare_jpeg_codecs -- --ignored --nocapture --test-threads=1
+```
+
+连续向同一个 `Computer` 请求相同显示器、相同区域的截图时，采集线程可以复用原生画面缓冲区、JPEG 编码器和编码输出缓冲区。空闲 500 毫秒后线程退出。每个进程最多有两个这样的线程，包括请求取消后仍在完成编码的线程。返回的压缩数据由 Rust 独立持有，编码器可以立即处理下一帧。
+
+用下列命令分别测量编码器复用、原生采集和进程内截图。后两项需要交互式桌面。编码器测试对同一输入交错测量两条路径，并逐帧核对 JPEG 字节。
+
+```sh
+cargo test --release -p cyberhand-computer-use --lib measure_jpeg_reuse -- --ignored --nocapture --test-threads=1
+cargo test --release -p cyberhand-computer-use --test capture measure_capture_stages -- --ignored --nocapture --test-threads=1
+cargo test --release -p cyberhand-computer-use --test capture measure_screenshots -- --ignored --nocapture --test-threads=1
 ```
 
 ## 跨进程调用
@@ -168,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 使用绝对路径指定本地状态目录。目录中的 `config.json` 可配置 `cursor.name`、`cursor.detail`、`cursor.enabled` 和 `cursor.required`。颜色、任务、光标标记都在该目录下。物理输入锁由同一用户的进程共享。控制器不持有空闲任务的锁，不在空闲时捕获屏幕。
 
-`Request::new` 在调用进程中解析会话选择、外部 Agent 对话 ID 和工作目录。默认创建新任务。设置 `Options.session` 可指定任务 UUID，设置 `Options.resume` 可按对话或目录恢复。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针固定为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
+`Request::new` 在调用进程中解析会话选择。默认创建新任务，设置 `Options.resume` 可按外部 Agent 对话或工作目录恢复。显式指定 `Options.session` 的任务、指针查询和显示器枚举会跳过工作目录解析。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针固定为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
 
 Windows 命名管道和 Linux 抽象 Unix 套接字只服务本机同用户进程。拥有相同用户权限的其他程序也可能调用服务。只在受信任的桌面运行服务，保护好状态目录。IPC 不传递模型设置、程序路径或图片保存路径。截图以二进制 JPEG 返回，由接收方决定是否落盘。
 
