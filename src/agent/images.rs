@@ -51,10 +51,12 @@ Actions: {{"type":"click","ref":"@s…:e1"}}, {{"type":"set-value","ref":"@s…:
     Ok(format!(
         r#"{instructions}
 {observation} Use physical pixels from the top left of the {w}x{h} image. Keep pointer
-actions inside this image. Move onto a visible target before scrolling. Verify
+actions inside this image. Scroll at a visible target. Verify
 keyboard focus before typing. Actions:
 {{"type":"move","at":[x,y]}} {{"type":"click","at":[x,y],"button":"left"}} {{"type":"double","at":[x,y]}}
-{{"type":"drag","at":[x,y],"to":[x,y]}} {{"type":"scroll","dx":0,"dy":1}} (steps, positive down or right)
+{{"type":"drag","at":[x,y],"to":[x,y]}} {{"type":"scroll","dx":0,"dy":1,"at":[x,y]}} (steps, positive down or right)
+{{"type":"stroke","points":[[x1,y1],[x2,y2],[x3,y3]],"duration_ms":300}} (one continuous drag through 2–2048 points, 4 ms minimum per segment, 60000 ms maximum total)
+For click, double, drag and stroke, button is left by default and may also be middle or right.
 {{"type":"press","key":"ctrl+l"}} {{"type":"text","text":"..."}} {{"type":"wait","ms":200}}"#
     ))
 }

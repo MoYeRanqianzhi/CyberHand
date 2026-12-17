@@ -43,6 +43,7 @@ Keyboard actions go to the focused application."#)]
   cyberhand use --display DISPLAY5 --continue click 500 300
   cyberhand use --continue click 500 300
   cyberhand use --continue press ctrl+s
+  cyberhand use stroke --duration-ms 600 100 100 250 100 250 250 100 100
 
 Local service (optional)
   cyberhand use daemon start|status|stop
@@ -59,8 +60,12 @@ Coordinate actions (physical pixels, positive scroll right/down)
       Returns display ID, desktop origin, width and height.
       Default: unique temporary JPEG with an absolute path.
       FILE must be new. --base64 returns jpeg_base64 without writing a file.
-  move X Y   click X Y [left|middle|right]   double X Y
-  drag X Y TO_X TO_Y     scroll DX DY   press CTRL+L   text TEXT   wait MS
+  move X Y   click X Y [BUTTON]   double X Y [BUTTON]   drag X Y TO_X TO_Y [BUTTON]
+  stroke --duration-ms MS [--button BUTTON] X Y X Y ...
+      One press through 2 to 2048 points, with equal time per segment.
+      Repeat a point to pause. Allow at least 4 ms per segment, at most 60000 ms total.
+      BUTTON is left (default), middle or right.
+  scroll DX DY [--at X Y]   press CTRL+L   text TEXT   wait MS
 
 Accessibility actions (use --session with refs from the same snapshot)
   list-windows   snapshot   click REF   set-value REF TEXT   toggle REF

@@ -15,9 +15,14 @@ pub(crate) use linux::Native;
 pub use linux::{ScreenCapture, displays};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 
 pub type Point = [i32; 2];
+
+// Keep a complete stroke small enough to preflight before injecting any input.
+// Even the longest gesture generates at most 7,500 timed pointer moves.
+pub(crate) const MAX_STROKE_POINTS: usize = 2048;
+const DRAG_MS: u64 = 96;
 
 /// One output in physical desktop coordinates. The origin can be negative.
 /// IDs belong to the current desktop and may change after a reconnect.
@@ -61,7 +66,7 @@ impl Display {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Button {
     #[default]
@@ -89,6 +94,16 @@ pub enum Action {
     Drag {
         at: Point,
         to: Point,
+        #[serde(default)]
+        button: Button,
+    },
+    /// Press once, follow every vertex in order, then release. The 2–2048
+    /// points share the total duration equally between consecutive pairs.
+    /// Allow at least 4 ms per segment and at most 60 seconds in total.
+    /// Repeating a point spends one segment holding the pointer still.
+    Stroke {
+        points: Vec<Point>,
+        duration_ms: u64,
         #[serde(default)]
         button: Button,
     },
@@ -125,8 +140,30 @@ impl Action {
                 // Validate every injected point before pressing the button.
                 // Two valid endpoints can have a gap between their monitors.
                 ensure!(
-                    drag_path(*at, *to).all(inside),
+                    stroke_path(&[*at, *to], DRAG_MS).all(|(point, _)| inside(point)),
                     "drag crosses a display gap"
+                );
+            }
+            Self::Stroke {
+                points,
+                duration_ms,
+                ..
+            } => {
+                ensure!(
+                    (2..=MAX_STROKE_POINTS).contains(&points.len()),
+                    "stroke requires 2 to {MAX_STROKE_POINTS} points"
+                );
+                ensure!(
+                    (4 * (points.len() as u64 - 1)..=60_000).contains(duration_ms),
+                    "stroke requires at least 4 ms per segment and at most 60000 ms total"
+                );
+                ensure!(
+                    points.iter().copied().all(&inside),
+                    "stroke point outside display"
+                );
+                ensure!(
+                    stroke_path(points, *duration_ms).all(|(point, _)| inside(point)),
+                    "stroke crosses a display gap"
                 );
             }
             Self::Scroll { dx, dy, .. } => ensure!(
@@ -149,6 +186,7 @@ impl Action {
             | Self::Click { at, .. }
             | Self::Double { at, .. }
             | Self::Drag { at, .. } => Some(*at),
+            Self::Stroke { points, .. } => points.first().copied(),
             Self::Scroll { at, .. } => *at,
             _ => None,
         }
@@ -156,6 +194,17 @@ impl Action {
     pub fn summary(&self) -> String {
         match self {
             Self::Text { .. } => r#"{"type":"text","text":"[redacted]"}"#.into(),
+            // Recording every point in a drawing can make future model
+            // prompts much larger than the task that produced the drawing.
+            Self::Stroke {
+                points,
+                duration_ms,
+                button,
+            } => serde_json::json!({
+                "type":"stroke", "point_count":points.len(), "from":points.first(),
+                "to":points.last(), "duration_ms":duration_ms, "button":button
+            })
+            .to_string(),
             _ => serde_json::to_string(self).expect("serializable action"),
         }
     }
@@ -169,6 +218,7 @@ impl Action {
             Self::Click { .. } => "单击".into(),
             Self::Double { .. } => "双击".into(),
             Self::Drag { .. } => "拖动".into(),
+            Self::Stroke { .. } => "绘制轨迹".into(),
             Self::Scroll { dy, dx, .. } => if *dy > 0 {
                 "向下滚动"
             } else if *dy < 0 {
@@ -186,13 +236,63 @@ impl Action {
     }
 }
 
-fn drag_path(at: Point, to: Point) -> impl Iterator<Item = Point> {
-    (1..=12i64).map(move |step| {
-        std::array::from_fn(|i| {
-            let start = i64::from(at[i]);
-            (start + (i64::from(to[i]) - start) * step / 12) as i32
+// Both validation and injection walk this allocation-free schedule. Split
+// the time at vertices first so even a short leg lands exactly on its end.
+// Absolute offsets avoid accumulating timer rounding and native input cost.
+fn stroke_path(points: &[Point], duration_ms: u64) -> impl Iterator<Item = (Point, u64)> {
+    let segments = points.len() as u64 - 1;
+    points.windows(2).enumerate().flat_map(move |(i, pair)| {
+        let (at, to) = (pair[0], pair[1]);
+        let start = duration_ms * i as u64 / segments;
+        let span = duration_ms * (i as u64 + 1) / segments - start;
+        let distance = at[0].abs_diff(to[0]).max(at[1].abs_diff(to[1]));
+        // About 125 Hz for long lines. Even while holding still, recheck
+        // the screen at least every 100 ms so a detached output releases
+        // the button promptly. Repeated pixels generate no motion events.
+        let samples = u64::from(distance).max(span.div_ceil(100));
+        let steps = (span / 8).min(samples).max(1);
+        (1..=steps).map(move |step| {
+            let point = std::array::from_fn(|axis| {
+                let from = i64::from(at[axis]);
+                (from + (i64::from(to[axis]) - from) * step as i64 / steps as i64) as i32
+            });
+            (point, start + span * step / steps)
         })
     })
+}
+
+// A fast stroke can jump over a narrow monitor gap between timed samples.
+// Clip the line between pixel centers to each monitor's outside edges, then
+// follow the union of the resulting intervals from the start to the end.
+// Adjacent monitor edges meet exactly, including at negative desktop origins.
+fn covered_segment(from: Point, to: Point, outputs: &[Display]) -> bool {
+    let mut covered = 0.0_f64;
+    loop {
+        let previous = covered;
+        'output: for display in outputs {
+            let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+            for axis in 0..2 {
+                let delta = f64::from(to[axis]) - f64::from(from[axis]);
+                let low = f64::from(display.origin[axis]) - f64::from(from[axis]) - 0.5;
+                let high = low + f64::from(display.size()[axis]);
+                if delta == 0.0 {
+                    if low > 0.0 || high < 0.0 {
+                        continue 'output;
+                    }
+                } else {
+                    let (a, b) = (low / delta, high / delta);
+                    enter = enter.max(a.min(b));
+                    leave = leave.min(a.max(b));
+                }
+            }
+            if enter <= covered {
+                covered = covered.max(leave);
+            }
+        }
+        if covered == 1.0 || covered == previous {
+            return covered == 1.0;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -311,7 +411,59 @@ impl Desktop {
             held: true,
         })
     }
+    async fn stroke(
+        &self,
+        points: &[Point],
+        duration_ms: u64,
+        button: Button,
+        outputs: &[Display],
+    ) -> Result<()> {
+        // The first point is reached before pressing. Keep the guard live
+        // across each await, including a pause at a repeated vertex.
+        let hold = self.down(button)?;
+        let start = Instant::now();
+        let mut previous = points[0];
+        for (point, offset) in stroke_path(points, duration_ms) {
+            let deadline = start + Duration::from_millis(offset);
+            if deadline > Instant::now() {
+                sleep_until(deadline).await;
+            } else {
+                // Never drain a backlog in a single poll. Disconnect,
+                // cancellation and takeover must still get a turn.
+                tokio::task::yield_now().await;
+            }
+            let output = if outputs.len() == 1 {
+                &outputs[0]
+            } else {
+                outputs
+                    .iter()
+                    .find(|d| d.contains(point))
+                    .context("stroke left the desktop")?
+            };
+            // A monitor can move or disappear while a long stroke is asleep.
+            // Check its original identity and geometry before the next move.
+            self.native.verify(output)?;
+            if point == previous {
+                self.check()?;
+            } else {
+                self.move_to(point)?;
+                previous = point;
+            }
+        }
+        hold.release()
+    }
     pub async fn act(&self, a: &Action) -> Result<()> {
+        let endpoints;
+        let path: &[Point] = match a {
+            Action::Drag { at, to, .. } => {
+                endpoints = [*at, *to];
+                &endpoints
+            }
+            Action::Stroke { points, .. } => points,
+            _ => &[],
+        };
+        let desktop_outputs;
+        let mut outputs = std::slice::from_ref(self.capture_display());
         if let Some(display) = &self.selected {
             a.validate(display.size())?;
             self.native.verify(display)?;
@@ -321,6 +473,32 @@ impl Desktop {
                     "move the pointer onto the selected display before scrolling"
                 );
             }
+        } else if !path.is_empty() {
+            // The primary is rectangular. If all vertices are inside it,
+            // preflight needs neither a fresh list nor a per-sample syscall.
+            let primary = self.native.primary();
+            if !path
+                .iter()
+                .take(MAX_STROKE_POINTS)
+                .all(|&p| primary.contains(p))
+            {
+                desktop_outputs = displays()?;
+                outputs = &desktop_outputs;
+            }
+            a.validate_with(|p| outputs.iter().any(|d| d.contains(p)))?;
+            ensure!(
+                outputs.len() == 1
+                    || path
+                        .windows(2)
+                        .all(|p| covered_segment(p[0], p[1], outputs)),
+                "drag or stroke crosses a display gap"
+            );
+            self.native.verify(
+                outputs
+                    .iter()
+                    .find(|d| d.contains(path[0]))
+                    .context("start point outside display")?,
+            )?;
         } else {
             a.validate_with(|at| self.native.contains(at))?;
         }
@@ -360,13 +538,15 @@ impl Desktop {
                     self.down(*button)?.release()?;
                 }
             }
-            Action::Drag { at, to, button } => {
-                let hold = self.down(*button)?;
-                for step in drag_path(*at, *to) {
-                    sleep(Duration::from_millis(8)).await;
-                    self.move_to(step)?;
-                }
-                hold.release()?;
+            Action::Drag { button, .. } => {
+                self.stroke(path, DRAG_MS, *button, outputs).await?;
+            }
+            Action::Stroke {
+                duration_ms,
+                button,
+                ..
+            } => {
+                self.stroke(path, *duration_ms, *button, outputs).await?;
             }
         }
         Ok(())
@@ -382,6 +562,9 @@ struct Hold<'a> {
 }
 impl Hold<'_> {
     fn release(mut self) -> Result<()> {
+        self.try_release()
+    }
+    fn try_release(&mut self) -> Result<()> {
         self.device.native.button(self.button, false)?;
         self.held = false;
         self.device.expected.set(State {
@@ -394,7 +577,7 @@ impl Hold<'_> {
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
         if self.held {
-            let _ = self.device.native.button(self.button, false);
+            let _ = self.try_release();
         }
     }
 }
@@ -511,6 +694,77 @@ mod tests {
                 .validate([2560, 1600])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stroke_schedule_preserves_vertices_pauses_and_deadlines() {
+        let points = [[-150, 200], [11, -37], [11, -37], [-61, 87], [-150, 200]];
+        let path = stroke_path(&points, 401).collect::<Vec<_>>();
+        assert!(path.windows(2).all(|p| p[0].1 < p[1].1));
+        for (i, &point) in points.iter().enumerate().skip(1) {
+            assert!(path.contains(&(point, i as u64 * 401 / 4)));
+        }
+        assert_eq!(
+            path.iter().filter(|(_, t)| (101..=200).contains(t)).count(),
+            1
+        );
+        assert_eq!(path.last(), Some(&(points[0], 401)));
+        let extreme = [[i32::MIN, i32::MAX], [i32::MAX, i32::MIN]];
+        assert_eq!(stroke_path(&extreme, 60_000).count(), 7_500);
+        let pause = [[50, 200]; 2];
+        assert_eq!(stroke_path(&pause, 60_000).count(), 600);
+        assert_eq!(stroke_path(&pause, 60_000).next(), Some((pause[0], 100)));
+        assert_eq!(
+            stroke_path(&extreme, 60_000).last(),
+            Some((extreme[1], 60_000))
+        );
+    }
+
+    #[test]
+    fn stroke_rejects_bad_tail_and_bounds_timing_and_storage() {
+        let stroke = |points, duration_ms| Action::Stroke {
+            points,
+            duration_ms,
+            button: Button::Left,
+        };
+        for bad in [
+            stroke(vec![], 100),
+            stroke(vec![[0, 0]], 100),
+            stroke(vec![[0, 0]; MAX_STROKE_POINTS + 1], 60_000),
+            stroke(vec![[0, 0]; 3], 7),
+            stroke(vec![[0, 0]; 2], 60_001),
+            stroke(vec![[0, 0], [320, 200], [640, 85]], 50),
+        ] {
+            assert!(bad.validate([640, 480]).is_err());
+        }
+        let full = stroke(vec![[20, 30]; MAX_STROKE_POINTS], 60_000);
+        assert!(full.validate([640, 480]).is_ok());
+        assert!(full.summary().len() < 160);
+        assert!(
+            stroke(vec![[1, 10], [2, 20], [91, 20]], 160)
+                .validate_with(|[x, _]| !(30..60).contains(&x))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn even_a_gap_narrower_than_the_sampling_interval_is_rejected() {
+        let display = |x, y| Display {
+            id: format!("{x},{y}"),
+            origin: [x, y],
+            width: 100,
+            height: 100,
+            primary: x == 0,
+        };
+        let layout = [display(100, 30), display(0, 0), display(-100, 10)];
+        for (start, end) in [([-90, 35], [184, 77]), ([180, 70], [-1, 21])] {
+            assert!(covered_segment(start, end, &layout));
+            assert!(covered_segment(end, start, &layout));
+        }
+        assert!(!covered_segment([83, 5], [170, 35], &layout));
+        let gap = [display(-100, 0), display(1, 0)];
+        assert!(!covered_segment([-99, 15], [95, 15], &gap));
+        assert!(!covered_segment([95, 15], [-99, 15], &gap));
     }
 
     #[test]

@@ -34,6 +34,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
 
+### 连续拖动和绘画
+
+用一个 `Stroke` 请求完成一笔。指针到达首点时按下按钮，依次经过各点，在末点松开。下面的轨迹画出一个三角形。
+
+```rust
+use cyberhand_use::{Action, desktop::{self, Button}};
+
+let triangle = Action::Coordinate(desktop::Action::Stroke {
+    points: vec![[100, 100], [250, 100], [250, 250], [100, 100]],
+    duration_ms: 600,
+    button: Button::Left,
+});
+```
+
+将该动作传给 `Request::new`。每笔接受 2 至 2,048 个点，相邻点平分时长，至少每段 4 毫秒，整笔最多 60 秒。相邻两点相同可保持按下并暂停移动。路径在落笔前检查，超出选定显示器或跨越显示器间空隙时会报错。取消、用户接管或检测到目标显示器变化时会释放按钮。先检查画布，再决定如何继续。
+
+`desktop::Action::Double` 和 `desktop::Action::Drag` 同样支持 `Button::Left`、`Button::Middle`、`Button::Right`。用 `desktop::Action::Scroll { dx: 0, dy: 3, at: Some([800, 400]) }` 定点向下滚动三步，传 `at: None` 在当前指针位置滚动。
+
 ### 选择显示器
 
 `desktop::displays()?` 返回当前显示器列表。通过 IPC 时可发送 `Action::ListDisplays` 并读取 `info["data"]["displays"]`。枚举不创建任务，也不申请物理输入锁。

@@ -236,12 +236,24 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 ```text
 list-displays
 screenshot [--output 文件 | 文件 | --base64]
-move X Y                  click X Y [left|middle|right]
-double X Y                drag X Y X2 Y2  scroll DX DY
+move X Y                  click X Y [BUTTON]
+double X Y [BUTTON]       drag X Y X2 Y2 [BUTTON]
+stroke --duration-ms MS [--button BUTTON] X Y X Y ...
+scroll DX DY [--at X Y]
 press ctrl+l              text "内容"      wait 毫秒
 ```
 
-滚动正数向右或向下。Linux 文本输入依赖当前 X11 键盘布局，可用空键码临时映射扩展字符。长文本和快捷键操作前应先确认焦点。
+`BUTTON` 可以是 `left`（默认）、`middle` 或 `right`。滚动正数向右或向下。`scroll 0 3 --at 800 400` 先把指针移到指定位置，再向下滚动三步。省略 `--at` 时在当前位置滚动。
+
+画一笔或拖动经过多个拐点时，用 `stroke`。例如，在画布上沿三角形轮廓拖动一次，回到起点后松开左键。
+
+```sh
+cyberhand use stroke --duration-ms 600 100 100 250 100 250 250 100 100
+```
+
+给出 2 至 2,048 对坐标，总时长在相邻点之间均分，每段至少 4 毫秒，整笔最多 60 秒。连续重复同一点可在该处停留一段。用 `--display` 选屏时，所有点都以该屏左上角为原点。跨屏路径经过显示器间的空隙会在落笔前被拒绝。中途取消或接管会松开按键，已画出的部分会保留。
+
+Linux 文本输入依赖当前 X11 键盘布局，可用空键码临时映射扩展字符。长文本和快捷键操作前应先确认焦点。
 
 **无障碍操作**通过 Windows UI Automation 或 Linux AT-SPI 操作控件。不同任务可以并行，且不会转为坐标点击。优先指定 `--window-id` 或 `--app` 限定观察范围。
 
@@ -290,7 +302,10 @@ Python 脚本和标有 `--ignored` 的测试需要空闲的交互式桌面。Win
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/displays.py target/release/cyberhand --xvfb
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/gestures.py target/release/cyberhand --xvfb
 ```
+
+`tests/gestures.py` 在 Tk 画布中绘制三条轨迹，用控件收到的事件和截图像素检查路径，并验证接管、取消和显示器切换时能松开鼠标。可加 `--output drawing.jpg` 保存画布截图，文件名须未使用。
 
 ## 性能实测
 
