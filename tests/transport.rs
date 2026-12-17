@@ -1438,6 +1438,9 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
                 && out["actions"] == 0,
             "unexpected stop receipt {out}"
         );
+        if !video {
+            ensure!(out["usage"]["input_tokens"] == 19 && out["usage"]["output_tokens"] == 2);
+        }
     }
     let model = json!({"model":"test","base_url":format!("http://{addr}/v1")});
     fs::write(
@@ -1606,7 +1609,11 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
                 );
                 images += 1;
             }
-            Some("response.create") => creates += 1,
+            Some("response.create") => {
+                creates += 1;
+                let started = json!({"type":"response.created","response":{"id":"r1"}});
+                ws.send(Message::Text(started.to_string().into())).await?;
+            }
             Some("conversation.item.delete") => deleted = true,
             _ => (),
         }
@@ -1644,9 +1651,10 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
             }
         };
         for event in [
-            json!({"type":"response.output_text.delta","delta":"{\"type\":\"wait\",\"ms\":5000}\n"}),
-            json!({"type":"response.done","response":{"status":"cancelled"}}),
+            json!({"type":"response.output_text.delta","response_id":"r1","delta":"{\"type\":\"wait\",\"ms\":5000}\n"}),
+            json!({"type":"response.done","response":{"id":"r1","status":"cancelled"}}),
             json!({"type":"response.done","response":{"status":"completed","metadata":metadata,
+                "usage":{"input_tokens":19,"output_tokens":2},
                 "output":[{"type":"message","content":[{"type":"output_text","text":"Stopped."}]}]}}),
         ] {
             ws.send(Message::Text(event.to_string().into())).await?;
@@ -1660,9 +1668,11 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
         json!({"type":"grep","pattern":"invoice"}),
         json!({"type":"handoff","completed":true,"text":"streamed"}),
     ] {
+        let id = format!("r{creates}");
         for event in [
-            json!({"type":"response.output_text.delta","delta":action.to_string()}),
-            json!({"type":"response.done","response":{"status":"completed"}}),
+            json!({"type":"response.output_text.delta","response_id":id,"delta":action.to_string()}),
+            json!({"type":"response.done","response":{"id":id,"status":"completed",
+                "usage":{"input_tokens":20,"output_tokens":7,"input_token_details":{"cached_tokens":3}}}}),
         ] {
             ws.send(Message::Text(event.to_string().into())).await?;
         }
@@ -1679,6 +1689,10 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
                 result = Some(serde_json::from_str::<Value>(raw)?);
             }
             if item["type"] == "response.create" {
+                creates += 1;
+                let started =
+                    json!({"type":"response.created","response":{"id":format!("r{creates}")}});
+                ws.send(Message::Text(started.to_string().into())).await?;
                 let response = result.context("response before memory output")?;
                 ensure!(response["tool"] == action["type"], "wrong live tool");
                 if action["type"] == "move" {
@@ -1755,6 +1769,8 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     ensure!(
         jpeg["transport"] == "jpeg"
             && jpeg["message"] == "streamed"
+            && jpeg["usage"]
+                == json!({"input_tokens":100,"output_tokens":35,"cached_input_tokens":15})
             && jpeg["actions"] == 0
             && jpeg["frames"].as_u64().unwrap() >= 2,
         "unexpected JPEG outcome"

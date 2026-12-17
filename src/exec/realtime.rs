@@ -6,6 +6,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::desktop::StopToken;
+use cyberhand_model_api::Usage;
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -19,7 +20,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     sync::watch,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
@@ -38,6 +39,59 @@ pub(super) struct Connection<S = MaybeTlsStream<TcpStream>> {
     responding: Cell<bool>,
 }
 
+// Frame uploads, pings and conversation acknowledgements can continue
+// indefinitely even after inference stalls. Only model progress renews
+// this deadline. Time spent delivering a valid action does not count.
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn usage(response: &Value) -> Usage {
+    let usage = &response["usage"];
+    Usage {
+        input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
+        output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
+        cached_input_tokens: usage["input_token_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or_default(),
+    }
+}
+
+// The binding is established before the first delta can reach the action
+// parser. A delayed fragment cannot complete a later response's JSON line.
+#[derive(Default)]
+struct Generation {
+    id: Option<String>,
+    bytes: usize,
+}
+
+impl Generation {
+    fn start(&mut self, response: &Value) -> Result<()> {
+        ensure!(self.id.is_none(), "overlapping JPEG responses");
+        let id = response["id"]
+            .as_str()
+            .filter(|id| (1..=512).contains(&id.len()))
+            .context("missing or invalid JPEG response ID")?;
+        self.id = Some(id.into());
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn check(&self, id: &Value) -> Result<()> {
+        ensure!(
+            self.id.as_ref().is_some_and(|active| id == active.as_str()),
+            "unexpected JPEG response ID"
+        );
+        Ok(())
+    }
+
+    fn delta<'a>(&mut self, event: &'a Value) -> Result<&'a str> {
+        self.check(&event["response_id"])?;
+        let text = event["delta"].as_str().context("missing text delta")?;
+        self.bytes += text.len();
+        ensure!(self.bytes <= MAX_RESPONSE, "oversized JPEG response");
+        Ok(text)
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     fn new(socket: WebSocketStream<S>, token: StopToken) -> Self {
         let (sink, reader) = socket.split();
@@ -54,7 +108,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     /// Out-of-band text has its own response identity. A late response
     /// carrying actions from the cancelled generation cannot be its report.
-    pub async fn report(&mut self, summary: &str) -> Result<String> {
+    pub async fn report(&mut self, summary: &str, billed: &mut Usage) -> Result<String> {
         // Either half of the WebSocket can flush a partially written
         // message. A cancelled upload makes the entire link unusable.
         ensure!(!self.writer.pending, "unfinished JPEG socket write");
@@ -78,6 +132,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             if event["type"] != "response.done" || response["metadata"]["stop_report"] != id {
                 continue;
             }
+            billed.add(usage(response));
             ensure!(response["status"] == "completed", "stop report failed");
             let mut text = String::new();
             for item in response["output"]
@@ -115,7 +170,11 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(writer: &mut Writer<S>, v: Valu
     Ok(())
 }
 
-pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> Result<Finish> {
+pub(super) async fn run(
+    turn: &mut Turn<'_>,
+    link: &mut Option<Connection>,
+    billed: &mut Usage,
+) -> Result<Finish> {
     let mut url = turn.request.client.endpoint().clone();
     url.query_pairs_mut()
         .append_pair("model", turn.request.client.model());
@@ -184,7 +243,12 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
     };
     let consume = async {
         let mut reply = Reply::default();
-        while let Some(msg) = reader.next().await {
+        let mut generation = Generation::default();
+        let mut deadline = tokio::time::Instant::now() + PROGRESS_TIMEOUT;
+        while let Some(msg) = timeout_at(deadline, reader.next())
+            .await
+            .context("JPEG model response timed out")?
+        {
             let msg = msg?;
             if msg.is_close() {
                 break;
@@ -194,14 +258,22 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
             }
             let event: Value = serde_json::from_slice(&msg.into_data())?;
             match event["type"].as_str() {
-                Some("response.output_text.delta") => {
+                Some("response.created") => {
                     ensure!(after.get().is_none(), "unsolicited JPEG response");
-                    reply
-                        .feed(turn, event["delta"].as_str().context("missing text delta")?)
-                        .await?;
+                    generation.start(&event["response"])?;
+                }
+                Some("response.output_text.delta") => {
+                    let delta = generation.delta(&event)?;
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    reply.feed(turn, delta).await?;
                 }
                 Some("response.done") => {
+                    generation.check(&event["response"]["id"])?;
+                    generation.id = None;
                     responding.set(false);
+                    billed.add(usage(&event["response"]));
                     ensure!(
                         after.get().is_none() && event["response"]["status"] == "completed",
                         "invalid or interrupted JPEG response"
@@ -214,8 +286,9 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
                     after.set(Some(Instant::now()));
                 }
                 Some("error") => bail!("JPEG provider rejected the realtime event"),
-                _ => (),
+                _ => continue,
             }
+            deadline = tokio::time::Instant::now() + PROGRESS_TIMEOUT;
         }
         bail!("JPEG WebSocket closed before completion")
     };
@@ -246,7 +319,8 @@ mod tests {
         }
         let mut prefix = [0; 128];
         peer.read_exact(&mut prefix).await?;
-        let mut report = Box::pin(link.report("Stopped."));
+        let mut billed = Usage::default();
+        let mut report = Box::pin(link.report("Stopped.", &mut billed));
         assert!(matches!(
             futures_util::poll!(&mut report),
             std::task::Poll::Ready(Err(_))
@@ -256,6 +330,22 @@ mod tests {
         let mut extra = Vec::new();
         peer.read_to_end(&mut extra).await?;
         assert!(extra.is_empty(), "cancelled frame resumed");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_deltas_cannot_reach_the_next_action_parser() -> Result<()> {
+        let mut active = Generation::default();
+        let old = json!({"response_id":"old","delta":"{\"type\":\"click\"}\n"});
+        assert!(active.delta(&old).is_err());
+        active.start(&json!({"id":"new"}))?;
+        assert!(active.start(&json!({"id":"old"})).is_err());
+        assert!(active.delta(&old).is_err());
+        assert!(active.check(&json!("old")).is_err());
+        assert_eq!(
+            active.delta(&json!({"response_id":"new","delta":"ok"}))?,
+            "ok"
+        );
         Ok(())
     }
 }

@@ -150,7 +150,7 @@ impl<'a> Request<'a> {
                 }
                 match self.route {
                     Route::Skydive => skydive::run(&mut turn, &mut sky).await,
-                    Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg).await,
+                    Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
                     _ => images::run(&mut turn, &mut stats).await,
                 }
             })
@@ -174,7 +174,7 @@ impl<'a> Request<'a> {
                         Route::LiveJpeg => {
                             jpeg.as_mut()
                                 .context("not connected")?
-                                .report(&summary)
+                                .report(&summary, &mut usage)
                                 .await?
                         }
                         Route::Skydive => sky.as_mut().context("not connected")?.report().await?,
