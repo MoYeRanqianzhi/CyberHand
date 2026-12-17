@@ -56,7 +56,7 @@ pub(super) struct Decoder {
     text_bytes: usize,
     // Chat sends one call in fragments, Responses repeats complete output
     // items at termination, Messages nests deltas in numbered blocks.
-    chat_kind: String,
+    chat_function: bool,
     items: Vec<Value>,
     block: Option<Value>,
     block_index: u64,
@@ -85,7 +85,7 @@ impl Decoder {
             call: ToolCall::default(),
             has_call: false,
             text_bytes: 0,
-            chat_kind: String::new(),
+            chat_function: false,
             items: vec![],
             block: None,
             block_index: 0,
@@ -170,8 +170,7 @@ impl Decoder {
             return Err(OutputLimit(self.usage).into());
         }
         ensure!(
-            !self.has_call
-                || (self.chat_kind == "function" && self.stop.as_deref() == Some("tool_calls")),
+            !self.has_call || (self.chat_function && self.stop.as_deref() == Some("tool_calls")),
             "invalid tool call"
         );
         ensure!(
@@ -234,7 +233,13 @@ impl Decoder {
                 );
                 self.has_call = true;
                 append(&mut self.call.id, &c["id"], 512)?;
-                append(&mut self.chat_kind, &c["type"], 32)?;
+                // The type is a discriminator, not a text delta. Some
+                // providers repeat it on each argument fragment. Validate
+                // every occurrence and require at least one before dispatch.
+                if !c["type"].is_null() {
+                    ensure!(c["type"] == "function", "invalid tool call type");
+                    self.chat_function = true;
+                }
                 append(&mut self.call.name, &c["function"]["name"], 128)?;
                 append(
                     &mut self.call.arguments,
@@ -564,6 +569,43 @@ mod tests {
             ("screenshot", "{}")
         );
         assert_eq!(usage.input_tokens, 24);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_call_type_can_repeat_but_cannot_change_between_fragments() -> Result<()> {
+        // One call ID and name can span multiple argument fragments. The
+        // type may be present on every fragment or just the first one.
+        for kind in [json!("function"), Value::Null, json!("custom")] {
+            let mut decoder = Decoder::new(Api::Chat);
+            decoder.consume(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function",
+                    "id":"c1","function":{"name":"computer","arguments":"{"}}]}}]}),
+                true,
+            )?;
+            let rest = decoder.consume(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":kind,
+                    "function":{"arguments":r#""actions":[]}"#}}]},"finish_reason":"tool_calls"}]}),
+                true,
+            );
+            assert!(decoder.queue.is_empty());
+            let result = rest.and_then(|()| decoder.chat_done());
+            if kind == "custom" {
+                assert!(result.is_err() && decoder.queue.is_empty());
+                continue;
+            }
+            result?;
+            let Some(Event::Done {
+                call: Some(call), ..
+            }) = decoder.queue.pop_front()
+            else {
+                panic!("expected a single function call")
+            };
+            assert_eq!(call.id, "c1");
+            assert_eq!(call.name, "computer");
+            assert_eq!(call.arguments, r#"{"actions":[]}"#);
+            assert!(decoder.queue.is_empty());
+        }
         Ok(())
     }
 
