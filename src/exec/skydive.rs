@@ -186,6 +186,7 @@ async fn events(
                 "computer.commands" => {
                     let (results, finish) = state.apply(turn, &v["updates"]).await?;
                     if !results.is_empty() {
+                        turn.operator.stop_token().check()?;
                         send(
                             dc,
                             json!({"type":"computer.command.results","results":results}),

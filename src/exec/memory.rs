@@ -2,6 +2,7 @@
 //! location. Model-supplied names are SQLite values, never host file paths.
 use crate::session;
 use anyhow::{Context, Result, ensure};
+use cyberhand_computer_use::desktop::StopToken;
 use cyberhand_model_api::Tool;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::RegexBuilder;
@@ -10,8 +11,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    sync::Weak,
     time::Duration,
 };
+use tokio::sync::oneshot;
 
 const MAX_TEXT: usize = 256 << 10;
 const MAX_PATH: usize = 512;
@@ -164,29 +167,45 @@ pub(super) fn is_tool(name: &str) -> bool {
 pub(super) struct Memory {
     path: PathBuf,
     connection: Option<Connection>,
+    stop: StopToken,
+    writer: Option<Weak<session::SessionWriter>>,
 }
 
 impl Memory {
-    pub fn new(log: &Path) -> Self {
+    pub fn for_session(session: &session::Session, stop: StopToken) -> Self {
         Self {
-            path: log.with_extension("sqlite"),
+            path: session.log_path().with_extension("sqlite"),
             connection: None,
+            stop,
+            writer: Some(session.writer_lease()),
         }
     }
 
     async fn run(&mut self, call: Call) -> Result<Value> {
+        self.stop.check()?;
         let existing = self.connection.take();
         let path = self.path.clone();
+        let stop = self.stop.clone();
+        let writer = self.writer.clone();
+        // Dropping a JoinHandle does not cancel a blocking job. The
+        // receiver lives exactly as long as the awaiting operation.
+        let (permit, waiting) = oneshot::channel();
         let (db, result) = tokio::task::spawn_blocking(move || -> Result<_> {
+            ensure!(!permit.is_closed(), "memory operation cancelled");
+            let _lease = writer
+                .map(|w| w.upgrade().context("task closed"))
+                .transpose()?;
+            stop.check()?;
             let mut db = match existing {
                 Some(db) => db,
                 None => open(&path).context("cannot open task memory")?,
             };
-            let result = execute(&mut db, call);
+            let result = transact(&mut db, call, &stop, permit);
             Ok((db, result))
         })
         .await
         .context("memory worker stopped")??;
+        drop(waiting);
         self.connection = Some(db);
         result
     }
@@ -312,7 +331,43 @@ fn destination(db: &Connection, path: &str, replace: bool) -> Result<()> {
     Ok(())
 }
 
-fn execute(db: &mut Connection, call: Call) -> Result<Value> {
+fn transact(
+    db: &mut Connection,
+    call: Call,
+    stop: &StopToken,
+    permit: oneshot::Sender<()>,
+) -> Result<Value> {
+    stop.check()?;
+    ensure!(!permit.is_closed(), "memory operation cancelled");
+    if matches!(
+        call,
+        Call::Read { .. } | Call::Glob { .. } | Call::Grep { .. }
+    ) {
+        return execute(db, call);
+    }
+    let tx = db.transaction()?;
+    let result = execute(&tx, call)?;
+    commit(tx, stop, permit)?;
+    Ok(result)
+}
+
+fn commit(
+    tx: rusqlite::Transaction<'_>,
+    stop: &StopToken,
+    permit: oneshot::Sender<()>,
+) -> Result<()> {
+    // A disconnected owner loses the commit decision atomically. SQLite
+    // rolls back on drop. Once admitted, the native commit can finish
+    // under the original writer lease even if the UI has gone away.
+    permit
+        .send(())
+        .map_err(|_| anyhow::anyhow!("memory operation cancelled"))?;
+    stop.check()?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn execute(db: &Connection, call: Call) -> Result<Value> {
     match call {
         Call::Read { path, offset } => {
             let (path, directory) = entry(&path);
@@ -373,23 +428,21 @@ fn execute(db: &mut Connection, call: Call) -> Result<Value> {
                 !to.starts_with(&format!("{from}/")),
                 "cannot move a directory into itself"
             );
-            let tx = db.transaction()?;
-            destination(&tx, to, false)?;
+            destination(db, to, false)?;
             // A folder rename updates the whole subtree or none of it.
             // SQLite substr counts characters, including non-ASCII names.
-            let count = tx.execute(
+            let count = db.execute(
                 "UPDATE notes SET path=?2||substr(path,length(?1)+1)
                 WHERE (path=?1 AND NOT ?3) OR instr(path,?1||'/')=1",
                 params![from, to, from_dir || to_dir],
             )?;
             ensure!(count > 0, "source not found");
-            let too_long: bool = tx.query_row(
+            let too_long: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM notes WHERE length(CAST(path AS BLOB))>?1)",
                 [MAX_PATH as i64],
                 |row| row.get(0),
             )?;
             ensure!(!too_long, "a moved path would exceed 512 bytes");
-            tx.commit()?;
             Ok(json!({"moved":count}))
         }
         Call::Delete { path, recursive } => {
@@ -565,6 +618,64 @@ fn search(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    impl Memory {
+        fn new(log: &Path) -> Self {
+            Self {
+                path: log.with_extension("sqlite"),
+                connection: None,
+                stop: StopToken::default(),
+                writer: None,
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_queued_write_never_opens_the_database() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempdir()?;
+            let mut memory = Memory::new(&dir.path().join("queue.jsonl"));
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            {
+                let mut queued = Box::pin(memory.run(Call::Write {
+                    path: "late".into(),
+                    content: "discard".into(),
+                }));
+                assert!(futures_util::poll!(&mut queued).is_pending());
+            }
+            release.send(())?;
+            blocker.await??;
+            // The single worker must pass the abandoned write before this
+            // barrier completes, even with a detached JoinHandle.
+            tokio::task::spawn_blocking(|| ()).await?;
+            assert!(!memory.path.exists());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cancelled_transaction_rolls_back_before_commit() -> Result<()> {
+        let dir = tempdir()?;
+        let mut db = open(&dir.path().join("pending.sqlite"))?;
+        let tx = db.transaction()?;
+        execute(
+            &tx,
+            Call::Write {
+                path: "pending".into(),
+                content: "discard".into(),
+            },
+        )?;
+        assert!(text(&tx, "pending")?.is_some());
+        let (permit, waiting) = oneshot::channel();
+        drop(waiting);
+        assert!(commit(tx, &StopToken::default(), permit).is_err());
+        assert!(text(&db, "pending")?.is_none());
+        Ok(())
+    }
 
     async fn ok(memory: &mut Memory, input: Value) -> Value {
         let output = memory.call(input).await;

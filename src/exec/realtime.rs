@@ -5,6 +5,7 @@ use super::{
     images::{self, Reply},
 };
 use anyhow::{Context, Result, bail, ensure};
+use cyberhand_computer_use::desktop::StopToken;
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -14,25 +15,50 @@ use std::{
     cell::Cell,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::watch, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::watch,
+    time::timeout,
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type Writer = SplitSink<Socket, Message>;
+struct Writer<S> {
+    sink: SplitSink<WebSocketStream<S>, Message>,
+    pending: bool,
+    task: Option<StopToken>,
+}
 
-pub(super) struct Connection {
-    writer: Writer,
-    reader: SplitStream<Socket>,
+pub(super) struct Connection<S = MaybeTlsStream<TcpStream>> {
+    writer: Writer<S>,
+    reader: SplitStream<WebSocketStream<S>>,
     responding: Cell<bool>,
 }
 
-impl Connection {
+impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+    fn new(socket: WebSocketStream<S>, token: StopToken) -> Self {
+        let (sink, reader) = socket.split();
+        Self {
+            writer: Writer {
+                sink,
+                pending: false,
+                task: Some(token),
+            },
+            reader,
+            responding: Cell::new(false),
+        }
+    }
+
     /// Out-of-band text has its own response identity. A late response
     /// carrying actions from the cancelled generation cannot be its report.
     pub async fn report(&mut self, summary: &str) -> Result<String> {
+        // Either half of the WebSocket can flush a partially written
+        // message. A cancelled upload makes the entire link unusable.
+        ensure!(!self.writer.pending, "unfinished JPEG socket write");
+        self.writer.task = None;
         if self.responding.get() {
             send(&mut self.writer, json!({"type":"response.cancel"})).await?;
         }
@@ -74,13 +100,18 @@ impl Connection {
         bail!("JPEG socket closed during stop report")
     }
 }
-async fn send(writer: &mut Writer, v: Value) -> Result<()> {
-    timeout(
-        Duration::from_secs(15),
-        writer.send(Message::Text(v.to_string().into())),
-    )
-    .await
-    .context("JPEG WebSocket send timed out")??;
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(writer: &mut Writer<S>, v: Value) -> Result<()> {
+    let message = Message::Text(v.to_string().into());
+    if let Some(task) = &writer.task {
+        task.check()?;
+    }
+    // SinkExt::send completes only after flushing. Leave the flag set if
+    // the future is dropped anywhere between enqueue and the final flush.
+    writer.pending = true;
+    timeout(Duration::from_secs(15), writer.sink.send(message))
+        .await
+        .context("JPEG WebSocket send timed out")??;
+    writer.pending = false;
     Ok(())
 }
 
@@ -100,16 +131,11 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
     )
     .await
     .context("JPEG WebSocket connection timed out")??;
-    let (writer, reader) = socket.split();
     let Connection {
         writer,
         reader,
         responding,
-    } = link.insert(Connection {
-        writer,
-        reader,
-        responding: Cell::new(false),
-    });
+    } = link.insert(Connection::new(socket, turn.operator.stop_token()));
     let responding = &*responding;
     send(
         writer,
@@ -197,5 +223,39 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
         r=images::produce(operator,tx)=>r,
         r=upload=>r,
         r=consume=>r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn cancelled_upload_cannot_be_flushed_by_a_stop_report() -> Result<()> {
+        // Saturate the actual WebSocket writer mid-frame. The peer reads
+        // only after cancellation, when a reused sink would resume sending.
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let socket = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let mut link = Connection::new(socket, StopToken::default());
+        link.responding.set(true);
+        {
+            let mut upload = Box::pin(send(&mut link.writer, json!({"image":"x".repeat(65536)})));
+            assert!(futures_util::poll!(&mut upload).is_pending());
+        }
+        let mut prefix = [0; 128];
+        peer.read_exact(&mut prefix).await?;
+        let mut report = Box::pin(link.report("Stopped."));
+        assert!(matches!(
+            futures_util::poll!(&mut report),
+            std::task::Poll::Ready(Err(_))
+        ));
+        drop(report);
+        drop(link);
+        let mut extra = Vec::new();
+        peer.read_to_end(&mut extra).await?;
+        assert!(extra.is_empty(), "cancelled frame resumed");
+        Ok(())
     }
 }

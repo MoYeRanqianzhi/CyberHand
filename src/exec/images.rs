@@ -375,6 +375,7 @@ async fn rounds(turn: &mut Turn<'_>, mut rx: watch::Receiver<Frame>) -> Result<F
             observation,
             tools: &tools,
         };
+        turn.operator.stop_token().check()?;
         let mut stream = turn
             .request
             .client

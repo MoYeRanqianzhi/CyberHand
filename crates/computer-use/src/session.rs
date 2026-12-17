@@ -8,6 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -30,7 +31,13 @@ pub struct Session {
     pub history: Vec<Entry>,
     log_path: PathBuf,
     log: File,
-    _writer: File,
+    writer: Arc<SessionWriter>,
+}
+
+/// Keeps a task's exclusive writer lock alive during a native commit.
+/// The file itself stays private so a worker cannot unlock the session.
+pub struct SessionWriter {
+    _lock: File,
 }
 
 /// Only the task UUID and a byte offset survive between desktop actions.
@@ -288,7 +295,7 @@ impl Session {
             history,
             log_path: path,
             log,
-            _writer: writer,
+            writer: Arc::new(SessionWriter { _lock: writer }),
         })
     }
 
@@ -296,6 +303,12 @@ impl Session {
     /// same store even when an embedded controller uses its own home path.
     pub fn log_path(&self) -> &Path {
         &self.log_path
+    }
+
+    /// A queued worker should upgrade this only when it begins work.
+    /// Once the task is gone it cannot reacquire a newer writer's lock.
+    pub fn writer_lease(&self) -> std::sync::Weak<SessionWriter> {
+        Arc::downgrade(&self.writer)
     }
 
     pub fn record(&mut self, role: &str, text: &str) -> Result<()> {
@@ -452,8 +465,16 @@ mod tests {
         assert!(open(Some(a.id.clone()), false, "a", "dir").is_err());
         a.record("user", "first")?;
         let id = a.id.clone();
+        let queued = a.writer_lease();
+        let committing = queued.upgrade().unwrap();
         drop(a);
+        assert!(open(Some(id.clone()), false, "a", "dir").is_err());
+        drop(committing);
         let next = open(None, true, "a", "elsewhere")?;
+        assert!(
+            queued.upgrade().is_none(),
+            "expired worker acquired a new session"
+        );
         assert_eq!(next.id, id);
         assert_eq!(next.goal("new"), "first");
         assert!(open(None, true, "unknown", "dir").is_err());

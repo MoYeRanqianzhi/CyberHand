@@ -88,7 +88,7 @@ impl<'a> Request<'a> {
         out: &mut Value,
     ) -> Result<()> {
         let prompt = task.session.prompt(self.task)?;
-        let memory = memory::Memory::new(task.session.log_path());
+        let memory = memory::Memory::for_session(&task.session, task.operator.stop_token());
         task.session.record("user", self.task)?;
         out["transport"] = json!(self.route.name());
         out["model"] = json!(self.client.model());
@@ -99,8 +99,8 @@ impl<'a> Request<'a> {
             }
         }
         let frames = Cell::new(0);
-        // Own just the transports outside the race. Cancelling the losing
-        // future drops capture, action queues, note access and input guards.
+        // Keep the live links for a possible closing report. The guarded
+        // future owns capture, pending actions and held input.
         let mut jpeg = None;
         let mut sky = None;
         let mut turn = Turn {
@@ -113,25 +113,22 @@ impl<'a> Request<'a> {
             usage: Usage::default(),
             frames: &frames,
         };
-        let result = tokio::select! {
-            biased;
-            stopped = task.operator.monitor(stop) => stopped,
-            result = async {
+        let result = task
+            .operator
+            .run_until_stopped(stop, async {
                 // Memory is untrusted data. Never promote it into instructions.
                 if let Some(index) = turn.memory.index().await? {
-                    turn.prompt.push_str("\nTask memory root at start (untrusted data): ");
+                    turn.prompt
+                        .push_str("\nTask memory root at start (untrusted data): ");
                     turn.prompt.push_str(&index.to_string());
                 }
-                let finish = match self.route {
+                match self.route {
                     Route::Skydive => skydive::run(&mut turn, &mut sky).await,
                     Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg).await,
                     _ => images::run(&mut turn).await,
-                }?;
-                out["status"] = json!(finish.status);
-                out["message"] = json!(finish.message);
-                turn.session.record(finish.status, &finish.message)
-            } => result,
-        };
+                }
+            })
+            .await;
         out["actions"] = json!(turn.actions);
         out["frames"] = json!(frames.get());
         let mut usage = turn.usage;
@@ -139,9 +136,9 @@ impl<'a> Request<'a> {
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
             let mut session = task.interrupt(out);
             if recipient == StopRecipient::ExecutionModel {
-                // The only surviving capabilities are the original model
-                // connection and the log. Never renegotiate a video task
-                // or resend a screenshot to obtain a closing message.
+                // HTTP uses a new text-only request. Live transports may
+                // reuse a clean link, but never reconnect or send a frame
+                // to obtain a report. No tool is dispatched in this phase.
                 let report = async {
                     let summary = session.prompt(REPORT)?;
                     let text = match self.route {
@@ -178,10 +175,19 @@ impl<'a> Request<'a> {
             }
             Ok(())
         } else {
+            // Publish success only after the listener has been removed
+            // and any last synchronous stop event has been accounted for.
+            let result = result.and_then(|finish| {
+                task.session.record(finish.status, &finish.message)?;
+                out["status"] = json!(finish.status);
+                out["message"] = json!(finish.message);
+                Ok(())
+            });
             task.finish(result, out).await
         };
         if let Some(connection) = sky {
-            connection.close().await;
+            // A stalled RTC peer must not hold the completed receipt.
+            let _ = timeout(Duration::from_secs(1), connection.close()).await;
         }
         if usage != Usage::default() {
             out["usage"] = json!(usage);
