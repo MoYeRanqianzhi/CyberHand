@@ -139,6 +139,12 @@ fn coordinate(args: &[String]) -> Result<desktop::Action> {
 }
 
 impl Action {
+    // Only new tasks and implicit resumes consult the agent and working
+    // directory. A pointer probe never creates or resumes a task.
+    fn needs_origin(&self, options: &Options) -> bool {
+        options.session.is_none() && !matches!(self, Self::ListDisplays | Self::Pointer)
+    }
+
     pub fn input(&self) -> Input {
         match self {
             Self::ListDisplays
@@ -193,17 +199,26 @@ pub struct Origin {
     pub(crate) directory: String,
 }
 
-impl Options {
-    // Resolve environment selectors in the invoking process. A service started
-    // in another repository or agent thread must never supply these defaults.
-    pub fn resolve(&mut self) -> Result<Origin> {
-        if self.session.is_none() && !self.resume {
-            self.session = env::var("CYBERHAND_SESSION").ok().filter(|s| !s.is_empty());
-        }
-        Ok(Origin {
+impl Origin {
+    fn current() -> Result<Self> {
+        Ok(Self {
             caller: session::caller(|k| env::var(k).ok()),
             directory: session::directory()?,
         })
+    }
+}
+
+impl Options {
+    // Resolve environment selectors in the invoking process. A service started
+    // in another repository or agent thread must never supply these defaults.
+    fn apply_environment(&mut self) {
+        if self.session.is_none() && !self.resume {
+            self.session = env::var("CYBERHAND_SESSION").ok().filter(|s| !s.is_empty());
+        }
+    }
+    pub fn resolve(&mut self) -> Result<Origin> {
+        self.apply_environment();
+        Origin::current()
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -266,7 +281,8 @@ impl Request {
         ensure!(
             caller.len() <= 4096
                 && !caller.contains('\0')
-                && (1..=128 * 1024).contains(&directory.len())
+                && directory.len() <= 128 * 1024
+                && (!directory.is_empty() || !self.action.needs_origin(&self.options))
                 && !directory.contains('\0'),
             "invalid desktop request origin"
         );
@@ -280,7 +296,17 @@ impl Request {
     /// A typed action determines its backend. Reusing a task is always explicit.
     pub fn new(action: Action, mut options: Options) -> Result<Self> {
         options.input = action.input();
-        let origin = options.resolve()?;
+        options.apply_environment();
+        // Canonicalizing a path can touch the filesystem or a network
+        // mount. Never do it for a query or an already identified task.
+        let origin = if action.needs_origin(&options) {
+            Origin::current()?
+        } else {
+            Origin {
+                caller: String::new(),
+                directory: String::new(),
+            }
+        };
         Ok(Self {
             options,
             action,
@@ -366,6 +392,36 @@ mod tests {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn missing_origin_is_valid_only_when_history_lookup_is_unnecessary() -> Result<()> {
+        let mut request = Request::new(Action::Pointer, Options::default())?;
+        assert!(request.origin.directory.is_empty() && request.origin.caller.is_empty());
+        request.validate()?;
+        request.action = Action::Screenshot;
+        request.options.session = None;
+        assert!(request.validate().is_err());
+        request.options.resume = true;
+        assert!(request.validate().is_err());
+        let request = Request::new(
+            Action::Screenshot,
+            Options {
+                session: Some(uuid::Uuid::new_v4().to_string()),
+                ..Default::default()
+            },
+        )?;
+        assert!(request.origin.directory.is_empty());
+        request.validate()?;
+        let implicit = Request::new(
+            Action::Screenshot,
+            Options {
+                resume: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(implicit.origin.directory, session::directory()?);
+        implicit.validate()
     }
 
     #[test]
