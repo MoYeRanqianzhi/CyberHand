@@ -62,7 +62,7 @@ $shot | Select-Object session, path, width, height
 | --- | --- |
 | Windows 坐标操作 | 交互式 Windows 桌面，目标程序需允许当前进程输入 |
 | Linux 坐标操作 | X11 与 XTEST。停止快捷键使用 XInput 2.1，光标使用 SHAPE 和 XFixes 4。暂不支持原生 Wayland |
-| 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线，快捷键监听还需要 X11 和 XInput 2.1。目标应用须暴露对应控件和操作 |
+| 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线，快捷键监听还需要 X11、XInput 2.1 和 XFixes。目标应用须暴露对应控件和操作 |
 | Skydive | 进程内采集和 H.264 编码。所选屏幕长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，坐标仍以原始画面为准 |
 
 桌面采集、输入、无障碍协议和光标均由 CyberHand 直接实现。Linux 版本将 D-Bus 客户端库编入可执行文件。使用 `exec` 时还需配置可访问的模型服务。
@@ -453,8 +453,19 @@ python tests/desktop.py target/debug/cyberhand --daemon
 python tests/accessibility.py target/debug/cyberhand
 python tests/accessibility.py target/debug/cyberhand --daemon
 cargo test --locked -p cyberhand-computer-use disconnect_cancels -- --ignored
-cargo test --locked --test transport -- --ignored --nocapture
+cargo test --locked --test transport -- --ignored --nocapture loopback
 ```
+
+停止快捷键的自动化测试使用 Rust 核心库和实际 CLI。下列命令在独立的 Linux 虚拟桌面运行，覆盖并发任务的按键来源、慢按和双击、按键释放、丢弃预读命令、模型收尾及主模型接收停止信息。测试会检查 Xvfb 进程，拒绝在普通桌面发送测试按键。
+
+```sh
+cargo build --release --locked --bin cyberhand
+CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
+  xvfb-run -a -s "-noreset -screen 0 1280x800x24" \
+  cargo test --locked --test transport -- --ignored --test-threads=1
+```
+
+用实体键盘核对默认快捷键时，选择可安全接收 Esc 的前台应用，运行 `cyberhand use --once wait 8000`。先间隔约一秒按两次，让等待正常结束并返回 `ok`。重新运行同一命令，400 毫秒内按下、松开并再次按下 Esc，应立即返回 `handoff` 和 `user_stop`。
 
 请在空闲的交互式桌面上运行桌面测试。Windows 路径加 `.exe`。`tests/desktop.py` 使用 Tk 和 Pillow，会移动鼠标、发送按键并在画布上画一笔。用 `--output pad.png` 可以只保存画布区域，文件名须未使用。Windows 可加 `--secondary` 在副屏测试全桌面输入、局部截图和模型坐标。
 
