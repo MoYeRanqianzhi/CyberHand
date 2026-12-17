@@ -173,7 +173,17 @@ pub async fn manage(home: &Path, args: &[String]) -> Result<Value> {
     {
         active.stop().await?;
     }
-    Ok(json!({"status":"ok","running":client.is_some(),"pid":client.as_ref().map(Client::pid)}))
+    let mut info =
+        json!({"status":"ok","running":client.is_some(),"pid":client.as_ref().map(Client::pid)});
+    if let Some(active) = client
+        && let Err(error) = active.check_compatibility()
+    {
+        if verb == "start" {
+            return Err(error);
+        }
+        info["warning"] = json!(error.to_string());
+    }
+    Ok(info)
 }
 
 pub async fn serve() -> Result<()> {
@@ -259,6 +269,7 @@ pub async fn connect(home: &Path) -> Result<()> {
     let mut client = Client::connect(home)
         .await?
         .context("start the desktop service with 'cyberhand use daemon start'")?;
+    client.check_compatibility()?;
     ensure!(client.can_execute(), "desktop service is at capacity");
     let mut lines = input()?;
     // Build the grammar once per connection. Each parse still owns fresh

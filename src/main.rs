@@ -10,7 +10,7 @@ use cyberhand_computer_use::{
 };
 mod resident;
 use serde_json::{Value, json};
-use std::env;
+use std::{env, io::Write, time::Duration};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -26,7 +26,8 @@ enum Cli {
 Pointer actions use the observed image, on the primary display by default.
 Use "cyberhand use list-displays" for IDs. Select the display again on resume.
 Keyboard actions go to the focused application.
-To stop, tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms)."#)]
+Default stop shortcut: tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms).
+A user_stop handoff ends desktop control before any text-only closing report."#)]
     Exec {
         #[command(flatten)]
         options: Options,
@@ -58,7 +59,8 @@ Local service (optional)
   cyberhand use connect      One JSON array of action arguments per line
                             A user stop returns one final receipt and closes this connection.
   By default, use connects to an existing service or runs once locally.
-  To stop an action, tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms).
+  Default stop shortcut: tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms).
+  On reason=user_stop, discard pending commands and wait for new user instructions.
 
 Coordinate actions (physical pixels, positive scroll right/down)
   list-displays    Read output IDs, origins and dimensions without starting a task.
@@ -224,13 +226,14 @@ fn main() {
         return;
     }
     let mut out = json!({"cursor":false});
+    let mut runtime = None;
     let result = match Cli::try_parse() {
         Ok(cli) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|rt| {
-                rt.block_on(async {
+                runtime.insert(rt).block_on(async {
                     tokio::select! {
                         biased;
                         _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("interrupted")),
@@ -251,8 +254,18 @@ fn main() {
     if out.is_null() {
         return;
     }
-    println!("{out}");
-    if result.is_err() || out["status"] == "error" {
+    // A blocking accessibility provider may outlive its cancelled future.
+    // Deliver the receipt before runtime teardown waits for those calls.
+    let mut stdout = std::io::stdout().lock();
+    let written = writeln!(stdout, "{out}").and_then(|()| stdout.flush());
+    drop(stdout);
+    let failed = written.is_err() || result.is_err() || out["status"] == "error";
+    if (failed || out["reason"] == "user_stop")
+        && let Some(runtime) = runtime
+    {
+        runtime.shutdown_timeout(Duration::from_millis(100));
+    }
+    if failed {
         std::process::exit(1)
     }
 }

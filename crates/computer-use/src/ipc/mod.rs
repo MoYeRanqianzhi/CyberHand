@@ -21,6 +21,10 @@ use tokio::{
 };
 
 const MAGIC: [u8; 4] = *b"CHU1";
+// Keep the management framing stable so an upgraded client can still
+// retire an older daemon. Desktop actions require an explicit agreement
+// on stop configuration, final receipts and connection termination.
+const STOP_PROTOCOL: u32 = 1;
 pub const MAX_REQUEST: usize = 512 * 1024;
 const MAX_INFO: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_JPEG: usize = 64 * 1024 * 1024;
@@ -148,6 +152,7 @@ pub struct Client {
     pipe: Option<native::Pipe>,
     pid: u32,
     control_only: bool,
+    compatible: bool,
 }
 
 impl Client {
@@ -167,6 +172,7 @@ impl Client {
                 pipe: Some(pipe),
                 pid: 0,
                 control_only: false,
+                compatible: false,
             };
             let response = client.exchange(Call::Status).await?;
             ensure!(
@@ -178,6 +184,7 @@ impl Client {
                 .context("missing desktop service pid")?
                 .try_into()?;
             client.control_only = response.info["control_only"] == true;
+            client.compatible = response.info["stop_protocol"] == STOP_PROTOCOL;
             Ok(Some(client))
         })
         .await
@@ -191,7 +198,17 @@ impl Client {
     /// Local eligibility, without a network probe. Cancellation and user
     /// stops close the pipe. Rejection before sending leaves it reusable.
     pub fn can_execute(&self) -> bool {
-        !self.control_only && self.pipe.is_some()
+        self.compatible && !self.control_only && self.pipe.is_some()
+    }
+
+    /// Check the negotiated stop semantics independently of service load.
+    /// An older daemon can still answer status and shutdown requests.
+    pub fn check_compatibility(&self) -> Result<()> {
+        ensure!(
+            self.compatible,
+            "incompatible desktop stop protocol. Run 'cyberhand use daemon stop' then 'cyberhand use daemon start'"
+        );
+        Ok(())
     }
 
     async fn exchange(&mut self, call: Call) -> Result<Response> {
@@ -215,6 +232,7 @@ impl Client {
     }
 
     pub async fn execute(&mut self, request: Request) -> Result<Response> {
+        self.check_compatibility()?;
         ensure!(!self.control_only, "desktop service is at capacity");
         ensure!(self.pipe.is_some(), "desktop connection closed");
         let result = self.exchange(Call::Use(Box::new(request))).await;
@@ -237,7 +255,7 @@ impl Client {
 
 fn status(running: bool) -> Response {
     Response {
-        info: json!({"status":"ok", "pid":std::process::id(), "running":running}),
+        info: json!({"status":"ok", "pid":std::process::id(), "running":running, "stop_protocol":STOP_PROTOCOL}),
         jpeg: None,
     }
 }
@@ -417,6 +435,45 @@ mod tests {
             Call::Status
         ));
         assert!(frame(&image.info, Some(MAX_JPEG + 1)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_service_only_receives_management_requests() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let mut listener = native::Listener::bind(path)?;
+        let server = async {
+            for advertised in [None, Some(STOP_PROTOCOL + 1)] {
+                let mut pipe = listener.accept().await?;
+                assert!(matches!(receive_call(&mut pipe).await?, Call::Status));
+                let mut response = status(true);
+                let fields = response.info.as_object_mut().unwrap();
+                fields.remove("stop_protocol");
+                if let Some(version) = advertised {
+                    fields.insert("stop_protocol".into(), json!(version));
+                }
+                reply(&mut pipe, &response).await?;
+                assert!(matches!(receive_call(&mut pipe).await?, Call::Stop));
+                final_reply(&mut pipe, &status(false)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            for _ in 0..2 {
+                let mut client = Client::connect(path).await?.unwrap();
+                assert!(!client.can_execute());
+                let request = Request::new(Action::Pointer, Options::default())?;
+                let error = client.execute(request).await.err().unwrap();
+                assert!(error.to_string().contains("daemon stop"));
+                client.stop().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
         Ok(())
     }
 
