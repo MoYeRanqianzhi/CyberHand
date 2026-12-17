@@ -170,6 +170,9 @@ async fn native_computer_loopback() -> Result<()> {
                             result["executed"] == 0 && result["error"].is_string(),
                             "preflight failure must be recoverable"
                         );
+                        let error = result["error"].as_str().unwrap();
+                        ensure!(error.contains("actions[1]"), "missing action index");
+                        ensure!(error.contains(if scenario == "chord" { "key" } else { "image" }));
                     }
                 }
                 if i == 9 {
@@ -241,6 +244,69 @@ async fn native_computer_loopback() -> Result<()> {
             assert_eq!(result["actions"], 0, "partial batch delivered");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "runs the CLI without images or physical input on an idle desktop"]
+async fn rejected_batches_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let models = json!({"providers":{"lab":{"api":"chat","base_url":format!("http://{}/v1",server.local_addr()?),
+        "models":[{"id":"test","input":["text","image"]}]}}});
+    fs::write(home.path().join("models.json"), models.to_string())?;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
+    )?;
+    // Two failures, a valid wait and three more failures. The wait resets
+    // the streak. No prefix of any rejected batch may reach the desktop.
+    let peer = async {
+        for i in 0..6 {
+            let (mut socket, body) = request(&server).await?;
+            if i > 0 {
+                let messages = body["messages"].as_array().unwrap();
+                let output = messages.last().unwrap()["content"].as_str().unwrap();
+                let result: Value = serde_json::from_str(output)?;
+                if i == 3 {
+                    ensure!(result["executed"] == 1);
+                } else {
+                    ensure!(result["executed"] == 0 && !output.contains("private-value"));
+                    ensure!(output.contains("actions[1]"));
+                    if i == 1 {
+                        ensure!(output.contains("handoff separately"));
+                    }
+                }
+            }
+            let mut actions = vec![json!({"type":"wait","ms":1})];
+            if i != 2 {
+                let kind = if i == 0 { "handoff" } else { "private-value" };
+                actions.push(json!({"type":kind,"text":"private-value"}));
+            }
+            let call = (format!("call-{i}"), json!({"actions":actions}));
+            respond(
+                &mut socket,
+                model_turn("chat", "", Some((&call.0, "computer", call.1)), 10),
+            )
+            .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(execute(home.path(), &[]), peer)
+    })
+    .await??;
+    ensure!(
+        result["status"] == "handoff" && result["actions"] == 1,
+        "{result}"
+    );
+    ensure!(result["reason"].is_null() && result["usage"]["input_tokens"] == 60);
+    let id = result["session"].as_str().unwrap();
+    let log = fs::read_to_string(home.path().join(format!("sessions/{id}.jsonl")))?;
+    ensure!(!log.contains("private-value") && log.matches("computer rejected").count() == 5);
+    let last: Value = serde_json::from_str(log.lines().last().unwrap())?;
+    ensure!(last["role"] == "handoff" && last["text"] == result["message"]);
     Ok(())
 }
 

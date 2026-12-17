@@ -260,7 +260,9 @@ HTTP 模式按模型的 `context_window` 自动压缩。建议填入实际部署
 
 `read`、`glob` 和 `grep` 的结果带有 `next_offset`。有下一页时，使用相同参数并将该值作为 `offset` 传入。目录和检索按结果条数计，正文按字符计。比如查某批笔记里的发票，可用 `grep` 传入 `{"pattern":"发票","glob":"orders/**/*.md"}`，再把命中项的 `path` 和 `offset` 交给 `read` 查看上下文。
 
-通过 `models.json` 接入的三种 HTTP 协议每轮至多调用一个函数。桌面工具 `computer` 接受 1 至 32 个有序动作，先检查整批格式、坐标、按键或当前控件引用。预检失败时整批都不执行，模型收到 `executed: 0` 后可以纠正。执行中途出错时，前面的动作可能已经生效。需要观察中间结果时分批调用。移动笔记用 `move(from, to)`，移动鼠标用 `computer` 的 `{"actions":[{"type":"move","at":[x,y]}]}`。记忆操作和 `screenshot` 请求不计入桌面动作数。
+通过 `models.json` 接入的三种 HTTP 协议每轮至多调用一个函数。桌面工具 `computer` 接受 1 至 32 个有序动作，先检查整批格式、坐标、按键或当前控件引用。需要观察中间结果时分批调用。移动笔记用 `move(from, to)`，移动鼠标用 `computer` 的 `{"actions":[{"type":"move","at":[x,y]}]}`。记忆操作和 `screenshot` 请求不计入桌面动作数。
+
+预检失败时整批都不执行。模型会收到 `executed: 0` 和纠正提示，单个动作的问题会标出从零开始的数组下标。连续三次 `computer` 调用都未通过预检时，`exec` 返回 `handoff`，由调用方核对已有进度。这个限制只适用于连续预检失败。若动作在执行中途出错，前面的动作可能已经生效，继续前也要先检查桌面。
 
 Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@memory ` 前缀传递一条 JSON 记忆请求，结果通过命令回执和 `computer.inspect` 返回。键盘输入不会触发记忆调用。该约定已通过本地回环测试，接入真实服务时还需确认模型能发送标签并读取回执。
 

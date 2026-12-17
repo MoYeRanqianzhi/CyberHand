@@ -28,7 +28,7 @@ pub(super) fn guide(turn: &Turn<'_>) -> Result<String> {
     let format = if turn.request.line_actions {
         "For desktop actions, return one complete JSON object per line without Markdown. Each line executes immediately."
     } else {
-        "Use only the supplied functions. For desktop actions call computer with an actions array. The move function only moves or renames notes. A computer result confirms delivery. Inspect the current observation to verify the outcome before repeating an action, especially a click or submission."
+        "Use only the supplied functions. For desktop actions call computer with an actions array. The move function only moves or renames notes. A computer result confirms delivery. Inspect the current observation to verify the outcome before repeating an action, especially a click or submission. Once verified, call handoff directly as a separate function. Never put handoff inside actions."
     };
     let tools = if turn.request.route == Route::LiveJpeg {
         format!(
@@ -119,31 +119,58 @@ fn computer_tool(route: Route) -> Tool {
     }
 }
 
-fn desktop_batch(arguments: &str, size: Option<[i32; 2]>) -> Result<Vec<Value>> {
+fn desktop_batch(
+    arguments: &str,
+    size: Option<[i32; 2]>,
+    refs: &HashSet<String>,
+    validate_keys: impl Fn(&crate::desktop::Action) -> Result<()>,
+) -> Result<Vec<Value>> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Batch {
         actions: Vec<Value>,
     }
-    let batch: Batch = serde_json::from_str(arguments)?;
+    // Only the outer diagnostic goes to the model. Parser and platform
+    // errors may quote private text or values supplied by the desktop.
+    let batch: Batch =
+        serde_json::from_str(arguments).context("Supply only an actions array to computer.")?;
     ensure!(
         (1..=32).contains(&batch.actions.len()),
-        "expected 1 to 32 desktop actions"
+        "Supply 1 to 32 actions. To finish, call handoff separately."
     );
     // Reject malformed or off-screen gestures anywhere in the batch before
     // injecting the first action. A changing target is checked again on use.
-    for action in &batch.actions {
+    for (i, action) in batch.actions.iter().enumerate() {
+        ensure!(
+            action["type"] != "handoff",
+            "actions[{i}] cannot finish a task. Call handoff separately with completed and text."
+        );
         if let Some(bounds) = size {
-            let a: crate::desktop::Action = serde_json::from_value(action.clone())?;
-            a.validate(bounds)?;
+            use crate::desktop::Action;
+            let a: Action = serde_json::from_value(action.clone()).with_context(|| {
+                format!("actions[{i}] has an unsupported type or fields. Use the desktop action examples.")
+            })?;
+            a.validate(bounds).with_context(|| {
+                format!("actions[{i}] has invalid values. Check the action limits and stay inside the {}x{} image.", bounds[0], bounds[1])
+            })?;
+            if matches!(
+                a,
+                Action::Press { .. } | Action::Hold { .. } | Action::Modified { .. }
+            ) {
+                validate_keys(&a).with_context(|| format!("actions[{i}] uses an invalid key or chord. Check the keyboard layout and key names."))?;
+            }
         } else {
             use cyberhand_computer_use::access::Action;
-            let a: Action = serde_json::from_value(action.clone())?;
+            let a: Action = serde_json::from_value(action.clone()).with_context(|| {
+                format!("actions[{i}] must be an accessibility action with a control ref.")
+            })?;
             ensure!(
-                !matches!(a, Action::Find(_) | Action::Read { .. }),
-                "use the current control tree"
+                !matches!(a, Action::Find(_) | Action::Read { .. })
+                    && action["ref"].as_str().is_some_and(|id| refs.contains(id)),
+                "actions[{i}] must use a ref from the current control tree."
             );
-            a.summary()?;
+            a.summary()
+                .with_context(|| format!("actions[{i}] has invalid control arguments."))?;
         }
     }
     Ok(batch.actions)
@@ -277,31 +304,17 @@ impl Reply {
                 } else {
                     Some(turn.operator.desktop()?.size())
                 };
-                let prepared = desktop_batch(&tool.arguments, bounds).and_then(|actions| {
-                    for action in &actions {
-                        if bounds.is_none() {
-                            ensure!(
-                                action["ref"].as_str().is_some_and(|id| refs.contains(id)),
-                                "use a ref from the current observation"
-                            );
-                        } else if matches!(
-                            action["type"].as_str(),
-                            Some("press" | "hold" | "modified")
-                        ) {
-                            turn.operator
-                                .desktop()?
-                                .validate_keys(&serde_json::from_value(action.clone())?)?;
-                        }
-                    }
-                    Ok(actions)
+                let prepared = desktop_batch(&tool.arguments, bounds, refs, |action| {
+                    turn.operator.desktop()?.validate_keys(action)
                 });
-                let Ok(actions) = prepared else {
+                let actions = match prepared {
+                    Ok(actions) => actions,
                     // Only preflight errors are safe to correct automatically.
                     // Once delivery starts an error can mean partial success.
-                    self.tool_result = Some(
-                        json!({"executed":0,"error":"Invalid action batch. Check all action types, coordinates, keys and current control refs. Nothing was executed."}),
-                    );
-                    return Ok(None);
+                    Err(error) => {
+                        self.tool_result = Some(json!({"executed":0,"error":error.to_string()}));
+                        return Ok(None);
+                    }
                 };
                 let count = actions.len();
                 for action in actions {
@@ -411,6 +424,7 @@ struct Driver<'a, 'b> {
     reply: Reply,
     request_id: u64,
     first_event: u64,
+    rejected_batches: u8,
 }
 
 // Keep the observation valid JSON even on a small window. Prefer the
@@ -567,6 +581,20 @@ impl Runtime for Driver<'_, '_> {
         if let Some(done) = done {
             return Ok(Step::Finish(done));
         }
+        // A fresh screenshot cannot resolve a malformed call. Allow two
+        // corrections, then return control with the last rejection already
+        // journaled. Successful calls never consume a task-wide step budget.
+        if name == Some("computer") && failed {
+            self.rejected_batches += 1;
+            if self.rejected_batches == 3 {
+                return Ok(Step::Finish(Finish {
+                    status: "handoff",
+                    message: "Three consecutive computer batches failed validation. None of those batches ran. Check earlier actions before continuing.".into(),
+                }));
+            }
+        } else {
+            self.rejected_batches = 0;
+        }
         if turn.session.next_id() == start {
             // A legacy text-only memory request or observation has no
             // desktop action and no native provider call ID.
@@ -652,6 +680,7 @@ async fn rounds(
         refs: HashSet::new(),
         requested: false,
         reply: Reply::default(),
+        rejected_batches: 0,
     };
     agent::run(&req.client, &session, context, &mut driver, stats).await
 }
@@ -671,6 +700,12 @@ pub(super) async fn run(turn: &mut Turn<'_>, stats: &mut Stats) -> Result<Finish
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_batch(arguments: &str, size: Option<[i32; 2]>) -> Result<Vec<Value>> {
+        desktop_batch(arguments, size, &HashSet::from(["@sabc:e1".into()]), |_| {
+            Ok(())
+        })
+    }
 
     #[test]
     fn a_small_observation_retains_whole_focused_controls_and_only_their_refs() -> Result<()> {
@@ -700,7 +735,7 @@ mod tests {
         let click = json!({"type":"click","at":[119,79]});
         let batch = |actions: Vec<Value>| json!({"actions":actions}).to_string();
         assert_eq!(
-            desktop_batch(&batch(vec![click.clone(); 32]), bounds)?.len(),
+            check_batch(&batch(vec![click.clone(); 32]), bounds)?.len(),
             32
         );
         for actions in [
@@ -721,7 +756,7 @@ mod tests {
                 json!({"type":"modified","modifiers":["ctrl"],"action":{"type":"text","text":"private"}}),
             ],
         ] {
-            assert!(desktop_batch(&batch(actions), bounds).is_err());
+            assert!(check_batch(&batch(actions), bounds).is_err());
         }
         Ok(())
     }
@@ -730,11 +765,12 @@ mod tests {
     fn computer_calls_cannot_cross_input_backends() -> Result<()> {
         let control = r#"{"actions":[{"type":"check","ref":"@sabc:e1"}]}"#;
         let pointer = r#"{"actions":[{"type":"move","at":[1,2]}]}"#;
-        assert_eq!(desktop_batch(control, None)?.len(), 1);
-        assert!(desktop_batch(control, Some([800, 600])).is_err());
-        assert!(desktop_batch(pointer, None).is_err());
-        assert!(desktop_batch(r#"{"actions":[{"type":"read","ref":"@sabc:e1"}]}"#, None).is_err());
-        assert!(desktop_batch(r#"{"actions":[{"type":"focus","ref":"e1"}]}"#, None).is_err());
+        assert_eq!(check_batch(control, None)?.len(), 1);
+        assert!(check_batch(control, Some([800, 600])).is_err());
+        assert!(check_batch(pointer, None).is_err());
+        assert!(check_batch(r#"{"actions":[{"type":"read","ref":"@sabc:e1"}]}"#, None).is_err());
+        assert!(check_batch(r#"{"actions":[{"type":"focus","ref":"e1"}]}"#, None).is_err());
+        assert!(check_batch(r#"{"actions":[{"type":"focus","ref":"@sabc:e2"}]}"#, None).is_err());
         Ok(())
     }
 
