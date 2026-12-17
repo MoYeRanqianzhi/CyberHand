@@ -12,6 +12,7 @@ use windows_sys::Win32::{
     },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+mod duplication;
 
 pub(crate) struct Native {
     primary: Display,
@@ -237,7 +238,8 @@ impl Drop for Bitmap {
 pub struct ScreenCapture {
     display: Display,
     region: Region,
-    bitmap: Bitmap,
+    bitmap: Option<Bitmap>,
+    acceleration: duplication::Stream,
 }
 
 impl ScreenCapture {
@@ -251,7 +253,7 @@ impl ScreenCapture {
         Self::for_region(display, display.bounds())
     }
 
-    /// Read a rectangle in absolute desktop pixels. Allocate a DIB for
+    /// Read a rectangle in absolute desktop pixels. Allocate surfaces for
     /// just this rectangle while retaining the complete monitor binding.
     pub fn for_region(display: &Display, region: Region) -> Result<Self> {
         let _physical = PhysicalPixels::enter()?;
@@ -260,12 +262,27 @@ impl ScreenCapture {
         Ok(Self {
             display: display.clone(),
             region,
-            bitmap: Bitmap::new(region.size)?,
+            bitmap: None,
+            acceleration: duplication::Stream::default(),
         })
     }
 
     pub fn size(&self) -> Point {
         self.region.size
+    }
+
+    /// Prepare a long-running stream. Initialization overlaps ordinary GDI
+    /// reads. A short-lived embedder can omit this to avoid loading GPU
+    /// drivers into its process. Only large frames justify GPU readback.
+    pub fn prepare_stream(&mut self) {
+        let [w, h] = self.region.size;
+        let area = i64::from(w) * i64::from(h);
+        let output = i64::from(self.display.width) * i64::from(self.display.height);
+        // Duplication tracks the whole output even for a partial copy.
+        // Keep small and medium crops on the region-sized GDI path.
+        if area >= 2_000_000 && area >= output - output / 4 {
+            self.acceleration.start(&self.display, self.region);
+        }
     }
 
     /// The next capture reuses this storage. Refuse a display resize so a
@@ -274,6 +291,17 @@ impl ScreenCapture {
         let _physical = PhysicalPixels::enter()?;
         let [w, h] = self.size();
         verify_display(&self.display)?;
+        if let Some(pixels) = self.acceleration.read() {
+            verify_display(&self.display)?;
+            // Release the bootstrap DIB as soon as the mapped texture
+            // supplies the frame. Recreate it only for an actual GDI read.
+            self.bitmap = None;
+            return Ok(pixels);
+        }
+        let bitmap = match &mut self.bitmap {
+            Some(bitmap) => bitmap,
+            None => self.bitmap.insert(Bitmap::new([w, h])?),
+        };
         let [x, y] = self.region.at;
         // SAFETY: the selected bitmap belongs to this thread. Release the
         // screen DC on every path and flush pending writes before borrowing
@@ -281,14 +309,11 @@ impl ScreenCapture {
         unsafe {
             let dc = GetDC(null_mut());
             ensure!(!dc.is_null(), "cannot acquire screen");
-            let ok = BitBlt(self.bitmap.dc, 0, 0, w, h, dc, x, y, SRCCOPY);
+            let ok = BitBlt(bitmap.dc, 0, 0, w, h, dc, x, y, SRCCOPY);
             ReleaseDC(null_mut(), dc);
             ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
             verify_display(&self.display)?;
-            Ok(std::slice::from_raw_parts(
-                self.bitmap.data,
-                self.bitmap.len,
-            ))
+            Ok(std::slice::from_raw_parts(bitmap.data, bitmap.len))
         }
     }
 }

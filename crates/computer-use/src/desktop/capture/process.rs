@@ -146,6 +146,10 @@ pub fn capture_helper() -> Result<()> {
                 Ok(screen) => current = Some((display, region, screen)),
                 Err(e) => return report(&mut output, e),
             }
+        } else if let Some((_, _, screen)) = &mut current {
+            // Only a second read proves this is a burst. An isolated
+            // screenshot should never pay the driver initialization cost.
+            screen.prepare_stream();
         }
         let pixels = match current.as_mut().unwrap().2.frame() {
             Ok(pixels) => pixels,

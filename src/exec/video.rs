@@ -88,6 +88,8 @@ pub(super) async fn stream(
     let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut screen = ScreenCapture::for_display(&display)?;
+        #[cfg(windows)]
+        screen.prepare_stream();
         let mut video = Video::new(screen.size())?;
         let start = Instant::now();
         // COM/GDI and X11 state stay on one thread. Dropping the stream

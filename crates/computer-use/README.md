@@ -120,6 +120,8 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
 
+在 Windows 上持续读取大图时，可在采集线程上调用一次 `screen.prepare_stream()`。区域至少有 200 万像素且覆盖所选屏幕的 75% 时，库会异步初始化 DXGI 和 D3D11。初始化期间仍可调用 `frame()`。直接借用紧密排列的映射，行尾带填充时只复制有效像素。若没有取得本次请求之后提交的新画面，或驱动不支持桌面复制，会改用 GDI 读取。此路径会在宿主中加载图形驱动，增加活动时的内存开销。只取少量截图时可以省略这一步。
+
 `ScreenCapture::for_region(&output, region)` 只分配并读取指定矩形的像素。此底层接口的 `region.at` 始终使用全桌面坐标。若已有屏内坐标，用 `output.desktop_point([x, y])?` 转换。每次读取都会核对原显示器的身份和布局。
 
 用 `desktop::jpeg(data, size)?` 将一帧编码为质量 85、色度采样 4:2:0 的 JPEG。下面的命令用相同的合成图比较两种编码器的耗时、输出大小和 RGB 平均绝对误差。它无需桌面，只测编码耗时，不包括屏幕采集和 IPC。
@@ -129,6 +131,8 @@ cargo test --release -p cyberhand-computer-use --test capture compare_jpeg_codec
 ```
 
 连续向同一个 `Computer` 请求相同显示器、相同区域的截图时，采集线程可以复用原生画面缓冲区、JPEG 编码器和编码输出缓冲区。空闲 500 毫秒后线程退出。每个进程最多有两个这样的线程，包括请求取消后仍在完成编码的线程。返回的压缩数据由 Rust 独立持有，编码器可以立即处理下一帧。
+
+默认的 `Computer` 和自行托管的 `Server` 都在进程内采集，不会重新启动宿主程序。Windows 可能在释放 GDI 对象后仍保留部分共享桌面映射。独立 CLI 的常驻服务将大图采集放在同一二进制的短时子进程中，子进程退出时释放这些映射。
 
 用下列命令分别测量编码器复用、原生采集和进程内截图。后两项需要交互式桌面。编码器测试对同一输入交错测量两条路径，并逐帧核对 JPEG 字节。
 
