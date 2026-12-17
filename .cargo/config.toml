@@ -1,0 +1,12 @@
+# A clean desktop need not have the Visual C++ Redistributable installed.
+# Apply the same runtime choice to Rust and to native code built by cc.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Link the C++ runtime at the final executable link. The compiler driver
+# searches its own library directory there, without a host-specific path.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-l:libstdc++.a"]
+
+[env]
+CXXSTDLIB_x86_64_unknown_linux_gnu = ""
