@@ -34,7 +34,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。按原图像素给出坐标。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
 
-`Action::Snapshot` 和 `Action::Accessibility` 使用本机的 `agent-desktop`。Windows 需要 1.4.0 及以上版本，Linux 需要用户会话总线和 AT-SPI。操作控件时传入创建引用的任务 ID。
+`Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。无障碍操作不注入键鼠事件。
+
+从 `info["data"]["windows"]` 中取得窗口 `id`，通过 `Options.window_id` 指定快照目标。操作控件时将快照的任务 ID 传入 `Options.session`，使用 `info["data"]["nodes"]` 中的完整 `ref_id`。每个任务仅保留最新快照的引用。控件不可用或身份改变时重新观察，避免重复提交已经生效的动作。
 
 ### 连续读取原始帧
 
@@ -84,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Request::new` 在调用进程中解析会话选择、外部 Agent 对话 ID 和工作目录。默认创建新任务。设置 `Options.session` 可指定任务 UUID，设置 `Options.resume` 可按对话或目录恢复。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针固定为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
 
-Windows 命名管道和 Linux 抽象 Unix 套接字只服务本机同用户进程。拥有相同用户权限的其他程序也可能调用服务。只在受信任的桌面运行服务，保护好状态目录和无障碍适配器。IPC 不传递模型设置、程序路径或图片保存路径。截图以二进制 JPEG 返回，由接收方决定是否落盘。
+Windows 命名管道和 Linux 抽象 Unix 套接字只服务本机同用户进程。拥有相同用户权限的其他程序也可能调用服务。只在受信任的桌面运行服务，保护好状态目录。IPC 不传递模型设置、程序路径或图片保存路径。截图以二进制 JPEG 返回，由接收方决定是否落盘。
 
 ## 许可
 

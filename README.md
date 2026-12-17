@@ -25,7 +25,7 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 | Windows | `x86_64-pc-windows-msvc.zip` | 用 PowerShell 运行 `Get-FileHash .\cyberhand-*.zip -Algorithm SHA256`，与清单中同名文件的摘要比对 |
 | Linux X11 | `x86_64-unknown-linux-gnu.tar.gz` | 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认下载的文件显示 `OK` |
 
-压缩包包含 CLI、说明和许可证。Linux 预编译包在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
+压缩包包含一个可独立运行的 CLI、说明和许可证。只复制可执行文件即可使用，无需安装桌面自动化工具、FFmpeg 或额外的编解码库。Linux 预编译包在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
 
 ### 从源码构建
 
@@ -46,10 +46,10 @@ $shot | Select-Object session, path, width, height
 | --- | --- |
 | Windows 坐标操作 | 交互式 Windows 桌面，目标程序需允许当前进程输入 |
 | Linux 坐标操作 | X11 与 XTEST。光标还使用 SHAPE 和 XFixes 4。暂不支持原生 Wayland |
-| 无障碍操作 | `agent-desktop` 原生程序。Windows 要求 1.4.0 及以上，Linux 需要 AT-SPI 与用户会话总线 |
+| 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线。目标应用须暴露对应控件和操作 |
 | Skydive | 进程内采集和 H.264 编码。主屏长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，绝对坐标沿用原始屏幕 |
 
-无障碍程序可以用 `CYBERHAND_AGENT_DESKTOP` 指定绝对路径，也可放入 PATH。Windows 支持与 CyberHand 同目录的 `agent-desktop.exe`，也会检查 npm 安装目录中的原生二进制。旧版 Windows 适配器会让部分控件自动获得焦点，CyberHand 会拒绝使用它。
+桌面采集、输入、无障碍协议和光标均由 CyberHand 直接实现。Linux 版本将 D-Bus 客户端库编入可执行文件。使用 `exec` 时还需配置可访问的模型服务。
 
 ## 单次操作与常驻服务
 
@@ -97,7 +97,7 @@ with subprocess.Popen(
 
 ### 隔离与空闲行为
 
-后台只接受本机连接。Windows 使用禁止远程访问的命名管道，核对用户、登录会话、完整性级别和提权状态。Linux 使用抽象 Unix 套接字，双方核对 UID。请在同一个配置目录和桌面环境中启动与使用服务。更换无障碍程序路径或桌面环境后重新启动服务。光标配置会在每个动作开始时重新读取。
+后台只接受本机连接。Windows 使用禁止远程访问的命名管道，核对用户、登录会话、完整性级别和提权状态。Linux 使用抽象 Unix 套接字，双方核对 UID。请在同一个配置目录和桌面环境中启动与使用服务。更换桌面会话或总线后重新启动服务。光标配置会在每个动作开始时重新读取。
 
 同一用户、同一权限范围内的其他程序也能调用服务并操作桌面，任务 UUID 和调用方对话 ID 只用于选择任务。请在受信任的用户环境中运行。服务允许 32 个操作连接，另留两个短时连接用于查询和停止。空闲时不采集屏幕、不轮询指针。坐标动作结束时立即恢复系统指针，窗口和字体最多保留 2 秒供下次动作复用。
 
@@ -227,7 +227,9 @@ $tree.data
 & $ch exec --input accessibility --window-id $windowId "查看复选框是否已勾选"
 ```
 
-将 `$windowId` 设为窗口列表返回的 ID，将 `$ref` 设为快照中该控件的完整 `ref_id`。引用只在所属任务中使用，界面改变后应重新获取。可用动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。
+从 `data.windows` 中选择窗口的 `id`，再从快照的 `data.nodes` 中选择控件的完整 `ref_id`。每个任务只接受最新快照的引用。重新快照、窗口关闭或控件身份改变后，请重新观察。未指定选择器时，快照读取前台窗口。控件动作始终回到快照所属窗口，无法确认身份时会报错。快照的 `truncated` 为真时，返回的控件树不完整。
+
+可用动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。任务目录中的 `.refs` 文件只记录最新快照的原生身份和校验信息，不保存控件树、屏幕坐标或输入文本。应用报告为密码的控件会隐藏名称和值。
 
 ## Agent 光标
 

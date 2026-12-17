@@ -42,9 +42,7 @@ fn launch(home: &Path) -> Result<impl FnMut() -> io::Result<Option<String>>> {
         "DISPLAY",
         "XAUTHORITY",
         "DBUS_SESSION_BUS_ADDRESS",
-        "GTK_MODULES",
-        "CYBERHAND_AGENT_DESKTOP",
-        "AGENT_DESKTOP_HOME",
+        "AT_SPI_BUS_ADDRESS",
     ] {
         if let Some(value) = env::var_os(name) {
             command.env(name, value);

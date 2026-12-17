@@ -1,13 +1,32 @@
-//! A strictly semantic agent-desktop adapter. A model can name a control
-//! within its task's snapshot namespace, never a program, path or CLI switch.
-use crate::{cursor::Overlay, desktop::Point};
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{env, path::PathBuf, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+//! Native, task-scoped accessibility. A control reference selects a live
+//! semantic element and never grants authority to inject physical input.
+#[cfg(windows)]
+#[path = "access/windows.rs"]
+mod native;
+#[cfg(target_os = "linux")]
+#[path = "access/linux.rs"]
+mod native;
 
-#[derive(Debug, Serialize, Deserialize)]
+use crate::{cursor::Overlay, desktop::Point};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, oneshot},
+    time::timeout,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
     Click {
@@ -92,137 +111,231 @@ impl Action {
     }
 }
 
-pub struct Client {
-    program: PathBuf,
-    session: String,
-    target: Option<String>,
-    #[cfg(windows)]
-    owner_file: PathBuf,
-    #[cfg(windows)]
-    _adapter: std::fs::File,
+/// Window IDs are opaque and belong to one native desktop. Resolve the
+/// selector only on observation. An action always uses the snapshot owner,
+/// even when a different window has since become active.
+#[derive(Clone, Default)]
+struct Target {
+    app: Option<String>,
+    window: Option<String>,
+}
+#[derive(Serialize)]
+struct Window {
+    id: String,
+    title: String,
+    app: String,
+    active: bool,
+}
+impl Target {
+    fn matches(&self, w: &Window) -> bool {
+        self.window.as_ref().is_none_or(|id| id == &w.id)
+            && self.app.as_ref().is_none_or(|s| {
+                let needle = s.to_lowercase();
+                w.app.to_lowercase().trim_end_matches(".exe") == needle.trim_end_matches(".exe")
+                    || w.title.to_lowercase().contains(&needle)
+            })
+    }
+
+    fn select<T>(&self, windows: Vec<(Window, T)>) -> Result<(Window, T)> {
+        let mut candidates = windows.into_iter().filter(|(w, _)| {
+            if self.window.is_none() && self.app.is_none() {
+                w.active
+            } else {
+                self.matches(w)
+            }
+        });
+        let first = candidates
+            .next()
+            .context("no matching accessible window. Use list-windows and --window-id")?;
+        ensure!(
+            candidates.next().is_none(),
+            "ambiguous target. Choose --window-id"
+        );
+        Ok(first)
+    }
 }
 
-// On Windows invoke the actual executable. Passing arbitrary field text to
-// npm's cmd.exe shim would make the shell an unintended second parser.
-fn program() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("CYBERHAND_AGENT_DESKTOP") {
-        let path = PathBuf::from(path);
+const MAX_CONTROLS: usize = 4096;
+const MAX_DEPTH: usize = 64;
+const MAX_INDEX: usize = 4 << 20;
+const DEADLINE: Duration = Duration::from_secs(15);
+
+// Only the latest generation of opaque native identities survives a CLI
+// exit. Titles, field values, names and screen rectangles stay in memory.
+#[derive(Serialize, Deserialize)]
+struct Index {
+    snapshot: String,
+    owner: native::Owner,
+    keys: Vec<native::Key>,
+}
+
+impl Index {
+    fn resolve(mut self, id: &str) -> Result<(native::Owner, native::Key)> {
+        let (snapshot, index) = id
+            .strip_prefix('@')
+            .and_then(|s| s.split_once(":e"))
+            .context("invalid control ref")?;
         ensure!(
-            path.is_absolute() && path.is_file(),
-            "CYBERHAND_AGENT_DESKTOP must name an absolute executable"
+            snapshot == self.snapshot,
+            "stale or foreign control ref. Take a new snapshot"
         );
-        #[cfg(windows)]
-        ensure!(
-            path.extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("exe")),
-            "expected agent-desktop.exe"
-        );
-        return Ok(path);
+        let n: usize = index.parse()?;
+        ensure!((1..=self.keys.len()).contains(&n), "unknown control ref");
+        Ok((self.owner, self.keys.swap_remove(n - 1)))
     }
-    // A portable installation can keep both signed-off binaries together.
-    // Never resolve an executable relative to a task's working directory.
-    #[cfg(windows)]
-    if let Some(dir) = env::current_exe()?.parent() {
-        let exe = dir.join("agent-desktop.exe");
-        if exe.is_file() {
-            return Ok(exe);
+}
+
+struct Snapshot {
+    window: Window,
+    nodes: Vec<Value>,
+    index: Index,
+    truncated: bool,
+}
+impl Snapshot {
+    fn new(window: Window, owner: native::Owner) -> Self {
+        Self {
+            window,
+            nodes: Vec::new(),
+            index: Index {
+                snapshot: format!("s{}", uuid::Uuid::new_v4().simple()),
+                owner,
+                keys: Vec::new(),
+            },
+            truncated: false,
         }
     }
-    for dir in
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute())
-    {
-        let program = dir.join(if cfg!(windows) {
-            "agent-desktop.exe"
-        } else {
-            "agent-desktop"
-        });
-        if program.is_file() {
-            return Ok(program);
-        }
-        #[cfg(windows)]
-        {
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "x64"
-            };
-            let exe = dir.join(format!(
-                "node_modules/agent-desktop/bin/agent-desktop-win32-{arch}.exe"
+
+    fn push(&mut self, mut node: Value, key: Option<native::Key>, depth: usize) {
+        if let Some(key) = key {
+            self.index.keys.push(key);
+            node["ref_id"] = json!(format!(
+                "@{}:e{}",
+                self.index.snapshot,
+                self.index.keys.len()
             ));
-            if exe.is_file() {
-                return Ok(exe);
+        }
+        node["depth"] = json!(depth);
+        self.nodes.push(node);
+    }
+
+    fn publish(self, path: &Path) -> Result<Value> {
+        // The task writer lock excludes other observers and actions. A
+        // partial write fails closed on the next lookup. Never truncate
+        // the old generation until all serialization checks have passed.
+        let bytes = serde_json::to_vec(&self.index)?;
+        ensure!(bytes.len() <= MAX_INDEX, "accessibility index too large");
+        let mut file = crate::session::private_file(path, false)?;
+        file.set_len(0)?;
+        file.write_all(&bytes)?;
+        Ok(
+            json!({"snapshot_id": self.index.snapshot, "window":self.window,
+            "nodes": self.nodes, "truncated":self.truncated}),
+        )
+    }
+}
+
+fn short(text: &str) -> &str {
+    &text[..text.floor_char_boundary(1024)]
+}
+
+// A provider call already in flight cannot always be interrupted. Bound
+// concurrency across cancelled requests and check again immediately before
+// every mutating call, including repeated scroll steps.
+struct Job(Arc<AtomicBool>);
+impl Job {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.0.load(Ordering::Acquire),
+            "accessibility operation cancelled"
+        );
+        Ok(())
+    }
+
+    // Providers may queue a toolkit event and return before its UI thread
+    // has processed it. Poll only the resulting state, never repeat input.
+    fn confirm(&self, mut observed: impl FnMut() -> Result<bool>) -> Result<()> {
+        for delay in [0, 2, 4, 8, 16, 32, 64, 128] {
+            self.check()?;
+            if delay != 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            if observed()? {
+                return Ok(());
             }
         }
+        anyhow::bail!("requested state unconfirmed. Inspect before retrying")
     }
-    bail!("accessibility requires agent-desktop on PATH or CYBERHAND_AGENT_DESKTOP")
 }
 
-// Older Windows adapters enabled UIA AutoSetFocus. Check the executable
-// once per file revision, including when several agents arrive together.
-#[cfg(windows)]
-async fn verified_adapter(program: &std::path::Path) -> Result<std::fs::File> {
-    use std::{
-        fs::File,
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, GetFileInformationByHandle,
-    };
-
-    #[derive(PartialEq)]
-    struct Revision {
-        path: PathBuf,
-        volume: u32,
-        index: [u32; 2],
-        modified: [u32; 2],
-        length: [u32; 2],
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
-    static VERIFIED: tokio::sync::Mutex<Option<Revision>> = tokio::sync::Mutex::const_new(None);
-
-    // Deny writes and replacement only while operating. No idle handle
-    // prevents an upgrade. The next file identity or revision needs a probe.
-    let file = File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(program)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the file owns this handle for the entire query and action.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let revision = Revision {
-        path: program.into(),
-        volume: info.dwVolumeSerialNumber,
-        index: [info.nFileIndexHigh, info.nFileIndexLow],
-        modified: [
-            info.ftLastWriteTime.dwHighDateTime,
-            info.ftLastWriteTime.dwLowDateTime,
-        ],
-        length: [info.nFileSizeHigh, info.nFileSizeLow],
-    };
-    let mut verified = VERIFIED.lock().await;
-    if verified.as_ref() != Some(&revision) {
-        let output = timeout(
-            Duration::from_secs(5),
-            Command::new(program)
-                .arg("--version")
-                .creation_flags(0x08000000)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        ensure!(
-            output.status.success() && headless_version(&output.stdout),
-            "Windows accessibility requires agent-desktop 1.4.0 or newer to avoid stealing focus; set CYBERHAND_AGENT_DESKTOP to its absolute .exe path"
-        );
-        *verified = Some(revision);
-    }
-    Ok(file)
 }
 
+async fn native_call<T: Send + 'static>(
+    f: impl FnOnce(&native::Backend, &Job) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static SLOTS: Semaphore = Semaphore::const_new(4);
+    thread_local! {
+        // A native connection belongs to one blocking thread. Tokio retires
+        // idle workers, releasing COM or the bus without a permanent poller.
+        static CONNECTION: RefCell<Option<native::Backend>> = const { RefCell::new(None) };
+    }
+    let cancel = Cancel(Arc::new(AtomicBool::new(false)));
+    let job = Job(cancel.0.clone());
+    timeout(DEADLINE, async move {
+        let slot = SLOTS.acquire().await?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            job.check()?;
+            CONNECTION.with(|state| {
+                let mut state = state.borrow_mut();
+                if state.is_none() {
+                    *state = Some(native::Backend::open()?);
+                }
+                let result = f(state.as_ref().unwrap(), &job);
+                // Never retry a failed action. A stale bus or provider is
+                // discarded so a later independent request can reconnect.
+                if result.is_err() {
+                    *state = None;
+                }
+                result
+            })
+        })
+        .await?
+    })
+    .await
+    .context("accessibility timed out. Inspect the control before retrying")?
+}
+
+// Keep the resolved element on the native thread while the overlay draws.
+// A disconnected caller cannot authorize a pending operation. There is no
+// second lookup by name, cached rectangle or physical pointer fallback.
+struct Preview {
+    point: oneshot::Sender<Option<Point>>,
+    shown: std::sync::mpsc::Receiver<()>,
+}
+impl Preview {
+    fn show(self, point: Option<Point>) -> Result<()> {
+        self.point
+            .send(point)
+            .map_err(|_| anyhow::anyhow!("cursor owner closed"))?;
+        self.shown
+            .recv_timeout(DEADLINE)
+            .context("cursor unavailable")?;
+        Ok(())
+    }
+}
+
+pub struct Client {
+    index: PathBuf,
+    target: Target,
+}
 impl Client {
     pub async fn new(
-        _home: &std::path::Path,
+        home: &Path,
         session: &str,
         app: Option<&str>,
         window: Option<&str>,
@@ -235,165 +348,66 @@ impl Client {
             app.is_none() || window.is_none(),
             "choose --app or --window-id"
         );
-        let target = app
-            .map(|a| format!("--app={a}"))
-            .or_else(|| window.map(|w| format!("--window-id={w}")));
-        let program = program()?;
+        ensure!(
+            app.into_iter()
+                .chain(window)
+                .all(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.contains('\0')),
+            "invalid window selector"
+        );
         Ok(Self {
-            #[cfg(windows)]
-            _adapter: verified_adapter(&program).await?,
-            program,
-            session: session.into(),
-            target,
-            #[cfg(windows)]
-            owner_file: _home.join("sessions").join(format!("{session}.window")),
+            index: home.join("sessions").join(format!("{session}.refs")),
+            target: Target {
+                app: app.map(str::to_owned),
+                window: window.map(str::to_owned),
+            },
         })
-    }
-    async fn call(&self, args: &[&str], input: Option<&str>) -> Result<Value> {
-        let mut cmd = Command::new(&self.program);
-        cmd.args(["--session", &self.session])
-            .args(args)
-            .env_remove("AGENT_DESKTOP_AGENT_ID")
-            .env("AGENT_DESKTOP_CURSOR", "off")
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        let result = timeout(Duration::from_secs(15), async {
-            let mut child = cmd.spawn()?;
-            if let Some(text) = input {
-                let mut stdin = child.stdin.take().unwrap();
-                stdin.write_all(text.as_bytes()).await?;
-            }
-            child.wait_with_output().await
-        })
-        .await
-        .context("accessibility command timed out; inspect before retrying")??;
-        let body: Value =
-            serde_json::from_slice(&result.stdout).context("invalid agent-desktop response")?;
-        if body["ok"] != true || !result.status.success() {
-            let err = &body["error"];
-            bail!(
-                "agent-desktop {}: {} (delivery: {})",
-                args[0],
-                err["code"].as_str().unwrap_or("failed"),
-                err["disposition"]["delivery"].as_str().unwrap_or("unknown")
-            )
-        }
-        Ok(body["data"].clone())
     }
     pub async fn snapshot(&self) -> Result<Value> {
-        let mut args = vec!["snapshot", "--include-bounds", "--compact"];
-        if let Some(target) = &self.target {
-            args.push(target)
-        }
-        let data = self.call(&args, None).await?;
-        #[cfg(windows)]
-        if let (Some(snapshot), Some(window)) =
-            (data["snapshot_id"].as_str(), data["window"]["id"].as_str())
-            && let Some(hwnd) = window
-                .strip_prefix("w-")
-                .and_then(|s| s.parse::<isize>().ok())
-                .filter(|h| *h > 0)
-        {
-            // A ref may be used by another process. Keep only one owner per
-            // task, never the window title, UI tree or cached pixel bounds.
-            use std::io::Write;
-            let mut file = crate::session::private_file(&self.owner_file, false)?;
-            file.set_len(0)?;
-            write!(file, "{snapshot} {hwnd}")?;
-        }
-        Ok(data)
+        let target = self.target.clone();
+        let snapshot = native_call(move |backend, job| backend.snapshot(&target, job)).await?;
+        snapshot.publish(&self.index)
     }
     pub async fn windows(&self) -> Result<Value> {
-        self.call(&["list-windows"], None).await
-    }
-    async fn cursor_target(&self, id: &str) -> Option<Point> {
-        // A qualified ref survives across CLI invocations. Read its role and
-        // current bounds in one adapter process, without saving a second tree.
-        // Read geometry last so a moving window has less time to drift.
-        let batch = ["role", "bounds"].map(|property| {
-            serde_json::json!({"command": "get", "args": {"ref_id": id, "property": property}})
-        });
-        let args = serde_json::to_string(&batch).ok()?;
-        let data = self.call(&["batch", &args], None).await.ok()?;
-        let results = data["results"].as_array()?;
-        let role = results.first()?["data"]["value"].as_str()?;
-        let bounds = &results.get(1)?["data"];
-        // A cached rectangle can describe a window's previous position.
-        // Suppress the badge when the adapter reports that fallback.
-        if bounds["live"] == false {
-            return None;
-        }
-        #[cfg(windows)]
-        let owner = if matches!(role, "checkbox" | "radiobutton") {
-            self.snapshot_owner(id)
-        } else {
-            None
-        };
-        #[cfg(target_os = "linux")]
-        let owner = None;
-        cursor_point(&bounds["value"], role, owner)
-    }
-    #[cfg(windows)]
-    fn snapshot_owner(&self, id: &str) -> Option<isize> {
-        use std::io::Read;
-        let mut text = String::new();
-        let file = crate::session::private_file(&self.owner_file, false).ok()?;
-        file.take(256).read_to_string(&mut text).ok()?;
-        let (snapshot, hwnd) = text.split_once(' ')?;
-        if id.strip_prefix('@')?.split_once(':')?.0 != snapshot {
-            return None;
-        }
-        hwnd.parse().ok().filter(|h| *h > 0)
+        native_call(|backend, job| {
+            let windows = backend
+                .windows(job)?
+                .into_iter()
+                .map(|(w, _)| w)
+                .collect::<Vec<_>>();
+            Ok(json!({"windows": windows}))
+        })
+        .await
     }
     pub async fn act(&self, action: &Action, ui: &mut Overlay) -> Result<Value> {
         let (op, id, label) = action.args()?;
-        if ui.visible() {
-            // Missing bounds are possible for semantic controls. Their actions
-            // are still valid; never guess a physical click from a rectangle.
-            ui.show(self.cursor_target(id).await, label, true)?;
-        }
-        match action {
-            Action::SetValue { text, .. } => self.call(&[op, id, "--stdin"], Some(text)).await,
-            Action::Scroll {
-                direction, amount, ..
-            } => {
-                self.call(
-                    &[
-                        op,
-                        id,
-                        "--direction",
-                        direction,
-                        "--amount",
-                        &amount.to_string(),
-                    ],
-                    None,
-                )
-                .await
+        let file = crate::session::private_file(&self.index, false)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_INDEX as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= MAX_INDEX, "invalid control index");
+        let index: Index = serde_json::from_slice(&bytes)
+            .context("missing or invalid snapshot. Take a new snapshot")?;
+        let (owner, key) = index.resolve(id)?;
+        let target = self.target.clone();
+        let action = action.clone();
+        let (point, position) = oneshot::channel();
+        let (ack, shown) = std::sync::mpsc::sync_channel(1);
+        let preview = ui.visible().then_some(Preview { point, shown });
+        let operation = native_call(move |backend, job| {
+            backend.act(&target, &owner, &key, &action, preview, job)
+        });
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => result?,
+            result = position => {
+                if let Ok(at) = result {
+                    ui.show(at, label, true)?;
+                    ack.send(()).context("accessibility worker closed")?;
+                }
+                operation.await?;
             }
-            _ => self.call(&[op, id], None).await,
         }
+        Ok(json!({"action": op, "ref_id": id}))
     }
-}
-
-#[cfg(any(windows, test))]
-fn headless_version(stdout: &[u8]) -> bool {
-    let Some(version) = std::str::from_utf8(stdout)
-        .ok()
-        .and_then(|s| s.trim().strip_prefix("agent-desktop "))
-    else {
-        return false;
-    };
-    let mut parts = version.split('.').map(str::parse::<u32>);
-    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) if (major,minor) >= (1,4))
 }
 
 fn cursor_point(v: &Value, role: &str, _owner: Option<isize>) -> Option<Point> {
@@ -518,14 +532,6 @@ fn indicator_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn requires_windows_adapter_without_auto_focus() {
-        assert!(!headless_version(b"agent-desktop 1.2.0"));
-        assert!(!headless_version(b"agent-desktop 1.3.99"));
-        assert!(!headless_version(b"1.4.0"));
-        assert!(headless_version(b"agent-desktop 1.4.0\r\n"));
-        assert!(headless_version(b"agent-desktop 1.10.0"));
-    }
     #[test]
     fn semantic_input_cannot_select_physical_delivery() {
         for s in [

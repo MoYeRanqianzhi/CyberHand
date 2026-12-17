@@ -23,6 +23,7 @@ binary = str(Path(sys.argv[1]).resolve())
 daemon = "--daemon" in sys.argv[2:]
 title = f"CyberHand semantic fixture {os.getpid()}"
 labels = ["Blue task", "Green task"]
+field_text = 'CyberHand 中文 "quoted" & test'
 ptr, integer, string = c.c_void_p, c.c_int, c.c_char_p
 
 
@@ -53,6 +54,14 @@ if os.name == "nt":
     controls = [create(0, "BUTTON", label, 0x50010003 | (0x20 if i else 0), 25, 25+60*i, 255, 46,
                        window, i+1, None, None) for i, label in enumerate(labels)]
     assert all(controls)
+    entry = create(0, "EDIT", "", 0x50810080, 25, 137, 280, 26, window, 3, None, None)
+    assert entry
+
+    def field_value():
+        buf = c.create_unicode_buffer(256)
+        u.GetWindowTextW(ptr(entry), buf, len(buf))
+        return buf.value
+
     msg = w.MSG()
 
     def pump():
@@ -170,6 +179,13 @@ else:
     controls = [button(label.encode()) for label in labels]
     for item in controls:
         add(box, item)
+    entry = bind(gtk, "gtk_entry_new", ptr)()
+    add(box, entry)
+    get_text = bind(gtk, "gtk_entry_get_text", string, ptr)
+
+    def field_value():
+        return get_text(entry).decode()
+
     bind(gtk, "gtk_widget_show_all", None, ptr)(window)
     iterate = bind(gtk, "gtk_main_iteration_do", integer, integer)
     pending = bind(gtk, "gtk_events_pending", integer)
@@ -325,9 +341,13 @@ def run(env, palette):
             matched = [n for n in nodes(task["data"]) if n.get("name") == label and n.get("ref_id")]
             assert len(matched) == 1, task["data"]
             refs.append(matched[0]["ref_id"])
+            index = Path(env["CYBERHAND_HOME"]) / "sessions" / (task["session"] + ".refs")
+            raw = index.read_text(encoding="utf-8")
+            saved = json.loads(raw)
+            assert saved["snapshot"] == refs[-1].split(":")[0][1:]
+            assert label not in raw and title not in raw and "bounds" not in raw
             if os.name == "nt":
-                owner = Path(env["CYBERHAND_HOME"]) / "sessions" / (task["session"] + ".window")
-                assert owner.read_text().split() == [refs[-1].split(":")[0][1:], str(window)]
+                assert saved["owner"]["hwnd"] == window
         # A reference belonging to the other snapshot namespace cannot land.
         call("--session", tasks[1]["session"], "check", refs[0], fail=True)
 
@@ -338,7 +358,27 @@ def run(env, palette):
         assert [x["cursor_color"] for x in done] == [x["cursor_color"] for x in tasks]
     args = ["--session", tasks[0]["session"], "--window-id", wid]
     assert call(*args, "--cursor-color", "#BA4871", "snapshot")["cursor_color"] == "#ba4871"
-    assert call(*args, "snapshot")["cursor_color"] == "#ba4871"
+    # A new observation invalidates earlier references even within a task.
+    call(*args, "--no-cursor", "uncheck", refs[0], fail=True)
+    fresh = call(*args, "snapshot")
+    assert fresh["cursor_color"] == "#ba4871"
+    boxes = [n for n in nodes(fresh["data"]) if n.get("role") == "checkbox"]
+    assert len(boxes) == 2 and all(n["checked"] for n in boxes), boxes
+    fields = [n for n in nodes(fresh["data"]) if n.get("role") == "textfield"]
+    assert len(fields) == 1, fresh["data"]
+    field = fields[0]
+    call(*args, "--no-cursor", "set-value", field["ref_id"], field_text)
+    call(*args, "--no-cursor", "check", field["ref_id"], fail=True)
+    call(*args, "--no-cursor", "check", boxes[0]["ref_id"])
+    call(*args, "--no-cursor", "toggle", boxes[0]["ref_id"])
+    call(*args, "--no-cursor", "click", boxes[0]["ref_id"])
+    # Neither a supplied selector nor a newer generation can retarget an action.
+    call("--session", fresh["session"], "--window-id", "missing", "--no-cursor",
+         "toggle", boxes[0]["ref_id"], fail=True)
+    verified = call(*args, "--no-cursor", "snapshot")
+    assert all(n["checked"] for n in nodes(verified["data"]) if n.get("role") == "checkbox")
+    used_index = Path(env["CYBERHAND_HOME"]) / "sessions" / (fresh["session"] + ".refs")
+    assert field_text not in used_index.read_text(encoding="utf-8")
     with HTTPServer(("127.0.0.1", 0), SemanticModel) as server:
         server.refs = []
         model = dict(model="gpt-6.1-terra", supports_skydive=True,
@@ -368,7 +408,7 @@ if __name__ == "__main__":
     palette = []
     samples = {initial}
     with tempfile.TemporaryDirectory() as store, ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
-        env = dict(os.environ, CYBERHAND_HOME=store, AGENT_DESKTOP_HOME=str(Path(store) / "ad"))
+        env = dict(os.environ, CYBERHAND_HOME=store, PATH="")
         env.pop("CYBERHAND_SESSION", None)
         if daemon:
             stack.enter_context(service(binary, env))
@@ -384,6 +424,7 @@ if __name__ == "__main__":
         colors = job.result()
         pump()
         assert checked() == [True, True], checked()
+        assert field_value() == field_text, field_value()
         verify_tips(before, drawn)
         assert len(samples) == 1, ("pointer deltas and foreground changes",
                                    [(x-initial[0], y-initial[1], focus != initial[2], focus == window)
