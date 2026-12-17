@@ -1,5 +1,5 @@
-//! Measure the real in-process screenshot path with a disposable session.
-//! Only timings and dimensions are printed. No image leaves process memory.
+//! Measure the in-process screenshot path and compare the JPEG codecs.
+//! Only aggregate measurements are printed. No image leaves process memory.
 //! Run `cargo test --release -p cyberhand-use --test capture -- --ignored --nocapture --test-threads=1`.
 #![cfg(not(debug_assertions))]
 
@@ -19,6 +19,99 @@ fn report(name: &str, mut times: Vec<Duration>) {
         ms(times[(times.len() - 1) / 2]),
         ms(times[(times.len() * 95).div_ceil(100) - 1])
     );
+}
+
+// Keep the reference encoder in the test binary only. Both paths start
+// from the exact same BGRA slice and return an independent Rust Vec.
+fn reference_jpeg(data: &[u8], [width, height]: [i32; 2]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    jpeg_encoder::Encoder::new(&mut bytes, 85).encode(
+        data,
+        width.try_into()?,
+        height.try_into()?,
+        jpeg_encoder::ColorType::Bgra,
+    )?;
+    Ok(bytes)
+}
+
+fn compare_codecs(label: &str, data: &[u8], size: [i32; 2]) -> Result<()> {
+    let codecs = [reference_jpeg, jpeg];
+    let names = ["jpeg-encoder", "libjpeg-turbo"];
+    let mut timings = [Vec::new(), Vec::new()];
+    // Decode the warm-up frame outside the timed region. Report mean
+    // absolute RGB error alongside size to expose quality/speed tradeoffs.
+    for (name, encode) in names.iter().zip(codecs) {
+        let bytes = encode(data, size)?;
+        let header = turbojpeg::read_header(&bytes)?;
+        assert_eq!([header.width as i32, header.height as i32], size);
+        assert_eq!(header.subsamp, turbojpeg::Subsamp::Sub2x2);
+        let decoded = turbojpeg::decompress(&bytes, turbojpeg::PixelFormat::BGRA)?;
+        let error: u64 = decoded
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(data.as_chunks::<4>().0)
+            .map(|(a, b)| (0..3).map(|i| u64::from(a[i].abs_diff(b[i]))).sum::<u64>())
+            .sum();
+        let mae = error as f64 / (header.width * header.height * 3) as f64;
+        println!("{label} {name} bytes={} rgb_mae={mae:.4}", bytes.len());
+    }
+    // Alternate the order to reduce bias from warm caches and CPU clocks.
+    for _ in 0..20 {
+        for i in [0, 1, 1, 0] {
+            let start = Instant::now();
+            let bytes = codecs[i](std::hint::black_box(data), size)?;
+            timings[i].push(start.elapsed());
+            std::hint::black_box(bytes);
+        }
+    }
+    for (name, times) in names.iter().zip(timings) {
+        report(&format!("{label} {name}"), times);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "release JPEG benchmark on synthetic images, no desktop required"]
+fn compare_jpeg_codecs() -> Result<()> {
+    // A fixed bitmap alphabet avoids installed fonts and platform-dependent
+    // rasterizers. A mixed frame also contains gradients with fine detail.
+    const GLYPHS: [u16; 4] = [
+        0b111_001_001_101_111, // J
+        0b111_101_111_100_100, // P
+        0b111_100_110_100_111, // E
+        0b111_100_101_101_111, // G
+    ];
+    let size = [1280, 800];
+    let mut pixels = vec![245; 1280 * 800 * 4];
+    compare_codecs("solid", &pixels, size)?;
+    for label in ["tiles", "text", "mixed"] {
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % 1280, i / 1280);
+            let glyph = GLYPHS[(x / 9) % 4];
+            let (col, row) = (x % 9 / 2, y % 15 / 2);
+            let ink = col < 3 && row < 5 && (glyph >> (14 - row * 3 - col)) & 1 == 1;
+            let color = if label == "tiles" || (label == "mixed" && x >= 640 && y < 400) {
+                let tile = x / 143 + 9 * (y / 113);
+                [(tile * 31) as u8, (tile * 101) as u8, (tile * 197) as u8]
+            } else if label == "mixed" && x >= 640 {
+                let detail = (i.wrapping_mul(2654435761) >> 24) & 31;
+                [
+                    (x / 4 + detail) as u8,
+                    (y / 3 + detail) as u8,
+                    (x / 7 + y / 5) as u8,
+                ]
+            } else if ink {
+                [40, 26, 21]
+            } else {
+                [248, 247, 245]
+            };
+            pixel[..3].copy_from_slice(&color);
+        }
+        compare_codecs(label, &pixels, size)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -48,9 +141,10 @@ async fn measure_screenshots() -> Result<()> {
         let took = started.elapsed();
         let bytes = frame.jpeg.as_ref().unwrap();
         assert!(bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]));
-        let sof = bytes.windows(9).find(|p| p[..2] == [0xff, 0xc0]).unwrap();
-        assert_eq!(frame.info["width"], u16::from_be_bytes([sof[7], sof[8]]));
-        assert_eq!(frame.info["height"], u16::from_be_bytes([sof[5], sof[6]]));
+        let header = turbojpeg::read_header(bytes)?;
+        assert_eq!(frame.info["width"], header.width);
+        assert_eq!(frame.info["height"], header.height);
+        assert_eq!(header.subsamp, turbojpeg::Subsamp::Sub2x2);
         assert_eq!(frame.info["cursor"], false);
         if i == 0 {
             println!(

@@ -2,7 +2,16 @@
 
 `cyberhand-use` 是可直接嵌入其他项目的 Rust 桌面操作库。通过同一个 `Computer` 可以获取截图、执行键鼠动作、操作无障碍控件并显示带标签的光标。进程内调用无需安装 CyberHand CLI、启动常驻服务或配置模型。
 
-需要 Rust 1.95 或更高版本。将下面的 `path` 改为本机包目录。Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
+从源码构建需要 Rust 1.95 或更高版本、C 编译器和 CMake。在 x86、x86_64 上还需要 NASM 编译 SIMD 指令。请将这些工具加入 `PATH`，并确保 CMake 支持本机工具链。默认静态链接随包构建的 libjpeg-turbo，运行时无需单独安装 JPEG 编解码器。
+
+用 MSVC 将本库嵌入其他项目时，请在宿主工作区的 `.cargo/config.toml` 中让 Rust 与 libjpeg-turbo 使用相同的静态 C 运行库，避免链接器报告 `LNK4098`。本仓库已设置此选项。
+
+```toml
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+```
+
+将下面的 `path` 改为本机包目录。Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
 
 ```toml
 [dependencies]
@@ -69,6 +78,12 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 需要自行编码或分析像素时，在采集线程上创建 `let mut screen = cyberhand_use::desktop::ScreenCapture::open()?`。先取 `screen.size()`，再重复调用 `screen.frame()?`。返回的借用切片按从上到下、每像素四字节 BGRA 排列，第四个字节不用作透明度。下一帧会复用采集内存，需要长期保存时请自行复制。显示尺寸变化后重新打开采集器并更新坐标范围。
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
+
+用 `desktop::jpeg(data, size)?` 将一帧编码为质量 85、色度采样 4:2:0 的 JPEG。下面的命令用相同的合成图比较两种编码器的耗时、输出大小和 RGB 平均绝对误差。它无需桌面，只测编码耗时，不包括屏幕采集和 IPC。
+
+```sh
+cargo test --release -p cyberhand-use --test capture compare_jpeg_codecs -- --ignored --nocapture --test-threads=1
+```
 
 ## 跨进程调用
 
