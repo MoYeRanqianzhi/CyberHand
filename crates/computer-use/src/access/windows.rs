@@ -151,7 +151,17 @@ impl Backend {
             automation.SetAutoSetFocus(false)?;
             automation.SetConnectionTimeout(2000)?;
             automation.SetTransactionTimeout(3000)?;
-            let single = automation.CreateCacheRequest()?;
+            // Concurrent first calls to CreateCacheRequest can return E_FAIL
+            // even on separate MTA workers with independent UIA clients.
+            // Only guard construction. Each worker configures its own cache
+            // and calls providers without holding a process-wide lock.
+            let single = {
+                static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = CREATE.lock().unwrap_or_else(|err| err.into_inner());
+                automation
+                    .CreateCacheRequest()
+                    .context("cannot create UI Automation cache request")?
+            };
             for property in [
                 UIA_RuntimeIdPropertyId,
                 UIA_NativeWindowHandlePropertyId,
@@ -781,4 +791,19 @@ fn multi_select_list_box(container: &IUIAutomationElement) -> Result<bool> {
                 && GetWindowLongW(hwnd, GWL_STYLE) & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL) != 0,
         )
     }
+}
+
+#[test]
+fn cold_workers_can_open_uia_together() {
+    // Start independent MTA workers before any of them has a warm cache.
+    // Each worker constructs and releases its own COM objects on its thread.
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                let _backend = Backend::open().unwrap();
+            });
+        }
+    });
 }

@@ -617,7 +617,7 @@ if __name__ == "__main__":
     drawn = set()
     palette = []
     samples = {initial}
-    with tempfile.TemporaryDirectory() as store, ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
+    with tempfile.TemporaryDirectory() as store, ExitStack() as stack, ThreadPoolExecutor(max_workers=2) as pool:
         env = dict(os.environ, CYBERHAND_HOME=store, PATH="")
         env.pop("CYBERHAND_SESSION", None)
         if daemon:
@@ -647,24 +647,39 @@ if __name__ == "__main__":
             return future.result()
 
         if daemon:
-            # A retained marker stays on the actual indicator across a
-            # read and past the ordinary badge's 650 ms fade deadline.
-            with connection(binary, env) as send:
+            def uncheck(send, label):
                 args = ["--input", "accessibility", "--app", title]
-                task = responsive(send, *args, "find", "--role", "checkbox", "--name", labels[0])
+                task = send(*args, "find", "--role", "checkbox", "--name", label)
                 item, = task["data"]["nodes"]
                 args.extend(["--session", task["session"]])
-                reply = responsive(send, *args, "uncheck", item["ref_id"])
+                reply = send(*args, "uncheck", item["ref_id"])
                 assert reply["status"] == "ok", reply
-                color = [reply["cursor_color"]]
-                read = responsive(send, *args, "--no-cursor", "read", item["ref_id"])
+                read = send(*args, "--no-cursor", "read", item["ref_id"])
                 assert not read["data"]["node"]["checked"]
-                responsive(time.sleep, .8)
-                retained = locations(color)
-                assert len(retained) == 1 and retained <= drawn, (retained, drawn)
-                assert responsive(send, *args, "check", item["ref_id"])["status"] == "ok"
+                return reply["cursor_color"], [*args, "check", item["ref_id"]]
+
+            # Measure both live markers in one sample after the ordinary
+            # 650 ms fade. A union of positions could pass with just one
+            # marker jumping between two controls.
+            with connection(binary, env) as first:
+                with connection(binary, env) as second:
+                    first_job = pool.submit(uncheck, first, labels[0])
+                    second_color, restore_second = responsive(uncheck, second, labels[1])
+                    first_color, restore_first = responsive(first_job.result)
+                    pair = [first_color, second_color]
+                    assert first_color != second_color and checked() == [False, False]
+                    responsive(time.sleep, .8)
+                    retained = locations(pair)
+                    assert retained == drawn, (retained, drawn)
+                    assert responsive(second, *restore_second)["status"] == "ok"
+                # Closing one bridge must release only its own marker. The
+                # remaining bridge can still use its original control ref.
+                settle()
+                assert locations(pair) == {min(drawn, key=lambda p: p[1])}
+                assert checked() == [False, True] and state() == initial
+                assert responsive(first, *restore_first)["status"] == "ok"
             settle()
-            assert not locations(color) and checked() == [True, True]
+            assert not locations(pair) and checked() == [True, True]
             assert state() == initial
 
         # Keep a verified ref across the transition. Modality must block
