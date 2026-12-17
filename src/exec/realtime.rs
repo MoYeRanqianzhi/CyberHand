@@ -206,7 +206,7 @@ pub(super) async fn run(turn: &mut Turn<'_>, link: &mut Option<Connection>) -> R
                         after.get().is_none() && event["response"]["status"] == "completed",
                         "invalid or interrupted JPEG response"
                     );
-                    if let Some(done) = reply.finish(turn).await? {
+                    if let Some(done) = reply.finish(turn, None, &Default::default()).await? {
                         return Ok(done);
                     }
                     pending_result.set(reply.tool_result.take());

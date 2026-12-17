@@ -18,13 +18,22 @@ struct Host {
     calls: usize,
     saved: Vec<(String, Option<u64>)>,
     streamed: bool,
+    required_view: u64,
+    reserve: u64,
 }
 
 impl Runtime for Host {
     type Output = String;
 
-    async fn observe(&mut self, _: u64) -> Result<View> {
+    fn observation_reserve(&self) -> u64 {
+        self.reserve
+    }
+
+    async fn observe(&mut self, available: u64) -> Result<View> {
         self.views += 1;
+        if available < self.required_view {
+            return Err(ContextOverflow.into());
+        }
         Ok(View::Text(format!("observation {}", self.views)))
     }
 
@@ -272,5 +281,60 @@ async fn cancelling_a_pending_summary_does_not_commit_or_observe() -> Result<()>
     }
     assert_eq!(host.views, 0);
     assert!(host.saved.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn make_room_for_observations_and_checkpoints_from_larger_models() -> Result<()> {
+    for case in ["reserve", "observe", "narrow"] {
+        let (server, client, mut context) = setup().await?;
+        if case == "narrow" {
+            // The previous checkpoint alone exceeds the new input window.
+            // Splitting it mid-character would lose the final correction.
+            context.history.summary = format!("{} final correction", "记录".repeat(4600));
+        } else {
+            context.history.records.push_back(Record {
+                id: 71,
+                text: "x".repeat(21_000),
+            });
+        }
+        let mut host = Host {
+            reserve: if case == "reserve" { 1200 } else { 0 },
+            required_view: 1200,
+            ..Default::default()
+        };
+        let mut stats = Stats::default();
+        let peer = async {
+            let (socket, body) = request(&server).await?;
+            ensure!(body.get("tools").is_none());
+            reply(socket, 200, text("first part")).await?;
+            if case == "narrow" {
+                let (socket, body) = request(&server).await?;
+                ensure!(body.get("tools").is_none());
+                let history = body["messages"][1]["content"].as_str().unwrap();
+                ensure!(history.contains("first part") && history.contains("final correction"));
+                reply(socket, 200, text("updated checkpoint")).await?;
+            }
+            let (socket, body) = request(&server).await?;
+            ensure!(body["tools"].is_array());
+            ensure!(body.to_string().contains(if case == "narrow" {
+                "updated checkpoint"
+            } else {
+                "first part"
+            }));
+            reply(socket, 200, text("ok")).await
+        };
+        let (answer, ()) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                run(&client, "session", context, &mut host, &mut stats),
+                peer
+            )
+        })
+        .await??;
+        assert_eq!(answer, "ok");
+        assert_eq!(host.views, if case == "observe" { 2 } else { 1 });
+        assert_eq!(host.saved.len(), 1);
+        assert_eq!(host.saved[0].1, None);
+    }
     Ok(())
 }

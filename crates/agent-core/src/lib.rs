@@ -46,6 +46,10 @@ pub enum View {
     Jpeg(Arc<Vec<u8>>),
 }
 
+/// Estimate one current image using the same allowance for preflight and
+/// request sizing. Exact token counts depend on the model and resolution.
+pub const JPEG_TOKENS: u64 = 1200;
+
 impl View {
     fn observation(&self) -> Option<Observation<'_>> {
         match self {
@@ -59,7 +63,7 @@ impl View {
         match self {
             Self::None => 0,
             Self::Text(text) => estimate(text),
-            Self::Jpeg(_) => 1200,
+            Self::Jpeg(_) => JPEG_TOKENS,
         }
     }
 }
@@ -94,6 +98,12 @@ pub trait Runtime {
 
     fn check(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Reserve space before a potentially expensive observation. A host
+    /// can return ContextOverflow if even a minimal view cannot fit.
+    fn observation_reserve(&self) -> u64 {
+        0
     }
 
     async fn observe(&mut self, _available_tokens: u64) -> Result<View> {
@@ -151,7 +161,7 @@ pub async fn complete_text(
     let budget = Budget::new(client);
     let input = estimate(instructions) + estimate(user) + 16;
     let limit = budget
-        .output_limit(input)
+        .output_limit(input)?
         .unwrap_or(u32::MAX)
         .min(budget.summary_limit());
     let mut stream = client
@@ -159,7 +169,12 @@ pub async fn complete_text(
         .await?;
     let mut text = String::new();
     loop {
-        match stream.next().await? {
+        let event = stream.next().await.inspect_err(|error| {
+            if let Some(limit) = error.downcast_ref::<OutputLimit>() {
+                usage.add(limit.0);
+            }
+        })?;
+        match event {
             Event::Text(delta) => {
                 ensure!(
                     text.len() + delta.len() <= max_bytes,
@@ -199,17 +214,39 @@ pub async fn run<R: Runtime>(
     let mut recovering = false;
     loop {
         runtime.check()?;
-        if !recovering && transcript.pressure() > budget.threshold() {
+        if !recovering
+            && (transcript.pressure() > budget.threshold()
+                || transcript
+                    .estimated()
+                    .saturating_add(runtime.observation_reserve())
+                    > budget.threshold())
+        {
             transcript
                 .compact(client, session, runtime, stats, &budget, false)
                 .await?;
         }
         runtime.check()?;
         let available = budget.threshold().saturating_sub(transcript.estimated());
-        let view = runtime.observe(available).await?;
+        let view = match runtime.observe(available).await {
+            Ok(view) => view,
+            Err(error) if error.is::<ContextOverflow>() && !recovering => {
+                if transcript
+                    .compact(client, session, runtime, stats, &budget, true)
+                    .await?
+                {
+                    recovering = true;
+                    continue;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         runtime.check()?;
         let input = transcript.estimated().saturating_add(view.tokens());
-        let limit = budget.output_limit(input);
+        // The previous measurement includes an observation which may have
+        // expired. Never let it crowd out the entire new response.
+        let limit =
+            budget.output_limit(input.max(transcript.pressure().min(budget.threshold())))?;
         let prompt = Prompt {
             instructions: &instructions,
             user: transcript.user(),

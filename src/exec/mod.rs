@@ -16,8 +16,9 @@ use crate::{
     session::Session,
 };
 use anyhow::{Context, Result, ensure};
+use cyberhand_agent_core::{Stats, complete_text};
 use cyberhand_computer_use::Task;
-use cyberhand_model_api::{Client, Event, MAX_RESPONSE, Prompt, Usage};
+use cyberhand_model_api::{Client, MAX_RESPONSE, Usage};
 use serde_json::{Value, json};
 use std::{cell::Cell, path::Path, time::Duration};
 use tokio::time::timeout;
@@ -52,7 +53,6 @@ struct Turn<'a> {
     prompt: String,
     memory: memory::Memory,
     actions: usize,
-    usage: Usage,
     frames: &'a Cell<usize>,
 }
 
@@ -87,12 +87,38 @@ impl<'a> Request<'a> {
         recipient: StopRecipient,
         out: &mut Value,
     ) -> Result<()> {
-        let prompt = task.session.prompt(self.task)?;
+        // SIGINT and process termination can drop the whole task future
+        // before its normal error path. Close any abandoned delegation on
+        // the next resume, even if direct operations followed it.
+        let last_boundary = task.session.history.iter().rev().find(|e| {
+            matches!(
+                e.role.as_str(),
+                "user" | "done" | "handoff" | "failed" | "interrupted"
+            )
+        });
+        if last_boundary.map_or(task.session.compaction.is_some(), |e| e.role == "user") {
+            task.session.record("failed", "Previous execution has no final receipt. Verify any partial effects before repeating it.")?;
+        }
+        let live = matches!(self.route, Route::Skydive | Route::LiveJpeg);
+        // Live peers own their remote transcript. For HTTP the shared loop
+        // reconstructs the entire active projection before its first turn.
+        let prompt = if live {
+            task.session.prompt(self.task)?
+        } else {
+            String::new()
+        };
         let memory = memory::Memory::for_session(&task.session, task.operator.stop_token());
-        task.session.record("user", self.task)?;
+        task.session.record_event(
+            "user",
+            self.task,
+            json!({
+                "model":self.client.model(), "transport":self.route.name(),
+                "api":(!live).then(||self.client.api()), "effort":self.client.effort()
+            }),
+        )?;
         out["transport"] = json!(self.route.name());
         out["model"] = json!(self.client.model());
-        if !matches!(self.route, Route::Skydive | Route::LiveJpeg) {
+        if !live {
             out["api"] = json!(self.client.api());
             if let Some(effort) = self.client.effort() {
                 out["effort"] = json!(effort);
@@ -103,6 +129,7 @@ impl<'a> Request<'a> {
         // future owns capture, pending actions and held input.
         let mut jpeg = None;
         let mut sky = None;
+        let mut stats = Stats::default();
         let mut turn = Turn {
             request: self,
             operator: &task.operator,
@@ -110,7 +137,6 @@ impl<'a> Request<'a> {
             prompt,
             memory,
             actions: 0,
-            usage: Usage::default(),
             frames: &frames,
         };
         let result = task
@@ -125,13 +151,16 @@ impl<'a> Request<'a> {
                 match self.route {
                     Route::Skydive => skydive::run(&mut turn, &mut sky).await,
                     Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg).await,
-                    _ => images::run(&mut turn).await,
+                    _ => images::run(&mut turn, &mut stats).await,
                 }
             })
             .await;
         out["actions"] = json!(turn.actions);
         out["frames"] = json!(frames.get());
-        let mut usage = turn.usage;
+        let mut usage = stats.usage;
+        if stats.compactions > 0 {
+            out["compactions"] = json!(stats.compactions);
+        }
         drop(turn);
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
             let mut session = task.interrupt(out);
@@ -149,7 +178,17 @@ impl<'a> Request<'a> {
                                 .await?
                         }
                         Route::Skydive => sky.as_mut().context("not connected")?.report().await?,
-                        _ => self.report(&session.id, &summary, &mut usage).await?,
+                        _ => {
+                            complete_text(
+                                &self.client,
+                                &session.id,
+                                REPORT,
+                                &summary,
+                                REPORT_LIMIT,
+                                &mut usage,
+                            )
+                            .await?
+                        }
                     };
                     let text = text.trim();
                     ensure!(
@@ -175,6 +214,16 @@ impl<'a> Request<'a> {
             }
             Ok(())
         } else {
+            // Network and native failures can occur after delivery. Persist
+            // uncertainty without copying private provider diagnostics.
+            if result.is_err()
+                && let Err(error) = task.session.record(
+                    "failed",
+                    "Execution ended unexpectedly. Verify the last operation before repeating it.",
+                )
+            {
+                out["cleanup_errors"]["session"] = json!(format!("{error:#}"));
+            }
             // Publish success only after the listener has been removed
             // and any last synchronous stop event has been accounted for.
             let result = result.and_then(|finish| {
@@ -193,36 +242,6 @@ impl<'a> Request<'a> {
             out["usage"] = json!(usage);
         }
         result
-    }
-
-    // Text is consumed directly, including on line-oriented profiles. The
-    // desktop parser and memory tools are unavailable in this phase.
-    async fn report(&self, id: &str, summary: &str, usage: &mut Usage) -> Result<String> {
-        let request = Prompt {
-            instructions: REPORT,
-            user: summary,
-            exchanges: &Default::default(),
-            observation: None,
-            tools: &[],
-        };
-        let mut stream = self.client.stream(id, &request).await?;
-        let mut text = String::new();
-        loop {
-            match stream.next().await? {
-                Event::Text(delta) => {
-                    ensure!(
-                        text.len() + delta.len() <= REPORT_LIMIT,
-                        "stop report too long"
-                    );
-                    text.push_str(&delta);
-                }
-                Event::Done { call, usage: total } => {
-                    usage.add(total);
-                    ensure!(call.is_none(), "unexpected tool in stop report");
-                    return Ok(text);
-                }
-            }
-        }
     }
 }
 

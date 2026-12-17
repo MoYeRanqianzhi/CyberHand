@@ -456,6 +456,12 @@ impl Session {
             .unwrap_or(task)
     }
 
+    /// The initial user request is pinned separately only after its raw
+    /// record falls behind a checkpoint. Hosts must include it just once.
+    pub fn archived_goal(&self) -> Option<&str> {
+        self.first_goal.as_deref()
+    }
+
     /// A short text projection for live links and stop reports. Turn-based
     /// agents budget the entire active history using their model window.
     pub fn prompt(&self, task: &str) -> Result<String> {

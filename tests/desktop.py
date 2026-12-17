@@ -201,7 +201,8 @@ class LocalModel(BaseHTTPRequestHandler):
             else:
                 send({"content": '{"type":"wait","ms":2}'}, "stop")
         else:
-            assert "Already executed" in request["messages"][1]["content"]
+            assert any("Already executed" in m.get("content", "") for m in request["messages"]
+                       if isinstance(m.get("content"), str))
             send({"content": '{"type":"handoff","completed":true,"text":"ok"}'}, "stop")
         self.wfile.write(b"data: [DONE]\r\n\r\n")
 

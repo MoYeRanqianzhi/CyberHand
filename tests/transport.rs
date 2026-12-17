@@ -32,6 +32,10 @@ async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
 }
 
 async fn execute(home: &Path, args: &[&str]) -> Result<Value> {
+    execute_task(home, args, "inspect test desktop").await
+}
+
+async fn execute_task(home: &Path, args: &[&str], task: &str) -> Result<Value> {
     let exe = env::var_os("CYBERHAND_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
     let mut cmd = Command::new(exe);
@@ -45,7 +49,7 @@ async fn execute(home: &Path, args: &[&str]) -> Result<Value> {
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     cmd.args(args);
-    let out = cmd.arg("inspect test desktop").output().await?;
+    let out = cmd.arg(task).output().await?;
     let data: Value = serde_json::from_slice(&out.stdout).context("expected CLI JSON")?;
     ensure!(
         out.status.success() == (data["status"] != "error"),
@@ -141,7 +145,7 @@ async fn native_computer_loopback() -> Result<()> {
         r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
     )?;
     fs::write(home.path().join("app.json"), b"ignored by exec")?;
-    for scenario in ["complete", "text", "invalid"] {
+    for scenario in ["complete", "text", "invalid", "chord"] {
         let peer = async {
             for i in 0..=9 {
                 let (mut socket, body) = request(&server).await?;
@@ -159,23 +163,38 @@ async fn native_computer_loopback() -> Result<()> {
                     let result: Value = serde_json::from_str(
                         messages.last().unwrap()["content"].as_str().unwrap(),
                     )?;
-                    ensure!(result["executed"] == 2, "incorrect action count");
+                    if scenario == "complete" {
+                        ensure!(result["executed"] == 2, "incorrect action count");
+                    } else {
+                        ensure!(
+                            result["executed"] == 0 && result["error"].is_string(),
+                            "preflight failure must be recoverable"
+                        );
+                    }
                 }
                 if i == 9 {
                     ensure!(
-                        messages[1]["content"]
-                            .as_str()
-                            .unwrap()
-                            .contains("Already executed"),
-                        "lost earlier actions"
+                        messages.len() == 20,
+                        "short history discarded before token pressure"
                     );
-                    ensure!(messages.len() == 18, "unbounded tool history");
+                    for (j, pair) in messages[2..].as_chunks::<2>().0.iter().enumerate() {
+                        ensure!(pair[0]["content"].as_str().unwrap().contains("wait"));
+                        ensure!(
+                            pair[0]["tool_calls"][0]["id"] == format!("c{j}")
+                                && pair[1]["tool_call_id"] == format!("c{j}")
+                        );
+                    }
                 }
                 // A valid JSON action in narration must never count as input.
                 let mut message = json!({"content":"{\"type\":\"wait\",\"ms\":1}\n"});
                 if scenario != "text" {
-                    let (name, args) = if i == 9 {
+                    let (name, args) = if i == 9 || (i > 0 && scenario != "complete") {
                         ("handoff", json!({"completed":true,"text":"verified"}))
+                    } else if scenario == "chord" {
+                        (
+                            "computer",
+                            json!({"actions":[{"type":"wait","ms":1},{"type":"press","key":"ctrl+"}]}),
+                        )
                     } else if scenario == "invalid" {
                         (
                             "computer",
@@ -200,7 +219,7 @@ async fn native_computer_loopback() -> Result<()> {
                     json!({"choices":[{"message":message,"finish_reason":stop}]}),
                 )
                 .await?;
-                if scenario != "complete" {
+                if scenario == "text" || (scenario != "complete" && i > 0) {
                     break;
                 }
             }
@@ -214,11 +233,278 @@ async fn native_computer_loopback() -> Result<()> {
         if scenario == "complete" {
             assert_eq!(result["status"], "done", "{result}");
             assert_eq!(result["actions"], 18);
-        } else {
+        } else if scenario == "text" {
             assert_eq!(result["status"], "error", "{result}");
             assert_eq!(result["actions"], 0);
+        } else {
+            assert_eq!(result["status"], "done", "{result}");
+            assert_eq!(result["actions"], 0, "partial batch delivered");
         }
     }
+    Ok(())
+}
+
+// Send equivalent provider-native results. The checkpoint itself has only
+// a text response, even when the preceding turn used a native function.
+fn model_turn(api: &str, text: &str, call: Option<(&str, &str, Value)>, input: u64) -> Value {
+    let mut chat = json!({"content":text,"reasoning_content":"private-thinking"});
+    let mut output = vec![json!({"type":"message","content":[{"type":"output_text","text":text}]})];
+    let mut content = vec![json!({"type":"text","text":text})];
+    let tool = call.is_some();
+    if let Some((id, name, args)) = call {
+        chat["tool_calls"] = json!([{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]);
+        output.push(
+            json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
+        );
+        content.push(json!({"type":"tool_use","id":id,"name":name,"input":args}));
+    }
+    let usage = json!({"input_tokens":input,"output_tokens":10});
+    match api {
+        "openai" => json!({"status":"completed","output":output,"usage":usage}),
+        "anthropic" => json!({"type":"message","content":content,"usage":usage,
+            "stop_reason":if tool {"tool_use"} else {"end_turn"}}),
+        _ => {
+            json!({"choices":[{"message":chat,"finish_reason":if tool {"tool_calls"} else {"stop"}}],
+            "usage":{"prompt_tokens":input,"completion_tokens":10}})
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "runs the CLI without images or physical input on an idle desktop"]
+async fn compact_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    for api in ["chat", "openai", "anthropic"] {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let models = json!({"providers":{"lab":{"api":api,"base_url":format!("http://{}/v1",server.local_addr()?),
+            "models":[{"id":"test","input":["text","image"],"context_window":8192}]}}});
+        fs::write(home.path().join("models.json"), models.to_string())?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
+        )?;
+        let peer = async {
+            for i in 0..6 {
+                let (mut socket, body) = request(&server).await?;
+                let data = body.to_string();
+                ensure!(!data.contains("data:image"));
+                let summary = i == 2 || i == 4;
+                ensure!(
+                    body["tools"].is_array() != summary,
+                    "unexpected checkpoint at step {i}"
+                );
+                if summary {
+                    ensure!(!data.contains("private-"), "unredacted summary input");
+                    ensure!(data.contains("目标-1"));
+                    ensure!(data.contains("checkpoint-A") == (i == 4));
+                    ensure!(data.contains(if i == 2 {
+                        "write delivered"
+                    } else {
+                        "computer delivered"
+                    }));
+                    let label = if i == 2 {
+                        "checkpoint-A"
+                    } else {
+                        "checkpoint-B"
+                    };
+                    respond(&mut socket, model_turn(api, label, None, 30)).await?;
+                    continue;
+                }
+                if i == 3 || i == 5 {
+                    let latest = if i == 3 {
+                        "private-call2"
+                    } else {
+                        "private-call3"
+                    };
+                    ensure!(
+                        data.matches(latest).count() == 2,
+                        "lost or duplicated call/result"
+                    );
+                    ensure!(!data.contains(if i == 3 {
+                        "private-call1"
+                    } else {
+                        "private-call2"
+                    }));
+                    ensure!(data.contains("checkpoint-A") == (i == 3));
+                    ensure!(data.contains("checkpoint-B") == (i == 5));
+                }
+                let call = match i {
+                    0 => (
+                        "private-call1",
+                        "write",
+                        json!({"path":"private-path.md","content":"private-note"}),
+                    ),
+                    1 => (
+                        "private-call2",
+                        "computer",
+                        json!({"actions":[{"type":"wait","ms":7}]}),
+                    ),
+                    3 => (
+                        "private-call3",
+                        "computer",
+                        json!({"actions":[{"type":"wait","ms":8}]}),
+                    ),
+                    _ => (
+                        "private-call4",
+                        "handoff",
+                        json!({"completed":true,"text":"verified-1"}),
+                    ),
+                };
+                let tokens = if i == 1 || i == 3 { 6300 } else { 100 };
+                respond(
+                    &mut socket,
+                    model_turn(api, "private-narration", Some(call), tokens),
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (receipt, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(execute_task(home.path(), &[], "目标-1"), peer)
+        })
+        .await
+        .context("compaction loop stalled")??;
+        ensure!(
+            receipt["status"] == "done" && receipt["actions"] == 2 && receipt["compactions"] == 2,
+            "{receipt}"
+        );
+        ensure!(
+            receipt["usage"]["input_tokens"] == 12860 && receipt["usage"]["output_tokens"] == 60
+        );
+        let id = receipt["session"].as_str().unwrap();
+        for (args, task) in [
+            (vec!["--continue"], "next-2"),
+            (vec!["--session", id], "next-3"),
+        ] {
+            let peer = async {
+                let (mut socket, body) = request(&server).await?;
+                let data = body.to_string();
+                for expected in [
+                    "目标-1",
+                    "verified-1",
+                    "checkpoint-B",
+                    "computer delivered",
+                    "next-2",
+                ] {
+                    ensure!(
+                        data.matches(expected).count() == 1,
+                        "missing or duplicate {expected} after resume"
+                    );
+                }
+                for absent in [
+                    "checkpoint-A",
+                    "private-note",
+                    "private-narration",
+                    "write delivered",
+                    "Missing tool receipt",
+                    "no final receipt",
+                ] {
+                    ensure!(!data.contains(absent), "stale or private history on resume");
+                }
+                respond(
+                    &mut socket,
+                    model_turn(
+                        api,
+                        "",
+                        Some(("finish", "handoff", json!({"completed":true,"text":"ok"}))),
+                        100,
+                    ),
+                )
+                .await
+            };
+            let (receipt, ()) = timeout(Duration::from_secs(10), async {
+                tokio::try_join!(execute_task(home.path(), &args, task), peer)
+            })
+            .await??;
+            ensure!(
+                receipt["session"] == id && receipt["actions"] == 0 && receipt["status"] == "done",
+                "{receipt}"
+            );
+        }
+        let log = fs::read_to_string(home.path().join(format!("sessions/{id}.jsonl")))?;
+        ensure!(
+            !log.contains("private-")
+                && log.contains("checkpoint-A")
+                && log.contains("checkpoint-B")
+        );
+        let mut offset = 0;
+        let mut receipts = 0;
+        let mut last_call = None;
+        for line in log.split_inclusive('\n') {
+            let entry: Value = serde_json::from_str(line)?;
+            if offset == 0 {
+                ensure!(entry["version"] == 2);
+            } else {
+                ensure!(entry["id"] == offset && entry["timestamp_ms"].is_u64());
+                match entry["role"].as_str().unwrap() {
+                    "assistant" => {
+                        ensure!(last_call.replace(offset).is_none());
+                    }
+                    "tool" => {
+                        ensure!(last_call.take() == entry["details"]["call_id"].as_u64());
+                    }
+                    "action" => receipts += 1,
+                    "compaction" => {
+                        ensure!(last_call.is_none());
+                        let first = entry["details"]["first_kept_id"].as_u64().unwrap() as usize;
+                        let retained: Value =
+                            serde_json::from_str(log[first..].lines().next().unwrap())?;
+                        ensure!(retained["role"] == "assistant" && retained["text"] == "computer");
+                    }
+                    _ => (),
+                }
+            }
+            offset += line.len() as u64;
+        }
+        ensure!(
+            receipts == 2 && last_call.is_none(),
+            "actions replayed or receipts missing"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "captures one local JPEG on an idle desktop"]
+async fn mixed_screenshot_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let model = json!({"model":"test","image_url":format!("http://{}/chat",server.local_addr()?)});
+    let peer = async {
+        for (index, lines) in [
+            "{\"type\":\"wait\",\"ms\":7}\n{\"type\":\"screenshot\"}",
+            "{\"type\":\"wait\",\"ms\":9}",
+            "{\"type\":\"handoff\",\"completed\":true,\"text\":\"ok\"}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (mut socket, body) = request(&server).await?;
+            ensure!(body.to_string().contains("data:image") == (index == 1));
+            let messages = body["messages"].as_array().unwrap();
+            if index == 2 {
+                ensure!(messages.len() == 4);
+                for (message, delay) in messages[2..].iter().zip([7, 9]) {
+                    let text = message["content"].as_str().unwrap();
+                    let events: Value = serde_json::from_str(text.split_once(": ").unwrap().1)?;
+                    let action: Value = serde_json::from_str(events[0]["text"].as_str().unwrap())?;
+                    ensure!(
+                        action["ms"] == delay,
+                        "lost a delivery with an expired screenshot"
+                    );
+                }
+            }
+            respond(&mut socket, model_turn("chat", lines, None, 100)).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(15), async {
+        tokio::try_join!(launch(home.path(), model, &["--vision", "on-demand"]), peer)
+    })
+    .await??;
+    ensure!(result["actions"] == 2 && result["frames"] == 1);
     Ok(())
 }
 

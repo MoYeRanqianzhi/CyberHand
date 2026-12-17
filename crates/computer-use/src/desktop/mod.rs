@@ -726,6 +726,25 @@ impl Desktop {
         }
         hold.release()
     }
+    /// Validate a complete chord against the active keyboard map without
+    /// sending input. Batch callers can reject a malformed final gesture
+    /// before delivering any earlier ones. Execution resolves it again.
+    pub fn validate_keys(&self, action: &Action) -> Result<()> {
+        let (action, modifiers) = action.gesture()?;
+        self.gesture_keys(action, modifiers)?;
+        Ok(())
+    }
+
+    fn gesture_keys(&self, a: &Action, modifiers: &[Modifier]) -> Result<Vec<u8>> {
+        match a {
+            Action::Press { key } | Action::Hold { key, .. } => self
+                .native
+                .resolve_keys(key.to_ascii_lowercase().split('+').map(str::trim)),
+            _ if modifiers.is_empty() => Ok(Vec::new()),
+            _ => self.native.resolve_keys(modifiers.iter().map(|m| m.name())),
+        }
+    }
+
     pub async fn act(&self, a: &Action) -> Result<()> {
         self.native.interrupt.check()?;
         let (a, modifiers) = a.gesture()?;
@@ -780,15 +799,7 @@ impl Desktop {
         }
         // Resolve the complete chord before moving, so even an unavailable
         // last modifier leaves both the pointer and keyboard untouched.
-        let keys = match a {
-            Action::Press { key } | Action::Hold { key, .. } => self
-                .native
-                .resolve_keys(key.to_ascii_lowercase().split('+').map(str::trim))?,
-            _ if modifiers.is_empty() => Vec::new(),
-            _ => self
-                .native
-                .resolve_keys(modifiers.iter().map(|m| m.name()))?,
-        };
+        let keys = self.gesture_keys(a, modifiers)?;
         if let Some(p) = a.at() {
             self.move_to(p).await?
         }
