@@ -17,7 +17,7 @@ def check_cli(binary):
         imports = {s.lower() for s in re.findall(r"^\s*Name: (\S+)", report, re.M)}
         system = {
             "kernel32.dll", "ntdll.dll", "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll",
-            "combase.dll", "gdi32.dll", "iphlpapi.dll", "ole32.dll", "oleaut32.dll",
+            "combase.dll", "dwmapi.dll", "gdi32.dll", "iphlpapi.dll", "ole32.dll", "oleaut32.dll",
             "propsys.dll", "shell32.dll", "user32.dll", "uxtheme.dll", "ws2_32.dll",
         }
         unexpected = {s for s in imports - system if not s.startswith("api-ms-win-core-")}

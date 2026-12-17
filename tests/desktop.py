@@ -21,7 +21,7 @@ import tkinter as tk
 import traceback
 
 from PIL import Image
-from resident import service
+from resident import cursor_presented, service
 
 if not __debug__:
     raise SystemExit("The focus and hit-test guards require Python assertions")
@@ -42,7 +42,7 @@ if os.name == "nt":
         while time.monotonic() < end:
             overlay = user.FindWindowW("STATIC", "CyberHand cursor")
             rect = wt.RECT()
-            if overlay and user.IsWindowVisible(overlay) and user.GetWindowRect(overlay, ctypes.byref(rect)):
+            if overlay and cursor_presented(overlay) and user.GetWindowRect(overlay, ctypes.byref(rect)):
                 margin = round(8 * user.GetDpiForWindow(overlay) / 96)
                 tip = (rect.left + margin, rect.top + margin)
                 if tip == where:

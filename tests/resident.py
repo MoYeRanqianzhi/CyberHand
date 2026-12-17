@@ -71,18 +71,41 @@ def environment(root):
     return env
 
 
-def check_idle_cursor():
+def cursor_presented(hwnd):
+    """Check the actual compositor state, including a still-mapped HWND."""
+    import ctypes as c
+    handle = c.c_void_p(hwnd)
+    user = c.windll.user32
+    if not user.IsWindowVisible(handle):
+        return False
+    mask = c.c_uint32()
+    # DWMWA_CLOAKED distinguishes an application hiding its own surface
+    # from a shell hiding windows on another desktop. Never treat a failed
+    # query or a shell-only cloak as proof of a successful park.
+    result = c.windll.dwmapi.DwmGetWindowAttribute(handle, 14, c.byref(mask), c.sizeof(mask))
+    if result < 0 and not user.IsWindow(handle):
+        return False  # The idle timeout destroyed the HWND during the query.
+    assert result >= 0, ("cannot query agent cursor", result)
+    assert mask.value == 0 or mask.value & 1, ("unexpected system cloak", mask.value)
+    return mask.value == 0
+
+
+def check_idle_cursor(binary, env):
     if os.name != "nt":
         return
     import ctypes as c
     user = c.windll.user32
     user.FindWindowW.restype = c.c_void_p
-    user.IsWindowVisible.argtypes = [c.c_void_p]
+    user.FindWindowW.argtypes = [c.c_wchar_p, c.c_wchar_p]
+    # A parked surface must not appear as an actionable window through
+    # accessibility. Neither the title nor the HWND alone proves visibility.
+    windows = invoke(binary, env, "--input", "accessibility", "--no-cursor", "list-windows")
+    assert not any(w["title"] == "CyberHand cursor" for w in windows["data"]["windows"])
     # A completed request must not leave an overlay on the screen. Keep
     # checking during the warm interval and require expiry of the hidden HWND.
     end = time.monotonic() + 4
     while hwnd := user.FindWindowW("STATIC", "CyberHand cursor"):
-        assert not user.IsWindowVisible(hwnd), "visible cursor between actions"
+        assert not cursor_presented(hwnd), "visible cursor between actions"
         assert time.monotonic() < end, "unused cursor window did not expire"
         time.sleep(.04)
 
@@ -108,7 +131,7 @@ def exercise(binary):
             assert b["session"] == sid and b["execution"] == "daemon"
             assert Path(b["path"]).is_relative_to(temp)
             assert Path(b["path"]).read_bytes().startswith(b"\xff\xd8")
-            check_idle_cursor()
+            check_idle_cursor(binary, client)
             invoke(binary, other, "--continue", "screenshot", cwd=work, fail=True)
             # An unidentified client must resume from its own working directory.
             c = invoke(binary, env, "screenshot", cwd=work)

@@ -1,7 +1,7 @@
 use super::render::bgra;
 use crate::desktop::{
     Point,
-    windows::{Bitmap, PhysicalPixels, point},
+    windows::{Bitmap, PhysicalPixels, cloak_state, point},
 };
 use anyhow::{Context, Result, ensure};
 use std::ptr::{null, null_mut};
@@ -9,7 +9,10 @@ use tiny_skia::Pixmap;
 use windows_sys::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT, SIZE},
-        Graphics::Gdi::*,
+        Graphics::{
+            Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmSetWindowAttribute},
+            Gdi::*,
+        },
         System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
@@ -96,6 +99,7 @@ pub struct Window {
     pub scale: f32,
     pointer: Option<Pointer>,
     excluded: bool,
+    cloaked: bool,
     _physical: PhysicalPixels,
 }
 
@@ -132,6 +136,7 @@ impl Window {
                 scale: 1.,
                 pointer: None,
                 excluded,
+                cloaked: false,
                 _physical: physical,
             })
         }
@@ -141,7 +146,8 @@ impl Window {
     }
     pub fn current(&self) -> Result<bool> {
         // A parked HWND can be reused. The first draw rechecks its monitor.
-        Ok(unsafe { IsWindow(self.hwnd) } != 0)
+        Ok(unsafe { IsWindow(self.hwnd) } != 0
+            && (!self.cloaked || cloak_state(self.hwnd) == Some(DWM_CLOAKED_APP)))
     }
     pub fn edge(&self) -> Point {
         [self.bounds.right, self.bounds.bottom]
@@ -254,9 +260,32 @@ impl Window {
         }
         self.reveal(follow)
     }
-    fn reveal(&mut self, follow: bool) -> Result<()> {
+    fn set_cloak(&self, hidden: bool) -> bool {
+        let value = i32::from(hidden);
+        // SAFETY: the compositor reads a BOOL synchronously. Cloaking
+        // leaves the layered surface mapped and never activates the HWND.
         unsafe {
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_CLOAK as u32,
+                (&raw const value).cast(),
+                size_of::<i32>() as u32,
+            ) >= 0
+        }
+    }
+    fn reveal(&mut self, follow: bool) -> Result<()> {
+        if self.cloaked {
+            // Position and paint while still hidden. Only replace the
+            // physical pointer once the compositor confirms presentation.
+            ensure!(
+                self.set_cloak(false) && cloak_state(self.hwnd) == Some(0),
+                "cannot reveal the agent cursor"
+            );
+            self.cloaked = false;
+        } else {
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
         }
         if follow {
             // Only the coordinate lease owner can replace the native cursor.
@@ -268,7 +297,21 @@ impl Window {
         Ok(())
     }
     pub fn park(&mut self) -> Result<()> {
-        self.hide(false)?;
+        // Avoid a full hide/show and its window-manager notifications on
+        // every request. Keep the ordinary hide path for capture and for
+        // desktops that cannot cloak this window. A failed verification
+        // retires the surface through Drop before the lease is released.
+        if !self.cloaked && unsafe { IsWindowVisible(self.hwnd) } != 0 {
+            if self.set_cloak(true) {
+                ensure!(
+                    cloak_state(self.hwnd).is_some_and(|mask| mask & DWM_CLOAKED_APP != 0),
+                    "cannot verify that the agent cursor was hidden"
+                );
+                self.cloaked = true;
+            } else {
+                self.hide(false)?;
+            }
+        }
         if let Some(pointer) = &mut self.pointer {
             pointer.set_hidden(false)?;
         }
@@ -300,4 +343,71 @@ impl Drop for Window {
             DestroyWindow(self.hwnd);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an idle, unobstructed interactive Windows desktop"]
+fn parked_cursor_reveals_the_underlying_pixels() -> Result<()> {
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+
+    let _lease = crate::session::coordinate_lock()?;
+    let at = [128, 128];
+    let mut backdrop = Window::new()?;
+    let mut overlay = Window::new()?;
+    // Both windows belong to this test. Make their pixels observable so
+    // that capture exclusion cannot disguise an overlay left on screen.
+    for window in [&mut backdrop, &mut overlay] {
+        ensure!(unsafe { SetWindowDisplayAffinity(window.hwnd, WDA_NONE) } != 0);
+        window.excluded = false;
+    }
+    let mut patch = Pixmap::new(20, 20).unwrap();
+    patch.fill(tiny_skia::Color::WHITE);
+    backdrop.show(&patch, at, false)?;
+    patch.fill(tiny_skia::Color::BLACK);
+    let sample = Bitmap::new([1, 1])?;
+    let check = |white: bool| -> Result<()> {
+        // SAFETY: wait for presentation and sample just the center of the
+        // disposable patch, including layered windows. Always return the DC.
+        unsafe {
+            ensure!(DwmFlush() >= 0);
+            let dc = GetDC(null_mut());
+            ensure!(!dc.is_null());
+            let copied = BitBlt(
+                sample.dc,
+                0,
+                0,
+                1,
+                1,
+                dc,
+                at[0] + 10,
+                at[1] + 10,
+                SRCCOPY | CAPTUREBLT,
+            );
+            ReleaseDC(null_mut(), dc);
+            ensure!(copied != 0);
+            let color = GetPixel(sample.dc, 0, 0);
+            ensure!(color != CLR_INVALID);
+            for shift in [0, 8, 16] {
+                let channel = (color >> shift) & 255;
+                ensure!(
+                    if white { channel > 200 } else { channel < 55 },
+                    "expected white={white}, observed {color:#08x}"
+                );
+            }
+        }
+        Ok(())
+    };
+    check(true)?;
+    overlay.show(&patch, at, false)?;
+    for _ in 0..3 {
+        check(false)?;
+        overlay.park()?;
+        check(true)?;
+        ensure!(overlay.current()?);
+        overlay.reposition(at, false, true)?;
+    }
+    check(false)?;
+    overlay.hide(true)?;
+    check(true)
 }

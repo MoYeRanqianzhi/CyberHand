@@ -3,7 +3,7 @@
 use super::{
     Action, Job, MAX_CONTROLS, MAX_DEPTH, Preview, Snapshot, Target, Window, cursor_point, short,
 };
-use crate::desktop::windows::PhysicalPixels;
+use crate::desktop::windows::{PhysicalPixels, cloak_state};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -80,7 +80,9 @@ fn window(hwnd: isize) -> Option<Window> {
             return None;
         }
         let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-        if n == 0 {
+        // A window on another virtual desktop or a parked overlay may
+        // retain WS_VISIBLE. Neither is a target on the current desktop.
+        if n == 0 || cloak_state(hwnd).is_some_and(|mask| mask != 0) {
             return None;
         }
         GetWindowThreadProcessId(hwnd, &mut pid);

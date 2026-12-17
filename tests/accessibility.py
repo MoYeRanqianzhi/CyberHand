@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from resident import service
+from resident import cursor_presented, service
 
 binary = str(Path(sys.argv[1]).resolve())
 daemon = "--daemon" in sys.argv[2:]
@@ -109,7 +109,7 @@ if os.name == "nt":
         points = set()
         hwnd = 0
         while hwnd := u.FindWindowExW(None, ptr(hwnd), "STATIC", "CyberHand cursor"):
-            if u.IsWindowVisible(ptr(hwnd)):
+            if cursor_presented(hwnd):
                 bounds = w.RECT()
                 if u.GetWindowRect(ptr(hwnd), c.byref(bounds)):
                     offset = round(8 * u.GetDpiForWindow(ptr(hwnd)) / 96)
