@@ -585,20 +585,28 @@ impl Drop for Hold<'_> {
     }
 }
 
-pub fn jpeg(data: &[u8], size: Point) -> Result<Vec<u8>> {
-    let [w, h] = size;
+/// Encode a tightly packed, top-down BGRA frame at quality 85 with 4:2:0
+/// chroma sampling. The fourth channel is padding, independent of opacity.
+pub fn jpeg(data: &[u8], [w, h]: Point) -> Result<Vec<u8>> {
+    // Validate the public slice before passing it to the codec, which
+    // asserts its stride and length invariants even in release builds.
+    let width = usize::from(u16::try_from(w)?);
+    let height = usize::from(u16::try_from(h)?);
+    let pitch = width * 4;
     ensure!(
-        data.len() == w as usize * h as usize * 4,
+        width != 0 && height != 0 && pitch.checked_mul(height) == Some(data.len()),
         "unexpected desktop pixel format"
     );
-    let mut bytes = Vec::new();
-    jpeg_encoder::Encoder::new(&mut bytes, 85).encode(
-        data,
-        w.try_into()?,
-        h.try_into()?,
-        jpeg_encoder::ColorType::Bgra,
-    )?;
-    Ok(bytes)
+    let image = turbojpeg::Image {
+        pixels: data,
+        width,
+        pitch,
+        height,
+        format: turbojpeg::PixelFormat::BGRA,
+    };
+    // TurboJPEG owns its allocation and releases it through tj3Free. Copy
+    // only the compressed bytes into the embedding application's allocator.
+    Ok(turbojpeg::compress(image, 85, turbojpeg::Subsamp::Sub2x2)?.to_vec())
 }
 
 // Map the entire chord before pressing the first key. The reverse release
@@ -646,6 +654,34 @@ fn key_index(s: &str) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_validates_geometry_before_calling_the_codec() {
+        for size in [[0, 1], [1, 0], [-1, 1], [i32::MAX, i32::MAX], [65536, 1]] {
+            assert!(jpeg(&[], size).is_err());
+        }
+        assert!(jpeg(&[0; 3], [1, 1]).is_err());
+        assert!(jpeg(&[0; 5], [1, 1]).is_err());
+    }
+
+    #[test]
+    fn jpeg_preserves_odd_dimensions_and_bgra_orientation() -> Result<()> {
+        // The first red row has a zero padding byte. Treating it as an
+        // alpha channel, swapping red and blue or flipping rows all fail.
+        let mut pixels = [0, 0, 255, 0].repeat(35 * 16);
+        pixels.extend([255, 0, 0, 255].repeat(35 * 17));
+        let bytes = jpeg(&pixels, [35, 33])?;
+        let header = turbojpeg::read_header(&bytes)?;
+        assert_eq!((header.width, header.height), (35, 33));
+        assert_eq!(header.subsamp, turbojpeg::Subsamp::Sub2x2);
+        let rgb = turbojpeg::decompress(&bytes, turbojpeg::PixelFormat::RGB)?;
+        let top = &rgb.pixels[..3];
+        let bottom = &rgb.pixels[32 * rgb.pitch..][..3];
+        assert!(top[0] > 245 && top[1] < 10 && top[2] < 10);
+        assert!(bottom[2] > 245 && bottom[1] < 10 && bottom[0] < 10);
+        Ok(())
+    }
+
     #[test]
     fn monitor_coordinates_are_signed_and_edges_exclusive() -> Result<()> {
         let left = Display {
