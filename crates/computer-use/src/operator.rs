@@ -64,10 +64,12 @@ impl Operator {
     }
 
     async fn capture_on(&self, d: &Desktop, display: &Display, region: Region) -> Result<Vec<u8>> {
-        // On a cold capture the UI thread may be loading its fonts for the
-        // first time. Overlap that work with encoding the already-read pixels.
+        // Prepare the hidden native pointer while reading the first frame.
+        // Painting still waits for the read and overlaps JPEG compression.
         let mut ui = self.ui.lock().await;
         ui.send(true)?;
+        #[cfg(windows)]
+        ui.prepare_capture()?;
         let mut hidden = HiddenCursor(Some(ui));
         let encode = d.capture_jpeg(display, region).await;
         hidden.restore()?;

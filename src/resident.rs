@@ -113,7 +113,9 @@ fn spawn_service(command: Command) -> Result<impl FnMut() -> io::Result<Option<S
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
+            // The service has no console or stdio. A hidden console still
+            // starts a host process and holds its resources until shutdown.
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
             system.as_ptr(),
             &startup,

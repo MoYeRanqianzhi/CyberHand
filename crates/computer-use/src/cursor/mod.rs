@@ -253,13 +253,24 @@ impl Overlay {
     pub fn visible(&self) -> bool {
         self.pending || self.worker.is_some()
     }
+    #[cfg(windows)]
+    pub(crate) fn prepare_capture(&mut self) -> Result<()> {
+        // Only a pending physical cursor can be prepared without a target.
+        // No view is sent here, so a cancelled read cannot flash the overlay.
+        if self.pending && self.view.follow && self.worker.is_none() {
+            self.worker = Some(self.start()?);
+        }
+        Ok(())
+    }
     fn start(&self) -> Result<Worker> {
         if self.external {
             let mut cmd = Command::new(std::env::current_exe()?);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
+                // The acknowledgement pipes are the only I/O this badge
+                // needs. Avoid allocating a hidden console for its lifetime.
+                cmd.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
             }
             let id = self.marker.file_stem().context("missing cursor task")?;
             let mut child = cmd
@@ -280,10 +291,22 @@ impl Overlay {
             let (tx, ack) = mpsc::sync_channel(1);
             let marker = self.marker.clone();
             let token = self.token.clone();
+            #[cfg(windows)]
+            let follow = self.view.follow;
             let thread = thread::Builder::new()
                 .name("cyberhand-cursor".into())
                 .spawn(move || {
-                    render_loop(rx, &marker, &token, || {
+                    #[cfg(windows)]
+                    let initial = if follow {
+                        let mut surface = Surface::new()?;
+                        surface.window.prepare_pointer()?;
+                        Some(surface)
+                    } else {
+                        None
+                    };
+                    #[cfg(target_os = "linux")]
+                    let initial = None;
+                    render_loop(rx, &marker, &token, initial, || {
                         tx.send(()).context("cursor owner closed")
                     })
                 })?;
@@ -385,7 +408,7 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
             }
         }
     });
-    render_loop(rx, &marker, token, || {
+    render_loop(rx, &marker, token, None, || {
         let mut out = io::stdout().lock();
         writeln!(out, "ok")?;
         out.flush()?;
@@ -450,10 +473,10 @@ fn render_loop(
     rx: mpsc::Receiver<Option<View>>,
     marker: &Path,
     token: &str,
+    mut surface: Option<Surface>,
     mut acknowledge: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     use mpsc::RecvTimeoutError::{Disconnected, Timeout};
-    let mut surface: Option<Surface> = None;
     let mut active = false;
     let mut v = View::default();
     let mut pulse = Instant::now();

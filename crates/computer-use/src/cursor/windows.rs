@@ -273,6 +273,14 @@ impl Window {
             ) >= 0
         }
     }
+    // Loading the system magnification stack can take several display
+    // refreshes. Initialization alone leaves the physical pointer visible.
+    pub fn prepare_pointer(&mut self) -> Result<()> {
+        if self.pointer.is_none() {
+            self.pointer = Some(Pointer::new()?);
+        }
+        Ok(())
+    }
     fn reveal(&mut self, follow: bool) -> Result<()> {
         if self.cloaked {
             // Position and paint while still hidden. Only replace the
@@ -289,9 +297,7 @@ impl Window {
         }
         if follow {
             // Only the coordinate lease owner can replace the native cursor.
-            if self.pointer.is_none() {
-                self.pointer = Some(Pointer::new()?);
-            }
+            self.prepare_pointer()?;
             self.pointer.as_mut().unwrap().set_hidden(true)?;
         }
         Ok(())
