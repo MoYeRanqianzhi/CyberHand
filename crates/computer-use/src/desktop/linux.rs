@@ -1,4 +1,4 @@
-use super::{Button, Display, Point, Region, State, chord, key_index};
+use super::{Button, Display, Point, Region, State, key_index};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, thread::sleep, time::Duration};
 use x11rb::{
@@ -541,7 +541,7 @@ impl Native {
         Ok(State {
             at: [p.root_x.into(), p.root_y.into()],
             buttons: (u16::from(p.mask) >> 8) as u8,
-            key: keys.reply()?.keys.iter().any(|v| *v != 0),
+            keys: keys.reply()?.keys,
         })
     }
     pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
@@ -592,7 +592,7 @@ impl Native {
         self.mouse(n, true)?;
         self.mouse(n, false)
     }
-    fn key(&self, n: u8, down: bool) -> Result<()> {
+    pub(super) fn key(&self, n: u8, down: bool) -> Result<()> {
         self.send(
             if down {
                 KEY_PRESS_EVENT
@@ -603,7 +603,7 @@ impl Native {
             [0, 0],
         )
     }
-    fn resolve(&self, s: &str) -> Result<u8> {
+    pub(super) fn resolve(&self, s: &str) -> Result<u8> {
         let sym = match s {
             "ctrl" | "control" => 0xffe3,
             "alt" => 0xffe9,
@@ -632,9 +632,6 @@ impl Native {
             .filter(|(_, shift)| !*shift)
             .map(|(key, _)| *key)
             .context("unknown X11 key or missing shift modifier")
-    }
-    pub fn chord(&self, s: &str) -> Result<()> {
-        chord(s, |k| self.resolve(k), |k, d| self.key(k, d))
     }
     fn stroke(&self, code: u8, shift: bool) -> Result<()> {
         let modifier = if shift {

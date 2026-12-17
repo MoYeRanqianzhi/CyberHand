@@ -5,6 +5,7 @@ stream and a fresh screenshot must agree with the requested trajectory.
 """
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import ctypes as c
 import io
 import json
 import math
@@ -18,8 +19,32 @@ import time
 import tkinter as tk
 
 from PIL import Image
-from displays import xvfb
+from displays import bind, number, ptr, xid, xvfb
 from resident import connection, environment, invoke, service
+
+
+class Keyboard:
+    """Read X11's real keyboard bitmap independently of the agent."""
+
+    def __init__(self):
+        x = c.CDLL("libX11.so.6")
+        self.display = bind(x, "XOpenDisplay", ptr, c.c_char_p)(None)
+        assert self.display
+        self.query = bind(x, "XQueryKeymap", number, ptr, ptr)
+        self.code = bind(x, "XKeysymToKeycode", c.c_ubyte, ptr, xid)
+        self.sync = bind(x, "XSync", number, ptr, number)
+        self.close = bind(x, "XCloseDisplay", number, ptr)
+        self.fake = bind(c.CDLL("libXtst.so.6"), "XTestFakeKeyEvent",
+                         number, ptr, c.c_uint, number, c.c_ulong)
+
+    def held(self):
+        bitmap = (c.c_ubyte * 32)()
+        assert self.query(self.display, bitmap)
+        return {code for code in range(256) if bitmap[code // 8] & (1 << (code % 8))}
+
+    def user_key(self, code, down):
+        assert self.fake(self.display, code, down, 0)
+        self.sync(self.display, 0)
 
 
 def exercise(binary, env):
@@ -46,12 +71,21 @@ def exercise(binary, env):
     window.update()
     assert window.winfo_containing(100, 300) == canvas
     events = []
+    keys = []
+    states = []
+    keyboard = Keyboard()
+    assert not keyboard.held()
+    window.bind("<KeyPress>", lambda e: keys.append(("down", e.keysym, e.time)))
+    window.bind("<KeyRelease>", lambda e: keys.append(("up", e.keysym, e.time)))
+    canvas.focus_force()
+    window.update()
 
     def record(kind, event):
         point = (event.x_root, event.y_root)
         if kind == "move" and events:
             canvas.create_line(*events[-1][1], *point, fill=ink, width=7, capstyle=tk.ROUND)
         events.append((kind, point, event.time, event.num))
+        states.append(event.state)
 
     canvas.bind("<ButtonPress>", lambda e: record("down", e))
     canvas.bind("<B1-Motion>", lambda e: record("move", e))
@@ -69,6 +103,88 @@ def exercise(binary, env):
 
     def launch(*args):
         return invoke(binary, env, *args)
+
+    def run(send, *args):
+        result = worker.submit(send, *map(str, args))
+        pump(result.done)
+        response = result.result()
+        assert response["status"] == "ok", response
+        return response
+
+    def check_chords(send):
+        # Let Tk's own listbox bindings change the selection. Ctrl-click
+        # must preserve the previous item rather than just emit an event.
+        choices = tk.Listbox(window, selectmode="extended", exportselection=False)
+        choices.insert("end", "One", "Two", "Three", "Four")
+        choices.place(x=950, y=704, width=245, height=138)
+        window.update()
+
+        def row(i):
+            x, y, _, height = choices.bbox(i)
+            return choices.winfo_rootx() + x + 3, choices.winfo_rooty() + y + height // 2
+
+        run(send, "click", *row(0))
+        run(send, "click", *row(2), "--modifiers", "ctrl")
+        assert choices.curselection() == (0, 2), choices.curselection()
+        run(send, "click", *row(3), "--modifiers", "shift")
+        assert choices.curselection() == (0, 2, 3), choices.curselection()
+        choices.destroy()
+        canvas.focus_force()
+        window.update()
+        for args in [
+            ["click", 520, 780, "--duration-ms", 125],
+            ["double", 580, 780],
+            ["drag", 640, 780, 750, 810],
+            ["stroke", "--duration-ms", 150, 680, 795, 780, 765, 880, 795],
+            ["scroll", 0, 2, "--at", 940, 785],
+        ]:
+            keys.clear()
+            states.clear()
+            events.clear()
+            run(send, *args, "--modifiers", "ctrl+shift")
+            assert states and all(state & 5 == 5 for state in states), (args, states)
+            assert [(k, name) for k, name, _ in keys] == [
+                ("down", "Control_L"), ("down", "Shift_L"),
+                ("up", "Shift_L"), ("up", "Control_L")], (args, keys)
+            if args[0] == "click":
+                assert 115 <= events[-1][2] - events[0][2] <= 600, events
+            assert not keyboard.held()
+        keys.clear()
+        run(send, "press", "ctrl+shift", "--duration-ms", 140)
+        assert [(k, name) for k, name, _ in keys] == [
+            ("down", "Control_L"), ("down", "Shift_L"),
+            ("up", "Shift_L"), ("up", "Control_L")], keys
+        assert 130 <= keys[-1][2] - keys[0][2] <= 600, keys
+        assert not keyboard.held()
+        print("native selection, modified gestures and timed keys verified", flush=True)
+
+    def interrupt_keys(how):
+        # Right Shift is distinct from the synthetic Left Shift. A detector
+        # that tracks only 'some key pressed' would miss this takeover.
+        ctrl, shift, other = (keyboard.code(keyboard.display, sym) for sym in (0xffe3, 0xffe1, 0xffe2))
+        assert ctrl and shift and other
+        keys.clear()
+        with subprocess.Popen([binary, "use", "press", "ctrl+shift", "--duration-ms", "4000"],
+                              env=env, stdout=subprocess.PIPE) as running:
+            pump(lambda: keyboard.held() == {ctrl, shift})
+            started = time.monotonic()
+            try:
+                if how == "user":
+                    keyboard.user_key(other, True)
+                else:
+                    running.send_signal(signal.SIGINT)
+                pump(lambda: running.poll() is not None and not keyboard.held() & {ctrl, shift})
+                response = json.loads(running.stdout.read())
+                if how == "user":
+                    assert response["status"] == "handoff" and keyboard.held() == {other}, response
+                else:
+                    assert running.returncode and "interrupted" in response["error"], response
+                assert time.monotonic() - started < 1
+            finally:
+                if how == "user":
+                    keyboard.user_key(other, False)
+        assert not keyboard.held()
+        print(how, "interrupted a held chord", flush=True)
 
     def draw(send, points, duration, mode):
         events.clear()
@@ -92,7 +208,8 @@ def exercise(binary, env):
     def interrupt(how):
         events.clear()
         with subprocess.Popen([binary, "use", "stroke", "--duration-ms", "4000",
-                               "100", "790", "100", "790", "1300", "790"],
+                               "100", "790", "100", "790", "1300", "790",
+                               "--modifiers", "ctrl+shift"],
                               env=env, stdout=subprocess.PIPE) as running:
             pump(lambda: events and events[0][0] == "down")
             started = time.monotonic()
@@ -107,6 +224,7 @@ def exercise(binary, env):
             pump(lambda: running.poll() is not None and any(e[0] == "up" for e in events))
             response = json.loads(running.stdout.read())
             assert [e[0] for e in events].count("up") == 1
+            assert not keyboard.held()
             assert all(e[1][0] < 300 for e in events), events[-4:]
             if how == "takeover":
                 assert response["status"] == "handoff" and window.winfo_pointerxy() == (210, 812)
@@ -128,6 +246,8 @@ def exercise(binary, env):
     with ThreadPoolExecutor(max_workers=1) as worker:
         ink = colors[0]
         draw(launch, star, 720, "once")
+        run(launch, "press", "shift", "--duration-ms", 70)
+        assert not keyboard.held()
         with service(binary, env), connection(binary, env) as send:
             ink = colors[1]
             draw(launch, loop, 1024, "daemon")
@@ -160,6 +280,10 @@ def exercise(binary, env):
                 window.update()
                 assert [e[3] for e in events if e[0] == "down"] == [button]*count, events
                 assert window.winfo_pointerxy() == end
+            check_chords(send)
+            for how in ("user", "cancel"):
+                interrupt_keys(how)
+                assert send("wait", "1")["status"] == "ok"
             for how in ("takeover", "cancel", "layout"):
                 interrupt(how)
                 assert send("wait", "1")["status"] == "ok"
@@ -181,6 +305,7 @@ def exercise(binary, env):
             assert events[-1][:2] == ("up", (1000, 160)), events
             assert window.winfo_pointerxy() == (1000, 160)
             print("display gap and local coordinates verified", flush=True)
+    keyboard.close(keyboard.display)
     window.destroy()
 
 

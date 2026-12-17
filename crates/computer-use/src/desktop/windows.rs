@@ -1,4 +1,4 @@
-use super::{Button, Display, Point, Region, State, chord, key_index};
+use super::{Button, Display, Point, Region, State, key_index};
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
@@ -330,7 +330,11 @@ impl Native {
                 VK_LBUTTON => s.buttons |= 1,
                 VK_MBUTTON => s.buttons |= 2,
                 VK_RBUTTON => s.buttons |= 4,
-                _ => s.key = true,
+                // Windows reports both the generic modifier and its side.
+                // Compare the physical sides so Right Ctrl still interrupts
+                // an action that intentionally holds Left Ctrl.
+                VK_CONTROL | VK_MENU | VK_SHIFT => (),
+                _ => s.set_key(k as u8, true),
             }
         }
         Ok(s)
@@ -374,14 +378,16 @@ impl Native {
             mouse(MOUSEEVENTF_WHEEL, -120 * delta)
         }
     }
-    pub fn chord(&self, s: &str) -> Result<()> {
-        chord(s, virtual_key, |k, down| {
-            let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
-            if (VK_PRIOR..=VK_DOWN).contains(&k) || matches!(k, VK_INSERT | VK_DELETE | VK_LWIN) {
-                flags |= KEYEVENTF_EXTENDEDKEY
-            }
-            send(&[key(k, 0, flags)])
-        })
+    pub(super) fn resolve(&self, name: &str) -> Result<u8> {
+        Ok(virtual_key(name)?.try_into()?)
+    }
+    pub(super) fn key(&self, code: u8, down: bool) -> Result<()> {
+        let k = u16::from(code);
+        let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+        if (VK_PRIOR..=VK_DOWN).contains(&k) || matches!(k, VK_INSERT | VK_DELETE | VK_LWIN) {
+            flags |= KEYEVENTF_EXTENDEDKEY
+        }
+        send(&[key(k, 0, flags)])
     }
     pub fn character(&self, ch: char) -> Result<()> {
         // Keep surrogate pairs together and never borrow the clipboard.
@@ -442,9 +448,9 @@ fn virtual_key(s: &str) -> Result<u16> {
         return Ok(s.as_bytes()[0].to_ascii_uppercase() as u16);
     }
     Ok(match s {
-        "ctrl" | "control" => VK_CONTROL,
-        "alt" => VK_MENU,
-        "shift" => VK_SHIFT,
+        "ctrl" | "control" => VK_LCONTROL,
+        "alt" => VK_LMENU,
+        "shift" => VK_LSHIFT,
         "win" | "super" | "meta" => VK_LWIN,
         "enter" | "return" => VK_RETURN,
         "space" => VK_SPACE,

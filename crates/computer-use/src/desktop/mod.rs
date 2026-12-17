@@ -113,6 +113,28 @@ pub enum Button {
     Right,
 }
 
+/// A keyboard modifier owned by one pointer gesture. Left-side keys keep the
+/// right-side counterparts observable as independent user input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Super,
+}
+
+impl Modifier {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+            Self::Alt => "alt",
+            Self::Super => "super",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
@@ -155,6 +177,18 @@ pub enum Action {
     Press {
         key: String,
     },
+    /// Hold a key or chord for 1–60000 ms. The keys are released in reverse
+    /// order on completion, user takeover, failure or cancellation.
+    Hold {
+        key: String,
+        duration_ms: u64,
+    },
+    /// Apply one or more distinct modifiers to a click, double-click, drag,
+    /// stroke or scroll. Scope ends with this gesture, even if interrupted.
+    Modified {
+        modifiers: Vec<Modifier>,
+        action: Box<Action>,
+    },
     Text {
         text: String,
     },
@@ -164,15 +198,45 @@ pub enum Action {
 }
 
 impl Action {
+    // Permit one layer around a physical gesture only. Do not let an
+    // untrusted request wrap a text action and bypass its history redaction.
+    pub(crate) fn gesture(&self) -> Result<(&Self, &[Modifier])> {
+        if let Self::Modified { modifiers, action } = self {
+            ensure!(
+                matches!(
+                    action.as_ref(),
+                    Self::Click { .. }
+                        | Self::Double { .. }
+                        | Self::Drag { .. }
+                        | Self::Stroke { .. }
+                        | Self::Scroll { .. }
+                ),
+                "modifiers require click, double, drag, stroke or scroll"
+            );
+            ensure!(
+                (1..=4).contains(&modifiers.len())
+                    && modifiers
+                        .iter()
+                        .enumerate()
+                        .all(|(i, m)| !modifiers[..i].contains(m)),
+                "expected one to four distinct modifiers"
+            );
+            Ok((action, modifiers))
+        } else {
+            Ok((self, &[]))
+        }
+    }
+
     /// Validate an action against a single image, before any origin offset.
     pub fn validate(&self, size: Point) -> Result<()> {
         self.validate_with(|[x, y]| (0..size[0]).contains(&x) && (0..size[1]).contains(&y))
     }
     fn validate_with(&self, inside: impl Fn(Point) -> bool) -> Result<()> {
-        if let Some(p) = self.at() {
+        let (action, _) = self.gesture()?;
+        if let Some(p) = action.at() {
             ensure!(inside(p), "point outside display")
         }
-        match self {
+        match action {
             Self::Drag { at, to, .. } => {
                 ensure!(inside(*to), "drag ends outside display");
                 // Validate every injected point before pressing the button.
@@ -208,7 +272,15 @@ impl Action {
                 (1..=100).contains(&dx.unsigned_abs().max(dy.unsigned_abs())),
                 "expected 1 to 100 scroll steps per axis"
             ),
-            Self::Press { key } => ensure!((1..=100).contains(&key.len()), "invalid key chord"),
+            Self::Press { key } | Self::Hold { key, .. } => {
+                ensure!((1..=100).contains(&key.len()), "invalid key chord");
+                if let Self::Hold { duration_ms, .. } = action {
+                    ensure!(
+                        (1..=60_000).contains(duration_ms),
+                        "hold requires 1 to 60000 ms"
+                    );
+                }
+            }
             Self::Text { text } => ensure!(
                 (1..=65536).contains(&text.len()) && !text.contains('\0'),
                 "expected 1 to 65536 bytes without NUL"
@@ -220,6 +292,7 @@ impl Action {
     }
     pub fn at(&self) -> Option<Point> {
         match self {
+            Self::Modified { .. } => self.gesture().ok()?.0.at(),
             Self::Move { at }
             | Self::Click { at, .. }
             | Self::Double { at, .. }
@@ -231,6 +304,15 @@ impl Action {
     }
     pub fn summary(&self) -> String {
         match self {
+            Self::Modified { modifiers, .. } => {
+                let Ok((action, _)) = self.gesture() else {
+                    return r#"{"type":"modified","invalid":true}"#.into();
+                };
+                let summary: serde_json::Value =
+                    serde_json::from_str(&action.summary()).expect("serializable gesture summary");
+                serde_json::json!({"type":"modified","modifiers":modifiers,"action":summary})
+                    .to_string()
+            }
             Self::Text { .. } => r#"{"type":"text","text":"[redacted]"}"#.into(),
             // Recording every point in a drawing can make future model
             // prompts much larger than the task that produced the drawing.
@@ -248,6 +330,17 @@ impl Action {
     }
     pub fn caption(&self) -> String {
         match self {
+            Self::Modified { modifiers, .. } => {
+                let Ok((action, _)) = self.gesture() else {
+                    return "组合操作".into();
+                };
+                let keys = modifiers
+                    .iter()
+                    .map(|m| m.name())
+                    .collect::<Vec<_>>()
+                    .join("+");
+                format!("{} + {}", keys, action.caption())
+            }
             Self::Move { .. } => "移动".into(),
             Self::Click {
                 button: Button::Right,
@@ -269,6 +362,7 @@ impl Action {
             .into(),
             Self::Text { text } => format!("输入 {} 个字符", text.chars().count()),
             Self::Press { .. } => "按下快捷键".into(),
+            Self::Hold { duration_ms, .. } => format!("按住按键 {duration_ms} ms"),
             Self::Wait { ms } => format!("等待 {ms} ms"),
         }
     }
@@ -346,7 +440,22 @@ impl std::error::Error for Takeover {}
 struct State {
     at: Point,
     buttons: u8,
-    key: bool,
+    // X11 keycodes and Win32 virtual keys each fit in one byte. Comparing
+    // the complete bitmap detects both an unexpected additional key and a
+    // missing synthetic key, even while we intentionally hold modifiers.
+    keys: [u8; 32],
+}
+
+impl State {
+    fn set_key(&mut self, key: u8, down: bool) {
+        let byte = &mut self.keys[usize::from(key / 8)];
+        let mask = 1 << (key % 8);
+        if down {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+    }
 }
 
 pub struct Desktop {
@@ -510,6 +619,7 @@ impl Desktop {
         hold.release()
     }
     pub async fn act(&self, a: &Action) -> Result<()> {
+        let (a, modifiers) = a.gesture()?;
         let endpoints;
         let path: &[Point] = match a {
             Action::Drag { at, to, .. } => {
@@ -559,16 +669,42 @@ impl Desktop {
         } else {
             a.validate_with(|at| self.native.contains(at))?;
         }
+        // Resolve the complete chord before moving, so even an unavailable
+        // last modifier leaves both the pointer and keyboard untouched.
+        let keys = match a {
+            Action::Press { key } | Action::Hold { key, .. } => {
+                resolve_keys(key.to_ascii_lowercase().split('+').map(str::trim), |s| {
+                    self.native.resolve(s)
+                })?
+            }
+            _ => resolve_keys(modifiers.iter().map(|m| m.name()), |s| {
+                self.native.resolve(s)
+            })?,
+        };
         if let Some(p) = a.at() {
             self.move_to(p)?
         }
+        // The button guard inside stroke drops first. A cancelling client
+        // must never leave Ctrl held or release it before the drag finishes.
+        let mut held = HeldKeys::press(keys, |key, down| {
+            if down {
+                self.check()?;
+            }
+            self.native.key(key, down)?;
+            let mut state = self.expected.get();
+            state.set_key(key, down);
+            self.expected.set(state);
+            Ok(())
+        })?;
         match a {
+            Action::Modified { .. } => unreachable!("gesture already unwrapped"),
             Action::Move { .. } => (),
             Action::Wait { ms: 0 } => (),
             Action::Wait { ms } => sleep(Duration::from_millis(*ms)).await,
-            Action::Press { key } => {
+            Action::Press { .. } => (),
+            Action::Hold { duration_ms, .. } => {
+                sleep(Duration::from_millis(*duration_ms)).await;
                 self.check()?;
-                self.native.chord(key)?;
             }
             Action::Text { text } => {
                 for ch in text.chars() {
@@ -606,7 +742,7 @@ impl Desktop {
                 self.stroke(path, *duration_ms, *button, outputs).await?;
             }
         }
-        Ok(())
+        held.release()
     }
 }
 
@@ -663,34 +799,60 @@ pub fn jpeg(data: &[u8], [w, h]: Point) -> Result<Vec<u8>> {
     Ok(turbojpeg::compress(image, 85, turbojpeg::Subsamp::Sub2x2)?.to_vec())
 }
 
-// Map the entire chord before pressing the first key. The reverse release
-// loop also runs when injection of a later key fails.
-fn chord<T: Copy>(
-    s: &str,
-    resolve: impl Fn(&str) -> Result<T>,
-    send: impl Fn(T, bool) -> Result<()>,
-) -> Result<()> {
-    let keys = s
-        .to_ascii_lowercase()
-        .split('+')
-        .map(|s| resolve(s.trim()))
-        .collect::<Result<Vec<_>>>()?;
-    let mut result = Ok(());
-    let mut held = 0;
-    for key in &keys {
-        if let Err(e) = send(*key, true) {
-            result = Err(e);
-            break;
-        }
-        held += 1;
+fn resolve_keys<'a>(
+    names: impl Iterator<Item = &'a str>,
+    resolve: impl Fn(&str) -> Result<u8>,
+) -> Result<Vec<u8>> {
+    let mut keys = Vec::with_capacity(names.size_hint().0);
+    for name in names {
+        ensure!(!name.is_empty(), "expected a key name");
+        let code = resolve(name)?;
+        ensure!(!keys.contains(&code), "duplicate key in chord");
+        keys.push(code);
     }
-    for key in keys[..held].iter().rev() {
-        let released = send(*key, false);
-        if result.is_ok() {
-            result = released
+    Ok(keys)
+}
+
+// Keep an exact prefix of successful key downs across every await. Even
+// if a later down or up fails, unwind the rest in reverse order. Drop also
+// runs when the IPC connection closes or the takeover monitor wins.
+struct HeldKeys<F: Fn(u8, bool) -> Result<()>> {
+    keys: Vec<u8>,
+    held: usize,
+    send: F,
+}
+
+impl<F: Fn(u8, bool) -> Result<()>> HeldKeys<F> {
+    fn press(keys: Vec<u8>, send: F) -> Result<Self> {
+        let mut guard = Self {
+            keys,
+            held: 0,
+            send,
+        };
+        for &key in &guard.keys {
+            (guard.send)(key, true)?;
+            guard.held += 1;
         }
+        Ok(guard)
     }
-    result
+
+    fn release(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        while self.held > 0 {
+            self.held -= 1;
+            let released = (self.send)(self.keys[self.held], false);
+            if result.is_ok() {
+                result = released;
+            }
+        }
+        result
+    }
+}
+
+impl<F: Fn(u8, bool) -> Result<()>> Drop for HeldKeys<F> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 fn key_index(s: &str) -> Result<u16> {
@@ -913,18 +1075,99 @@ mod tests {
         )
     }
     #[test]
+    fn modified_gestures_keep_validation_and_redaction() {
+        use Modifier::{Ctrl, Shift};
+        let modified = |modifiers, action| Action::Modified {
+            modifiers,
+            action: Box::new(action),
+        };
+        let click = || Action::Click {
+            at: [63, 26],
+            button: Button::Left,
+        };
+        let valid = modified(vec![Ctrl, Shift], click());
+        assert_eq!(valid.at(), Some([63, 26]));
+        assert!(valid.validate([64, 32]).is_ok());
+        assert!(valid.validate([63, 32]).is_err());
+        for invalid in [
+            modified(vec![], click()),
+            modified(vec![Ctrl, Ctrl], click()),
+            modified(vec![Ctrl], valid),
+            modified(
+                vec![Ctrl],
+                Action::Text {
+                    text: "private".into(),
+                },
+            ),
+            Action::Hold {
+                key: "a".into(),
+                duration_ms: 0,
+            },
+            Action::Hold {
+                key: "a".into(),
+                duration_ms: 60_001,
+            },
+        ] {
+            assert!(invalid.validate([100, 100]).is_err());
+            assert!(!invalid.caption().contains("private"));
+            assert!(!invalid.summary().contains("private"));
+        }
+    }
+
+    #[test]
+    fn key_state_distinguishes_additional_and_missing_inputs() {
+        let mut expected = State::default();
+        for k in [0, 1, 7, 8, 15, 16, 127, 128, 255] {
+            expected.set_key(k, true);
+        }
+        let mut actual = expected;
+        actual.set_key(254, true);
+        assert_ne!(expected, actual);
+        actual.set_key(254, false);
+        assert_eq!(expected, actual);
+        actual.set_key(255, false);
+        assert_ne!(expected, actual);
+        assert!(resolve_keys(["ctrl", "control"].into_iter(), |_| Ok(1)).is_err());
+        assert!(resolve_keys([""].into_iter(), |_| Ok(1)).is_err());
+    }
+
+    #[test]
+    fn key_guard_releases_every_key_on_drop_and_after_release_errors() -> Result<()> {
+        for fail in [false, true] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let mut held = HeldKeys::press(vec![1, 2, 3], |code, down| {
+                events.borrow_mut().push((code, down));
+                ensure!(down || !fail || code != 2, "release rejected");
+                Ok(())
+            })?;
+            if fail {
+                assert!(held.release().is_err());
+            }
+            drop(held);
+            assert_eq!(
+                events.into_inner(),
+                [
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (3, false),
+                    (2, false),
+                    (1, false)
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_chord_releases_in_reverse() {
         let sent = std::cell::RefCell::new(Vec::new());
         assert!(
-            chord(
-                "a+b+c",
-                |k| Ok(k.as_bytes()[0]),
-                |k, d| {
-                    ensure!(k != b'c', "rejected");
-                    sent.borrow_mut().push((k, d));
-                    Ok(())
-                }
-            )
+            HeldKeys::press(vec![b'a', b'b', b'c'], |k, d| {
+                ensure!(k != b'c', "rejected");
+                sent.borrow_mut().push((k, d));
+                Ok(())
+            })
             .is_err()
         );
         assert_eq!(

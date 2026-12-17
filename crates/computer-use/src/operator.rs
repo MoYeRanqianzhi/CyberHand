@@ -127,7 +127,7 @@ impl Operator {
                 let d = self.desktop()?;
                 let caption = a.caption();
                 let pulse = matches!(
-                    a,
+                    a.gesture()?.0,
                     Action::Click { .. }
                         | Action::Double { .. }
                         | Action::Drag { .. }

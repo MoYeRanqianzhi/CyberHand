@@ -8,7 +8,7 @@ use crate::{
     session,
 };
 use anyhow::{Result, bail, ensure};
-use clap::{Args, Parser};
+use clap::{Args, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env;
@@ -91,6 +91,53 @@ impl Stroke {
     }
 }
 
+// Keep the suffix outside the individual pointer grammars. In particular,
+// a text payload that looks like an option is always literal text.
+fn coordinate(args: &[String]) -> Result<desktop::Action> {
+    use desktop::Action as A;
+    let (args, modifiers) = match args {
+        [rest @ .., option, names] if option == "--modifiers" && !rest.is_empty() => {
+            let modifiers = names
+                .split('+')
+                .map(|name| desktop::Modifier::from_str(name, true).map_err(anyhow::Error::msg))
+                .collect::<Result<Vec<_>>>()?;
+            (rest, Some(modifiers))
+        }
+        _ => (args, None),
+    };
+    let action = match args {
+        [op, ..] if op == "stroke" => Stroke::try_parse_from(args)?.action()?,
+        [op, key, flag, ms] if op == "press" && flag == "--duration-ms" => A::Hold {
+            key: key.clone(),
+            duration_ms: ms.parse()?,
+        },
+        [op, rest @ .., flag, ms] if op == "click" && flag == "--duration-ms" => {
+            // An unmoving stroke has the same cancellation, display checks
+            // and button guard as a drag that pauses on its first vertex.
+            let raw = action_value(Input::Coordinate, &args[..rest.len() + 1])?;
+            let A::Click { at, button } = serde_json::from_value(raw)? else {
+                unreachable!("click grammar only parses click actions")
+            };
+            A::Stroke {
+                points: vec![at, at],
+                duration_ms: ms.parse()?,
+                button,
+            }
+        }
+        _ => serde_json::from_value(action_value(Input::Coordinate, args)?)?,
+    };
+    if let Some(modifiers) = modifiers {
+        let modified = A::Modified {
+            modifiers,
+            action: Box::new(action),
+        };
+        modified.gesture()?;
+        Ok(modified)
+    } else {
+        Ok(action)
+    }
+}
+
 impl Action {
     pub fn input(&self) -> Input {
         match self {
@@ -123,14 +170,9 @@ impl Action {
                 };
                 return Ok((action, Some(options)));
             }
-            (Input::Coordinate, Some("stroke")) => {
-                Self::Coordinate(Stroke::try_parse_from(args)?.action()?)
-            }
             (Input::Accessibility, Some("snapshot")) if args.len() == 1 => Self::Snapshot,
             (Input::Accessibility, Some("list-windows")) if args.len() == 1 => Self::ListWindows,
-            (Input::Coordinate, _) => {
-                Self::Coordinate(serde_json::from_value(action_value(input, args)?)?)
-            }
+            (Input::Coordinate, _) => Self::Coordinate(coordinate(args)?),
             (Input::Accessibility, _) => {
                 Self::Accessibility(serde_json::from_value(action_value(input, args)?)?)
             }
@@ -399,6 +441,38 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            serde_json::to_value(parse(
+                "click 1 2 right --duration-ms 75 --modifiers Ctrl+shift"
+            )?)?,
+            json!({"type":"modified","modifiers":["ctrl","shift"],"action":{
+                "type":"stroke","points":[[1,2],[1,2]],"duration_ms":75,"button":"right"
+            }})
+        );
+        assert!(matches!(
+            parse("press ctrl+w --duration-ms 60")?,
+            desktop::Action::Hold {
+                duration_ms: 60,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse("text --modifiers")?,
+            desktop::Action::Text { .. }
+        ));
+        for command in [
+            "click 1 2 --modifiers ctrl",
+            "double 1 2 --modifiers super+alt",
+            "drag -8 -2 3 4 middle --modifiers shift",
+            "stroke --duration-ms 20 3 4 5 6 --modifiers ctrl+shift+alt+super",
+            "scroll -2 3 --at -100 40 --modifiers ctrl",
+        ] {
+            let action = parse(command)?;
+            assert!(matches!(action, desktop::Action::Modified { .. }));
+            let wire = serde_json::to_vec(&action)?;
+            let roundtrip: desktop::Action = serde_json::from_slice(&wire)?;
+            assert_eq!(action.summary(), roundtrip.summary());
+        }
         for bad in [
             "double 1 2 mystery",
             "drag 1 2 3 4 left right",
@@ -407,6 +481,15 @@ mod tests {
             "stroke --duration-ms 50 1 2",
             "stroke --duration-ms 50 1 2 3 4 5",
             "stroke --button other --duration-ms 50 1 2 3 4",
+            "click 1 2 --modifiers ctrl+ctrl",
+            "drag 1 2 3 4 --modifiers ctrl+x",
+            "double 1 2 --modifiers alt+",
+            "text x --modifiers ctrl",
+            "move 1 2 --modifiers ctrl",
+            "wait 1 --modifiers shift",
+            "press shift --duration-ms -1",
+            "double 0 1 --duration-ms 2",
+            "scroll 0 1 --modifiers ctrl --modifiers shift",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
