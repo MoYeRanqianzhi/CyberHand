@@ -61,7 +61,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends xvfb xauth python3-tk fonts-dejavu-core \
-            dbus-daemon at-spi2-core libatk-adaptor libgtk-3-0t64 icewm python3-pil libxrandr2
+            dbus-daemon at-spi2-core libatk-adaptor libgtk-3-0t64 icewm python3-pil libxrandr2 \
+            libxtst6 x11-xkb-utils
           xvfb-run -a -s "-noreset -screen 0 1281x801x24" python3 -B .github/scripts/embedding.py --run
           # Keep one display alive between CLI processes. All fixtures share
           # the physical input lease, so they must run sequentially. Only
