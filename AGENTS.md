@@ -1,5 +1,5 @@
-- Project name: [Replace with the project name]
-- Core purpose: [Replace with the project's core purpose in one sentence]
+- Project name: CyberHand
+- Core purpose: CyberHand is a Rust CLI that lets agents control Windows and Linux (X11) desktops directly or delegate tasks to a fast, low-cost model within the same session.
 
 # doing_tasks
 
