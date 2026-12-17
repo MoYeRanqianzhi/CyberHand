@@ -70,7 +70,9 @@ def exercise(ui, root, pool):
     task = ("--session", sid)
     controls = (*task, *semantic, "--window-id", target["id"])
     start = "Form-2718"
-    suffix = "-reviewed"
+    # Win32 EDIT stores UTF-16. Verify that long input with surrogate pairs
+    # survives actual keyboard events, UIA readback and a process restart.
+    suffix = "-reviewed" + ("行Test42𐐷" * 128 if os.name == "nt" else "")
     with service(ui.binary, env):
         with connection(ui.binary, env) as send:
             def step(*args):
