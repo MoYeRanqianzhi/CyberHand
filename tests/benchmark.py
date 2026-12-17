@@ -24,7 +24,8 @@ def resources(pid):
         with p.oneshot():
             t = p.cpu_times()
             cpu = t.user + t.system
-            rss = p.memory_info().rss
+            memory = p.memory_info()
+            rss, peak = memory.rss, memory.peak_wset
             threads, handles = p.num_threads(), p.num_handles()
     else:
         proc = Path("/proc") / str(pid)
@@ -32,9 +33,11 @@ def resources(pid):
         stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
         cpu = (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
         rss = int(stat[21]) * os.sysconf("SC_PAGE_SIZE")
+        status = (proc / "status").read_text().splitlines()
+        peak = int(next(s for s in status if s.startswith("VmHWM:")).split()[1]) * 1024
         threads, handles = int(stat[17]), len(list((proc / "fd").iterdir()))
     return dict(cpu_ms=round(cpu * 1000, 3), rss_mib=round(rss / 2**20, 2),
-                threads=threads, handles_or_fds=handles)
+                peak_rss_mib=round(peak / 2**20, 2), threads=threads, handles_or_fds=handles)
 
 
 def log(**fields):
@@ -64,10 +67,17 @@ def benchmark(binary, samples, stress, idle, move):
         if move:
             cases.append(["move", "100", "100"])
 
-        def measure(mode, send):
+        def measure(mode, send, pid=None):
             for case in cases:
                 times = []
+                # The service CPU clock is coarse, especially for fast IPC.
+                # Record the aggregate delta across the measured burst only.
+                # The OS high-water mark covers transient capture allocations
+                # missed by sampling the resident set after each operation.
+                usage = {}
                 for i in range(samples + 1):
+                    if pid is not None and i == 1:
+                        before = resources(pid)
                     if case[0] == "move":
                         case[1] = str(100 + i % 2)
                     begin = time.perf_counter_ns()
@@ -84,7 +94,14 @@ def benchmark(binary, samples, stress, idle, move):
                     assert result["execution"] == ("once" if mode == "once" else "daemon")
                     if i:  # Discard the first request on each path.
                         times.append(elapsed)
+                    else:
+                        first_ms = elapsed
+                if pid is not None:
+                    after = resources(pid)
+                    usage = dict(service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                                 service=after)
                 log(mode=mode, action=" ".join(case), samples=samples,
+                    first_ms=round(first_ms, 3), **usage,
                     median_ms=round(statistics.median(times), 3),
                     p95_ms=round(sorted(times)[math.ceil(.95 * samples) - 1], 3))
 
@@ -101,9 +118,9 @@ def benchmark(binary, samples, stress, idle, move):
                     elapsed = (time.perf_counter_ns() - begin) / 1e6
                     assert result["status"] == "ok" and result["cursor"] and result["session"] == sid
                     log(first_cursor=detail, elapsed_ms=round(elapsed, 3), service=resources(pid))
-            measure("daemon_cli", launch)
+            measure("daemon_cli", launch, pid)
             with connection(binary, env) as send:
-                measure("connect", send)
+                measure("connect", send, pid)
                 log(before_stress=resources(pid))
                 for i in range(stress):
                     # Include occasional Chinese summaries and badge-free
