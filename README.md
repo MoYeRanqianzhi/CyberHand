@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
 
-CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows 和 Linux X11 上调用。两种操作方式可以在同一任务中切换。
+CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直接嵌入 Rust 核心库 [cyberhand-use](crates/cyberhand-use/README.md)，也可以通过 CLI 在同一任务中切换直接控制和模型委托。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -14,7 +14,7 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 - `cyberhand run` 用于执行脚本或预先编排的多步操作。
 - `cyberhand agent` 启动内置 Agent，由主模型规划任务并调度执行模型。
 
-在其他 Rust 项目里可以直接嵌入 [cyberhand-use](crates/cyberhand-use/README.md)。该包独立提供操作、截图、光标、标签和会话管理，无需引入模型传输依赖。
+核心库提供桌面操作、画面采集、光标、标签和会话管理，独立于模型传输层。设计目标是让单次调用快速启动，让常驻服务在连续操作时保持低延迟，空闲时尽量不占用计算资源。下文列出当前版本的实际依赖和实测数据。
 
 ## 安装与试用
 

@@ -1,5 +1,14 @@
 - Project name: CyberHand
-- Core purpose: CyberHand is a Rust CLI that lets agents delegate desktop tasks to a fast, low-cost model and take direct control in the same session.
+- Core purpose: CyberHand is a reusable foundation for agents to observe and operate computers, available as an embeddable Rust library and a CLI.
+
+# Desktop core requirements
+
+These requirements are mandatory. Development cost and delivery speed do not justify shortcuts.
+
+- Implement every desktop operation and every capture path in CyberHand. This includes accessibility, keyboard and pointer input, window handling, screenshots, video capture, cursors and labels. Use system APIs, low-level libraries and general-purpose codecs. Never delegate these capabilities to third-party programs, automation frameworks or copied reference implementations, including as optional fallbacks. The same boundary applies to direct control and model-driven operation.
+- Keep `cyberhand-use` independently usable by other projects. Expose desktop capabilities through its documented, typed Rust API. An embedding application must be able to use them in process without installing the CLI, starting a service, configuring a model or pulling in model transports. Keep the CLI, optional service and agents on that same implementation.
+- Treat minimal CPU, memory, energy use and latency as core requirements for both one-shot and resident operation. Keep idle services event-driven, bound work and retained resources under load, and release resources when demand ends. Optimize measured bottlenecks deeply. Rust is the default. C and assembly are allowed for hot paths when measurements justify them.
+- Verify changes against real application behavior and reproducible release-build measurements. Separate cold start, repeated calls and idle cost. Report latency distributions, resource use and the test conditions. Do not trade correct targeting, user takeover, cancellation, session isolation or visible cursor accuracy for a faster benchmark.
 
 # doing_tasks
 

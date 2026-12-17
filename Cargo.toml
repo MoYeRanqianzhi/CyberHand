@@ -8,7 +8,7 @@ name = "cyberhand"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A session-aware computer use CLI for Windows and X11"
+description = "Computer control and task delegation for agents, built on cyberhand-use"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 license = "MIT"
 

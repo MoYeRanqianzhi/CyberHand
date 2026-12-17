@@ -1,6 +1,6 @@
 # cyberhand-use
 
-在 Windows 和 Linux X11 上执行单个桌面动作、获取截图、操作无障碍控件并显示带标签的光标。这个 Rust 库可直接嵌入应用，无需 CyberHand CLI 或模型服务。
+`cyberhand-use` 是可直接嵌入其他项目的 Rust 桌面操作库。通过同一个 `Computer` 可以获取截图、执行键鼠动作、操作无障碍控件并显示带标签的光标。进程内调用无需安装 CyberHand CLI、启动常驻服务或配置模型。
 
 需要 Rust 1.95 或更高版本。将下面的 `path` 改为本机包目录。Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
 
