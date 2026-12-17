@@ -9,6 +9,11 @@ use std::{
 };
 use tokio::sync::{Semaphore, oneshot};
 
+#[cfg(windows)]
+mod process;
+#[cfg(windows)]
+pub use process::capture_helper;
+
 // A cancelled request cannot interrupt a native read or a running codec.
 // Charge the entire worker lifetime, including its surface, against this
 // limit instead of releasing the permit when the requesting future drops.
@@ -23,7 +28,9 @@ type Request = oneshot::Sender<Result<Encoding>>;
 pub(super) struct Worker {
     display: Display,
     region: Region,
-    request: SyncSender<Request>,
+    request: SyncSender<(Region, Request)>,
+    #[cfg(windows)]
+    isolated: bool,
 }
 
 impl Desktop {
@@ -31,29 +38,39 @@ impl Desktop {
         let (mut request, ready) = oneshot::channel();
         // The same size at a different origin must not reuse a worker
         // bound to the previous pixels. Changing outputs also rebinds it.
-        if let Some(worker) = self
-            .screenshots
-            .take()
-            .filter(|w| w.display == *display && w.region == region)
-        {
+        if let Some(worker) = self.screenshots.take().filter(|w| {
+            // The isolated worker rebinds its surface for each new crop.
+            // A local worker is dedicated to one immutable rectangle.
+            #[cfg(windows)]
+            if w.isolated {
+                return w.display == *display;
+            }
+            w.display == *display && w.region == region
+        }) {
             // A zero-capacity rendezvous can only succeed while the worker
             // is waiting. No request can land in an expiring worker's queue.
-            match worker.request.try_send(request) {
+            match worker.request.try_send((region, request)) {
                 Ok(()) => {
                     self.screenshots.set(Some(worker));
                     return ready.await.context("screenshot worker stopped")?;
                 }
-                Err(TrySendError::Full(r) | TrySendError::Disconnected(r)) => request = r,
+                Err(TrySendError::Full(r) | TrySendError::Disconnected(r)) => request = r.1,
             }
         }
 
         let permit = SLOTS.acquire().await?;
         let (send, receive) = mpsc::sync_channel(0);
         let output = display.clone();
+        #[cfg(windows)]
+        let isolated = self.isolate_capture && process::large(region);
         thread::Builder::new()
             .name("cyberhand-screenshot".into())
             .spawn(move || {
                 let _permit = permit;
+                #[cfg(windows)]
+                if isolated {
+                    return process::serve(output, region, request, receive);
+                }
                 let setup = ScreenCapture::for_region(&output, region)
                     .and_then(|screen| Ok((screen, JpegEncoder::new()?)));
                 let (mut screen, mut encoder) = match setup {
@@ -90,7 +107,7 @@ impl Desktop {
                     if SLOTS.available_permits() == 0 {
                         break;
                     }
-                    let Ok(next) = receive.recv_timeout(IDLE) else {
+                    let Ok((_, next)) = receive.recv_timeout(IDLE) else {
                         break;
                     };
                     request = next;
@@ -100,6 +117,8 @@ impl Desktop {
             display: display.clone(),
             region,
             request: send,
+            #[cfg(windows)]
+            isolated,
         }));
         ready.await.context("screenshot worker stopped")?
     }

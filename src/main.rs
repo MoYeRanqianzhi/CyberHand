@@ -174,6 +174,13 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
 fn main() {
     let mut args = env::args().skip(1);
     let entry = args.next();
+    #[cfg(windows)]
+    if entry.as_deref() == Some("_capture") {
+        if cyberhand_computer_use::desktop::capture_helper().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if entry.as_deref() == Some("_serve") {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()

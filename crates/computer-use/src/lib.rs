@@ -74,6 +74,10 @@ pub struct Computer {
     cursor: cursor::Cache,
     goal_index: GoalIndex,
     external_badges: bool,
+    // Only the standalone CLI knows how to dispatch the private worker
+    // entry point. Never start a copy of an embedding application.
+    #[cfg(windows)]
+    isolate_capture: bool,
 }
 
 impl Computer {
@@ -90,6 +94,8 @@ impl Computer {
             cursor: cursor::Cache::default(),
             goal_index: GoalIndex::default(),
             external_badges: false,
+            #[cfg(windows)]
+            isolate_capture: false,
         })
     }
 
@@ -238,6 +244,10 @@ impl Computer {
                 Some(d) => d,
                 _ => Box::new(Desktop::open()?),
             };
+            #[cfg(windows)]
+            {
+                device.isolate_capture = self.isolate_capture;
+            }
             if let Some(id) = &options.display {
                 device.select_display(id)?;
             } else if goal.is_some() {

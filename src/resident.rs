@@ -190,7 +190,7 @@ pub async fn serve() -> Result<()> {
     }
     #[cfg(windows)]
     {
-        listener.serve().await
+        listener.with_cli_capture().serve().await
     }
 }
 

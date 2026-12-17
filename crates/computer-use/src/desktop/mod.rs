@@ -2,6 +2,9 @@
 //! never by an accessibility target or an untrusted transport command.
 mod capture;
 #[cfg(windows)]
+#[doc(hidden)]
+pub use capture::capture_helper;
+#[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Native;
@@ -36,7 +39,7 @@ const DRAG_MS: u64 = 96;
 
 /// One output in physical desktop coordinates. The origin can be negative.
 /// IDs belong to the current desktop and may change after a reconnect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Display {
     pub id: String,
     pub origin: Point,
@@ -463,6 +466,8 @@ pub struct Desktop {
     expected: Cell<State>,
     selected: Option<Display>,
     screenshots: Cell<Option<capture::Worker>>,
+    #[cfg(windows)]
+    pub(crate) isolate_capture: bool,
 }
 
 impl Desktop {
@@ -473,6 +478,8 @@ impl Desktop {
             native,
             selected: None,
             screenshots: Cell::new(None),
+            #[cfg(windows)]
+            isolate_capture: false,
             expected: Cell::new(State {
                 at,
                 ..State::default()
@@ -835,10 +842,16 @@ impl JpegEncoder {
     }
 
     fn encode(&mut self, image: turbojpeg::Image<&[u8]>) -> Result<Vec<u8>> {
-        self.codec.compress(image, &mut self.output)?;
         // TurboJPEG releases its own allocation through tj3Free. Only the
         // compressed bytes move to the embedding application's allocator.
-        Ok(self.output.to_vec())
+        Ok(self.compress(image)?.to_vec())
+    }
+
+    // A synchronous pipe writer can consume the compressed bytes before
+    // the next call, without first copying the entire image to another Vec.
+    fn compress(&mut self, image: turbojpeg::Image<&[u8]>) -> Result<&[u8]> {
+        self.codec.compress(image, &mut self.output)?;
+        Ok(&self.output)
     }
 }
 

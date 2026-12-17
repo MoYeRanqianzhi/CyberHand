@@ -23,7 +23,7 @@ use tokio::{
 const MAGIC: [u8; 4] = *b"CHU1";
 pub const MAX_REQUEST: usize = 512 * 1024;
 const MAX_INFO: usize = 16 * 1024 * 1024;
-const MAX_JPEG: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_JPEG: usize = 64 * 1024 * 1024;
 const MAX_CLIENTS: usize = 32;
 // Short-lived connections can still query or stop a service whose normal
 // slots are occupied by idle bridges. They cannot submit desktop actions.
@@ -283,6 +283,16 @@ pub struct Server {
 }
 
 impl Server {
+    /// Only the CLI dispatches the private capture entry point. Keep library
+    /// servers and in-process controllers independent of the host binary.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn with_cli_capture(mut self) -> Self {
+        // No connections exist until serve consumes the listener.
+        Rc::get_mut(&mut self.computer).unwrap().isolate_capture = true;
+        self
+    }
+
     pub fn bind(home: &Path) -> Result<Self> {
         let computer = Rc::new(Computer::new(home.to_path_buf())?);
         let listener = native::Listener::bind(home).context("cannot bind local desktop service")?;
