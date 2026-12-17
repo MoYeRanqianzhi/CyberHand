@@ -25,7 +25,7 @@ CyberHand 是用 Rust 编写的桌面操作 CLI，供外部 Agent 在 Windows �
 | Windows | `x86_64-pc-windows-msvc.zip` | 用 PowerShell 运行 `Get-FileHash .\cyberhand-*.zip -Algorithm SHA256`，与清单中同名文件的摘要比对 |
 | Linux X11 | `x86_64-unknown-linux-gnu.tar.gz` | 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认下载的文件显示 `OK` |
 
-压缩包包含 CLI、说明和 MIT 许可证。FFmpeg 和无障碍适配器按需另装。Linux 预编译包在 Ubuntu 24.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
+压缩包包含 CLI、说明和 MIT 许可证。FFmpeg 和无障碍适配器按需另装。Linux 预编译包在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
 
 ### 从源码构建
 

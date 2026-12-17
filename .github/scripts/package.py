@@ -36,7 +36,11 @@ def package(tag):
         extracted = Path(temp) / "extracted"
         shutil.unpack_archive(archive, extracted)
         cli = extracted / name / binary
-        version = subprocess.check_output([cli, "--version"], text=True).strip()
+        # Loader warnings can accompany a successful exit and pollute every
+        # invocation. Surface them alongside the version in a failed check.
+        version = subprocess.check_output(
+            [cli, "--version"], text=True, stderr=subprocess.STDOUT
+        ).strip()
         if version != f"cyberhand {tag.removeprefix('v')}":
             raise SystemExit(f"Unexpected binary version for {tag}: {version}")
         subprocess.run([cli, "use", "--help"], check=True, stdout=subprocess.DEVNULL)
