@@ -32,6 +32,12 @@ class Keyboard:
         assert self.display
         self.query = bind(x, "XQueryKeymap", number, ptr, ptr)
         self.code = bind(x, "XKeysymToKeycode", c.c_ubyte, ptr, xid)
+        self.mapping = bind(x, "XGetKeyboardMapping", c.POINTER(xid), ptr, c.c_ubyte, number, ptr)
+        self.change = bind(x, "XChangeKeyboardMapping", number, ptr, number, number, ptr, number)
+        self.free = bind(x, "XFree", number, ptr)
+        self.root = bind(x, "XDefaultRootWindow", xid, ptr)(self.display)
+        self.pointer = bind(x, "XQueryPointer", number, ptr, xid, ptr, ptr, ptr, ptr, ptr, ptr, ptr)
+        self.lock_group = bind(x, "XkbLockGroup", number, ptr, c.c_uint, c.c_uint)
         self.sync = bind(x, "XSync", number, ptr, number)
         self.close = bind(x, "XCloseDisplay", number, ptr)
         self.fake = bind(c.CDLL("libXtst.so.6"), "XTestFakeKeyEvent",
@@ -44,6 +50,32 @@ class Keyboard:
 
     def user_key(self, code, down):
         assert self.fake(self.display, code, down, 0)
+        self.sync(self.display, 0)
+
+    def buttons(self):
+        root, child, mask = xid(), xid(), c.c_uint()
+        xy = [number() for _ in range(4)]
+        assert self.pointer(self.display, self.root, c.byref(root), c.byref(child),
+                            *(c.byref(n) for n in xy), c.byref(mask))
+        return (mask.value >> 8) & 0x1f
+
+    def rows(self, first=8, count=248):
+        # Xvfb assigns the complete range 8..255. Compare server state,
+        # including spare keycodes that the receiving widget never sees.
+        width = number()
+        raw = self.mapping(self.display, first, count, c.byref(width))
+        assert raw and width.value
+        try:
+            return [tuple(raw[i*width.value:(i+1)*width.value]) for i in range(count)]
+        finally:
+            self.free(raw)
+
+    def set_row(self, code, row):
+        self.change(self.display, code, len(row), (xid * len(row))(*row), 1)
+        self.sync(self.display, 0)
+
+    def group(self, index):
+        assert self.lock_group(self.display, 0x100, index)
         self.sync(self.display, 0)
 
 
@@ -158,13 +190,137 @@ def exercise(binary, env):
         assert not keyboard.held()
         print("native selection, modified gestures and timed keys verified", flush=True)
 
+    def check_text(send):
+        editor = tk.Toplevel(window)
+        field = tk.Text(editor)
+        field.pack()
+        editor.update()
+        field.focus_force()
+        window.update()
+        original = keyboard.rows()
+        for submit, sample in [(lambda *a: launch("--once", *a), "AbCd\r\nEfG"),
+                               (send, "cyberHAND 42!\n" * 256),
+                               (send, "中文" * 24), (send, "Hi.测试中文.1"), (send, "café ÉéÄ")]:
+            field.delete("1.0", "end")
+            run(submit, "text", sample)
+            assert field.get("1.0", "end-1c") == sample.replace("\r\n", "\n")
+            assert not keyboard.held() and keyboard.rows() == original
+
+        # A layout change must stop an ongoing request. The next request
+        # on this same connection must use the replacement mapping.
+        a, b = (keyboard.code(keyboard.display, ord(key)) for key in "ab")
+        assert a and b and a != b
+        # Cancel while a real Unicode mapping is installed. SIGINT drops
+        # the local future, so no daemon or following request can repair it.
+        spare = max(i+8 for i, row in enumerate(original) if not any(row))
+        with subprocess.Popen([binary, "use", "--once", "text", "中文" * 512],
+                              env=env, stdout=subprocess.PIPE) as running:
+            pump(lambda: any(keyboard.rows(spare, 1)[0]))
+            running.send_signal(signal.SIGINT)
+            pump(lambda: running.poll() is not None)
+            assert "interrupted" in json.loads(running.stdout.read())["error"]
+        assert not keyboard.held() and keyboard.rows() == original
+
+        # If another client reclaims that keycode, cancellation must leave
+        # the new symbol alone and restore all the other borrowed rows.
+        pending = worker.submit(send, "text", "中文" * 512)
+        pump(lambda: any(keyboard.rows(spare, 1)[0]))
+        try:
+            keyboard.set_row(spare, original[a-8])
+            pump(pending.done)
+            response = pending.result()
+            assert response["status"] == "error" and "layout" in response["error"], response
+            changed = keyboard.rows()
+            assert changed[spare-8] == original[a-8]
+            changed[spare-8] = original[spare-8]
+            assert changed == original
+        finally:
+            keyboard.set_row(spare, original[spare-8])
+
+        field.delete("1.0", "end")
+        pending = worker.submit(send, "text", "abc" * 1024)
+        pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+        try:
+            keyboard.set_row(a, original[b-8])
+            keyboard.set_row(b, original[a-8])
+            pump(pending.done)
+            response = pending.result()
+            assert response["status"] == "error" and "layout" in response["error"], response
+            assert not keyboard.held()
+            field.delete("1.0", "end")
+            run(send, "text", "abaABC")
+            assert field.get("1.0", "end-1c") == "abaABC"
+        finally:
+            keyboard.set_row(a, original[a-8])
+            keyboard.set_row(b, original[b-8])
+        assert keyboard.rows() == original
+        # XKB can change the active group without touching any keymap
+        # row. German exchanges Y and Z, making stale group use visible
+        # even if the toolkit accepts every generated key.
+        subprocess.run(["setxkbmap", "-layout", "us,de"], check=True)
+        try:
+            for group in (0, 1):
+                keyboard.group(group)
+                window.update()
+                field.delete("1.0", "end")
+                run(send, "text", "zZ yY 123 A!B")
+                run(send, "press", "y")
+                assert field.get("1.0", "end-1c") == "zZ yY 123 A!By"
+            field.delete("1.0", "end")
+            pending = worker.submit(send, "text", "abc" * 1024)
+            pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+            keyboard.group(0)
+            pump(pending.done)
+            response = pending.result()
+            assert response["status"] == "error" and "layout" in response["error"], response
+            assert not keyboard.held()
+        finally:
+            keyboard.group(0)
+            subprocess.run(["setxkbmap", "-layout", "us"], check=True)
+        editor.destroy()
+        canvas.focus_force()
+        window.update()
+        print("long and Unicode text, line endings and live remapping verified", flush=True)
+
+    def close_target(send, action):
+        # A managed top level gets actual X11 input focus. Override-redirect
+        # popups only move Tk's logical focus and can leave PointerRoot set.
+        target = tk.Toplevel(window)
+        target.geometry("320x130+100+200")
+        field = tk.Text(target)
+        field.pack()
+        target.update()
+        field.focus_force()
+        window.update()
+        if action == "press":
+            pending = worker.submit(send, "press", "ctrl+shift", "--duration-ms", "4000")
+            pump(lambda: len(keyboard.held()) == 2)
+        elif action == "click":
+            pending = worker.submit(send, "click", "150", "250", "--duration-ms", "4000",
+                                    "--modifiers", "ctrl+shift")
+            pump(lambda: keyboard.buttons() == 1)
+        else:
+            pending = worker.submit(send, "text", "abc" * 1024)
+            pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+        target.destroy()
+        canvas.focus_force()
+        window.update()
+        start = time.monotonic()
+        pump(pending.done)
+        response = pending.result()
+        assert response["status"] == "error", response
+        assert time.monotonic() - start < 1
+        assert not keyboard.held() and not keyboard.buttons()
+        print(action, "released after target closed", flush=True)
+
     def interrupt_keys(how):
         # Right Shift is distinct from the synthetic Left Shift. A detector
         # that tracks only 'some key pressed' would miss this takeover.
         ctrl, shift, other = (keyboard.code(keyboard.display, sym) for sym in (0xffe3, 0xffe1, 0xffe2))
         assert ctrl and shift and other
         keys.clear()
-        with subprocess.Popen([binary, "use", "press", "ctrl+shift", "--duration-ms", "4000"],
+        args = ["--once"] if how == "once" else []
+        with subprocess.Popen([binary, "use", *args, "press", "ctrl+shift", "--duration-ms", "4000"],
                               env=env, stdout=subprocess.PIPE) as running:
             pump(lambda: keyboard.held() == {ctrl, shift})
             started = time.monotonic()
@@ -281,7 +437,10 @@ def exercise(binary, env):
                 assert [e[3] for e in events if e[0] == "down"] == [button]*count, events
                 assert window.winfo_pointerxy() == end
             check_chords(send)
-            for how in ("user", "cancel"):
+            check_text(send)
+            for action in ("press", "click", "text"):
+                close_target(send, action)
+            for how in ("user", "cancel", "once"):
                 interrupt_keys(how)
                 assert send("wait", "1")["status"] == "ok"
             for how in ("takeover", "cancel", "layout"):
