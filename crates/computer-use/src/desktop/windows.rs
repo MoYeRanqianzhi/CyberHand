@@ -608,6 +608,27 @@ struct Listener {
     sequence: Sequence,
     signal: Option<tokio::sync::oneshot::Sender<()>>,
 }
+
+impl Listener {
+    fn input(&mut self, event: &KBDLLHOOKSTRUCT) {
+        let Ok(key) = u8::try_from(event.vkCode) else {
+            return;
+        };
+        let down = event.flags & LLKHF_UP == 0;
+        // A second task can start while the first is holding a key. Its
+        // initial GetAsyncKeyState snapshot includes that key, so releases
+        // must retire it even if we never saw the corresponding press.
+        if down && event.flags & LLKHF_INJECTED != 0 && event.dwExtraInfo == KEY_SOURCE {
+            return;
+        }
+        if self.sequence.event(key, down, event.time)
+            && let Some(signal) = self.signal.take()
+        {
+            let _ = signal.send(());
+        }
+    }
+}
+
 thread_local! {
     static LISTENER: std::cell::RefCell<Option<Listener>> = const { std::cell::RefCell::new(None) };
 }
@@ -617,20 +638,11 @@ unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
         // SAFETY: for HC_ACTION the OS supplies this structure for the
         // synchronous duration of the callback. No pointer escapes it.
         let e = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
-        if !(e.flags & LLKHF_INJECTED != 0 && e.dwExtraInfo == KEY_SOURCE)
-            && let Ok(key) = u8::try_from(e.vkCode)
-        {
-            LISTENER.with_borrow_mut(|slot| {
-                if let Some(listener) = slot
-                    && listener
-                        .sequence
-                        .event(key, e.flags & LLKHF_UP == 0, e.time)
-                    && let Some(signal) = listener.signal.take()
-                {
-                    let _ = signal.send(());
-                }
-            });
-        }
+        LISTENER.with_borrow_mut(|slot| {
+            if let Some(listener) = slot {
+                listener.input(e);
+            }
+        });
     }
     // SAFETY: forward the original hook parameters unchanged.
     unsafe { CallNextHookEx(null_mut(), code, w, l) }
@@ -794,6 +806,48 @@ fn virtual_key(s: &str) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tagged_injected_presses_are_ignored() -> Result<()> {
+        use tokio::sync::oneshot::{channel, error::TryRecvError};
+
+        let (signal, mut stopped) = channel();
+        let mut listener = Listener {
+            sequence: Sequence::new(
+                &Stop::default(),
+                |name| Ok(virtual_key(name)?.try_into()?),
+                State::default(),
+            )?,
+            signal: Some(signal),
+        };
+        let event = |vk, flags, tag, time| KBDLLHOOKSTRUCT {
+            vkCode: u32::from(vk),
+            flags,
+            dwExtraInfo: tag,
+            time,
+            ..Default::default()
+        };
+        listener.sequence.mark_held(VK_F8 as u8);
+        listener.input(&event(VK_F8, LLKHF_INJECTED | LLKHF_UP, KEY_SOURCE, 1));
+        for time in [100, 200] {
+            listener.input(&event(VK_ESCAPE, LLKHF_INJECTED, KEY_SOURCE, time));
+            listener.input(&event(
+                VK_ESCAPE,
+                LLKHF_INJECTED | LLKHF_UP,
+                KEY_SOURCE,
+                time + 1,
+            ));
+        }
+        assert_eq!(stopped.try_recv(), Err(TryRecvError::Empty));
+        // A remote keyboard can inject input, and a physical event can
+        // carry extra data. Neither fact alone identifies a CyberHand key.
+        listener.input(&event(VK_ESCAPE, LLKHF_INJECTED, 0, 300));
+        listener.input(&event(VK_ESCAPE, LLKHF_INJECTED | LLKHF_UP, 0, 301));
+        assert_eq!(stopped.try_recv(), Err(TryRecvError::Empty));
+        listener.input(&event(VK_ESCAPE, 0, KEY_SOURCE, 700));
+        assert_eq!(stopped.try_recv(), Ok(()));
+        Ok(())
+    }
 
     #[test]
     fn absolute_mouse_coordinates_round_trip_every_desktop_pixel() {

@@ -12,11 +12,12 @@ use std::{
 use tokio::time::sleep;
 use x11rb::{
     connection::{Connection, RequestConnection},
-    cookie::Cookie,
+    cookie::{Cookie, VoidCookie},
     protocol::{
         Event,
         randr::{self, ConnectionExt as _, NotifyMask},
         shm::ConnectionExt as _,
+        xfixes::{self, ConnectionExt as _},
         xinput::{self, ConnectionExt as _},
         xkb,
         xproto::*,
@@ -32,6 +33,7 @@ pub(crate) struct Native {
     xkb: bool,
     mapping: RefCell<Vec<u32>>,
     map_changed: Cell<bool>,
+    press_marker: Cell<Atom>,
     stop: RefCell<Option<Sequence>>,
     stopped: Cell<bool>,
 }
@@ -54,7 +56,107 @@ pub(crate) async fn monitor_accessibility(stop: &Stop) -> Result<()> {
     );
     let (conn, index) = x11rb::connect(None).context("stop keys require an X11 desktop")?;
     let root = conn.setup().roots[index].root;
-    Native::connect(conn, root, Vec::new())?.monitor(stop).await
+    let peers = PeerKeys::subscribe(&conn, root)?;
+    Native::connect(conn, root, Vec::new())?
+        .watch(stop, Some(peers))
+        .await
+}
+
+// Request serials are local to a connection. Enclose a single XTEST press
+// in two server-ordered changes to a private selection, unrelated to either
+// PRIMARY or CLIPBOARD. No key value, key history or user data is published.
+// Only concurrent passive listeners subscribe. The sender queues all three
+// requests before the existing XTEST round trip, without grabbing the server.
+const PRESS_MARKER: &[u8] = b"_CYBERHAND_XTEST_PRESS_V1";
+// Only incomplete markers wait. This bound is independent of the user's
+// shortcut interval and never applies to unmarked or physical presses.
+const MARKER_LIMIT_MS: u32 = 32;
+
+struct PeerKeys {
+    marker: Atom,
+    xtest: Atom,
+    opened: Option<Timestamp>,
+    pending: Option<(u8, Timestamp)>,
+    source: Option<xinput::DeviceId>,
+}
+
+impl PeerKeys {
+    fn subscribe(conn: &RustConnection, root: Window) -> Result<Self> {
+        use xfixes::SelectionEventMask as Mask;
+        let version = conn.xfixes_query_version(1, 0)?;
+        let marker = conn.intern_atom(false, PRESS_MARKER)?;
+        let xtest = conn.intern_atom(true, b"XTEST Device")?;
+        version
+            .reply()
+            .context("concurrent stop keys require XFixes")?;
+        let marker = marker.reply()?.atom;
+        conn.xfixes_select_selection_input(
+            root,
+            marker,
+            Mask::SET_SELECTION_OWNER
+                | Mask::SELECTION_CLIENT_CLOSE
+                | Mask::SELECTION_WINDOW_DESTROY,
+        )?
+        .check()?;
+        Ok(Self {
+            marker,
+            xtest: xtest.reply()?.atom,
+            opened: None,
+            pending: None,
+            source: None,
+        })
+    }
+
+    // An ordinary keyboard can deliver a press between two X requests.
+    // Verify the originating device only for a marked event. XTEST alone
+    // never exempts other clients, including remote keyboards, from stop.
+    fn virtual_keyboard(&mut self, conn: &RustConnection, id: xinput::DeviceId) -> Result<bool> {
+        if self.xtest == x11rb::NONE || id == 0 {
+            return Ok(false);
+        }
+        if self.source == Some(id) {
+            return Ok(true);
+        }
+        let property =
+            conn.xinput_xi_get_property(id, false, self.xtest, AtomEnum::ANY.into(), 0, 1)?;
+        if let Ok(reply) = property.reply()
+            && matches!(reply.items, xinput::XIGetPropertyItems::Data8(ref bytes) if bytes == &[1])
+        {
+            self.source = Some(id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    // Ambiguous, nested or abandoned markers must not swallow a stop.
+    // At most one candidate is deferred, retaining its server timestamp.
+    fn flush(&mut self, native: &Native) {
+        self.opened = None;
+        if let Some((key, time)) = self.pending.take() {
+            native.observe(key, true, time);
+        }
+    }
+
+    fn boundary(&mut self, native: &Native, event: xfixes::SelectionNotifyEvent) {
+        if event.selection != self.marker || event.response_type & 0x80 != 0 {
+            return;
+        }
+        if event.subtype != xfixes::SelectionEvent::SET_SELECTION_OWNER {
+            self.flush(native);
+        } else if event.owner == x11rb::NONE {
+            self.opened = None;
+            if let Some((key, time)) = self.pending.take()
+                && event.timestamp.wrapping_sub(time) > MARKER_LIMIT_MS
+            {
+                native.observe(key, true, time);
+            }
+        } else {
+            self.flush(native);
+            if event.owner == native.root {
+                self.opened = Some(event.timestamp);
+            }
+        }
+    }
 }
 
 // Only input connections need XTEST and the keyboard map. A frame producer
@@ -584,6 +686,7 @@ impl Native {
             xkb,
             mapping: RefCell::default(),
             map_changed: Cell::new(false),
+            press_marker: Cell::new(x11rb::NONE),
             stop: RefCell::default(),
             stopped: Cell::new(false),
         })
@@ -593,11 +696,34 @@ impl Native {
     // with the last request processed for this connection. Match exactly
     // one injected transition before its checked request returns, leaving
     // user presses of the same key on either side of it observable.
-    fn drain(&self, mut own: Option<(u64, u8, bool)>) -> Result<()> {
+    fn drain(&self, own: Option<(u64, u8, bool)>) -> Result<()> {
+        self.drain_keys(own, None, 0)
+    }
+
+    fn observe(&self, key: u8, down: bool, time: Timestamp) {
+        if let Some(sequence) = self.stop.borrow_mut().as_mut()
+            && sequence.event(key, down, time)
+        {
+            self.stopped.set(true);
+        }
+    }
+
+    fn drain_keys(
+        &self,
+        mut own: Option<(u64, u8, bool)>,
+        mut peers: Option<&mut PeerKeys>,
+        since: u64,
+    ) -> Result<()> {
         while let Some((event, serial)) = self.conn.poll_for_event_with_sequence()? {
             let (event, down) = match event {
                 Event::XinputRawKeyPress(e) => (e, true),
                 Event::XinputRawKeyRelease(e) => (e, false),
+                Event::XfixesSelectionNotify(e) => {
+                    if let Some(peer) = &mut peers {
+                        peer.boundary(self, e);
+                    }
+                    continue;
+                }
                 Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
                     self.map_changed.set(true);
                     continue;
@@ -615,30 +741,43 @@ impl Native {
                 own = None;
                 continue;
             }
-            if !event.flags.contains(xinput::KeyEventFlags::KEY_REPEAT)
-                && let Some(sequence) = self.stop.borrow_mut().as_mut()
-                && sequence.event(key, down, event.time)
-            {
-                self.stopped.set(true);
+            if serial < since || event.flags.contains(xinput::KeyEventFlags::KEY_REPEAT) {
+                continue;
             }
+            if let Some(peer) = &mut peers {
+                if down
+                    && let Some(start) = peer.opened.take()
+                    && event.time.wrapping_sub(start) <= MARKER_LIMIT_MS
+                    && peer.virtual_keyboard(&self.conn, event.sourceid)?
+                {
+                    peer.pending = Some((key, event.time));
+                    continue;
+                }
+                // A second transition makes the pair ambiguous. Preserve
+                // both events in order. Releases also retire keys that
+                // were already held in the initial QueryKeymap snapshot.
+                peer.flush(self);
+            }
+            self.observe(key, down, event.time);
         }
         Ok(())
     }
 
-    fn select_keys(&self, mask: xinput::XIEventMask) -> Result<()> {
-        self.conn
-            .xinput_xi_select_events(
-                self.root,
-                &[xinput::EventMask {
-                    deviceid: xinput::Device::ALL_MASTER.into(),
-                    mask: vec![mask],
-                }],
-            )?
-            .check()?;
-        Ok(())
+    fn select_keys(&self, mask: xinput::XIEventMask) -> Result<VoidCookie<'_, RustConnection>> {
+        Ok(self.conn.xinput_xi_select_events(
+            self.root,
+            &[xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![mask],
+            }],
+        )?)
     }
 
     pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
+        self.watch(stop, None).await
+    }
+
+    async fn watch(&self, stop: &Stop, mut peers: Option<PeerKeys>) -> Result<()> {
         use tokio::io::{Interest, unix::AsyncFd};
         use xinput::XIEventMask as Mask;
         let version = self
@@ -651,34 +790,57 @@ impl Native {
             "stop keys require XInput 2.1"
         );
         let layout = self.layout()?;
-        let held = State {
-            keys: self.conn.query_keymap()?.reply()?.keys,
-            ..Default::default()
-        };
-        let sequence = Sequence::new(stop, |name| layout.resolve(name), held)?;
         // SAFETY: RustConnection keeps this stream open and never replaces
         // its descriptor. The registration borrows it for this task only.
         let fd = unsafe {
             AsyncFd::register_with_interest(self.conn.stream().as_fd(), Interest::READABLE)
         }
         .map_err(std::io::Error::from)?;
-        self.select_keys(Mask::RAW_KEY_PRESS | Mask::RAW_KEY_RELEASE)?;
+        let selected = self.select_keys(Mask::RAW_KEY_PRESS | Mask::RAW_KEY_RELEASE)?;
         struct Armed<'a>(&'a Native);
         impl Drop for Armed<'_> {
             fn drop(&mut self) {
                 self.0.stop.take();
-                let _ = self.0.select_keys(Mask::default());
+                if let Ok(request) = self.0.select_keys(Mask::default()) {
+                    let _ = request.check();
+                }
             }
         }
         let _armed = Armed(self);
+        // Subscribe before the snapshot so that no release can fall
+        // between the two. Earlier transitions are already in the bitmap.
+        let held = self.conn.query_keymap()?;
+        let since = held.sequence_number();
+        let held = State {
+            keys: held.reply()?.keys,
+            ..Default::default()
+        };
+        selected.check()?;
+        let sequence = Sequence::new(stop, |name| layout.resolve(name), held)?;
         self.stop.replace(Some(sequence));
         self.stopped.set(false);
         // Synchronous X11 replies may have already buffered keyboard events
         // in x11rb. Drain on *every* poll, even without a fresh socket edge.
+        let mut expiry = None;
         std::future::poll_fn(|cx| {
             use std::task::Poll;
             loop {
-                self.drain(None)?;
+                self.drain_keys(None, peers.as_mut(), since)?;
+                // A split socket read can end between the raw press and
+                // its closing marker. Only that case needs a deadline.
+                if let Some(peer) = &mut peers {
+                    if peer.pending.is_some() {
+                        let timer = expiry.get_or_insert_with(|| {
+                            Box::pin(sleep(Duration::from_millis(MARKER_LIMIT_MS.into())))
+                        });
+                        if timer.as_mut().poll(cx).is_ready() {
+                            peer.flush(self);
+                            expiry = None;
+                        }
+                    } else {
+                        expiry = None;
+                    }
+                }
                 if self.stopped.get() {
                     return Poll::Ready(Err(Takeover.into()));
                 }
@@ -922,7 +1084,27 @@ impl Native {
         } else {
             KEY_RELEASE_EVENT
         };
+        // Releases do not advance a shortcut. Publish only presses, and
+        // resolve the atom lazily so pointer-only work pays no setup cost.
+        if down {
+            if self.press_marker.get() == x11rb::NONE {
+                self.press_marker
+                    .set(self.conn.intern_atom(false, PRESS_MARKER)?.reply()?.atom);
+            }
+            self.conn.set_selection_owner(
+                self.root,
+                self.press_marker.get(),
+                x11rb::CURRENT_TIME,
+            )?;
+        }
         let request = self.conn.xtest_fake_input(kind, n, 0, self.root, 0, 0, 0)?;
+        if down {
+            self.conn.set_selection_owner(
+                x11rb::NONE,
+                self.press_marker.get(),
+                x11rb::CURRENT_TIME,
+            )?;
+        }
         let serial = request.sequence_number();
         request.check()?;
         self.drain(Some((serial, n, down)))

@@ -1,6 +1,5 @@
 //! Opt-in desktop integration. The CLI sends a real screen only to a local
-//! mock peer. The model can issue a timed wait. Only the isolated Xvfb
-//! fixture simulates a user tapping Escape on an independent connection.
+//! mock peer. Keyboard integration runs only on a verified, private Xvfb.
 use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::desktop::{self, Display};
 use futures_util::{SinkExt, StreamExt};
@@ -599,11 +598,7 @@ async fn rtc(
 // Refuse to generate test keystrokes on a normal interactive display even
 // when the ignored integration tests were explicitly selected.
 #[cfg(target_os = "linux")]
-fn xvfb_stop() -> Result<()> {
-    use x11rb::{
-        connection::Connection,
-        protocol::{xproto::*, xtest::ConnectionExt as _},
-    };
+fn require_xvfb() -> Result<()> {
     let name = env::var("DISPLAY")?;
     let display: u32 = name
         .strip_prefix(':')
@@ -619,6 +614,21 @@ fn xvfb_stop() -> Result<()> {
         fs::read_link(format!("/proc/{pid}/exe"))?.ends_with("Xvfb"),
         "requires isolated Xvfb"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn xvfb_stop() -> Result<()> {
+    xvfb_escape(2)
+}
+
+#[cfg(target_os = "linux")]
+fn xvfb_escape(count: usize) -> Result<()> {
+    use x11rb::{
+        connection::Connection,
+        protocol::{xproto::*, xtest::ConnectionExt as _},
+    };
+    require_xvfb()?;
     let (conn, index) = x11rb::connect(None)?;
     let setup = conn.setup();
     let start = setup.min_keycode;
@@ -631,9 +641,71 @@ fn xvfb_stop() -> Result<()> {
         .position(|row| row[0] == 0xff1b)
         .context("no Escape key")? as u8
         + start;
-    for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT].repeat(2) {
+    for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT].repeat(count) {
         conn.xtest_fake_input(kind, esc, 0, setup.roots[index].root, 0, 0, 0)?
             .check()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn concurrent_shortcuts_distinguish_cyberhand_from_another_xtest_client() -> Result<()> {
+    use cyberhand_computer_use::{
+        Computer, Options,
+        config::{Input, Stop},
+    };
+
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    let home = tempfile::tempdir()?;
+    let computer = Computer::new(home.path().into())?;
+    let mut options = Options {
+        no_cursor: true,
+        ..Options::default()
+    };
+    let origin = options.resolve()?;
+    let writer = computer
+        .begin(&options, origin, Default::default(), None, &mut json!({}))
+        .await?;
+    options.input = Input::Accessibility;
+    let origin = options.resolve()?;
+    let reader = computer
+        .begin(&options, origin, Default::default(), None, &mut json!({}))
+        .await?;
+    let stop = Stop::default();
+    let physical = writer.operator.monitor(&stop);
+    let passive = reader.operator.monitor(&stop);
+    tokio::pin!(physical, passive);
+
+    // Arm both listeners before the first press. A leaked CyberHand press
+    // must not prime a double tap with a single unmarked press either.
+    let tap = json!({"type":"press","key":"esc"});
+    tokio::select! {
+        biased;
+        result = &mut physical => anyhow::bail!("writer stopped itself: {result:?}"),
+        result = &mut passive => anyhow::bail!("writer stopped a peer: {result:?}"),
+        result = async {
+            for _ in 0..2 {
+                writer.operator.act(tap.clone()).await?;
+                tokio::task::yield_now().await;
+            }
+            xvfb_escape(1)?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok::<_, anyhow::Error>(())
+        } => result?,
+    }
+    xvfb_escape(1)?;
+    let (writer, reader) = timeout(Duration::from_secs(2), async {
+        tokio::join!(physical, passive)
+    })
+    .await?;
+    for result in [writer, reader] {
+        ensure!(
+            result.is_err_and(|e| e.is::<desktop::Takeover>()),
+            "an independent XTEST client must retain the stop shortcut"
+        );
     }
     Ok(())
 }
