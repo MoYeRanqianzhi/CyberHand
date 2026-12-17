@@ -256,14 +256,24 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 ```text
 list-displays             pointer
 screenshot [--region X Y WIDTH HEIGHT] [--output 文件 | 文件 | --base64]
-move X Y                  click X Y [BUTTON]
+move X Y                  click X Y [BUTTON] [--duration-ms MS]
 double X Y [BUTTON]       drag X Y X2 Y2 [BUTTON]
 stroke --duration-ms MS [--button BUTTON] X Y X Y ...
 scroll DX DY [--at X Y]
-press ctrl+l              text "内容"      wait 毫秒
+press KEY [--duration-ms MS]   text "内容"   wait 毫秒
 ```
 
 `BUTTON` 可以是 `left`（默认）、`middle` 或 `right`。滚动正数向右或向下。`scroll 0 3 --at 800 400` 先把指针移到指定位置，再向下滚动三步。省略 `--at` 时在当前位置滚动。
+
+要多选、复制拖动或缩放，在 `click`、`double`、`drag`、`stroke` 或 `scroll` 末尾加 `--modifiers`。用 `+` 连接不重复的 `ctrl`、`shift`、`alt` 和 `super`。修饰键仅在这次手势期间按下。`press` 可按住单键或组合键 1～60,000 毫秒，`click` 可原地按住鼠标 4～60,000 毫秒。应用如何响应长按取决于系统和控件。
+
+```sh
+cyberhand use click 300 420 --modifiers ctrl
+cyberhand use drag 300 420 600 180 --modifiers ctrl+shift
+cyberhand use scroll 0 -2 --at 600 180 --modifiers ctrl
+cyberhand use press shift+end --duration-ms 120
+cyberhand use click 600 180 --duration-ms 800
+```
 
 画一笔或拖动经过多个拐点时，用 `stroke`。例如，在画布上沿三角形轮廓拖动一次，回到起点后松开左键。
 
@@ -285,7 +295,17 @@ $tree.data
 & $ch exec --input accessibility --window-id $windowId "查看复选框是否已勾选"
 ```
 
-从 `data.windows` 中选择窗口的 `id`，再从快照的 `data.nodes` 中选择控件的完整 `ref_id`。每个任务只接受最新快照的引用。重新快照、窗口关闭或控件身份改变后，请重新观察。未指定选择器时，快照读取前台窗口。控件动作始终回到快照所属窗口，无法确认身份时会报错。快照的 `truncated` 为真时，返回的控件树不完整。
+从 `data.windows` 中选择窗口的 `id`，再从快照的 `data.nodes` 中选择控件的完整 `ref_id`。窗口 ID 应按原样传回，重启应用或桌面后重新枚举。未指定选择器时，快照读取前台窗口。控件动作始终回到快照所属窗口，无法确认身份时会报错。快照的 `truncated` 为真时，返回的控件树不完整。
+
+`find` 缩小快照范围，可组合 `--role` 精确匹配角色、`--name` 匹配名称中的文字、`--focused` 限定当前有焦点的控件，至少指定一个条件。匹配忽略大小写。每次成功的 `snapshot` 或 `find` 都替换同一任务的上一批引用，即使匹配结果为空。`read REF` 从应用重新读取单个控件并返回 `data.node`，保留同批引用。快照中的文本值最多返回 1,024 字节，单独读取最多返回 65,536 字节。遇到 `value_truncated` 为真时，返回的值只有开头一段。
+
+```powershell
+$scope = @("use", "--input", "accessibility", "--window-id", $windowId)
+$result = & $ch @scope find --role textfield --focused | ConvertFrom-Json
+if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
+    & $ch @scope --session $result.session read $result.data.nodes[0].ref_id
+}
+```
 
 可用动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。任务目录中的 `.refs` 文件只记录最新快照的原生身份和校验信息，不保存控件树、屏幕坐标或输入文本。应用报告为密码的控件会隐藏名称和值。
 
@@ -320,7 +340,9 @@ cargo test --locked --test transport -- --ignored --nocapture
 
 无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
-双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试会设置虚拟显示器并发送拖动事件，只在专用的 Xvfb 中执行。
+`tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上述 GTK 测试的隔离 Xvfb 会话运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
+
+双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试使用 Tk 把色块从副屏拖到主屏，用按下、移动和释放事件及两屏前后截图确认落点，只在专用的 Xvfb 中执行。
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/displays.py target/release/cyberhand --xvfb

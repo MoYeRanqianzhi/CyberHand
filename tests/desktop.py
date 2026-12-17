@@ -263,7 +263,7 @@ def exercise():
             active()
             use_computer("--continue", "press", "home")
             active()
-            use_computer("--continue", "press", "shift+end")
+            use_computer("--continue", "press", "shift+end", "--duration-ms", 120)
             time.sleep(0.1)
             assert field.selection_present()
             active()
@@ -275,8 +275,22 @@ def exercise():
             x, y = pad.winfo_rootx() + 30, pad.winfo_rooty() + 30
             active()
             assert window.winfo_containing(x, y) == pad
-            use_computer("--continue", "drag", x, y, x+95, y+40)
+            # Check what the toolkit actually received, including the
+            # modifier on the button-up and its absence on the next click.
+            buttons = []
+            def record_button(event):
+                buttons.append((event.state, event.time))
+
+            bindings = [(name, pad.bind(name, record_button, add=True)) for name in
+                        ("<ButtonPress-1>", "<ButtonRelease-1>")]
+            use_computer("--continue", "drag", x, y, x+95, y+40, "--modifiers", "ctrl")
             assert_pointer((x+95, y+40))
+            active()
+            use_computer("--continue", "click", x+95, y+40, "--duration-ms", 130)
+            for name, key in bindings:
+                pad.unbind(name, key)
+            assert [bool(state & 4) for state, _ in buttons] == [True, True, False, False], buttons
+            assert 115 <= (buttons[3][1] - buttons[2][1]) % 2**32 <= 1000, buttons
             use_computer("--continue", "scroll", 0, 1)
             time.sleep(0.1)
             assert all(k in events for k in ("<ButtonPress-1>", "<ButtonRelease-1>",

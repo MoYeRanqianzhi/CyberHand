@@ -79,6 +79,21 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 
 `desktop::Action::Double` 和 `desktop::Action::Drag` 同样支持 `Button::Left`、`Button::Middle`、`Button::Right`。用 `desktop::Action::Scroll { dx: 0, dy: 3, at: Some([800, 400]) }` 定点向下滚动三步，传 `at: None` 在当前指针位置滚动。
 
+组合手势用 `Modified` 包住一次点击、双击、拖动、绘画或滚动。修饰键只覆盖这次手势，结束或取消时逆序释放。长按键盘用 `Hold`，长按鼠标用首尾同点的 `Stroke`。
+
+```rust
+use cyberhand_computer_use::{Action, desktop::{self, Button, Modifier}};
+
+let select_more = Action::Coordinate(desktop::Action::Modified {
+    modifiers: vec![Modifier::Ctrl],
+    action: Box::new(desktop::Action::Click { at: [300, 420], button: Button::Left }),
+});
+let extend = Action::Coordinate(desktop::Action::Hold {
+    key: "shift+end".into(),
+    duration_ms: 120,
+});
+```
+
 ### 选择显示器
 
 `desktop::displays()?` 返回当前显示器列表。通过 IPC 时可发送 `Action::ListDisplays` 并读取 `info["data"]["displays"]`。枚举不创建任务，也不申请物理输入锁。
@@ -94,6 +109,8 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 `Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。无障碍操作不注入键鼠事件。
 
 从 `info["data"]["windows"]` 中取得窗口 `id`，通过 `Options.window_id` 指定快照目标。操作控件时将快照的任务 ID 传入 `Options.session`，使用 `info["data"]["nodes"]` 中的完整 `ref_id`。每个任务仅保留最新快照的引用。控件不可用或身份改变时重新观察，避免重复提交已经生效的动作。
+
+在 `Options.input` 设置 `config::Input::Accessibility`。按角色、名称子串或焦点过滤时，将 `access::Action::Find(access::Query { role: Some("textfield".into()), ..Default::default() })` 包在 `Action::Accessibility` 中。它会生成一批新引用。要核验一次修改，传入 `access::Action::Read { r#ref: id }`，从 `info["data"]["node"]` 读取最新属性，其他引用仍然可用。
 
 ### 连续读取原始帧
 

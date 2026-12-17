@@ -42,7 +42,9 @@ Keyboard actions go to the focused application."#)]
   cyberhand use --display DISPLAY5 screenshot
   cyberhand use --display DISPLAY5 --continue click 500 300
   cyberhand use --continue click 500 300
+  cyberhand use --continue click 500 350 --modifiers ctrl+shift
   cyberhand use --continue press ctrl+s
+  cyberhand use press right --duration-ms 400
   cyberhand use stroke --duration-ms 600 100 100 250 100 250 250 100 100
 
 Local service (optional)
@@ -69,9 +71,14 @@ Coordinate actions (physical pixels, positive scroll right/down)
       Repeat a point to pause. Allow at least 4 ms per segment, at most 60000 ms total.
       BUTTON is left (default), middle or right.
   scroll DX DY [--at X Y]   press CTRL+L   text TEXT   wait MS
+  Append --duration-ms MS to press (1–60000) or click (4–60000) to hold.
+  End click, double, drag, stroke or scroll with --modifiers ctrl+shift
+  to hold modifiers for that gesture only. Use ctrl, shift, alt or super.
 
 Accessibility actions (use --session with refs from the same snapshot)
-  list-windows   snapshot   click REF   set-value REF TEXT   toggle REF
+  list-windows   snapshot   find [--role ROLE] [--name TEXT] [--focused]
+  find requires at least one filter and replaces the previous snapshot.
+  read REF   click REF   set-value REF TEXT   toggle REF
   check REF   uncheck REF   expand REF   collapse REF   scroll-to REF
   scroll REF up|down|left|right AMOUNT")]
     Use {

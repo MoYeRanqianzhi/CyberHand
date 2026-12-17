@@ -265,6 +265,58 @@ def check_model(binary, env, primary, secondary, point):
             thread.join()
 
 
+def check_drop(send, task):
+    """Drag a tile across the live RandR seam and inspect both displays."""
+    import tkinter as tk
+    window = tk.Tk()
+    window.overrideredirect(True)
+    window.geometry("240x80+780+200")
+    canvas = tk.Canvas(window, bg="white", highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+    tile = canvas.create_rectangle(54, 24, 86, 56, fill="black", outline="")
+    events = []
+
+    def drag(event):
+        events.append((event.type, event.x_root, event.y_root))
+        canvas.coords(tile, event.x - 16, event.y - 16, event.x + 16, event.y + 16)
+
+    # Bind to the tile itself. A missed press must not move the item, even
+    # if the pointer subsequently reaches the expected destination.
+    for name in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>"):
+        canvas.tag_bind(tile, name, drag)
+    window.update()
+    assert (canvas.winfo_rootx(), canvas.winfo_rooty()) == (780, 200)
+
+    def inspect(x, output, white):
+        result = send("--session", task, "--no-cursor", "screenshot", "--base64",
+                      "--region", str(x - 8), "232", "16", "16")
+        assert result["session"] == task and result["display"] == output
+        with Image.open(io.BytesIO(base64.b64decode(result["jpeg_base64"], validate=True))) as img:
+            assert_marker(img.getpixel((8, 8)), white)
+
+    try:
+        inspect(850, "left", False)
+        inspect(950, "right", True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            request = pool.submit(send, "--session", task, "drag", "850", "240", "950", "240")
+            deadline = time.monotonic() + 5
+            while not request.done():
+                assert time.monotonic() < deadline, "cross-display drag stalled"
+                window.update()
+                time.sleep(.002)
+            assert request.result()["status"] == "ok"
+        window.update()
+        assert events[0] == (tk.EventType.ButtonPress, 850, 240), events
+        assert events[-1] == (tk.EventType.ButtonRelease, 950, 240), events
+        motion = [x for kind, x, y in events if kind == tk.EventType.Motion and y == 240]
+        assert min(motion) < 900 <= max(motion), events
+        inspect(850, "left", True)
+        inspect(950, "right", False)
+        print("Cross-display drop verified by application events and JPEG pixels.", flush=True)
+    finally:
+        window.destroy()
+
+
 def exercise(binary, env):
     if os.name == "nt":
         bounds, marker, point, idle = windows()
@@ -348,7 +400,7 @@ def exercise(binary, env):
                 assert "outside display" in send("move", "1250", "780")["error"]
                 assert "gap" in send("drag", "880", "800", "1200", "620")["error"]
                 assert point() == previous
-                assert send("drag", "850", "240", "950", "240")["status"] == "ok"
+                check_drop(send, task)
                 previous = (950, 240)
                 assert point() == previous
         finally:
