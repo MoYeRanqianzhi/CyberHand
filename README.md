@@ -17,6 +17,8 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 核心库提供桌面操作、画面采集、光标、标签和会话管理，独立于模型传输层。设计目标是让单次调用快速启动，让常驻服务在连续操作时保持低延迟，空闲时尽量不占用计算资源。下文列出当前版本的实际依赖和实测数据。
 
+需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。CLI 的 `exec` 是带有桌面和任务记忆工具的宿主。
+
 ## 实机示例
 
 ![湖畔落日，雪山和松林环绕湖面，一艘帆船驶过夕阳的倒影](docs/paint-demo.png)
@@ -205,7 +207,7 @@ if ($result.status -eq "handoff") {
 
 每个桌面请求向标准输出写一行 JSON。先看 `status` 再决定后续操作。创建或恢复任务后，结果包含 `session`、`input` 和 `cursor`。`pointer` 和 `list-displays` 直接返回观察结果，不创建或恢复任务。
 
-委托结果还会报告 `model`、`transport`、`actions` 和 `frames`。HTTP 委托另有 `api` 和实际指定的 `effort`。服务返回用量时，`usage` 汇总本次委托各轮的输入、输出和缓存命中 token 数。
+委托结果还会报告 `model`、`transport`、`actions` 和 `frames`。HTTP 委托另有 `api` 和实际指定的 `effort`。发生上下文压缩时，`compactions` 给出本次委托成功保存的摘要次数。服务返回用量时，`usage` 汇总本次委托的模型用量，包括生成摘要和停止说明的请求。`input_tokens` 已包含缓存命中的 `cached_input_tokens`，无需相加。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -219,7 +221,25 @@ if ($result.status -eq "handoff") {
 - `--session <UUID>` 恢复指定任务。没有命令行选择器时，也可以用 `CYBERHAND_SESSION`。
 - `--continue` 恢复当前调用方对话的最近任务。如果没有识别到调用方对话，则按当前目录查找。已识别对话但没有匹配记录时会报错，防止误接其他 Agent 的任务。
 - 依次检查 `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID` 和 `GEMINI_SESSION_ID`。只有调用方确实传入这些变量时才可识别。
-- 同一任务同时只允许一个写入者。恢复时保留初始目标及最近的文字事件，重新观察桌面。每个会话的 JSONL 记录保存在配置目录的 `sessions/` 中。
+- 同一任务同时只允许一个写入者。恢复时按本次参数和配置选择模型，之前的模型记录不会覆盖当前选择。
+
+### 长任务与上下文压缩
+
+HTTP 模式按模型的 `context_window` 自动压缩。建议填入实际部署的窗口大小。未声明时，CyberHand 用 65,536 token 做本地估算。每轮根据最近一次请求的用量和新增内容估算，不累加历次账单。通常为回答预留 16,384 token，压缩时尽量保留最近约 20,000 token。小窗口分别将这两项限制在窗口的四分之一和三分之一以内，另外为当前观察留出空间。
+
+接近上限时，CyberHand 把上一份摘要和更早的文字事件发给同一模型更新摘要。摘要请求没有工具和画面，可能产生额外费用。当前指令保留原文，切分时将一次原生工具调用、其动作和回执放在一起。后续按观察模式重新获取控件树或画面。模型摘要可能遗漏细节，关键数据可写入任务笔记。
+
+服务明确报告超窗，或在接近窗口上限时提前截断输出，且本次推理尚未执行动作时，CyberHand 可压缩后再请求一次。只重试推理。已经消费实时动作行、动作可能部分送达、网络断线或摘要失败时，不自动重放。实时 JPEG 和 Skydive 的在线上下文由服务端管理。重新连接时，本地优先传入原始目标、最近摘要、尚未压缩的用户修正和异常记录，再用剩余空间补最近操作。必要信息放不下时会报错。
+
+### 会话文件
+
+每个任务在配置目录中有一份 `sessions/<UUID>.jsonl`。新文件的首行包含 `version: 2`、任务 ID、创建时间、调用方和工作目录。其后每行是一个事件，`id` 为该行在原始 UTF-8 文件中的字节偏移，`timestamp_ms` 为 Unix 毫秒时间戳。`role` 和 `text` 记录事件类型和文字，`details` 可包含模型、用量和调用关联信息。原生工具的 `assistant` 和 `tool` 事件通过 `details.call_id` 配对。会话按单条时间线追加，手动改写内容或转换换行符会使偏移失效。
+
+压缩只追加 `compaction` 事件，原始记录仍在磁盘上。恢复时使用初始目标、最新摘要、从 `details.first_kept_id` 开始保留的事件和摘要之后追加的事件。边界指向摘要自身时，摘要之前没有需要保留的事件。恢复不会执行日志里的动作。上次委托缺少最终回执时，模型会收到先核对结果的提醒。
+
+旧日志可以直接继续使用。如果最后一个完整事件仅缺换行，下一次打开时会补齐换行。若写入中断留下半条 JSON，会先把残片另存为同目录的 `.partial` 文件，再记录中断。完整读取时遇到中段 JSON 损坏或事件位置错误会报错。
+
+压缩减少发送给模型的内容，磁盘日志仍会增长。`exec` 恢复时会顺序校验日志。超过 64 KiB 的事件流先在内存中建立临时偏移索引，再加载保留范围内的事件。`use` 的普通动作只检查文件头尾，需要显示标题时会另外查找初始目标。
 
 ## exec 的任务记忆
 
@@ -240,7 +260,7 @@ if ($result.status -eq "handoff") {
 
 `read`、`glob` 和 `grep` 的结果带有 `next_offset`。有下一页时，使用相同参数并将该值作为 `offset` 传入。目录和检索按结果条数计，正文按字符计。比如查某批笔记里的发票，可用 `grep` 传入 `{"pattern":"发票","glob":"orders/**/*.md"}`，再把命中项的 `path` 和 `offset` 交给 `read` 查看上下文。
 
-通过 `models.json` 接入的三种 HTTP 协议每轮至多调用一个函数。桌面工具 `computer` 接受 1 至 32 个有序动作，执行前检查整批格式和坐标范围。需要观察中间结果时分批调用。移动笔记用 `move(from, to)`，移动鼠标用 `computer` 的 `{"actions":[{"type":"move","at":[x,y]}]}`。记忆操作和 `screenshot` 请求不计入桌面动作数。
+通过 `models.json` 接入的三种 HTTP 协议每轮至多调用一个函数。桌面工具 `computer` 接受 1 至 32 个有序动作，先检查整批格式、坐标、按键或当前控件引用。预检失败时整批都不执行，模型收到 `executed: 0` 后可以纠正。执行中途出错时，前面的动作可能已经生效。需要观察中间结果时分批调用。移动笔记用 `move(from, to)`，移动鼠标用 `computer` 的 `{"actions":[{"type":"move","at":[x,y]}]}`。记忆操作和 `screenshot` 请求不计入桌面动作数。
 
 Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@memory ` 前缀传递一条 JSON 记忆请求，结果通过命令回执和 `computer.inspect` 返回。键盘输入不会触发记忆调用。该约定已通过本地回环测试，接入真实服务时还需确认模型能发送标签并读取回执。
 
@@ -361,7 +381,11 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 
 Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接收缓冲区的风险。发送完当前帧再采集下一帧，避免积压过期画面。大帧传输或编码较慢时，实际帧率会低于目标值。
 
+同一 Skydive 连接内，重复的命令 ID 复用已有回执。回执按顺序拆成最多 64 KiB 的事件。去重记录达到 65,536 条或按命令 ID 和序列化回执计算达到 8 MiB 时，当前委托返回 `handoff`。开始新的连接前先核对进度。
+
 持续 JPEG 可通过模型配置中的 `jpeg_stream_url` 接入兼容 Realtime 文本输出和 `input_image` 的 WebSocket 服务，模型回复期间仍发送新帧。使用普通 HTTP 时，每轮只发送动作结束后采集的最新 JPEG，跳过未发送的中间帧。三种协议均支持 JSON 和 SSE，只有完整的函数调用才能触发操作，模型的普通文字不会执行。
+
+实时 JPEG 服务需先发送带 `response.id` 的 `response.created`，随后文字增量的 `response_id` 和结束事件的 `response.id` 必须与之匹配。迟到或交错的响应会中止委托。连续 120 秒没有模型进展也会超时，上传画面和连接保活不延长等待时间。
 
 原有 `config.json` 中的 `default` 和内联 `models` 仍可使用。旧版 Chat 的完整 `image_url` 和实时 JPEG 继续接收 JSON 动作行，完整行可以提前执行。不要同时设置 `default` 和 `exec.model`。
 
@@ -465,7 +489,7 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 ## 数据边界与测试
 
-`exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。任务日志保留用户指令、操作摘要和模型结果，不单独记录记忆工具参数或回执，也不保存截图、控件树或 `text` 与 `set-value` 的输入内容。SQLite 笔记在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
+`exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。会话日志和压缩输入使用动作摘要、工具名和执行状态，省略原始工具参数、记忆正文、截图、控件树、模型推理和过程旁白。用户指令、模型交接结果、停止说明和压缩摘要按原文保存，仍可能包含敏感内容。JSONL 和 SQLite 笔记都在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
 
 ```sh
 cargo test --workspace --locked
@@ -498,6 +522,8 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
 真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务根路径（含版本前缀），用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api chat`、`--api openai` 或 `--api anthropic` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。
+
+在上述命令后加 `--compact` 可验证长任务恢复。每种协议先在临时配置中通过 `use connect` 执行 420 次 `wait 0`，再让 `exec --session` 用 8,192 token 的本地窗口预算继续任务。测试同时核对实际控件状态、摘要记录、压缩次数及原始操作记录。
 
 `tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上述 GTK 测试的隔离 Xvfb 会话运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
 
@@ -560,7 +586,10 @@ Windows 和 Linux 的单文件 CLI 分别为 17.88 和 15.29 MiB，包含桌面�
 ```sh
 cargo build --release --locked
 python tests/benchmark.py target/release/cyberhand --samples 24 --stress 500 --idle 10
+python tests/benchmark.py target/release/cyberhand --resume --samples 24
 ```
+
+`--resume` 单独测量会话恢复。测试生成两份已压缩的临时日志，分别包含 100 和 100,000 条旧操作。每次新建 `exec` 进程，计时到本机回环端收到首个请求，采样进程截至此时的峰值工作集。回环端核对初始目标、最新摘要和保留事件各出现一次，随后直接交接。此测试不调用在线模型，不截图，不发送桌面输入。
 
 ## 持续集成与发布
 

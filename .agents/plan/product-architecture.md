@@ -1,12 +1,13 @@
 # 从 CLI 和核心库到桌面产品
 
-当前优先打磨供其他 Agent 调用的轻量 CLI，以及可以独立嵌入的高性能桌面核心库。以下是后续产品方向，尚未实现。外部 Agent 的会话识别和图片回传另见[调用与截图回传](agent-integration.md)。
+当前优先打磨供其他 Agent 调用的轻量 CLI，以及可以独立嵌入的高性能桌面核心库。C 接口、内置 Agent 和桌面外壳仍处于规划阶段。外部 Agent 的会话识别和图片回传另见[调用与截图回传](agent-integration.md)。
 
 ## 现有能力与依赖方向
 
 - `crates/computer-use/src/lib.rs` 的 `Computer` 提供进程内桌面操作。保持核心库独立，应用无需启动 CLI、常驻服务或模型即可使用。
-- `src/exec/mod.rs` 实现 `exec` 的委托执行循环。快速、低成本的执行模型负责具体操作，`handoff` 结束本次委托并返回结果。调用方决定接下来怎么做。
-- 外部 Agent 和未来的内置 Agent 处于同一层，都能直接操作电脑或委托执行。先确认两类调用需要共享的接口，再确定包的拆分和命名。桌面产品通过包依赖直接复用这些能力。
+- `crates/agent-core/src/lib.rs` 提供可复用的逐轮推理、工具调用和压缩循环，依赖 `cyberhand-model-api`，不依赖桌面库。宿主实现 `Runtime`，提供工具、观察、取消检查和摘要持久化。可独立运行 `cargo test --locked -p cyberhand-agent-core` 验证纯文字宿主。
+- `src/exec/images.rs` 是共享循环的桌面宿主。`src/exec/mod.rs` 负责选择传输方式、结束委托和路由停止事件。快速、低成本的执行模型使用 `handoff` 返回结果。实时 JPEG 和 Skydive 由远端管理在线上下文。
+- 外部 Agent 和未来的内置 Agent 处于同一层，都能直接操作电脑或委托执行。内置 Agent 复用 `cyberhand-agent-core`，独立管理主模型的指令、工具和会话。桌面产品通过包依赖直接复用这些能力。
 
 ## 通过 C 接口嵌入桌面核心
 
@@ -26,6 +27,8 @@
 默认由强模型负责理解目标、规划、选择工具和检查结果。参考 Pi 与 FreeHand 的极简工具设计，支持 MCP 和 Skill。`agent` 命令和同名源码模块专门留给内置 Agent。`run` 留给脚本或预编排操作。
 
 内置 Agent 直接操作电脑或委托执行时，用户停止事件都只交给主模型。直接操作读取 `reason: user_stop`，委托执行使用 `exec::StopRecipient::MainAgent`。主模型收到停止信息后应告知用户，丢弃本轮未发送的操作，等待用户明确允许后再开始新一轮。不要以停止前的观察自动重放最后一个动作。
+
+当前桌面任务只有一条执行时间线，一个 UUID 对应一份追加式 JSONL。压缩边界可以直接引用文件内的字节偏移。内置 Agent 若引入分支或并行子任务，需单独设计主会话和子任务之间的关联。恢复对话时可以选择历史分支，已送达桌面的操作无法随分支切换而撤销。
 
 桌面工具的数量和参数尚未确定。用相同任务比较两种候选方案。
 
@@ -48,7 +51,8 @@
 
 已查阅以下本地参考版本，供设计时复核。参考项目不参与构建或运行。
 
-- Pi（`f1b8aff`）的 `packages/agent/src/agent-loop.ts`、`packages/coding-agent/src/core/skills.ts`，关注工具循环与 Skill 加载。
+- Pi（`f1b8aff`）的 `packages/agent/src/agent-loop.ts`、`packages/coding-agent/src/core/skills.ts`，关注工具循环与 Skill 加载。同目录的 `session-manager.ts` 和 `compaction/compaction.ts` 说明如何从最新摘要和保留记录重建模型上下文。
+- Claude Agent ACP（`37be4f3`）的 `src/resumed-session.ts`，关注如何通过 Claude Agent SDK 区分压缩后的有效上下文和跨压缩边界的历史回放。
 - FreeHand（`f0e2395`）的 `src/freehand/runtime/agent.py`、`src/freehand/attachments.py`、`src/freehand/mcp.py`，关注工具暴露、图片附件与 MCP。
 - Codex（`3cf6869`）的 `codex-rs/core/src/mcp_tool_exposure.rs`，关注如何向模型提供 MCP 工具。
 - agent-desktop（`a2a9967`）的 `crates/ffi/`，参考独立动态库、`include/agent_desktop.h`、`src/abi_version.rs`、`src/ffi_try.rs` 和 `src/screenshot/` 的版本校验、错误边界与缓冲区所有权。该版本构建 `cdylib` 和 `rlib`，后者供 Rust 使用。
