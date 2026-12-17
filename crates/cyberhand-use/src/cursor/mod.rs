@@ -475,7 +475,7 @@ fn render_loop(
                 if !active {
                     // A display mode or DPI change invalidates the old layout.
                     if !surface
-                        .as_ref()
+                        .as_mut()
                         .is_some_and(|s| s.window.current().unwrap_or(false))
                     {
                         surface = Some(Surface::new()?);

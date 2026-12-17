@@ -59,16 +59,7 @@ fn display() -> Result<(RustConnection, Window, Point)> {
 /// Older X servers expose just one addressable root surface.
 pub fn displays() -> Result<Vec<Display>> {
     let (conn, root, size) = display()?;
-    monitors(&conn, root, size, false)
-}
-
-pub(crate) fn monitors(
-    conn: &RustConnection,
-    root: Window,
-    size: Point,
-    watch: bool,
-) -> Result<Vec<Display>> {
-    Ok(open_monitors(conn, root, size, watch)?
+    Ok(open_monitors(&conn, root, size, false)?
         .into_iter()
         .map(|m| m.display)
         .collect())
@@ -76,8 +67,8 @@ pub(crate) fn monitors(
 
 // Atom names only need resolving when the layout changes. Keep the output
 // IDs too, since RandR can rebind a logical monitor to a different device.
-struct Monitor {
-    display: Display,
+pub(crate) struct Monitor {
+    pub(crate) display: Display,
     atom: Option<Atom>,
     outputs: Vec<randr::Output>,
 }
@@ -170,7 +161,7 @@ fn resolve_monitors(
     Ok(result)
 }
 
-fn open_monitors(
+pub(crate) fn open_monitors(
     conn: &RustConnection,
     root: Window,
     size: Point,
@@ -198,6 +189,32 @@ fn open_monitors(
         }
     }
     Ok(vec![Monitor::root(size)])
+}
+
+// A parked cursor and a cached input device can both outlive a silent
+// RandR layout change. Check one live snapshot per activation and avoid
+// resolving any atom names on an unchanged desktop.
+pub(crate) fn refresh_monitors(
+    conn: &RustConnection,
+    root: Window,
+    monitors: &mut Vec<Monitor>,
+) -> Result<bool> {
+    if monitors[0].atom.is_some() {
+        let current = active_monitors(conn, root)?;
+        if monitors.len() == current.len()
+            && monitors.iter().zip(&current).all(|(a, b)| a.matches(b))
+        {
+            return Ok(false);
+        }
+        *monitors = resolve_monitors(conn, current)?;
+    } else {
+        let size = root_size(conn, root)?;
+        if monitors[0].display.size() == size {
+            return Ok(false);
+        }
+        monitors[0] = Monitor::root(size);
+    }
+    Ok(true)
 }
 
 fn read_image(
@@ -411,25 +428,9 @@ impl Native {
     }
 
     pub fn refresh(&mut self) -> Result<()> {
+        refresh_monitors(&self.conn, self.root, &mut self.monitors)?;
         // A changed keymap makes cached codes unsafe, especially the spare
         // code used for Unicode text. Reopen before injecting any events.
-        if self.monitors[0].atom.is_some() {
-            let current = active_monitors(&self.conn, self.root)?;
-            if self.monitors.len() != current.len()
-                || self
-                    .monitors
-                    .iter()
-                    .zip(&current)
-                    .any(|(a, b)| !a.matches(b))
-            {
-                self.monitors = resolve_monitors(&self.conn, current)?;
-            }
-        } else {
-            let size = root_size(&self.conn, self.root)?;
-            if self.monitors[0].display.size() != size {
-                self.monitors[0] = Monitor::root(size);
-            }
-        }
         while let Some(event) = self.conn.poll_for_event()? {
             ensure!(
                 !matches!(event, Event::MappingNotify(_)),

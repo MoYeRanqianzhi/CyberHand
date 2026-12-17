@@ -5,6 +5,7 @@ activating a window. On Linux pass --xvfb on a disposable 1600x900 X server.
 Pillow decodes the returned JPEG independently of the desktop backend.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as c
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -73,7 +74,7 @@ def windows():
     return bounds, marker, point, idle
 
 
-def xvfb():
+def xvfb(warm_cursor=None):
     assert "--xvfb" in sys.argv[2:], "only configure a disposable Xvfb server"
     x = c.CDLL("libX11.so.6")
     rr = c.CDLL("libXrandr.so.2")
@@ -95,6 +96,10 @@ def xvfb():
     atom = bind(x, "XInternAtom", xid, ptr, c.c_char_p, number)
     assert count.value == 1 and original[0].noutput == 1
     assert original[0].name == atom(display, b"screen", 1), "expected Xvfb output"
+    if warm_cursor:
+        # Keep a parked cursor at a spot that will become the right edge of
+        # the left display. RandR can split the root without resizing it.
+        assert warm_cursor("--cursor-detail", "name", "move", "866", "236")["status"] == "ok"
     # Deliberately place the primary away from (0,0). The two uncovered
     # bands on the right are inside the root and outside every monitor.
     bounds = [(900, 40, 700, 600), (0, 0, 900, 900)]
@@ -120,6 +125,32 @@ def xvfb():
         child, parent, a, b, dx, dy, mask = xid(), xid(), number(), number(), number(), number(), number()
         assert query(display, root, *map(c.byref, (parent, child, a, b, dx, dy, mask)))
         return a.value, b.value
+
+    if warm_cursor:
+        # Two white patches make the label's side visible independently of
+        # the renderer. Sample just inside the rounded black ends, away from
+        # the text and the arrow. A stale layout paints on the right patch.
+        marker(800, 242, True)
+        marker(884, 242, True)
+        read = bind(x, "XGetImage", ptr, ptr, xid, number, number, c.c_uint, c.c_uint, xid, number)
+        pixel = bind(x, "XGetPixel", xid, ptr, number, number)
+        release = bind(x, "XDestroyImage", number, ptr)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            request = worker.submit(warm_cursor, "--cursor-detail", "name", "wait", "350")
+            sides = None
+            while not request.done():
+                frame = read(display, root, 855, 263, 33, 1, 0xffffff, 2)
+                assert frame
+                try:
+                    sides = (pixel(frame, 0, 0), pixel(frame, 32, 0))
+                finally:
+                    release(frame)
+                if 0 in sides:
+                    break
+                time.sleep(.005)
+            result = request.result(timeout=5)
+            assert result["status"] == "ok", result
+            assert sides == (0, 0xffffff), ("label did not turn inward", sides)
 
     return bounds, marker, point, lambda: None
 
@@ -204,7 +235,11 @@ def check_model(binary, env, primary, secondary, point):
 
 
 def exercise(binary, env):
-    bounds, marker, point, idle = windows() if os.name == "nt" else xvfb()
+    if os.name == "nt":
+        bounds, marker, point, idle = windows()
+    else:
+        with service(binary, env), connection(binary, env) as send:
+            bounds, marker, point, idle = xvfb(send)
     listing = invoke(binary, env, "list-displays")
     assert "session" not in listing and not listing["cursor"]
     outputs = listing["data"]["displays"]

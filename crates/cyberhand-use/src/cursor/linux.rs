@@ -1,5 +1,8 @@
 use super::render::bgra;
-use crate::desktop::{Display, Point, linux::monitors};
+use crate::desktop::{
+    Point,
+    linux::{Monitor, open_monitors, refresh_monitors},
+};
 use anyhow::{Result, ensure};
 use tiny_skia::Pixmap;
 use x11rb::{
@@ -20,7 +23,7 @@ pub struct Window {
     gc: u32,
     depth: u8,
     size: Point,
-    outputs: Vec<Display>,
+    outputs: Vec<Monitor>,
     edge: Point,
     pub scale: f32,
     // The negotiated version belongs to this X connection, not to a task.
@@ -43,7 +46,7 @@ impl Window {
             screen.width_in_pixels.into(),
             screen.height_in_pixels.into(),
         ];
-        let outputs = monitors(&conn, root, size, true)?;
+        let outputs = open_monitors(&conn, root, size, true)?;
         let (id, gc) = (conn.generate_id()?, conn.generate_id()?);
         let window = conn.create_window(
             depth,
@@ -86,16 +89,22 @@ impl Window {
         let p = self.conn.query_pointer(self.root)?.reply()?;
         Ok([p.root_x.into(), p.root_y.into()])
     }
-    pub fn current(&self) -> Result<bool> {
-        let geometry = self.conn.get_geometry(self.root)?.reply()?;
-        Ok([i32::from(geometry.width), i32::from(geometry.height)] == self.size)
+    pub fn current(&mut self) -> Result<bool> {
+        // The X window survives a layout change. Refresh its monitor edges
+        // before presenting the cached bitmap, even without a RandR event.
+        if refresh_monitors(&self.conn, self.root, &mut self.outputs)? {
+            let geometry = self.conn.get_geometry(self.root)?.reply()?;
+            self.size = [geometry.width.into(), geometry.height.into()];
+        }
+        Ok(true)
     }
     pub fn edge(&self) -> Point {
         self.edge
     }
     pub fn layout(&mut self, at: Point, _refresh: bool) -> Result<bool> {
         // A label beside a seam or a shorter display must turn inward even
-        // when the root still has room. Only RandR changes require a new map.
+        // when the root still has room. During a gesture, drain notifications
+        // without polling the entire layout at the pointer refresh rate.
         let mut changed = false;
         while let Some(event) = self.conn.poll_for_event()? {
             changed |= matches!(
@@ -104,14 +113,13 @@ impl Window {
             );
         }
         if changed {
-            let geometry = self.conn.get_geometry(self.root)?.reply()?;
-            self.size = [geometry.width.into(), geometry.height.into()];
-            self.outputs = monitors(&self.conn, self.root, self.size, false)?;
+            self.current()?;
         }
         let previous = self.edge;
         self.edge = self
             .outputs
             .iter()
+            .map(|m| &m.display)
             .find(|d| d.contains(at))
             .map_or(self.size, |d| {
                 [d.origin[0] + d.width, d.origin[1] + d.height]
