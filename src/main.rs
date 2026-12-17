@@ -32,6 +32,9 @@ Keyboard actions go to the focused application."#)]
         /// Select a model profile from the configuration file.
         #[arg(long)]
         model: Option<String>,
+        /// Choose a reasoning effort declared by this model (see cyberhand models).
+        #[arg(long)]
+        effort: Option<String>,
         /// Observation frequency for coordinate input (default continuous).
         #[arg(long, value_enum)]
         vision: Option<Vision>,
@@ -119,7 +122,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     let home = config::home()?;
     match cli {
         Cli::Models => {
-            let catalog = cyberhand_config::Config::read(&home)?;
+            let catalog = Config::read(&home)?;
             *out = json!({"default": catalog.exec.model, "models": catalog.models});
             Ok(())
         }
@@ -156,14 +159,19 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         Cli::Exec {
             mut options,
             model,
+            effort,
             vision,
             task,
         } => {
             let mut cfg = Config::read(&home)?;
-            let computer = Computer::new(home)?.with_cli_badges();
             let style = std::mem::take(&mut cfg.cursor);
-            let req =
-                exec::Request::new(cfg.model(model.as_deref())?, options.input, vision, &task)?;
+            let (profile, level) = cfg.select(model.as_deref(), effort.as_deref())?;
+            // An accessibility task never inherits the coordinate vision
+            // preference. An explicit --vision on it remains an error.
+            let vision =
+                vision.or_else(|| (options.input == Input::Coordinate).then_some(cfg.exec.vision));
+            let req = exec::Request::new(profile, options.input, vision, level, &home, &task)?;
+            let computer = Computer::new(home)?.with_cli_badges();
             let origin = options.resolve()?;
             let mut state = computer
                 .begin(&options, origin, style, Some(&task), out)

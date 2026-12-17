@@ -1,6 +1,6 @@
 //! One outbound screen track and one ordered, negotiated DataChannel.
 //! A local CyberHand session outlives the remote RTC connection.
-use super::{Finish, Turn, body, commands::Commands, memory, video};
+use super::{Finish, Turn, commands::Commands, memory, video};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -42,11 +42,11 @@ async fn negotiate(turn: &Turn<'_>, pc: &RTCPeerConnection) -> Result<String> {
         memory::GUIDE,
         memory::EXAMPLES
     );
-    let answer=body(turn.request.post(&json!({
-        "session":{"type":"skydive","model":turn.request.model,"context":context,
+    let answer=turn.request.client.signal(&turn.session.id, json!({
+        "session":{"type":"skydive","model":turn.request.client.model(),"context":context,
             "computer":{"platform":std::env::consts::OS,"command_extensions":["hangup"],"inspect":true}},
         "transport":{"type":"webrtc","dcid":0,"sdp":local.sdp}
-    })).await?).await?;
+    })).await?;
     let remote = answer["session"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())

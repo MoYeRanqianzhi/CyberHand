@@ -1,0 +1,278 @@
+//! A single streaming interface for turn-based model APIs. The network layer
+//! knows nothing about desktop state, SQLite or which tools an agent can run.
+//! A tool is exposed only after a successful protocol-specific terminal event.
+mod decode;
+mod request;
+mod stream;
+
+use anyhow::{Context, Result, ensure};
+use cyberhand_config::{Api, Model, Route};
+pub use request::image_url;
+use reqwest::{
+    Url,
+    header::{HeaderMap, HeaderName, HeaderValue},
+    redirect::Policy,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::{collections::VecDeque, net::IpAddr, time::Duration};
+pub use stream::Stream;
+
+pub const MAX_RESPONSE: usize = 2 << 20;
+
+#[derive(Serialize)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// The original ID and arguments must accompany the tool result. Provider
+/// continuation data is deliberately neither serializable nor printable.
+#[derive(Default)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+    reasoning: Vec<Value>,
+    reasoning_text: String,
+}
+
+pub struct Exchange {
+    pub call: Option<ToolCall>,
+    pub output: String,
+}
+
+impl Exchange {
+    /// Bound whole exchanges, including reasoning that some APIs require
+    /// alongside a call. Never evict half of a call/result pair.
+    pub fn byte_len(&self) -> usize {
+        self.output.len()
+            + self.call.as_ref().map_or(0, |c| {
+                c.arguments.len()
+                    + c.reasoning_text.len()
+                    + c.reasoning
+                        .iter()
+                        .map(|v| v.to_string().len())
+                        .sum::<usize>()
+            })
+    }
+}
+
+pub enum Observation<'a> {
+    Text(&'a str),
+    Jpeg(&'a [u8]),
+}
+
+pub struct Prompt<'a> {
+    pub instructions: &'a str,
+    pub user: &'a str,
+    pub exchanges: &'a VecDeque<Exchange>,
+    pub observation: Option<Observation<'a>>,
+    pub tools: &'a [Tool],
+}
+
+/// Token counts as reported by the provider. Input includes cached input.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+}
+impl Usage {
+    pub fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
+    }
+}
+
+pub enum Event {
+    Text(String),
+    Done {
+        call: Option<ToolCall>,
+        usage: Usage,
+    },
+}
+
+/// One immutable destination per execution. A failed video negotiation
+/// cannot redirect observations to an HTTP image endpoint.
+pub struct Client {
+    http: reqwest::Client,
+    endpoint: Url,
+    headers: HeaderMap,
+    session_header: Option<HeaderName>,
+    api: Api,
+    model: String,
+    effort: Option<String>,
+    max_tokens: Option<u32>,
+}
+
+fn endpoint(model: &Model, route: Route) -> Result<(Url, bool)> {
+    let mut suffix = None;
+    let raw = match route {
+        Route::Skydive => &model.skydive_url,
+        Route::LiveJpeg => &model.jpeg_stream_url,
+        _ if !model.image_url.is_empty() => &model.image_url,
+        _ => {
+            suffix = Some(match model.api {
+                Api::Chat => "chat/completions",
+                Api::Openai => "responses",
+                Api::Anthropic => "messages",
+            });
+            &model.base_url
+        }
+    };
+    let mut url = Url::parse(raw).context("missing or invalid endpoint for the selected mode")?;
+    let host = url.host_str().context("endpoint needs a host")?;
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "endpoint must not contain credentials, query or fragment"
+    );
+    let local = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|a| a.is_loopback());
+    let scheme = if route == Route::LiveJpeg {
+        "ws"
+    } else {
+        "http"
+    };
+    ensure!(
+        url.scheme() == format!("{scheme}s") || (local && url.scheme() == scheme),
+        "model endpoint requires {scheme}s outside loopback"
+    );
+    if let Some(path) = suffix {
+        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
+    }
+    Ok((url, local))
+}
+
+impl Client {
+    /// Use a model's HTTP interface for text, tools and optional JPEG input.
+    pub fn new(model: &Model, effort: Option<&str>, key: Option<&str>) -> Result<Self> {
+        Self::for_route(model, Route::Single, effort, key)
+    }
+
+    pub fn for_route(
+        model: &Model,
+        route: Route,
+        effort: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Self> {
+        let (endpoint, local) = endpoint(model, route)?;
+        let live = matches!(route, Route::LiveJpeg | Route::Skydive);
+        ensure!(
+            !live || effort.is_none(),
+            "Skydive and Realtime JPEG do not accept effort, omit the effort setting or use HTTP vision"
+        );
+        ensure!(
+            effort.is_none_or(|level| model.efforts.iter().any(|e| e == level)),
+            "unsupported model effort"
+        );
+        let mut headers = HeaderMap::new();
+        let anthropic = model.api == Api::Anthropic && !live;
+        if anthropic {
+            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        }
+        if let Some(key) = key {
+            let (name, mut value) = if anthropic {
+                ("x-api-key", HeaderValue::from_str(key)?)
+            } else {
+                (
+                    "authorization",
+                    HeaderValue::from_str(&format!("Bearer {key}"))?,
+                )
+            };
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        let session_header = model
+            .session_header
+            .as_deref()
+            .map(|s| HeaderName::from_bytes(s.as_bytes()))
+            .transpose()?;
+        if let Some(name) = &session_header {
+            ensure!(
+                name.as_str().starts_with("x-") && name.as_str() != "x-api-key",
+                "session_header must be a custom X- header distinct from X-Api-Key"
+            );
+        }
+        // Never retry a potentially delivered action or follow a redirect
+        // carrying a screen image. Keep a local relay off system proxies.
+        let mut http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(120));
+        if local {
+            http = http.no_proxy();
+        }
+        Ok(Self {
+            http: http.build()?,
+            endpoint,
+            headers,
+            session_header,
+            api: model.api,
+            model: model.id.clone(),
+            effort: effort.map(str::to_owned),
+            max_tokens: model.max_tokens,
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+    pub fn api(&self) -> Api {
+        self.api
+    }
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
+    /// WebSocket and HTTP handshakes use the same task identity. This is
+    /// always the application's own task ID, never an outer agent session.
+    pub fn headers(&self, session: &str) -> Result<HeaderMap> {
+        let mut headers = self.headers.clone();
+        if let Some(name) = &self.session_header {
+            headers.insert(name, HeaderValue::from_str(session)?);
+        }
+        Ok(headers)
+    }
+
+    async fn post(&self, session: &str, payload: Value) -> Result<reqwest::Response> {
+        let request = self
+            .http
+            .post(self.endpoint.clone())
+            .headers(self.headers(session)?)
+            .json(&payload);
+        drop(payload);
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        ensure!(
+            response.status() == 200,
+            "model endpoint returned HTTP {}",
+            response.status()
+        );
+        Ok(response)
+    }
+
+    /// Small request/response signaling messages share the same endpoint
+    /// protections and body limit as ordinary inference.
+    pub async fn signal(&self, session: &str, payload: Value) -> Result<Value> {
+        stream::body(self.post(session, payload).await?).await
+    }
+
+    pub async fn stream(&self, session: &str, prompt: &Prompt<'_>) -> Result<Stream> {
+        let response = self.post(session, self.payload(prompt)?).await?;
+        Stream::new(self.api, response).await
+    }
+}

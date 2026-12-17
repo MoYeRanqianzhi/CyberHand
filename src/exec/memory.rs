@@ -2,6 +2,7 @@
 //! location. Model-supplied names are SQLite values, never host file paths.
 use crate::session;
 use anyhow::{Context, Result, ensure};
+use cyberhand_model_api::Tool;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::RegexBuilder;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit, params};
@@ -34,8 +35,8 @@ pub(super) const EXAMPLES: &str = r#"Memory calls:
 {"type":"move","from":"plan.md","to":"archive/plan.md"} moves a note or directory without overwriting.
 {"type":"delete","path":"plan.md"} deletes a note. A directory requires recursive=true."#;
 
-pub(super) fn tools(screenshot: bool) -> Vec<Value> {
-    fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Value {
+pub(super) fn tools(screenshot: bool) -> Vec<Tool> {
+    fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Tool {
         let mut props = json!({});
         for key in required.iter().chain(optional) {
             props[*key] = match *key {
@@ -44,8 +45,11 @@ pub(super) fn tools(screenshot: bool) -> Vec<Value> {
                 _ => json!({"type":"string"}),
             }
         }
-        json!({"type":"function","function":{"name":name,"description":description,
-            "parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}})
+        Tool {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type":"object","properties":props,"required":required,"additionalProperties":false}),
+        }
     }
     let mut tools = vec![
         tool(

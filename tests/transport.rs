@@ -24,6 +24,14 @@ use webrtc::{
 async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
     let profile = json!({"default":"test","models":{"test":model}});
     fs::write(home.join("config.json"), profile.to_string())?;
+    let data = execute(home, args).await?;
+    // A user taking over the desktop ends the CLI successfully, possibly
+    // before it contacts the loopback peer. Stop waiting for frames then.
+    ensure!(data["status"] == "done", "loopback ended early: {data}");
+    Ok(data)
+}
+
+async fn execute(home: &Path, args: &[&str]) -> Result<Value> {
     let exe = env::var_os("CYBERHAND_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
     let mut cmd = Command::new(exe);
@@ -39,10 +47,10 @@ async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
     cmd.args(args);
     let out = cmd.arg("inspect test desktop").output().await?;
     let data: Value = serde_json::from_slice(&out.stdout).context("expected CLI JSON")?;
-    ensure!(out.status.success(), "CLI returned {data}");
-    // A user taking over the desktop ends the CLI successfully, possibly
-    // before it contacts the loopback peer. Stop waiting for frames then.
-    ensure!(data["status"] == "done", "loopback ended early: {data}");
+    ensure!(
+        out.status.success() == (data["status"] != "error"),
+        "CLI returned {data}"
+    );
     Ok(data)
 }
 
@@ -79,6 +87,131 @@ async fn respond(socket: &mut TcpStream, value: Value) -> Result<()> {
 
 // These tests each launch the real CLI and share the physical input lease.
 static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[test]
+fn catalog_ignores_app_preferences_and_private_connection_data() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"exec":{"model":"lab/paint"}}"#,
+    )?;
+    fs::write(
+        home.path().join("models.jsonc"),
+        r#"{"providers":{"lab":{
+        "base_url":"https://private.invalid/v1","api_key_env":"PRIVATE_VARIABLE",
+        "models":[{"id":"paint","type":"image","output":["image"]},],
+    }}}"#,
+    )?;
+    fs::write(home.path().join("auth.json"), b"malformed credentials")?;
+    let app = home.path().join("app.json");
+    for contents in [
+        None,
+        Some("invalid desktop preferences"),
+        Some(r#"{"exec":{"model":"other"}}"#),
+    ] {
+        if let Some(bytes) = contents {
+            fs::write(&app, bytes)?;
+        }
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cyberhand"))
+            .env("PATH", "")
+            .env("CYBERHAND_HOME", home.path())
+            .arg("models")
+            .output()?;
+        let data: Value = serde_json::from_slice(&out.stdout)?;
+        assert!(out.status.success(), "{data}");
+        assert_eq!(data["default"], "lab/paint");
+        assert_eq!(data["models"]["lab/paint"]["output"], json!(["image"]));
+        assert!(!data.to_string().to_lowercase().contains("private"));
+        assert_eq!(fs::read_to_string(&app).ok().as_deref(), contents);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an idle desktop, sends no images or physical input"]
+async fn native_computer_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let profiles = json!({"providers":{"lab":{"base_url":format!("http://{}/v1",server.local_addr()?),
+        "models":[{"id":"test","input":["text","image"],"efforts":["low","high"],"default_effort":"low"}]}}});
+    fs::write(home.path().join("models.json"), profiles.to_string())?;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
+    )?;
+    fs::write(home.path().join("app.json"), b"ignored by exec")?;
+    for scenario in ["complete", "text", "invalid"] {
+        let peer = async {
+            for i in 0..=9 {
+                let (mut socket, body) = request(&server).await?;
+                ensure!(body["reasoning_effort"] == "high", "wrong effort");
+                ensure!(
+                    body["tools"][0]["function"]["name"] == "computer",
+                    "missing computer tool"
+                );
+                ensure!(
+                    !body.to_string().contains("data:image"),
+                    "unexpected screenshot"
+                );
+                let messages = body["messages"].as_array().context("missing prompt")?;
+                if i > 0 {
+                    let result: Value = serde_json::from_str(
+                        messages.last().unwrap()["content"].as_str().unwrap(),
+                    )?;
+                    ensure!(result["executed"] == 2, "incorrect action count");
+                }
+                if i == 9 {
+                    ensure!(
+                        messages[1]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Already executed"),
+                        "lost earlier actions"
+                    );
+                    ensure!(messages.len() == 18, "unbounded tool history");
+                }
+                // A valid JSON action in narration must never count as input.
+                let mut message = json!({"content":"{\"type\":\"wait\",\"ms\":1}\n"});
+                if scenario != "text" {
+                    let (name, args) = if i == 9 {
+                        ("handoff", json!({"completed":true,"text":"verified"}))
+                    } else if scenario == "invalid" {
+                        (
+                            "computer",
+                            json!({"actions":[{"type":"wait","ms":1},{"type":"move","at":[-1,-1]}]}),
+                        )
+                    } else {
+                        (
+                            "computer",
+                            json!({"actions":[{"type":"wait","ms":1},{"type":"wait","ms":2}]}),
+                        )
+                    };
+                    message["tool_calls"] = json!([{"id":format!("c{i}"),"type":"function",
+                        "function":{"name":name,"arguments":args.to_string()}}]);
+                }
+                respond(&mut socket, json!({"choices":[{"message":message}]})).await?;
+                if scenario != "complete" {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(execute(home.path(), &["--effort", "high"]), peer)
+        })
+        .await??;
+        assert_eq!(result["frames"], 0);
+        if scenario == "complete" {
+            assert_eq!(result["status"], "done", "{result}");
+            assert_eq!(result["actions"], 18);
+        } else {
+            assert_eq!(result["status"], "error", "{result}");
+            assert_eq!(result["actions"], 0);
+        }
+    }
+    Ok(())
+}
 
 async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
     let mut steps = if resume {

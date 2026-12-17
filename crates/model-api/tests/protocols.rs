@@ -1,0 +1,249 @@
+//! Verify endpoint safety and the shape seen by a real HTTP peer. No input
+//! device, session directory or model credentials are needed by these tests.
+use anyhow::Result;
+use cyberhand_config::{Api, Config, Input, Route, Vision};
+use cyberhand_model_api::{Client, Event, Exchange, Observation, Prompt, Tool};
+use serde_json::{Value, json};
+use std::{collections::VecDeque, fs};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+fn config(api: &str, url: &str) -> Result<Config> {
+    let dir = tempfile::tempdir()?;
+    let data = json!({"providers":{"test":{"api":api,"base_url":url,
+        "session_header":"x-test-session","models":[{"id":"flash","input":["text","image"],
+        "efforts":["high"],"default_effort":"high","max_tokens":12345}]}}});
+    fs::write(dir.path().join("models.json"), data.to_string())?;
+    Config::read(dir.path())
+}
+
+#[test]
+fn hard_capability_and_local_policy() -> Result<()> {
+    let mut cfg = config("chat", "https://adapter.test/v1/")?;
+    let m = cfg.models.get_mut("test/flash").unwrap();
+    assert_eq!(m.route(Input::Coordinate, None)?, Route::Jpeg);
+    m.supports_skydive = true;
+    assert!(m.route(Input::Coordinate, None).is_err());
+    m.input.push(cyberhand_config::Modality::Video);
+    assert_eq!(m.route(Input::Coordinate, None)?, Route::Skydive);
+    assert!(Client::for_route(m, Route::Skydive, None, None).is_err());
+    m.skydive_url = "https://adapter.test/rtc".into();
+    assert!(Client::for_route(m, Route::Skydive, Some("high"), None).is_err());
+    assert_eq!(
+        Client::for_route(m, Route::Skydive, None, None)?
+            .endpoint()
+            .path(),
+        "/rtc"
+    );
+    m.jpeg_stream_url = "wss://adapter.test/realtime".into();
+    assert!(Client::for_route(m, Route::LiveJpeg, Some("high"), None).is_err());
+    assert_eq!(
+        m.route(Input::Coordinate, Some(Vision::Single))?,
+        Route::Single
+    );
+    for bad in [
+        "http://example.org",
+        "https://x:y@example.org",
+        "file:///etc/passwd",
+        "https://localhost/?key=x",
+        "ws://localhost",
+    ] {
+        m.base_url = bad.into();
+        assert!(Client::new(m, None, None).is_err());
+    }
+    Ok(())
+}
+
+async fn receive(server: &TcpListener) -> Result<(tokio::net::TcpStream, String, Value)> {
+    let (socket, _) = server.accept().await?;
+    let mut reader = BufReader::new(socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut headers).await? > 0);
+    }
+    let headers = headers.to_ascii_lowercase();
+    let size = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()?;
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes).await?;
+    let request: Value = serde_json::from_slice(&bytes)?;
+    Ok((reader.into_inner(), headers, request))
+}
+
+async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
+    let (mut socket, headers, request) = receive(server).await?;
+    assert!(headers.contains("x-test-session: task-id"));
+    assert_eq!(
+        headers.contains("authorization: bearer test-value"),
+        api != Api::Anthropic
+    );
+    assert_eq!(
+        headers.contains("x-api-key: test-value"),
+        api == Api::Anthropic
+    );
+    assert_eq!(request["model"], "flash");
+    let m = &request["messages"];
+    let i = &request["input"];
+    let tool = &request["tools"][0];
+    let args = r#"{"path":"receipt"}"#;
+    let response = match api {
+        Api::Chat => {
+            assert!(headers.starts_with("post /v1/chat/completions "));
+            assert_eq!(request["reasoning_effort"], "high");
+            assert_eq!(request["max_completion_tokens"], 12345);
+            assert_eq!(tool["function"]["name"], "read");
+            if second {
+                assert_eq!(m[2]["reasoning_content"], "internal");
+                assert_eq!(m[3]["tool_call_id"], "call-1");
+                assert_eq!(m[3]["content"], "42");
+            } else {
+                assert_eq!(
+                    m[2]["content"][0]["image_url"]["url"],
+                    "data:image/jpeg;base64,AQID"
+                );
+            }
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"reasoning_content":"internal",
+                "tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":args}}]}}],
+                "usage":{"prompt_tokens":11,"completion_tokens":2}})
+        }
+        Api::Openai => {
+            assert!(headers.starts_with("post /v1/responses "));
+            assert_eq!(request["reasoning"]["effort"], "high");
+            assert_eq!(request["max_output_tokens"], 12345);
+            assert_eq!(request["store"], false);
+            assert_eq!(tool["name"], "read");
+            if second {
+                assert_eq!(i[1]["encrypted_content"], "opaque");
+                assert_eq!(i[2]["call_id"], "call-1");
+                assert_eq!(i[3]["type"], "function_call_output");
+                assert_eq!(i[3]["call_id"], "call-1");
+                assert_eq!(i[3]["output"], "42");
+            } else {
+                assert_eq!(
+                    i[1]["content"][0]["image_url"],
+                    "data:image/jpeg;base64,AQID"
+                );
+            }
+            json!({"status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque"},
+                {"type":"function_call","id":"item-id","call_id":"call-1","name":"read","arguments":args}],
+                "usage":{"input_tokens":11,"output_tokens":2}})
+        }
+        Api::Anthropic => {
+            assert!(headers.starts_with("post /v1/messages "));
+            assert!(headers.contains("anthropic-version: 2023-06-01"));
+            assert_eq!(request["output_config"]["effort"], "high");
+            assert_eq!(request["max_tokens"], 12345);
+            assert_eq!(tool["input_schema"]["type"], "object");
+            if second {
+                assert_eq!(m[1]["content"][0]["signature"], "signed");
+                assert_eq!(m[1]["content"][1]["input"]["path"], "receipt");
+                assert_eq!(m[2]["content"][0]["tool_use_id"], "call-1");
+                assert_eq!(m[2]["content"][0]["content"], "42");
+            } else {
+                assert_eq!(m[1]["content"][0]["source"]["data"], "AQID");
+            }
+            json!({"stop_reason":"tool_use","content":[{"type":"thinking","thinking":"internal","signature":"signed"},
+                {"type":"tool_use","id":"call-1","name":"read","input":{"path":"receipt"}}],
+                "usage":{"input_tokens":8,"cache_read_input_tokens":3,"output_tokens":2}})
+        }
+    };
+    let body = response.to_string();
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn redirects_and_incomplete_streams_never_deliver_a_call() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let cfg = config("chat", &format!("http://{}/v1", server.local_addr()?))?;
+    let (model, effort) = cfg.select(Some("test/flash"), None)?;
+    let client = Client::new(model, effort, Some("test-value"))?;
+    let prompt = Prompt {
+        instructions: "Test",
+        user: "Inspect",
+        tools: &[],
+        exchanges: &VecDeque::new(),
+        observation: None,
+    };
+    // Even syntactically complete arguments are not a terminal event.
+    let partial = json!({"choices":[{"delta":{"tool_calls":[{
+        "id":"call-1","type":"function","function":{"name":"computer","arguments":"{}"}
+    }]}}]});
+    for (response, expected) in [
+        ("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\n\r\n".to_string(), "HTTP 307"),
+        (format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {partial}\n\n"), "without [DONE]"),
+    ] {
+        let reply = async {
+            let (mut socket, _, _) = receive(&server).await?;
+            socket.write_all(response.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let request = async {
+            let mut stream = client.stream("task-id", &prompt).await?;
+            stream.next().await
+        };
+        let (result, sent) = tokio::join!(request, reply);
+        sent?;
+        let error = result.err().expect("an incomplete stream cannot deliver a call");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_one_image_then_replay_only_the_call_and_result() -> Result<()> {
+    for api in ["chat", "openai", "anthropic"] {
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let cfg = config(api, &format!("http://{}/v1/", server.local_addr()?))?;
+        let (model, effort) = cfg.select(Some("test/flash"), None)?;
+        let client = Client::new(model, effort, Some("test-value"))?;
+        let tools = [Tool {
+            name: "read".into(),
+            description: "Read note".into(),
+            parameters: json!({"type":"object"}),
+        }];
+        let mut exchanges = VecDeque::new();
+        for second in [false, true] {
+            let prompt = Prompt {
+                instructions: "Test",
+                user: "Read",
+                tools: &tools,
+                exchanges: &exchanges,
+                observation: (!second).then_some(Observation::Jpeg(&[1, 2, 3])),
+            };
+            let (mut stream, ()) = tokio::try_join!(
+                client.stream("task-id", &prompt),
+                peer(&server, model.api, second)
+            )?;
+            let Event::Done {
+                call: Some(call),
+                usage,
+            } = stream.next().await?
+            else {
+                panic!("missing tool call")
+            };
+            assert_eq!(usage.input_tokens, 11);
+            assert_eq!(usage.output_tokens, 2);
+            assert_eq!(call.name, "read");
+            assert_eq!(call.id, "call-1");
+            exchanges.push_back(Exchange {
+                call: Some(call),
+                output: "42".into(),
+            });
+        }
+    }
+    Ok(())
+}

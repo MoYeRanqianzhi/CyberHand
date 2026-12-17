@@ -29,16 +29,12 @@ async fn send(writer: &mut Writer, v: Value) -> Result<()> {
 }
 
 pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
-    let mut url = turn.request.endpoint.clone();
+    let mut url = turn.request.client.endpoint().clone();
     url.query_pairs_mut()
-        .append_pair("model", turn.request.model);
+        .append_pair("model", turn.request.client.model());
     let mut req = url.as_str().into_client_request()?;
-    if let Some(key) = &turn.request.key {
-        let mut value =
-            format!("Bearer {key}").parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
-        value.set_sensitive(true);
-        req.headers_mut().insert("Authorization", value);
-    }
+    req.headers_mut()
+        .extend(turn.request.client.headers(&turn.session.id)?);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_RESPONSE))
         .max_frame_size(Some(MAX_RESPONSE));
@@ -72,7 +68,7 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
             let (start, image) = rx.borrow_and_update().clone().context("missing JPEG")?;
             let n = frames.get() + 1;
             send(&mut writer,json!({"type":"conversation.item.create","item":{"id":format!("frame_{n}"),
-                "type":"message","role":"user","content":[{"type":"input_image","image_url":images::image_url(&image)}]}})).await?;
+                "type":"message","role":"user","content":[{"type":"input_image","image_url":cyberhand_model_api::image_url(&image)}]}})).await?;
             frames.set(n);
             if n > 1 {
                 send(
@@ -119,7 +115,7 @@ pub(super) async fn run(turn: &mut Turn<'_>) -> Result<Finish> {
                     if let Some(done) = reply.finish(turn).await? {
                         return Ok(done);
                     }
-                    pending_result.set(reply.memory_result.take());
+                    pending_result.set(reply.tool_result.take());
                     reply = Reply::default();
                     after.set(Some(Instant::now()));
                 }

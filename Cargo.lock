@@ -621,15 +621,14 @@ name = "cyberhand"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "clap",
  "cyberhand-computer-use",
  "cyberhand-config",
+ "cyberhand-model-api",
  "futures-util",
  "globset",
  "openh264",
  "regex",
- "reqwest",
  "rusqlite",
  "rustix",
  "serde",
@@ -679,6 +678,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "cyberhand-model-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "cyberhand-config",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
