@@ -97,7 +97,7 @@ def xvfb(warm_cursor=None):
     assert count.value == 1 and original[0].noutput == 1
     assert original[0].name == atom(display, b"screen", 1), "expected Xvfb output"
     if warm_cursor:
-        # Keep a parked cursor at a spot that will become the right edge of
+        # Keep a visible cursor at a spot that will become the right edge of
         # the left display. RandR can split the root without resizing it.
         assert warm_cursor("--cursor-detail", "name", "move", "866", "236")["status"] == "ok"
         assert warm_cursor("pointer")["display"] == "screen"
@@ -392,6 +392,8 @@ def exercise(binary, env):
                 print("move", coords, "->", target, flush=True)
             assert "before scrolling" in send("--display", primary["id"], "scroll", "0", "1")["error"]
             assert point() == previous
+            # The independent model client needs the same physical device.
+            assert send("--no-cursor", "wait", "0")["status"] == "ok"
             check_model(binary, env, primary, secondary, point)
             assert point() == previous
             if os.name != "nt":

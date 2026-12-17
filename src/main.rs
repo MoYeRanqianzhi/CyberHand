@@ -58,7 +58,8 @@ A user_stop handoff ends desktop control before any text-only closing report."#)
 Local service (optional)
   cyberhand use daemon start|status|stop
   cyberhand use connect      One JSON array of action arguments per line
-                            A user stop returns one final receipt and closes this connection.
+                            A visible cursor stays between actions until hidden or disconnected.
+                            A stop sends one final receipt even while waiting for input.
   By default, use connects to an existing service or runs once locally.
   Default stop shortcut: tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms).
   On reason=user_stop, discard pending commands and wait for new user instructions.

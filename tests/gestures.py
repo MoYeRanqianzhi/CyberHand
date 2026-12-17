@@ -191,6 +191,9 @@ def exercise(binary, env):
         print("native selection, modified gestures and timed keys verified", flush=True)
 
     def check_text(send):
+        # The first sample and the cancellation probe run in independent
+        # processes. Yield the connected cursor's physical lease to each.
+        run(send, "--no-cursor", "wait", 0)
         editor = tk.Toplevel(window)
         field = tk.Text(editor)
         field.pack()
@@ -213,6 +216,7 @@ def exercise(binary, env):
         # Cancel while a real Unicode mapping is installed. SIGINT drops
         # the local future, so no daemon or following request can repair it.
         spare = max(i+8 for i, row in enumerate(original) if not any(row))
+        run(send, "--no-cursor", "wait", 0)
         with subprocess.Popen([binary, "use", "--once", "text", "中文" * 512],
                               env=env, stdout=subprocess.PIPE) as running:
             pump(lambda: any(keyboard.rows(spare, 1)[0]))
@@ -425,7 +429,12 @@ def exercise(binary, env):
             ink = colors[2]
             draw(send, flower, 1920, "connect")
             window.update()
+            # Read while the last stroke is still under the cursor. Keep
+            # Tk's event loop paused so an Expose repaint cannot mask a
+            # missing patch of ink underneath the arrow or its label.
+            retained = send("screenshot", "--base64")
             shot = send("--no-cursor", "screenshot", "--base64")
+            assert retained["jpeg_base64"] == shot["jpeg_base64"], "cursor changed the capture"
             raw = base64.b64decode(shot["jpeg_base64"], validate=True)
             with Image.open(io.BytesIO(raw)) as image:
                 for path in (star, loop, flower):
@@ -455,12 +464,15 @@ def exercise(binary, env):
             check_text(send)
             for action in ("press", "click", "text"):
                 close_target(send, action)
+            # These interruptions use separate clients. The bridge probes
+            # the released device without reserving it for the next probe.
+            run(send, "--no-cursor", "wait", 0)
             for how in ("user", "cancel", "once"):
                 interrupt_keys(how)
-                assert send("wait", "1")["status"] == "ok"
+                assert send("--no-cursor", "wait", "1")["status"] == "ok"
             for how in ("takeover", "cancel", "layout"):
                 interrupt(how)
-                assert send("wait", "1")["status"] == "ok"
+                assert send("--no-cursor", "wait", "1")["status"] == "ok"
             # In the split layout, all listed vertices are on-screen. The
             # 4 ms leg crosses a gap without any intermediate input samples.
             previous = window.winfo_pointerxy()

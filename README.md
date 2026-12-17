@@ -98,7 +98,11 @@ with subprocess.Popen(
     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
 ) as client:
     def action(*args):
-        print(json.dumps(args), file=client.stdin, flush=True)
+        try:
+            print(json.dumps(args), file=client.stdin, flush=True)
+        except BrokenPipeError:
+            # A stop during idle can leave the final receipt in stdout.
+            pass
         line = client.stdout.readline()
         if not line:
             raise RuntimeError("CyberHand connection closed")
@@ -112,9 +116,13 @@ with subprocess.Popen(
     action("--session", shot["session"], "wait", "100")
 ```
 
-连接只复用进程和通信通道。每行仍按自己的 `--session`、`--continue` 或客户端环境变量选择任务，默认新建。动作、截图交付和参数错误都有各自的返回行，调用方应检查每行的 `status`。不要在连接中发送 `daemon`、`connect`、`--once` 或模型命令。单行和包含会话信息的 IPC 请求各限 512 KiB。
+连接建立时不占用鼠标。第一次显示光标后，两条指令之间会保留光标和停止快捷键监听。坐标光标跟随实际指针，用户移动鼠标也会带着它移动。摘要模式在等待时显示“等待指令”。查询指针、显示器、窗口或控件不会清掉已有光标。查询结果里的 `cursor` 只描述本条指令。每行仍按自己的 `--session`、`--continue` 或客户端环境变量选择任务，默认新建。
 
-用户按快捷键停止时，`use connect` 输出当前动作的 `user_stop` 结果，丢弃预读的命令并结束这条连接。常驻服务仍在运行。调用方也应清空自己的待执行队列，等用户明确允许后再建立新连接。
+坐标光标显示期间，其他客户端仍能查询桌面和操作独立的无障碍控件，但不能同时接管物理输入。关闭标准输入或断开连接会恢复系统指针并释放占用。若只想暂时让出鼠标，可发送 `["--no-cursor","wait","0"]`。下一次启用光标的动作会重新显示它。`cursor.required` 启用时只能通过结束连接让出坐标光标，或切换到无障碍操作。
+
+调用方应检查每行的 `status`。用户按快捷键停止时，`use connect` 输出一条带有 `reason=user_stop` 的最终结果，丢弃预读的命令并结束连接。**等待输入时也可能主动收到这条结果**，此时结果中的 `session` 指向最后显示光标的任务。需要在思考期间立即响应停止的调用方应持续读取标准输出。常驻服务仍在运行。清空待执行队列，等用户明确允许后再建立新连接。
+
+不要在连接中发送 `daemon`、`connect`、`--once` 或模型命令。单行和包含会话信息的 IPC 请求各限 512 KiB。旧版服务不支持保留光标时，`use connect` 会在发送桌面动作前提示重启。
 
 示例在 Windows 上用 `DETACHED_PROCESS` 启动管道客户端，省去为它分配控制台的开销。此时控制台的 Ctrl+C 不会传给客户端。需要通过控制台中断当前动作时，去掉 `creationflags` 这一行并让客户端连接到当前控制台。
 
@@ -122,7 +130,7 @@ with subprocess.Popen(
 
 后台只接受本机连接。Windows 使用禁止远程访问的命名管道，核对用户、登录会话、完整性级别和提权状态。Linux 使用抽象 Unix 套接字，双方核对 UID。请在同一个配置目录和桌面环境中启动与使用服务。更换桌面会话或总线后重新启动服务。每次创建或恢复任务时，服务都会重新读取光标和停止快捷键设置。`pointer` 和 `list-displays` 跳过这一步。
 
-同一用户、同一权限范围内的其他程序也能调用服务并操作桌面，任务 UUID 和调用方对话 ID 只用于选择任务。请在受信任的用户环境中运行。服务允许 32 个操作连接，另留两个短时连接用于查询和停止。空闲时不采集屏幕、不轮询指针。坐标动作结束时立即恢复系统指针，窗口和字体最多保留 2 秒供下次动作复用。
+同一用户、同一权限范围内的其他程序也能调用服务并操作桌面，任务 UUID 和调用方对话 ID 只用于选择任务。请在受信任的用户环境中运行。服务允许 32 个操作连接，另留两个短时连接用于查询和停止。空闲时不采集屏幕、不轮询指针。普通坐标命令结束时立即恢复系统指针，窗口和字体最多缓存 2 秒。`use connect` 等待指令时通过系统事件跟随鼠标。
 
 ## 截图与读图
 
@@ -367,7 +375,7 @@ Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接�
 
 在 `config.json` 顶层用 `stop.keys` 设置按顺序单独按下的键，例如 `["f8", "f9", "f8"]`。支持 1 至 32 个键，名称沿用 `press` 的单键写法。正整数 `stop.interval_ms` 限制每两个相邻按下事件的间隔。超时后，当前按键可以作为新序列的第一键。
 
-快捷键在 `use` 执行键鼠动作、等待或访问无障碍控件期间生效，包括 `find` 和 `read`。`list-displays`、`pointer`、`screenshot`、`list-windows` 和 `snapshot` 不开启监听。`exec` 的整个操作循环都会监听，包括等待模型回复时。前台应用仍会收到按键。服务空闲时不监听，不跨请求累计次数。
+普通 `use` 命令在执行键鼠动作、等待或访问无障碍控件期间监听快捷键，包括 `find` 和 `read`。单独的 `list-displays`、`pointer`、`screenshot`、`list-windows` 和 `snapshot` 不开启监听。`use connect` 保留光标期间连续监听，双击可以跨越命令边界，仍须满足时间间隔。`exec` 的整个操作循环都会监听，包括等待模型回复时。前台应用仍会收到按键。
 
 停止时，CyberHand 尝试松开自己按下的键和鼠标按钮，返回 `status: handoff`、`reason: user_stop` 和 `message`。若松键、松开按钮、恢复临时键位、清理光标或写入日志失败，`cleanup_errors` 会附上原因。停止状态仍然有效。收到停止信息后应等待用户明确允许继续，避免自动重放。
 
@@ -449,7 +457,9 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 坐标光标固定为黑色，跟随系统指针，结束时恢复原指针。无障碍光标按任务自动分色，有控件位置时才显示。普通按钮指向中心，复选框和单选按钮优先指向可见的方框或圆点。Windows 原生按钮会按布局识别右侧标记，Linux 按常见的左侧布局估算。使用 `--cursor-color '#BA4871'` 为该任务指定并记住颜色。
 
-无障碍操作结束后，光标会在目标旁短暂停留约 650 毫秒。同一任务的新操作会替换上一个标记。单次 CLI 用短时辅助进程完成这段显示，辅助进程自行退出。常驻和嵌入模式直接在进程内绘制。
+截图会排除当前坐标光标。X11 采集像素时会短暂隐藏浮层，读完立即恢复。没有桌面合成器时，长连接会在 X Composite 扩展可用的情况下为指针下的一个窗口保留被遮挡的画面。缺少该扩展的裸 X11 桌面需要等待应用重绘，立即截图可能看到尚未刷新的区域。
+
+普通无障碍操作结束后，光标会在目标旁短暂停留约 650 毫秒。同一任务的新操作会替换上一个短时标记。`use connect` 会保留有明确位置的目标光标，直到替换、隐藏、停止或断开。单次 CLI 用短时辅助进程完成这段显示，辅助进程自行退出。常驻和嵌入模式直接在进程内绘制。
 
 默认显示光标和名称。用 `--cursor-detail pointer|name|title|summary` 选择仅指针、名称、自动标题或实时动作摘要。标题由本地规则从目标中提取类别。输入文字时摘要只显示字符数。配置 `cursor.required` 为 `true` 时始终启用，并拒绝 `--no-cursor`。
 

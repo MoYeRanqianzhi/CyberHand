@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, FromArgMatches};
 use cyberhand_computer_use::{
     Action, Options, Request, config,
-    ipc::{Client, MAX_REQUEST, Server},
+    ipc::{Client, MAX_REQUEST, Next, Server},
     screenshot::Screenshot,
 };
 use serde_json::{Value, json};
@@ -269,24 +269,26 @@ pub async fn connect(home: &Path) -> Result<()> {
     let mut client = Client::connect(home)
         .await?
         .context("start the desktop service with 'cyberhand use daemon start'")?;
-    client.check_compatibility()?;
-    ensure!(client.can_execute(), "desktop service is at capacity");
+    client.keep_cursor().await?;
     let mut lines = input()?;
     // Build the grammar once per connection. Each parse still owns fresh
     // matches, including defaults, selectors and screenshot destinations.
     let mut parser = Cli::command();
-    while let Some(line) = lines.recv().await {
-        let request = parse_line(&mut parser, &line?);
+    loop {
         let mut out = json!({"cursor":false});
-        let result = match request {
-            Ok((request, destination)) => match client.execute(request).await {
-                Ok(response) => deliver(response, destination, "daemon", &mut out),
-                // A local serialization limit cannot have delivered an action.
-                // A transport error ends the bridge with no attempt at replay.
-                Err(e) if client.can_execute() => Err(e),
-                Err(e) => return Err(e),
+        let result = match client.next(lines.recv()).await? {
+            Next::Input(None) => break,
+            Next::End(response) => deliver(response, None, "daemon", &mut out),
+            Next::Input(Some(line)) => match parse_line(&mut parser, &line?) {
+                Ok((request, destination)) => match client.execute(request).await {
+                    Ok(response) => deliver(response, destination, "daemon", &mut out),
+                    // A local serialization limit cannot have delivered an action.
+                    // A transport error ends the bridge with no attempt at replay.
+                    Err(e) if client.can_execute() => Err(e),
+                    Err(e) => return Err(e),
+                },
+                Err(e) => Err(e),
             },
-            Err(e) => Err(e),
         };
         if let Err(e) = result {
             out["status"] = json!("error");

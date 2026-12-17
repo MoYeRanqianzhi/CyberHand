@@ -4,7 +4,7 @@ mod render;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::Window;
+use windows::{Wake, Window};
 #[cfg(target_os = "linux")]
 mod linux;
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "linux")]
-use linux::Window;
+use linux::{Wake, Window};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -23,7 +23,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -144,6 +144,12 @@ struct View {
     at: Option<Point>,
     pulse: bool,
     hide: bool,
+    // Only a local renderer can sleep between requests. The wake handle
+    // never crosses a process boundary or enters a cursor marker.
+    #[serde(skip)]
+    idle: Option<Arc<Wake>>,
+    #[serde(skip)]
+    connected: bool,
 }
 
 // An embedded controller uses a native UI thread. The CLI can opt into
@@ -184,6 +190,7 @@ pub struct Overlay {
     token: String,
     view: View,
     summarize: bool,
+    wake: Option<Arc<Wake>>,
 }
 
 impl Overlay {
@@ -224,15 +231,42 @@ impl Overlay {
             token,
             view,
             summarize: style.detail == Detail::Summary,
+            wake: None,
         })
     }
     pub(crate) fn use_cli_helper(&mut self) {
         self.external = true;
     }
+    pub(crate) fn connected(&mut self) {
+        self.view.connected = true;
+    }
     pub(crate) fn reuse(&mut self, cache: &Cache) {
-        if self.pending && self.view.follow {
+        if self.pending && self.view.follow && self.worker.is_none() {
             self.worker = cache.0.take();
         }
+    }
+
+    /// Keep the mapped surface but replace all task-specific text, color
+    /// and targeting data. Captures must now hide an already visible view.
+    pub(crate) fn inherit(&mut self, mut previous: Self) {
+        self.worker = previous.worker.take();
+        self.wake = previous.wake.take();
+        self.view.idle = previous.view.idle.take();
+        self.pending = false;
+    }
+
+    pub(crate) fn retain(&mut self) -> Result<bool> {
+        if self.worker.is_none() || !self.view.follow && self.view.at.is_none() {
+            return Ok(false);
+        }
+        if self.wake.is_none() {
+            self.wake = Some(Arc::new(Wake::new()?));
+        }
+        if self.summarize {
+            self.view.summary = "等待指令".into();
+        }
+        self.update(self.wake.clone())?;
+        Ok(true)
     }
     pub(crate) fn park(&mut self, cache: &Cache) -> Result<()> {
         if self.view.follow
@@ -336,10 +370,20 @@ impl Overlay {
             self.pending = false;
         }
         self.view.hide = hide;
+        self.update(None)
+    }
+    fn update(&mut self, idle: Option<Arc<Wake>>) -> Result<()> {
+        // Enqueue before waking. The receiver may still be entering its
+        // native wait, so the signal has to remain readable until drained.
+        let sleeping = std::mem::replace(&mut self.view.idle, idle);
         match &mut self.worker {
             None => (),
             Some(Worker::Local { send, ack, .. }) => {
-                if send.send(Some(self.view.clone())).is_err() || ack.recv().is_err() {
+                let sent = send.send(Some(self.view.clone()));
+                if let Some(wake) = &sleeping {
+                    wake.notify();
+                }
+                if sent.is_err() || ack.recv().is_err() {
                     self.finish()?;
                     anyhow::bail!("cursor closed unexpectedly");
                 }
@@ -361,9 +405,12 @@ impl Overlay {
             None => (),
             Some(Worker::Local { send, thread, .. }) => {
                 drop(send);
+                if let Some(wake) = &self.wake {
+                    wake.notify();
+                }
                 // A semantic badge owns no system pointer and may fade after
                 // the action. Coordinate visibility is restored before unlock.
-                if self.view.follow || thread.is_finished() {
+                if self.view.follow || self.view.connected || thread.is_finished() {
                     thread
                         .join()
                         .map_err(|_| anyhow::anyhow!("cursor thread panicked"))??;
@@ -434,7 +481,7 @@ impl Surface {
             last: None,
         })
     }
-    fn display(&mut self, view: &View) -> Result<()> {
+    fn display(&mut self, view: &View, resume: bool) -> Result<()> {
         if view.hide || !view.follow && view.at.is_none() {
             if self.last.take().is_some() {
                 self.window.hide(view.hide)?;
@@ -442,17 +489,17 @@ impl Surface {
             return Ok(());
         }
         let at = if view.follow {
-            self.window.point()?
+            self.window.point(view.connected)?
         } else {
             view.at.expect("visible semantic cursors have a target")
         };
-        if self.window.layout(at, self.last.is_none())? {
+        if self.window.layout(at, self.last.is_none() || resume)? {
             // Keep the loaded fonts across monitors. Only the rasterized
             // surface and its rounded hotspot depend on scale and edges.
             self.placement = None;
         }
         if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
-            if self.last != Some(at) {
+            if resume || self.last != Some(at) {
                 self.window
                     .reposition(origin, view.follow, self.last.is_none())?;
             }
@@ -482,8 +529,17 @@ fn render_loop(
     let mut pulse = Instant::now();
     loop {
         let event = if active {
-            surface.as_ref().unwrap().window.pump();
-            rx.recv_timeout(Duration::from_millis(8))
+            let window = &mut surface.as_mut().unwrap().window;
+            if let Some(wake) = &v.idle {
+                window.wait(wake, v.pulse.then_some(pulse))?;
+                rx.try_recv().map_err(|e| match e {
+                    mpsc::TryRecvError::Empty => Timeout,
+                    mpsc::TryRecvError::Disconnected => Disconnected,
+                })
+            } else {
+                window.pump();
+                rx.recv_timeout(Duration::from_millis(8))
+            }
         } else if surface.is_some() {
             // A single idle deadline drops the native window and fonts. No
             // periodic pointer checks or message polling while parked.
@@ -491,6 +547,7 @@ fn render_loop(
         } else {
             rx.recv().map_err(|_| Disconnected)
         };
+        let mut resume = false;
         let update = match event {
             Ok(Some(view)) => {
                 if !active {
@@ -502,6 +559,14 @@ fn render_loop(
                         surface = Some(Surface::new()?);
                     }
                     active = true;
+                }
+                resume = v.idle.is_some() && view.idle.is_none();
+                if v.idle.is_some() != view.idle.is_some() && view.follow {
+                    surface
+                        .as_mut()
+                        .unwrap()
+                        .window
+                        .track(view.idle.is_some())?;
                 }
                 v = view;
                 if v.pulse {
@@ -525,7 +590,8 @@ fn render_loop(
             }
             Err(Timeout) => false,
             Err(Disconnected) => {
-                if !v.follow
+                if !v.connected
+                    && !v.follow
                     && let Some(s) = &surface
                     && s.last.is_some()
                     && !v.hide
@@ -545,8 +611,8 @@ fn render_loop(
         if clear {
             v.pulse = false;
         }
-        if update || clear || v.follow && !v.hide {
-            surface.as_mut().unwrap().display(&v)?;
+        if update || clear || (v.follow || v.idle.is_some()) && !v.hide {
+            surface.as_mut().unwrap().display(&v, resume)?;
         }
         if update {
             acknowledge()?;

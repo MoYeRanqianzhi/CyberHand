@@ -646,6 +646,27 @@ if __name__ == "__main__":
                 time.sleep(.002)
             return future.result()
 
+        if daemon:
+            # A retained marker stays on the actual indicator across a
+            # read and past the ordinary badge's 650 ms fade deadline.
+            with connection(binary, env) as send:
+                args = ["--input", "accessibility", "--app", title]
+                task = responsive(send, *args, "find", "--role", "checkbox", "--name", labels[0])
+                item, = task["data"]["nodes"]
+                args.extend(["--session", task["session"]])
+                reply = responsive(send, *args, "uncheck", item["ref_id"])
+                assert reply["status"] == "ok", reply
+                color = [reply["cursor_color"]]
+                read = responsive(send, *args, "--no-cursor", "read", item["ref_id"])
+                assert not read["data"]["node"]["checked"]
+                responsive(time.sleep, .8)
+                retained = locations(color)
+                assert len(retained) == 1 and retained <= drawn, (retained, drawn)
+                assert responsive(send, *args, "check", item["ref_id"])["status"] == "ok"
+            settle()
+            assert not locations(color) and checked() == [True, True]
+            assert state() == initial
+
         # Keep a verified ref across the transition. Modality must block
         # updates to the original window, even if the old field still
         # reports enabled. A modeless popup must not block that same ref.

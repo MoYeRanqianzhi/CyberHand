@@ -15,6 +15,7 @@
 //! ```
 pub mod access;
 mod command;
+mod connected;
 pub use cyberhand_config::desktop as config;
 pub mod cursor;
 pub mod desktop;
@@ -118,8 +119,19 @@ impl Computer {
     /// Run one operation. Access to the same task or to the physical pointer
     /// is exclusive across processes, even if the caller changes its home.
     pub async fn execute(&self, request: Request) -> Response {
+        self.execute_on(request, None).await
+    }
+
+    async fn execute_on(
+        &self,
+        request: Request,
+        mut connection: Option<&mut connected::Connection>,
+    ) -> Response {
         let mut info = json!({"cursor":false});
-        let jpeg = match self.dispatch(request, &mut info).await {
+        let jpeg = match self
+            .dispatch(request, &mut info, connection.as_deref_mut())
+            .await
+        {
             Ok(data) => data,
             Err(e) => {
                 info["status"] = json!("error");
@@ -127,10 +139,18 @@ impl Computer {
                 None
             }
         };
+        if let Some(link) = connection {
+            link.settle(info["reason"] == "user_stop");
+        }
         Response { info, jpeg }
     }
 
-    async fn dispatch(&self, request: Request, info: &mut Value) -> Result<Option<Vec<u8>>> {
+    async fn dispatch(
+        &self,
+        request: Request,
+        info: &mut Value,
+        mut connection: Option<&mut connected::Connection>,
+    ) -> Result<Option<Vec<u8>>> {
         request.validate()?;
         let Request {
             options,
@@ -177,12 +197,26 @@ impl Computer {
             _ => {}
         }
         let settings = DesktopSettings::read(&self.home)?;
+        let replace = connected::Connection::replaces(&action);
+        let continuing = connection.as_ref().is_some_and(|link| link.owns_pointer())
+            && options.input == Input::Coordinate;
+        let previous = if replace || !settings.cursor.visible(false)? {
+            connection.as_deref_mut()
+        } else {
+            None
+        };
         let mut task = self
-            .begin(&options, origin, settings.cursor, None, info)
+            .begin_with_cursor(&options, origin, settings.cursor, None, info, previous)
             .await?;
         let watch = matches!(action, Action::Coordinate(_) | Action::Accessibility(_));
-        let op = &task.operator;
-        let result = if watch {
+        let op = &mut task.operator;
+        let keep = replace && op.ui.get_mut().visible();
+        let result = if let Some(link) = connection
+            .as_deref_mut()
+            .filter(|link| keep || link.active())
+        {
+            link.perform(op, &settings.stop, action).await
+        } else if watch {
             op.run_until_stopped(&settings.stop, op.perform(action))
                 .await
         } else {
@@ -206,7 +240,16 @@ impl Computer {
             }
             Err(e) => Err(e),
         };
-        task.finish(status, info).await?;
+        let interrupted = status.as_ref().is_err_and(|e| e.is::<Takeover>());
+        if keep
+            && !interrupted
+            && (status.is_ok() || continuing)
+            && let Some(link) = connection.filter(|link| link.active())
+        {
+            link.present(task, status)?;
+        } else {
+            task.finish(status, info).await?;
+        }
         Ok(jpeg)
     }
 
@@ -216,9 +259,22 @@ impl Computer {
         &'a self,
         options: &Options,
         origin: Origin,
+        style: Cursor,
+        goal: Option<&str>,
+        info: &mut Value,
+    ) -> Result<Task<'a>> {
+        self.begin_with_cursor(options, origin, style, goal, info, None)
+            .await
+    }
+
+    async fn begin_with_cursor<'a>(
+        &'a self,
+        options: &Options,
+        origin: Origin,
         mut style: Cursor,
         goal: Option<&str>,
         info: &mut Value,
+        previous: Option<&mut connected::Connection>,
     ) -> Result<Task<'a>> {
         options.validate()?;
         let visible = style.visible(options.no_cursor)?;
@@ -231,7 +287,12 @@ impl Computer {
             .as_deref()
             .map(cursor::parse_color)
             .transpose()?;
-        let lease = physical.then(session::coordinate_lock).transpose()?;
+        // Avoid an unlock/relock gap even on the final hidden action.
+        let mut lease = if physical && !previous.as_ref().is_some_and(|link| link.owns_pointer()) {
+            Some(session::coordinate_lock()?)
+        } else {
+            None
+        };
         let load = if goal.is_some() {
             History::All
         } else if visible && matches!(style.detail, Detail::Title | Detail::Summary) {
@@ -294,6 +355,9 @@ impl Computer {
         )?;
         if self.external_badges && !physical {
             ui.use_cli_helper();
+        }
+        if let Some(previous) = previous {
+            previous.transfer(&mut ui, physical, &mut lease);
         }
         if !self.external_badges {
             ui.reuse(&self.cursor);

@@ -4,17 +4,38 @@ use crate::desktop::{
     linux::{Monitor, open_monitors, refresh_monitors},
 };
 use anyhow::{Result, ensure};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use std::{os::fd::OwnedFd, time::Instant};
 use tiny_skia::Pixmap;
 use x11rb::{
     connection::Connection,
     protocol::{
         Event,
+        composite::{ConnectionExt as _, Redirect},
         shape::{ConnectionExt as _, SK, SO},
         xfixes::ConnectionExt as _,
+        xinput::{self, ConnectionExt as _},
         xproto::*,
     },
     rust_connection::RustConnection,
 };
+
+/// An event counter coalesces wakeups. No timer or socket traffic is
+/// needed while the pointer and the command stream are both stationary.
+pub(super) struct Wake(OwnedFd);
+
+impl Wake {
+    pub fn new() -> Result<Self> {
+        Ok(Self(eventfd(
+            0,
+            EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK,
+        )?))
+    }
+
+    pub fn notify(&self) {
+        while rustix::io::write(&self.0, &1u64.to_ne_bytes()) == Err(rustix::io::Errno::INTR) {}
+    }
+}
 
 pub struct Window {
     conn: RustConnection,
@@ -30,6 +51,10 @@ pub struct Window {
     // Semantic-only overlays never need to touch the XFixes extension.
     xfixes_ready: bool,
     replaced: bool,
+    tracking: bool,
+    screen_index: usize,
+    needs_backing: Option<bool>,
+    backed: u32,
 }
 
 impl Window {
@@ -83,11 +108,59 @@ impl Window {
             scale: 1.,
             xfixes_ready: false,
             replaced: false,
+            tracking: false,
+            screen_index: i,
+            needs_backing: None,
+            backed: x11rb::NONE,
         })
     }
-    pub fn point(&self) -> Result<Point> {
+    pub fn point(&mut self, connected: bool) -> Result<Point> {
+        if self.tracking {
+            self.events()?;
+        }
         let p = self.conn.query_pointer(self.root)?.reply()?;
+        if connected && p.child != self.id && p.child != self.backed {
+            self.back_window(p.child)?;
+        }
         Ok([p.root_x.into(), p.root_y.into()])
+    }
+
+    // On a bare X server, unmapping a badge exposes background pixels
+    // until the application processes Expose. A client waiting for its own
+    // screenshot cannot repaint yet. Let X keep drawing the covered window
+    // into its backing pixmap. Never redirect the whole desktop, or request
+    // additional backing when a compositor already owns the screen.
+    fn back_window(&mut self, child: u32) -> Result<()> {
+        let c = &self.conn;
+        if self.needs_backing.is_none() {
+            let selection = format!("_NET_WM_CM_S{}", self.screen_index);
+            let atom = c.intern_atom(true, selection.as_bytes())?.reply()?.atom;
+            let managed =
+                atom != x11rb::NONE && c.get_selection_owner(atom)?.reply()?.owner != x11rb::NONE;
+            self.needs_backing = Some(
+                !managed
+                    && c.composite_query_version(0, 4)
+                        .is_ok_and(|v| v.reply().is_ok()),
+            );
+        }
+        if self.needs_backing != Some(true) {
+            return Ok(());
+        }
+        // The target can disappear at any time. The server also releases
+        // this client's automatic redirection when its connection closes.
+        if self.backed != x11rb::NONE {
+            c.composite_unredirect_window(self.backed, Redirect::AUTOMATIC)?
+                .ignore_error();
+            self.backed = x11rb::NONE;
+        }
+        if child != x11rb::NONE
+            && c.composite_redirect_window(child, Redirect::AUTOMATIC)?
+                .check()
+                .is_ok()
+        {
+            self.backed = child;
+        }
+        Ok(())
     }
     pub fn current(&mut self) -> Result<bool> {
         // The X window survives a layout change. Refresh its monitor edges
@@ -101,12 +174,16 @@ impl Window {
     pub fn edge(&self) -> Point {
         self.edge
     }
-    pub fn layout(&mut self, at: Point, _refresh: bool) -> Result<bool> {
-        // A label beside a seam or a shorter display must turn inward even
-        // when the root still has room. During a gesture, drain notifications
-        // without polling the entire layout at the pointer refresh rate.
+    // Drain before querying position. A synchronous X reply can also read
+    // later motion into x11rb's queue, invisible to the socket's next poll.
+    fn events(&mut self) -> Result<bool> {
         let mut changed = false;
-        while let Some(event) = self.conn.poll_for_event()? {
+        let mut received = false;
+        for _ in 0..256 {
+            let Some(event) = self.conn.poll_for_event()? else {
+                break;
+            };
+            received = true;
             changed |= matches!(
                 event,
                 Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_)
@@ -114,6 +191,18 @@ impl Window {
         }
         if changed {
             self.current()?;
+        }
+        Ok(received)
+    }
+    pub fn layout(&mut self, at: Point, refresh: bool) -> Result<bool> {
+        // A label beside a seam or a shorter display must turn inward even
+        // when the root still has room. With motion tracking, the queue
+        // has already been drained before the pointer query.
+        if refresh && self.replaced {
+            // SetMonitor can change edges without an event or root resize.
+            self.current()?;
+        } else if !self.tracking {
+            self.events()?;
         }
         let previous = self.edge;
         self.edge = self
@@ -143,6 +232,56 @@ impl Window {
         Ok(())
     }
     pub fn pump(&self) {}
+    pub fn track(&mut self, enabled: bool) -> Result<()> {
+        // Subscribe only once per connected surface. XInput events are
+        // asynchronous, so unlike a synchronous mouse hook this subscription
+        // can stay live through gestures without holding up injected input.
+        if self.tracking || !enabled {
+            return Ok(());
+        }
+        self.conn.xinput_xi_query_version(2, 1)?.reply()?;
+        self.conn
+            .xinput_xi_select_events(
+                self.root,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![xinput::XIEventMask::RAW_MOTION],
+                }],
+            )?
+            .check()?;
+        self.tracking = true;
+        Ok(())
+    }
+
+    pub fn wait(&mut self, wake: &Wake, deadline: Option<Instant>) -> Result<()> {
+        if self.events()? {
+            return Ok(());
+        }
+        let mut fds = [
+            PollFd::new(&wake.0, PollFlags::IN),
+            PollFd::new(self.conn.stream(), PollFlags::IN),
+        ];
+        loop {
+            let timeout = deadline
+                .map(|end| end.saturating_duration_since(Instant::now()).try_into())
+                .transpose()?;
+            match poll(&mut fds, timeout.as_ref()) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        if fds[0].revents().contains(PollFlags::IN) {
+            rustix::io::read(&wake.0, &mut [0u8; 8])?;
+        }
+        ensure!(
+            !fds[1].revents().intersects(PollFlags::HUP | PollFlags::ERR),
+            "cursor display disconnected"
+        );
+        Ok(())
+    }
     pub fn hide(&mut self, _for_capture: bool) -> Result<()> {
         self.conn.unmap_window(self.id)?.check()?;
         Ok(())
@@ -246,6 +385,11 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // Expose the backed pixels before the connection tears down its
+        // redirection, including when the next action hides the cursor.
+        if self.backed != x11rb::NONE {
+            let _ = self.hide(false);
+        }
         // XFixes also releases a hide request when its connection disappears.
         if self.replaced
             && let Ok(cookie) = self.conn.xfixes_show_cursor(self.root)

@@ -728,6 +728,190 @@ async fn synchronous_stop_prevents_input_and_follows_a_remapped_key() -> Result<
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a private Xvfb desktop"]
+async fn connected_cursor_survives_observation_and_stops_between_requests() -> Result<()> {
+    use cyberhand_computer_use::{
+        Action, Options, Request,
+        ipc::{Client, Server},
+    };
+    use std::process::Stdio;
+    use tokio::time::sleep;
+    use x11rb::protocol::{xproto::*, xtest::ConnectionExt as _};
+
+    let _lease = DESKTOP.lock().await;
+    let (conn, root, _) = xvfb_key(0xff1b)?;
+    let home = tempfile::tempdir()?;
+    let server = Server::bind(home.path())?;
+    // Inspect the live X window separately from the image returned to the
+    // caller. A hidden window still has geometry and is not a visible cursor.
+    let visible = || -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        for id in conn.query_tree(root)?.reply()?.children {
+            if let Ok(a) = conn.get_window_attributes(id)?.reply()
+                && a.override_redirect
+                && a.map_state == MapState::VIEWABLE
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    };
+    let run = async {
+        let exe = env::var_os("CYBERHAND_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
+        let mut cli = Command::new(exe)
+            .env_remove("CYBERHAND_SESSION")
+            .env("PATH", "")
+            .env("CYBERHAND_HOME", home.path())
+            .args(["use", "connect"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = cli.stdin.take().unwrap();
+        let mut output = BufReader::new(cli.stdout.take().unwrap()).lines();
+        let mut send = async |args: Value| -> Result<Value> {
+            input.write_all(format!("{args}\n").as_bytes()).await?;
+            let line = output.next_line().await?.context("early disconnect")?;
+            Ok(serde_json::from_str(&line)?)
+        };
+        let baseline = send(json!(["--no-cursor", "screenshot", "--base64"])).await?;
+        ensure!(baseline["status"] == "ok" && visible()?.is_empty());
+        let first = send(json!(["wait", "0"])).await?;
+        ensure!(first["status"] == "ok", "{first}");
+        let ids = visible()?;
+        ensure!(ids.len() == 1, "expected one cursor, found {ids:?}");
+        let id = ids[0];
+        let original = conn.get_geometry(id)?.reply()?;
+        let point = conn.query_pointer(root)?.reply()?;
+        // Wait past the ordinary two-second cache lifetime, then move from
+        // another X client. No command is pending to refresh the agent cursor.
+        sleep(Duration::from_millis(2100)).await;
+        ensure!(visible()? == ids, "cursor expired while waiting for stdin");
+        let (x, y) = (point.root_x ^ 32, point.root_y ^ 32);
+        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0)?
+            .check()?;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let current = conn.get_geometry(id)?.reply()?;
+                if (current.x - original.x, current.y - original.y)
+                    == (x - point.root_x, y - point.root_y)
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("idle cursor did not follow movement")??;
+        for args in [
+            json!(["pointer"]),
+            json!(["list-displays"]),
+            json!(["wait", "0"]),
+        ] {
+            let reply = send(args).await?;
+            ensure!(reply["status"] == "ok" && visible()? == ids, "{reply}");
+        }
+        // The session bus may be unavailable on a bare Xvfb. A failed
+        // observation must leave the same cursor up just like a success.
+        send(json!([
+            "--input",
+            "accessibility",
+            "--no-cursor",
+            "list-windows"
+        ]))
+        .await?;
+        ensure!(visible()? == ids, "observation cleared the cursor");
+        for args in [
+            json!(["--display", "missing", "wait", "0"]),
+            json!(["screenshot", "--region", "0", "0", "0", "1"]),
+        ] {
+            let rejected = send(args).await?;
+            ensure!(
+                rejected["status"] == "error" && visible()? == ids,
+                "{rejected}"
+            );
+        }
+        let config = home.path().join("config.json");
+        fs::write(&config, r#"{"cursor":{"required":true}}"#)?;
+        let denied = send(json!(["--no-cursor", "wait", "0"])).await?;
+        ensure!(denied["status"] == "error" && visible()? == ids, "{denied}");
+        fs::write(config, "{}")?;
+        let shot = send(json!(["screenshot", "--base64"])).await?;
+        ensure!(
+            shot["jpeg_base64"] == baseline["jpeg_base64"],
+            "cursor leaked into capture"
+        );
+        ensure!(visible()? == ids, "capture replaced the cursor window");
+        let mut peer = Client::connect(home.path()).await?.unwrap();
+        let wait = || {
+            Request::new(
+                Action::Coordinate(desktop::Action::Wait { ms: 0 }),
+                Options {
+                    no_cursor: true,
+                    ..Options::default()
+                },
+            )
+        };
+        ensure!(
+            peer.execute(wait()?).await?.into_result().is_err(),
+            "lost coordinate lease"
+        );
+        let hidden = send(json!(["--no-cursor", "wait", "0"])).await?;
+        ensure!(
+            hidden["status"] == "ok" && visible()?.is_empty(),
+            "{hidden}"
+        );
+        peer.execute(wait()?).await?.into_result()?;
+        for _ in 0..2 {
+            let own = send(json!(["press", "esc"])).await?;
+            ensure!(own["status"] == "ok", "agent stopped itself: {own}");
+        }
+        xvfb_escape(1)?;
+        let last = send(json!(["wait", "0"])).await?;
+        ensure!(last["status"] == "ok" && visible()?.len() == 1, "{last}");
+        xvfb_escape(1)?;
+        // Leave stdin open. The terminal receipt must arrive unsolicited,
+        // without needing one more action or a client-side poll command.
+        let receipt = timeout(Duration::from_secs(1), output.next_line())
+            .await??
+            .context("missing idle stop")?;
+        let stop: Value = serde_json::from_str(&receipt)?;
+        ensure!(
+            stop["reason"] == "user_stop"
+                && stop["status"] == "handoff"
+                && stop["session"] == last["session"]
+                && stop["execution"] == "daemon",
+            "{stop}"
+        );
+        ensure!(cli.wait().await?.success() && output.next_line().await?.is_none());
+        ensure!(visible()?.is_empty(), "stop left a mapped cursor");
+        peer.execute(wait()?).await?.into_result()?;
+
+        // Dropping an opted-in client while idle must also restore the
+        // desktop, without requiring a final action or a service shutdown.
+        let mut owner = Client::connect(home.path()).await?.unwrap();
+        owner.keep_cursor().await?;
+        let mut request = wait()?;
+        request.options.no_cursor = false;
+        owner.execute(request).await?.into_result()?;
+        ensure!(visible()?.len() == 1);
+        drop(owner);
+        while !visible()?.is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        peer.execute(wait()?).await?.into_result()?;
+        peer.stop().await
+    };
+    timeout(Duration::from_secs(12), async {
+        tokio::try_join!(server.serve(), run)
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
 async fn stopped_cli_discards_prefetched_lines_and_keeps_the_service_available() -> Result<()> {
     use cyberhand_computer_use::{
         Action, Computer, Options, Request,

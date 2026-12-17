@@ -627,6 +627,12 @@ impl Desktop {
         self.native.interrupt.token()
     }
 
+    /// The physical backend checks this token immediately before injection.
+    /// A connection can already have received the first tap between actions.
+    pub(crate) fn share_stop(&mut self, token: StopToken) {
+        self.native.interrupt = StopSource::shared(token);
+    }
+
     pub(crate) fn report_releases(&self, info: &mut serde_json::Value) {
         self.native.releases.report(info);
     }

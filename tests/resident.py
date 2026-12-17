@@ -109,6 +109,24 @@ def check_idle_cursor(binary, env):
         assert time.monotonic() < end, "unused cursor window did not expire"
         time.sleep(.04)
 
+    # A bridge owns its mapped window across replies and over the ordinary
+    # expiry deadline. EOF must release both the presentation and the lease.
+    with connection(binary, env) as send:
+        assert send("wait", "0")["status"] == "ok"
+        hwnd = user.FindWindowW("STATIC", "CyberHand cursor")
+        assert hwnd and cursor_presented(hwnd)
+        assert send("pointer")["status"] == "ok"
+        end = time.monotonic() + 2.2
+        while time.monotonic() < end:
+            assert cursor_presented(hwnd), "connected cursor disappeared"
+            time.sleep(.04)
+        assert send("wait", "0")["status"] == "ok" and cursor_presented(hwnd)
+    end = time.monotonic() + 2
+    while cursor_presented(hwnd):
+        assert time.monotonic() < end, "cursor survived disconnect"
+        time.sleep(.01)
+    assert invoke(binary, env, "--once", "--no-cursor", "wait", "0")["status"] == "ok"
+
 
 def exercise(binary):
     with tempfile.TemporaryDirectory(prefix="cyberhand-ipc-") as name:

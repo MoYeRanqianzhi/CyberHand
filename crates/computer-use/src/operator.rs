@@ -79,7 +79,12 @@ impl Operator {
             Backend::Accessibility(client) => client,
         };
         client.interrupt.arm();
-        let token = client.interrupt.token();
+        Self::listen(stop, client.interrupt.token()).await
+    }
+
+    /// A passive listener owns no input device. It can span a change of
+    /// task, display or backend without losing a partially matched sequence.
+    pub(crate) async fn listen(stop: &crate::config::Stop, token: StopToken) -> Result<()> {
         #[cfg(windows)]
         {
             crate::desktop::windows::Keyboard::default()
@@ -199,7 +204,7 @@ impl Operator {
     }
 }
 
-async fn guarded<T>(
+pub(crate) async fn guarded<T>(
     token: &StopToken,
     listener: impl Future<Output = Result<()>>,
     work: impl Future<Output = Result<T>>,

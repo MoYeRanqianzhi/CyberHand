@@ -189,13 +189,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、消息格式不兼容或传输中断会返回错误。若后台可以握手但停止协议不兼容，`client.check_compatibility()` 会返回重启提示，`can_execute()` 为 `false`。仍可查询 PID 或调用 `client.stop()`。使用 CLI 管理服务时，先确认没有其他任务在运行，再依次执行 `cyberhand use daemon stop` 和 `cyberhand use daemon start`。
 
+默认情况下，复用 `Client` 仍会逐次释放坐标光标。要获得 CLI `use connect` 的连续显示效果，在提交动作前调用 `client.keep_cursor().await?`。首次显示光标后，等待期间仍会监听停止快捷键。查询指针、显示器、窗口和控件会保留已有光标。坐标光标始终跟随系统指针并保留物理输入锁。发送允许隐藏光标的坐标动作、切换到有目标的无障碍操作或释放 `Client` 都会让出坐标光标。
+
+在等待下一条指令时使用 `client.next(queue.recv()).await?`，其中 `queue` 是宿主的 Tokio 消息接收端。返回 `ipc::Next::Input(Some(request))` 时可提交请求，`Input(None)` 表示输入结束。`ipc::Next::End(response)` 表示服务在等待期间主动终止了连接。检查停止原因并放弃后续操作。等待输入的 future 需要支持取消，收到最终结果时它会被丢弃。
+
 取消已发出的请求会关闭这条连接，服务检测到断连后会中断后续操作并释放输入锁。已经送出的动作无法撤销。若响应丢失，应先检查桌面状态。
 
 当 `response.user_stopped()` 为真时，`Client::can_execute()` 已转为 `false`，服务仅结束这条连接。宿主应丢弃尚未执行的动作，等用户允许后再连接。
 
 ## 任务、光标与信任边界
 
-使用绝对路径指定本地状态目录。目录中的 `config.json` 可配置 `cursor.name`、`cursor.detail`、`cursor.enabled` 和 `cursor.required`。颜色、任务、光标标记都在该目录下。物理输入锁由同一用户的进程共享。控制器不持有空闲任务的锁，不在空闲时捕获屏幕。
+使用绝对路径指定本地状态目录。目录中的 `config.json` 可配置 `cursor.name`、`cursor.detail`、`cursor.enabled` 和 `cursor.required`。颜色、任务、光标标记都在该目录下。物理输入锁由同一用户的进程共享。保留光标期间仍会逐次释放任务日志的写锁，空闲时不采集屏幕。
 
 `Request::new` 在调用进程中解析会话选择。默认创建新任务，设置 `Options.resume` 可按外部 Agent 对话或工作目录恢复。显式指定 `Options.session` 的任务、指针查询和显示器枚举会跳过工作目录解析。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针固定为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
 

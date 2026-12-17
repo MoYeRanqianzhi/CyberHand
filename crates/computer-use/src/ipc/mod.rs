@@ -8,7 +8,7 @@ mod native;
 #[path = "windows.rs"]
 mod native;
 
-use crate::{Computer, Request, Response};
+use crate::{Computer, Request, Response, connected::Connection};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -55,6 +55,7 @@ fn key(home: &Path, scope: &str) -> String {
 enum Call {
     Status,
     Stop,
+    KeepCursor,
     Use(Box<Request>),
 }
 
@@ -153,6 +154,14 @@ pub struct Client {
     pid: u32,
     control_only: bool,
     compatible: bool,
+    supports_cursor: bool,
+}
+
+/// Idle interactive connections may receive a final stop receipt even
+/// when their owner has no new command to submit.
+pub enum Next<T> {
+    Input(T),
+    End(Response),
 }
 
 impl Client {
@@ -173,6 +182,7 @@ impl Client {
                 pid: 0,
                 control_only: false,
                 compatible: false,
+                supports_cursor: false,
             };
             let response = client.exchange(Call::Status).await?;
             ensure!(
@@ -185,6 +195,7 @@ impl Client {
                 .try_into()?;
             client.control_only = response.info["control_only"] == true;
             client.compatible = response.info["stop_protocol"] == STOP_PROTOCOL;
+            client.supports_cursor = response.info["keep_cursor"] == true;
             Ok(Some(client))
         })
         .await
@@ -243,6 +254,45 @@ impl Client {
         }
     }
 
+    /// Keep a visible pointer and its stop listener between requests. The
+    /// physical input lease lasts until the pointer is retired or the pipe
+    /// closes. Use [Self::next] to receive stops while waiting for input.
+    pub async fn keep_cursor(&mut self) -> Result<()> {
+        self.check_compatibility()?;
+        ensure!(!self.control_only, "desktop service is at capacity");
+        ensure!(
+            self.supports_cursor,
+            "desktop service does not support a persistent cursor. Run 'cyberhand use daemon stop' then 'cyberhand use daemon start'"
+        );
+        let reply = self.exchange(Call::KeepCursor).await?;
+        ensure!(
+            reply.info["keep_cursor"] == true,
+            "persistent cursor unavailable"
+        );
+        Ok(())
+    }
+
+    /// Race only a cancellation-safe one-byte read against input. Once
+    /// the first byte arrives the terminal frame owns the connection, even
+    /// if an input line becomes available before its payload is complete.
+    pub async fn next<T>(&mut self, input: impl Future<Output = T>) -> Result<Next<T>> {
+        let pipe = self.pipe.as_mut().context("desktop connection closed")?;
+        let first = tokio::select! {
+            biased;
+            result = pipe.read_u8() => result,
+            item = input => return Ok(Next::Input(item)),
+        };
+        let pipe = self.pipe.take().unwrap();
+        let prefix = [first.context("desktop service disconnected")?];
+        let mut stream = prefix.as_slice().chain(pipe);
+        let response = timeout(TRANSFER, receive_reply(&mut stream)).await??;
+        ensure!(
+            response.user_stopped() || response.info["status"] == "error",
+            "unexpected idle response"
+        );
+        Ok(Next::End(response))
+    }
+
     pub async fn stop(mut self) -> Result<()> {
         let response = self.exchange(Call::Stop).await?;
         ensure!(
@@ -255,7 +305,7 @@ impl Client {
 
 fn status(running: bool) -> Response {
     Response {
-        info: json!({"status":"ok", "pid":std::process::id(), "running":running, "stop_protocol":STOP_PROTOCOL}),
+        info: json!({"status":"ok", "pid":std::process::id(), "running":running, "stop_protocol":STOP_PROTOCOL, "keep_cursor":true}),
         jpeg: None,
     }
 }
@@ -284,9 +334,14 @@ async fn serve_client(
         let next = timeout(CONNECT, receive_call(&mut pipe)).await??;
         return Ok(matches!(next, Call::Stop).then_some(pipe));
     }
+    let mut connection = None;
     loop {
         let response = match call {
             Call::Status => status(true),
+            Call::KeepCursor => {
+                connection.get_or_insert_with(Connection::default);
+                status(true)
+            }
             // The listener acknowledges shutdown only after releasing all
             // active input leases and cancelling the other connections.
             Call::Stop => return Ok(Some(pipe)),
@@ -296,7 +351,7 @@ async fn serve_client(
                 tokio::select! {
                     biased;
                     _ = pipe.read_u8() => return Ok(None),
-                    response = timeout(ACTION,computer.execute(*request)) => response?,
+                    response = timeout(ACTION, computer.execute_on(*request, connection.as_mut())) => response?,
                 }
             }
         };
@@ -307,7 +362,19 @@ async fn serve_client(
         timeout(TRANSFER, reply(&mut pipe, &response)).await??;
         // A long-lived client must not keep the last screen or tree in RAM.
         drop(response);
-        call = receive_call(&mut pipe).await?;
+        call = if let Some(link) = connection.as_mut().filter(|link| link.active()) {
+            tokio::select! {
+                biased;
+                result = link.listen() => {
+                    let response = link.end(result.unwrap_err());
+                    final_reply(&mut pipe, &response).await?;
+                    return Ok(None);
+                },
+                next = receive_call(&mut pipe) => next?,
+            }
+        } else {
+            receive_call(&mut pipe).await?
+        };
     }
 }
 
@@ -467,6 +534,86 @@ mod tests {
                 let error = client.execute(request).await.err().unwrap();
                 assert!(error.to_string().contains("daemon stop"));
                 client.stop().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn older_daemon_can_run_once_but_cannot_accept_a_cursor_lease() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let mut listener = native::Listener::bind(path)?;
+        let server = async {
+            let mut pipe = listener.accept().await?;
+            assert!(matches!(receive_call(&mut pipe).await?, Call::Status));
+            let mut legacy = status(true);
+            legacy.info.as_object_mut().unwrap().remove("keep_cursor");
+            reply(&mut pipe, &legacy).await?;
+            // No unsupported command was sent on this socket.
+            assert!(matches!(receive_call(&mut pipe).await?, Call::Use(_)));
+            final_reply(&mut pipe, &legacy).await
+        };
+        let client = async {
+            let mut client = Client::connect(path).await?.unwrap();
+            let error = client.keep_cursor().await.unwrap_err();
+            assert!(error.to_string().contains("daemon stop"));
+            assert!(client.can_execute());
+            let request = Request::new(Action::Pointer, Options::default())?;
+            client.execute(request).await?.into_result()?;
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_client_reads_a_split_stop_frame_and_retires_a_broken_pipe() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let mut listener = native::Listener::bind(path)?;
+        let server = async {
+            for complete in [true, false] {
+                let mut pipe = listener.accept().await?;
+                assert!(matches!(receive_call(&mut pipe).await?, Call::Status));
+                reply(&mut pipe, &status(true)).await?;
+                assert!(matches!(receive_call(&mut pipe).await?, Call::KeepCursor));
+                reply(&mut pipe, &status(true)).await?;
+                assert!(matches!(receive_call(&mut pipe).await?, Call::Use(_)));
+                reply(&mut pipe, &status(true)).await?;
+                let packet = frame(&json!({"status":"handoff","reason":"user_stop"}), Some(0))?;
+                pipe.write_all(&packet[..1]).await?;
+                if complete {
+                    tokio::task::yield_now().await;
+                    pipe.write_all(&packet[1..]).await?;
+                    let _ = pipe.read_u8().await;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            for complete in [true, false] {
+                let mut client = Client::connect(path).await?.unwrap();
+                client.keep_cursor().await?;
+                assert!(matches!(client.next(async { 42 }).await?, Next::Input(42)));
+                client
+                    .execute(Request::new(Action::Pointer, Options::default())?)
+                    .await?;
+                let result = client.next(std::future::pending::<()>()).await;
+                if complete {
+                    assert!(matches!(result?, Next::End(r) if r.user_stopped()));
+                } else {
+                    assert!(result.is_err());
+                }
+                assert!(!client.can_execute());
             }
             Ok::<_, anyhow::Error>(())
         };

@@ -4,20 +4,69 @@ use crate::desktop::{
     windows::{Bitmap, PhysicalPixels, cloak_state, point},
 };
 use anyhow::{Context, Result, ensure};
-use std::ptr::{null, null_mut};
+use std::{
+    cell::Cell,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::{null, null_mut},
+    time::Instant,
+};
 use tiny_skia::Pixmap;
 use windows_sys::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT, SIZE},
+        Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT, SIZE, WAIT_FAILED},
         Graphics::{
             Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmSetWindowAttribute},
             Gdi::*,
         },
-        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        System::{
+            LibraryLoader::{
+                GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            },
+            Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent},
+        },
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     core::w,
 };
+
+// An auto-reset event wakes the native message wait for a new view or
+// disconnect. It stays signalled if the update arrives just before the wait.
+pub(super) struct Wake(OwnedHandle);
+
+impl Wake {
+    pub fn new() -> Result<Self> {
+        // SAFETY: the unnamed event is private and owned by this handle.
+        let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        ensure!(!event.is_null(), "cannot create cursor wake event");
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(event) }))
+    }
+
+    pub fn notify(&self) {
+        // SAFETY: the renderer and owner share the lifetime of the handle.
+        unsafe {
+            SetEvent(self.0.as_raw_handle());
+        }
+    }
+}
+
+thread_local! {
+    static MOTION: Cell<Option<Point>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn moved(code: i32, message: usize, data: isize) -> isize {
+    if code == HC_ACTION as i32 && message == WM_MOUSEMOVE as usize {
+        // SAFETY: the low-level hook supplies physical coordinates before
+        // the system pointer query necessarily reflects the movement. Only
+        // the latest location is needed. Never render inside the callback.
+        let pt = unsafe { (*(data as *const MSLLHOOKSTRUCT)).pt };
+        if MOTION.replace(Some([pt.x, pt.y])).is_none() {
+            // A sent hook callback can run inside the OS wait without
+            // completing it. Post one wake for the whole burst of moves.
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0) };
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
 
 // The magnification library pulls in the graphics stack. Only a visible
 // coordinate cursor needs it. IPC clients and semantic badges never load it.
@@ -95,6 +144,7 @@ impl Drop for Pointer {
 
 pub struct Window {
     hwnd: HWND,
+    motion: HHOOK,
     bounds: RECT,
     pub scale: f32,
     pointer: Option<Pointer>,
@@ -132,6 +182,7 @@ impl Window {
             let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
             Ok(Self {
                 hwnd,
+                motion: null_mut(),
                 bounds: RECT::default(),
                 scale: 1.,
                 pointer: None,
@@ -141,8 +192,45 @@ impl Window {
             })
         }
     }
-    pub fn point(&self) -> Result<Point> {
-        point()
+    pub fn point(&self, _connected: bool) -> Result<Point> {
+        MOTION.take().map_or_else(point, Ok)
+    }
+
+    pub fn track(&mut self, enabled: bool) -> Result<()> {
+        // Use a thread-owned hook only between commands. The active drawing
+        // path samples at its normal cadence without blocking injected input.
+        unsafe {
+            if enabled && self.motion.is_null() {
+                MOTION.set(None);
+                self.motion =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(moved), GetModuleHandleW(null()), 0);
+                ensure!(
+                    !self.motion.is_null(),
+                    "cannot follow pointer between requests"
+                );
+            } else if !enabled && !self.motion.is_null() {
+                UnhookWindowsHookEx(self.motion);
+                self.motion = null_mut();
+                MOTION.set(None);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn wait(&mut self, wake: &Wake, deadline: Option<Instant>) -> Result<()> {
+        let ms = deadline.map_or(INFINITE, |end| {
+            end.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as u32
+        });
+        let event = wake.0.as_raw_handle();
+        // SAFETY: wait on the retained event and this thread's message
+        // queue, including sent messages that deliver low-level hooks.
+        let reason =
+            unsafe { MsgWaitForMultipleObjectsEx(1, &event, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        ensure!(reason != WAIT_FAILED, "cursor message wait failed");
+        self.pump();
+        Ok(())
     }
     pub fn current(&self) -> Result<bool> {
         // A parked HWND can be reused. The first draw rechecks its monitor.
@@ -343,6 +431,7 @@ impl Window {
 }
 impl Drop for Window {
     fn drop(&mut self) {
+        let _ = self.track(false);
         // Restore native visibility on normal exit, broken pipes and errors.
         drop(self.pointer.take());
         unsafe {

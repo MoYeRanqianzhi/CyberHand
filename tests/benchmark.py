@@ -160,6 +160,14 @@ def benchmark(binary, samples, stress, idle, move):
                     result = send("--session", sid, "--cursor-detail", detail, "wait", "0")
                     assert result["status"] == "ok" and result["execution"] == "daemon"
                 log(stress=stress, after_stress=resources(pid))
+                # A live cursor waits on input events. Measure this separately
+                # from the service after the owning connection has closed.
+                time.sleep(1)
+                before = resources(pid)
+                time.sleep(idle)
+                after = resources(pid)
+                log(connected_idle_seconds=idle, idle_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                    idle_start=before, idle_end=after)
             # Let short-lived UI/encoder resources expire before observing the
             # event-driven steady state. Read counters only at the two ends.
             time.sleep(3)

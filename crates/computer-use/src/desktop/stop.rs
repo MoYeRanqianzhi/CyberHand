@@ -1,5 +1,5 @@
-//! A stop gesture is local to one operation. Keep just the matched prefix
-//! and the current down bitmap, never a history of unrelated user input.
+//! A stop gesture belongs to one operation or a connected cursor. Keep just
+//! the matched prefix and down bitmap, never a history of unrelated input.
 use super::{State, Takeover};
 use crate::config::Stop;
 use anyhow::{Context, Result};
@@ -35,7 +35,6 @@ impl StopToken {
 pub(crate) struct StopSource(RefCell<StopToken>);
 
 impl StopSource {
-    #[cfg(target_os = "linux")]
     pub fn shared(token: StopToken) -> Self {
         Self(RefCell::new(token))
     }
