@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/cyberhand-use"]
-default-members = [".", "crates/cyberhand-use"]
+members = ["crates/computer-use"]
+default-members = [".", "crates/computer-use"]
 resolver = "3"
 
 [package]
@@ -8,12 +8,12 @@ name = "cyberhand"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Computer control and task delegation for agents, built on cyberhand-use"
+description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 license = "MIT"
 
 [dependencies]
-cyberhand-use = { path = "crates/cyberhand-use", version = "0.1.0" }
+cyberhand-computer-use = { path = "crates/computer-use", version = "0.1.0" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }

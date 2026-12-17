@@ -1,11 +1,12 @@
 //! CLI lifecycle and the line-oriented bridge for persistent callers. The
-//! desktop service itself lives in cyberhand-use and never parses shell text.
+//! desktop service lives in `cyberhand-computer-use` and never parses shell text.
 use crate::{Cli, deliver};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use cyberhand_use::{
-    Action, Options, Request,
+use cyberhand_computer_use::{
+    Action, Options, Request, config,
     ipc::{Client, MAX_REQUEST, Server},
+    screenshot::Screenshot,
 };
 use serde_json::{Value, json};
 use std::{
@@ -173,7 +174,7 @@ pub async fn manage(home: &Path, args: &[String]) -> Result<Value> {
 }
 
 pub async fn serve() -> Result<()> {
-    let home = cyberhand_use::config::home()?;
+    let home = config::home()?;
     let listener = Server::bind(&home)?;
     #[cfg(target_os = "linux")]
     {
@@ -230,7 +231,7 @@ fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
     Ok(rx)
 }
 
-fn parse_line(line: &[u8]) -> Result<(Request, Option<cyberhand_use::screenshot::Screenshot>)> {
+fn parse_line(line: &[u8]) -> Result<(Request, Option<Screenshot>)> {
     ensure!(line.len() <= MAX_REQUEST, "input line too long");
     // An array is argv after "use". There is no interpolation, batching,
     // service management or access to model commands on this channel.

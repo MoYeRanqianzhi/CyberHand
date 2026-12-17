@@ -13,14 +13,14 @@ from package import check_imports
 
 def build(host):
     root = Path(__file__).resolve().parents[2]
-    library = root / "crates/cyberhand-use"
+    library = root / "crates/computer-use"
     readme = (library / "README.md").read_text(encoding="utf-8")
     # Use the snippets an embedder actually sees. Cargo reads configuration
     # from the host's ancestors, so building from the repository would mask a
     # missing native link setting or a feature supplied only by the CLI.
     config, deps = re.findall(r"^```toml\n(.*?)^```", readme, re.M | re.S)
     example = re.search(r"^```rust\n(.*?)^```", readme, re.M | re.S)[1]
-    deps = deps.replace('"crates/cyberhand-use"', json.dumps(library.as_posix(), ensure_ascii=False))
+    deps = deps.replace('"crates/computer-use"', json.dumps(library.as_posix(), ensure_ascii=False))
     if os.name == "nt":
         (host / ".cargo").mkdir()
         (host / ".cargo/config.toml").write_text(config, encoding="utf-8")
@@ -38,7 +38,7 @@ def build(host):
                                     "--prefix", "none", "-e", "normal"], cwd=host, text=True)
     names = {line.split()[0] for line in tree.splitlines()}
     unexpected = names & {"cyberhand", "reqwest", "webrtc", "openh264", "rusqlite", "jpeg-encoder"}
-    if "cyberhand-use" not in names or unexpected:
+    if "cyberhand-computer-use" not in names or unexpected:
         raise SystemExit(f"Unexpected desktop library dependency graph: {sorted(unexpected)}")
     binary = target / "release" / ("ch-embed-host.exe" if os.name == "nt" else "ch-embed-host")
     print(binary.name, "system imports:", ", ".join(sorted(check_imports(binary))))

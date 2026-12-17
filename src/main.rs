@@ -5,7 +5,7 @@ use cyberhand::{
     config::{self, Config, Input, Vision},
     exec,
 };
-use cyberhand_use::{
+use cyberhand_computer_use::{
     Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
 };
 mod resident;

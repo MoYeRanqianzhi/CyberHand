@@ -79,7 +79,7 @@ def package(tag):
         root.mkdir()
         shutil.copy2(Path("target/release") / binary, root / binary)
         for path in ("README.md", "LICENSE", "docs/cursors.png", "docs/native-notices.txt",
-                     "crates/cyberhand-use/README.md", "crates/cyberhand-use/LICENSE"):
+                     "crates/computer-use/README.md", "crates/computer-use/LICENSE"):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, root / path)
         archive = shutil.make_archive(str(output / name), archive_format, temp, name)

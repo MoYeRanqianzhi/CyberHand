@@ -1,10 +1,10 @@
 //! Measure the in-process screenshot path and compare the JPEG codecs.
 //! Only aggregate measurements are printed. No image leaves process memory.
-//! Run `cargo test --release -p cyberhand-use --test capture -- --ignored --nocapture --test-threads=1`.
+//! Run `cargo test --release -p cyberhand-computer-use --test capture -- --ignored --nocapture --test-threads=1`.
 #![cfg(not(debug_assertions))]
 
 use anyhow::Result;
-use cyberhand_use::{
+use cyberhand_computer_use::{
     Action, Computer, Options, Request,
     desktop::{Desktop, ScreenCapture, jpeg},
 };

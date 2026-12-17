@@ -1,7 +1,7 @@
 //! Opt-in desktop integration. The CLI sends a real screen only to a local
 //! mock peer. It can issue a timed wait, never a click or keystroke.
 use anyhow::{Context, Result, ensure};
-use cyberhand_use::desktop::{self, Display};
+use cyberhand_computer_use::desktop::{self, Display};
 use futures_util::{SinkExt, StreamExt};
 use openh264::{decoder::Decoder, formats::YUVSource};
 use serde_json::{Value, json};

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
 
-CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直接嵌入 Rust 核心库 [cyberhand-use](crates/cyberhand-use/README.md)，也可以通过 CLI 在同一任务中切换直接控制和模型委托。
+CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直接嵌入 Rust 核心库 [cyberhand-computer-use](crates/computer-use/README.md)，也可以通过 CLI 在同一任务中切换直接控制和模型委托。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -31,7 +31,7 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
 
-- Windows MSVC 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将环境变量 `CMAKE` 指向配套的 `cmake.exe`。仓库为 MSVC 启用静态 C 运行库。嵌入其他项目时请核对[宿主的链接设置](crates/cyberhand-use/README.md)。
+- Windows MSVC 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将环境变量 `CMAKE` 指向配套的 `cmake.exe`。仓库为 MSVC 启用静态 C 运行库。嵌入其他项目时请核对[宿主的链接设置](crates/computer-use/README.md)。
 - Linux x86-64 GNU 构建需要提供静态 `libstdc++.a` 的 C++ 工具链。在 Ubuntu 上可安装 `build-essential cmake nasm`。X11 协议和 D-Bus 客户端随程序编译。
 
 平台后端和链接选项按编译目标选择。x86-64 的视频颜色转换在运行时检测 AVX2，缺少该指令集时使用标量路径。发布构建无需指定 `target-cpu=native`。
@@ -301,7 +301,7 @@ python tests/desktop.py target/debug/cyberhand
 python tests/desktop.py target/debug/cyberhand --daemon
 python tests/accessibility.py target/debug/cyberhand
 python tests/accessibility.py target/debug/cyberhand --daemon
-cargo test --locked -p cyberhand-use disconnect_cancels -- --ignored
+cargo test --locked -p cyberhand-computer-use disconnect_cancels -- --ignored
 cargo test --locked --test transport -- --ignored --nocapture
 ```
 
@@ -315,7 +315,7 @@ cargo test --locked --test transport -- --ignored --nocapture
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/displays.py target/release/cyberhand --xvfb
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/gestures.py target/release/cyberhand --xvfb
 CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
-  cargo test --locked -p cyberhand-use --lib reject_moved_or_replaced_monitor_without_resize -- --ignored
+  cargo test --locked -p cyberhand-computer-use --lib reject_moved_or_replaced_monitor_without_resize -- --ignored
 ```
 
 `tests/gestures.py` 在 Tk 画布中绘制三条轨迹，用控件收到的事件和截图像素检查路径，并验证接管、取消和显示器切换时能松开鼠标。可加 `--output drawing.jpg` 保存画布截图，文件名须未使用。
@@ -345,7 +345,7 @@ python tests/benchmark.py target/release/cyberhand --samples 24 --stress 500 --i
 
 ## 持续集成与发布
 
-推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 和 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。两端还会在工作区外构建[核心库文档](crates/cyberhand-use/README.md)中的 Rust 示例，核对依赖和动态链接。Linux 会在隔离桌面中运行该示例，检查同一任务连续两次截图只在内存中传递。CI 还会用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中验证单次操作、常驻服务、用户接管、GTK 无障碍、双屏坐标、视频解码和关闭共享内存后的采集。模型回环在本地运行，无需密钥。真实 Windows 桌面和 UI Automation 需按上面的测试说明单独验证。
+推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 和 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。两端还会在工作区外构建[核心库文档](crates/computer-use/README.md)中的 Rust 示例，核对依赖和动态链接。Linux 会在隔离桌面中运行该示例，检查同一任务连续两次截图只在内存中传递。CI 还会用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中验证单次操作、常驻服务、用户接管、GTK 无障碍、双屏坐标、视频解码和关闭共享内存后的采集。模型回环在本地运行，无需密钥。真实 Windows 桌面和 UI Automation 需按上面的测试说明单独验证。
 
 维护者可以在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择 `Run workflow`，或运行 `gh workflow run release.yml --ref main` 预演。预演会重新运行 CI，构建并解压试运行两端的 CLI，在该次运行的 Artifacts 中提供两个压缩包和校验清单。手动运行不会创建标签或发布版本。
 

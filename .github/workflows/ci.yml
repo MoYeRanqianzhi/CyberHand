@@ -86,7 +86,7 @@ jobs:
           # These fixtures replace RandR monitors. Each needs the server's
           # original single output and a fresh root with no existing clients.
           CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
-            cargo test --locked -p cyberhand-use --lib reject_moved_or_replaced_monitor_without_resize -- --ignored
+            cargo test --locked -p cyberhand-computer-use --lib reject_moved_or_replaced_monitor_without_resize -- --ignored
           xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
             /usr/bin/python3 tests/gestures.py "$CYBERHAND_TEST_BINARY" --xvfb
           # Give GTK its own accessibility registry and window manager.

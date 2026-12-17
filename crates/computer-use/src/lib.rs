@@ -4,7 +4,7 @@
 //! background process or network endpoint is required for local use.
 //!
 //! ```no_run
-//! use cyberhand_use::{Action, Computer, Options, Request, config};
+//! use cyberhand_computer_use::{Action, Computer, Options, Request, config};
 //!
 //! # async fn example() -> anyhow::Result<()> {
 //! let computer = Computer::new(config::home()?)?;

@@ -2,7 +2,7 @@
 //! observe the desktop, never which protocol the model claims to implement.
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
-pub use cyberhand_use::config::{Cursor, Input, home};
+pub use cyberhand_computer_use::config::{Cursor, Input, home};
 use reqwest::Url;
 use serde::Deserialize;
 use std::{collections::HashMap, env, fs, net::IpAddr, path::Path};
