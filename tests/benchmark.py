@@ -55,7 +55,12 @@ def benchmark(binary, samples, stress, idle, move):
         sid = first["session"]
         log(platform=sys.platform, screen=[first["width"], first["height"]],
             initial_screenshot_ms=round((time.perf_counter_ns() - start) / 1e6, 3))
-        cases = [["--no-cursor", "wait", "0"], ["wait", "0"], ["screenshot"]]
+        cases = [["--no-cursor", "wait", "0"], ["wait", "0"], ["pointer"], ["screenshot"]]
+        # Use the primary's actual origin. On a multi-output desktop (0,0)
+        # can refer to another monitor or a gap. Keep the crop size fixed
+        # so the recorded workload has the same meaning across machines.
+        if first["width"] >= 320 and first["height"] >= 200:
+            cases.append(["screenshot", "--region", *map(str, first["origin"]), "320", "200"])
         if move:
             cases.append(["move", "100", "100"])
 
@@ -69,7 +74,13 @@ def benchmark(binary, samples, stress, idle, move):
                     result = send("--session", sid, *case)
                     elapsed = (time.perf_counter_ns() - begin) / 1e6
                     assert result["status"] == "ok", (case, result.get("error", result["status"]))
-                    assert result["session"] == sid
+                    if case[0] == "pointer":
+                        assert "session" not in result and len(result["data"]["at"]) == 2
+                    else:
+                        assert result["session"] == sid
+                    if case[:2] == ["screenshot", "--region"]:
+                        assert result["origin"] == first["origin"]
+                        assert (result["width"], result["height"]) == (320, 200)
                     assert result["execution"] == ("once" if mode == "once" else "daemon")
                     if i:  # Discard the first request on each path.
                         times.append(elapsed)
