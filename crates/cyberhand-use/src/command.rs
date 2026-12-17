@@ -57,6 +57,35 @@ pub enum Action {
     Accessibility(access::Action),
 }
 
+// Parse the flat coordinate list directly into typed points. A drawing can
+// contain thousands of numbers and needs no intermediate JSON value tree.
+#[derive(Parser)]
+#[command(name = "stroke", disable_help_flag = true)]
+struct Stroke {
+    #[arg(long, value_name = "MS")]
+    duration_ms: u64,
+    #[arg(long, value_enum, default_value = "left")]
+    button: desktop::Button,
+    #[arg(num_args = 4.., allow_negative_numbers = true, value_name = "X Y")]
+    coordinates: Vec<i32>,
+}
+
+impl Stroke {
+    fn action(self) -> Result<desktop::Action> {
+        let (points, extra) = self.coordinates.as_chunks::<2>();
+        ensure!(
+            extra.is_empty() && (2..=desktop::MAX_STROKE_POINTS).contains(&points.len()),
+            "stroke requires 2 to {} coordinate pairs",
+            desktop::MAX_STROKE_POINTS
+        );
+        Ok(desktop::Action::Stroke {
+            points: points.to_vec(),
+            duration_ms: self.duration_ms,
+            button: self.button,
+        })
+    }
+}
+
 impl Action {
     pub fn input(&self) -> Input {
         match self {
@@ -72,6 +101,9 @@ impl Action {
             (Input::Coordinate, Some("list-displays")) if args.len() == 1 => Self::ListDisplays,
             (Input::Coordinate, Some("screenshot")) => {
                 return Ok((Self::Screenshot, Some(Screenshot::try_parse_from(args)?)));
+            }
+            (Input::Coordinate, Some("stroke")) => {
+                Self::Coordinate(Stroke::try_parse_from(args)?.action()?)
             }
             (Input::Accessibility, Some("snapshot")) if args.len() == 1 => Self::Snapshot,
             (Input::Accessibility, Some("list-windows")) if args.len() == 1 => Self::ListWindows,
@@ -196,13 +228,17 @@ fn action_value(mode: Input, args: &[String]) -> Result<Value> {
         (Input::Coordinate, [op @ ("move" | "click" | "double"), x, y]) => {
             json!({"type":op,"at":[n(x)?,n(y)?]})
         }
-        (Input::Coordinate, ["click", x, y, b]) => {
-            json!({"type":"click","at":[n(x)?,n(y)?],"button":b})
+        (Input::Coordinate, [op @ ("click" | "double"), x, y, b]) => {
+            json!({"type":op,"at":[n(x)?,n(y)?],"button":b})
         }
-        (Input::Coordinate, ["drag", x, y, a, b]) => {
-            json!({"type":"drag","at":[n(x)?,n(y)?],"to":[n(a)?,n(b)?]})
+        (Input::Coordinate, ["drag", x, y, a, b, button @ ..]) if button.len() <= 1 => {
+            json!({"type":"drag","at":[n(x)?,n(y)?],"to":[n(a)?,n(b)?],
+                "button":button.first().copied().unwrap_or("left")})
         }
         (Input::Coordinate, ["scroll", dx, dy]) => json!({"type":"scroll","dx":n(dx)?,"dy":n(dy)?}),
+        (Input::Coordinate, ["scroll", dx, dy, "--at", x, y]) => {
+            json!({"type":"scroll","dx":n(dx)?,"dy":n(dy)?,"at":[n(x)?,n(y)?]})
+        }
         (Input::Coordinate, ["press", key]) => json!({"type":"press","key":key}),
         (Input::Coordinate, ["text", text]) => json!({"type":"text","text":text}),
         (Input::Coordinate, ["wait", ms]) => json!({"type":"wait","ms":n(ms)?}),
@@ -241,5 +277,69 @@ mod tests {
             serde_json::from_value::<crate::desktop::Action>(value).unwrap();
         }
         assert!(action_value(Input::Accessibility, &args("click 2 3")).is_err());
+    }
+
+    #[test]
+    fn gestures_keep_signed_points_buttons_and_scroll_targets() -> Result<()> {
+        let parse = |cmd: &str| -> Result<desktop::Action> {
+            let args = cmd
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let (Action::Coordinate(action), None) = Action::parse(Input::Coordinate, &args)?
+            else {
+                bail!("expected coordinate input")
+            };
+            Ok(action)
+        };
+        assert!(matches!(
+            parse("double 30 40 right")?,
+            desktop::Action::Double {
+                at: [30, 40],
+                button: desktop::Button::Right
+            }
+        ));
+        assert!(matches!(
+            parse("drag -50 12 99 74 middle")?,
+            desktop::Action::Drag {
+                at: [-50, 12],
+                to: [99, 74],
+                button: desktop::Button::Middle
+            }
+        ));
+        assert!(matches!(
+            parse("scroll -2 3 --at -100 40")?,
+            desktop::Action::Scroll {
+                dx: -2,
+                dy: 3,
+                at: Some([-100, 40])
+            }
+        ));
+        let action = parse("stroke --duration-ms 500 --button middle -7 9 8 10 0 -1")?;
+        assert_eq!(
+            serde_json::to_value(action)?,
+            json!({
+                "type":"stroke","button":"middle","duration_ms":500,"points":[[-7,9],[8,10],[0,-1]]
+            })
+        );
+        assert!(matches!(
+            parse("stroke --duration-ms 20 3 4 5 6")?,
+            desktop::Action::Stroke {
+                button: desktop::Button::Left,
+                ..
+            }
+        ));
+        for bad in [
+            "double 1 2 mystery",
+            "drag 1 2 3 4 left right",
+            "scroll 0 1 --at 2",
+            "stroke 1 2 3 4",
+            "stroke --duration-ms 50 1 2",
+            "stroke --duration-ms 50 1 2 3 4 5",
+            "stroke --button other --duration-ms 50 1 2 3 4",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        Ok(())
     }
 }

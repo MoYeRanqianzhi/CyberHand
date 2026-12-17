@@ -96,7 +96,10 @@ impl Operator {
                 let caption = a.caption();
                 let pulse = matches!(
                     a,
-                    Action::Click { .. } | Action::Double { .. } | Action::Drag { .. }
+                    Action::Click { .. }
+                        | Action::Double { .. }
+                        | Action::Drag { .. }
+                        | Action::Stroke { .. }
                 );
                 self.ui.lock().await.show(None, &caption, pulse)?;
                 d.act(&a).await?;
