@@ -325,25 +325,36 @@ pub struct Task<'a> {
 
 impl Task<'_> {
     /// Stop input and release the desktop before any report to a model.
-    /// The surviving session can record a reply but cannot operate the UI.
-    pub fn interrupt(mut self, info: &mut Value) -> Result<Session> {
+    /// The surviving session has no UI capabilities. Cleanup failures are
+    /// secondary to the stop receipt and appear in its `cleanup_errors`.
+    pub fn interrupt(mut self, info: &mut Value) -> Session {
         info["status"] = json!("handoff");
         info["reason"] = json!("user_stop");
         info["message"] = json!(Takeover.to_string());
         let cursor = self.operator.ui.get_mut();
-        if matches!(self.operator.backend, Backend::Accessibility(_)) {
-            // Clear the target with an acknowledged update. An ordinary
-            // successful action leaves its badge visible briefly on exit.
-            cursor.show(None, "", false)?;
+        // An ordinary semantic badge can linger after a successful action.
+        // Clear its target and still close the worker if the update failed.
+        if matches!(self.operator.backend, Backend::Accessibility(_))
+            && let Err(error) = cursor.show(None, "", false)
+        {
+            info["cleanup_errors"]["hide_cursor"] = json!(format!("{error:#}"));
         }
-        cursor.finish().context("cannot close agent cursor")?;
-        self.session.record("interrupted", &Takeover.to_string())?;
-        Ok(self.session)
+        if let Err(error) = cursor.finish() {
+            info["cleanup_errors"]["close_cursor"] = json!(format!("{error:#}"));
+        }
+        // A stalled session store must not keep the desktop reserved.
+        drop(self.operator);
+        drop(self._lease);
+        if let Err(error) = self.session.record("interrupted", &Takeover.to_string()) {
+            info["cleanup_errors"]["session"] = json!(format!("{error:#}"));
+        }
+        self.session
     }
 
     pub async fn finish(mut self, result: Result<()>, info: &mut Value) -> Result<()> {
         if result.as_ref().err().is_some_and(|e| e.is::<Takeover>()) {
-            return self.interrupt(info).map(drop);
+            drop(self.interrupt(info));
+            return Ok(());
         }
         let ui = self.operator.ui.get_mut();
         // A handoff or failed operation ends the burst. Destroy its window

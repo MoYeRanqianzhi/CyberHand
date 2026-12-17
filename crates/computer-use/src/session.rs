@@ -371,6 +371,43 @@ pub fn coordinate_lock() -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_log_append_cannot_turn_a_stop_into_a_retryable_error() -> Result<()> {
+        use crate::{Computer, Options, Origin, config::Input, desktop::Takeover};
+        use serde_json::json;
+
+        let home = tempfile::tempdir()?;
+        let computer = Computer::new(home.path().into())?;
+        let mut info = json!({});
+        let mut task = computer
+            .begin(
+                &Options {
+                    input: Input::Accessibility,
+                    no_cursor: true,
+                    ..Options::default()
+                },
+                Origin {
+                    caller: String::new(),
+                    directory: "test".into(),
+                },
+                Default::default(),
+                None,
+                &mut info,
+            )
+            .await?;
+        // A read-only handle reliably refuses writes even under a privileged
+        // test account. No desktop connection or permission changes needed.
+        task.session.log = File::open(task.session.log_path())?;
+        task.finish(Err(Takeover.into()), &mut info).await?;
+        assert_eq!(info["status"], "handoff");
+        assert_eq!(info["reason"], "user_stop");
+        assert!(info["message"].as_str().unwrap().contains("user stopped"));
+        assert!(info["cleanup_errors"]["session"].is_string());
+        assert!(info.get("error").is_none());
+        Ok(())
+    }
+
     #[test]
     fn cursor_generation_replaces_the_entire_previous_value() -> Result<()> {
         let root = tempfile::tempdir()?;

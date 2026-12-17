@@ -675,8 +675,9 @@ fn deliver(e: &IUIAutomationElement, hwnd: isize, action: &Action, job: &Job) ->
                     e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 {
                     ensure!(!value.CurrentIsReadOnly()?.as_bool(), "read-only control");
+                    let text = BSTR::from(text.as_str());
                     job.check()?;
-                    value.SetValue(&BSTR::from(text.as_str()))?;
+                    value.SetValue(&text)?;
                 } else {
                     let range: IUIAutomationRangeValuePattern = e
                         .GetCurrentPatternAs(UIA_RangeValuePatternId)

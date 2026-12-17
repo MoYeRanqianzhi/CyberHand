@@ -61,7 +61,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
 
-`Computer::execute` 对每个操作单独读取 `config.json` 中的 `stop`。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。鼠标移动不会终止操作。用户按快捷键停止时，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。自建多步循环时，用 `Operator::monitor(&stop)` 与整个循环竞争，命中后取消循环并用 `Task::interrupt` 释放桌面。返回的 `Session` 可记录收尾说明。
+`Computer::execute` 对每个操作单独读取 `config.json` 中的 `stop`。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
+
+用户按快捷键停止时，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。自建多步循环时，用 `Operator::monitor(&stop)` 与整个循环竞争，命中后取消循环并用 `let session = task.interrupt(&mut info);` 释放桌面。光标清理或日志写入失败会单独记入 `info["cleanup_errors"]`。若其中含有 `session` 错误，应停止向该日志追加内容，避免在不完整的记录后写入收尾说明。
 
 ### 连续拖动和绘画
 

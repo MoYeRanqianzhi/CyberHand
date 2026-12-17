@@ -357,6 +357,7 @@ impl Job {
             self.check()?;
             if delay != 0 {
                 std::thread::sleep(Duration::from_millis(delay));
+                self.check()?;
             }
             if observed()? {
                 return Ok(());

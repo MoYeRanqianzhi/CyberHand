@@ -61,7 +61,12 @@ impl Connection {
                 ensure!(item["type"] == "message", "unexpected stop tool");
                 for part in item["content"].as_array().context("missing content")? {
                     ensure!(part["type"] == "output_text", "unexpected stop content");
-                    text.push_str(part["text"].as_str().context("missing stop text")?);
+                    let delta = part["text"].as_str().context("missing stop text")?;
+                    ensure!(
+                        text.len() + delta.len() <= super::REPORT_LIMIT,
+                        "stop report too long"
+                    );
+                    text.push_str(delta);
                 }
             }
             return Ok(text);

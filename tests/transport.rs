@@ -836,7 +836,11 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
         stopped.is::<desktop::Takeover>(),
         "unexpected semantic stop: {stopped}"
     );
-    task.interrupt(&mut out)?;
+    drop(task.interrupt(&mut out));
+    ensure!(
+        out.get("cleanup_errors").is_none(),
+        "semantic cleanup failed: {out}"
+    );
     ensure!(screen.frame()? == empty, "semantic badge survived the stop");
     Ok(())
 }

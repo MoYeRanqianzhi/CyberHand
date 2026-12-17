@@ -586,6 +586,7 @@ impl Backend {
                 ensure!(!has(&info.state, READ_ONLY), "read-only control");
                 if info.supports(EDIT) {
                     ensure!(has(&info.state, EDITABLE), "field is not editable");
+                    job.check()?;
                     let (ok,): (bool,) = element
                         .method_call(EDIT, "SetTextContents", (text.as_str(),))
                         .map_err(|_| {
@@ -626,6 +627,7 @@ impl Backend {
             Action::ScrollTo { .. } => {
                 // ATSPI_SCROLL_ANYWHERE preserves the current viewport
                 // whenever the element is already completely visible.
+                job.check()?;
                 let (ok,): (bool,) = element.method_call(COMPONENT, "ScrollTo", (6u32,))?;
                 ensure!(ok, "control cannot be scrolled into view");
             }

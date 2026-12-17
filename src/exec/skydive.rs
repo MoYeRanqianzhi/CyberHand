@@ -73,6 +73,7 @@ impl Connection {
                                 .as_str()
                                 .and_then(|s| s.strip_prefix(&prefix))
                         {
+                            ensure!(text.len() <= super::REPORT_LIMIT, "stop report too long");
                             return Ok(text.into());
                         }
                     }

@@ -137,45 +137,46 @@ impl<'a> Request<'a> {
         let mut usage = turn.usage;
         drop(turn);
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
-            let interrupted = task.interrupt(out);
-            if let Ok(mut session) = interrupted {
-                if recipient == StopRecipient::ExecutionModel {
-                    // The only surviving capabilities are the original model
-                    // connection and the log. Never renegotiate a video task
-                    // or resend a screenshot to obtain a closing message.
-                    let report = async {
-                        let summary = session.prompt(REPORT)?;
-                        let text = match self.route {
-                            Route::LiveJpeg => {
-                                jpeg.as_mut()
-                                    .context("not connected")?
-                                    .report(&summary)
-                                    .await?
-                            }
-                            Route::Skydive => {
-                                sky.as_mut().context("not connected")?.report().await?
-                            }
-                            _ => self.report(&session.id, &summary, &mut usage).await?,
-                        };
-                        let text = text.trim();
-                        ensure!(
-                            !text.is_empty() && text.len() <= REPORT_LIMIT,
-                            "invalid stop report"
-                        );
-                        session.record("report", text)?;
-                        out["report"] = json!(text);
-                        Ok::<_, anyhow::Error>(())
+            let mut session = task.interrupt(out);
+            if recipient == StopRecipient::ExecutionModel {
+                // The only surviving capabilities are the original model
+                // connection and the log. Never renegotiate a video task
+                // or resend a screenshot to obtain a closing message.
+                let report = async {
+                    let summary = session.prompt(REPORT)?;
+                    let text = match self.route {
+                        Route::LiveJpeg => {
+                            jpeg.as_mut()
+                                .context("not connected")?
+                                .report(&summary)
+                                .await?
+                        }
+                        Route::Skydive => sky.as_mut().context("not connected")?.report().await?,
+                        _ => self.report(&session.id, &summary, &mut usage).await?,
                     };
-                    match timeout(Duration::from_secs(10), report).await {
-                        Ok(Ok(())) => (),
-                        Ok(Err(_)) => out["report_error"] = json!("unavailable"),
-                        Err(_) => out["report_error"] = json!("timeout"),
+                    let text = text.trim();
+                    ensure!(
+                        !text.is_empty() && text.len() <= REPORT_LIMIT,
+                        "invalid stop report"
+                    );
+                    out["report"] = json!(text);
+                    // A failed append can leave a partial JSONL record.
+                    // Never append behind it or lose an available report
+                    // solely because the log could not be updated.
+                    if out["cleanup_errors"]["session"].is_null()
+                        && let Err(error) = session.record("report", text)
+                    {
+                        out["cleanup_errors"]["session"] = json!(format!("{error:#}"));
                     }
+                    Ok::<_, anyhow::Error>(())
+                };
+                match timeout(Duration::from_secs(10), report).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(_)) => out["report_error"] = json!("unavailable"),
+                    Err(_) => out["report_error"] = json!("timeout"),
                 }
-                Ok(())
-            } else {
-                interrupted.map(drop)
             }
+            Ok(())
         } else {
             task.finish(result, out).await
         };
