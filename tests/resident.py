@@ -126,6 +126,11 @@ def exercise(binary):
         with service(binary, dict(env, CODEX_THREAD_ID="launcher", CYBERHAND_SESSION="not-a-session")):
             isolated = dict(env, CYBERHAND_HOME=str(root / "other"))
             assert not invoke(binary, isolated, "daemon", "status")["running"]
+            if os.name != "nt":
+                # Xwayland and X11 may present the same DISPLAY. A client
+                # must never inherit another session's input assumptions.
+                other_session = dict(env, WAYLAND_DISPLAY="private-test-socket")
+                assert not invoke(binary, other_session, "daemon", "status")["running"]
             assert invoke(binary, client, "--once", "--session", sid, "screenshot")["execution"] == "once"
             b = invoke(binary, client, "--continue", "screenshot")
             assert b["session"] == sid and b["execution"] == "daemon"
