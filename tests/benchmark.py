@@ -80,6 +80,16 @@ def benchmark(binary, samples, stress, idle, move):
         measure("once", launch)
         with service(binary, env) as pid:
             log(new_service=resources(pid))
+            # Isolate the first Latin and CJK labels from screenshot buffers.
+            # One connection keeps the native window warm across all three
+            # steps. Report RSS from the service, excluding the bridge.
+            with connection(binary, env) as send:
+                for detail in ("pointer", "name", "summary"):
+                    begin = time.perf_counter_ns()
+                    result = send("--session", sid, "--cursor-detail", detail, "wait", "0")
+                    elapsed = (time.perf_counter_ns() - begin) / 1e6
+                    assert result["status"] == "ok" and result["cursor"] and result["session"] == sid
+                    log(first_cursor=detail, elapsed_ms=round(elapsed, 3), service=resources(pid))
             measure("daemon_cli", launch)
             with connection(binary, env) as send:
                 measure("connect", send)

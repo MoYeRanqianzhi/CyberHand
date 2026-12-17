@@ -2,14 +2,59 @@
 //! stays on a physical pixel even when the label switches sides at an edge.
 use super::View;
 use crate::desktop::Point;
-use ab_glyph::{Font, FontVec, ScaleFont, point};
+use ab_glyph::{Font, FontRef, ScaleFont, point};
 use anyhow::{Context, Result};
-use std::fs;
+use memmap2::Mmap;
+use std::fs::OpenOptions;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
 
 pub struct Renderer {
     pub(super) scale: f32,
-    font: Option<FontVec>,
+    font: Option<FontFile>,
+}
+
+// A CJK font collection can exceed 18 MiB. Keep a read-only file view
+// during a burst and fault in just the tables and glyphs the label uses.
+// A parsed face borrows this mapping only while drawing a new bitmap.
+struct FontFile {
+    bytes: Mmap,
+    index: u32,
+}
+
+impl FontFile {
+    fn open(path: &str, index: u32) -> Option<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            // Prevent in-place writes while permitting atomic replacement.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        let file = options.open(path).ok()?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return None;
+            }
+        }
+        // SAFETY: only system-installed fonts at the fixed paths below are
+        // mapped. Windows retains the read-only sharing mode for the view.
+        // On Linux we trust the administrator to replace packaged, root-owned
+        // fonts by rename, never to truncate a mapped file in place.
+        let bytes = unsafe { Mmap::map(&file).ok()? };
+        let font = Self { bytes, index };
+        // A missing face in a collection must still try the next system font.
+        font.face()?;
+        Some(font)
+    }
+
+    fn face(&self) -> Option<FontRef<'_>> {
+        FontRef::try_from_slice_and_index(&self.bytes, self.index).ok()
+    }
 }
 
 // A window owns the last uploaded pixels. Moving it is enough until a
@@ -40,7 +85,7 @@ impl Placement {
     }
 }
 
-fn font(chinese: bool) -> Option<FontVec> {
+fn font(chinese: bool) -> Option<FontFile> {
     #[cfg(windows)]
     let fonts = {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
@@ -67,9 +112,7 @@ fn font(chinese: bool) -> Option<FontVec> {
         .cycle()
         .skip(start)
         .take(fonts.len())
-        .find_map(|(path, index)| {
-            FontVec::try_from_vec_and_index(fs::read(path).ok()?, *index).ok()
-        })
+        .find_map(|(path, index)| FontFile::open(path, *index))
 }
 
 fn rgb(n: u32, a: u8) -> Color {
@@ -137,6 +180,14 @@ impl Renderer {
             },
         }
     }
+}
+
+struct Label<'a> {
+    scale: f32,
+    font: Option<FontRef<'a>>,
+}
+
+impl Label<'_> {
     // Use the same scale for measurement and rasterization. ab_glyph's
     // pixel height includes ascent and descent, unlike the CSS em size.
     fn width(&self, s: &str) -> f32 {
@@ -144,7 +195,7 @@ impl Renderer {
         let f = font.as_scaled(14. * self.scale);
         s.chars().map(|c| f.h_advance(f.glyph_id(c))).sum::<f32>() / self.scale
     }
-    fn text(&self, pix: &mut Pixmap, s: &str, x: f32, y: f32, color: u32) {
+    fn draw(&self, pix: &mut Pixmap, s: &str, x: f32, y: f32, color: u32) {
         let Some(font) = &self.font else { return };
         let f = font.as_scaled(14. * self.scale);
         let mut pos = point((x * self.scale).round(), (y * self.scale).round());
@@ -174,23 +225,29 @@ impl Renderer {
             pos.x += f.h_advance(id);
         }
     }
+}
 
+impl Renderer {
     pub fn render(&self, v: &View, at: Point, screen: Point) -> Result<(Pixmap, Placement)> {
         let s = self.scale;
+        let text = Label {
+            scale: s,
+            font: self.font.as_ref().and_then(FontFile::face),
+        };
         let mut name = v.name.clone();
-        if self.width(&name) > 105. {
-            while !name.is_empty() && self.width(&name) > 94. {
+        if text.width(&name) > 105. {
+            while !name.is_empty() && text.width(&name) > 94. {
                 name.pop();
             }
             name.push('…');
         }
-        let nw = self.width(&name);
+        let nw = text.width(&name);
         let tw = if v.title.is_empty() {
             0.
         } else {
-            13. + self.width(&v.title)
+            13. + text.width(&v.title)
         };
-        let w = (nw + tw).max(self.width(&v.summary)).ceil() + 16.;
+        let w = (nw + tw).max(text.width(&v.summary)).ceil() + 16.;
         // A semantic pointer often marks one of several tightly stacked rows.
         // Tuck a single caption beside the arrow, in the gap below the text.
         // A second line needs the full badge and its original vertical offset.
@@ -201,7 +258,7 @@ impl Renderer {
         } else {
             (19., 6., 17., 12.)
         };
-        let label = !name.is_empty() && self.font.is_some();
+        let label = !name.is_empty() && text.font.is_some();
         let limit = if label {
             [
                 screen[0] as f32 - (w + dx + 5.) * s,
@@ -248,7 +305,7 @@ impl Renderer {
             }
             rounded(&mut pix, [x, y, w, h], 8., rgb(v.color, 255), tr);
             let fg = ink(v.color);
-            self.text(&mut pix, &name, ox + x + 8., oy + y + baseline, fg);
+            text.draw(&mut pix, &name, ox + x + 8., oy + y + baseline, fg);
             if !v.title.is_empty() {
                 rounded(
                     &mut pix,
@@ -257,9 +314,9 @@ impl Renderer {
                     rgb(fg, 100),
                     tr,
                 );
-                self.text(&mut pix, &v.title, ox + x + nw + 21., oy + y + baseline, fg);
+                text.draw(&mut pix, &v.title, ox + x + nw + 21., oy + y + baseline, fg);
             }
-            self.text(&mut pix, &v.summary, ox + x + 8., oy + y + 28., fg);
+            text.draw(&mut pix, &v.summary, ox + x + 8., oy + y + 28., fg);
         }
         // The glow is the only click feedback; the black system pointer and
         // each accessibility cursor retain their identity during a press.
