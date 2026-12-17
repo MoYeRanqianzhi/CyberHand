@@ -47,7 +47,28 @@ if os.name == "nt":
     u.SetProcessDpiAwarenessContext(ptr(-4))
     create = bind(u, "CreateWindowExW", ptr, w.DWORD, w.LPCWSTR, w.LPCWSTR,
                   w.DWORD, integer, integer, integer, integer, ptr, ptr, ptr, ptr)
-    window = create(0, "STATIC", title, 0x00CF0000, 80, 120, 400, 230, None, None, None, None)
+    left, top = 80, 120
+    if "--secondary" in sys.argv or "--span" in sys.argv:
+        # Enumerate independently of CyberHand. The fixture must work with
+        # negative origins and cannot assume the second output is on the right.
+        monitors = []
+
+        @c.WINFUNCTYPE(w.BOOL, ptr, ptr, c.POINTER(w.RECT), w.LPARAM)
+        def collect(_monitor, _dc, area, _data):
+            r = area.contents
+            monitors.append((r.left, r.top, r.right, r.bottom))
+            return True
+
+        assert u.EnumDisplayMonitors(None, None, collect, 0)
+        secondary = [r for r in monitors if r[:2] != (0, 0)]
+        assert secondary, "requires a second monitor"
+        x, y, right, bottom = secondary[0]
+        left, top = x + 80, y + 120
+        if "--span" in sys.argv:
+            edge = u.GetSystemMetrics(0) if x > 0 else 0
+            assert (x == edge or right == edge) and max(y, 0) + 350 <= min(bottom, u.GetSystemMetrics(1))
+            left, top = edge - 190, max(y, 0) + 120
+    window = create(0, "STATIC", title, 0x00CF0000, left, top, 400, 230, None, None, None, None)
     assert window
     # BS_LEFTTEXT puts the second indicator to the right of its label.
     # Both rows are deliberately much wider than their contents.
@@ -150,7 +171,7 @@ if os.name == "nt":
         if "--cover" in sys.argv[2:]:
             # Both controls remain accessible, but a desktop hit test now
             # finds this unrelated window instead of the right-aligned box.
-            blocker = create(0x08000080, "STATIC", "Cover", 0x80000000, 80, 120,
+            blocker = create(0x08000080, "STATIC", "Cover", 0x80000000, left, top,
                              400, 230, None, None, None, None)
             assert blocker
             u.ShowWindow(ptr(blocker), 4)
@@ -162,7 +183,10 @@ if os.name == "nt":
         print("visible indicators", boxes, "overlay tips", drawn, flush=True)
         assert len(drawn) == len(boxes)
         for l, t, r, b in boxes:
-            assert any(l <= x < r and t <= y < b for x, y in drawn), (boxes, drawn)
+            # A two-pixel error can still be inside the box when a 150%
+            # hotspot is applied on a 125% display. Check the center too.
+            assert any(abs(x - (l+r)//2) <= 1 and abs(y - (t+b)//2) <= 1
+                       for x, y in drawn), (boxes, drawn)
 
 else:
     gtk = c.CDLL("libgtk-3.so.0")

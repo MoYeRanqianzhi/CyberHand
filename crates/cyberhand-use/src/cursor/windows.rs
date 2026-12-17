@@ -1,17 +1,17 @@
 use super::render::bgra;
 use crate::desktop::{
     Point,
-    windows::{Bitmap, PhysicalPixels, point, screen},
+    windows::{Bitmap, PhysicalPixels, point},
 };
 use anyhow::{Context, Result, ensure};
 use std::ptr::{null, null_mut};
 use tiny_skia::Pixmap;
 use windows_sys::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE, HWND, POINT, SIZE},
+        Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT, SIZE},
         Graphics::Gdi::*,
         System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -92,7 +92,7 @@ impl Drop for Pointer {
 
 pub struct Window {
     hwnd: HWND,
-    pub size: Point,
+    bounds: RECT,
     pub scale: f32,
     pointer: Option<Pointer>,
     excluded: bool,
@@ -102,7 +102,6 @@ pub struct Window {
 impl Window {
     pub fn new() -> Result<Self> {
         let physical = PhysicalPixels::enter()?;
-        let size = screen()?;
         // SAFETY: the built-in STATIC class needs no custom window procedure.
         // WS_EX_TRANSPARENT on a layered window passes clicks through every pixel.
         unsafe {
@@ -129,8 +128,8 @@ impl Window {
             let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
             Ok(Self {
                 hwnd,
-                size,
-                scale: (GetDpiForSystem() as f32 / 96.).clamp(1., 3.),
+                bounds: RECT::default(),
+                scale: 1.,
                 pointer: None,
                 excluded,
                 _physical: physical,
@@ -141,8 +140,63 @@ impl Window {
         point()
     }
     pub fn current(&self) -> Result<bool> {
-        Ok(screen()? == self.size
-            && (unsafe { GetDpiForSystem() } as f32 / 96.).clamp(1., 3.) == self.scale)
+        // A parked HWND can be reused. The first draw rechecks its monitor.
+        Ok(unsafe { IsWindow(self.hwnd) } != 0)
+    }
+    pub fn edge(&self) -> Point {
+        [self.bounds.right, self.bounds.bottom]
+    }
+    pub fn layout(&mut self, [x, y]: Point, refresh: bool) -> Result<bool> {
+        // The hotspot decides which monitor owns the label. A wide label
+        // or a transparent margin can put the window's center on its neighbor.
+        let old = self.bounds;
+        if !refresh && (old.left..old.right).contains(&x) && (old.top..old.bottom).contains(&y) {
+            return Ok(false);
+        }
+        // SAFETY: all HWNDs are owned by this per-monitor-aware thread.
+        // Query a hidden one-pixel window only on transitions, so measuring
+        // the destination DPI never moves a visible pointer or steals focus.
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            ensure!(
+                GetMonitorInfoW(monitor, &mut info) != 0,
+                "cannot locate cursor monitor"
+            );
+            let area = info.rcMonitor;
+            let dpi = if MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) == monitor {
+                GetDpiForWindow(self.hwnd)
+            } else {
+                let probe = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    null(),
+                    WS_POPUP,
+                    area.left,
+                    area.top,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                ensure!(!probe.is_null(), "cannot measure monitor DPI");
+                let dpi = GetDpiForWindow(probe);
+                DestroyWindow(probe);
+                dpi
+            };
+            ensure!(dpi != 0, "cannot read monitor DPI");
+            let scale = (dpi as f32 / 96.).clamp(1., 3.);
+            let changed =
+                self.scale != scale || old.right != area.right || old.bottom != area.bottom;
+            self.bounds = area;
+            self.scale = scale;
+            Ok(changed)
+        }
     }
 
     pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {

@@ -8,7 +8,7 @@ use std::fs;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
 
 pub struct Renderer {
-    scale: f32,
+    pub(super) scale: f32,
     font: Option<FontVec>,
 }
 

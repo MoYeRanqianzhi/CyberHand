@@ -76,6 +76,9 @@ impl Window {
         let geometry = self.conn.get_geometry(self.root)?.reply()?;
         Ok([i32::from(geometry.width), i32::from(geometry.height)] == self.size)
     }
+    pub fn edge(&self) -> Point {
+        self.size
+    }
     pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {
         // The window keeps its background pixmap and input/bounding shapes.
         self.conn

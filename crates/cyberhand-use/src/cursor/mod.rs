@@ -425,6 +425,12 @@ impl Surface {
         } else {
             view.at.expect("visible semantic cursors have a target")
         };
+        #[cfg(windows)]
+        if self.window.layout(at, self.last.is_none())? {
+            // Keep the loaded fonts across monitors. Only the rasterized
+            // surface and its rounded hotspot depend on scale and edges.
+            self.placement = None;
+        }
         if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
             if self.last != Some(at) {
                 self.window
@@ -433,7 +439,8 @@ impl Surface {
         } else {
             let renderer = self.renderers[render::Renderer::slot(view)]
                 .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
-            let (pix, placement) = renderer.render(view, at, self.window.size)?;
+            renderer.scale = self.window.scale;
+            let (pix, placement) = renderer.render(view, at, self.window.edge())?;
             self.window.show(&pix, placement.origin(at), view.follow)?;
             self.placement = Some(placement);
         }
