@@ -1,0 +1,121 @@
+use anyhow::Result;
+use cyberhand_config::{Api, Config, Cursor, Input, Modality::*, Route, Vision};
+use std::fs;
+use tempfile::tempdir;
+
+#[test]
+fn independent_modalities_and_effort_precedence() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    fs::write(
+        home.join("config.jsonc"),
+        r#"{
+        // Settings do not contain the model catalog.
+        "exec":{"model":"lab/vision","effort":"medium","vision":"single"},
+        "cursor":{"required":true},
+    }"#,
+    )?;
+    fs::write(home.join("app.json"), b"unrelated desktop settings")?;
+    fs::write(
+        home.join("models.json"),
+        r#"{"providers":{"lab":{
+        "api":"chat", "base_url":"https://private.invalid/v1",
+        "models":[
+            {"id":"vision","input":["text","image"],"efforts":["medium","fast","thorough"],"default_effort":"fast"},
+            {"id":"tts","type":"tts","output":["audio"]},
+            {"id":"film","type":"video","input":["text","image","audio"],"output":["video","audio"]},
+            {"id":"paint","type":"image","output":["image"]},
+            {"id":"chooser","type":"decision","input":["text","image"],"output":["text"]},
+            {"id":"omni","type":"omni","input":["text","video","audio","image"],"output":["text","audio","video","image"],
+             "api":"anthropic","base_url":"https://other.invalid","supports_skydive":true}
+        ]}}}"#,
+    )?;
+    let cfg = Config::read(home)?;
+    assert_eq!(cfg.exec.vision, Vision::Single);
+    assert!(Cursor::read(home)?.visible(true).is_err());
+    assert_eq!(cfg.select(None, None)?.1, Some("medium"));
+    assert_eq!(cfg.select(None, Some("thorough"))?.1, Some("thorough"));
+    assert!(cfg.select(None, Some("low")).is_err());
+    let model = &cfg.models["lab/vision"];
+    assert_eq!(model.route(Input::Coordinate, None)?, Route::Jpeg);
+    assert_eq!(model.api, Api::Chat);
+    assert_eq!(cfg.models["lab/film"].output, [Video, Audio]);
+    for name in ["lab/tts", "lab/paint", "lab/film", "lab/chooser"] {
+        assert!(cfg.models[name].route(Input::Coordinate, None).is_err());
+        assert!(cfg.models[name].route(Input::Accessibility, None).is_err());
+    }
+    let omni = &cfg.models["lab/omni"];
+    assert_eq!(omni.output, [Text, Audio, Video, Image]);
+    assert_eq!(omni.api, Api::Anthropic);
+    assert_eq!(omni.base_url, "https://other.invalid");
+    assert_eq!(omni.route(Input::Coordinate, None)?, Route::Skydive);
+    assert_eq!(
+        omni.route(Input::Coordinate, Some(Vision::Single))?,
+        Route::Single
+    );
+    assert!(!serde_json::to_string(&cfg.models)?.contains("private.invalid"));
+    Ok(())
+}
+
+#[test]
+fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    fs::write(
+        home.join("models.json"),
+        r#"{"providers":{"opencode-go":{
+        "api":"openai","api_key_env":"CYBERHAND_TEST_MISSING_52A28","models":[
+        {"id":"deepseek-v4.1-flash","default_effort":"max"},
+        {"id":"text"}]}}}"#,
+    )?;
+    fs::write(
+        home.join("auth.json"),
+        r#"{"opencode-go":{"api_key":"local-canary"}}"#,
+    )?;
+    let cfg = Config::read(home)?;
+    let (m, level) = cfg.select(Some("opencode-go/deepseek-v4.1-flash"), None)?;
+    assert_eq!(m.api, Api::Openai);
+    assert_eq!(level, Some("max"));
+    assert_eq!(m.input, [Text, Image]);
+    assert_eq!(m.key(home)?.as_deref(), Some("local-canary"));
+    let text = &cfg.models["opencode-go/text"];
+    assert!(
+        text.route(Input::Coordinate, Some(Vision::OnDemand))
+            .is_err()
+    );
+    assert_eq!(
+        text.route(Input::Accessibility, None)?,
+        Route::Accessibility
+    );
+    assert!(
+        text.route(Input::Accessibility, Some(Vision::Continuous))
+            .is_err()
+    );
+    fs::write(
+        home.join("auth.json"),
+        r#"{"opencode-go":"private-canary"}"#,
+    )?;
+    assert!(Config::read(home).is_ok());
+    assert!(!format!("{:#}", m.key(home).unwrap_err()).contains("canary"));
+    Ok(())
+}
+
+#[test]
+fn malformed_models_fail_closed_but_do_not_disable_direct_control() -> Result<()> {
+    let dir = tempdir()?;
+    for models in [
+        r#"[{"id":"a","default_effort":"low"}]"#,
+        r#"[{"id":"a","input":["text","text"]}]"#,
+        r#"[{"id":"a","output":[]}]"#,
+        r#"[{"id":"a","api":"unsupported"}]"#,
+        r#"[{"id":"a"},{"id":"a"}]"#,
+    ] {
+        fs::write(
+            dir.path().join("models.json"),
+            format!(r#"{{"providers":{{"x":{{"models":{models}}}}}}}"#),
+        )?;
+        assert!(Config::read(dir.path()).is_err());
+        assert!(Cursor::read(dir.path())?.visible(false)?);
+    }
+    Ok(())
+}

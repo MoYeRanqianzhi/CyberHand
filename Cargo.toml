@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/computer-use"]
-default-members = [".", "crates/computer-use"]
+members = ["crates/computer-use", "crates/config"]
+default-members = [".", "crates/computer-use", "crates/config"]
 resolver = "3"
 
 [package]
@@ -14,6 +14,7 @@ license = "MIT"
 
 [dependencies]
 cyberhand-computer-use = { path = "crates/computer-use", version = "0.1.0" }
+cyberhand-config = { path = "crates/config", version = "0.1.0" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }

@@ -37,27 +37,21 @@ pub fn home() -> Result<PathBuf> {
         ensure!(path.is_absolute(), "CYBERHAND_HOME must be absolute");
         return Ok(path);
     }
-    Ok(dirs::config_dir()
-        .context("missing user config directory")?
-        .join("cyberhand"))
+    Ok(dirs::home_dir()
+        .context("missing home directory")?
+        .join(".cyberhand"))
 }
 
 impl Cursor {
     // Read only the cursor section. No model configuration or credentials
     // need to be retained by a desktop controller or a resident service.
     pub fn read(home: &std::path::Path) -> Result<Self> {
-        #[derive(Deserialize)]
+        #[derive(Default, Deserialize)]
         struct Profile {
             #[serde(default)]
             cursor: Cursor,
         }
-        match std::fs::read(home.join("config.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice::<Profile>(&bytes)
-                .context("invalid user configuration")?
-                .cursor),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(crate::jsonc::read::<Profile>(home, "config")?.cursor)
     }
 
     pub fn visible(&self, disable: bool) -> Result<bool> {

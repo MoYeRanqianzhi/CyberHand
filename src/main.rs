@@ -15,6 +15,8 @@ use std::env;
 #[derive(Parser)]
 #[command(version, about)]
 enum Cli {
+    /// List configured models, input/output capabilities and effort levels offline.
+    Models,
     /// Delegate a desktop task to the configured model.
     #[command(after_help = r#"Examples
   cyberhand exec "Find the delivery date in the current document"
@@ -116,6 +118,11 @@ fn deliver(
 async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     let home = config::home()?;
     match cli {
+        Cli::Models => {
+            let catalog = cyberhand_config::Config::read(&home)?;
+            *out = json!({"default": catalog.exec.model, "models": catalog.models});
+            Ok(())
+        }
         Cli::Use {
             options,
             once,

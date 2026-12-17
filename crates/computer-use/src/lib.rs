@@ -15,7 +15,7 @@
 //! ```
 pub mod access;
 mod command;
-pub mod config;
+pub use cyberhand_config::desktop as config;
 pub mod cursor;
 pub mod desktop;
 pub mod ipc;

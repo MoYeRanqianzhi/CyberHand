@@ -1,0 +1,201 @@
+//! Read user-owned settings independently of desktop backends and network
+//! clients. Listing a model never resolves its credentials or contacts it.
+pub mod desktop;
+mod jsonc;
+mod models;
+
+use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
+pub use desktop::{Cursor, Detail, Input, home};
+pub use models::{Api, Cost, Modality, Model};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, env, path::Path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Vision {
+    #[default]
+    Continuous,
+    Single,
+    OnDemand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Skydive,
+    LiveJpeg,
+    Jpeg,
+    Single,
+    OnDemand,
+    Accessibility,
+}
+
+impl Route {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Skydive => "skydive",
+            Self::Jpeg | Self::LiveJpeg => "jpeg",
+            Self::Single => "single",
+            Self::OnDemand => "on-demand",
+            Self::Accessibility => "accessibility",
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Exec {
+    pub model: String,
+    pub effort: Option<String>,
+    pub vision: Vision,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    exec: Exec,
+    cursor: Cursor,
+    // Initial profiles supplied complete endpoints directly in config.json.
+    // Keep them addressable by their original unqualified name.
+    default: String,
+    models: BTreeMap<String, serde_json::Value>,
+}
+
+pub struct Config {
+    pub exec: Exec,
+    pub cursor: Cursor,
+    pub models: BTreeMap<String, Model>,
+}
+
+impl Config {
+    pub fn read(home: &Path) -> Result<Self> {
+        let Settings {
+            mut exec,
+            cursor,
+            default,
+            models,
+        } = jsonc::read(home, "config")?;
+        if !default.is_empty() {
+            ensure!(exec.model.is_empty(), "choose either exec.model or default");
+            exec.model = default;
+        }
+        Ok(Self {
+            exec,
+            cursor,
+            models: models::catalog(home, models)?,
+        })
+    }
+
+    /// Resolve the profile, then validate the requested effort against this
+    /// model. A spelling error must not silently select a more expensive level.
+    pub fn select<'a>(
+        &'a self,
+        profile: Option<&str>,
+        effort: Option<&'a str>,
+    ) -> Result<(&'a Model, Option<&'a str>)> {
+        let name = profile.unwrap_or(&self.exec.model);
+        ensure!(
+            !name.is_empty(),
+            "choose a model with --model or exec.model (see cyberhand models)"
+        );
+        let model = self
+            .models
+            .get(name)
+            .with_context(|| format!("unknown model {name} (see cyberhand models)"))?;
+        let selected = effort
+            .or(self.exec.effort.as_deref())
+            .or(model.default_effort.as_deref());
+        if let Some(level) = selected {
+            ensure!(
+                model.efforts.iter().any(|s| s == level),
+                "unsupported effort for {name} (available: {})",
+                if model.efforts.is_empty() {
+                    "none".into()
+                } else {
+                    model.efforts.join(", ")
+                }
+            );
+        }
+        Ok((model, selected))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credential {
+    api_key: String,
+}
+
+impl Model {
+    /// Read only on dispatch. A configured environment variable wins over
+    /// the provider entry in auth.json. Neither file accepts shell commands.
+    pub fn key(&self, home: &Path) -> Result<Option<String>> {
+        if let Some(name) = &self.api_key_env {
+            ensure!(
+                !name.is_empty() && !name.contains(['=', '\0']),
+                "invalid API key environment variable"
+            );
+            if let Some(key) = env::var_os(name) {
+                let key = key
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("API key is not UTF-8"))?;
+                ensure!(
+                    !key.trim().is_empty(),
+                    "configured API key environment variable is empty"
+                );
+                return Ok(Some(key));
+            }
+        }
+        let mut auth: BTreeMap<String, Credential> = jsonc::read(home, "auth")?;
+        if let Some(entry) = auth.remove(&self.provider) {
+            ensure!(
+                !entry.api_key.trim().is_empty(),
+                "empty provider key in auth.json"
+            );
+            return Ok(Some(entry.api_key));
+        }
+        ensure!(
+            self.api_key_env.is_none(),
+            "missing API key for {} (set {} or use auth.json)",
+            self.provider,
+            self.api_key_env.as_deref().unwrap_or_default()
+        );
+        Ok(None)
+    }
+
+    /// Check the actual wire modality before the task acquires a desktop
+    /// lease. An image generator and an image reader can share a catalog.
+    pub fn route(&self, input: Input, vision: Option<Vision>) -> Result<Route> {
+        use Modality::*;
+        ensure!(
+            self.input.contains(&Text) && self.output.contains(&Text),
+            "exec requires both text input and text output"
+        );
+        let route = match (input, vision.unwrap_or_default()) {
+            (Input::Accessibility, _) => {
+                ensure!(
+                    vision.is_none(),
+                    "--vision is only available for coordinate input"
+                );
+                Route::Accessibility
+            }
+            (_, Vision::Continuous) if self.supports_skydive => Route::Skydive,
+            (_, Vision::Continuous) if !self.jpeg_stream_url.is_empty() => Route::LiveJpeg,
+            (_, Vision::Continuous) => Route::Jpeg,
+            (_, Vision::Single) => Route::Single,
+            (_, Vision::OnDemand) => Route::OnDemand,
+        };
+        if route == Route::Skydive {
+            ensure!(self.input.contains(&Video), "Skydive requires video input");
+        } else if route != Route::Accessibility {
+            ensure!(
+                self.input.contains(&Image),
+                "coordinate exec requires image input"
+            );
+        }
+        if !matches!(route, Route::Skydive | Route::LiveJpeg) {
+            ensure!(self.tools, "HTTP exec requires a model with tool calling");
+        }
+        Ok(route)
+    }
+}
