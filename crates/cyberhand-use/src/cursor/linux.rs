@@ -23,6 +23,9 @@ pub struct Window {
     outputs: Vec<Display>,
     edge: Point,
     pub scale: f32,
+    // The negotiated version belongs to this X connection, not to a task.
+    // Semantic-only overlays never need to touch the XFixes extension.
+    xfixes_ready: bool,
     replaced: bool,
 }
 
@@ -42,7 +45,7 @@ impl Window {
         ];
         let outputs = monitors(&conn, root, size, true)?;
         let (id, gc) = (conn.generate_id()?, conn.generate_id()?);
-        conn.create_window(
+        let window = conn.create_window(
             depth,
             id,
             root,
@@ -54,13 +57,17 @@ impl Window {
             WindowClass::INPUT_OUTPUT,
             screen.root_visual,
             &CreateWindowAux::new().override_redirect(1),
-        )?
-        .check()?;
+        )?;
         // A zero input region is independent of the visible bounding shape.
         // Neither a user's click nor the agent's can hit the cursor itself.
-        conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[])?
-            .check()?;
-        conn.create_gc(gc, id, &CreateGCAux::new())?.check()?;
+        let input =
+            conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[])?;
+        let graphics = conn.create_gc(gc, id, &CreateGCAux::new())?;
+        // X11 executes these in order. Check all three before the first
+        // map, but issue a single synchronization for the pending batch.
+        window.check()?;
+        input.check()?;
+        graphics.check()?;
         Ok(Self {
             conn,
             root,
@@ -71,6 +78,7 @@ impl Window {
             outputs,
             edge: size,
             scale: 1.,
+            xfixes_ready: false,
             replaced: false,
         })
     }
@@ -137,9 +145,8 @@ impl Window {
         let bitmap = c.generate_id()?;
         // A backing pixmap lets X11 repaint exposed areas on a non-composited
         // desktop or Xvfb. Run-length shapes preserve the transparent gaps.
-        c.create_pixmap(self.depth, bitmap, self.id, w, h)?
-            .check()?;
-        c.put_image(
+        let create = c.create_pixmap(self.depth, bitmap, self.id, w, h)?;
+        let upload = c.put_image(
             ImageFormat::Z_PIXMAP,
             bitmap,
             self.gc,
@@ -150,14 +157,12 @@ impl Window {
             0,
             self.depth,
             &bgra(pix),
-        )?
-        .check()?;
-        c.change_window_attributes(
+        )?;
+        let attach = c.change_window_attributes(
             self.id,
             &ChangeWindowAttributesAux::new().background_pixmap(bitmap),
-        )?
-        .check()?;
-        c.free_pixmap(bitmap)?.check()?;
+        )?;
+        let free = c.free_pixmap(bitmap)?;
         let mut spans = Vec::new();
         for (y, row) in pix.pixels().chunks_exact(w as usize).enumerate() {
             let mut start = None;
@@ -174,7 +179,7 @@ impl Window {
                 }
             }
         }
-        c.configure_window(
+        let position = c.configure_window(
             self.id,
             &ConfigureWindowAux::new()
                 .x(at[0])
@@ -182,9 +187,8 @@ impl Window {
                 .width(w as u32)
                 .height(h as u32)
                 .stack_mode(StackMode::ABOVE),
-        )?
-        .check()?;
-        c.shape_rectangles(
+        )?;
+        let shape = c.shape_rectangles(
             SO::SET,
             SK::BOUNDING,
             ClipOrdering::UNSORTED,
@@ -192,31 +196,42 @@ impl Window {
             0,
             0,
             &spans,
-        )?
-        .check()?;
-        c.clear_area(false, self.id, 0, 0, w, h)?.check()?;
+        )?;
+        let paint = c.clear_area(false, self.id, 0, 0, w, h)?;
+        // Even the release of the backing pixmap is queued before waiting.
+        // A protocol error still aborts presentation of the new surface.
+        for request in [create, upload, attach, free, position, shape, paint] {
+            request.check()?;
+        }
         self.reveal(follow)
     }
     fn reveal(&mut self, follow: bool) -> Result<()> {
         let c = &self.conn;
-        c.map_window(self.id)?.check()?;
-        if follow && !self.replaced {
+        if follow && !self.xfixes_ready {
             let version = c.xfixes_query_version(4, 0)?.reply()?;
             ensure!(
                 version.major_version >= 4,
                 "coordinate cursor requires XFixes 4"
             );
+            self.xfixes_ready = true;
+        }
+        let mapped = c.map_window(self.id)?;
+        if follow && !self.replaced {
+            // If mapping fails after the hide succeeds, Drop still knows
+            // to restore the real cursor before closing this connection.
             c.xfixes_hide_cursor(self.root)?.check()?;
             self.replaced = true;
         }
+        mapped.check()?;
         Ok(())
     }
     pub fn park(&mut self) -> Result<()> {
-        self.hide(false)?;
+        let unmap = self.conn.unmap_window(self.id)?;
         if self.replaced {
             self.conn.xfixes_show_cursor(self.root)?.check()?;
             self.replaced = false;
         }
+        unmap.check()?;
         Ok(())
     }
 }
