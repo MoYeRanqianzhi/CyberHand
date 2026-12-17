@@ -3,11 +3,30 @@
 use crate::{
     access,
     cursor::Overlay,
-    desktop::{self, Action, Desktop},
+    desktop::{Action, Desktop},
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, MutexGuard};
+
+// The native read can outlive a cancelled future. Restore visibility on
+// cancellation as well as on success or error, before unlocking the UI.
+struct HiddenCursor<'a>(Option<MutexGuard<'a, Overlay>>);
+
+impl HiddenCursor<'_> {
+    fn restore(&mut self) -> Result<()> {
+        if let Some(mut ui) = self.0.take() {
+            ui.send(false)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HiddenCursor<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
 
 pub enum Backend {
     Coordinate(Box<Desktop>),
@@ -32,28 +51,15 @@ impl Operator {
         }
     }
     pub async fn capture(&self) -> Result<Vec<u8>> {
-        // Dropping an IPC request cannot interrupt a running JPEG encoder.
-        // Reserve space before obtaining pixels so abandoned clients cannot
-        // build an unbounded queue of raw, full-resolution desktop images.
-        static SLOTS: Semaphore = Semaphore::const_new(2);
-        let permit = SLOTS.acquire().await?;
         let d = self.desktop()?;
-        let size = d.size();
         // On a cold capture the UI thread may be loading its fonts for the
         // first time. Overlap that work with encoding the already-read pixels.
-        let encode = {
-            let mut ui = self.ui.lock().await;
-            ui.send(true)?;
-            let frame = d.pixels().map(|data| {
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    desktop::jpeg(&data, size)
-                })
-            });
-            ui.send(false)?;
-            frame?
-        };
-        encode.await?
+        let mut ui = self.ui.lock().await;
+        ui.send(true)?;
+        let mut hidden = HiddenCursor(Some(ui));
+        let encode = d.capture_jpeg().await;
+        hidden.restore()?;
+        encode?.await?
     }
     pub async fn act(&self, value: Value) -> Result<(String, Value)> {
         let action = match self.backend {
