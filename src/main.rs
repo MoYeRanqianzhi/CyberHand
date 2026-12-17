@@ -1,4 +1,5 @@
-//! stdout contains one JSON result. CLI diagnostics never enter the event log.
+//! Write one JSON result per desktop request, including each request on
+//! a persistent connection. CLI diagnostics never enter the event log.
 use anyhow::{Context, Result};
 use clap::Parser;
 use cyberhand::{

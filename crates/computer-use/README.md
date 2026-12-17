@@ -59,11 +59,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
+通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。`Response::into_result()` 只把 `status: error` 转成 `Err`，用户停止仍会返回 `Ok`。收到响应后先检查 `response.user_stopped()`，为真时丢弃剩余动作，等用户明确允许后再继续。
 
-`Computer::execute` 对每个操作单独读取 `config.json` 中的 `stop`。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
+`Computer::execute` 每次创建或恢复任务时从 `config.json` 读取 `stop`，只在 `Action::Coordinate` 和 `Action::Accessibility` 期间监听快捷键。单独截图、枚举显示器或窗口、查询指针、读取整棵控件树时不监听。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
 
-用户按快捷键停止时，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。自建多步循环时，用 `Operator::monitor(&stop)` 与整个循环竞争，命中后取消循环并用 `let session = task.interrupt(&mut info);` 释放桌面。光标清理或日志写入失败会单独记入 `info["cleanup_errors"]`。若其中含有 `session` 错误，应停止向该日志追加内容，避免在不完整的记录后写入收尾说明。
+用户停止时，`info["status"]` 为 `handoff`，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。已经送出的动作可能稍后才生效。检查 `info["cleanup_errors"]` 中的 `release_key`、`release_button`、`restore_layout`、`hide_cursor`、`close_cursor` 和 `session`，各项只在对应清理失败时出现。若含有 `session` 错误，应停止向该日志追加内容。
+
+自建多步循环时，用 `let result = task.operator.run_until_stopped(&stop, work).await;` 监听整个循环。移除监听器后还会检查一次停止信号，覆盖动作和停止同时完成的情况。用户停止时，返回的错误可用 `error.is::<desktop::Takeover>()` 识别。监听器初始化失败和普通操作错误应按错误处理。
+
+若 `work` 的输出是 `anyhow::Result<()>`，调用 `task.finish(result, &mut info).await?`。若输出带有返回值，先保存需要的值，再传入 `result.map(|_| ())`。`finish` 将用户停止写入 `info` 并返回 `Ok(())`，因此还要检查 `info["reason"]`。若停止后需要保留会话写收尾说明，可在识别出 `desktop::Takeover` 后改用 `let session = task.interrupt(&mut info);` 释放桌面并保留会话。
+
+阻塞工作线程可以持有 `task.operator.stop_token()`，在执行写入等操作前调用 `check()`。已经进入系统或应用的调用可能无法撤回。
 
 ### 连续拖动和绘画
 
@@ -170,6 +176,7 @@ use cyberhand_computer_use::{Action, Options, Request, config, ipc::Client};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = Client::connect(&config::home()?).await?
         .ok_or("CyberHand service is not running")?;
+    client.check_compatibility()?;
     if !client.can_execute() {
         return Err("CyberHand service is at capacity".into());
     }
@@ -180,9 +187,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、协议不兼容或传输中断会返回错误。取消已发出的请求会关闭这条连接，服务检测到断连后会中断后续操作并释放输入锁。已经送出的动作无法撤销。若响应丢失，应先检查桌面状态。
+`Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、消息格式不兼容或传输中断会返回错误。若后台可以握手但停止协议不兼容，`client.check_compatibility()` 会返回重启提示，`can_execute()` 为 `false`。仍可查询 PID 或调用 `client.stop()`。使用 CLI 管理服务时，先确认没有其他任务在运行，再依次执行 `cyberhand use daemon stop` 和 `cyberhand use daemon start`。
 
-收到响应后先检查 `response.user_stopped()`。它为真时，`Client::can_execute()` 已转为 `false`，服务仅结束这条连接。宿主应丢弃尚未执行的动作，等用户允许后再连接。直接在进程内使用 `Computer::execute` 时也应检查此标志并停止自己的操作循环。
+取消已发出的请求会关闭这条连接，服务检测到断连后会中断后续操作并释放输入锁。已经送出的动作无法撤销。若响应丢失，应先检查桌面状态。
+
+当 `response.user_stopped()` 为真时，`Client::can_execute()` 已转为 `false`，服务仅结束这条连接。宿主应丢弃尚未执行的动作，等用户允许后再连接。
 
 ## 任务、光标与信任边界
 

@@ -42,8 +42,8 @@ impl Default for Stop {
 }
 
 impl Stop {
-    /// Resolve key names against the active keyboard only when arming a
-    /// desktop task. An offline profile reader cannot know its layout.
+    /// Check sequence length, timing and single-key syntax offline. Key
+    /// names are resolved against the active layout when listening starts.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=32).contains(&self.keys.len()),
@@ -60,8 +60,9 @@ impl Stop {
     }
 }
 
-/// The resident service reloads both policies in one read per request.
-/// Model sections are skipped without opening the catalog or credentials.
+/// Starting or resuming a desktop task reads both policies together.
+/// Pointer and display queries skip this read. Model sections are skipped
+/// without opening the catalog or credentials.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {

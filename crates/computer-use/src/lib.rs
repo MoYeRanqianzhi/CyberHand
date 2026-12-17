@@ -357,6 +357,9 @@ impl Task<'_> {
         self.session
     }
 
+    /// Finish the task and release its desktop resources. A [desktop::Takeover]
+    /// becomes a `user_stop` handoff in `info` and returns `Ok(())`. Check the
+    /// reason before scheduling more work. Other failures return `Err`.
     pub async fn finish(mut self, result: Result<()>, info: &mut Value) -> Result<()> {
         if result.as_ref().err().is_some_and(|e| e.is::<Takeover>()) {
             drop(self.interrupt(info));

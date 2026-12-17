@@ -57,6 +57,8 @@ impl Operator {
     /// Guard one operation or an entire model loop. A stop received during
     /// a synchronous native call takes priority even if the work finishes
     /// in the same poll. Both futures drop before the final token check.
+    /// A stop returns an error of type [crate::desktop::Takeover]. Otherwise
+    /// listener setup errors and the result of the work pass through unchanged.
     pub async fn run_until_stopped<T>(
         &self,
         stop: &crate::config::Stop,
@@ -69,6 +71,8 @@ impl Operator {
 
     /// Low-level task-scoped listener. Prefer [Self::run_until_stopped]
     /// when an operation can complete synchronously with a stop.
+    /// A matched sequence returns [crate::desktop::Takeover] as an error.
+    /// Other errors indicate a problem setting up or running the listener.
     pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
         let client = match &self.backend {
             Backend::Coordinate(device) => return device.monitor(stop).await,
