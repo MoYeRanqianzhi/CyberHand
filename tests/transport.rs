@@ -623,11 +623,8 @@ fn xvfb_stop() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn xvfb_escape(count: usize) -> Result<()> {
-    use x11rb::{
-        connection::Connection,
-        protocol::{xproto::*, xtest::ConnectionExt as _},
-    };
+fn xvfb_key(symbol: u32) -> Result<(x11rb::rust_connection::RustConnection, u32, u8)> {
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt as _};
     require_xvfb()?;
     let (conn, index) = x11rb::connect(None)?;
     let setup = conn.setup();
@@ -635,16 +632,113 @@ fn xvfb_escape(count: usize) -> Result<()> {
     let map = conn
         .get_keyboard_mapping(start, setup.max_keycode - start + 1)?
         .reply()?;
-    let esc = map
+    let code = map
         .keysyms
         .chunks(usize::from(map.keysyms_per_keycode))
-        .position(|row| row[0] == 0xff1b)
-        .context("no Escape key")? as u8
+        .position(|row| row[0] == symbol)
+        .context("missing Xvfb test key")? as u8
         + start;
+    let root = setup.roots[index].root;
+    Ok((conn, root, code))
+}
+
+#[cfg(target_os = "linux")]
+fn xvfb_escape(count: usize) -> Result<()> {
+    use x11rb::protocol::{xproto::*, xtest::ConnectionExt as _};
+    let (conn, root, esc) = xvfb_key(0xff1b)?;
     for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT].repeat(count) {
-        conn.xtest_fake_input(kind, esc, 0, setup.roots[index].root, 0, 0, 0)?
+        conn.xtest_fake_input(kind, esc, 0, root, 0, 0, 0)?
             .check()?;
     }
+    Ok(())
+}
+
+// Observe the actual hold before injecting anything. A timer started when
+// spawning the CLI cannot establish whether its listener was armed yet.
+#[cfg(target_os = "linux")]
+fn xvfb_f8() -> Result<impl Fn() -> Result<bool>> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, _, key) = xvfb_key(0xffc5)?;
+    Ok(move || {
+        let keys = conn.query_keymap()?.reply()?.keys;
+        Ok(keys[usize::from(key / 8)] & (1 << (key % 8)) != 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn stopped_cli_discards_prefetched_lines_and_keeps_the_service_available() -> Result<()> {
+    use cyberhand_computer_use::{
+        Action, Options, Request,
+        ipc::{Client, Server},
+    };
+    use std::process::Stdio;
+    use tokio::time::sleep;
+
+    let _lease = DESKTOP.lock().await;
+    let held = xvfb_f8()?;
+    ensure!(!held()?, "F8 already held");
+    let home = tempfile::tempdir()?;
+    let server = Server::bind(home.path())?;
+    let run = async {
+        let exe = env::var_os("CYBERHAND_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
+        let mut cli = Command::new(exe)
+            .env_remove("CYBERHAND_SESSION")
+            .env("PATH", "")
+            .env("CYBERHAND_HOME", home.path())
+            .args(["use", "connect"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = cli.stdin.take().unwrap();
+        let forbidden = home.path().join("queued.jpg");
+        let lines = format!(
+            "{}\n{}\n",
+            json!(["--no-cursor", "press", "f8", "--duration-ms", "10000"]),
+            json!(["--no-cursor", "screenshot", "--output", forbidden])
+        );
+        input.write_all(lines.as_bytes()).await?;
+        while !held()? {
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Two slow presses must leave the real hold active. The next
+        // quick press pairs with the second one, even with stdin open.
+        xvfb_escape(1)?;
+        sleep(Duration::from_millis(550)).await;
+        xvfb_escape(1)?;
+        sleep(Duration::from_millis(75)).await;
+        ensure!(held()?, "slow Escape presses cancelled the hold");
+        xvfb_escape(1)?;
+        let output = cli.wait_with_output().await?;
+        drop(input);
+        ensure!(
+            output.status.success() && !held()?,
+            "bridge did not release F8"
+        );
+        // Parsing one document rejects any second receipt as trailing data.
+        let result: Value = serde_json::from_slice(&output.stdout)?;
+        ensure!(
+            result["status"] == "handoff"
+                && result["reason"] == "user_stop"
+                && result["execution"] == "daemon"
+                && !forbidden.exists(),
+            "bad final receipt: {result}"
+        );
+
+        let mut next = Client::connect(home.path())
+            .await?
+            .context("service stopped")?;
+        let request = Request::new(Action::Pointer, Options::default())?;
+        ensure!(next.execute(request).await?.into_result()?.info["status"] == "ok");
+        next.stop().await
+    };
+    timeout(Duration::from_secs(6), async {
+        tokio::try_join!(server.serve(), run)
+    })
+    .await??;
     Ok(())
 }
 
@@ -720,6 +814,7 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
     };
     use cyberhand_computer_use::{Computer, Options};
     let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let addr = server.local_addr()?;
@@ -756,13 +851,70 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
             "unexpected stop receipt {out}"
         );
     }
-    // Run the library exactly as a host agent would, leaving the worker's
-    // pending HTTP request unanswered. A second worker request is a defect.
     let model = json!({"model":"test","base_url":format!("http://{addr}/v1")});
     fs::write(
         home.path().join("config.json"),
         json!({"default":"test","models":{"test":model}}).to_string(),
     )?;
+    // A standalone worker can report progress only after dropping its
+    // desktop lease, including any held input and the rest of the batch.
+    let held = xvfb_f8()?;
+    for illegal_tool in [false, true] {
+        ensure!(!held()?, "F8 already held");
+        let peer = async {
+            let (mut socket, body) = request(&server).await?;
+            ensure!(body["tools"][0]["function"]["name"] == "computer");
+            let arguments = json!({"actions":[
+                {"type":"press","key":"esc"}, {"type":"press","key":"esc"},
+                {"type":"hold","key":"f8","duration_ms":10000},
+                {"type":"wait","ms":10000}
+            ]});
+            let call = json!({"choices":[{"message":{"tool_calls":[{"id":"hold","type":"function",
+                "function":{"name":"computer","arguments":arguments.to_string()}}]}}]});
+            respond(&mut socket, call.clone()).await?;
+            while !held()? {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            xvfb_stop()?;
+            let (mut socket, report) = request(&server).await?;
+            ensure!(!held()?, "report began with F8 down");
+            let _released = cyberhand_computer_use::session::coordinate_lock()?;
+            ensure!(
+                report.get("tools").is_none()
+                    && !report.to_string().contains("data:image")
+                    && report["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("user stopped"),
+                "stop report retained desktop capabilities"
+            );
+            let reply = if illegal_tool {
+                call
+            } else {
+                json!({"choices":[{"message":{"content":"Stopped."}}]})
+            };
+            respond(&mut socket, reply).await
+        };
+        let (receipt, ()) = timeout(Duration::from_secs(6), async {
+            tokio::try_join!(execute(home.path(), &["--vision", "on-demand"]), peer)
+        })
+        .await??;
+        ensure!(
+            receipt["reason"] == "user_stop"
+                && receipt["status"] == "handoff"
+                && receipt["actions"] == 2
+                && !held()?,
+            "bad HTTP stop: {receipt}"
+        );
+        if illegal_tool {
+            ensure!(receipt["report_error"] == "unavailable" && receipt.get("report").is_none());
+        } else {
+            ensure!(receipt["report"] == "Stopped." && receipt.get("report_error").is_none());
+        }
+    }
+
+    // Run the library exactly as a host agent would, leaving the worker's
+    // pending HTTP request unanswered. A second worker request is a defect.
     let config = Config::read(home.path())?;
     let mut options = Options {
         no_cursor: true,
