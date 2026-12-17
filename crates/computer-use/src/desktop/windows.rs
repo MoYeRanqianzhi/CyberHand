@@ -1,4 +1,4 @@
-use super::{Button, Display, Point, Region, State, key_index};
+use super::{Button, Display, Point, Region, State, key_index, text_chars};
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
@@ -339,6 +339,48 @@ impl Native {
         }
         Ok(s)
     }
+    pub(super) fn pointer_window(&self) -> Result<(usize, u32)> {
+        let [x, y] = point()?;
+        // Track the source top level, not a child that may be replaced as
+        // part of the drag. HWND is opaque and can be recycled after exit.
+        let root = unsafe { GetAncestor(WindowFromPhysicalPoint(POINT { x, y }), GA_ROOT) };
+        let mut pid = 0;
+        ensure!(
+            !root.is_null() && unsafe { GetWindowThreadProcessId(root, &mut pid) } != 0,
+            "cannot identify the drag source window"
+        );
+        Ok((root as usize, pid))
+    }
+    pub(super) fn verify_window(&self, (root, owner): (usize, u32)) -> Result<()> {
+        let mut pid = 0;
+        ensure!(
+            unsafe { GetWindowThreadProcessId(root as HWND, &mut pid) } != 0 && pid == owner,
+            "drag source window closed"
+        );
+        Ok(())
+    }
+    pub(super) fn keyboard_target(&self) -> Result<(usize, u32, usize)> {
+        // Query the foreground input queue without attaching to it. Focus
+        // may change between two fields in the same top-level application.
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        ensure!(
+            unsafe { GetGUIThreadInfo(0, &mut gui) } != 0,
+            "cannot inspect keyboard focus"
+        );
+        let target = if gui.hwndFocus.is_null() {
+            gui.hwndActive
+        } else {
+            gui.hwndFocus
+        };
+        ensure!(!target.is_null(), "no keyboard target");
+        let tid = unsafe { GetWindowThreadProcessId(target, null_mut()) };
+        ensure!(tid != 0, "keyboard target closed");
+        Ok((target as usize, tid, unsafe { GetKeyboardLayout(tid) }
+            as usize))
+    }
     pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
         let mut capture = ScreenCapture::for_display(display)?;
         Ok(capture.frame()?.to_vec())
@@ -378,8 +420,8 @@ impl Native {
             mouse(MOUSEEVENTF_WHEEL, -120 * delta)
         }
     }
-    pub(super) fn resolve(&self, name: &str) -> Result<u8> {
-        Ok(virtual_key(name)?.try_into()?)
+    pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
+        super::resolve_keys(names, |name| Ok(virtual_key(name)?.try_into()?))
     }
     pub(super) fn key(&self, code: u8, down: bool) -> Result<()> {
         let k = u16::from(code);
@@ -389,11 +431,25 @@ impl Native {
         }
         send(&[key(k, 0, flags)])
     }
-    pub fn character(&self, ch: char) -> Result<()> {
+    pub(super) async fn type_text(&self, text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+        let target = self.keyboard_target()?;
+        for ch in text_chars(text) {
+            check()?;
+            ensure!(
+                self.keyboard_target()? == target,
+                "keyboard focus or layout changed during text"
+            );
+            self.character(ch)?;
+            // A cancellation boundary never splits a UTF-16 surrogate pair.
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+    fn character(&self, ch: char) -> Result<()> {
         // Keep surrogate pairs together and never borrow the clipboard.
         let mut units = [0; 2];
         let mut events = [INPUT::default(); 4];
-        let encoded = ch.encode_utf16(&mut units);
+        let encoded = (if ch == '\n' { '\r' } else { ch }).encode_utf16(&mut units);
         for (i, u) in encoded.iter().enumerate() {
             events[2 * i] = key(0, *u, KEYEVENTF_UNICODE);
             events[2 * i + 1] = key(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);

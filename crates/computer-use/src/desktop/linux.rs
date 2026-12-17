@@ -1,6 +1,7 @@
-use super::{Button, Display, Point, Region, State, key_index};
+use super::{Button, Display, Point, Region, State, key_index, text_chars};
 use anyhow::{Context, Result, ensure};
-use std::{collections::HashMap, thread::sleep, time::Duration};
+use std::{cell::RefCell, collections::HashMap, time::Duration};
+use tokio::time::sleep;
 use x11rb::{
     connection::{Connection, RequestConnection},
     cookie::Cookie,
@@ -8,6 +9,7 @@ use x11rb::{
         Event,
         randr::{self, ConnectionExt as _, NotifyMask},
         shm::ConnectionExt as _,
+        xkb,
         xproto::*,
         xtest::ConnectionExt as _,
     },
@@ -18,8 +20,16 @@ pub(crate) struct Native {
     conn: RustConnection,
     root: Window,
     monitors: Vec<Monitor>,
+    xkb: bool,
+    mapping: RefCell<Vec<u32>>,
+}
+
+// A layout belongs to a single keyboard operation. Switching the active
+// group does not generate a core MappingNotify, even on a warm connection.
+struct Layout {
+    group: u8,
     keys: HashMap<u32, (u8, bool)>,
-    spare: Option<u8>,
+    spare: Vec<u8>,
     columns: u8,
 }
 
@@ -170,23 +180,23 @@ impl Monitor {
         self.query(conn, root)?.matches(self)
     }
 
-    fn query<'a>(&self, conn: &'a RustConnection, root: Window) -> Result<Layout<'a>> {
+    fn query<'a>(&self, conn: &'a RustConnection, root: Window) -> Result<CaptureLayout<'a>> {
         Ok(if self.atom.is_some() {
-            Layout::Monitors(conn.randr_get_monitors(root, true)?)
+            CaptureLayout::Monitors(conn.randr_get_monitors(root, true)?)
         } else {
-            Layout::Root(conn.get_geometry(root)?)
+            CaptureLayout::Root(conn.get_geometry(root)?)
         })
     }
 }
 
 // Separate request submission from reply validation. X11 processes requests
 // on one connection in order even when all three share a socket flush.
-enum Layout<'a> {
+enum CaptureLayout<'a> {
     Monitors(Cookie<'a, RustConnection, randr::GetMonitorsReply>),
     Root(Cookie<'a, RustConnection, GetGeometryReply>),
 }
 
-impl Layout<'_> {
+impl CaptureLayout<'_> {
     fn matches(self, selected: &Monitor) -> Result<bool> {
         match self {
             Self::Monitors(query) => Ok(primary_first(query.reply()?.monitors)?
@@ -521,47 +531,186 @@ impl Native {
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("XTEST is required")?;
-        let setup = conn.setup();
-        let map = conn
-            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
-            .reply()?;
-        let columns = map.keysyms_per_keycode;
-        ensure!(columns > 0, "empty keyboard layout");
-        let mut keys = HashMap::new();
-        let mut spare = None;
-        for (i, row) in map.keysyms.chunks_exact(columns as usize).enumerate() {
-            let code = setup.min_keycode + i as u8;
-            if row.iter().all(|v| *v == 0) {
-                spare = Some(code)
-            }
-            // Prefer an unshifted key in group one when a symbol occurs twice.
-            for (level, sym) in row.iter().take(2).enumerate() {
-                if *sym != 0 && (level == 0 || !keys.contains_key(sym)) {
-                    keys.insert(*sym, (code, level == 1));
-                }
-            }
+        // XKB reports group switches that have no corresponding core map
+        // change. Older servers can continue using their one core layout.
+        let xkb = conn
+            .extension_information(xkb::X11_EXTENSION_NAME)?
+            .is_some()
+            && xkb::use_extension(&conn, 1, 0)?.reply()?.supported;
+        if xkb {
+            xkb::select_events(
+                &conn,
+                xkb::ID::USE_CORE_KBD.into(),
+                Default::default(),
+                xkb::EventType::MAP_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY,
+                xkb::MapPart::KEY_SYMS,
+                xkb::MapPart::KEY_SYMS,
+                &Default::default(),
+            )?
+            .check()?;
         }
         Ok(Self {
             root,
             conn,
             monitors,
-            keys,
-            spare,
-            columns,
+            xkb,
+            mapping: RefCell::default(),
         })
     }
 
     pub fn refresh(&mut self) -> Result<()> {
         refresh_monitors(&self.conn, self.root, &mut self.monitors)?;
-        // A changed keymap makes cached codes unsafe, especially the spare
-        // code used for Unicode text. Reopen before injecting any events.
+        // The next gesture resolves its keys from the live layout. Previous
+        // notifications need not invalidate an otherwise reusable socket.
+        while self.conn.poll_for_event()?.is_some() {}
+        Ok(())
+    }
+    pub(super) fn pointer_window(&self) -> Result<Window> {
+        let child = self.conn.query_pointer(self.root)?.reply()?.child;
+        Ok(if child == x11rb::NONE {
+            self.root
+        } else {
+            child
+        })
+    }
+    pub(super) fn verify_window(&self, source: Window) -> Result<()> {
+        let attrs = self
+            .conn
+            .get_window_attributes(source)?
+            .reply()
+            .context("drag source window closed")?;
+        ensure!(
+            attrs.map_state == MapState::VIEWABLE,
+            "drag source window hidden"
+        );
+        Ok(())
+    }
+
+    // XTEST can activate a virtual keyboard on the first keystroke. XKB
+    // sends NewKeyboardNotify even when every symbol is unchanged. Compare
+    // the server's actual map and allow only our own temporary row to differ.
+    fn check_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
+        let mut changed = own.is_some();
         while let Some(event) = self.conn.poll_for_event()? {
+            changed |= matches!(
+                event,
+                Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_)
+            ) || matches!(event, Event::MappingNotify(e) if e.request != Mapping::POINTER);
+        }
+        if !changed {
+            return Ok(());
+        }
+        let setup = self.conn.setup();
+        let map = self
+            .conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
+            .reply()?;
+        let mut expected = self.mapping.borrow_mut();
+        ensure!(
+            expected.len() == map.keysyms.len(),
+            "keyboard layout changed"
+        );
+        if let Some((code, sym)) = own {
+            let width = usize::from(map.keysyms_per_keycode);
+            let start = usize::from(code - setup.min_keycode) * width;
+            let row = &map.keysyms[start..start + width];
             ensure!(
-                !matches!(event, Event::MappingNotify(_)),
+                row.first() == Some(&sym) && row.iter().all(|s| *s == 0 || *s == sym),
                 "keyboard layout changed"
             );
+            expected[start..start + width].copy_from_slice(row);
         }
+        ensure!(*expected == map.keysyms, "keyboard layout changed");
         Ok(())
+    }
+    fn group(&self) -> Result<u8> {
+        if self.xkb {
+            Ok(xkb::get_state(&self.conn, xkb::ID::USE_CORE_KBD.into())?
+                .reply()?
+                .group
+                .into())
+        } else {
+            Ok(0)
+        }
+    }
+    pub(super) fn keyboard_target(&self) -> Result<(Window, u8)> {
+        let focus = self.conn.get_input_focus()?;
+        let group = self.group()?;
+        let focus = focus.reply()?.focus;
+        self.check_mapping(None)?;
+        ensure!(focus != x11rb::NONE, "no keyboard target");
+        // PointerRoot routes keyboard input to whichever window is under
+        // the pointer, so the pseudo-window alone cannot identify it.
+        let window = if focus == u32::from(InputFocus::POINTER_ROOT) {
+            self.pointer_window()?
+        } else {
+            focus
+        };
+        Ok((window, group))
+    }
+    fn layout(&self) -> Result<Layout> {
+        while self.conn.poll_for_event()?.is_some() {}
+        let setup = self.conn.setup();
+        let map = self
+            .conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?;
+        let group = self.group()?;
+        let map = map.reply()?;
+        let columns = map.keysyms_per_keycode;
+        ensure!(columns > 0, "empty keyboard layout");
+        let mut layout = Layout {
+            group,
+            keys: HashMap::new(),
+            spare: Vec::new(),
+            columns,
+        };
+        for (i, row) in map.keysyms.chunks_exact(columns as usize).enumerate() {
+            let code = setup.min_keycode + i as u8;
+            if row.iter().all(|v| *v == 0) {
+                layout.spare.push(code);
+            }
+            if group == 0 {
+                layout.insert(code, row);
+            }
+        }
+        if group != 0 {
+            // Core GetKeyboardMapping flattens alternate groups together
+            // with extra levels. XKB keeps the real width of each key.
+            let map = xkb::get_map(
+                &self.conn,
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::MapPart::KEY_SYMS,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?
+            .reply()?;
+            for (i, row) in map
+                .map
+                .syms_rtrn
+                .context("missing XKB symbols")?
+                .iter()
+                .enumerate()
+            {
+                layout.insert(map.first_key_sym + i as u8, group_symbols(row, group));
+            }
+        }
+        *self.mapping.borrow_mut() = map.keysyms;
+        self.check_mapping(None)?;
+        Ok(layout)
     }
     pub fn primary(&self) -> &Display {
         &self.monitors[0].display
@@ -583,7 +732,9 @@ impl Native {
         let p = p.reply()?;
         Ok(State {
             at: [p.root_x.into(), p.root_y.into()],
-            buttons: (u16::from(p.mask) >> 8) as u8,
+            // The core mask holds buttons 1..5 in bits 8..12. XKB places
+            // the active keyboard group immediately above them.
+            buttons: ((u16::from(p.mask) >> 8) & 0x1f) as u8,
             keys: keys.reply()?.keys,
         })
     }
@@ -651,7 +802,126 @@ impl Native {
             [0, 0],
         )
     }
-    pub(super) fn resolve(&self, s: &str) -> Result<u8> {
+    pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
+        let layout = self.layout()?;
+        super::resolve_keys(names, |name| layout.resolve(name))
+    }
+    fn stroke(&self, layout: &Layout, code: u8, shift: bool) -> Result<()> {
+        let modifier = shift.then(|| layout.resolve("shift")).transpose()?;
+        if let Some(k) = modifier {
+            self.key(k, true)?;
+        }
+        let sent = self.key(code, true).and_then(|()| self.key(code, false));
+        if let Some(k) = modifier {
+            self.key(k, false)?;
+        }
+        sent
+    }
+    pub(super) async fn type_text(&self, text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+        let layout = self.layout()?;
+        let target = self.keyboard_target()?;
+        ensure!(target.1 == layout.group, "keyboard layout changed");
+        let check = || -> Result<()> {
+            check()?;
+            ensure!(
+                self.keyboard_target()? == target,
+                "keyboard focus or layout changed during text"
+            );
+            Ok(())
+        };
+        let mut symbols = text_chars(text).map(keysym).peekable();
+        while let Some(&sym) = symbols.peek() {
+            check()?;
+            if let Some(&(code, shift)) = layout.keys.get(&sym) {
+                self.stroke(&layout, code, shift)?;
+                symbols.next();
+                tokio::task::yield_now().await;
+                continue;
+            }
+
+            // Allow clients to process one mapping update for a bounded
+            // run of text instead of sleeping twice for every Unicode scalar.
+            // Never borrow the clipboard or overwrite an assigned key.
+            let mut temporary = TemporaryKeys {
+                native: self,
+                rows: Vec::new(),
+            };
+            let mut free = layout.spare.iter().rev().take(8);
+            for sym in symbols.clone().take(64) {
+                if layout.keys.contains_key(&sym) || temporary.code(sym).is_some() {
+                    continue;
+                }
+                let Some(&code) = free.next() else { break };
+                check()?;
+                temporary.install(code, sym, layout.columns)?;
+            }
+            ensure!(!temporary.rows.is_empty(), "no empty X11 keycode for text");
+            sleep(Duration::from_millis(10)).await;
+            for _ in 0..64 {
+                let Some(&sym) = symbols.peek() else { break };
+                let Some((code, shift)) = layout
+                    .keys
+                    .get(&sym)
+                    .copied()
+                    .or_else(|| temporary.code(sym).map(|k| (k, false)))
+                else {
+                    break;
+                };
+                check()?;
+                self.stroke(&layout, code, shift)?;
+                symbols.next();
+                tokio::task::yield_now().await;
+            }
+            sleep(Duration::from_millis(15)).await;
+            temporary.restore()?;
+        }
+        Ok(())
+    }
+}
+
+fn keysym(ch: char) -> u32 {
+    match ch {
+        '\n' => 0xff0d,
+        '\t' => 0xff09,
+        _ if ch as u32 > 255 => 0x01000000 | ch as u32,
+        _ => ch as u32,
+    }
+}
+
+// A key with fewer groups than the desktop can wrap, clamp, or redirect an
+// out-of-range group. A modifier is often defined only in its first group.
+fn group_symbols(row: &xkb::KeySymMap, group: u8) -> &[u32] {
+    let count = row.group_info & 0x0f;
+    if count == 0 {
+        return &[];
+    }
+    let group = if group < count {
+        group
+    } else {
+        match row.group_info & 0xc0 {
+            0x40 => count - 1,
+            0x80 => {
+                let redirect = (row.group_info >> 4) & 3;
+                if redirect < count { redirect } else { 0 }
+            }
+            _ => group % count,
+        }
+    };
+    let width = row.width as usize;
+    let start = group as usize * width;
+    row.syms.get(start..start + width).unwrap_or_default()
+}
+
+impl Layout {
+    fn insert(&mut self, code: u8, row: &[u32]) {
+        for (level, sym) in row.iter().take(2).enumerate() {
+            // Prefer an unshifted key when the same symbol occurs twice.
+            if *sym != 0 && (level == 0 || !self.keys.contains_key(sym)) {
+                self.keys.insert(*sym, (code, level == 1));
+            }
+        }
+    }
+    fn resolve(&self, s: &str) -> Result<u8> {
         let sym = match s {
             "ctrl" | "control" => 0xffe3,
             "alt" => 0xffe9,
@@ -681,47 +951,71 @@ impl Native {
             .map(|(key, _)| *key)
             .context("unknown X11 key or missing shift modifier")
     }
-    fn stroke(&self, code: u8, shift: bool) -> Result<()> {
-        let modifier = if shift {
-            Some(self.resolve("shift")?)
-        } else {
-            None
-        };
-        if let Some(k) = modifier {
-            self.key(k, true)?;
-        }
-        let sent = self.key(code, true).and_then(|()| self.key(code, false));
-        if let Some(k) = modifier {
-            self.key(k, false)?;
-        }
-        sent
+}
+
+// X11 keyboard mappings are global. A dropped future must restore its rows
+// before another gesture can acquire the desktop. Only clear a row that is
+// still ours, preserving any replacement installed by a layout switch.
+struct TemporaryKeys<'a> {
+    native: &'a Native,
+    rows: Vec<(u8, u32)>,
+}
+impl TemporaryKeys<'_> {
+    fn code(&self, sym: u32) -> Option<u8> {
+        self.rows
+            .iter()
+            .find(|(_, s)| *s == sym)
+            .map(|(code, _)| *code)
     }
-    pub fn character(&self, ch: char) -> Result<()> {
-        let sym = match ch {
-            '\n' | '\r' => 0xff0d,
-            '\t' => 0xff09,
-            _ if ch as u32 > 255 => 0x01000000 | ch as u32,
-            _ => ch as u32,
-        };
-        if let Some(&(code, shift)) = self.keys.get(&sym) {
-            return self.stroke(code, shift);
+    fn install(&mut self, code: u8, sym: u32, columns: u8) -> Result<()> {
+        let current = self.native.conn.get_keyboard_mapping(code, 1)?.reply()?;
+        ensure!(
+            current.keysyms.iter().all(|s| *s == 0),
+            "keyboard layout changed"
+        );
+        // An absent second level lets XKB synthesize an uppercase partner
+        // (é -> É). Set both levels to the same symbol so the live row can
+        // be recognized unambiguously when restoring the layout.
+        let mut row = vec![0; columns as usize];
+        row[..usize::from(columns.min(2))].fill(sym);
+        let change = self
+            .native
+            .conn
+            .change_keyboard_mapping(1, code, columns, &row)?;
+        change.check()?;
+        self.rows.push((code, sym));
+        self.native.check_mapping(Some((code, sym)))
+    }
+    fn clear(&self, code: u8, sym: u32) -> Result<()> {
+        let mut row = self.native.conn.get_keyboard_mapping(code, 1)?.reply()?;
+        ensure!(
+            row.keysyms.first() == Some(&sym) && row.keysyms.iter().all(|s| *s == sym || *s == 0),
+            "keyboard layout changed"
+        );
+        row.keysyms.fill(0);
+        let change = self.native.conn.change_keyboard_mapping(
+            1,
+            code,
+            row.keysyms_per_keycode,
+            &row.keysyms,
+        )?;
+        change.check()?;
+        self.native.check_mapping(Some((code, 0)))
+    }
+    fn restore(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        while let Some((code, sym)) = self.rows.pop() {
+            let cleared = self.clear(code, sym);
+            if result.is_ok() {
+                result = cleared;
+            }
         }
-        // An unused keyboard row supports non-Latin characters without
-        // touching CLIPBOARD. Restore the row even if injection fails.
-        let spare = self.spare.context("no empty X11 keycode for text")?;
-        let mut row = vec![0; self.columns as usize];
-        row[0] = sym;
-        self.conn
-            .change_keyboard_mapping(1, spare, self.columns, &row)?
-            .check()?;
-        sleep(Duration::from_millis(10));
-        let result = self.stroke(spare, false);
-        sleep(Duration::from_millis(15));
-        row[0] = 0;
-        self.conn
-            .change_keyboard_mapping(1, spare, self.columns, &row)?
-            .check()?;
         result
+    }
+}
+impl Drop for TemporaryKeys<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
     }
 }
 
@@ -750,6 +1044,26 @@ mod tests {
         packet[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert!(image_packet(&packet, [5, 3]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn active_group_wraps_clamps_or_redirects_per_key() {
+        let mut row = xkb::KeySymMap {
+            width: 2,
+            group_info: 2,
+            syms: vec![1, 2, 3, 4],
+            ..Default::default()
+        };
+        assert_eq!(group_symbols(&row, 1), &[3, 4]);
+        assert_eq!(group_symbols(&row, 2), &[1, 2]);
+        row.group_info = 0x42;
+        assert_eq!(group_symbols(&row, 2), &[3, 4]);
+        row.group_info = 0x92;
+        assert_eq!(group_symbols(&row, 2), &[3, 4]);
+        row.group_info = 0xb2;
+        assert_eq!(group_symbols(&row, 3), &[1, 2]);
+        row.group_info = 0;
+        assert!(group_symbols(&row, 0).is_empty());
     }
 
     #[test]

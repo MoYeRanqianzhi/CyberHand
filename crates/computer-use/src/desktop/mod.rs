@@ -586,8 +586,10 @@ impl Desktop {
     ) -> Result<()> {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
+        let source = self.native.pointer_window()?;
         let hold = self.down(button)?;
         let start = Instant::now();
+        let mut next_window_check = 100;
         let mut previous = points[0];
         for (point, offset) in stroke_path(points, duration_ms) {
             let deadline = start + Duration::from_millis(offset);
@@ -609,6 +611,12 @@ impl Desktop {
             // A monitor can move or disappear while a long stroke is asleep.
             // Check its original identity and geometry before the next move.
             self.native.verify(output)?;
+            // Dragging into another window is intentional. Only the
+            // disappearance of the original source invalidates the gesture.
+            if offset >= next_window_check {
+                self.native.verify_window(source)?;
+                next_window_check = offset + 100;
+            }
             if point == previous {
                 self.check()?;
             } else {
@@ -669,21 +677,26 @@ impl Desktop {
         } else {
             a.validate_with(|at| self.native.contains(at))?;
         }
+        if let Action::Text { text } = a {
+            return self.native.type_text(text, || self.check()).await;
+        }
         // Resolve the complete chord before moving, so even an unavailable
         // last modifier leaves both the pointer and keyboard untouched.
         let keys = match a {
-            Action::Press { key } | Action::Hold { key, .. } => {
-                resolve_keys(key.to_ascii_lowercase().split('+').map(str::trim), |s| {
-                    self.native.resolve(s)
-                })?
-            }
-            _ => resolve_keys(modifiers.iter().map(|m| m.name()), |s| {
-                self.native.resolve(s)
-            })?,
+            Action::Press { key } | Action::Hold { key, .. } => self
+                .native
+                .resolve_keys(key.to_ascii_lowercase().split('+').map(str::trim))?,
+            _ if modifiers.is_empty() => Vec::new(),
+            _ => self
+                .native
+                .resolve_keys(modifiers.iter().map(|m| m.name()))?,
         };
         if let Some(p) = a.at() {
             self.move_to(p)?
         }
+        let target = matches!(a, Action::Hold { .. })
+            .then(|| self.native.keyboard_target())
+            .transpose()?;
         // The button guard inside stroke drops first. A cancelling client
         // must never leave Ctrl held or release it before the drag finishes.
         let mut held = HeldKeys::press(keys, |key, down| {
@@ -697,22 +710,23 @@ impl Desktop {
             Ok(())
         })?;
         match a {
-            Action::Modified { .. } => unreachable!("gesture already unwrapped"),
+            Action::Modified { .. } | Action::Text { .. } => unreachable!("handled above"),
             Action::Move { .. } => (),
             Action::Wait { ms: 0 } => (),
             Action::Wait { ms } => sleep(Duration::from_millis(*ms)).await,
             Action::Press { .. } => (),
             Action::Hold { duration_ms, .. } => {
-                sleep(Duration::from_millis(*duration_ms)).await;
-                self.check()?;
-            }
-            Action::Text { text } => {
-                for ch in text.chars() {
+                let end = Instant::now() + Duration::from_millis(*duration_ms);
+                loop {
+                    sleep_until(end.min(Instant::now() + Duration::from_millis(50))).await;
                     self.check()?;
-                    self.native.character(ch)?;
-                    // A character includes its key releases and any temporary
-                    // keymap restoration. Only then may IPC cancellation run.
-                    tokio::task::yield_now().await;
+                    ensure!(
+                        Some(self.native.keyboard_target()?) == target,
+                        "keyboard focus or layout changed during hold"
+                    );
+                    if Instant::now() >= end {
+                        break;
+                    }
                 }
             }
             Action::Scroll { dx, dy, .. } => {
@@ -826,6 +840,21 @@ impl JpegEncoder {
         // compressed bytes move to the embedding application's allocator.
         Ok(self.output.to_vec())
     }
+}
+
+// CRLF denotes one physical line break. Avoid copying an entire input just
+// to normalize line endings, and keep lone CR and LF usable as Enter.
+fn text_chars(text: &str) -> impl Iterator<Item = char> + Clone + '_ {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let ch = chars.next()?;
+        Some(if ch == '\r' {
+            chars.next_if_eq(&'\n');
+            '\n'
+        } else {
+            ch
+        })
+    })
 }
 
 fn resolve_keys<'a>(
@@ -1121,6 +1150,14 @@ mod tests {
             serde_json::from_str::<Action>(r#"{"type":"click","at":[0,1],"ref":"e1"}"#).is_err()
         )
     }
+    #[test]
+    fn normalize_each_line_ending_once() {
+        assert_eq!(
+            text_chars("A\r\n\nB\r中\nC").collect::<String>(),
+            "A\n\nB\n中\nC"
+        );
+    }
+
     #[test]
     fn modified_gestures_keep_validation_and_redaction() {
         use Modifier::{Ctrl, Shift};
