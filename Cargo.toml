@@ -42,6 +42,12 @@ tempfile = "3"
 [profile.dev]
 debug = 0
 
+# Rust links the non-debug static CRT even for development builds. A CMake
+# Debug build of libjpeg-turbo selects /MTd on MSVC, mixing two runtimes.
+# Keep the codec in Release while the Rust application remains debuggable.
+[profile.dev.package.turbojpeg-sys]
+opt-level = 3
+
 [profile.release]
 # Optimize across crate boundaries while keeping the shipped CPU baseline.
 # Unwinding lets input and cursor guards clean up after a thread panic.
