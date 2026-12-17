@@ -2,7 +2,7 @@
 //! desktop service lives in `cyberhand-computer-use` and never parses shell text.
 use crate::{Cli, deliver};
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use cyberhand_computer_use::{
     Action, Options, Request, config,
     ipc::{Client, MAX_REQUEST, Server},
@@ -231,14 +231,15 @@ fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
     Ok(rx)
 }
 
-fn parse_line(line: &[u8]) -> Result<(Request, Option<Screenshot>)> {
+fn parse_line(parser: &mut clap::Command, line: &[u8]) -> Result<(Request, Option<Screenshot>)> {
     ensure!(line.len() <= MAX_REQUEST, "input line too long");
     // An array is argv after "use". There is no interpolation, batching,
     // service management or access to model commands on this channel.
     let args: Vec<String> =
         serde_json::from_slice(line).context("expected a JSON array of strings")?;
     let prefix = ["cyberhand".to_owned(), "use".to_owned()];
-    let cli = Cli::try_parse_from(prefix.into_iter().chain(args))?;
+    let mut matches = parser.try_get_matches_from_mut(prefix.into_iter().chain(args))?;
+    let cli = Cli::from_arg_matches_mut(&mut matches)?;
     let Cli::Use {
         options,
         action,
@@ -257,10 +258,13 @@ pub async fn connect(home: &Path) -> Result<()> {
         .context("start the desktop service with 'cyberhand use daemon start'")?;
     ensure!(client.can_execute(), "desktop service is at capacity");
     let mut lines = input()?;
+    // Build the grammar once per connection. Each parse still owns fresh
+    // matches, including defaults, selectors and screenshot destinations.
+    let mut parser = Cli::command();
     while let Some(line) = lines.recv().await {
-        let line = line?;
+        let request = parse_line(&mut parser, &line?);
         let mut out = json!({"cursor":false});
-        let result = match parse_line(&line) {
+        let result = match request {
             Ok((request, destination)) => match client.execute(request).await {
                 Ok(response) => deliver(response, destination, "daemon", &mut out),
                 // A local serialization limit cannot have delivered an action.
@@ -287,4 +291,31 @@ pub fn check_management_options(options: &Options, once: bool) -> Result<()> {
         "pass desktop options with an action, not a service command"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_reuses_the_grammar_without_retaining_request_options() -> Result<()> {
+        let mut parser = Cli::command();
+        let (first, dest) = parse_line(
+            &mut parser,
+            br#"["--continue","--display","screen","--no-cursor","screenshot","--base64"]"#,
+        )?;
+        assert!(first.options.resume && first.options.no_cursor && dest.is_some());
+        for invalid in [
+            br#"["--invalid"]"#.as_slice(),
+            br#"["--once","pointer"]"#,
+            br#"["--continue","--session","id","pointer"]"#,
+            br#"["--help"]"#,
+        ] {
+            assert!(parse_line(&mut parser, invalid).is_err());
+        }
+        let (next, dest) = parse_line(&mut parser, br#"["pointer"]"#)?;
+        assert!(matches!(next.action, Action::Pointer) && dest.is_none());
+        assert!(!next.options.resume && !next.options.no_cursor && next.options.display.is_none());
+        Ok(())
+    }
 }
