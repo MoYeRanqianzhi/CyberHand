@@ -220,6 +220,22 @@ impl Bitmap {
         // SAFETY: the source is an independent premultiplied BGRA buffer.
         unsafe { copy_nonoverlapping(bytes.as_ptr(), self.data, self.len) }
     }
+
+    fn capture(&mut self, region: Region) -> Result<&[u8]> {
+        let [x, y] = region.at;
+        let [w, h] = region.size;
+        // SAFETY: the selected bitmap belongs to this thread. Release the
+        // screen DC on every path and flush pending writes before borrowing
+        // the pixels. The mutable receiver prevents another blit meanwhile.
+        unsafe {
+            let dc = GetDC(null_mut());
+            ensure!(!dc.is_null(), "cannot acquire screen");
+            let ok = BitBlt(self.dc, 0, 0, w, h, dc, x, y, SRCCOPY);
+            ReleaseDC(null_mut(), dc);
+            ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
+            Ok(std::slice::from_raw_parts(self.data, self.len))
+        }
+    }
 }
 
 impl Drop for Bitmap {
@@ -300,21 +316,11 @@ impl ScreenCapture {
         }
         let bitmap = match &mut self.bitmap {
             Some(bitmap) => bitmap,
-            None => self.bitmap.insert(Bitmap::new([w, h])?),
+            slot @ None => slot.insert(Bitmap::new([w, h])?),
         };
-        let [x, y] = self.region.at;
-        // SAFETY: the selected bitmap belongs to this thread. Release the
-        // screen DC on every path and flush pending writes before borrowing
-        // the pixels. The mutable receiver prevents another blit meanwhile.
-        unsafe {
-            let dc = GetDC(null_mut());
-            ensure!(!dc.is_null(), "cannot acquire screen");
-            let ok = BitBlt(bitmap.dc, 0, 0, w, h, dc, x, y, SRCCOPY);
-            ReleaseDC(null_mut(), dc);
-            ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
-            verify_display(&self.display)?;
-            Ok(std::slice::from_raw_parts(bitmap.data, bitmap.len))
-        }
+        let pixels = bitmap.capture(self.region)?;
+        verify_display(&self.display)?;
+        Ok(pixels)
     }
 }
 

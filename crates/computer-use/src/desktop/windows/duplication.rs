@@ -1,7 +1,7 @@
 //! Opportunistic desktop duplication for sustained large reads. Every
 //! request still obtains a new picture. Timeouts, pointer-only notifications,
 //! unsupported outputs and device loss all leave the GDI read available.
-use super::{Display, PhysicalPixels, Region, monitor_at, verify_display};
+use super::{Bitmap, Display, PhysicalPixels, Region, monitor_at, verify_display};
 use anyhow::{Context, Result, ensure};
 use std::{ffi::c_void, ptr, thread};
 use windows::{
@@ -18,8 +18,11 @@ use windows::{
 use windows_sys::{
     Win32::{
         Foundation::FreeLibrary,
+        Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW},
         System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo},
+        UI::WindowsAndMessaging::{
+            CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, ICONINFO,
+        },
     },
     core::w,
 };
@@ -72,10 +75,18 @@ impl Stream {
             return None;
         };
         let mapped = match device.read() {
-            Ok(frame) => frame?,
-            Err(_) => {
-                // A lost output may now name a different monitor. Never
-                // rebind it implicitly or repeatedly try a failing driver.
+            Ok(Some(frame)) => {
+                device.misses = 0;
+                frame
+            }
+            Ok(None) if device.misses < 3 => {
+                device.misses += 1;
+                return None;
+            }
+            Err(_) | Ok(None) => {
+                // A lost output may now name a different monitor. Also
+                // retire the device after four consecutive fallbacks so
+                // static outputs do not keep paying for two capture paths.
                 *self = Self::Unavailable;
                 return None;
             }
@@ -128,8 +139,10 @@ pub(super) struct Device {
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     area: D3D11_BOX,
-    display: Display,
+    region: Region,
     separate_pointer: bool,
+    cursor: CursorCheck,
+    misses: u8,
     mapped: bool,
     packed: Vec<u8>,
     // COM releases may execute code in either module. Fields drop in order.
@@ -237,8 +250,10 @@ impl Device {
                 context,
                 staging: staging.context("missing staging texture")?,
                 area,
-                display,
+                region,
                 separate_pointer: false,
+                cursor: CursorCheck::default(),
+                misses: 0,
                 mapped: false,
                 packed: Vec::new(),
                 _d3d: d3d,
@@ -267,6 +282,7 @@ impl Device {
             // frame and allow one bounded wait for a newer presentation.
             let mut requested = 0;
             QueryPerformanceCounter(&mut requested)?;
+            let cursor = CursorCheck::current()?;
             let mut copied = false;
             for wait in [0, 12] {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -287,7 +303,8 @@ impl Device {
                 }
                 let result = self.copy(resource);
                 self.duplication.ReleaseFrame()?;
-                copied = result?;
+                result?;
+                copied = true;
                 break;
             }
             if !copied {
@@ -307,30 +324,15 @@ impl Device {
                     && pitch <= isize::MAX as usize / height,
                 "invalid mapped desktop texture"
             );
+            if !self.separate_pointer && !self.cursor.matches(cursor, self.region, data)? {
+                self.unmap();
+                return Ok(None);
+            }
             Ok(Some(data))
         }
     }
 
-    fn copy(&mut self, resource: Option<IDXGIResource>) -> Result<bool> {
-        // A software cursor baked into the surface cannot be removed safely.
-        if !self.separate_pointer {
-            let mut cursor = CURSORINFO {
-                cbSize: size_of::<CURSORINFO>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: the thread already uses physical monitor coordinates.
-            ensure!(
-                unsafe { GetCursorInfo(&mut cursor) } != 0,
-                "cursor unavailable"
-            );
-            if cursor.flags == CURSOR_SHOWING
-                && self
-                    .display
-                    .contains([cursor.ptScreenPos.x, cursor.ptScreenPos.y])
-            {
-                return Ok(false);
-            }
-        }
+    fn copy(&mut self, resource: Option<IDXGIResource>) -> Result<()> {
         let source = resource
             .context("missing desktop texture")?
             .cast::<ID3D11Texture2D>()?;
@@ -347,7 +349,7 @@ impl Device {
                 Some(&self.area),
             );
         }
-        Ok(true)
+        Ok(())
     }
 
     fn pixels(&mut self, data: D3D11_MAPPED_SUBRESOURCE) -> &[u8] {
@@ -375,5 +377,120 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         self.unmap();
+    }
+}
+
+// Some drivers report an invisible DXGI pointer even when GetCursorInfo
+// reports a visible hardware cursor. Compare the entire cursor footprint
+// against GDI. Only a match permits use of the fresh GPU frame. The small
+// reference is never copied into an image or used to answer a request.
+#[derive(Default)]
+struct CursorCheck {
+    reference: Option<(Region, Vec<u8>)>,
+}
+
+impl CursorCheck {
+    fn current() -> Result<CURSORINFO> {
+        let mut cursor = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the capture thread is in the physical coordinate space.
+        ensure!(
+            unsafe { GetCursorInfo(&mut cursor) } != 0,
+            "cursor unavailable"
+        );
+        Ok(cursor)
+    }
+
+    fn bounds(cursor: &CURSORINFO, region: Region) -> Result<Option<Region>> {
+        if cursor.flags & CURSOR_SHOWING == 0 {
+            return Ok(None);
+        }
+        let mut icon = ICONINFO::default();
+        let mut mask = BITMAP::default();
+        // SAFETY: GetIconInfo transfers two bitmap handles for a color
+        // cursor or a double-height mask alone for a monochrome cursor.
+        // Release all returned handles even when inspecting the mask fails.
+        unsafe {
+            ensure!(
+                GetIconInfo(cursor.hCursor, &mut icon) != 0,
+                "cursor shape unavailable"
+            );
+            let len = size_of::<BITMAP>() as i32;
+            let got = GetObjectW(icon.hbmMask, len, (&raw mut mask).cast());
+            DeleteObject(icon.hbmMask);
+            if icon.hbmColor.is_null() {
+                mask.bmHeight /= 2;
+            } else {
+                DeleteObject(icon.hbmColor);
+            }
+            ensure!(got == len, "cursor bounds unavailable");
+            // An application can supply its own cursor. Never let that
+            // expand the small verification buffer into a second screen.
+            ensure!(
+                (1..=256).contains(&mask.bmWidth) && (1..=256).contains(&mask.bmHeight),
+                "unsupported cursor size"
+            );
+        }
+        // Clip in wide coordinates. A hotspot can lie outside the crop
+        // while part of the cursor still overlaps its first row or column.
+        let [x, y] = region.at.map(i64::from);
+        let [w, h] = region.size.map(i64::from);
+        let left = i64::from(cursor.ptScreenPos.x) - i64::from(icon.xHotspot);
+        let top = i64::from(cursor.ptScreenPos.y) - i64::from(icon.yHotspot);
+        let (a, b) = (x.max(left), y.max(top));
+        let width = (x + w).min(left + i64::from(mask.bmWidth)) - a;
+        let height = (y + h).min(top + i64::from(mask.bmHeight)) - b;
+        Ok((width > 0 && height > 0).then_some(Region {
+            at: [a as i32, b as i32],
+            size: [width as i32, height as i32],
+        }))
+    }
+
+    fn matches(
+        &mut self,
+        cursor: CURSORINFO,
+        region: Region,
+        data: D3D11_MAPPED_SUBRESOURCE,
+    ) -> Result<bool> {
+        if let Some(area) = Self::bounds(&cursor, region)? {
+            let x = (area.at[0] - region.at[0]) as usize;
+            let y = (area.at[1] - region.at[1]) as usize;
+            let width = area.size[0] as usize * 4;
+            let same = |bytes: &[u8]| {
+                bytes
+                    .chunks_exact(width)
+                    .enumerate()
+                    .all(|(row, expected)| {
+                        let offset = (y + row) * data.RowPitch as usize + x * 4;
+                        // SAFETY: bounds clipped the area to the checked live
+                        // mapping. Each reference contains exactly area.size
+                        // pixels. The fourth byte has no color information.
+                        let actual = unsafe {
+                            std::slice::from_raw_parts(data.pData.cast::<u8>().add(offset), width)
+                        };
+                        expected
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(actual.as_chunks::<4>().0)
+                            .all(|(a, b)| a[..3] == b[..3])
+                    })
+            };
+            if !matches!(&self.reference, Some((old, bytes)) if *old == area && same(bytes)) {
+                let mut bitmap = Bitmap::new(area.size)?;
+                let bytes = bitmap.capture(area)?;
+                if !same(bytes) {
+                    return Ok(false);
+                }
+                self.reference = Some((area, bytes.to_vec()));
+            }
+        }
+        let now = Self::current()?;
+        Ok(now.flags == cursor.flags
+            && now.hCursor == cursor.hCursor
+            && now.ptScreenPos.x == cursor.ptScreenPos.x
+            && now.ptScreenPos.y == cursor.ptScreenPos.y)
     }
 }
