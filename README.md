@@ -7,6 +7,7 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 | 命令 | 用途 |
 | --- | --- |
 | `cyberhand use screenshot` | 直接操作电脑，每次执行一个动作，无需模型 |
+| `cyberhand models` | 离线查看模型、输入与输出能力和可选的推理强度 |
 | `cyberhand exec "找出当前文档的交付日期"` | 用自然语言描述任务，交给快速执行模型完成 |
 
 另有两个命令名预留给后续功能，当前版本尚未开放。
@@ -180,7 +181,7 @@ if ($result.status -eq "handoff") {
 
 调用方读图并完成需要判断的步骤后，可运行 `cyberhand exec --session <UUID> "继续核对交付日期"`。如果是用户移动鼠标触发交接，应等待用户允许继续。
 
-常规调用向标准输出写一个 JSON 对象，包含 `session`、`input`、`cursor` 和状态。委托结果还会报告实际传输方式、动作数和帧数。先看 `status` 再决定后续操作。
+桌面操作向标准输出写一个 JSON 对象，包含 `session`、`input`、`cursor` 和状态。委托结果还会报告 `model`、`transport`、`actions` 和 `frames`。HTTP 委托另有 `api` 和实际指定的 `effort`。服务返回用量时，`usage` 汇总本次委托各轮的输入、输出和缓存命中 token 数。先看 `status` 再决定后续操作。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -215,27 +216,43 @@ if ($result.status -eq "handoff") {
 
 `read`、`glob` 和 `grep` 的结果带有 `next_offset`。有下一页时，使用相同参数并将该值作为 `offset` 传入。目录和检索按结果条数计，正文按字符计。比如查某批笔记里的发票，可用 `grep` 传入 `{"pattern":"发票","glob":"orders/**/*.md"}`，再把命中项的 `path` 和 `offset` 交给 `read` 查看上下文。
 
-图片和无障碍模式使用 Chat Completions 的函数调用，每轮至多调用一个函数。实时 JPEG 通过 JSON 动作行传递请求。移动笔记用 `move(from, to)`，移动鼠标用桌面动作 `{"type":"move","at":[x,y]}`。记忆操作不计入桌面动作数。
+通过 `models.json` 接入的三种 HTTP 协议每轮至多调用一个函数。桌面工具 `computer` 接受 1 至 32 个有序动作，执行前检查整批格式和坐标范围。需要观察中间结果时分批调用。移动笔记用 `move(from, to)`，移动鼠标用 `computer` 的 `{"actions":[{"type":"move","at":[x,y]}]}`。记忆操作和 `screenshot` 请求不计入桌面动作数。
 
 Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@memory ` 前缀传递一条 JSON 记忆请求，结果通过命令回执和 `computer.inspect` 返回。键盘输入不会触发记忆调用。该约定已通过本地回环测试，接入真实服务时还需确认模型能发送标签并读取回执。
 
 ## 模型和观察方式
 
-配置文件位于 Windows 的 `%APPDATA%\cyberhand\config.json` 或 Linux 的 `$XDG_CONFIG_HOME/cyberhand/config.json`（默认 `~/.config/cyberhand/config.json`）。可用绝对路径 `CYBERHAND_HOME` 改变配置和任务存储目录。
+### 文件分工
 
-下例用 `gpt-6.1-terra` 演示一个已经接入 Skydive 的服务。域名为占位值，需填写自己获授权的完整接口地址。仅有图片接口时设置 `supports_skydive` 为 `false` 并省略 `skydive_url`。模型名称本身不能证明服务提供 Skydive 协议。
+默认目录为 `~/.cyberhand/`，可用绝对路径 `CYBERHAND_HOME` 更改配置与任务存储位置。已有安装若将设置和会话保存在旧目录，可将此变量指向原目录。程序不从工作目录查找配置。
+
+| 文件 | 读写范围 |
+| --- | --- |
+| `config.json` | CLI 与桌面产品共用的执行偏好和光标策略。`use` 只读取光标设置 |
+| `models.json` | 可选。定义服务商和模型，补充或覆盖内置目录 |
+| `auth.json` | 可选。按服务商保存本机密钥，仅在请求模型时读取 |
+| `app.json` | 预留给桌面产品的浮窗、语音输入、唤醒等偏好。由外壳单独读取。CLI 和内核不会创建、解析或修改它 |
+
+桌面产品将直接复用前三个文件。共享设置只保存一份，`app.json` 不覆盖内核设置。配置支持 JSONC 的 `//`、`/* … */` 注释和尾随逗号。也可使用 `.jsonc` 扩展名，同名的两种文件只能保留一个。
+
+Rust 项目可单独使用 `cyberhand-config` 的 `Config::read` 和 `Config::select` 读取目录、选择模型及推理强度。`cyberhand-model-api` 的 `Client::stream` 接收任务、观察和工具定义，返回文本片段和最终的工具调用与用量。工具执行由宿主负责。只嵌入 `cyberhand-computer-use` 时无需链接网络模型客户端。
+
+### 选择执行模型
+
+`cyberhand models` 离线列出合并后的模型目录和默认选择，隐藏连接地址和凭据。默认不会自动选择服务或发送画面。使用内置模型时可直接设置 `OPENCODE_API_KEY`，再运行下列命令。
+
+```sh
+cyberhand models
+cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort low "查看当前文档的标题"
+```
+
+要省略命令行选项，在 `config.json` 中设置默认值。
 
 ```json
 {
-  "default": "terra",
-  "models": {
-    "terra": {
-      "model": "gpt-6.1-terra",
-      "supports_skydive": true,
-      "skydive_url": "https://model.example.invalid/skydive",
-      "image_url": "https://model.example.invalid/v1/chat/completions",
-      "api_key_env": "CYBERHAND_MODEL_KEY"
-    }
+  "exec": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "vision": "single"
   },
   "cursor": {
     "enabled": true,
@@ -246,7 +263,67 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 }
 ```
 
-`--model terra` 选择配置项。接口密钥只通过配置指定的环境变量读取。除回环地址外，接口必须使用 HTTPS 或 WSS。模型能力只能在配置中声明，CLI 没有覆盖开关。Skydive 连接失败会报错，避免将同一桌面画面自动转发到其他服务。
+`--model` 使用 `服务商/模型 ID`，优先于 `exec.model`。`--vision` 优先于 `exec.vision`。推理强度依次取 `--effort`、`exec.effort`、模型的 `default_effort`，都省略时由服务决定。每个模型独立声明 `efforts`，名称按原样匹配，选错会在操作桌面前报错。经常切换模型时，建议省略全局 `exec.effort`，在各模型中设默认值。Skydive 和 Realtime JPEG 暂不接收推理强度设置。
+
+### 自定义模型目录
+
+下面的 `models.json` 修改一个内置模型的默认强度，并增加一组自定义模型。将示例回环地址改为实际服务的 API 根路径，保留服务要求的版本前缀。
+
+```json
+{
+  "providers": {
+    "opencode-go": {
+      "models": [
+        { "id": "deepseek-v4.1-flash", "default_effort": "high" }
+      ]
+    },
+    "local": {
+      "api": "chat",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key_env": "CYBERHAND_MODEL_KEY",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "input": ["text", "image"],
+          "output": ["text"],
+          "tools": true,
+          "efforts": ["low", "high", "max"],
+          "default_effort": "low"
+        },
+        { "id": "judge", "type": "decision", "input": ["text", "image"], "output": ["text"] },
+        { "id": "paint", "type": "image", "input": ["text", "image"], "output": ["image"] },
+        { "id": "speak", "type": "tts", "input": ["text"], "output": ["audio"] },
+        { "id": "film", "type": "video", "input": ["text", "image"], "output": ["video", "audio"] },
+        {
+          "id": "omni",
+          "type": "omni",
+          "api": "openai",
+          "input": ["text", "image", "audio", "video"],
+          "output": ["text", "image", "audio", "video"]
+        }
+      ]
+    }
+  }
+}
+```
+
+目录以服务商名称和模型 `id` 合并，未覆盖的字段沿用内置值。模型可以单独指定协议和地址。HTTP 请求会在 `base_url` 后自动追加下表的路径，避免重复填写。服务需要任务标识时，可设置 `session_header`，例如 `x-opencode-session`。该自定义 `X-` 请求头只传 CyberHand 任务 UUID。
+
+| `api` | 接口 | 追加路径 | 推理强度字段 |
+| --- | --- | --- | --- |
+| `chat`（默认） | Chat Completions | `/chat/completions` | `reasoning_effort` |
+| `openai` | Responses | `/responses` | `reasoning.effort` |
+| `anthropic` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
+
+- `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
+- 目录可以描述图片、语音和视频生成模型。当前 `exec` 执行桌面任务，要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。生成媒体的接口尚未实现。
+- 可另填显示名 `name`、上下文窗口 `context_window`、输出上限 `max_tokens`，以及每百万 token 的 `cost.input`、`cost.output`、`cost.cache_read`、`cost.cache_write`。未填价格表示未知。
+- 密钥优先取 `api_key_env` 指定的环境变量。变量未设置时，可在仅本人可读的 `auth.json` 中按服务商配置，例如 `{"local":{"api_key":"在本机填写"}}`。无需认证的本机服务可同时省略这两项。不要把密钥放进 URL 或提交到仓库。
+- 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向，不自动重试桌面请求。
+
+### 画面传输
+
+支持 Skydive 的部署应在模型中设置 `"supports_skydive": true`、包含 `"video"` 的 `input` 和完整的 `skydive_url`。CLI 无法覆盖这项能力。连接失败会报错，避免将画面自动转发到其他服务。
 
 | `exec --vision` | 画面如何发送 |
 | --- | --- |
@@ -256,7 +333,9 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 
 Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接收缓冲区的风险。发送完当前帧再采集下一帧，避免积压过期画面。大帧传输或编码较慢时，实际帧率会低于目标值。
 
-持续 JPEG 可通过模型配置中的 `jpeg_stream_url` 接入兼容 Realtime 文本输出和 `input_image` 的 WebSocket 服务，模型回复期间仍发送新帧。只有 `image_url` 时使用 Chat Completions，每轮只发送动作结束后采集的最新 JPEG。HTTP 路径支持 JSON 和 SSE，完整动作行可以提前执行，断流不会重放。
+持续 JPEG 可通过模型配置中的 `jpeg_stream_url` 接入兼容 Realtime 文本输出和 `input_image` 的 WebSocket 服务，模型回复期间仍发送新帧。使用普通 HTTP 时，每轮只发送动作结束后采集的最新 JPEG，跳过未发送的中间帧。三种协议均支持 JSON 和 SSE，只有完整的函数调用才能触发操作，模型的普通文字不会执行。
+
+原有 `config.json` 中的 `default` 和内联 `models` 仍可使用。旧版 Chat 的完整 `image_url` 和实时 JPEG 继续接收 JSON 动作行，完整行可以提前执行。不要同时设置 `default` 和 `exec.model`。
 
 ## 两种输入方式
 
@@ -320,7 +399,7 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 `focus REF` 将键盘焦点移到前台窗口内可聚焦的控件。它和坐标操作共用输入锁，不会把后台窗口带到前台。检测到按键或鼠标按钮按下时会交还控制。Linux 需要能核验输入状态的 X11 会话。`select REF` 通过应用的原生选择接口选择列表项，单选时替换原项，多选时保留已有选项。已选项可重复选择。
 
-其他动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮向 `image_url` 发送新的文字控件树，无需图片，不能指定 `--vision`。任务目录中的 `.refs` 文件只记录最新快照的原生身份和校验信息，不保存控件树、屏幕坐标或输入文本。应用报告为密码的控件会隐藏名称和值。
+其他动作包括 `click`、`set-value`、`toggle`、`check`、`uncheck`、`expand`、`collapse`、`scroll-to` 和 `scroll`。无障碍委托每轮通过所选 HTTP 协议发送新的文字控件树，无需图片，不能指定 `--vision`。任务目录中的 `.refs` 文件只记录最新快照的原生身份和校验信息，不保存控件树、屏幕坐标或输入文本。应用报告为密码的控件会隐藏名称和值。
 
 ## Agent 光标
 
@@ -352,6 +431,8 @@ cargo test --locked --test transport -- --ignored --nocapture
 请在空闲的交互式桌面上运行桌面测试。Windows 路径加 `.exe`。`tests/desktop.py` 使用 Tk 和 Pillow，会移动鼠标、发送按键并在画布上画一笔。用 `--output pad.png` 可以只保存画布区域，文件名须未使用。Windows 可加 `--secondary` 在副屏测试全桌面输入、局部截图和模型坐标。
 
 无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
+
+真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务根路径（含版本前缀），用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api chat`、`--api openai` 或 `--api anthropic` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。
 
 `tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上述 GTK 测试的隔离 Xvfb 会话运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
 
