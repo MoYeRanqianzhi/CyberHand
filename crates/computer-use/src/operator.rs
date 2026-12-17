@@ -53,7 +53,9 @@ impl Operator {
         }
         #[cfg(windows)]
         {
-            crate::desktop::windows::monitor(stop).await
+            crate::desktop::windows::Keyboard::default()
+                .monitor(stop)
+                .await
         }
         #[cfg(target_os = "linux")]
         {

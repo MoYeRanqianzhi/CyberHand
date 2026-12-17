@@ -323,11 +323,13 @@ impl Task<'_> {
         info["status"] = json!("handoff");
         info["reason"] = json!("user_stop");
         info["message"] = json!(Takeover.to_string());
-        self.operator
-            .ui
-            .get_mut()
-            .finish()
-            .context("cannot close agent cursor")?;
+        let cursor = self.operator.ui.get_mut();
+        if matches!(self.operator.backend, Backend::Accessibility(_)) {
+            // Clear the target with an acknowledged update. An ordinary
+            // successful action leaves its badge visible briefly on exit.
+            cursor.show(None, "", false)?;
+        }
+        cursor.finish().context("cannot close agent cursor")?;
         self.session.record("interrupted", &Takeover.to_string())?;
         Ok(self.session)
     }

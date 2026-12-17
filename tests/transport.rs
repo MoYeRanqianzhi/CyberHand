@@ -735,6 +735,37 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
             && out.get("report_error").is_none(),
         "unexpected parent receipt {out}"
     );
+    // A semantic badge normally lingers for readability. A stop must
+    // unmap it before returning, independently of the physical pointer.
+    let mut options = Options {
+        input: cyberhand::config::Input::Accessibility,
+        ..Options::default()
+    };
+    let origin = options.resolve()?;
+    let mut out = json!({});
+    let task = computer
+        .begin(&options, origin, Default::default(), None, &mut out)
+        .await?;
+    let mut screen = desktop::ScreenCapture::for_display(&primary)?;
+    let empty = screen.frame()?.to_vec();
+    task.operator
+        .ui
+        .lock()
+        .await
+        .show(Some([100, 100]), "Testing", false)?;
+    ensure!(screen.frame()? != empty, "semantic badge did not appear");
+    let stopped = tokio::select! {
+        biased;
+        result = task.operator.monitor(&config.stop) => result.unwrap_err(),
+        _ = async { xvfb_stop().unwrap(); tokio::time::sleep(Duration::from_secs(2)).await } =>
+            anyhow::bail!("semantic shortcut timed out"),
+    };
+    ensure!(
+        stopped.is::<desktop::Takeover>(),
+        "unexpected semantic stop: {stopped}"
+    );
+    task.interrupt(&mut out)?;
+    ensure!(screen.frame()? == empty, "semantic badge survived the stop");
     Ok(())
 }
 

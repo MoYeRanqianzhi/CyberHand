@@ -122,6 +122,10 @@ class LocalModel(BaseHTTPRequestHandler):
                 # Two presses from the model itself must never look like
                 # the user's shortcut. The wait forces a later monitor poll.
                 actions = [{"type": "press", "key": "esc"}] * 2 + [{"type": "wait", "ms": 30}]
+                # Interrupt a held key with an additional action already
+                # buffered. Neither should survive into the report phase.
+                actions += [{"type": "hold", "key": "f8", "duration_ms": 5000},
+                            {"type": "wait", "ms": 5000}]
                 lines = "".join(json.dumps(a) + "\n" for a in actions)
                 chunk = {"choices": [{"delta": {"content": lines}}]}
                 self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
@@ -242,6 +246,9 @@ def exercise():
             # and ups only to the disposable foreground window. Back-to-back
             # transitions can both fit between two keyboard-state samples.
             if os.name == "nt":
+                def f8_down():
+                    return bool(ctypes.windll.user32.GetAsyncKeyState(119) & 0x8000)
+
                 def user_key(name, down):
                     code = {"esc": 27, "f8": 119, "f9": 120}[name]
                     ctypes.windll.user32.keybd_event(code, 0, 0 if down else 2, 0)
@@ -249,6 +256,9 @@ def exercise():
                 from gestures import Keyboard
                 keyboard = Keyboard()
                 stack.callback(keyboard.close, keyboard.display)
+
+                def f8_down():
+                    return keyboard.code(keyboard.display, 0xffc5) in keyboard.held()
 
                 def user_key(name, down):
                     sym = {"esc": 0xff1b, "f8": 0xffc5, "f9": 0xffc6}[name]
@@ -439,6 +449,23 @@ def exercise():
             # A different storage directory cannot bypass the physical lock.
             # Wait for a fresh marker so the second process cannot win startup.
             marker = Path(store) / "sessions" / (task + ".cursor")
+            if daemon:
+                # A reused listener thread must not combine two single taps
+                # from consecutive actions, even on the very same session.
+                profile.write_text(json.dumps({"stop": {"interval_ms": 2000}}))
+                for _ in range(2):
+                    previous = marker.read_bytes()
+                    with subprocess.Popen([binary, "use", "--session", task, "wait", "200"],
+                                          env=env, stdout=subprocess.PIPE,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as short:
+                        deadline = time.monotonic() + 3
+                        while marker.read_bytes() == previous and time.monotonic() < deadline:
+                            time.sleep(.005)
+                        time.sleep(.06)
+                        assert short.poll() is None
+                        tap("esc")
+                        assert json.loads(short.communicate(timeout=3)[0])["status"] == "ok"
+                profile.write_text("{}")
             previous = marker.read_bytes()
             with subprocess.Popen([binary, "use", "--session", task, "--cursor-detail",
                                    "pointer", "wait", "8000"], env=env, stdout=subprocess.PIPE,
@@ -579,12 +606,13 @@ def exercise():
                                 if case == "lines":
                                     log, = set(server.root.glob("*.jsonl")) - before
                                     deadline = time.monotonic() + 2
-                                    while log.read_text().count('"role":"action"') != 3:
+                                    while log.read_text().count('"role":"action"') != 3 or not f8_down():
                                         assert time.monotonic() < deadline, "model interrupted itself"
                                         time.sleep(.01)
                                 assert not server.reporting.is_set()
                                 tap("esc", "esc")
                                 assert server.reporting.wait(3) and server.cancelled, case
+                                assert not f8_down(), "held key survived into the stop report"
                                 # A second process must acquire the physical input
                                 # lock before the report has even been written.
                                 assert use_computer("--no-cursor", "wait", 0)["status"] == "ok"

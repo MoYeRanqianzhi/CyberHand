@@ -585,14 +585,7 @@ impl Desktop {
     /// Race this task-scoped listener against the action or model loop.
     /// Dropping it unregisters keyboard events, including on cancellation.
     pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
-        #[cfg(windows)]
-        {
-            windows::monitor(stop).await
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.native.monitor(stop).await
-        }
+        self.native.monitor(stop).await
     }
 
     async fn move_to(&self, at: Point) -> Result<()> {

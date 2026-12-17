@@ -62,7 +62,7 @@ $shot | Select-Object session, path, width, height
 | --- | --- |
 | Windows 坐标操作 | 交互式 Windows 桌面，目标程序需允许当前进程输入 |
 | Linux 坐标操作 | X11 与 XTEST。停止快捷键使用 XInput 2.1，光标使用 SHAPE 和 XFixes 4。暂不支持原生 Wayland |
-| 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线。目标应用须暴露对应控件和操作 |
+| 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线，快捷键监听还需要 X11 和 XInput 2.1。目标应用须暴露对应控件和操作 |
 | Skydive | 进程内采集和 H.264 编码。所选屏幕长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，坐标仍以原始画面为准 |
 
 桌面采集、输入、无障碍协议和光标均由 CyberHand 直接实现。Linux 版本将 D-Bus 客户端库编入可执行文件。使用 `exec` 时还需配置可访问的模型服务。
@@ -350,6 +350,8 @@ Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接�
 ## 停止操作
 
 默认**双击 Esc** 停止当前操作。按下 Esc，松开，再按一次。两次按下间隔最多 400 毫秒。单击、长按自动重复、同时按下多个键或中途按了别的键都不算双击。移动鼠标不会停止任务。
+
+CyberHand 自己发出的按键不会触发本次操作的停止快捷键。Windows 按输入标记排除 CyberHand 的按键，Linux 按当前 X11 连接的 XTEST 请求序号排除自身按键。其他程序模拟的按键仍可能触发停止。
 
 在 `config.json` 顶层用 `stop.keys` 设置按顺序单独按下的键，例如 `["f8", "f9", "f8"]`。支持 1 至 32 个键，名称沿用 `press` 的单键写法。正整数 `stop.interval_ms` 限制每两个相邻按下事件的间隔。超时后，当前按键可以作为新序列的第一键。
 

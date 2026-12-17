@@ -4,8 +4,11 @@ use super::{
 use crate::config::Stop;
 use anyhow::{Result, ensure};
 use std::{
+    cell::Cell,
     mem::size_of,
     ptr::{copy_nonoverlapping, null_mut},
+    sync::mpsc,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -19,6 +22,9 @@ mod duplication;
 
 pub(crate) struct Native {
     primary: Display,
+    // Cache at most one unhooked message thread per physical connection.
+    // There is no shared sequence state between tasks or watch windows.
+    keyboard: Keyboard,
 }
 
 // A cloaked top-level window retains WS_VISIBLE but the compositor does
@@ -331,7 +337,11 @@ impl Native {
     pub fn open() -> Result<Self> {
         Ok(Self {
             primary: primary_display()?,
+            keyboard: Keyboard::default(),
         })
+    }
+    pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
+        self.keyboard.monitor(stop).await
     }
     pub fn refresh(&mut self) -> Result<()> {
         self.primary = primary_display()?;
@@ -626,75 +636,121 @@ unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
     unsafe { CallNextHookEx(null_mut(), code, w, l) }
 }
 
-struct HookThread(u32, Option<std::thread::JoinHandle<()>>);
+struct Watch {
+    listener: Listener,
+    ready: mpsc::SyncSender<std::io::Result<u32>>,
+}
 
-impl Drop for HookThread {
-    fn drop(&mut self) {
-        // The worker publishes its ID only after it owns a message queue.
-        // Joining also fences the last callback before reuse of the device.
+impl Watch {
+    fn listen(mut self) {
+        use windows_sys::Win32::System::{
+            LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId,
+        };
+        // SAFETY: the thread owns its queue, hook and matching state until
+        // UnhookWindowsHookEx completes. No host window is subclassed.
         unsafe {
-            PostThreadMessageW(self.0, WM_QUIT, 0, 0);
-        }
-        if let Some(thread) = self.1.take() {
-            let _ = thread.join();
+            let mut msg = MSG::default();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let hook = SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(on_key),
+                GetModuleHandleW(std::ptr::null()),
+                0,
+            );
+            if hook.is_null() {
+                let _ = self.ready.send(Err(std::io::Error::last_os_error()));
+                return;
+            }
+            // Ignore auto-repeat from a key already held at task startup.
+            for key in 8..=254u8 {
+                if !matches!(u16::from(key), VK_CONTROL | VK_MENU | VK_SHIFT)
+                    && GetAsyncKeyState(key.into()) < 0
+                {
+                    self.listener.sequence.mark_held(key);
+                }
+            }
+            LISTENER.set(Some(self.listener));
+            if self.ready.send(Ok(GetCurrentThreadId())).is_ok() {
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+            UnhookWindowsHookEx(hook);
+            LISTENER.set(None);
+            // Dropping ready acknowledges that all callbacks have finished.
         }
     }
 }
 
-pub(crate) async fn monitor(stop: &Stop) -> Result<()> {
-    use windows_sys::Win32::System::{
-        LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId,
-    };
-    let sequence = Sequence::new(
-        stop,
-        |name| Ok(virtual_key(name)?.try_into()?),
-        State::default(),
-    )?;
-    let (signal, stopped) = tokio::sync::oneshot::channel();
-    let (ready, armed) = std::sync::mpsc::sync_channel(1);
-    let thread = std::thread::Builder::new()
-        .name("stop-keys".into())
-        .spawn(move || {
-            // SAFETY: the thread owns its queue, hook and matching state until
-            // UnhookWindowsHookEx completes. No host window is subclassed.
-            unsafe {
-                let mut msg = MSG::default();
-                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-                let hook = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(on_key),
-                    GetModuleHandleW(std::ptr::null()),
-                    0,
-                );
-                if hook.is_null() {
-                    let _ = ready.send(Err(std::io::Error::last_os_error()));
-                    return;
-                }
-                let mut sequence = sequence;
-                // Ignore auto-repeat from a key already held at task startup.
-                for key in 8..=254u8 {
-                    if !matches!(u16::from(key), VK_CONTROL | VK_MENU | VK_SHIFT)
-                        && GetAsyncKeyState(key.into()) < 0
-                    {
-                        sequence.mark_held(key);
-                    }
-                }
-                LISTENER.set(Some(Listener {
-                    sequence,
-                    signal: Some(signal),
-                }));
-                if ready.send(Ok(GetCurrentThreadId())).is_ok() {
-                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                        DispatchMessageW(&msg);
-                    }
-                }
-                UnhookWindowsHookEx(hook);
-                LISTENER.set(None);
+#[derive(Default)]
+pub(crate) struct Keyboard(Cell<Option<mpsc::SyncSender<Watch>>>);
+
+struct Armed<'a> {
+    id: u32,
+    ack: mpsc::Receiver<std::io::Result<u32>>,
+    jobs: mpsc::SyncSender<Watch>,
+    idle: &'a Keyboard,
+}
+
+impl Drop for Armed<'_> {
+    fn drop(&mut self) {
+        // The worker publishes its ID only after it owns a message queue.
+        // Wait for unhook, even on cancellation, before releasing the lease.
+        unsafe {
+            PostThreadMessageW(self.id, WM_QUIT, 0, 0);
+        }
+        let _ = self.ack.recv();
+        self.idle.0.set(Some(self.jobs.clone()));
+    }
+}
+
+impl Keyboard {
+    fn start(&self, mut watch: Watch) -> Result<mpsc::SyncSender<Watch>> {
+        if let Some(sender) = self.0.take() {
+            // Rendezvous means expiry cannot lose a request in a queue.
+            match sender.send(watch) {
+                Ok(()) => return Ok(sender),
+                Err(expired) => watch = expired.0,
             }
+        }
+        let (send, next) = mpsc::sync_channel::<Watch>(0);
+        std::thread::Builder::new()
+            .name("stop-keys".into())
+            .spawn(move || {
+                watch.listen();
+                // Only a disconnected queue or one idle deadline can wake the
+                // parked thread. Each new operation installs a fresh hook.
+                while let Ok(watch) = next.recv_timeout(Duration::from_secs(2)) {
+                    watch.listen();
+                }
+            })?;
+        Ok(send)
+    }
+
+    pub(crate) async fn monitor(&self, stop: &Stop) -> Result<()> {
+        let sequence = Sequence::new(
+            stop,
+            |name| Ok(virtual_key(name)?.try_into()?),
+            State::default(),
+        )?;
+        let (signal, stopped) = tokio::sync::oneshot::channel();
+        let (ready, ack) = mpsc::sync_channel(1);
+        let jobs = self.start(Watch {
+            listener: Listener {
+                sequence,
+                signal: Some(signal),
+            },
+            ready,
         })?;
-    let _guard = HookThread(armed.recv()??, Some(thread));
-    stopped.await?;
-    Err(Takeover.into())
+        let _guard = Armed {
+            id: ack.recv()??,
+            ack,
+            jobs,
+            idle: self,
+        };
+        stopped.await?;
+        Err(Takeover.into())
+    }
 }
 fn virtual_key(s: &str) -> Result<u16> {
     if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() {
