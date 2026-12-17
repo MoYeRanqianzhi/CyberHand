@@ -3,7 +3,7 @@
 use crate::{
     access,
     cursor::Overlay,
-    desktop::{Action, Desktop},
+    desktop::{Action, Desktop, Display, Region},
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -37,6 +37,13 @@ pub struct Operator {
     pub ui: Mutex<Overlay>,
 }
 
+// Full screenshots already have the task's display metadata. Only a crop
+// needs to replace it, possibly with a rectangle on a different output.
+pub(crate) struct Captured {
+    pub jpeg: Vec<u8>,
+    pub crop: Option<(String, Region)>,
+}
+
 impl Operator {
     pub fn desktop(&self) -> Result<&Desktop> {
         match &self.backend {
@@ -52,12 +59,17 @@ impl Operator {
     }
     pub async fn capture(&self) -> Result<Vec<u8>> {
         let d = self.desktop()?;
+        let display = d.capture_display();
+        self.capture_on(d, display, display.bounds()).await
+    }
+
+    async fn capture_on(&self, d: &Desktop, display: &Display, region: Region) -> Result<Vec<u8>> {
         // On a cold capture the UI thread may be loading its fonts for the
         // first time. Overlap that work with encoding the already-read pixels.
         let mut ui = self.ui.lock().await;
         ui.send(true)?;
         let mut hidden = HiddenCursor(Some(ui));
-        let encode = d.capture_jpeg().await;
+        let encode = d.capture_jpeg(display, region).await;
         hidden.restore()?;
         encode?.await?
     }
@@ -77,17 +89,29 @@ impl Operator {
     pub(crate) async fn perform(
         &self,
         action: crate::Action,
-    ) -> Result<(String, Value, Option<Vec<u8>>)> {
+    ) -> Result<(String, Value, Option<Captured>)> {
         use crate::Action as Op;
         match action {
             Op::ListDisplays | Op::Pointer => {
                 unreachable!("read-only desktop queries do not open an operator")
             }
-            Op::Screenshot => Ok((
-                "screenshot".into(),
-                Value::Null,
-                Some(self.capture().await?),
-            )),
+            Op::Screenshot => {
+                let image = Captured {
+                    jpeg: self.capture().await?,
+                    crop: None,
+                };
+                Ok(("screenshot".into(), Value::Null, Some(image)))
+            }
+            Op::ScreenshotRegion(area) => {
+                let d = self.desktop()?;
+                let (display, region) = d.resolve_region(area)?;
+                let jpeg = self.capture_on(d, &display, region).await?;
+                let image = Captured {
+                    jpeg,
+                    crop: Some((display.id, region)),
+                };
+                Ok(("screenshot".into(), Value::Null, Some(image)))
+            }
             Op::Snapshot => Ok(("snapshot".into(), self.observe().await?, None)),
             Op::ListWindows => Ok((
                 "list-windows".into(),

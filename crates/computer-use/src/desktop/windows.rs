@@ -1,4 +1,4 @@
-use super::{Button, Display, Point, State, chord, key_index};
+use super::{Button, Display, Point, Region, State, chord, key_index};
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
@@ -236,6 +236,7 @@ impl Drop for Bitmap {
 /// surface on its creating thread. It owns no input device or pointer lease.
 pub struct ScreenCapture {
     display: Display,
+    region: Region,
     bitmap: Bitmap,
 }
 
@@ -247,16 +248,24 @@ impl ScreenCapture {
     /// Capture only this output. Recheck the geometry before allocating
     /// the bitmap and on every frame so an old selection cannot drift.
     pub fn for_display(display: &Display) -> Result<Self> {
+        Self::for_region(display, display.bounds())
+    }
+
+    /// Read a rectangle in absolute desktop pixels. Allocate a DIB for
+    /// just this rectangle while retaining the complete monitor binding.
+    pub fn for_region(display: &Display, region: Region) -> Result<Self> {
         let _physical = PhysicalPixels::enter()?;
         verify_display(display)?;
+        display.check_region(region)?;
         Ok(Self {
             display: display.clone(),
-            bitmap: Bitmap::new(display.size())?,
+            region,
+            bitmap: Bitmap::new(region.size)?,
         })
     }
 
     pub fn size(&self) -> Point {
-        self.display.size()
+        self.region.size
     }
 
     /// The next capture reuses this storage. Refuse a display resize so a
@@ -265,7 +274,7 @@ impl ScreenCapture {
         let _physical = PhysicalPixels::enter()?;
         let [w, h] = self.size();
         verify_display(&self.display)?;
-        let [x, y] = self.display.origin;
+        let [x, y] = self.region.at;
         // SAFETY: the selected bitmap belongs to this thread. Release the
         // screen DC on every path and flush pending writes before borrowing
         // the pixels. The mutable receiver prevents another blit meanwhile.

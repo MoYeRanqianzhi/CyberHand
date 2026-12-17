@@ -20,6 +20,15 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 pub type Point = [i32; 2];
 
+/// A rectangle in physical pixels, with an inclusive top-left point and
+/// a positive width and height. A capture never spans multiple outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Region {
+    pub at: Point,
+    pub size: Point,
+}
+
 // Keep a complete stroke small enough to preflight before injecting any input.
 // Even the longest gesture generates at most 7,500 timed pointer moves.
 pub(crate) const MAX_STROKE_POINTS: usize = 2048;
@@ -39,6 +48,27 @@ pub struct Display {
 impl Display {
     pub fn size(&self) -> Point {
         [self.width, self.height]
+    }
+
+    /// The complete output in absolute desktop coordinates.
+    pub fn bounds(&self) -> Region {
+        Region {
+            at: self.origin,
+            size: self.size(),
+        }
+    }
+
+    // Compare the size with the remaining pixels instead of adding an
+    // untrusted width to a signed origin. Refuse to clamp or capture a
+    // neighbor's pixels when the requested rectangle crosses a boundary.
+    fn check_region(&self, region: Region) -> Result<()> {
+        let [x, y] = self.local_point(region.at)?;
+        let [w, h] = region.size;
+        ensure!(
+            (1..=self.width - x).contains(&w) && (1..=self.height - y).contains(&h),
+            "region must have positive dimensions and fit inside one display"
+        );
+        Ok(())
     }
 
     pub fn contains(&self, point: Point) -> bool {
@@ -349,6 +379,23 @@ impl Desktop {
         self.selected
             .as_ref()
             .unwrap_or_else(|| self.native.primary())
+    }
+    // Bind the region to the same monitor identity used for live layout
+    // checks. Only an explicit selection makes the incoming point local.
+    pub(crate) fn resolve_region(&self, mut region: Region) -> Result<(Display, Region)> {
+        let output = if let Some(selected) = &self.selected {
+            region.at = selected.desktop_point(region.at)?;
+            selected.clone()
+        } else if self.native.primary().contains(region.at) {
+            self.native.primary().clone()
+        } else {
+            displays()?
+                .into_iter()
+                .find(|d| d.contains(region.at))
+                .context("region starts outside the desktop")?
+        };
+        output.check_region(region)?;
+        Ok((output, region))
     }
     /// Scope capture and pointer coordinates to the same output. A point
     /// on its image is translated exactly once, at the native input boundary.
@@ -710,6 +757,34 @@ mod tests {
         }
         for p in [[-1, 0], [1920, 0], [0, 1080]] {
             assert!(left.desktop_point(p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn regions_require_positive_dimensions_within_one_signed_output() -> Result<()> {
+        let display = Display {
+            id: "left".into(),
+            origin: [-1920, -80],
+            width: 1920,
+            height: 1080,
+            primary: false,
+        };
+        display.check_region(display.bounds())?;
+        display.check_region(Region {
+            at: [-1, 999],
+            size: [1, 1],
+        })?;
+        for (at, size) in [
+            ([-1921, -80], [1, 1]),
+            ([-1, 999], [2, 1]),
+            ([-1, 999], [1, 2]),
+            ([-10, 100], [1, 0]),
+            ([-10, 100], [-1, 1]),
+            ([-1, 999], [i32::MAX, i32::MAX]),
+            ([i32::MIN, i32::MAX], [1, 1]),
+        ] {
+            assert!(display.check_region(Region { at, size }).is_err());
         }
         Ok(())
     }

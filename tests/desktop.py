@@ -320,9 +320,20 @@ def exercise():
                     p = (px - origin[0], py - origin[1])
                     r, g, b = image.getpixel(p)
                     assert r > 190 and g > 170 and b < 150, (p, r, g, b)
+            # Ask the native backend for the board alone. Its origin must
+            # map each painted vertex back to the same desktop pixel even
+            # when the selected screen starts away from the desktop origin.
+            left, top = pad.winfo_rootx(), pad.winfo_rooty()
+            size = (pad.winfo_width(), pad.winfo_height())
+            region = use_computer("--session", task, *select, "screenshot", "--region",
+                                  left - origin[0], top - origin[1], *size)
+            assert tuple(region["origin"]) == (left, top) and region["display"] == frame["display"]
+            with Image.open(region["path"]) as board:
+                assert board.size == size == (region["width"], region["height"])
+                for px, py in path:
+                    r, g, b = board.getpixel((px - left, py - top))
+                    assert r > 190 and g > 170 and b < 150, ((px, py), r, g, b)
                 if "--output" in sys.argv:
-                    left, top = pad.winfo_rootx() - origin[0], pad.winfo_rooty() - origin[1]
-                    board = image.crop((left, top, left + pad.winfo_width(), top + pad.winfo_height()))
                     with Path(sys.argv[sys.argv.index("--output") + 1]).open("xb") as f:
                         board.save(f, format="PNG")
             # Interrupt a running action from outside the operator. A real

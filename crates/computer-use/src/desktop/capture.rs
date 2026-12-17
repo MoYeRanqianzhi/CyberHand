@@ -1,6 +1,6 @@
 //! Keep the native surface and JPEG encoder on the same thread. A frame can
 //! then go directly from GDI or MIT-SHM to the codec without a BGRA copy.
-use super::{Desktop, Display, ScreenCapture, jpeg};
+use super::{Desktop, Display, Region, ScreenCapture, jpeg};
 use anyhow::{Context, Result};
 use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
@@ -22,14 +22,20 @@ type Request = oneshot::Sender<Result<Encoding>>;
 
 pub(super) struct Worker {
     display: Display,
+    region: Region,
     request: SyncSender<Request>,
 }
 
 impl Desktop {
-    pub(crate) async fn capture_jpeg(&self) -> Result<Encoding> {
-        let display = self.capture_display();
+    pub(crate) async fn capture_jpeg(&self, display: &Display, region: Region) -> Result<Encoding> {
         let (mut request, ready) = oneshot::channel();
-        if let Some(worker) = self.screenshots.take().filter(|w| w.display == *display) {
+        // The same size at a different origin must not reuse a worker
+        // bound to the previous pixels. Changing outputs also rebinds it.
+        if let Some(worker) = self
+            .screenshots
+            .take()
+            .filter(|w| w.display == *display && w.region == region)
+        {
             // A zero-capacity rendezvous can only succeed while the worker
             // is waiting. No request can land in an expiring worker's queue.
             match worker.request.try_send(request) {
@@ -48,7 +54,7 @@ impl Desktop {
             .name("cyberhand-screenshot".into())
             .spawn(move || {
                 let _permit = permit;
-                let mut screen = match ScreenCapture::for_display(&output) {
+                let mut screen = match ScreenCapture::for_region(&output, region) {
                     Ok(screen) => screen,
                     Err(e) => {
                         let _ = request.send(Err(e));
@@ -70,7 +76,7 @@ impl Desktop {
                     if request.send(Ok(result)).is_err() || image.is_closed() {
                         break;
                     }
-                    if image.send(jpeg(pixels, output.size())).is_err() {
+                    if image.send(jpeg(pixels, region.size)).is_err() {
                         break;
                     }
                     // A burst may reuse one surface. Keep the other slot
@@ -86,6 +92,7 @@ impl Desktop {
             })?;
         self.screenshots.set(Some(Worker {
             display: display.clone(),
+            region,
             request: send,
         }));
         ready.await.context("screenshot worker stopped")?
@@ -108,8 +115,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an interactive desktop"]
     async fn screenshot_workers_release_and_revalidate() -> Result<()> {
-        let mut desktop = Desktop::open()?;
-        let encoded = desktop.capture_jpeg().await?.await??;
+        let desktop = Desktop::open()?;
+        let display = desktop.capture_display();
+        let capture = || desktop.capture_jpeg(display, display.bounds());
+        let encoded = capture().await?.await??;
         assert!(encoded.starts_with(&[0xff, 0xd8]) && encoded.ends_with(&[0xff, 0xd9]));
         released().await?;
 
@@ -118,19 +127,23 @@ mod tests {
         for _ in 0..8 {
             tokio::select! {
                 biased;
-                result = desktop.capture_jpeg() => drop(result?),
+                result = capture() => drop(result?),
                 () = tokio::task::yield_now() => {}
             }
         }
-        drop(desktop.capture_jpeg().await?);
+        drop(capture().await?);
         released().await?;
 
         // A warm capture for another output must never supply this image.
-        desktop.capture_jpeg().await?.await??;
+        capture().await?.await??;
         let mut missing = desktop.capture_display().clone();
         missing.id.push_str("-unavailable");
-        desktop.selected = Some(missing);
-        assert!(desktop.capture_jpeg().await.is_err());
+        assert!(
+            desktop
+                .capture_jpeg(&missing, missing.bounds())
+                .await
+                .is_err()
+        );
         released().await
     }
 }

@@ -155,6 +155,35 @@ def xvfb(warm_cursor=None):
     return bounds, marker, point, lambda: None
 
 
+def check_region(send, display, white, local):
+    # Alternate two same-sized captures on opposite patches. Reusing the
+    # previous origin or cropping the wrong monitor inverts the colors.
+    x, y = display["origin"]
+    for cx, light in [(128, white), (192, not white)]:
+        origin = [x + cx - 15, y + 136]
+        scope = ("--display", display["id"]) if local else ()
+        at = [cx - 15, 136] if local else origin
+        result = send(*scope, "--no-cursor", "screenshot", "--base64",
+                      "--region", *map(str, at), "31", "17")
+        assert result["status"] == "ok" and result["display"] == display["id"], result.get("error")
+        assert result["origin"] == origin and (result["width"], result["height"]) == (31, 17)
+        assert "path" not in result
+        with Image.open(io.BytesIO(base64.b64decode(result["jpeg_base64"], validate=True))) as img:
+            assert img.size == (31, 17)
+            for p in [(0, 0), (15, 8), (30, 16)]:
+                assert_marker(img.getpixel(p), light)
+
+
+def assert_marker(rgb, light):
+    color = 0xffffff if light else 0
+    if os.name == "nt":
+        # STATIC rectangles use the current system highlight and dark
+        # shadow. The latter is often gray even on a light theme.
+        color = c.windll.user32.GetSysColor(20 if light else 21)
+    expected = color.to_bytes(4, "little")[:3]
+    assert all(abs(a-b) < 10 for a, b in zip(rgb, expected)), (rgb, expected)
+
+
 def check_frame(result, display, white):
     assert result["status"] == "ok" and result["display"] == display["id"]
     for field in ("origin", "width", "height"):
@@ -165,13 +194,7 @@ def check_frame(result, display, white):
         # identical monitors. Never print or persist unrelated desktop pixels.
         values = [img.getpixel((x, 144)) for x in (128, 192)]
         for rgb, light in zip(values, (white, not white)):
-            color = 0xffffff if light else 0
-            if os.name == "nt":
-                # STATIC rectangles use the current system highlight and
-                # dark shadow. The latter is often gray even on a light theme.
-                color = c.windll.user32.GetSysColor(20 if light else 21)
-            expected = color.to_bytes(4, "little")[:3]
-            assert all(abs(a-b) < 10 for a, b in zip(rgb, expected)), (display, values)
+            assert_marker(rgb, light)
         print(display["id"], img.size, display["origin"], values, flush=True)
 
 
@@ -253,6 +276,7 @@ def exercise(binary, env):
     time.sleep(.2)
     select = ("--display", secondary["id"])
     capture = ("--no-cursor", "screenshot", "--base64")
+    check_region(lambda *args: invoke(binary, env, *args), secondary, False, False)
     shot = invoke(binary, env, *select, *capture)
     check_frame(shot, secondary, False)
     task = shot["session"]
@@ -265,6 +289,15 @@ def exercise(binary, env):
         resumed = send("--continue", *select, *capture)
         assert resumed["session"] == task
         check_frame(resumed, secondary, False)
+        check_frame(send("--session", task, *capture), primary, True)
+        for display in (primary, secondary):
+            for local in (True, False):
+                check_region(send, display, display is primary, local)
+        # Invalid requests must never save or return a partial image.
+        for bounds_arg in [(0, 0, 0, 1), (-1, 0, 2, 2), (0, 0, 1, 2147483647),
+                           (secondary["width"] - 1, 1, 2, 1)]:
+            bad = send(*select, *capture, "--region", *map(str, bounds_arg))
+            assert bad["status"] == "error" and "jpeg_base64" not in bad and "path" not in bad
         check_frame(send("--session", task, *capture), primary, True)
         assert "unknown display" in send("--display", "missing-output", "wait", "0")["error"]
         for x, y in [(-1, 0), (secondary["width"], 0), (0, secondary["height"])]:

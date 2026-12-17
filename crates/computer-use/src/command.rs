@@ -53,6 +53,9 @@ pub enum Action {
     /// Inspect the live system pointer without acquiring physical input.
     Pointer,
     Screenshot,
+    /// Capture a single rectangle. Its origin is a signed desktop point
+    /// unless the request explicitly selects a display.
+    ScreenshotRegion(desktop::Region),
     Coordinate(desktop::Action),
     Snapshot,
     ListWindows,
@@ -91,9 +94,11 @@ impl Stroke {
 impl Action {
     pub fn input(&self) -> Input {
         match self {
-            Self::ListDisplays | Self::Pointer | Self::Screenshot | Self::Coordinate(_) => {
-                Input::Coordinate
-            }
+            Self::ListDisplays
+            | Self::Pointer
+            | Self::Screenshot
+            | Self::ScreenshotRegion(_)
+            | Self::Coordinate(_) => Input::Coordinate,
             Self::Snapshot | Self::ListWindows | Self::Accessibility(_) => Input::Accessibility,
         }
     }
@@ -105,7 +110,18 @@ impl Action {
             (Input::Coordinate, Some("list-displays")) if args.len() == 1 => Self::ListDisplays,
             (Input::Coordinate, Some("pointer")) if args.len() == 1 => Self::Pointer,
             (Input::Coordinate, Some("screenshot")) => {
-                return Ok((Self::Screenshot, Some(Screenshot::try_parse_from(args)?)));
+                let options = Screenshot::try_parse_from(args)?;
+                let action = match options.region.as_slice() {
+                    [] => Self::Screenshot,
+                    &[x, y, w, h] => Self::ScreenshotRegion(desktop::Region {
+                        at: [x, y],
+                        size: [w, h],
+                    }),
+                    // A Vec collects every occurrence of the four arguments.
+                    // Reject ambiguity before opening a session or a file.
+                    _ => bail!("specify --region only once"),
+                };
+                return Ok((action, Some(options)));
             }
             (Input::Coordinate, Some("stroke")) => {
                 Self::Coordinate(Stroke::try_parse_from(args)?.action()?)
@@ -277,6 +293,43 @@ mod tests {
         assert_eq!(serde_json::to_value(action)?, json!({"kind":"pointer"}));
         assert!(Action::parse(Input::Accessibility, &args).is_err());
         assert!(Action::parse(Input::Coordinate, &["pointer".into(), "1".into()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn screenshot_region_keeps_file_delivery_out_of_ipc() -> Result<()> {
+        let parse = |args: &str| {
+            let args = args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            Action::parse(Input::Coordinate, &args)
+        };
+        let (action, delivery) = parse("screenshot --region -125 -4 101 75 --output private.jpg")?;
+        assert!(delivery.is_some());
+        let wire = serde_json::to_value(action)?;
+        assert_eq!(
+            wire,
+            json!({
+                "kind":"screenshot-region", "action":{"at":[-125,-4],"size":[101,75]}
+            })
+        );
+        assert!(matches!(
+            serde_json::from_value::<Action>(wire)?,
+            Action::ScreenshotRegion(_)
+        ));
+        assert!(matches!(
+            parse("screenshot --base64")?.0,
+            Action::Screenshot
+        ));
+        for invalid in [
+            "screenshot --region 0 1 2",
+            "screenshot --region 0 0 4 4 --region 0 0 5 5",
+            "screenshot --region 0 0 4 4 --base64 file.jpg",
+            "screenshot --region 2147483648 0 1 1",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 

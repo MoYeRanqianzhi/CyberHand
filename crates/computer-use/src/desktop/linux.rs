@@ -1,4 +1,4 @@
-use super::{Button, Display, Point, State, chord, key_index};
+use super::{Button, Display, Point, Region, State, chord, key_index};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, thread::sleep, time::Duration};
 use x11rb::{
@@ -313,7 +313,7 @@ impl Drop for SharedFrame {
 pub struct ScreenCapture {
     conn: RustConnection,
     root: Window,
-    size: Point,
+    region: Region,
     selected: Monitor,
     shared: Option<SharedFrame>,
     owned: Vec<u8>,
@@ -325,20 +325,34 @@ impl ScreenCapture {
 
     /// Bind the stream to one physical monitor in the X11 root.
     pub fn for_display(display: &Display) -> Result<Self> {
-        Self::open_region(Some(display.clone()))
+        Self::for_region(display, display.bounds())
     }
 
-    fn open_region(selected: Option<Display>) -> Result<Self> {
+    /// Read a rectangle in absolute desktop pixels. Both MIT-SHM and
+    /// GetImage transfer only this rectangle from the root window.
+    pub fn for_region(display: &Display, region: Region) -> Result<Self> {
+        Self::open_region(Some((display, region)))
+    }
+
+    fn open_region(selected: Option<(&Display, Region)>) -> Result<Self> {
         let (conn, root, root_size) = display()?;
         let mut outputs = open_monitors(&conn, root, root_size, false)?;
-        let selected = match selected {
-            Some(d) => outputs
-                .into_iter()
-                .find(|m| m.display == d)
-                .context("display changed before capture")?,
-            None => outputs.swap_remove(0),
+        let (selected, region) = match selected {
+            Some((d, region)) => (
+                outputs
+                    .into_iter()
+                    .find(|m| m.display == *d)
+                    .context("display changed before capture")?,
+                region,
+            ),
+            None => {
+                let primary = outputs.swap_remove(0);
+                let region = primary.display.bounds();
+                (primary, region)
+            }
         };
-        let size = selected.display.size();
+        selected.display.check_region(region)?;
+        let size = region.size;
         let bytes = size[0] as u64 * size[1] as u64 * 4;
         ensure!(
             bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
@@ -348,7 +362,7 @@ impl ScreenCapture {
         Ok(Self {
             conn,
             root,
-            size,
+            region,
             selected,
             shared,
             owned: Vec::new(),
@@ -356,7 +370,7 @@ impl ScreenCapture {
     }
 
     pub fn size(&self) -> Point {
-        self.size
+        self.region.size
     }
 
     fn check_layout(&self) -> Result<()> {
@@ -374,9 +388,9 @@ impl ScreenCapture {
         // long-lived video stream must not accumulate keyboard map events.
         while self.conn.poll_for_event()?.is_some() {}
         self.check_layout()?;
-        let origin = self.selected.display.origin;
+        let origin = self.region.at;
         if let Some(frame) = &self.shared {
-            let [w, h] = self.size;
+            let [w, h] = self.region.size;
             let image = self
                 .conn
                 .shm_get_image(
@@ -400,7 +414,7 @@ impl ScreenCapture {
             // request requires an exclusive borrow of this same stream.
             Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), frame.len) })
         } else {
-            self.owned = read_image(&self.conn, self.root, origin, self.size)?;
+            self.owned = read_image(&self.conn, self.root, origin, self.region.size)?;
             self.check_layout()?;
             Ok(&self.owned)
         }
@@ -692,9 +706,20 @@ mod tests {
         for change_origin in [true, false] {
             let target = desktop.capture_display().clone();
             let mut stream = ScreenCapture::for_display(&target)?;
+            let mut tile = ScreenCapture::for_region(
+                &target,
+                Region {
+                    at: target.desktop_point([12, 30])?,
+                    size: [15, 7],
+                },
+            )?;
             stream.frame()?;
+            assert_eq!(tile.frame()?.len(), 15 * 7 * 4);
             desktop.native.verify(&target)?;
-            desktop.capture_jpeg().await?.await??;
+            desktop
+                .capture_jpeg(&target, target.bounds())
+                .await?
+                .await??;
 
             conn.randr_delete_monitor(root, right.name)?.check()?;
             if change_origin {
@@ -704,9 +729,15 @@ mod tests {
             }
             conn.randr_set_monitor(root, right.clone())?.check()?;
             assert!(stream.frame().is_err());
+            assert!(tile.frame().is_err());
             assert!(desktop.native.verify(&target).is_err());
             desktop.native.verify(&secondary)?;
-            assert!(desktop.capture_jpeg().await.is_err());
+            assert!(
+                desktop
+                    .capture_jpeg(&target, target.bounds())
+                    .await
+                    .is_err()
+            );
             desktop.refresh()?;
             let updated = desktop.capture_display();
             assert_eq!(updated.size(), target.size());
@@ -720,7 +751,11 @@ mod tests {
                 }
             );
         }
-        desktop.capture_jpeg().await?.await??;
+        let target = desktop.capture_display();
+        desktop
+            .capture_jpeg(target, target.bounds())
+            .await?
+            .await??;
         Ok(())
     }
 }

@@ -58,8 +58,9 @@ Coordinate actions (physical pixels, positive scroll right/down)
                    for pointer actions, including drags between displays.
   --display ID     Capture this output and use its local pixels for this call.
                    Repeat on resume. Keyboard input still follows focus.
-  screenshot [--output FILE | FILE | --base64]
+  screenshot [--region X Y WIDTH HEIGHT] [--output FILE | FILE | --base64]
       Returns display ID, desktop origin, width and height.
+      A region must fit on one display. Use desktop pixels unless --display is set.
       Default: unique temporary JPEG with an absolute path.
       FILE must be new. --base64 returns jpeg_base64 without writing a file.
   move X Y   click X Y [BUTTON]   double X Y [BUTTON]   drag X Y TO_X TO_Y [BUTTON]

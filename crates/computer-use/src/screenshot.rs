@@ -15,6 +15,8 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(name = "screenshot", disable_help_flag = true)]
 pub struct Screenshot {
+    #[arg(long, num_args = 4, value_names = ["X", "Y", "WIDTH", "HEIGHT"], allow_negative_numbers = true)]
+    pub(crate) region: Vec<i32>,
     #[arg(value_name = "FILE", conflicts_with = "output")]
     file: Option<PathBuf>,
     #[arg(long, value_name = "FILE")]

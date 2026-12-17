@@ -119,12 +119,19 @@ with subprocess.Popen(
 | 调用 | 保存方式 |
 | --- | --- |
 | `cyberhand use screenshot` | 在系统临时目录按任务保存 JPEG，返回 `path` |
+| `cyberhand use screenshot --region 120 80 640 360` | 从桌面坐标 `(120, 80)` 开始，只采集 640×360 像素。可配合选屏、文件名或 `--base64` |
 | `cyberhand use screenshot --output "review 1.jpg"` | 保存到指定的新文件，返回绝对路径。也可写成 `screenshot "review 1.jpg"` |
 | `cyberhand use screenshot --base64` | 直接在 JSON 的 `jpeg_base64` 中返回图片，不写截图文件。适用于两端不共享文件系统的情况 |
 
 默认目录在 Windows 上为系统临时目录下的 `cyberhand\screenshots\<任务 UUID>\`。Linux 使用 `$TMPDIR/cyberhand-<UID>/screenshots/<任务 UUID>/`，未设置 `TMPDIR` 时从 `/tmp` 开始。Linux 的专属目录和文件仅限当前用户访问。临时目录不可用时会报错，不会改写到项目目录。
 
 CyberHand 不主动删除截图。系统可能随时回收临时文件，也可能长期保留。需要长期保存时用 `--output` 指定文件名，父目录必须存在，已有文件不会被覆盖。需要避免截图落盘时用 `--base64`，并避免记录标准输出。`exec` 内部的画面观察不写入截图目录。
+
+### 局部截图
+
+`--region X Y WIDTH HEIGHT` 由系统直接采集矩形内的像素。默认按全桌面坐标定位，允许负原点。指定 `--display ID` 时，`X Y` 从这块屏幕的左上角算起。宽高必须为正，矩形必须完整落在一块屏幕内。越界、跨屏或落入屏幕间隙都会报错。
+
+返回的 `origin` 始终是图片左上角的全桌面坐标。将图片内的点加上 `origin`，即可用不带 `--display` 的 `move` 或 `click` 操作。继续使用同一个 `--display` 时，只需加上截取时传入的 `X Y`。例如，区域从屏内 `(120, 80)` 开始，图片中的 `(10, 20)` 对应屏内的 `(130, 100)`。
 
 ## 多显示器与坐标
 
@@ -140,7 +147,7 @@ CyberHand 不主动删除截图。系统可能随时回收临时文件，也可�
 | `exec` | 默认看主屏 | 仅使用当前画面的局部坐标 |
 | `use --display ID` 或 `exec --display ID` | 指定屏幕 | 该屏左上角为 `(0,0)`，指针目标和拖动路径限于该屏 |
 
-截图结果中的 `display` 和 `origin` 描述图片覆盖的屏幕。转为全桌面坐标时，把原点加到图片坐标上。例如，副屏原点为 `[2560,0]`，图中 `(128,144)` 对应全桌面的 `(2688,144)`。指定 `--display` 时直接使用图中坐标，无需自己加偏移或乘系统缩放比例。
+整屏截图的 `display` 和 `origin` 描述图片覆盖的屏幕。转为全桌面坐标时，把原点加到图片坐标上。例如，副屏原点为 `[2560,0]`，图中 `(128,144)` 对应全桌面的 `(2688,144)`。指定 `--display` 时直接使用整屏图中的坐标，无需自己加偏移或乘系统缩放比例。
 
 ```powershell
 $screens = (& $ch use list-displays | ConvertFrom-Json).data.displays
@@ -248,7 +255,7 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 
 ```text
 list-displays             pointer
-screenshot [--output 文件 | 文件 | --base64]
+screenshot [--region X Y WIDTH HEIGHT] [--output 文件 | 文件 | --base64]
 move X Y                  click X Y [BUTTON]
 double X Y [BUTTON]       drag X Y X2 Y2 [BUTTON]
 stroke --duration-ms MS [--button BUTTON] X Y X Y ...

@@ -43,11 +43,11 @@ pub struct Response {
 
 // Coordinates in screenshots and pointer observations share the same
 // physical monitor metadata. The primary need not start at the origin.
-fn describe_display(info: &mut Value, display: &desktop::Display) {
-    info["display"] = json!(display.id);
-    info["origin"] = json!(display.origin);
-    info["width"] = json!(display.width);
-    info["height"] = json!(display.height);
+fn describe_region(info: &mut Value, id: &str, region: desktop::Region) {
+    info["display"] = json!(id);
+    info["origin"] = json!(region.at);
+    info["width"] = json!(region.size[0]);
+    info["height"] = json!(region.size[1]);
 }
 
 impl Response {
@@ -142,7 +142,7 @@ impl Computer {
                     at = selected.local_point(at)?;
                 }
                 if let Some(display) = output {
-                    describe_display(info, &display);
+                    describe_region(info, &display.id, display.bounds());
                 }
                 info["data"] = json!({"at": at});
                 info["status"] = json!("ok");
@@ -166,7 +166,12 @@ impl Computer {
                 if !data.is_null() {
                     info["data"] = data;
                 }
-                jpeg = image;
+                if let Some(image) = image {
+                    if let Some((id, region)) = image.crop {
+                        describe_region(info, &id, region);
+                    }
+                    jpeg = Some(image.jpeg);
+                }
                 task.session.record("direct", &summary)?;
                 info["status"] = json!("ok");
                 Ok(())
@@ -227,7 +232,8 @@ impl Computer {
             } else if goal.is_some() {
                 device.select_primary();
             }
-            describe_display(info, device.capture_display());
+            let display = device.capture_display();
+            describe_region(info, &display.id, display.bounds());
             Backend::Coordinate(device)
         } else {
             Backend::Accessibility(

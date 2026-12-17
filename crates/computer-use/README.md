@@ -22,26 +22,39 @@ Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要
 [dependencies]
 cyberhand-computer-use = { path = "crates/computer-use" }
 tokio = { version = "1", features = ["macros", "rt"] }
+
+# MSVC 下避免 CMake 的 Debug 配置为 JPEG 另选一套调试运行库。
+[profile.dev.package.turbojpeg-sys]
+opt-level = 3
+debug = false
 ```
 
 ## 进程内调用
 
-在启用了时间和 I/O 的 Tokio 运行时中使用。单次操作创建一个 `Computer` 即可。连续操作时在同一线程上复用它，可保留桌面连接及短期光标资源。下面的示例用同一个控制器截取两张图，JPEG 只在内存中传递。
+在启用了时间和 I/O 的 Tokio 运行时中使用。单次操作创建一个 `Computer` 即可。连续操作时在同一线程上复用它，可保留桌面连接及短期光标资源。下面的示例先截主屏，再在同一任务下截取该屏左上角的 32×32 像素，JPEG 只在内存中传递。
 
 ```rust
-use cyberhand_computer_use::{Action, Computer, Options, Request, config};
+use cyberhand_computer_use::{Action, Computer, Options, Request, config, desktop::Region};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let computer = Computer::new(config::home()?)?;
-    let mut options = Options::default();
-    for _ in 0..2 {
-        let request = Request::new(Action::Screenshot, options)?;
-        let frame = computer.execute(request).await.into_result()?;
-        let id = frame.info["session"].as_str().unwrap().to_owned();
-        println!("{} bytes", frame.jpeg.unwrap().len());
-        options = Options { session: Some(id), ..Options::default() };
-    }
+    let request = Request::new(Action::Screenshot, Options::default())?;
+    let frame = computer.execute(request).await.into_result()?;
+    println!("{} bytes", frame.jpeg.ok_or("missing screenshot")?.len());
+
+    let options = Options {
+        session: Some(frame.info["session"].as_str().ok_or("missing task")?.to_owned()),
+        display: Some(frame.info["display"].as_str().ok_or("missing display")?.to_owned()),
+        ..Options::default()
+    };
+    let area = Region { at: [0, 0], size: [32, 32] };
+    let request = Request::new(Action::ScreenshotRegion(area), options)?;
+    let tile = computer.execute(request).await.into_result()?;
+    assert_eq!(tile.info["origin"], frame.info["origin"]);
+    assert_eq!(tile.info["width"], 32);
+    assert_eq!(tile.info["height"], 32);
+    println!("{} bytes", tile.jpeg.ok_or("missing tile")?.len());
     Ok(())
 }
 ```
@@ -76,6 +89,8 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 
 `Display::contains` 接受全桌面坐标，`Display::desktop_point` 将屏内坐标转换为全桌面坐标，`Display::local_point` 执行逆向转换。两种转换均拒绝超出该屏的点。已经通过 `Options.display` 指定屏幕时，直接传入图像坐标即可。X11 缺少 RandR 1.5 时只提供根窗口这一块逻辑屏幕。
 
+局部截图使用 `Action::ScreenshotRegion(desktop::Region { at: [120, 80], size: [640, 360] })`。默认将 `at` 解释为全桌面坐标，指定 `Options.display` 时改用屏内坐标。矩形需要完整落在一块显示器上。返回的 `origin` 始终是图片左上角的全桌面坐标，`width` 和 `height` 是实际图像尺寸。使用局部截图中的点操作时，先加上截图偏移。
+
 `Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。无障碍操作不注入键鼠事件。
 
 从 `info["data"]["windows"]` 中取得窗口 `id`，通过 `Options.window_id` 指定快照目标。操作控件时将快照的任务 ID 传入 `Options.session`，使用 `info["data"]["nodes"]` 中的完整 `ref_id`。每个任务仅保留最新快照的引用。控件不可用或身份改变时重新观察，避免重复提交已经生效的动作。
@@ -85,6 +100,8 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 需要自行编码或分析像素时，在采集线程上创建 `let mut screen = cyberhand_computer_use::desktop::ScreenCapture::open()?`。先取 `screen.size()`，再重复调用 `screen.frame()?`。返回的借用切片按从上到下、每像素四字节 BGRA 排列，第四个字节不用作透明度。下一帧会复用采集内存，需要长期保存时请自行复制。显示尺寸变化后重新打开采集器并更新坐标范围。
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
+
+`ScreenCapture::for_region(&output, region)` 只分配并读取指定矩形的像素。此底层接口的 `region.at` 始终使用全桌面坐标。若已有屏内坐标，用 `output.desktop_point([x, y])?` 转换。每次读取都会核对原显示器的身份和布局。
 
 用 `desktop::jpeg(data, size)?` 将一帧编码为质量 85、色度采样 4:2:0 的 JPEG。下面的命令用相同的合成图比较两种编码器的耗时、输出大小和 RGB 平均绝对误差。它无需桌面，只测编码耗时，不包括屏幕采集和 IPC。
 
