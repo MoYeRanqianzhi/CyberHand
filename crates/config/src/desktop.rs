@@ -1,4 +1,4 @@
-//! Cursor presentation belongs to the desktop, independent of any model.
+//! Desktop preferences are independent of models and their credentials.
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,60 @@ pub struct Cursor {
     pub detail: Detail,
 }
 
+/// Consecutive key presses, with a release between steps. The time limit
+/// applies to each pair of adjacent presses, even for longer sequences.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stop {
+    pub keys: Vec<String>,
+    pub interval_ms: u32,
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        Self {
+            keys: vec!["esc".into(), "esc".into()],
+            interval_ms: 400,
+        }
+    }
+}
+
+impl Stop {
+    /// Resolve key names against the active keyboard only when arming a
+    /// desktop task. An offline profile reader cannot know its layout.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=32).contains(&self.keys.len()),
+            "stop.keys requires 1 to 32 keys"
+        );
+        ensure!(self.interval_ms > 0, "stop.interval_ms must be positive");
+        ensure!(
+            self.keys
+                .iter()
+                .all(|k| !k.trim().is_empty() && !k.contains('+')),
+            "stop.keys requires separate key names in press order"
+        );
+        Ok(())
+    }
+}
+
+/// The resident service reloads both policies in one read per request.
+/// Model sections are skipped without opening the catalog or credentials.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct DesktopSettings {
+    pub cursor: Cursor,
+    pub stop: Stop,
+}
+
+impl DesktopSettings {
+    pub fn read(home: &std::path::Path) -> Result<Self> {
+        let settings: Self = crate::jsonc::read(home, "config")?;
+        settings.stop.validate()?;
+        Ok(settings)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Input {
@@ -43,15 +97,8 @@ pub fn home() -> Result<PathBuf> {
 }
 
 impl Cursor {
-    // Read only the cursor section. No model configuration or credentials
-    // need to be retained by a desktop controller or a resident service.
     pub fn read(home: &std::path::Path) -> Result<Self> {
-        #[derive(Default, Deserialize)]
-        struct Profile {
-            #[serde(default)]
-            cursor: Cursor,
-        }
-        Ok(crate::jsonc::read::<Profile>(home, "config")?.cursor)
+        Ok(DesktopSettings::read(home)?.cursor)
     }
 
     pub fn visible(&self, disable: bool) -> Result<bool> {

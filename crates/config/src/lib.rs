@@ -6,7 +6,7 @@ mod models;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-pub use desktop::{Cursor, Detail, Input, home};
+pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
 pub use models::{Api, Cost, Modality, Model};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, path::Path};
@@ -55,6 +55,7 @@ pub struct Exec {
 struct Settings {
     exec: Exec,
     cursor: Cursor,
+    stop: Stop,
     // Initial profiles supplied complete endpoints directly in config.json.
     // Keep them addressable by their original unqualified name.
     default: String,
@@ -64,6 +65,7 @@ struct Settings {
 pub struct Config {
     pub exec: Exec,
     pub cursor: Cursor,
+    pub stop: Stop,
     pub models: BTreeMap<String, Model>,
 }
 
@@ -72,9 +74,11 @@ impl Config {
         let Settings {
             mut exec,
             cursor,
+            stop,
             default,
             models,
         } = jsonc::read(home, "config")?;
+        stop.validate()?;
         if !default.is_empty() {
             ensure!(exec.model.is_empty(), "choose either exec.model or default");
             exec.model = default;
@@ -82,6 +86,7 @@ impl Config {
         Ok(Self {
             exec,
             cursor,
+            stop,
             models: models::catalog(home, models)?,
         })
     }

@@ -4,6 +4,40 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn direct_and_model_tasks_read_the_same_stop_policy() -> Result<()> {
+    use cyberhand_config::{DesktopSettings, Stop};
+    let dir = tempdir()?;
+    let read = || DesktopSettings::read(dir.path());
+    let config = dir.path().join("config.jsonc");
+    let defaults = read()?.stop;
+    assert_eq!(defaults.keys, ["esc", "esc"]);
+    assert_eq!(defaults.interval_ms, 400);
+    assert_eq!(Config::read(dir.path())?.stop, defaults);
+    fs::write(
+        &config,
+        r#"{"stop":{"keys":["f8","F9","f8"],"interval_ms":270,}}"#,
+    )?;
+    let custom = Config::read(dir.path())?.stop;
+    assert_eq!(custom, read()?.stop);
+    assert_eq!(custom.keys, ["f8", "F9", "f8"]);
+    assert_eq!(custom.interval_ms, 270);
+    fs::write(&config, r#"{"stop":{"keys":["F8"]}}"#)?;
+    assert_eq!(read()?.stop.interval_ms, Stop::default().interval_ms);
+    for invalid in [
+        r#""keys":[]"#,
+        r#""keys":[" "]"#,
+        r#""keys":["ctrl+esc"]"#,
+        r#""interval_ms":0"#,
+        r#""interval_ms":-1"#,
+        r#""interval":1"#,
+    ] {
+        fs::write(&config, format!(r#"{{"stop":{{{invalid}}}}}"#))?;
+        assert!(read().is_err() && Config::read(dir.path()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_modalities_and_effort_precedence() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();
