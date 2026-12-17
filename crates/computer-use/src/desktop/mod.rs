@@ -1,6 +1,7 @@
 //! Common physical input boundary. Mouse and key events are only issued here,
 //! never by an accessibility target or an untrusted transport command.
 mod capture;
+mod stop;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use capture::capture_helper;
@@ -434,7 +435,7 @@ fn covered_segment(from: Point, to: Point, outputs: &[Display]) -> bool {
 pub struct Takeover;
 impl std::fmt::Display for Takeover {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("user input detected; control returned to the user")
+        f.write_str("The user stopped desktop control with the stop shortcut. The last action may have partially executed. Do not resume without user permission.")
     }
 }
 impl std::error::Error for Takeover {}
@@ -450,6 +451,17 @@ struct State {
 }
 
 impl State {
+    fn has_key(&self, key: u8) -> bool {
+        self.keys[usize::from(key / 8)] & (1 << (key % 8)) != 0
+    }
+
+    // A missing owned key or button invalidates the gesture. Additional
+    // inputs are temporary contention and pointer position is never a stop.
+    fn owns(&self, held: &Self) -> bool {
+        self.buttons & held.buttons == held.buttons
+            && self.keys.iter().zip(held.keys).all(|(a, b)| a & b == b)
+    }
+
     fn set_key(&mut self, key: u8, down: bool) {
         let byte = &mut self.keys[usize::from(key / 8)];
         let mask = 1 << (key % 8);
@@ -528,8 +540,7 @@ impl Desktop {
     pub(crate) fn select_primary(&mut self) {
         self.selected = Some(self.native.primary().clone());
     }
-    // Rebase only between actions. Movement during an active operation still
-    // hands control back to the user, including on a reused connection.
+    // Reuse only the physical connection, never a previous gesture's state.
     pub(crate) fn refresh(&mut self) -> Result<()> {
         self.native.refresh()?;
         self.selected = None;
@@ -543,27 +554,53 @@ impl Desktop {
         self.native.pixels(self.capture_display())
     }
 
-    // A grab by a human takes precedence. Check while the model is waiting,
-    // and again before each event so a stale response cannot move the mouse
-    // back onto an old target after a takeover.
-    fn check(&self) -> Result<()> {
-        if self.native.state()? != self.expected.get() {
-            return Err(Takeover.into());
+    // Do not borrow a user's held modifiers, type into their chord or drag
+    // their pressed button. Poll only during actual contention. The stop
+    // listener remains live while an action waits for a clean boundary.
+    async fn ready(&self) -> Result<Point> {
+        let expected = self.expected.get();
+        let mut state = self.native.state()?;
+        if state.buttons == expected.buttons && state.keys == expected.keys {
+            return Ok(state.at);
         }
-        Ok(())
+        // A foreground switch or a monitor change during contention can
+        // invalidate the original destination. Bound the wait so a stuck
+        // key cannot keep our own button or modifiers down indefinitely.
+        let focus = self.native.keyboard_target()?;
+        let limit = Instant::now() + Duration::from_secs(2);
+        while state.buttons != expected.buttons || state.keys != expected.keys {
+            ensure!(state.owns(&expected), "held input was released externally");
+            ensure!(Instant::now() < limit, "desktop input is busy");
+            sleep(Duration::from_millis(12)).await;
+            state = self.native.state()?;
+        }
+        ensure!(
+            self.native.keyboard_target()? == focus,
+            "keyboard focus or layout changed while waiting for input"
+        );
+        self.native.verify(self.capture_display())?;
+        Ok(state.at)
     }
-    pub async fn monitor(&self) -> Result<()> {
-        loop {
-            self.check()?;
-            sleep(Duration::from_millis(12)).await
+
+    /// Race this task-scoped listener against the action or model loop.
+    /// Dropping it unregisters keyboard events, including on cancellation.
+    pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
+        #[cfg(windows)]
+        {
+            windows::monitor(stop).await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.native.monitor(stop).await
         }
     }
-    fn move_to(&self, at: Point) -> Result<()> {
+
+    async fn move_to(&self, at: Point) -> Result<()> {
         let at = match &self.selected {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
-        self.check()?;
+        self.ready().await?;
         self.native.move_to(at)?;
         self.expected.set(State {
             at,
@@ -571,8 +608,21 @@ impl Desktop {
         });
         Ok(())
     }
+    // A user can move between a targeted move and the next button press,
+    // especially between the halves of a double click. Never click wherever
+    // the pointer happens to be. Reacquire only this explicit target.
+    async fn target(&self) -> Result<()> {
+        let at = self.expected.get().at;
+        if self.ready().await? != at {
+            if let Some(display) = &self.selected {
+                self.native.verify(display)?;
+            }
+            self.native.move_to(at)?;
+            ensure!(self.native.point()? == at, "cannot reach pointer target");
+        }
+        Ok(())
+    }
     fn down(&self, button: Button) -> Result<Hold<'_>> {
-        self.check()?;
         self.native.button(button, true)?;
         self.expected.set(State {
             buttons: 1 << (button as u8),
@@ -593,6 +643,7 @@ impl Desktop {
     ) -> Result<()> {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
+        self.target().await?;
         let source = self.native.pointer_window()?;
         let hold = self.down(button)?;
         let start = Instant::now();
@@ -625,9 +676,9 @@ impl Desktop {
                 next_window_check = offset + 100;
             }
             if point == previous {
-                self.check()?;
+                self.target().await?;
             } else {
-                self.move_to(point)?;
+                self.move_to(point).await?;
                 previous = point;
             }
         }
@@ -649,12 +700,6 @@ impl Desktop {
         if let Some(display) = &self.selected {
             a.validate(display.size())?;
             self.native.verify(display)?;
-            if matches!(a, Action::Scroll { at: None, .. }) {
-                ensure!(
-                    display.contains(self.expected.get().at),
-                    "move the pointer onto the selected display before scrolling"
-                );
-            }
         } else if !path.is_empty() {
             // The primary is rectangular. If all vertices are inside it,
             // preflight needs neither a fresh list nor a per-sample syscall.
@@ -685,7 +730,10 @@ impl Desktop {
             a.validate_with(|at| self.native.contains(at))?;
         }
         if let Action::Text { text } = a {
-            return self.native.type_text(text, || self.check()).await;
+            return self
+                .native
+                .type_text(text, async || self.ready().await.map(|_| ()))
+                .await;
         }
         // Resolve the complete chord before moving, so even an unavailable
         // last modifier leaves both the pointer and keyboard untouched.
@@ -699,7 +747,10 @@ impl Desktop {
                 .resolve_keys(modifiers.iter().map(|m| m.name()))?,
         };
         if let Some(p) = a.at() {
-            self.move_to(p)?
+            self.move_to(p).await?
+        }
+        if !keys.is_empty() {
+            self.ready().await?;
         }
         let target = matches!(a, Action::Hold { .. })
             .then(|| self.native.keyboard_target())
@@ -707,9 +758,6 @@ impl Desktop {
         // The button guard inside stroke drops first. A cancelling client
         // must never leave Ctrl held or release it before the drag finishes.
         let mut held = HeldKeys::press(keys, |key, down| {
-            if down {
-                self.check()?;
-            }
             self.native.key(key, down)?;
             let mut state = self.expected.get();
             state.set_key(key, down);
@@ -726,7 +774,10 @@ impl Desktop {
                 let end = Instant::now() + Duration::from_millis(*duration_ms);
                 loop {
                     sleep_until(end.min(Instant::now() + Duration::from_millis(50))).await;
-                    self.check()?;
+                    ensure!(
+                        self.native.state()?.owns(&self.expected.get()),
+                        "held input was released externally"
+                    );
                     ensure!(
                         Some(self.native.keyboard_target()?) == target,
                         "keyboard focus or layout changed during hold"
@@ -736,19 +787,29 @@ impl Desktop {
                     }
                 }
             }
-            Action::Scroll { dx, dy, .. } => {
+            Action::Scroll { dx, dy, at } => {
                 for (horizontal, delta) in [(false, *dy), (true, *dx)] {
                     for _ in 0..delta.unsigned_abs() {
-                        self.check()?;
+                        if at.is_some() {
+                            self.target().await?;
+                        } else {
+                            let current = self.ready().await?;
+                            ensure!(
+                                self.selected.as_ref().is_none_or(|d| d.contains(current)),
+                                "move the pointer onto the selected display before scrolling"
+                            );
+                        }
                         self.native.wheel(horizontal, delta.signum())?;
                         tokio::task::yield_now().await;
                     }
                 }
             }
             Action::Double { button, .. } | Action::Click { button, .. } => {
+                self.target().await?;
                 self.down(*button)?.release()?;
                 if matches!(a, Action::Double { .. }) {
                     sleep(Duration::from_millis(50)).await;
+                    self.target().await?;
                     self.down(*button)?.release()?;
                 }
             }

@@ -1,4 +1,7 @@
-use super::{Button, Display, Point, Region, State, key_index, text_chars};
+use super::{
+    Button, Display, Point, Region, State, Takeover, key_index, stop::Sequence, text_chars,
+};
+use crate::config::Stop;
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
@@ -64,7 +67,7 @@ impl Drop for PhysicalPixels {
 pub(crate) fn point() -> Result<Point> {
     // Even GetPhysicalCursorPos can return virtualized coordinates on a
     // DPI-unaware host thread. Read in the same space as BitBlt and the
-    // overlay so takeover detection compares actual screen pixels.
+    // overlay so targeting checks compare actual screen pixels.
     let _physical = PhysicalPixels::enter()?;
     let mut p = POINT::default();
     // SAFETY: the OS fills one writable POINT in the current desktop's space.
@@ -347,8 +350,10 @@ impl Native {
         point()
     }
     pub(super) fn state(&self) -> Result<State> {
+        // A desktop switch can also make GetAsyncKeyState report all zeroes.
+        let at = point()?;
         let mut s = State {
-            at: point()?,
+            at,
             ..Default::default()
         };
         // Only the high bit indicates a held key. The shared low bit can
@@ -362,8 +367,8 @@ impl Native {
                 VK_MBUTTON => s.buttons |= 2,
                 VK_RBUTTON => s.buttons |= 4,
                 // Windows reports both the generic modifier and its side.
-                // Compare the physical sides so Right Ctrl still interrupts
-                // an action that intentionally holds Left Ctrl.
+                // Compare physical sides to distinguish user-held Right Ctrl
+                // from an intentional Left Ctrl in a synthetic chord.
                 VK_CONTROL | VK_MENU | VK_SHIFT => (),
                 _ => s.set_key(k as u8, true),
             }
@@ -486,10 +491,14 @@ impl Native {
         }
         send(&[key(k, 0, flags)])
     }
-    pub(super) async fn type_text(&self, text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+    pub(super) async fn type_text(
+        &self,
+        text: &str,
+        check: impl AsyncFn() -> Result<()>,
+    ) -> Result<()> {
         let target = self.keyboard_target()?;
         for ch in text_chars(text) {
-            check()?;
+            check().await?;
             ensure!(
                 self.keyboard_target()? == target,
                 "keyboard focus or layout changed during text"
@@ -532,7 +541,7 @@ fn send(events: &[INPUT]) -> Result<()> {
 
 // Windows maps absolute input u to floor(u * span / 65536). Choose the
 // middle of the integer interval for this pixel. Mapping endpoints with
-// 65535 / (span - 1) can land one pixel off and trigger a false takeover.
+// 65535 / (span - 1) can land one pixel off the intended target.
 fn absolute_axis(pixel: i32, origin: i32, span: i32) -> Result<i32> {
     let offset = i64::from(pixel) - i64::from(origin);
     ensure!(
@@ -563,6 +572,10 @@ fn mouse(flags: u32, data: i32, [dx, dy]: Point) -> Result<()> {
         },
     }])
 }
+// Identify our own submissions, including Unicode packets, across CLI and
+// embedded tasks. An injected key from an assistive device can still stop us.
+const KEY_SOURCE: usize = 0x43484b59;
+
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -571,10 +584,117 @@ fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
                 wVk: vk,
                 wScan: scan,
                 dwFlags: flags,
+                dwExtraInfo: KEY_SOURCE,
                 ..Default::default()
             },
         },
     }
+}
+
+// Low-level keyboard notifications are delivered to the installing thread.
+// Keep its message queue independent of the embedding application's UI and
+// the async runtime. The callback never consumes keys or writes event data.
+struct Listener {
+    sequence: Sequence,
+    signal: Option<tokio::sync::oneshot::Sender<()>>,
+}
+thread_local! {
+    static LISTENER: std::cell::RefCell<Option<Listener>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION the OS supplies this structure for the
+        // synchronous duration of the callback. No pointer escapes it.
+        let e = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
+        if !(e.flags & LLKHF_INJECTED != 0 && e.dwExtraInfo == KEY_SOURCE)
+            && let Ok(key) = u8::try_from(e.vkCode)
+        {
+            LISTENER.with_borrow_mut(|slot| {
+                if let Some(listener) = slot
+                    && listener
+                        .sequence
+                        .event(key, e.flags & LLKHF_UP == 0, e.time)
+                    && let Some(signal) = listener.signal.take()
+                {
+                    let _ = signal.send(());
+                }
+            });
+        }
+    }
+    // SAFETY: forward the original hook parameters unchanged.
+    unsafe { CallNextHookEx(null_mut(), code, w, l) }
+}
+
+struct HookThread(u32, Option<std::thread::JoinHandle<()>>);
+
+impl Drop for HookThread {
+    fn drop(&mut self) {
+        // The worker publishes its ID only after it owns a message queue.
+        // Joining also fences the last callback before reuse of the device.
+        unsafe {
+            PostThreadMessageW(self.0, WM_QUIT, 0, 0);
+        }
+        if let Some(thread) = self.1.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub(crate) async fn monitor(stop: &Stop) -> Result<()> {
+    use windows_sys::Win32::System::{
+        LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId,
+    };
+    let sequence = Sequence::new(
+        stop,
+        |name| Ok(virtual_key(name)?.try_into()?),
+        State::default(),
+    )?;
+    let (signal, stopped) = tokio::sync::oneshot::channel();
+    let (ready, armed) = std::sync::mpsc::sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .name("stop-keys".into())
+        .spawn(move || {
+            // SAFETY: the thread owns its queue, hook and matching state until
+            // UnhookWindowsHookEx completes. No host window is subclassed.
+            unsafe {
+                let mut msg = MSG::default();
+                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                let hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(on_key),
+                    GetModuleHandleW(std::ptr::null()),
+                    0,
+                );
+                if hook.is_null() {
+                    let _ = ready.send(Err(std::io::Error::last_os_error()));
+                    return;
+                }
+                let mut sequence = sequence;
+                // Ignore auto-repeat from a key already held at task startup.
+                for key in 8..=254u8 {
+                    if !matches!(u16::from(key), VK_CONTROL | VK_MENU | VK_SHIFT)
+                        && GetAsyncKeyState(key.into()) < 0
+                    {
+                        sequence.mark_held(key);
+                    }
+                }
+                LISTENER.set(Some(Listener {
+                    sequence,
+                    signal: Some(signal),
+                }));
+                if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                UnhookWindowsHookEx(hook);
+                LISTENER.set(None);
+            }
+        })?;
+    let _guard = HookThread(armed.recv()??, Some(thread));
+    stopped.await?;
+    Err(Takeover.into())
 }
 fn virtual_key(s: &str) -> Result<u16> {
     if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() {

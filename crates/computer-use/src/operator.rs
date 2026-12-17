@@ -45,6 +45,22 @@ pub(crate) struct Captured {
 }
 
 impl Operator {
+    /// Run for the lifetime of a desktop action or a whole model loop.
+    /// Accessibility actions share the shortcut without reserving input.
+    pub async fn monitor(&self, stop: &crate::config::Stop) -> Result<()> {
+        if let Backend::Coordinate(device) = &self.backend {
+            return device.monitor(stop).await;
+        }
+        #[cfg(windows)]
+        {
+            crate::desktop::windows::monitor(stop).await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::desktop::linux::monitor_accessibility(stop).await
+        }
+    }
+
     pub fn desktop(&self) -> Result<&Desktop> {
         match &self.backend {
             Backend::Coordinate(d) => Ok(d),

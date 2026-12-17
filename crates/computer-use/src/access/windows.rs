@@ -614,7 +614,7 @@ fn deliver(e: &IUIAutomationElement, hwnd: isize, action: &Action, job: &Job) ->
                 // desktop. Verify desktop access before accepting silence.
                 crate::desktop::windows::point()?;
                 if (1..=254).any(|key| GetAsyncKeyState(key) < 0) {
-                    return Err(crate::desktop::Takeover.into());
+                    anyhow::bail!("focus requires idle keyboard and mouse buttons");
                 }
                 ensure!(
                     GetForegroundWindow() == hwnd as _,

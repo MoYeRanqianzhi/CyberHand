@@ -188,6 +188,28 @@ def exercise():
                     user.GetWindowThreadProcessId(foreground, ctypes.byref(pid))
                     assert pid.value == os.getpid(), "test process lost foreground"
 
+            # A separate input source plays the user. Deliver real downs
+            # and ups only to the disposable foreground window. Back-to-back
+            # transitions can both fit between two keyboard-state samples.
+            if os.name == "nt":
+                def user_key(name, down):
+                    code = {"esc": 27, "f8": 119, "f9": 120}[name]
+                    ctypes.windll.user32.keybd_event(code, 0, 0 if down else 2, 0)
+            else:
+                from gestures import Keyboard
+                keyboard = Keyboard()
+                stack.callback(keyboard.close, keyboard.display)
+
+                def user_key(name, down):
+                    sym = {"esc": 0xff1b, "f8": 0xffc5, "f9": 0xffc6}[name]
+                    keyboard.user_key(keyboard.code(keyboard.display, sym), down)
+
+            def tap(*names):
+                active()
+                for name in names:
+                    user_key(name, True)
+                    user_key(name, False)
+
             def assert_pointer(target):
                 # Measure independently from the DPI-aware fixture. A large
                 # control can receive a click even when scaling has shifted
@@ -350,8 +372,7 @@ def exercise():
                 if "--output" in sys.argv:
                     with Path(sys.argv[sys.argv.index("--output") + 1]).open("xb") as f:
                         board.save(f, format="PNG")
-            # Interrupt a running action from outside the operator. A real
-            # motion must release the held button without completing the drag.
+            # Human motion alone must not cancel even a held drag.
             releases = events.count("<ButtonRelease-1>")
 
             def interrupt(event):
@@ -359,11 +380,11 @@ def exercise():
 
             key = pad.bind("<ButtonPress-1>", interrupt, add=True)
             active()
-            cancelled = use_computer("--continue", "drag", x, y, x+140, y+35)
+            moved = use_computer("--continue", "drag", x, y, x+140, y+35)
             pad.unbind("<ButtonPress-1>", key)
-            assert cancelled["status"] == "handoff", cancelled
+            assert moved["status"] == "ok", moved
             assert events.count("<ButtonRelease-1>") == releases + 1, events
-            assert window.winfo_pointerxy() == (pad.winfo_rootx()+310, pad.winfo_rooty()+65)
+            assert_pointer((x+140, y+35))
 
             # A different storage directory cannot bypass the physical lock.
             # Wait for a fresh marker so the second process cannot win startup.
@@ -386,8 +407,45 @@ def exercise():
                 pad.event_generate("<Motion>", warp=True, x=280, y=35)
                 if os.name == "nt":
                     assert_cursor_tip((pad.winfo_rootx()+280, pad.winfo_rooty()+35))
+                active()
+                try:
+                    user_key("esc", True)
+                    user_key("esc", True)
+                    time.sleep(.08)
+                finally:
+                    user_key("esc", False)
+                time.sleep(.45)
+                tap("esc")
+                time.sleep(.1)
+                assert waiting.poll() is None, "motion, repeat or slow presses stopped the task"
+                tap("f8", "esc", "f8", "esc")
+                time.sleep(.08)
+                assert waiting.poll() is None, "unrelated key did not break the sequence"
+                tap("esc")
                 stop = json.loads(waiting.communicate(timeout=5)[0])
                 assert waiting.returncode == 0 and stop["status"] == "handoff", stop
+                assert stop["reason"] == "user_stop" and "user stopped" in stop["message"], stop
+
+            # Reload a custom sequence without restarting the daemon. A
+            # release must precede the next press even for different keys.
+            profile.write_text(json.dumps({"stop": {"keys": ["F8", "f9", "f8"], "interval_ms": 250}}))
+            previous = marker.read_bytes()
+            with subprocess.Popen([binary, "use", "--session", task, "wait", "4000"], env=env,
+                                  stdout=subprocess.PIPE,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as waiting:
+                deadline = time.monotonic() + 3
+                while marker.read_bytes() == previous and time.monotonic() < deadline:
+                    time.sleep(.01)
+                time.sleep(.1)
+                tap("esc", "esc", "f9", "f8", "f8", "f9")
+                time.sleep(.31)
+                tap("f8")
+                time.sleep(.08)
+                assert waiting.poll() is None, "wrong sequence or stale prefix"
+                tap("f9", "f8")
+                result = json.loads(waiting.communicate(timeout=2)[0])
+                assert result["status"] == "handoff" and result["reason"] == "user_stop", result
+            profile.write_text("{}")
             if os.name == "nt":
                 class CursorInfo(ctypes.Structure):
                     _fields_ = [("size", ctypes.c_uint), ("flags", ctypes.c_uint),
@@ -397,6 +455,7 @@ def exercise():
                 assert user.GetCursorInfo(ctypes.byref(info)) and info.flags & 1
                 assert not user.FindWindowW("STATIC", "CyberHand cursor")
             log = (Path(store) / "sessions" / (task + ".jsonl")).read_text()
+            assert log.count('"role":"interrupted"') == 2
             assert "CyberHand 42!" not in log and "jpeg_base64" not in log and first.name not in log
             other = use_computer("screenshot")
             assert other["session"] != task and Path(other["path"]).parent == folder.with_name(other["session"])

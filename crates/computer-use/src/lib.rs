@@ -25,13 +25,13 @@ pub mod session;
 
 use anyhow::{Context, Result, ensure};
 pub use command::{Action, Options, Origin, Request};
-use config::{Cursor, Detail, Input};
+use config::{Cursor, DesktopSettings, Detail, Input};
 use cursor::Overlay;
 use desktop::{Desktop, Takeover};
 use operator::{Backend, Operator};
 use serde_json::{Value, json};
 use session::{GoalIndex, History, Session};
-use std::{cell::RefCell, fs::File, path::PathBuf, time::Duration};
+use std::{cell::RefCell, fs::File, path::PathBuf};
 use tokio::sync::Mutex;
 
 /// A screenshot stays in memory until its recipient chooses how to deliver it.
@@ -167,14 +167,15 @@ impl Computer {
             }
             _ => {}
         }
+        let settings = DesktopSettings::read(&self.home)?;
         let mut task = self
-            .begin(&options, origin, Cursor::read(&self.home)?, None, info)
+            .begin(&options, origin, settings.cursor, None, info)
             .await?;
-        let watch = matches!(action, Action::Coordinate(_));
+        let watch = matches!(action, Action::Coordinate(_) | Action::Accessibility(_));
         let op = &task.operator;
         let result = tokio::select! {
             biased;
-            err = async { op.desktop()?.monitor().await }, if watch => err.map(|_| unreachable!()),
+            err = op.monitor(&settings.stop), if watch => err.map(|_| unreachable!()),
             value = op.perform(action) => value,
         };
         let mut jpeg = None;
@@ -316,14 +317,24 @@ pub struct Task<'a> {
 }
 
 impl Task<'_> {
+    /// Stop input and release the desktop before any report to a model.
+    /// The surviving session can record a reply but cannot operate the UI.
+    pub fn interrupt(mut self, info: &mut Value) -> Result<Session> {
+        info["status"] = json!("handoff");
+        info["reason"] = json!("user_stop");
+        info["message"] = json!(Takeover.to_string());
+        self.operator
+            .ui
+            .get_mut()
+            .finish()
+            .context("cannot close agent cursor")?;
+        self.session.record("interrupted", &Takeover.to_string())?;
+        Ok(self.session)
+    }
+
     pub async fn finish(mut self, result: Result<()>, info: &mut Value) -> Result<()> {
-        let takeover = result.as_ref().err().is_some_and(|e| e.is::<Takeover>());
-        if takeover {
-            info["status"] = json!("handoff");
-            info["message"] = json!(Takeover.to_string());
-            self.session.record("handoff", &Takeover.to_string())?;
-            self.operator.ui.get_mut().show(None, "已交还控制", false)?;
-            tokio::time::sleep(Duration::from_millis(180)).await;
+        if result.as_ref().err().is_some_and(|e| e.is::<Takeover>()) {
+            return self.interrupt(info).map(drop);
         }
         let ui = self.operator.ui.get_mut();
         // A handoff or failed operation ends the burst. Destroy its window
@@ -334,9 +345,7 @@ impl Task<'_> {
             ui.park(&self.owner.cursor)
         }
         .context("cannot close agent cursor")?;
-        if !takeover {
-            result?;
-        }
+        result?;
         if let Backend::Coordinate(device) = self.operator.backend {
             *self.owner.idle.borrow_mut() = Some(device);
         }

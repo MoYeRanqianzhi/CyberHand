@@ -16,7 +16,7 @@ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "crates/computer-use/msv
 
 把两处 `crates/computer-use` 改为相对于宿主工作区根目录的源码路径。切换工具链后，已有的 CMake 缓存可能仍沿用原来的参数。可用 `cargo build --release --target-dir target/msvc-release` 在新目录中构建，检查 libjpeg-turbo 的 `CMakeCache.txt` 中 `CMAKE_C_FLAGS_RELEASE` 是否包含 `/O2`。
 
-Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
+Windows 需要交互式桌面，Linux 需要 X11、XTEST，停止快捷键使用 XInput 2.1，绘制光标还需要 SHAPE 和 XFixes 4。
 
 ```toml
 [dependencies]
@@ -60,6 +60,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。检查 `info["status"]`，收到 `handoff` 后应停止输入。不要自动重放可能已送达的操作。
+
+`Computer::execute` 对每个操作单独读取 `config.json` 中的 `stop`。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。鼠标移动不会终止操作。用户按快捷键停止时，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。自建多步循环时，用 `Operator::monitor(&stop)` 与整个循环竞争，命中后取消循环并用 `Task::interrupt` 释放桌面。返回的 `Session` 可记录收尾说明。
 
 ### 连续拖动和绘画
 

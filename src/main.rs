@@ -25,7 +25,8 @@ enum Cli {
 
 Pointer actions use the observed image, on the primary display by default.
 Use "cyberhand use list-displays" for IDs. Select the display again on resume.
-Keyboard actions go to the focused application."#)]
+Keyboard actions go to the focused application.
+To stop, tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms)."#)]
     Exec {
         #[command(flatten)]
         options: Options,
@@ -56,6 +57,7 @@ Local service (optional)
   cyberhand use daemon start|status|stop
   cyberhand use connect      One JSON array of action arguments per line
   By default, use connects to an existing service or runs once locally.
+  To stop an action, tap Esc twice within 400 ms (config.json: stop.keys and stop.interval_ms).
 
 Coordinate actions (physical pixels, positive scroll right/down)
   list-displays    Read output IDs, origins and dimensions without starting a task.
@@ -178,7 +180,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
                 .await?;
             let result = tokio::select! {
                 biased;
-                err=async { state.operator.desktop()?.monitor().await }, if options.input==Input::Coordinate => err,
+                err=state.operator.monitor(&cfg.stop) => err,
                 result=req.run(&state.operator, &mut state.session, out)=>result,
             };
             state.finish(result, out).await

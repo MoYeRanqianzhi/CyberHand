@@ -314,8 +314,8 @@ def exercise(binary, env):
         print(action, "released after target closed", flush=True)
 
     def interrupt_keys(how):
-        # Right Shift is distinct from the synthetic Left Shift. A detector
-        # that tracks only 'some key pressed' would miss this takeover.
+        # A user-held Right Shift must survive release of synthetic Left
+        # Shift. Ordinary key presses alone must not stop the operation.
         ctrl, shift, other = (keyboard.code(keyboard.display, sym) for sym in (0xffe3, 0xffe1, 0xffe2))
         assert ctrl and shift and other
         keys.clear()
@@ -327,12 +327,17 @@ def exercise(binary, env):
             try:
                 if how == "user":
                     keyboard.user_key(other, True)
+                    time.sleep(.09)
+                    assert running.poll() is None and keyboard.held() == {ctrl, shift, other}
+                    keyboard.user_key(other, False)
+                    stop_keys()
+                    keyboard.user_key(other, True)
                 else:
                     running.send_signal(signal.SIGINT)
                 pump(lambda: running.poll() is not None and not keyboard.held() & {ctrl, shift})
                 response = json.loads(running.stdout.read())
                 if how == "user":
-                    assert response["status"] == "handoff" and keyboard.held() == {other}, response
+                    assert response["reason"] == "user_stop" and keyboard.held() == {other}, response
                 else:
                     assert running.returncode and "interrupted" in response["error"], response
                 assert time.monotonic() - started < 1
@@ -361,6 +366,12 @@ def exercise(binary, env):
         assert duration - 10 <= elapsed <= duration + 500, (duration, elapsed)
         print(mode, len(points), "vertices", len(events)-2, "moves", elapsed, "ms", flush=True)
 
+    def stop_keys():
+        esc = keyboard.code(keyboard.display, 0xff1b)
+        for _ in range(2):
+            keyboard.user_key(esc, True)
+            keyboard.user_key(esc, False)
+
     def interrupt(how):
         events.clear()
         with subprocess.Popen([binary, "use", "stroke", "--duration-ms", "4000",
@@ -371,6 +382,10 @@ def exercise(binary, env):
             started = time.monotonic()
             if how == "takeover":
                 canvas.event_generate("<Motion>", warp=True, x=210, y=812)
+                window.update()
+                time.sleep(.04)
+                assert running.poll() is None and keyboard.buttons() == 1
+                stop_keys()
             elif how == "cancel":
                 running.send_signal(signal.SIGINT)
             else:
@@ -383,7 +398,7 @@ def exercise(binary, env):
             assert not keyboard.held()
             assert all(e[1][0] < 300 for e in events), events[-4:]
             if how == "takeover":
-                assert response["status"] == "handoff" and window.winfo_pointerxy() == (210, 812)
+                assert response["status"] == "handoff" and response["reason"] == "user_stop", response
             else:
                 expected = "interrupted" if how == "cancel" else "display changed"
                 assert running.returncode and expected in response["error"], response

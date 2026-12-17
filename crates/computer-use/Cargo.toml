@@ -42,7 +42,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored"] }
 rustix = { version = "1", features = ["fs", "mm", "process"] }
-x11rb = { version = "0.13", features = ["xtest", "shape", "xfixes", "shm", "randr", "xkb"] }
+x11rb = { version = "0.13", features = ["xtest", "shape", "xfixes", "shm", "randr", "xkb", "xinput"] }
 
 [dev-dependencies]
 jpeg-encoder = { version = "0.6", features = ["simd"] }

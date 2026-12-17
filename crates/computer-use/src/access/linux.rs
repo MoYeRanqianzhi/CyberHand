@@ -699,7 +699,7 @@ fn ensure_idle_input() -> Result<()> {
         || u16::from(pointer.mask) & 0x1f00 != 0
         || keys.reply()?.keys.iter().any(|k| *k != 0)
     {
-        return Err(crate::desktop::Takeover.into());
+        anyhow::bail!("focus requires idle keyboard and mouse buttons");
     }
     Ok(())
 }

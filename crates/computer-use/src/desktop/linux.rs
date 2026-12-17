@@ -1,6 +1,14 @@
-use super::{Button, Display, Point, Region, State, key_index, text_chars};
+use super::{
+    Button, Display, Point, Region, State, Takeover, key_index, stop::Sequence, text_chars,
+};
+use crate::config::Stop;
 use anyhow::{Context, Result, ensure};
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    os::fd::AsFd,
+    time::Duration,
+};
 use tokio::time::sleep;
 use x11rb::{
     connection::{Connection, RequestConnection},
@@ -9,6 +17,7 @@ use x11rb::{
         Event,
         randr::{self, ConnectionExt as _, NotifyMask},
         shm::ConnectionExt as _,
+        xinput::{self, ConnectionExt as _},
         xkb,
         xproto::*,
         xtest::ConnectionExt as _,
@@ -22,6 +31,9 @@ pub(crate) struct Native {
     monitors: Vec<Monitor>,
     xkb: bool,
     mapping: RefCell<Vec<u32>>,
+    map_changed: Cell<bool>,
+    stop: RefCell<Option<Sequence>>,
+    stopped: Cell<bool>,
 }
 
 // A layout belongs to a single keyboard operation. Switching the active
@@ -31,6 +43,18 @@ struct Layout {
     keys: HashMap<u32, (u8, bool)>,
     spare: Vec<u8>,
     columns: u8,
+}
+
+// An accessibility task needs only a passive X11 keyboard subscription.
+// Do not require XTEST, screen capture or a physical input lease for it.
+pub(crate) async fn monitor_accessibility(stop: &Stop) -> Result<()> {
+    ensure!(
+        std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland"),
+        "global stop keys require an X11 session"
+    );
+    let (conn, index) = x11rb::connect(None).context("stop keys require an X11 desktop")?;
+    let root = conn.setup().roots[index].root;
+    Native::connect(conn, root, Vec::new())?.monitor(stop).await
 }
 
 // Only input connections need XTEST and the keyboard map. A frame producer
@@ -531,6 +555,10 @@ impl Native {
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("XTEST is required")?;
+        Self::connect(conn, root, monitors)
+    }
+
+    fn connect(conn: RustConnection, root: Window, monitors: Vec<Monitor>) -> Result<Self> {
         // XKB reports group switches that have no corresponding core map
         // change. Older servers can continue using their one core layout.
         let xkb = conn
@@ -555,7 +583,109 @@ impl Native {
             monitors,
             xkb,
             mapping: RefCell::default(),
+            map_changed: Cell::new(false),
+            stop: RefCell::default(),
+            stopped: Cell::new(false),
         })
+    }
+
+    // XInput and XKB share the XTEST socket. The server stamps an event
+    // with the last request processed for this connection. Match exactly
+    // one injected transition before its checked request returns, leaving
+    // user presses of the same key on either side of it observable.
+    fn drain(&self, mut own: Option<(u64, u8, bool)>) -> Result<()> {
+        while let Some((event, serial)) = self.conn.poll_for_event_with_sequence()? {
+            let (event, down) = match event {
+                Event::XinputRawKeyPress(e) => (e, true),
+                Event::XinputRawKeyRelease(e) => (e, false),
+                Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
+                    self.map_changed.set(true);
+                    continue;
+                }
+                Event::MappingNotify(e) if e.request != Mapping::POINTER => {
+                    self.map_changed.set(true);
+                    continue;
+                }
+                _ => continue,
+            };
+            let Ok(key) = u8::try_from(event.detail) else {
+                continue;
+            };
+            if own == Some((serial, key, down)) {
+                own = None;
+                continue;
+            }
+            if !event.flags.contains(xinput::KeyEventFlags::KEY_REPEAT)
+                && let Some(sequence) = self.stop.borrow_mut().as_mut()
+                && sequence.event(key, down, event.time)
+            {
+                self.stopped.set(true);
+            }
+        }
+        Ok(())
+    }
+
+    fn select_keys(&self, mask: xinput::XIEventMask) -> Result<()> {
+        self.conn
+            .xinput_xi_select_events(
+                self.root,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![mask],
+                }],
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
+        use tokio::io::{Interest, unix::AsyncFd};
+        use xinput::XIEventMask as Mask;
+        let version = self
+            .conn
+            .xinput_xi_query_version(2, 1)?
+            .reply()
+            .context("stop keys require XInput 2.1")?;
+        ensure!(
+            (version.major_version, version.minor_version) >= (2, 1),
+            "stop keys require XInput 2.1"
+        );
+        let layout = self.layout()?;
+        let held = State {
+            keys: self.conn.query_keymap()?.reply()?.keys,
+            ..Default::default()
+        };
+        let sequence = Sequence::new(stop, |name| layout.resolve(name), held)?;
+        // SAFETY: RustConnection keeps this stream open and never replaces
+        // its descriptor. The registration borrows it for this task only.
+        let fd = unsafe {
+            AsyncFd::register_with_interest(self.conn.stream().as_fd(), Interest::READABLE)
+        }
+        .map_err(std::io::Error::from)?;
+        self.select_keys(Mask::RAW_KEY_PRESS | Mask::RAW_KEY_RELEASE)?;
+        struct Armed<'a>(&'a Native);
+        impl Drop for Armed<'_> {
+            fn drop(&mut self) {
+                self.0.stop.take();
+                let _ = self.0.select_keys(Mask::default());
+            }
+        }
+        let _armed = Armed(self);
+        self.stop.replace(Some(sequence));
+        self.stopped.set(false);
+        // Synchronous X11 replies may have already buffered keyboard events
+        // in x11rb. Drain on *every* poll, even without a fresh socket edge.
+        std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            loop {
+                self.drain(None)?;
+                if self.stopped.get() {
+                    return Poll::Ready(Err(Takeover.into()));
+                }
+                std::task::ready!(fd.poll_read_ready(cx))?.clear_ready();
+            }
+        })
+        .await
     }
 
     pub fn refresh(&mut self) -> Result<()> {
@@ -590,14 +720,8 @@ impl Native {
     // sends NewKeyboardNotify even when every symbol is unchanged. Compare
     // the server's actual map and allow only our own temporary row to differ.
     fn check_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
-        let mut changed = own.is_some();
-        while let Some(event) = self.conn.poll_for_event()? {
-            changed |= matches!(
-                event,
-                Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_)
-            ) || matches!(event, Event::MappingNotify(e) if e.request != Mapping::POINTER);
-        }
-        if !changed {
+        self.drain(None)?;
+        if !self.map_changed.replace(false) && own.is_none() {
             return Ok(());
         }
         let setup = self.conn.setup();
@@ -649,7 +773,8 @@ impl Native {
         Ok((window, group))
     }
     fn layout(&self) -> Result<Layout> {
-        while self.conn.poll_for_event()?.is_some() {}
+        self.drain(None)?;
+        self.map_changed.set(false);
         let setup = self.conn.setup();
         let map = self
             .conn
@@ -792,15 +917,15 @@ impl Native {
         self.mouse(n, false)
     }
     pub(super) fn key(&self, n: u8, down: bool) -> Result<()> {
-        self.send(
-            if down {
-                KEY_PRESS_EVENT
-            } else {
-                KEY_RELEASE_EVENT
-            },
-            n,
-            [0, 0],
-        )
+        let kind = if down {
+            KEY_PRESS_EVENT
+        } else {
+            KEY_RELEASE_EVENT
+        };
+        let request = self.conn.xtest_fake_input(kind, n, 0, self.root, 0, 0, 0)?;
+        let serial = request.sequence_number();
+        request.check()?;
+        self.drain(Some((serial, n, down)))
     }
     pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
         let layout = self.layout()?;
@@ -817,12 +942,16 @@ impl Native {
         }
         sent
     }
-    pub(super) async fn type_text(&self, text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+    pub(super) async fn type_text(
+        &self,
+        text: &str,
+        check: impl AsyncFn() -> Result<()>,
+    ) -> Result<()> {
         let layout = self.layout()?;
         let target = self.keyboard_target()?;
         ensure!(target.1 == layout.group, "keyboard layout changed");
-        let check = || -> Result<()> {
-            check()?;
+        let check = async || -> Result<()> {
+            check().await?;
             ensure!(
                 self.keyboard_target()? == target,
                 "keyboard focus or layout changed during text"
@@ -831,7 +960,7 @@ impl Native {
         };
         let mut symbols = text_chars(text).map(keysym).peekable();
         while let Some(&sym) = symbols.peek() {
-            check()?;
+            check().await?;
             if let Some(&(code, shift)) = layout.keys.get(&sym) {
                 self.stroke(&layout, code, shift)?;
                 symbols.next();
@@ -852,7 +981,7 @@ impl Native {
                     continue;
                 }
                 let Some(&code) = free.next() else { break };
-                check()?;
+                check().await?;
                 temporary.install(code, sym, layout.columns)?;
             }
             ensure!(!temporary.rows.is_empty(), "no empty X11 keycode for text");
@@ -867,7 +996,7 @@ impl Native {
                 else {
                     break;
                 };
-                check()?;
+                check().await?;
                 self.stroke(&layout, code, shift)?;
                 symbols.next();
                 tokio::task::yield_now().await;
