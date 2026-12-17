@@ -6,7 +6,7 @@
 use anyhow::Result;
 use cyberhand_computer_use::{
     Action, Computer, Options, Request,
-    desktop::{Desktop, ScreenCapture, jpeg},
+    desktop::{Desktop, Region, ScreenCapture, jpeg},
 };
 use std::time::{Duration, Instant};
 
@@ -165,28 +165,54 @@ async fn measure_screenshots() -> Result<()> {
 #[test]
 #[ignore = "requires an interactive desktop, run in release mode with --nocapture"]
 fn measure_capture_stages() -> Result<()> {
-    // Measure an owned raw frame, a borrowed frame, and the codec separately.
-    // These calls never send keyboard or mouse events.
+    // A fresh stream includes native connection and surface setup. Report
+    // its first read separately from steady-state reads on that same stream.
+    // All captures stay in memory and never send keyboard or mouse events.
     let desktop = Desktop::open()?;
-    let mut stream = ScreenCapture::for_display(desktop.capture_display())?;
+    let display = desktop.capture_display();
+    for size in [[320, 200], display.size()] {
+        if size[0] > display.width || size[1] > display.height {
+            continue;
+        }
+        let region = Region {
+            at: display.origin,
+            size,
+        };
+        let label = format!("{}x{}", size[0], size[1]);
+        let start = Instant::now();
+        let mut stream = ScreenCapture::for_region(display, region)?;
+        let opened = start.elapsed();
+        let start = Instant::now();
+        let pixels = stream.frame()?;
+        let first = start.elapsed();
+        assert_eq!(pixels.len(), (size[0] * size[1]) as usize * 4);
+        println!(
+            "{label} open_ms={:.3} first_frame_ms={:.3}",
+            opened.as_secs_f64() * 1000.,
+            first.as_secs_f64() * 1000.
+        );
+        let mut borrowed = Vec::new();
+        let mut encode = Vec::new();
+        for _ in 0..40 {
+            let start = Instant::now();
+            let data = stream.frame()?;
+            borrowed.push(start.elapsed());
+            let start = Instant::now();
+            std::hint::black_box(jpeg(data, size)?);
+            encode.push(start.elapsed());
+        }
+        report(&format!("{label} borrowed"), borrowed);
+        report(&format!("{label} jpeg"), encode);
+    }
+    // Isolate the separately owned path. Its allocations should not evict
+    // the borrowed stream's surface from cache between repeated reads.
     let mut owned = Vec::new();
-    let mut borrowed = Vec::new();
-    let mut encode = Vec::new();
-    let size = stream.size();
     for _ in 0..40 {
         let start = Instant::now();
         let pixels = desktop.pixels()?;
         owned.push(start.elapsed());
         drop(pixels);
-        let start = Instant::now();
-        let data = stream.frame()?;
-        borrowed.push(start.elapsed());
-        let start = Instant::now();
-        std::hint::black_box(jpeg(data, size)?);
-        encode.push(start.elapsed());
     }
     report("owned", owned);
-    report("borrowed", borrowed);
-    report("jpeg", encode);
     Ok(())
 }
