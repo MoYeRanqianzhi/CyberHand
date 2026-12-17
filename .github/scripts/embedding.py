@@ -22,6 +22,11 @@ def build(host):
     example = re.search(r"^```rust\n(.*?)^```", readme, re.M | re.S)[1]
     deps = deps.replace('"crates/computer-use"', json.dumps(library.as_posix(), ensure_ascii=False))
     if os.name == "nt":
+        # The temporary host lives outside the checkout. Resolve the CMake
+        # file against the same source tree as the Rust path dependency.
+        toolchain = library / "msvc-jpeg.cmake"
+        config = config.replace('"crates/computer-use/msvc-jpeg.cmake"',
+                                json.dumps(toolchain.as_posix(), ensure_ascii=False))
         (host / ".cargo").mkdir()
         (host / ".cargo/config.toml").write_text(config, encoding="utf-8")
     (host / "src").mkdir()

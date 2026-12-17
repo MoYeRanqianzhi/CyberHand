@@ -4,14 +4,19 @@
 
 从源码构建需要 Rust 1.95 或更高版本、C 编译器和 CMake。在 x86、x86_64 上还需要 NASM 编译 SIMD 指令。请将这些工具加入 `PATH`，并确保 CMake 支持本机工具链。默认静态链接随包构建的 libjpeg-turbo，运行时无需单独安装 JPEG 编解码器。
 
-用 MSVC 将本库嵌入其他项目时，请在宿主工作区的 `.cargo/config.toml` 中让 Rust 与 libjpeg-turbo 使用相同的静态 C 运行库，避免链接器报告 `LNK4098`。本仓库已设置此选项。
+用 MSVC 将本库嵌入其他项目时，请在宿主工作区的 `.cargo/config.toml` 中让 Rust 与 libjpeg-turbo 使用相同的静态 C 运行库，避免链接器报告 `LNK4098`。下面的 x64 配置还会在 CMake 自动选择 Visual Studio 且缺少优化参数时，为 JPEG 的 Release 构建补上速度优化。已有自定义工具链的项目可在自己的工具链中核对这些参数。
 
 ```toml
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "crates/computer-use/msvc-jpeg.cmake", relative = true }
 ```
 
-将下面的 `path` 改为本机包目录。Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
+把两处 `crates/computer-use` 改为相对于宿主工作区根目录的源码路径。切换工具链后，已有的 CMake 缓存可能仍沿用原来的参数。可用 `cargo build --release --target-dir target/msvc-release` 在新目录中构建，检查 libjpeg-turbo 的 `CMakeCache.txt` 中 `CMAKE_C_FLAGS_RELEASE` 是否包含 `/O2`。
+
+Windows 需要交互式桌面，Linux 需要 X11、XTEST，绘制光标还需要 SHAPE 和 XFixes 4。
 
 ```toml
 [dependencies]

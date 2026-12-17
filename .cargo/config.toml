@@ -11,6 +11,9 @@ rustflags = ["-C", "link-arg=-l:libstdc++.a"]
 [env]
 CXXSTDLIB_x86_64_unknown_linux_gnu = ""
 
+# Only cmake-rs builds targeting MSVC need the Release flag correction.
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "crates/computer-use/msvc-jpeg.cmake", relative = true }
+
 # These target-prefixed settings are read by turbojpeg-sys only when
 # compiling that target. A local SDK or a host pkg-config installation
 # must not silently turn a standalone release into a shared-library client.
