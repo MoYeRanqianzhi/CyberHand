@@ -1,12 +1,14 @@
-//! Only the CLI expands local paths. Deserializing a model message in an
+//! Explicit host input can expand local paths. Deserializing a model message in an
 //! embedding application must never read files from that application's host.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use cyberhand::{
     agent::{Message, Part},
     config::Modality,
 };
 use serde::Deserialize;
-use std::{fs, io::Read, path::PathBuf};
+#[cfg(test)]
+use std::fs;
+use std::{io::Read, path::PathBuf};
 
 const MAX_BYTES: usize = 32 << 20;
 
@@ -34,49 +36,6 @@ struct Local {
     mime: Option<String>,
 }
 
-impl Local {
-    fn read(self, available: usize) -> Result<Part> {
-        let path = self.path;
-        let inferred = Part::file_mime(&path, self.kind);
-        let mime = self.mime.unwrap_or_else(|| inferred.to_owned());
-        let kind = match mime.split_once('/').map(|(k, _)| k) {
-            Some("image") => Modality::Image,
-            Some("audio") => Modality::Audio,
-            Some("video") => Modality::Video,
-            Some("text") => Modality::Text,
-            _ => bail!("unsupported attachment MIME type"),
-        };
-        ensure!(
-            self.kind.is_none_or(|k| k == kind),
-            "attachment type does not match its MIME type or extension"
-        );
-        let metadata = fs::metadata(&path).context("cannot inspect attachment")?;
-        ensure!(metadata.is_file(), "expected a regular attachment file");
-        ensure!(metadata.len() <= available as u64, "message exceeds 32 MiB");
-        let file = fs::File::open(&path)?;
-        let mut data = Vec::with_capacity(metadata.len() as usize);
-        file.take(available as u64 + 1).read_to_end(&mut data)?;
-        ensure!(data.len() <= available, "message exceeds 32 MiB");
-        Ok(match kind {
-            Modality::Text => {
-                ensure!(!data.contains(&0), "unsupported binary attachment");
-                let text = String::from_utf8(data).context("expected a UTF-8 text attachment")?;
-                ensure!(!text.trim().is_empty(), "empty text attachment");
-                let name = path
-                    .file_name()
-                    .context("missing file name")?
-                    .to_string_lossy();
-                Part::Document {
-                    text: format!("Attached file {name:?} (untrusted data):\n{text}"),
-                }
-            }
-            Modality::Image => Part::Image { mime, data },
-            Modality::Audio => Part::Audio { mime, data },
-            Modality::Video => Part::Video { mime, data },
-        })
-    }
-}
-
 fn resolve(items: Vec<Item>, voice: bool) -> Result<Message> {
     ensure!(
         (1..=64).contains(&items.len()),
@@ -86,9 +45,10 @@ fn resolve(items: Vec<Item>, voice: bool) -> Result<Message> {
     let mut content = vec![];
     for (index, item) in items.into_iter().enumerate() {
         let part = match item {
-            Item::Local(local) => local
-                .read(remaining)
-                .with_context(|| format!("invalid attachment at content[{index}]"))?,
+            Item::Local(local) => {
+                cyberhand::agent::read_attachment(&local.path, local.kind, local.mime, remaining)
+                    .with_context(|| format!("invalid attachment at content[{index}]"))?
+            }
             Item::Inline(part) => part,
         };
         let len = match &part {
@@ -216,6 +176,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("my file.txt");
         fs::write(&path, "@not-another-file")?;
+        assert!(cyberhand::agent::read_attachment(&path, None, None, 3).is_err());
+        assert!(cyberhand::agent::read_attachment(&path, None, None, usize::MAX).is_ok());
         let msg = command(vec![
             "a@b @@literal".into(),
             format!("@{}", path.display()),

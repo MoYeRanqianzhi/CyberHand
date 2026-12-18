@@ -59,6 +59,59 @@ pub struct Message {
     pub voice: bool,
 }
 
+/// Read a host-selected local attachment using the same bounds and MIME
+/// rules for desktop and CLI input. Deserializing a message by itself never
+/// authorizes access to a file.
+pub fn read_attachment(
+    path: &std::path::Path,
+    declared: Option<Modality>,
+    mime: Option<String>,
+    available: usize,
+) -> Result<Part> {
+    use anyhow::bail;
+    use std::{fs, io::Read};
+    // Embedders can supply a smaller remaining message budget. Never let a
+    // larger size bypass the transport cap or overflow the sentinel byte.
+    let available = available.min(32 << 20);
+    let inferred = Part::file_mime(path, declared);
+    let mime = mime.unwrap_or_else(|| inferred.to_owned());
+    let kind = match mime.split_once('/').map(|(k, _)| k) {
+        Some("image") => Modality::Image,
+        Some("audio") => Modality::Audio,
+        Some("video") => Modality::Video,
+        Some("text") => Modality::Text,
+        _ => bail!("unsupported attachment MIME type"),
+    };
+    ensure!(
+        declared.is_none_or(|k| k == kind),
+        "attachment type does not match its MIME type or extension"
+    );
+    let metadata = fs::metadata(path).context("cannot inspect attachment")?;
+    ensure!(metadata.is_file(), "expected a regular attachment file");
+    ensure!(metadata.len() <= available as u64, "message exceeds 32 MiB");
+    let file = fs::File::open(path)?;
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    file.take(available as u64 + 1).read_to_end(&mut data)?;
+    ensure!(data.len() <= available, "message exceeds 32 MiB");
+    Ok(match kind {
+        Modality::Text => {
+            ensure!(!data.contains(&0), "unsupported binary attachment");
+            let text = String::from_utf8(data).context("expected a UTF-8 text attachment")?;
+            ensure!(!text.trim().is_empty(), "empty text attachment");
+            let name = path
+                .file_name()
+                .context("missing file name")?
+                .to_string_lossy();
+            Part::Document {
+                text: format!("Attached file {name:?} (untrusted data):\n{text}"),
+            }
+        }
+        Modality::Image => Part::Image { mime, data },
+        Modality::Audio => Part::Audio { mime, data },
+        Modality::Video => Part::Video { mime, data },
+    })
+}
+
 impl Message {
     // CLI voice requests remain a single part. The interactive editor keeps
     // the first spoken instruction separate from the user's attached audio.
