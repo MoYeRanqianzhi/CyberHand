@@ -10,7 +10,10 @@ use crate::{
     thumbnail::SIDE,
 };
 use anyhow::{Context, Result, bail};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use wgpu::*;
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -38,7 +41,7 @@ fn instance() -> Instance {
     // Discovery can load EGL even when Vulkan wins. Unloading Mesa while
     // a driver still owns thread-local destructors can crash on thread
     // exit or register LLVM options twice on reopen. Keep the loader for
-    // the process lifetime. Devices and surfaces still belong to Canvas.
+    // the process lifetime. Window surfaces are still short-lived.
     static INSTANCE: std::sync::OnceLock<Instance> = std::sync::OnceLock::new();
     INSTANCE
         .get_or_init(|| Instance::new(InstanceDescriptor::new_without_display_handle()))
@@ -55,8 +58,22 @@ async fn adapter(instance: &Instance, surface: Option<&Surface<'_>>) -> Result<A
         .await?)
 }
 
-pub struct Canvas {
+// Only the device and compiled program survive an editor dismissal.
+// Text, thumbnails, desktop samples and presentation surfaces belong to
+// individual windows. Keeping the program avoids a driver/compiler cold
+// start on every shortcut without rendering a single frame while hidden.
+#[derive(Clone)]
+pub struct Graphics {
     instance: Instance,
+    adapter: Adapter,
+    format: TextureFormat,
+    device: Device,
+    queue: Queue,
+    pipeline: RenderPipeline,
+    lost: Arc<AtomicBool>,
+}
+
+pub struct Canvas {
     presentation: Presentation,
     pub renderer: Renderer,
 }
@@ -78,8 +95,10 @@ impl Canvas {
         line: &Line,
         bg: &Backdrop,
         frame: &mut Frame,
+        cached: Option<&Graphics>,
     ) -> Result<Self> {
-        let instance = instance();
+        let cached = cached.filter(|gpu| !gpu.lost.load(Ordering::Acquire));
+        let instance = cached.map_or_else(instance, |gpu| gpu.instance.clone());
         let size = window.inner_size();
         #[cfg(windows)]
         let composition =
@@ -97,14 +116,20 @@ impl Canvas {
             instance.create_surface(window)?
         };
         #[cfg(windows)]
-        let adapter = adapter(&instance, Some(&surface)).await?;
+        let adapter = match cached {
+            Some(gpu) if gpu.adapter.is_surface_supported(&surface) => gpu.adapter.clone(),
+            _ => adapter(&instance, Some(&surface)).await?,
+        };
         #[cfg(target_os = "linux")]
         let (surface, adapter) = {
             // Some software Vulkan drivers accept an ARGB surface but
             // present only to 24-bit windows. EGL surfaces can also be
             // opaque-only. Preserve the same shader and let X11 composite
             // its pixels on these devices. Hardware Vulkan stays zero-copy.
-            let mut gpu = adapter(&instance, None).await?;
+            let mut gpu = match cached {
+                Some(gpu) => gpu.adapter.clone(),
+                None => adapter(&instance, None).await?,
+            };
             // Prefer a stable EGL renderer over software Vulkan. On
             // Mesa 22 lavapipe a small animated surface retained several
             // MiB per frame even with a single submission in flight.
@@ -120,15 +145,18 @@ impl Canvas {
             }
             let info = gpu.get_info();
             if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl {
-                let renderer = Renderer::new(gpu, TextureFormat::Bgra8Unorm, line, bg).await?;
+                let gpu = Graphics::get(instance, gpu, TextureFormat::Bgra8Unorm, cached).await?;
+                let renderer = Renderer::new(gpu, line, bg);
                 let screen = x11::ArgbWindow::new(&window, &renderer)?;
                 return Ok(Self {
-                    instance,
                     presentation: Presentation::X11(Box::new(screen)),
                     renderer,
                 });
             }
             let surface = instance.create_surface(window)?;
+            if !gpu.is_surface_supported(&surface) {
+                gpu = adapter(&instance, Some(&surface)).await?;
+            }
             (surface, gpu)
         };
         let caps = surface.get_capabilities(&adapter);
@@ -151,10 +179,10 @@ impl Canvas {
         .into_iter()
         .find(|a| caps.alpha_modes.contains(a))
         .context("a composited desktop with transparent windows is required")?;
-        let renderer = Renderer::new(adapter, config.format, line, bg).await?;
-        surface.configure(&renderer.device, &config);
+        let gpu = Graphics::get(instance, adapter, config.format, cached).await?;
+        let renderer = Renderer::new(gpu, line, bg);
+        surface.configure(&renderer.gpu.device, &config);
         Ok(Self {
-            instance,
             presentation: Presentation::Native {
                 surface,
                 #[cfg(windows)]
@@ -190,25 +218,23 @@ impl Canvas {
             Some(Backdrop::behind(&window, frame.scale)?)
         };
         let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
+        let instance = &renderer.gpu.instance;
         let presentation = match &self.presentation {
             Presentation::Native { config, .. } => {
                 #[cfg(windows)]
                 let surface = if let Some(layers) = &composition {
                     // SAFETY: The popup keeps the composition handle alive
                     // until its presentation surface has been dropped.
-                    unsafe {
-                        self.instance
-                            .create_surface_unsafe(layers.surface_target())?
-                    }
+                    unsafe { instance.create_surface_unsafe(layers.surface_target())? }
                 } else {
-                    self.instance.create_surface(window)?
+                    instance.create_surface(window)?
                 };
                 #[cfg(target_os = "linux")]
-                let surface = self.instance.create_surface(window)?;
+                let surface = instance.create_surface(window)?;
                 let mut config = config.clone();
                 config.width = size.width;
                 config.height = size.height * if frame.live { 2 } else { 1 };
-                surface.configure(&renderer.device, &config);
+                surface.configure(&renderer.gpu.device, &config);
                 Presentation::Native {
                     surface,
                     config,
@@ -222,7 +248,6 @@ impl Canvas {
             }
         };
         Ok(Self {
-            instance: self.instance.clone(),
             presentation,
             renderer,
         })
@@ -241,7 +266,7 @@ impl Canvas {
             } => {
                 config.width = size.width;
                 config.height = size.height + if frame.live { line.height } else { 0 };
-                surface.configure(&self.renderer.device, config);
+                surface.configure(&self.renderer.gpu.device, config);
                 #[cfg(windows)]
                 if let Some(layers) = composition {
                     layers.resize(size, frame.scale, line.height)?;
@@ -265,13 +290,13 @@ impl Canvas {
             CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => f,
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
             CurrentSurfaceTexture::Outdated => {
-                surface.configure(&self.renderer.device, config);
+                surface.configure(&self.renderer.gpu.device, config);
                 return Ok(());
             }
             _ => bail!("lost the desktop graphics surface"),
         };
         let encoder = self.renderer.encode(&frame.texture, state);
-        self.renderer.queue.submit([encoder.finish()]);
+        self.renderer.gpu.queue.submit([encoder.finish()]);
         frame.present();
         Ok(())
     }
@@ -310,9 +335,7 @@ pub struct Frame {
 }
 
 pub struct Renderer {
-    device: Device,
-    queue: Queue,
-    pipeline: RenderPipeline,
+    pub gpu: Graphics,
     bindings: BindGroup,
     uniforms: Buffer,
     text: Texture,
@@ -323,13 +346,19 @@ pub struct Renderer {
 // Ten aligned rows precede the per-attachment array in the shader.
 const FRAME_FLOATS: usize = 40;
 
-impl Renderer {
-    async fn new(
+impl Graphics {
+    async fn get(
+        instance: Instance,
         adapter: Adapter,
         format: TextureFormat,
-        line: &Line,
-        bg: &Backdrop,
+        cached: Option<&Self>,
     ) -> Result<Self> {
+        if let Some(gpu) = cached
+            && gpu.adapter == adapter
+            && gpu.format == format
+        {
+            return Ok(gpu.clone());
+        }
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 memory_hints: MemoryHints::MemoryUsage,
@@ -365,32 +394,49 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let uniforms = device.create_buffer(&BufferDescriptor {
+        // Sleep and display reconfiguration can invalidate an idle device.
+        // Do not bind its pipeline to the next window after a loss.
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Release));
+        Ok(Self {
+            instance,
+            adapter,
+            format,
+            device,
+            queue,
+            pipeline,
+            lost,
+        })
+    }
+}
+
+impl Renderer {
+    fn new(gpu: Graphics, line: &Line, bg: &Backdrop) -> Self {
+        let uniforms = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),
             size: size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
-        let backdrop = Self::background(&device, &queue, bg);
+        let backdrop = Self::background(&gpu.device, &gpu.queue, bg);
         let photos = Self::texture(
-            &device,
+            &gpu.device,
             "Visible thumbnails",
             SIDE * MAX_CARDS as u32,
             SIDE,
             TextureFormat::Rgba8Unorm,
         );
         let (text, bindings) = Self::inputs(
-            &device,
-            &pipeline,
+            &gpu.device,
+            &gpu.pipeline,
             &uniforms,
             &backdrop,
             &photos,
             [line.width, line.height],
         );
         let renderer = Self {
-            device,
-            queue,
-            pipeline,
+            gpu,
             bindings,
             uniforms,
             text,
@@ -398,7 +444,7 @@ impl Renderer {
             photos,
         };
         renderer.update_text(line);
-        Ok(renderer)
+        renderer
     }
 
     fn detail(
@@ -410,13 +456,13 @@ impl Renderer {
     ) -> Self {
         let photos = if let Some(photo) = photo {
             let target = Self::texture(
-                &self.device,
+                &self.gpu.device,
                 "Uncropped picture",
                 photo.width(),
                 photo.height(),
                 TextureFormat::Rgba8Unorm,
             );
-            self.queue.write_texture(
+            self.gpu.queue.write_texture(
                 target.as_image_copy(),
                 photo.as_raw(),
                 TexelCopyBufferLayout {
@@ -431,19 +477,19 @@ impl Renderer {
         };
         let backdrop = bg.map_or_else(
             || self.backdrop.clone(),
-            |bg| Self::background(&self.device, &self.queue, bg),
+            |bg| Self::background(&self.gpu.device, &self.gpu.queue, bg),
         );
         // Both windows submit on the same queue. An encode always writes
         // its own frame constants immediately before submitting the draw.
         let (text, bindings) = Self::inputs(
-            &self.device,
-            &self.pipeline,
+            &self.gpu.device,
+            &self.gpu.pipeline,
             &self.uniforms,
             &backdrop,
             &photos,
             [size.width, size.height],
         );
-        self.queue.write_texture(
+        self.gpu.queue.write_texture(
             text.as_image_copy(),
             mask,
             TexelCopyBufferLayout {
@@ -453,9 +499,7 @@ impl Renderer {
             text.size(),
         );
         Self {
-            device: self.device.clone(),
-            queue: self.queue.clone(),
-            pipeline: self.pipeline.clone(),
+            gpu: self.gpu.clone(),
             uniforms: self.uniforms.clone(),
             photos,
             backdrop,
@@ -509,8 +553,8 @@ impl Renderer {
 
     fn resize_text(&mut self, line: &Line) {
         (self.text, self.bindings) = Self::inputs(
-            &self.device,
-            &self.pipeline,
+            &self.gpu.device,
+            &self.gpu.pipeline,
             &self.uniforms,
             &self.backdrop,
             &self.photos,
@@ -567,7 +611,7 @@ impl Renderer {
     }
 
     pub fn update_text(&self, line: &Line) {
-        self.queue.write_texture(
+        self.gpu.queue.write_texture(
             self.text.as_image_copy(),
             &line.mask,
             TexelCopyBufferLayout {
@@ -581,7 +625,7 @@ impl Renderer {
     pub fn upload_photo(&self, slot: usize, rgba: &[u8]) {
         let mut tile = self.photos.as_image_copy();
         tile.origin.x = slot as u32 * SIDE;
-        self.queue.write_texture(
+        self.gpu.queue.write_texture(
             tile,
             rgba,
             TexelCopyBufferLayout {
@@ -641,7 +685,7 @@ impl Renderer {
             ];
             count += 1;
         }
-        self.queue.write_buffer(
+        self.gpu.queue.write_buffer(
             &self.uniforms,
             size_of::<[f32; FRAME_FLOATS]>() as u64,
             bytemuck::cast_slice(&items[..count]),
@@ -701,11 +745,12 @@ impl Renderer {
             f.gesture[2],
             f.gesture[3],
         ];
-        self.queue
+        self.gpu
+            .queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
         let items = self.items(f, text_x);
         let view = target.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -719,7 +764,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.gpu.pipeline);
             pass.set_bind_group(0, &self.bindings, &[]);
             pass.draw(0..3, 0..1);
             if items > 0 {

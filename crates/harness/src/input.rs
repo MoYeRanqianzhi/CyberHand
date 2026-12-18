@@ -683,7 +683,16 @@ impl Line {
     }
 
     pub fn new(width: u32, scale: f32) -> Self {
-        let mut fonts = fonts();
+        Self::with_fonts(width, scale, fonts())
+    }
+
+    // Keep the font database across dismissals. Glyph bitmaps, layout
+    // buffers and file labels have a shorter, per-window lifetime.
+    pub fn into_fonts(self) -> FontSystem {
+        self.fonts
+    }
+
+    pub fn with_fonts(width: u32, scale: f32, mut fonts: FontSystem) -> Self {
         let chinese = prefers_chinese(fonts.locale())
             && fonts.db().faces().any(|f| {
                 f.families.iter().any(|(name, _)| {

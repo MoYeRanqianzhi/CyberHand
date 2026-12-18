@@ -57,7 +57,7 @@ impl ArgbWindow {
         let band = (conn.maximum_request_bytes() - 28) / (size.width as usize * 4);
         ensure!(band > 0, "X11 cannot fit one scanline");
         let layer = Offscreen::new(
-            &renderer.device,
+            &renderer.gpu.device,
             size.width,
             size.height,
             TextureFormat::Bgra8Unorm,

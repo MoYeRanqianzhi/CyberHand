@@ -55,14 +55,14 @@ impl Offscreen {
             },
             self.target.size(),
         );
-        renderer.queue.submit([encoder.finish()]);
+        renderer.gpu.queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.staging
             .slice(..)
             .map_async(MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        renderer.device.poll(PollType::wait_indefinitely())?;
+        renderer.gpu.device.poll(PollType::wait_indefinitely())?;
         rx.recv()??;
         {
             // GPU row pitch includes alignment padding. X11 and PNG both

@@ -77,11 +77,12 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
         line.layout(&input, &mut frame);
         let format = TextureFormat::Rgba8Unorm;
         let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
-        let mut renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?;
-        let mut target = offscreen::Offscreen::new(&renderer.device, w, h, format);
+        let gpu = pollster::block_on(Graphics::get(instance.clone(), gpu, format, None))?;
+        let mut renderer = Renderer::new(gpu, &line, &bg);
+        let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
         // On a live desktop the shader supplies only reflections and
         // controls. Leave room for the compositor's separate text mask.
-        let mut live = offscreen::Offscreen::new(&renderer.device, w, h + line.height, format);
+        let mut live = offscreen::Offscreen::new(&renderer.gpu.device, w, h + line.height, format);
         let mut surface_width = w;
         for (state, action, seconds) in [
             ("empty", Action::Voice, 0.),
@@ -148,8 +149,8 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 line.resize(w, frame.scale);
                 renderer.resize_text(&line);
                 frame.backdrop_fraction = w as f32 / full as f32;
-                target = offscreen::Offscreen::new(&renderer.device, w, h, format);
-                live = offscreen::Offscreen::new(&renderer.device, w, h + line.height, format);
+                target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
+                live = offscreen::Offscreen::new(&renderer.gpu.device, w, h + line.height, format);
             }
             let pixel = |x: u32, y: u32| (4 * (y * w + x)) as usize;
             line.layout(&input, &mut frame);
@@ -363,13 +364,14 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
         rgba: vec![30, 41, 74, 255],
     };
     let format = TextureFormat::Rgba8Unorm;
-    let renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?.detail(
+    let gpu = pollster::block_on(Graphics::get(instance, gpu, format, None))?;
+    let renderer = Renderer::new(gpu, &line, &bg).detail(
         PhysicalSize::new(w, h),
         &labels.mask,
         Some(&photo),
         None,
     );
-    let mut target = offscreen::Offscreen::new(&renderer.device, w, h, format);
+    let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
     let mut frame = Frame {
         scale,
         info: labels.info,
