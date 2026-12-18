@@ -22,6 +22,25 @@ pub(super) struct Encoder {
     bands: Vec<Band>,
 }
 
+// A reference hit compares the entire range, often several MiB. On
+// Windows x64, fixed-size equality checks let LLVM compare two AVX2
+// vectors at a time without having to locate the first differing byte.
+// Keep the platform comparison for short slices and other targets.
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if a.len() >= 128 && std::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn blocks(a: &[u8], b: &[u8]) -> bool {
+            let (left, tail) = a.as_chunks::<64>();
+            let (right, end) = b.as_chunks::<64>();
+            left.len() == right.len() && left.iter().zip(right).all(|(x, y)| x == y) && tail == end
+        }
+        // SAFETY: AVX2 support is checked before entering this function.
+        return unsafe { blocks(a, b) };
+    }
+    a == b
+}
+
 // Equal scanlines are common in document margins. A sidebar or a
 // gradient can change every row while leaving long stretches of a
 // single BGRA value. Omit only ranges that can be proved equal to an
@@ -122,15 +141,18 @@ impl Reference {
             let first = usize::from(run.start) * self.unit;
             let end = usize::from(run.end) * self.unit;
             let (literal, tail) = saved.split_at(first - start);
-            if literal != &pixels[start..first]
-                || pixels[first..end] != pixels[first - self.distance..end - self.distance]
+            if !equal(literal, &pixels[start..first])
+                || !equal(
+                    &pixels[first..end],
+                    &pixels[first - self.distance..end - self.distance],
+                )
             {
                 return false;
             }
             saved = tail;
             start = end;
         }
-        saved == &pixels[start..]
+        equal(saved, &pixels[start..])
     }
 }
 
@@ -566,6 +588,32 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn pixel_comparison_checks_unaligned_blocks_and_tails() {
+        let src: Vec<_> = (0..600).map(|i| (i * 23) as u8).collect();
+        let mut copy = vec![0; 600];
+        // Offsets differ so that a vector boundary can land inside a
+        // pixel on one side only. Include mismatches in every byte lane.
+        for offset in [0, 1, 15, 31] {
+            for n in [
+                0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 385, 515,
+            ] {
+                let a = &src[offset..offset + n];
+                let b = &mut copy[7..7 + n];
+                b.copy_from_slice(a);
+                assert!(equal(a, b));
+                for byte in 0..n {
+                    b[byte] ^= 1;
+                    assert!(!equal(a, b), "{offset} {n} {byte}");
+                    b[byte] ^= 1;
+                }
+            }
+        }
+        // zip alone would accept a whole extra block on either side.
+        assert!(!equal(&src[..128], &src[..192]));
+        assert!(!equal(&src[..193], &src[..129]));
     }
 
     #[test]
