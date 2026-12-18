@@ -9,6 +9,9 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+cyberhand = { path = "../..", version = "0.1.0" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 bytemuck = "1"
 cosmic-text = "0.18.2"
 cyberhand-computer-use = { path = "../computer-use", version = "0.1.0" }
@@ -23,6 +26,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 pollster = "0.4"
 unicode-segmentation = "1"
 zeroize = "1"
+uuid = { version = "1", features = ["v4"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 
 # Keep platform graphics drivers out of the other targets and the CLI.
@@ -43,6 +47,7 @@ windows-core = "0.62"
 windows-numerics = "0.3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole",
     "Win32_System_Threading", "Win32_Security", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Magnification",
 ] }

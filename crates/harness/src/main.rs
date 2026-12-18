@@ -1,14 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! Desktop preview. The tray owns the process lifetime. Hiding the editor
+//! Desktop application. The tray owns the process lifetime. Hiding the editor
 //! releases its surfaces, attachment previews and microphone stream.
 mod audio;
+mod clipboard;
 mod controls;
+mod delivery;
 mod glass;
 mod input;
 mod palette;
 mod placement;
 mod render;
+mod runtime;
 mod settings;
 mod show;
 mod thumbnail;
@@ -447,11 +450,9 @@ impl Preview {
     }
 
     fn finish_dictation(&mut self) {
-        self.update();
-        self.notice(
-            "预览未连接转写服务，录音已清除",
-            "Transcription offline. Recording discarded",
-        );
+        // Export before changing the recorder to Off. The audio worker
+        // serializes this against the final packet and a subsequent discard.
+        self.request = Some(Command::Submit(Action::Transcribe));
     }
 
     fn activate(&mut self, enter: bool) {
@@ -468,18 +469,22 @@ impl Preview {
                 return;
             }
         }
-        match self.input.activate(enter) {
-            Some(Action::Transcribe) => self.finish_dictation(),
-            Some(_) => self.update(),
-            None if self.input.unsupported_audio() => {
-                self.panel = Panel::notice(if self.line.chinese {
-                    "当前模型不支持音频附件"
-                } else {
-                    "This model cannot receive audio attachments"
-                });
-                self.window.request_redraw();
+        let Some(action) = self.input.intent(enter) else {
+            return;
+        };
+        match action {
+            Action::Voice => {
+                self.input.activate(enter);
+                self.update();
             }
-            None => {}
+            Action::Disabled => {}
+            Action::Transcribe => self.finish_dictation(),
+            Action::Stop => self.request = Some(Command::Stop),
+            _ if self.input.unsupported_audio() => self.notice(
+                "当前模型不支持音频附件",
+                "This model cannot receive audio attachments",
+            ),
+            _ => self.request = Some(Command::Submit(action)),
         }
     }
 
@@ -856,7 +861,14 @@ impl Preview {
                     // A press begun on Send must not become a Stop if the
                     // draft was submitted by keyboard before release.
                     let target = self.target();
-                    if self.pressed.take() == Some((target, self.input.action())) {
+                    let pressed = self.pressed.take();
+                    if let (Some((Target::Card(from), _)), Target::Card(to)) = (pressed, target)
+                        && self.input.reorder(from, to)
+                    {
+                        self.update();
+                        return Ok(());
+                    }
+                    if pressed == Some((target, self.input.action())) {
                         match target {
                             Target::Remove(id) => {
                                 self.input.remove_file(id);
@@ -914,6 +926,9 @@ struct App {
     menu: Option<tray::TrayMenu>,
     error: Option<anyhow::Error>,
     started: bool,
+    engine: runtime::Engine,
+    pasting: Option<(WindowId, Instant)>,
+    delivery: Option<delivery::Window>,
     sequence: wake::Sequence,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
 }
@@ -935,6 +950,9 @@ impl App {
     }
 
     fn reveal(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
+        // A hotkey can arrive during attachment I/O. It may refocus
+        // the editor, but cannot start a second take before admission.
+        let shortcut = shortcut && !self.engine.preparing;
         if let Some(v) = &mut self.preview {
             if let Some(card) = &v.showcase {
                 return tooltip::Popup::focus(&card.window);
@@ -1053,11 +1071,28 @@ impl App {
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
         use Command::*;
         self.menu = None;
+        // Tray commands bypass the editor's input filter. Mutating a
+        // paused take or parking its editor here could discard a failed
+        // upload or start a new recording under the old request.
+        if self.engine.preparing && !matches!(cmd, Show | Stop | ConfirmExit) {
+            if let Some(v) = &mut self.preview {
+                v.notice("正在准备输入，请稍候", "Preparing input, please wait");
+            }
+            return Ok(());
+        }
         let task = self.input().task;
         let c = &self.controls;
         match cmd {
+            Submit(action) => self.submit(events, Some(action))?,
             Show => self.show(events)?,
             Hide if c.available => {
+                if !self
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|v| v.transcription.is_some())
+                {
+                    self.engine.dictation = None;
+                }
                 if let Some(mut v) = self.preview.take() {
                     // Keep the editor and undo history, never a GPU surface,
                     // in-flight composition or a stale hover target.
@@ -1103,7 +1138,11 @@ impl App {
                     ),
                 )?;
             }
-            Hide | Quit | ConfirmExit => events.exit(),
+            Hide | Quit | ConfirmExit => {
+                self.engine.stop();
+                self.delivery = None;
+                events.exit();
+            }
             Cancel => {}
             Showcase => {
                 self.show(events)?;
@@ -1166,7 +1205,9 @@ impl App {
             Status => self.panel(events, Panel::notice(c.status(task)))?,
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
-            New | Sessions | Pin(_) | Reload if task == Task::Running => {
+            Model(_) | Effort(_, _) | New | Sessions | Pin(_) | Reload
+                if self.engine.run.is_some() =>
+            {
                 self.panel(
                     events,
                     Panel::notice(c.tr(
@@ -1201,6 +1242,8 @@ impl App {
                     .to_owned()
                 } else {
                     if previous != c.app.pinned_session {
+                        self.delivery = None;
+                        self.engine.dictation = None;
                         let input = self
                             .preview
                             .as_mut()
@@ -1220,24 +1263,9 @@ impl App {
                 self.panel(events, Panel::notice(message))?;
                 self.sync_tray();
             }
-            Stop | Continue => {
-                let input = self
-                    .preview
-                    .as_mut()
-                    .map_or(&mut self.parked, |v| &mut v.input);
-                match (cmd, input.task) {
-                    (Stop, Task::Running) => {
-                        input.cancel_voice();
-                        input.task = Task::Stopped;
-                    }
-                    (Continue, Task::Stopped) => input.task = Task::Running,
-                    _ => return Ok(()),
-                }
-                if let Some(v) = &mut self.preview {
-                    v.update();
-                }
-                self.sync_tray();
-            }
+            Stop => self.stop_request(),
+            Continue if task == Task::Stopped => self.submit(events, None)?,
+            Continue => {}
             Model(_) | Effort(_, _) | Reload => {
                 let previous = c.app.pinned_session.clone();
                 let destination = matches!(cmd, Model(_) | Reload);
@@ -1247,7 +1275,11 @@ impl App {
                     _ => self.reload(),
                 };
                 let c = &self.controls;
+                if destination && result.is_ok() {
+                    self.engine.dictation = None;
+                }
                 if previous != c.app.pinned_session {
+                    self.delivery = None;
                     self.preview
                         .as_mut()
                         .map_or(&mut self.parked, |v| &mut v.input)
@@ -1289,6 +1321,42 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if let WindowEvent::KeyboardInput {
+            event: key,
+            is_synthetic: false,
+            ..
+        } = &event
+            && key.state.is_pressed()
+            && !key.repeat
+            && matches!(key.logical_key.as_ref(), Key::Character("v" | "V"))
+            && !self.engine.preparing
+            && self.pasting.is_none()
+        {
+            let editor = self.preview.as_ref().filter(|v| {
+                v.window.id() == id
+                    && v.modifiers.control_key()
+                    && v.input.pending.is_empty()
+                    && !v.panel.settings
+                    && v.showcase.is_none()
+            });
+            let reply = self
+                .delivery
+                .as_ref()
+                .is_some_and(|view| view.id() == id && view.can_paste());
+            if reply || editor.is_some() {
+                self.pasting = Some((id, editor.map_or_else(Instant::now, |v| v.changed)));
+                let proxy = self.engine.proxy.clone().unwrap();
+                std::thread::Builder::new()
+                    .name("paste".into())
+                    .spawn(move || {
+                        let _ = proxy.send_event(Event::Paste(id, clipboard::read(reply)));
+                    })?;
+                return Ok(());
+            }
+        }
+        if self.delivery.as_ref().is_some_and(|view| view.id() == id) {
+            return self.delivery_event(events, event);
+        }
         if let Some(menu) = &mut self.menu
             && menu.id() == id
         {
@@ -1316,6 +1384,31 @@ impl App {
                 v.panel = self.controls.microphones(devices);
                 v.window.request_redraw();
             }
+        }
+        // Until admission, the worker references the exact draft on
+        // screen. Keep it editable again on failure, never clear later edits.
+        if self.engine.preparing
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::DroppedFile(_)
+                    | WindowEvent::HoveredFile(_)
+            )
+        {
+            return Ok(());
+        }
+        if self.engine.dictation.is_some()
+            && !self
+                .delivery
+                .as_ref()
+                .is_some_and(|v| v.transcription.is_some())
+            && matches!(&event, WindowEvent::KeyboardInput {event:key,..} if key.state.is_pressed() && key.logical_key == Key::Named(NamedKey::Escape))
+        {
+            self.engine.dictation = None;
+            v.notice("已取消转写", "Dictation cancelled");
+            return Ok(());
         }
         let task = v.input.task;
         let picking = v.panel.settings;
@@ -1374,6 +1467,49 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
+            Event::Agent(id, signal) => {
+                let result = self.agent_event(events, id, signal);
+                self.check(events, result);
+                None
+            }
+            Event::Transcript(id, result) => {
+                self.transcript(id, result);
+                None
+            }
+            Event::Paste(id, result) => {
+                if let Some((target, before)) = self.pasting.take()
+                    && id == target
+                    && !self.engine.preparing
+                {
+                    if let Some(view) = self.delivery.as_mut().filter(|v| v.id() == id) {
+                        if let Ok(clipboard::Clip::Text(text)) = result {
+                            view.paste(&text);
+                        }
+                    } else if let Some(v) = self
+                        .preview
+                        .as_mut()
+                        .filter(|v| v.window.id() == id && v.changed == before)
+                    {
+                        let pasted = match result {
+                            Ok(clipboard::Clip::Text(text)) => v.input.insert_plain(&text),
+                            Ok(clipboard::Clip::Image(bytes)) => v.input.paste_image(bytes),
+                            Ok(clipboard::Clip::Files(paths)) => {
+                                let mut added = false;
+                                for path in paths {
+                                    added |= v.input.attach(path);
+                                }
+                                added
+                            }
+                            Err(_) => false,
+                        };
+                        v.update();
+                        if !pasted {
+                            v.notice("无法粘贴此内容", "Cannot paste this content");
+                        }
+                    }
+                }
+                None
+            }
             Event::Invoke(cmd) => Some(cmd),
             Event::Shortcut(key, time) => {
                 if self
@@ -1454,13 +1590,19 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let now = Instant::now();
+        let next = self.delivery.as_mut().and_then(|window| window.tick(now));
         if let Some(view) = &self.preview
             && !view.occluded
         {
             if Instant::now() >= view.next {
                 view.window.request_redraw();
             }
-            events.set_control_flow(ControlFlow::WaitUntil(view.next));
+            events.set_control_flow(ControlFlow::WaitUntil(
+                next.map_or(view.next, |deadline| view.next.min(deadline)),
+            ));
+        } else if let Some(deadline) = next {
+            events.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             events.set_control_flow(ControlFlow::Wait);
         }
@@ -1481,6 +1623,7 @@ fn main() -> Result<()> {
         tray,
         ..Default::default()
     };
+    app.engine.proxy = Some(events.create_proxy());
     // On X11 the second-launch channel exists independently of the tray.
     #[cfg(target_os = "linux")]
     {

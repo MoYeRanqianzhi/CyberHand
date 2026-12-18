@@ -1,0 +1,725 @@
+//! Only an explicit presentation creates a result window. Its editor,
+//! visible content and one-shot answer live independently of the main draft.
+use crate::{
+    App, audio,
+    glass::Backdrop,
+    input::{Action, Line, Reply, Voice},
+    placement::{monitor_at, usable},
+    render::{Canvas, Frame, Graphics},
+    show::{ROW_STEP, SUBMIT_X, WIDTH},
+    thumbnail,
+    tooltip::Popup,
+};
+use anyhow::{Context, Result, ensure};
+use cosmic_text::{
+    Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, Metrics, Shaping, Wrap,
+};
+use cyberhand::agent::interaction::{Answer, Card, Presentation};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+use winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    event::{MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::ActiveEventLoop,
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, WindowId},
+};
+
+type ReplyChannel = oneshot::Sender<Result<Answer>>;
+type Label = (Buffer, f32, f32);
+
+/// Shape once. Scrolling reuses glyphs and clips the body independently
+/// of the title, reply, options and footer.
+struct Document {
+    fixed: Vec<Label>,
+    body: Vec<Label>,
+    // Each file owns one ellipsized label and one copy action. Never
+    // attach an executable verb to a path supplied by a model.
+    files: Vec<std::path::PathBuf>,
+    file_top: f32,
+    start: f32,
+    height: f32,
+    limit: f32,
+    offset: f32,
+    rows: usize,
+    first: f32,
+    submit: f32,
+    total: f32,
+}
+
+fn label(line: &mut Line, scale: f32, text: &str, size: f32, width: f32, wrap: bool) -> Buffer {
+    let mut buffer = Buffer::new(&mut line.fonts, Metrics::new(size * scale, 24. * scale));
+    if wrap {
+        buffer.set_wrap(&mut line.fonts, Wrap::WordOrGlyph);
+    } else {
+        buffer.set_wrap(&mut line.fonts, Wrap::None);
+        buffer.set_ellipsize(
+            &mut line.fonts,
+            Ellipsize::End(EllipsizeHeightLimit::Lines(1)),
+        );
+    }
+    buffer.set_size(&mut line.fonts, Some(width * scale), None);
+    buffer.set_text(
+        &mut line.fonts,
+        text,
+        &Attrs::new().family(Family::SansSerif),
+        Shaping::Advanced,
+        Some(Align::Left),
+    );
+    buffer.shape_until_scroll(&mut line.fonts, true);
+    buffer
+}
+
+impl Document {
+    fn new(line: &mut Line, scale: f32, card: &Card, wait: bool, photo: f32) -> Self {
+        let title = if card.title.trim().is_empty() {
+            "CyberHand"
+        } else {
+            &card.title
+        };
+        let mut fixed = vec![(label(line, scale, title, 17., 350., false), 30., 26.)];
+        let start = if photo > 0. { 74. + photo } else { 59. };
+        let mut body = vec![];
+        let mut y = 0.;
+        // Wrap table cells independently. The tallest cell sets the next
+        // row's origin so long answers never overlap the next record.
+        let mut row = |cells: &[String], size: f32| {
+            let width = 392. / cells.len() as f32;
+            let mut height = 24f32;
+            for (i, cell) in cells.iter().enumerate() {
+                let buffer = label(line, scale, cell, size, width - 6., true);
+                height = height.max(buffer.layout_runs().count() as f32 * 24.);
+                body.push((buffer, 31. + i as f32 * width, y));
+            }
+            y += height + 5.;
+        };
+        if !card.text.trim().is_empty() {
+            row(std::slice::from_ref(&card.text), 14.5);
+        }
+        for cells in &card.table {
+            row(cells, 13.);
+        }
+        let file_top = y;
+        for file in &card.files {
+            let name =
+                crate::controls::clean(&file.file_name().unwrap_or_default().to_string_lossy());
+            body.push((label(line, scale, &name, 13.5, 276., false), 31., y));
+            let copy = if line.chinese {
+                "复制路径"
+            } else {
+                "Copy path"
+            };
+            body.push((label(line, scale, copy, 12., 98., false), 331., y));
+            y += 29.;
+        }
+        let rows = if wait { card.options.len() + 1 } else { 0 };
+        let height = y.min(if wait { 168. } else { 312. });
+        let first = start + height + 22.;
+        let submit = first + (rows.saturating_sub(1) as f32) * ROW_STEP + 51.;
+        let total = if wait {
+            submit + 39.
+        } else {
+            start + height + 22.
+        };
+        if wait {
+            for (i, text) in card.options.iter().enumerate() {
+                fixed.push((
+                    label(line, scale, text, 14., 330., false),
+                    60.,
+                    first + ROW_STEP * i as f32 - 12.,
+                ));
+            }
+            let (button, hint) = if line.chinese {
+                ("提交", "Esc  取消")
+            } else {
+                ("Submit", "Esc  Cancel")
+            };
+            fixed.push((
+                label(line, scale, button, 14., 70., false),
+                if line.chinese { 361. } else { 351. },
+                submit - 12.,
+            ));
+            fixed.push((
+                label(line, scale, hint, 12., 180., false),
+                32.,
+                submit - 12.,
+            ));
+        }
+        Self {
+            fixed,
+            body,
+            files: card.files.clone(),
+            file_top,
+            start,
+            height,
+            limit: (y - height).max(0.),
+            offset: 0.,
+            rows,
+            first,
+            submit,
+            total,
+        }
+    }
+
+    fn paint(&self, line: &mut Line, frame: &mut Frame) {
+        let scale = frame.scale;
+        let width = (WIDTH * scale).round() as u32;
+        let height = (self.total * scale).round() as u32;
+        line.width = width;
+        line.height = height;
+        line.mask = line
+            .popup_text(
+                width,
+                height,
+                scale,
+                frame.info,
+                self.fixed.iter().map(|(b, x, y)| (b, *x, *y)),
+            )
+            .mask;
+        if self.height > 0. {
+            let body = line.popup_text(
+                width,
+                (self.height * scale).round() as u32,
+                scale,
+                frame.info,
+                self.body.iter().map(|(b, x, y)| (b, *x, *y - self.offset)),
+            );
+            let offset = (self.start * scale).round() as usize * width as usize;
+            line.mask[offset..offset + body.mask.len()].copy_from_slice(&body.mask);
+        }
+        if self.limit > 0. {
+            let thumb = (self.height * self.height / (self.limit + self.height)).max(14.);
+            frame.gesture[3] = thumb * 0.5;
+            frame.exhibit[2] =
+                self.start + thumb * 0.5 + (self.height - thumb) * self.offset / self.limit;
+        }
+    }
+
+    fn hit(&self, [x, y]: [f32; 2], voice: bool) -> Hit {
+        if (x - 416.).hypot(y - 38.) <= 16. {
+            return Hit::Close;
+        }
+        if (self.start..self.start + self.height).contains(&y) && (28. ..426.).contains(&x) {
+            let row = ((y - self.start + self.offset - self.file_top) / 29.).floor();
+            if row >= 0. && row < self.files.len() as f32 {
+                return Hit::File(row as usize);
+            }
+        }
+        if self.rows > 0 {
+            if voice && (x - 282.).hypot(y - self.submit) <= 18. {
+                return Hit::Mic;
+            }
+            if (x - SUBMIT_X).abs() <= 50. && (y - self.submit).abs() <= 18. {
+                return Hit::Submit;
+            }
+            let i = ((y - self.first + 21.) / ROW_STEP).floor();
+            if i >= 0. && i < self.rows as f32 && (20. ..WIDTH - 20.).contains(&x) {
+                return Hit::Row(i as usize);
+            }
+        }
+        Hit::None
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    #[default]
+    None,
+    Row(usize),
+    File(usize),
+    Close,
+    Submit,
+    Mic,
+}
+
+enum Decision {
+    Stay,
+    Close,
+    Submit,
+    Microphone,
+}
+
+pub struct Window {
+    window: Arc<winit::window::Window>,
+    frame: Frame,
+    line: Line,
+    canvas: Canvas,
+    page: Document,
+    editor: Reply,
+    selected: usize,
+    hovered: Hit,
+    pressed: Hit,
+    x: f32,
+    modifiers: ModifiersState,
+    reply: Option<ReplyChannel>,
+    voice: Voice,
+    recorder: audio::Recorder,
+    recording: bool,
+    pub transcription: Option<u64>,
+    blink: Instant,
+    copied: Option<(usize, Instant)>,
+}
+
+impl Window {
+    pub fn can_paste(&self) -> bool {
+        self.modifiers.control_key()
+            && !self.recording
+            && self.editor.input.pending.is_empty()
+            && self.page.rows > 0
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.page.rows > 0 && !self.recording && self.editor.input.insert_plain(text) {
+            self.selected = self.page.rows - 1;
+            self.layout();
+        }
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    fn open(
+        events: &ActiveEventLoop,
+        card: &Card,
+        wait: bool,
+        voice: Voice,
+        gpu: Option<&Graphics>,
+    ) -> Result<Self> {
+        let point = cyberhand::desktop::pointer().ok().map(|(p, _)| p);
+        let monitor = monitor_at(events, point).context("missing result display")?;
+        let [l, t, r, b] = usable(&monitor);
+        let photo = card
+            .image
+            .as_deref()
+            .map(|path| thumbnail::picture(path).context("cannot preview image"))
+            .transpose()?;
+        let photo_height = photo.as_ref().map_or(0., |p| {
+            (398. * p.height() as f32 / p.width() as f32).min(190.)
+        });
+        let mut scale = (monitor.scale_factor() as f32).min((r - l) as f32 / WIDTH);
+        let mut line = Line::new((scale * WIDTH) as u32, scale);
+        let mut page = Document::new(&mut line, scale, card, wait, photo_height);
+        if page.total * scale > (b - t) as f32 {
+            scale = (b - t) as f32 / (page.total + 1.);
+            page = Document::new(&mut line, scale, card, wait, photo_height);
+        }
+        let mut frame = Frame {
+            scale,
+            info: [page.first, photo_height],
+            exhibit: [-1., 0., 0., 0.],
+            gesture: [
+                page.rows as f32,
+                page.submit,
+                f32::from(voice != Voice::Unavailable),
+                0.,
+            ],
+            ..Default::default()
+        };
+        page.paint(&mut line, &mut frame);
+        let size = PhysicalSize::new(line.width, line.height);
+        let origin = PhysicalPosition::new(
+            l + ((r - l - line.width as i32) / 2).max(0),
+            (b - line.height as i32 - (72. * scale) as i32).max(t),
+        );
+        let window = Popup::window(events, origin, size, wait, false)?;
+        window.set_title("CyberHand show");
+        let bg = Backdrop::behind(&window, scale)?;
+        let mut canvas =
+            pollster::block_on(Canvas::new(window.clone(), &line, &bg, &mut frame, gpu))?;
+        if let Some(photo) = &photo {
+            canvas.renderer = canvas.renderer.detail(size, &line.mask, Some(photo), None);
+        }
+        let mut editor = Reply::new(&mut line, scale);
+        let last_row = page.first + (page.rows.saturating_sub(1) as f32) * ROW_STEP;
+        editor.origin[1] = ((last_row - 13.) * scale).round() as u32;
+        let mut view = Self {
+            window,
+            frame,
+            line,
+            canvas,
+            page,
+            editor,
+            selected: 0,
+            hovered: Hit::None,
+            pressed: Hit::None,
+            x: 0.,
+            modifiers: ModifiersState::empty(),
+            reply: None,
+            voice,
+            recorder: audio::Recorder::default(),
+            recording: false,
+            transcription: None,
+            blink: Instant::now(),
+            copied: None,
+        };
+        if wait {
+            view.layout();
+        }
+        view.canvas.draw(&view.frame)?;
+        view.window.set_ime_allowed(wait);
+        view.window.set_visible(true);
+        if wait {
+            Popup::focus(&view.window)?;
+        }
+        Ok(view)
+    }
+
+    fn other(&self) -> bool {
+        self.selected + 1 == self.page.rows
+    }
+
+    fn layout(&mut self) {
+        let ink = self.editor.layout(&mut self.line, &mut self.frame);
+        self.canvas
+            .renderer
+            .update_ink(self.editor.origin, ink.width, ink.height, &ink.mask);
+        self.window.set_ime_cursor_area(
+            PhysicalPosition::new(
+                self.frame.caret.round() as i32,
+                self.editor.origin[1] as i32,
+            ),
+            PhysicalSize::new(1, ink.height),
+        );
+        self.frame.hover = (self.selected + 1) as f32;
+        self.frame.action = if self.transcription.is_none()
+            && (self.recording || !self.other() || self.editor.answer().is_some())
+        {
+            Action::Send
+        } else {
+            Action::Disabled
+        };
+        self.frame.gesture[2] = if self.recording {
+            2.
+        } else {
+            f32::from(self.voice != Voice::Unavailable)
+        };
+        self.blink = Instant::now();
+        self.frame.blink = f32::from(self.other());
+        self.window.request_redraw();
+    }
+
+    // A hidden editor has no frame clock. Only a focused free-text answer
+    // needs a short periodic wakeup to blink its caret.
+    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        if let Some((i, deadline)) = self.copied
+            && deadline <= now
+        {
+            self.copied = None;
+            self.copy_label(i, None);
+        }
+        let reset = self.copied.map(|(_, deadline)| deadline);
+        if self.recording {
+            let status = self.recorder.snapshot();
+            if status.failed {
+                self.recording = false;
+                self.recorder.discard();
+                self.layout();
+            }
+            if status.full {
+                self.recorder.set(audio::State::Paused).ok();
+            }
+            return Some(now + Duration::from_millis(100));
+        }
+        if self.page.rows == 0 || !self.other() || !self.window.has_focus() {
+            return reset;
+        }
+        if now >= self.blink {
+            self.frame.blink = 1. - self.frame.blink;
+            self.window.request_redraw();
+            self.blink = now + Duration::from_millis(530);
+        }
+        Some(reset.map_or(self.blink, |d| d.min(self.blink)))
+    }
+
+    fn copy_label(&mut self, index: usize, success: Option<bool>) {
+        let text = match (self.line.chinese, success) {
+            (true, None) => "复制路径",
+            (false, None) => "Copy path",
+            (true, Some(true)) => "已复制",
+            (false, Some(true)) => "Copied",
+            (true, Some(false)) => "复制失败",
+            (false, Some(false)) => "Copy failed",
+        };
+        let action = self.page.body.len() - 2 * (self.page.files.len() - index) + 1;
+        self.page.body[action].0 = label(&mut self.line, self.frame.scale, text, 12., 98., false);
+        self.repaint_body();
+    }
+
+    fn scroll(&mut self, delta: f32) {
+        let next = (self.page.offset + delta).clamp(0., self.page.limit);
+        if self.page.offset == next {
+            return;
+        }
+        self.page.offset = next;
+        // Scrolling can move another path under a stationary pointer.
+        // Require a new hit test before accepting any file click.
+        self.pressed = Hit::None;
+        if matches!(self.hovered, Hit::File(_)) {
+            self.hovered = Hit::None;
+        }
+        self.repaint_body();
+    }
+
+    fn repaint_body(&mut self) {
+        self.page.paint(&mut self.line, &mut self.frame);
+        self.canvas.renderer.update_text(&self.line);
+        if self.page.rows > 0 {
+            self.layout();
+        }
+        self.window.request_redraw();
+    }
+
+    fn event(&mut self, event: WindowEvent) -> Result<Decision> {
+        match event {
+            WindowEvent::RedrawRequested => self.canvas.draw(&self.frame)?,
+            WindowEvent::CloseRequested => return Ok(Decision::Close),
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                self.pressed = Hit::None;
+                self.frame.blink = 0.;
+                self.window.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.x = position.x as f32;
+                let hit = self.page.hit(
+                    [
+                        self.x / self.frame.scale,
+                        position.y as f32 / self.frame.scale,
+                    ],
+                    self.voice != Voice::Unavailable,
+                );
+                if self.hovered != hit {
+                    self.hovered = hit;
+                    self.frame.exhibit[1] = match hit {
+                        Hit::Row(i) => 10. + i as f32,
+                        Hit::Close => 4.,
+                        Hit::Mic => 7.,
+                        Hit::Submit => 6.,
+                        _ => 0.,
+                    };
+                    self.window.set_cursor(match hit {
+                        Hit::Row(i) if i + 1 == self.page.rows => CursorIcon::Text,
+                        Hit::None => CursorIcon::Default,
+                        _ => CursorIcon::Pointer,
+                    });
+                    self.window.request_redraw();
+                }
+                if self.pressed == Hit::Row(self.selected) && self.other() {
+                    self.editor.place(self.x, true);
+                    self.layout();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hovered = Hit::None;
+                self.pressed = Hit::None;
+                self.frame.exhibit[1] = 0.;
+                self.window.request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.scroll(match delta {
+                MouseScrollDelta::LineDelta(_, dy) => -dy * 36.,
+                MouseScrollDelta::PixelDelta(p) => -p.y as f32 / self.frame.scale,
+            }),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if state.is_pressed() {
+                    self.pressed = self.hovered;
+                    if let Hit::Row(i) = self.hovered
+                        && !self.recording
+                    {
+                        self.selected = i;
+                        if self.other() {
+                            self.editor.place(self.x, self.modifiers.shift_key());
+                        }
+                        self.layout();
+                    }
+                } else if std::mem::take(&mut self.pressed) == self.hovered {
+                    match self.hovered {
+                        Hit::Submit if self.frame.action == Action::Send => {
+                            return Ok(Decision::Submit);
+                        }
+                        Hit::File(i) => {
+                            if let Some((prev, _)) = self.copied.take() {
+                                self.copy_label(prev, None);
+                            }
+                            let ok = self.page.files[i].to_str().is_some_and(|text| {
+                                crate::clipboard::copy(&self.window, text).is_ok()
+                            });
+                            self.copy_label(i, Some(ok));
+                            self.copied = Some((i, Instant::now() + Duration::from_secs(2)));
+                        }
+                        Hit::Mic => return Ok(Decision::Microphone),
+                        Hit::Close => return Ok(Decision::Close),
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::Ime(event) if self.page.rows > 0 && !self.recording => {
+                if self.editor.input.ime(event) {
+                    self.selected = self.page.rows - 1;
+                    self.layout();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } if key.state.is_pressed() && self.editor.input.pending.is_empty() => {
+                match key.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) if !key.repeat => return Ok(Decision::Close),
+                    Key::Named(NamedKey::PageDown) => self.scroll(self.page.height),
+                    Key::Named(NamedKey::PageUp) => self.scroll(-self.page.height),
+                    _ if self.page.rows == 0 => {}
+                    Key::Named(NamedKey::Enter)
+                        if !key.repeat && self.frame.action == Action::Send =>
+                    {
+                        return Ok(Decision::Submit);
+                    }
+                    Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
+                    _ if self.recording => {}
+                    Key::Named(n @ (NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Tab)) => {
+                        let back = n == NamedKey::ArrowUp
+                            || (n == NamedKey::Tab && self.modifiers.shift_key());
+                        self.selected = (self.selected + if back { self.page.rows - 1 } else { 1 })
+                            % self.page.rows;
+                        self.layout();
+                    }
+                    _ if self.editor.input.edit_key(&key, self.modifiers) => {
+                        self.selected = self.page.rows - 1;
+                        self.layout();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(Decision::Stay)
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Ok(Answer::Cancelled));
+        }
+    }
+}
+
+impl Window {
+    pub fn transcript(&mut self, id: u64, result: Result<String>) -> bool {
+        if self.transcription != Some(id) {
+            return false;
+        }
+        self.transcription = None;
+        if let Ok(text) = result {
+            self.selected = self.page.rows - 1;
+            self.editor.input.insert_plain(&text);
+        }
+        self.layout();
+        true
+    }
+}
+
+impl App {
+    pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
+        let Presentation {
+            card,
+            speech,
+            wait_for_reply,
+            reply,
+        } = presentation;
+        ensure!(speech.is_none(), "speech service not configured");
+        let Some(card) = card else { return Ok(()) };
+        self.delivery = None;
+        let gpu = self
+            .resources
+            .as_ref()
+            .map(|r| &r.gpu)
+            .or_else(|| self.preview.as_ref().map(|v| &v.canvas.renderer.gpu));
+        match Window::open(events, &card, wait_for_reply, self.controls.voice(), gpu) {
+            Ok(mut view) => {
+                if wait_for_reply {
+                    view.reply = Some(reply);
+                } else {
+                    let _ = reply.send(Ok(Answer::Delivered));
+                }
+                self.delivery = Some(view);
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delivery_event(&mut self, _events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        let view = self.delivery.as_mut().unwrap();
+        match view.event(event)? {
+            Decision::Stay => return Ok(()),
+            Decision::Close => {
+                if view.transcription.is_some() {
+                    self.engine.dictation = None;
+                }
+            }
+            Decision::Microphone if !view.recording => {
+                if self.engine.dictation.is_none() {
+                    view.recorder
+                        .select(self.controls.app.microphone.as_deref());
+                    view.recording = view.recorder.set(audio::State::Listening).is_ok();
+                    view.layout();
+                }
+                return Ok(());
+            }
+            Decision::Microphone | Decision::Submit if view.recording => {
+                let Ok(take) = view.recorder.export() else {
+                    return Ok(());
+                };
+                view.recording = false;
+                view.recorder.discard();
+                if view.voice == Voice::Dictation {
+                    if let Some(service) = self.controls.app.transcription.clone() {
+                        self.engine
+                            .transcribe(service, take, self.controls.stop.clone())?;
+                        view.transcription = self.engine.dictation.as_ref().map(|j| j.id);
+                    }
+                    view.layout();
+                    return Ok(());
+                }
+                if let Some(reply) = view.reply.take() {
+                    std::thread::Builder::new()
+                        .name("spoken-answer".into())
+                        .spawn(move || {
+                            let result = take
+                                .blocking_recv()
+                                .context("microphone unavailable")
+                                .map(Answer::Voice);
+                            let _ = reply.send(result);
+                        })?;
+                }
+            }
+            Decision::Submit => {
+                let answer = if view.other() {
+                    let Some(text) = view.editor.answer() else {
+                        return Ok(());
+                    };
+                    Answer::Text(text.to_owned())
+                } else {
+                    Answer::Choice(view.selected)
+                };
+                if let Some(reply) = view.reply.take() {
+                    let _ = reply.send(Ok(answer));
+                }
+            }
+            Decision::Microphone => return Ok(()),
+        }
+        self.delivery = None;
+        Ok(())
+    }
+}

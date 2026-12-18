@@ -465,7 +465,7 @@ impl Renderer {
         renderer
     }
 
-    fn detail(
+    pub(crate) fn detail(
         &self,
         size: PhysicalSize<u32>,
         mask: &[u8],

@@ -2,7 +2,7 @@
 //! public catalog metadata here. Changing a selection neither opens auth
 //! files nor rewrites a shared (possibly commented) configuration file.
 use crate::{
-    input::{Task, Voice},
+    input::{Action, Task, Voice},
     settings::Setting,
     wake::Wake,
 };
@@ -11,8 +11,8 @@ use cyberhand_config::{Config, Modality};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
-// Only the desktop application reads this file. The preview needs to
-// know whether a service was configured, never the credential or audio.
+// Only the desktop application reads this file. Credentials are resolved
+// by the worker at request time, never by the tray or command picker.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
@@ -23,7 +23,7 @@ pub struct AppSettings {
     // A missing ID follows the default input at the start of each
     // recording interval. Never freeze today's default into the file.
     pub microphone: Option<String>,
-    transcription: Option<Transcription>,
+    pub transcription: Option<Transcription>,
 }
 
 impl Default for AppSettings {
@@ -38,11 +38,11 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Transcription {
-    url: String,
-    api_key_env: String,
+pub struct Transcription {
+    pub url: String,
+    pub api_key_env: String,
 }
 
 impl AppSettings {
@@ -84,6 +84,7 @@ impl AppSettings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
+    Submit(Action),
     Hide,
     Help,
     Settings,
@@ -153,8 +154,9 @@ struct Profile {
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
     transcription: bool,
-    selected: String,
-    level: Option<String>,
+    pub selected: String,
+    pub level: Option<String>,
+    pub stop: cyberhand_config::Stop,
     pub app: AppSettings,
     pub wake_failed: bool,
     pub chinese: bool,
@@ -224,6 +226,7 @@ impl Controls {
         if self.wake_failed {
             app.wake = self.app.wake.take();
         }
+        self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
         self.profiles = next.profiles;

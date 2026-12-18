@@ -51,6 +51,11 @@ struct Decoded {
     tile: Option<Vec<u8>>,
 }
 
+/// Use the same bounded, orientation-aware decoder as a dropped picture.
+pub fn picture(path: &Path) -> Option<image::RgbaImage> {
+    inspect(path, Kind::Photo)?.info.picture
+}
+
 fn inspect(path: &Path, kind: Kind) -> Option<Decoded> {
     #[cfg(windows)]
     if !local_drive(path) {
@@ -95,8 +100,8 @@ fn thumbnail(path: &Path, meta: &fs::Metadata, info: &mut Info) -> Option<Vec<u8
     decode(bytes, info)
 }
 
-fn decode(bytes: Vec<u8>, info: &mut Info) -> Option<Vec<u8>> {
-    if bytes.len() as u64 > MAX_BYTES {
+fn decode(bytes: impl AsRef<[u8]>, info: &mut Info) -> Option<Vec<u8>> {
+    if bytes.as_ref().len() as u64 > MAX_BYTES {
         return None;
     }
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -204,12 +209,23 @@ impl Thumbnails {
                 continue;
             };
             let path = file.path.clone();
+            let png = file.png.clone();
             let kind = file.kind;
             let (tx, rx) = mpsc::channel();
             if thread::Builder::new()
                 .name("thumbnail".into())
                 .spawn(move || {
-                    let _ = tx.send(inspect(&path, kind).unwrap_or_default());
+                    let result = if let Some(png) = png {
+                        let mut info = Info {
+                            bytes: Some(png.len() as u64),
+                            ..Default::default()
+                        };
+                        let tile = decode(png, &mut info);
+                        Decoded { info, tile }
+                    } else {
+                        inspect(&path, kind).unwrap_or_default()
+                    };
+                    let _ = tx.send(result);
                 })
                 .is_ok()
             {
@@ -271,7 +287,7 @@ mod tests {
         assert_eq!(info.dimensions, Some((240, 80)));
         assert!(full.get_pixel(0, 0)[0] > 240);
         assert!(full.get_pixel(full.width() / 2, full.height() / 2)[1] > 240);
-        assert!(decode(b"not a picture".to_vec(), &mut Info::default()).is_none());
+        assert!(decode(b"not a picture", &mut Info::default()).is_none());
     }
 
     #[test]

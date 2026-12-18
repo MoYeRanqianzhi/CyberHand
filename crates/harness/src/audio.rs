@@ -2,11 +2,12 @@
 //! envelope all live on one worker. The UI reads only a clock and levels.
 //! Nothing here opens a file, an HTTP client or a model session.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
+use tokio::sync::oneshot;
 use zeroize::Zeroize;
 
 #[cfg(target_os = "linux")]
@@ -165,39 +166,89 @@ impl Interval {
     }
 }
 
+/// Uncompressed little-endian PCM works for both native audio requests and
+/// transcription. No temporary file, capture-device format or path is sent.
+pub fn wav(samples: &[i16]) -> Vec<u8> {
+    let n = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(n as usize + 44);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + n).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    bytes.extend_from_slice(&(RATE as u32).to_le_bytes());
+    bytes.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(b"\x02\0\x10\0data");
+    bytes.extend_from_slice(&n.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    bytes.extend_from_slice(bytemuck::cast_slice(samples));
+    #[cfg(target_endian = "big")]
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+pub type Recording = oneshot::Receiver<Vec<u8>>;
+
 enum Request {
     Listen(Arc<Interval>),
+    Export(Arc<Meter>, oneshot::Sender<Vec<u8>>),
     Discard,
     Exit,
 }
 
-// Coalesce fast changes while a device is being opened. A single
-// pending slot avoids both an unbounded queue and overlapping streams.
+// Coalesce endpoint changes, but always deliver an admitted take before
+// processing a discard or starting the next interval. A new recording
+// cannot accidentally satisfy a request for an older meter.
+#[derive(Default)]
+struct Pending {
+    control: Option<Request>,
+    export: Option<Request>,
+}
+
 #[derive(Default)]
 struct Inbox {
-    pending: Mutex<Option<Request>>,
+    pending: Mutex<Pending>,
     ready: Condvar,
 }
 
 impl Inbox {
     fn put(&self, next: Request) {
-        *self.pending.lock().unwrap() = Some(next);
+        let mut pending = self.pending.lock().unwrap();
+        if matches!(next, Request::Export(..)) {
+            pending.export = Some(next);
+        } else {
+            pending.control = Some(next);
+        }
         self.ready.notify_one();
     }
 
     fn receive(&self) -> Request {
         let pending = self.pending.lock().unwrap();
-        self.ready
-            .wait_while(pending, |v| v.is_none())
-            .unwrap()
+        let mut pending = self
+            .ready
+            .wait_while(pending, |v| v.control.is_none() && v.export.is_none())
+            .unwrap();
+        pending
+            .export
             .take()
+            .or_else(|| pending.control.take())
             .unwrap()
     }
 
     fn run(&self) {
-        let mut take = None;
+        let mut take: Option<Take> = None;
         loop {
             match self.receive() {
+                Request::Export(meter, tx) => {
+                    if !tx.is_closed()
+                        && let Some(t) = &take
+                        && Arc::ptr_eq(&t.meter, &meter)
+                        && !t.pcm.is_empty()
+                        && let Err(mut unused) = tx.send(wav(&t.pcm))
+                    {
+                        unused.as_mut_slice().zeroize();
+                    }
+                }
                 Request::Exit => return,
                 Request::Discard => take = None,
                 Request::Listen(interval) => {
@@ -313,6 +364,20 @@ impl Recorder {
             .put(Request::Listen(interval.clone()));
         self.active = Some(interval);
         Ok(())
+    }
+
+    /// Pause at the packet boundary. Keep the original take until its
+    /// destination accepts it, allowing a failed submission to be retried.
+    pub fn export(&mut self) -> Result<Recording> {
+        ensure!(self.snapshot().ready, "no microphone samples");
+        self.set(State::Paused)?;
+        let (tx, rx) = oneshot::channel();
+        let meter = self.meter.clone().context("recording missing")?;
+        self.inbox
+            .as_ref()
+            .context("microphone unavailable")?
+            .put(Request::Export(meter, tx));
+        Ok(rx)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -445,7 +510,7 @@ mod tests {
 
     #[test]
     fn switching_serializes_intervals_and_preserves_audio_through_device_loss() -> Result<()> {
-        // Inspect the worker's real one-slot mailbox without opening a
+        // Inspect the worker's control mailbox without opening a
         // microphone. Selection, pause and cancellation must never post
         // an unsolicited Listen or clear a partially recorded take.
         let inbox = Arc::<Inbox>::default();
@@ -461,11 +526,12 @@ mod tests {
                 .pending
                 .lock()
                 .unwrap()
+                .control
                 .take()
                 .expect("missing recording request")
         };
         recorder.select(Some("first"));
-        assert!(inbox.pending.lock().unwrap().is_none());
+        assert!(inbox.pending.lock().unwrap().control.is_none());
         recorder.set(State::Listening)?;
         let Request::Listen(first) = next() else {
             panic!()
@@ -475,7 +541,7 @@ mod tests {
         take.append(None, RATE);
         recorder.select(Some("first"));
         recorder.set(State::Listening)?;
-        assert!(!first.stopped() && inbox.pending.lock().unwrap().is_none());
+        assert!(!first.stopped() && inbox.pending.lock().unwrap().control.is_none());
         recorder.select(Some("second"));
         assert!(first.stopped());
         recorder.set(State::Listening)?;
@@ -491,7 +557,7 @@ mod tests {
         recorder.set(State::Paused)?;
         recorder.select(None);
         assert!(second.stopped() && !recorder.snapshot().failed);
-        assert!(inbox.pending.lock().unwrap().is_none());
+        assert!(inbox.pending.lock().unwrap().control.is_none());
         assert_eq!(recorder.snapshot().seconds, 1);
         recorder.set(State::Listening)?;
         let Request::Listen(default) = next() else {
@@ -503,6 +569,34 @@ mod tests {
         recorder.discard();
         assert!(matches!(next(), Request::Discard));
         assert!(default.stopped() && !recorder.snapshot().ready);
+        Ok(())
+    }
+
+    #[test]
+    fn export_survives_an_immediate_discard_and_has_an_exact_wav_header() -> Result<()> {
+        let inbox = Arc::<Inbox>::default();
+        let meter = Arc::<Meter>::default();
+        let mut take = Take::new(meter.clone())?;
+        take.append(Some(&[1, -2, i16::MAX]), 3);
+        let mut recorder = Recorder {
+            meter: Some(meter.clone()),
+            inbox: Some(inbox.clone()),
+            device: None,
+            worker: None,
+            active: None,
+        };
+        let rx = recorder.export()?;
+        recorder.discard();
+        let Request::Export(which, tx) = inbox.receive() else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&meter, &which));
+        tx.send(wav(&take.pcm)).unwrap();
+        assert!(matches!(inbox.receive(), Request::Discard));
+        let data = rx.blocking_recv()?;
+        assert_eq!(&data[..12], b"RIFF\x2a\0\0\0WAVE");
+        assert_eq!(&data[24..28], &16000u32.to_le_bytes());
+        assert_eq!(&data[36..], b"data\x06\0\0\0\x01\0\xfe\xff\xff\x7f");
         Ok(())
     }
 

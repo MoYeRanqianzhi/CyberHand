@@ -616,18 +616,28 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
     }
     // The active row is independent of the image palette. Typing into
     // the final row must not change the picture under discussion.
-    let row = clamp(round((q.y - u.info.x) / u.info.y), 0., 2.);
-    let local = q - vec2f(228., u.info.x + row * u.info.y);
+    return options(q, layer, 3., true);
+}
+
+// The last row is always an editable answer. Use the same glass, selection
+// and caret for model questions and the local two-swatch example.
+fn options(q: vec2f, base: vec4f, rows: f32, preview: bool) -> vec4f {
+    let pearl = vec3f(.98, .99, 1.);
+    let shadow = vec3f(.10, .13, .25);
+    var layer = base;
+    let stepY = 42.;
+    let row = clamp(round((q.y - u.info.x) / stepY), 0., rows - 1.);
+    let local = q - vec2f(228., u.info.x + row * stepY);
     if abs(local.y) < 21. {
         let d = box(local, vec2f(208., 19.), 15.);
         let selected = u.hover == row + 1.;
-        let lit = u.exhibit.y == row + 1.;
+        let lit = u.exhibit.y == row + select(10., 1., preview);
         if selected || lit {
             layer = highlight(layer, d, .5 - local.y / 38., selected);
         }
         let spot = local + vec2f(187., 0.);
         let end = local - vec2f(187., 0.);
-        if row < 2. {
+        if row < rows - 1. {
             // The palette samples carry the warm and cool hues. Keep
             // their reflections directional and the outer edge quiet.
             let tone = smoothstep(-8., 8., spot.y + .5 * spot.x);
@@ -636,7 +646,8 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
             let disc = length(spot) - 7.4;
             let reflection = bell(length(spot + vec2f(2.5, 3.7)) / 3.);
             layer = coat(layer, shadow, .14 * bell((disc - .4) / 1.75));
-            layer = coat(layer, select(warm, cool, row == 1.), inside(disc));
+            let accent = mix(vec3f(.28,.75,.96), vec3f(.62,.54,.92), tone);
+            layer = coat(layer, select(accent, select(warm, cool, row == 1.), preview), inside(disc));
             layer = coat(layer, pearl, .31 * bell((disc + .5) / .72) + .32 * reflection);
         } else {
             // The line icon and the swatches share an optical center.
@@ -671,6 +682,45 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
     return layer;
 }
 
+// The result surface sizes itself around the content. Its picture is
+// fitted as a whole and is never recolored by the sample palette.
+fn resultCard(q: vec2f, base: vec4f) -> vec4f {
+    var layer = base;
+    let shadow = vec3f(.12,.17,.35);
+    let cap = q - vec2f(416., 38.);
+    let cross = segment(abs(cap), vec2f(0.), vec2f(3.8)) - .86;
+    layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==4.) * inside(length(cap) - 13.));
+    layer = coat(layer, vec3f(.98,.99,1.), inside(cross));
+    if u.info.y > 0. {
+        let dims = vec2f(textureDimensions(photos));
+        let size = dims * min(398./dims.x, u.info.y/dims.y);
+        let pt = q - vec2f(228., 62. + .5*u.info.y);
+        let d = box(pt,size*.5,min(14.,min(size.x,size.y)*.5));
+        let photo = textureSampleLevel(photos, linear, pt/size+.5,0.);
+        layer = coat(layer, photo.rgb, photo.a*inside(d));
+    }
+    if u.gesture.x > 0. {
+        layer = options(q,layer,u.gesture.x,false);
+        if u.gesture.z > 0. {
+            let pt = q - vec2f(282.,u.gesture.y);
+            let dist = length(pt)-16.;
+            let recording = u.gesture.z > 1.;
+            layer = highlight(layer,dist,clamp(.5-pt.y/32.,0.,1.),recording || u.exhibit.y == 7.);
+            let mic = min(box(pt+vec2f(0.,2.),vec2f(3.,5.),3.),
+                min(segment(pt,vec2f(0.,4.),vec2f(0.,7.))-.9,
+                max(-pt.y,abs(length(pt)-5.5)-.85)));
+            let glyph = select(mic,box(pt,vec2f(5.),1.6),recording);
+            layer = coat(layer,shadow,.35*bell(glyph/1.6));
+            layer = coat(layer,select(vec3f(.46,.59,.89),vec3f(1.,.37,.46),recording),inside(glyph));
+        }
+    }
+    if u.gesture.w > 0. {
+        let pos = q - vec2f(436., u.exhibit.z);
+        layer = coat(layer,shadow,.34*inside(box(pos,vec2f(1.5,u.gesture.w),1.5)));
+    }
+    return layer;
+}
+
 // Popups and the editor transmit the desktop through their centers.
 // Reserve refraction for the curved edge and light for the upper lip.
 fn details(frag: vec2f) -> vec4f {
@@ -680,8 +730,9 @@ fn details(frag: vec2f) -> vec4f {
     let q = pixel / u.scale;
     let p = q - extent * .5;
     let exhibit = u.exhibit.x > 0.;
-    let buttonPoint = q - vec2f(386., 401.);
-    let submit = exhibit && all(abs(buttonPoint) < vec2f(56., 23.));
+    let result = u.exhibit.x < 0.;
+    let buttonPoint = q - vec2f(386., select(401., u.gesture.y, result));
+    let submit = (exhibit || (result && u.gesture.x > 0.)) && all(abs(buttonPoint) < vec2f(56., 23.));
     // Lower the visual weight of captions and key hints equally on the
     // composited and sampled paths. Keep the question at full strength.
     let secondary = exhibit && (q.y < 208. || q.y > 374.);
@@ -707,7 +758,10 @@ fn details(frag: vec2f) -> vec4f {
     }
     var layer = polishedRim(vec4f(split, 1.) * (1. - u.live) * .88, p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
-    if exhibit {
+    if result {
+        if submit { return submitButton(buttonPoint, frag, layer); }
+        layer = resultCard(q, layer);
+    } else if exhibit {
         if submit { return submitButton(buttonPoint, frag, layer); }
         // Draw over the image clip so the pointer tail and ripple can
         // extend beyond the picture while the tip is still inside.

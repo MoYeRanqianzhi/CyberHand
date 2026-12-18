@@ -28,8 +28,8 @@ const MAX_TEXT: usize = 16384;
 // Static choices beside an editable answer share its first glyph origin.
 const CARET_MARGIN: f32 = 4.;
 
-// The preview uses extensions for artwork and the audio attachment hint.
-// Actual model input still requires validation of the media and format.
+// Extensions select artwork and the audio attachment hint. Native model
+// input is checked independently against the protocol and deployment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Kind {
@@ -42,6 +42,9 @@ pub enum Kind {
 pub struct Attachment {
     pub id: u64,
     pub path: PathBuf,
+    // Pasted pixels have no filesystem origin. The label is cosmetic and
+    // is never used to read a coincidentally named local file.
+    pub png: Option<std::sync::Arc<[u8]>>,
     pub kind: Kind,
     label: String,
 }
@@ -70,14 +73,15 @@ impl Attachment {
         Some(Self {
             id,
             path,
+            png: None,
             kind,
             label,
         })
     }
 }
 
-/// Stopping retains the current task. Only a fresh prompt from idle starts
-/// a different task. The preview simulates these transitions locally.
+/// A stopped task can be continued. The selected conversation survives
+/// both completion and cancellation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Task {
     #[default]
@@ -197,6 +201,43 @@ impl Input {
         let Some(file) = Attachment::new(self.next_id, path) else {
             return false;
         };
+        self.insert_file(file)
+    }
+
+    pub fn paste_image(&mut self, png: std::sync::Arc<[u8]>) -> bool {
+        // A series of large clipboard images must not accumulate in undo
+        // history once removed. Small path-only snapshots remain cheap.
+        let used: usize = self
+            .files
+            .iter()
+            .filter_map(|f| f.png.as_ref())
+            .map(|p| p.len())
+            .sum();
+        if used + png.len() > 32 << 20 {
+            return false;
+        }
+        let mut file = Attachment::new(
+            self.next_id,
+            format!("Clipboard-{}.png", self.next_id + 1).into(),
+        )
+        .unwrap();
+        file.png = Some(png);
+        if self.files.len() >= MAX_FILES
+            && (self.native() || self.file_range(&self.range()).is_empty())
+        {
+            self.overflow = true;
+            return false;
+        }
+        self.undo.retain(|snapshot| {
+            snapshot
+                .files
+                .iter()
+                .all(|f| f.png.is_none() || self.files.iter().any(|current| current.id == f.id))
+        });
+        self.insert_file(file)
+    }
+
+    fn insert_file(&mut self, file: Attachment) -> bool {
         // The native voice strip shows files independently of the parked
         // text selection. A drop there must never replace hidden text.
         let insert = if self.native() {
@@ -205,12 +246,9 @@ impl Input {
             self.range()
         };
         let range = self.file_range(&insert);
-        if self
-            .files
-            .iter()
-            .enumerate()
-            .any(|(i, f)| !range.contains(&i) && f.path == file.path)
-        {
+        if self.files.iter().enumerate().any(|(i, f)| {
+            !range.contains(&i) && f.png.is_none() && file.png.is_none() && f.path == file.path
+        }) {
             return false;
         }
         if self.files.len() - range.len() >= MAX_FILES {
@@ -299,6 +337,15 @@ impl Input {
         if range.is_empty() && replacement.is_empty() {
             return;
         }
+        self.remember();
+        let files = self.file_range(&range);
+        self.files.splice(files, file);
+        self.cursor = range.start + replacement.len();
+        self.text.replace_range(range, replacement);
+        self.anchor = self.cursor;
+    }
+
+    fn remember(&mut self) {
         if self.undo.len() == 32 {
             self.undo.pop_front();
         }
@@ -308,11 +355,23 @@ impl Input {
             cursor: self.cursor,
             anchor: self.anchor,
         });
-        let files = self.file_range(&range);
-        self.files.splice(files, file);
-        self.cursor = range.start + replacement.len();
-        self.text.replace_range(range, replacement);
-        self.anchor = self.cursor;
+    }
+
+    // The one-byte objects stay anchored between the same words. Move
+    // only their identities, so text, caret and IME offsets remain valid.
+    pub fn reorder(&mut self, from: u64, to: u64) -> bool {
+        let positions = |id| self.files.iter().position(|file| file.id == id);
+        let (Some(a), Some(b)) = (positions(from), positions(to)) else {
+            return false;
+        };
+        if a == b || !self.pending.is_empty() {
+            return false;
+        }
+        self.remember();
+        let moved = self.files.remove(a);
+        self.files.insert(b, moved);
+        self.select_file(from);
+        true
     }
 
     fn has_draft(&self) -> bool {
@@ -562,9 +621,33 @@ impl Input {
         }
     }
 
+    /// Only paths and text leave the editor for preflight. The voice
+    /// strip shares the files but never sends the parked text or selection.
+    pub fn fragments(&self) -> Vec<crate::runtime::Fragment> {
+        use crate::runtime::Fragment;
+        let mut parts = Vec::new();
+        let mut chunks = self.text.split(OBJECT);
+        for file in &self.files {
+            let text = chunks.next().unwrap();
+            if !self.native() && !text.trim().is_empty() {
+                parts.push(Fragment::Text(text.to_owned()));
+            }
+            parts.push(if let Some(bytes) = &file.png {
+                Fragment::Image(bytes.clone())
+            } else {
+                Fragment::File(file.path.clone())
+            });
+        }
+        let last = chunks.next().unwrap();
+        if !self.native() && !last.trim().is_empty() {
+            parts.push(Fragment::Text(last.to_owned()));
+        }
+        parts
+    }
+
     /// Enter submits a draft only. A repeated Enter or an IME commit must
     /// never stop the task that just started or begin listening.
-    pub fn activate(&mut self, enter: bool) -> Option<Action> {
+    pub fn intent(&self, enter: bool) -> Option<Action> {
         let action = self.action();
         if self.hovering_files
             || self.overflow
@@ -574,6 +657,12 @@ impl Input {
         {
             return None;
         }
+        Some(action)
+    }
+
+    // Consume the submitted snapshot only after the worker accepts it.
+    pub fn activate(&mut self, enter: bool) -> Option<Action> {
+        let action = self.intent(enter)?;
         if self.mode == Mode::Ready {
             // Stopping or resuming the task is independent of the next
             // voice turn. Keep its files and the parked editor intact.
@@ -661,6 +750,23 @@ impl Input {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
+    pub fn insert_plain(&mut self, value: &str) -> bool {
+        let text = value.replace(
+            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+            " ",
+        );
+        if !self.pending.is_empty()
+            || self.overflow
+            || self.native()
+            || text.trim().is_empty()
+            || self.text.len() - self.range().len() + text.len() > MAX_TEXT
+        {
+            return false;
+        }
+        self.replace(&text);
+        true
+    }
+
     pub fn replace(&mut self, s: &str) {
         self.pending.clear();
         self.replace_text(self.range(), s);
@@ -744,7 +850,7 @@ pub struct Line {
     pub width: u32,
     pub height: u32,
     pub mask: Vec<u8>,
-    fonts: FontSystem,
+    pub(crate) fonts: FontSystem,
     cache: SwashCache,
     buffer: Buffer,
     scroll: i32,
@@ -1266,7 +1372,7 @@ impl Line {
         )
     }
 
-    fn popup_text<B: std::borrow::Borrow<Buffer>>(
+    pub(crate) fn popup_text<B: std::borrow::Borrow<Buffer>>(
         &mut self,
         width: u32,
         height: u32,

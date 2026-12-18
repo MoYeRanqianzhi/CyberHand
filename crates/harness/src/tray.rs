@@ -15,6 +15,12 @@ mod linux;
 pub use linux::Tray;
 
 pub enum Event {
+    Agent(u64, crate::runtime::Signal),
+    Transcript(u64, anyhow::Result<String>),
+    Paste(
+        winit::window::WindowId,
+        anyhow::Result<crate::clipboard::Clip>,
+    ),
     Invoke(Command),
     Shortcut(crate::wake::Chord, u32),
     #[cfg(target_os = "linux")]
