@@ -11,6 +11,9 @@
 - [ ] [先用少量 Agent 验证可选的会话传图](plan/agent-integration.md#首批验证)。建议从 Codex、Pi 开始，分别验证会话识别、恢复和当前轮读图。
 - [ ] [逐步覆盖主流 Agent](plan/agent-integration.md#后续适配)。包括 Claude Code、dsh、OpenCode、Gemini CLI 等，按实测能力补齐支持。
 - [ ] [通过 C 接口嵌入桌面核心](plan/product-architecture.md#通过-c-接口嵌入桌面核心)。独立分发 C 头文件和库，用 C、Python 验证进程内操作、内存取图、资源释放和用户接管。
-- [ ] [设计内置 Agent](plan/product-architecture.md#内置-agent)。默认由强模型主导，验证极简工具集、MCP 和 Skill，对比一个桌面工具与拆分 `use`、`exec` 的方案。
-- [ ] [开发独立产品外壳](plan/product-architecture.md#产品外壳)。支持浮窗输入、粘贴图片、语音输入、可选语音唤醒和外壳专用的 TTS 等工具。
+- [ ] [设计内置 Agent 与子代理](plan/product-architecture.md#工具与子代理)。验证直接操作、委托、子任务并行与取消、MCP 和 Skill。
+- [ ] [实现显式结束和主动压缩](plan/product-architecture.md#完成与上下文压缩)。以 `handoff` 判断任务状态，验证三种 `compact` 调用与自动压缩、会话恢复的衔接。
+- [ ] [接入搜索和网页读取](plan/product-architecture.md#搜索与网页读取)。优先服务端搜索，允许配置外部搜索，独立支持 `webfetch`。
+- [ ] [支持 Agent 多模态输入](plan/product-architecture.md#多模态输入)。验证 CLI 和嵌入接口传入媒体，遇到不支持的模态时整条拒绝。
+- [ ] [开发独立产品外壳](plan/product-architecture.md#产品外壳)。支持浮窗输入、粘贴图片、录音、语音转文字退避、可选语音唤醒和外壳专用的 TTS 等工具。
 - [ ] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。保持 CLI 单文件独立可用，确认嵌入方无需引入外壳依赖。
