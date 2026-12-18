@@ -3,6 +3,7 @@
 The board paints only the events delivered to its window. Both the event
 stream and a fresh screenshot must agree with the requested trajectory.
 """
+import _tkinter
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import ctypes as c
@@ -133,6 +134,17 @@ def exercise(binary, env):
             time.sleep(.001)
         window.update()
 
+    def wait_for_text(field, pending):
+        # update() drains the queue until idle, which can consume an entire
+        # burst before the test changes the layout or closes the window.
+        # Stop at the first event past 16 characters in the real text box.
+        limit = time.monotonic() + 15
+        while len(field.get("1.0", "end-1c")) <= 16:
+            assert time.monotonic() < limit, "no text received"
+            if not window.tk.dooneevent(_tkinter.DONT_WAIT):
+                time.sleep(.001)
+        assert not pending.done(), "text request ended before interruption"
+
     def launch(*args):
         return invoke(binary, env, *args)
 
@@ -243,7 +255,7 @@ def exercise(binary, env):
 
         field.delete("1.0", "end")
         pending = worker.submit(send, "text", "abc" * 1024)
-        pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+        wait_for_text(field, pending)
         try:
             keyboard.set_row(a, original[b-8])
             keyboard.set_row(b, original[a-8])
@@ -272,7 +284,7 @@ def exercise(binary, env):
                 assert field.get("1.0", "end-1c") == "zZ yY 123 A!By"
             field.delete("1.0", "end")
             pending = worker.submit(send, "text", "abc" * 1024)
-            pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+            wait_for_text(field, pending)
             keyboard.group(0)
             pump(pending.done)
             response = pending.result()
@@ -305,7 +317,7 @@ def exercise(binary, env):
             pump(lambda: keyboard.buttons() == 1)
         else:
             pending = worker.submit(send, "text", "abc" * 1024)
-            pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+            wait_for_text(field, pending)
         target.destroy()
         canvas.focus_force()
         window.update()
