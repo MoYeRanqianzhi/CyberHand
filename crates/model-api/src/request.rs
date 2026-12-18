@@ -103,12 +103,13 @@ impl Client {
         }
         match p.observation {
             Some(Observation::Text(text)) => items.push(json!({"role":"user","content":text})),
-            Some(Observation::Jpeg(bytes) | Observation::Image(_, bytes)) => {
-                let mime = match p.observation {
-                    Some(Observation::Image(mime, _)) => mime,
-                    _ => "image/jpeg",
-                };
-                let image = super::content::image(self.api, mime, bytes);
+            Some(Observation::Parts(parts)) => {
+                let mut message = json!({"role":"user"});
+                message["content"] = Value::Array(parts.iter().map(|p| p.wire(self.api)).collect());
+                items.push(message);
+            }
+            Some(Observation::Jpeg(bytes)) => {
+                let image = super::content::image(self.api, "image/jpeg", bytes);
                 // Move the encoded image rather than copying it through each
                 // nested JSON array while building the outer request.
                 let mut message = json!({"role":"user"});

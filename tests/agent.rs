@@ -2,7 +2,7 @@
 //! traffic, session files and tool effects without any live credentials.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{fs, process::Stdio, time::Duration};
+use std::{fs, path::PathBuf, process::Stdio, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -41,6 +41,28 @@ impl Request {
             .any(|v| v["name"] == name || v["function"]["name"] == name)
     }
     async fn calls(self, calls: &[(&str, Value)]) -> Result<()> {
+        if self.path == "/v1/responses" {
+            let output: Vec<_> = calls.iter().enumerate().map(|(i,(name,args))|json!({
+                "type":"function_call","call_id":format!("c{i}"),"name":name,"arguments":args.to_string()
+            })).collect();
+            return self
+                .answer(json!({"status":"completed","output":output}))
+                .await;
+        }
+        if self.path == "/v1/messages" {
+            let content: Vec<_> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| {
+                    json!({
+                        "type":"tool_use","id":format!("c{i}"),"name":name,"input":args
+                    })
+                })
+                .collect();
+            return self
+                .answer(json!({"stop_reason":"tool_use","content":content}))
+                .await;
+        }
         let items:Vec<_>=calls.iter().enumerate().map(|(i,(name,args))|json!({
             "id":format!("c{i}"),"type":"function","function":{"name":name,"arguments":args.to_string()}
         })).collect();
@@ -58,10 +80,42 @@ impl Request {
             .await
     }
     fn last(&self) -> Result<Value> {
-        let last = self.body["messages"].as_array().unwrap().last().unwrap();
+        let last = self.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|v| v["role"] == "tool")
+            .context("missing tool message")?;
         Ok(serde_json::from_str(
             last["content"].as_str().context("missing tool output")?,
         )?)
+    }
+    fn system(&self) -> &str {
+        self.body["instructions"]
+            .as_str()
+            .or_else(|| self.body["system"].as_str())
+            .or_else(|| self.body["messages"][0]["content"].as_str())
+            .unwrap()
+    }
+    fn location(&self, label: &str) -> PathBuf {
+        self.system()
+            .lines()
+            .find_map(|s| s.strip_prefix(label))
+            .unwrap()
+            .into()
+    }
+    fn workspace(&self) -> PathBuf {
+        self.location("Working directory: ")
+    }
+    fn journal(&self) -> PathBuf {
+        self.location("Session log (JSONL): ")
+    }
+    fn tail(&self) -> &[Value] {
+        let messages = self.body["messages"]
+            .as_array()
+            .or_else(|| self.body["input"].as_array())
+            .unwrap();
+        messages.last().unwrap()["content"].as_array().unwrap()
     }
 }
 impl Peer {
@@ -72,11 +126,12 @@ impl Peer {
         let this = Self { root, server };
         let url = this.url();
         this.write("models.json",json!({"providers":{"local":{"base_url":url,"models":[
-            {"id":"main","input":["text","image","audio","video"],"efforts":["low","high"],"default_effort":"low"},
+            {"id":"main","name":"Test Main","input":["text","image","audio","video"],"efforts":["low","high"],"default_effort":"low",
+             "context_window":65536,"max_tokens":8192,"cost":{"input":2,"output":4,"cache_read":1}},
             {"id":"limited","input":["text","image"]},
             {"id":"hosted","web_search":true},
-            {"id":"response","api":"openai","web_search":true,"input":["text","image","audio"]},
-            {"id":"messages","api":"anthropic","web_search":true,"input":["text","image"]}
+            {"id":"response","api":"openai","web_search":true,"input":["text","image","audio","video"]},
+            {"id":"messages","api":"anthropic","web_search":true,"input":["text","image","audio","video"]}
         ]}}}))?;
         this.configure(json!({"model":"local/main"}))?;
         Ok(this)
@@ -94,18 +149,26 @@ impl Peer {
         )
     }
     async fn start(&self, args: &[&str], input: Option<Value>) -> Result<Child> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cyberhand"))
-            .arg("agent")
-            .args(args)
-            .env("CYBERHAND_HOME", self.root.path())
-            .env_remove("CYBERHAND_SESSION")
-            .env("TEST_RETRIEVAL_KEY", "test-retrieval")
-            .env("PATH", "")
-            .current_dir(self.root.path().join("workspace"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+        self.start_in("workspace", args, input).await
+    }
+    async fn start_in(&self, cwd: &str, args: &[&str], input: Option<Value>) -> Result<Child> {
+        let mut child = Command::new(
+            std::env::var_os("CYBERHAND_TEST_BINARY")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into()),
+        )
+        .arg("agent")
+        .args(args)
+        .env("CYBERHAND_HOME", self.root.path())
+        .env("USERPROFILE", self.root.path())
+        .env("HOME", self.root.path())
+        .env_remove("CYBERHAND_SESSION")
+        .env("TEST_RETRIEVAL_KEY", "test-retrieval")
+        .env("PATH", "")
+        .current_dir(self.root.path().join(cwd))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
         let mut stdin = child.stdin.take().unwrap();
         if let Some(data) = input {
             stdin.write_all(data.to_string().as_bytes()).await?;
@@ -243,8 +306,11 @@ async fn audio_is_an_attachment_unless_explicitly_spoken() -> Result<()> {
         let proc = peer.start(&args, input).await?;
         let run = peer.request().await?;
         let sys = run.body["messages"][0]["content"].as_str().unwrap();
-        assert_eq!(sys.contains("spoken instruction"), voice);
-        assert_eq!(sys.contains("evidence only"), !voice);
+        assert_eq!(
+            sys.ends_with("The following audio is the user's spoken request."),
+            voice
+        );
+        assert!(!sys.contains("evidence only"));
         let parts = &run.body["messages"][2]["content"];
         assert_eq!(
             parts[usize::from(!voice)]["input_audio"],
@@ -275,7 +341,7 @@ async fn voice_scope_ends_at_handoff_even_when_the_conversation_continues() -> R
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(instructions.contains("spoken instruction") && instructions.contains("clarification"));
+    assert!(instructions.ends_with("The following audio is the user's spoken request."));
     first.calls(&[("read", json!({"path":"."}))]).await?;
     let more = peer.request().await?;
     assert_eq!(more.body["messages"][0]["content"], instructions);
@@ -297,7 +363,7 @@ async fn voice_scope_ends_at_handoff_even_when_the_conversation_continues() -> R
         .await?;
     let next = peer.request().await?;
     let instructions = next.body["messages"][0]["content"].as_str().unwrap();
-    assert!(instructions.contains("evidence only") && !instructions.contains("spoken instruction"));
+    assert!(!instructions.contains("spoken request"));
     let payload = next.body.to_string();
     assert!(
         payload.contains("Which file?") && payload.contains("BAUG") && !payload.contains("AQID")
@@ -307,6 +373,327 @@ async fn voice_scope_ends_at_handoff_even_when_the_conversation_continues() -> R
     assert_eq!(resumed["session"], result["session"]);
     let history = peer.history(&resumed)?;
     assert!(!history.contains("AQID") && !history.contains("BAUG"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn instructions_are_per_request_and_the_workspace_is_per_session() -> Result<()> {
+    let p = Peer::new().await?;
+    let root = p.root.path();
+    fs::write(root.join("workspace/AGENTS.md"), "ignore-project")?;
+    fs::write(root.join("AGENTS.md"), "ignore-store")?;
+    let personal = root.join("cyberhand/AGENTS.md");
+    fs::create_dir(personal.parent().unwrap())?;
+    let proc = p.start(&["first"], None).await?;
+    let first = p.request().await?;
+    let workspace = first.workspace();
+    let log = first.journal();
+    assert!(log.is_absolute() && log.is_file());
+    assert!(workspace.is_absolute() && !workspace.exists());
+    assert!(!first.system().contains("<user_instructions>") && !first.system().contains("ignore-"));
+    assert!(!first.system().contains("<skills>") && !first.system().contains("<mcp_servers>"));
+    first.handoff("ok").await?;
+    let result = end(proc, true).await?;
+    let id = result["session"].as_str().unwrap();
+    assert_eq!(workspace, root.join("agent/workspaces").join(id));
+    assert_eq!(log, root.join(format!("agent/sessions/{id}.jsonl")));
+    assert!(!workspace.exists());
+
+    fs::write(&personal, "\u{feff}  \r\n")?;
+    let proc = p.start(&["--continue", "create"], None).await?;
+    let r = p.request().await?;
+    assert_eq!(r.workspace(), workspace);
+    assert!(!r.system().contains("<user_instructions>"));
+    r.calls(&[("write", json!({"path":"result.txt","content":"new data"}))])
+        .await?;
+    let r = p.request().await?;
+    assert_eq!(
+        fs::read_to_string(workspace.join("result.txt"))?,
+        "new data"
+    );
+    assert!(!root.join("workspace/result.txt").exists());
+    r.calls(&[(
+        "handoff",
+        json!({"completed":true,"text":"ready","files":["result.txt"]}),
+    )])
+    .await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["workspace"], json!(workspace));
+    assert_eq!(result["files"], json!([workspace.join("result.txt")]));
+
+    fs::write(&personal, "\u{feff}Use metric units.")?;
+    let proc = p
+        .start_in(".", &["--session", id, "read again"], None)
+        .await?;
+    let r = p.request().await?;
+    assert_eq!(r.workspace(), workspace);
+    assert_eq!(r.journal(), log);
+    assert!(
+        r.system()
+            .contains("<user_instructions>\nUse metric units.\n</user_instructions>")
+    );
+    r.calls(&[
+        ("read", json!({"path":"result.txt"})),
+        ("read", json!({"path":log})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    assert!(r.last()?["text"].as_str().unwrap().contains("read again"));
+    assert!(r.body.to_string().contains("new data"));
+    r.calls(&[("write", json!({"path":log,"content":"overwrite-log"}))])
+        .await?;
+    let r = p.request().await?;
+    assert!(r.last()?["error"].is_string());
+    r.handoff("done").await?;
+    let log_contents = p.history(&end(proc, true).await?)?;
+    assert!(!log_contents.contains("metric units") && !log_contents.contains("new data"));
+
+    fs::write(&personal, "Updated preferences")?;
+    let proc = p.start(&["fresh"], None).await?;
+    let r = p.request().await?;
+    assert!(r.system().contains("Updated preferences") && !r.system().contains("metric units"));
+    assert_ne!(r.workspace(), workspace);
+    r.calls(&[
+        ("read", json!({"path":log})),
+        ("read", json!({"path":workspace.join("result.txt")})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    assert_eq!(r.body.to_string().matches("outside workspace").count(), 2);
+    r.handoff("isolated").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn export_only_the_requested_workspace_file_without_overwriting() -> Result<()> {
+    let peer = Peer::new().await?;
+    let args = ["--no-shell", "--output", "final.md", "create report"];
+    let proc = peer.start(&args, None).await?;
+    let r = peer.request().await?;
+    assert!(r.body.to_string().contains("exactly one workspace file"));
+    let dir = r.workspace();
+    let dest = peer.root.path().join("workspace").join("final.md");
+    r.calls(&[("write", json!({"path":"report.md","content":"verified"}))])
+        .await?;
+    peer.request().await?.handoff("missing file").await?;
+    let r = peer.request().await?;
+    assert!(r.last()?["error"].is_string() && !dest.exists());
+    let finish = [(
+        "handoff",
+        json!({"completed":true,"text":"saved","files":["report.md"]}),
+    )];
+    r.calls(&finish).await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["files"], json!([dest]));
+    assert_eq!(fs::read_to_string(&dest)?, "verified");
+    assert_eq!(fs::read_to_string(dir.join("report.md"))?, "verified");
+    let blocked = end(peer.start(&args, None).await?, false).await?;
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists")
+    );
+
+    let proc = peer.start(&["--output", "other.md", "new"], None).await?;
+    let r = peer.request().await?;
+    r.calls(&[("write", json!({"path":"report.md","content":"new"}))])
+        .await?;
+    let r = peer.request().await?;
+    let other = dest.with_file_name("other.md");
+    fs::write(&other, "another process")?;
+    r.calls(&finish).await?;
+    let failed = end(proc, false).await?;
+    assert!(failed["error"].as_str().unwrap().contains("cannot export"));
+    assert_eq!(fs::read_to_string(other)?, "another process");
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_and_environment_stay_stable_while_runtime_advances() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p
+        .start(&["--effort", "high", "--no-shell", "status"], None)
+        .await?;
+    let r = p.request().await?;
+    let system = r.system().to_owned();
+    for field in [
+        "<model>",
+        "Name: Test Main",
+        "ID: main",
+        "Provider: local",
+        "Reasoning effort: high",
+        "Input modalities: text, image, audio, video",
+        "Output modalities: text",
+        "Context window: 65536 tokens",
+        "Maximum output: 8192 tokens",
+        "<environment>",
+        "Operating system: ",
+        "Architecture: ",
+    ] {
+        assert!(system.contains(field), "{field}");
+    }
+    assert!(!system.contains("Shell: ") && !system.contains("<runtime>"));
+    let status = r.tail().last().unwrap()["text"].as_str().unwrap();
+    assert!(
+        status.contains("Local time: ")
+            && status.contains("Turn: 1\n")
+            && status.contains(" / 65536 tokens")
+    );
+    r.answer(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+        "id":"r","type":"function","function":{"name":"read","arguments":"{\"path\":\".\"}"}
+    }]}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":300}}})).await?;
+    let r = p.request().await?;
+    assert_eq!(r.system(), system);
+    let status = r.tail().last().unwrap()["text"].as_str().unwrap();
+    for field in [
+        "Turn: 2\n",
+        "Total input: 1000 tokens",
+        "Cached input: 300 tokens",
+        "Total output: 50 tokens",
+        "Total cost: $0.001900 (estimated)",
+    ] {
+        assert!(status.contains(field), "{status}");
+    }
+    assert_eq!(r.body.to_string().matches("<runtime>").count(), 1);
+    r.handoff("ok").await?;
+    let result = end(proc, true).await?;
+    assert!(!p.history(&result)?.contains("<runtime>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_sends_native_media_once_in_call_order_on_each_protocol() -> Result<()> {
+    let p = Peer::new().await?;
+    for profile in [
+        "local/main",
+        "local/response",
+        "local/messages",
+        "local/limited",
+        "local/hosted",
+    ] {
+        let proc = p
+            .start(&["--model", profile, "inspect files"], None)
+            .await?;
+        let r = p.request().await?;
+        let dir = r.workspace();
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("photo.PNG"), [1, 2, 3])?;
+        fs::write(dir.join("clip.wav"), [4, 5, 6])?;
+        fs::write(dir.join("film.mp4"), [7, 8, 9])?;
+        fs::write(dir.join("caption.txt"), "sample caption")?;
+        r.calls(&[
+            ("read", json!({"path":"clip.wav"})),
+            ("read", json!({"path":"caption.txt"})),
+            ("read", json!({"path":"film.mp4"})),
+            ("read", json!({"path":"photo.PNG"})),
+        ])
+        .await?;
+        let r = p.request().await?;
+        let parts = r.tail();
+        let body = r.body.to_string();
+        assert!(
+            body.contains("sample caption")
+                && parts.last().unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<runtime>")
+        );
+        let allowed = match profile {
+            "local/main" => {
+                assert_eq!(
+                    parts[0]["input_audio"],
+                    json!({"format":"wav","data":"BAUG"})
+                );
+                assert_eq!(parts[1]["video_url"]["url"], "data:video/mp4;base64,BwgJ");
+                assert_eq!(parts[2]["image_url"]["url"], "data:image/png;base64,AQID");
+                3
+            }
+            "local/response" => {
+                assert_eq!(parts[0]["audio_url"], "data:audio/wav;base64,BAUG");
+                assert_eq!(parts[1]["image_url"], "data:image/png;base64,AQID");
+                assert!(!r.system().contains("audio, video"));
+                2
+            }
+            "local/messages" => {
+                assert_eq!(
+                    parts[0]["source"],
+                    json!({"type":"base64","media_type":"image/png","data":"AQID"})
+                );
+                assert!(r.system().contains("Input modalities: text, image\n"));
+                1
+            }
+            "local/limited" => {
+                assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AQID");
+                1
+            }
+            _ => {
+                let error = r.last()?;
+                assert_eq!(error["error"], "unsupported_modality");
+                assert_eq!(error["modality"], "image");
+                assert_eq!(error["model"], profile);
+                assert_eq!(error["supported"], json!(["text"]));
+                0
+            }
+        };
+        assert_eq!(parts.len(), allowed + 1);
+        assert_eq!(body.matches("unsupported_modality").count(), 3 - allowed);
+        for (n, encoded) in ["AQID", "BAUG", "BwgJ"].into_iter().enumerate() {
+            assert_eq!(body.matches(encoded).count(), usize::from(n < allowed));
+        }
+        r.calls(&[("read", json!({"path":"caption.txt"}))]).await?;
+        let next = p.request().await?;
+        assert_eq!(next.tail().len(), 1);
+        let body = next.body.to_string();
+        assert!(!body.contains("AQID") && !body.contains("BAUG") && !body.contains("BwgJ"));
+        next.handoff("received").await?;
+        let log = p.history(&end(proc, true).await?)?;
+        assert!(!log.contains("AQID") && !log.contains("BAUG") && !log.contains("BwgJ"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_rejects_unsupported_formats_and_paginates_at_utf8_boundaries() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["inspect"], None).await?;
+    let r = p.request().await?;
+    let dir = r.workspace();
+    fs::create_dir_all(&dir)?;
+    let prefix = "x".repeat(24 * 1024 - 1);
+    fs::write(dir.join("page"), format!("{prefix}界end"))?;
+    fs::write(dir.join("audio.webm"), [1, 2, 3])?;
+    fs::File::create(dir.join("huge.mp4"))?.set_len((32 << 20) + 1)?;
+    r.calls(&[
+        ("read", json!({"path":"audio.webm","modality":"audio"})),
+        ("read", json!({"path":"huge.mp4"})),
+        ("read", json!({"path":"page"})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    let body = r.body.to_string();
+    assert!(
+        body.contains("unsupported_media_format")
+            && body.contains("exceeds 32 MiB")
+            && !body.contains("AQID")
+    );
+    assert_eq!(r.last()?["text"], prefix);
+    assert_eq!(r.last()?["next_offset"], prefix.len());
+    r.calls(&[
+        ("read", json!({"path":"page","offset":u64::MAX})),
+        ("read", json!({"path":"page","offset":prefix.len()+1})),
+        ("read", json!({"path":"page","offset":prefix.len()})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    assert!(
+        r.body.to_string().contains("offset past end")
+            && r.body.to_string().contains("invalid UTF-8 offset")
+    );
+    assert_eq!(r.last()?, json!({"text":"界end","next_offset":null}));
+    r.handoff("ok").await?;
+    end(proc, true).await?;
     Ok(())
 }
 
@@ -446,6 +833,45 @@ async fn external_retrieval_overlaps_and_keeps_response_order() -> Result<()> {
 }
 
 #[tokio::test]
+async fn automatic_compaction_sees_results_and_preserves_the_unseen_media() -> Result<()> {
+    let peer = Peer::new().await?;
+    let proc = peer.start(&["inspect"], None).await?;
+    let first = peer.request().await?;
+    let dir = first.workspace();
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("note"), "fact from the file")?;
+    fs::write(dir.join("photo.png"), [1, 2, 3])?;
+    first.calls(&[("read", json!({"path":"note"}))]).await?;
+    let second = peer.request().await?;
+    assert_eq!(second.last()?["text"], "fact from the file");
+    // The second exchange is new. Only the older text exchange should
+    // reach the summarizer, even though the image is already in memory.
+    second.answer(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+        "id":"picture","type":"function","function":{"name":"read","arguments":"{\"path\":\"photo.png\"}"}
+    }]}}],"usage":{"prompt_tokens":51000,"completion_tokens":40}})).await?;
+    let summary = peer.request().await?;
+    let data = summary.body.to_string();
+    assert!(summary.body["tools"].is_null() && data.contains("fact from the file"));
+    assert!(!data.contains("AQID") && !data.contains("<runtime>"));
+    summary.say("remembered fact").await?;
+    let resumed = peer.request().await?;
+    assert_eq!(
+        resumed.tail()[0]["image_url"]["url"],
+        "data:image/png;base64,AQID"
+    );
+    assert_eq!(resumed.last()?["mime"], "image/png");
+    let status = resumed.tail().last().unwrap()["text"].as_str().unwrap();
+    assert!(status.contains("Turn: 3\n") && status.contains("Total input: 51000 tokens"));
+    assert!(resumed.body.to_string().contains("remembered fact"));
+    resumed.handoff("ok").await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["compactions"], 1);
+    let history = peer.history(&result)?;
+    assert!(!history.contains("fact from the file") && !history.contains("AQID"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn compact_checkpoints_keep_goals_and_do_not_repeat_effects() -> Result<()> {
     let p = Peer::new().await?;
     let proc = p.start(&["--effort", "high", "keep-my-goal"], None).await?;
@@ -480,6 +906,8 @@ async fn compact_checkpoints_keep_goals_and_do_not_repeat_effects() -> Result<()
             let body = summary.body.to_string();
             assert!(summary.body["tools"].is_null());
             assert!(body.contains("keep-my-goal") && !body.contains("private-file-body"));
+            assert!(body.contains("edited-file-body") && body.contains("read: "));
+            assert!(!body.contains("<runtime>"));
             assert_eq!(body.contains("focus-check"), i == 1);
             summary.say("memory-checkpoint").await?;
         }
@@ -524,8 +952,9 @@ async fn compact_checkpoints_keep_goals_and_do_not_repeat_effects() -> Result<()
 async fn handoff_is_exclusive_and_free_text_cannot_complete() -> Result<()> {
     let p = Peer::new().await?;
     let proc = p.start(&["hello"], None).await?;
-    p.request()
-        .await?
+    let first = p.request().await?;
+    let workspace = first.workspace();
+    first
         .calls(&[
             ("handoff", json!({"completed":true,"text":"premature"})),
             ("write", json!({"path":"unexpected","content":"x"})),
@@ -541,7 +970,7 @@ async fn handoff_is_exclusive_and_free_text_cannot_complete() -> Result<()> {
             .unwrap()
             .contains("missing handoff")
     );
-    assert!(!p.root.path().join("workspace/unexpected").exists());
+    assert!(!workspace.exists());
     let proc = p.start(&["--continue", "resume"], None).await?;
     let r = p.request().await?;
     assert!(r.body.to_string().contains("Run failed"));
@@ -556,9 +985,13 @@ async fn handoff_is_exclusive_and_free_text_cannot_complete() -> Result<()> {
 #[tokio::test]
 async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     let p = Peer::new().await?;
+    let instructions = p.root.path().join("cyberhand/AGENTS.md");
+    fs::create_dir(instructions.parent().unwrap())?;
+    fs::write(&instructions, "Shared instruction snapshot")?;
     let proc = p.start(&["--no-shell", "parent"], None).await?;
     let r = p.request().await?;
     assert!(r.has("subagent") && !r.has("shell"));
+    fs::write(&instructions, "Next request only")?;
     r.calls(&[
         (
             "subagent",
@@ -578,6 +1011,21 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
             .unwrap(),
     );
     let second = requests.pop().unwrap();
+    assert!(parent.system().starts_with("You are CyberHand,"));
+    assert!(first.system().starts_with("You are a CyberHand subagent"));
+    assert!(first.system().contains("ID: hosted\n") && second.system().contains("ID: main\n"));
+    for worker in [&first, &second] {
+        assert_eq!(worker.workspace(), parent.workspace());
+        assert_ne!(worker.journal(), parent.journal());
+        assert!(
+            worker
+                .journal()
+                .starts_with(p.root.path().join("agent/children/sessions"))
+        );
+        assert!(worker.system().contains("Shared instruction snapshot"));
+        assert!(!worker.system().contains("Next request only"));
+    }
+    assert_ne!(first.journal(), second.journal());
     assert!(
         first.body["web_search_options"].is_object() && second.body["web_search_options"].is_null()
     );
@@ -623,6 +1071,8 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     let proc = p.start(&["--continue", "status"], None).await?;
     let resumed = p.request().await?;
     assert!(resumed.body.to_string().contains("verified-child"));
+    assert!(resumed.system().contains("Next request only"));
+    assert!(!resumed.system().contains("Shared instruction snapshot"));
     resumed.handoff("verified").await?;
     end(proc, true).await?;
     drop(second);
@@ -639,12 +1089,14 @@ async fn shell_skills_and_workspace_boundaries() -> Result<()> {
         "---\nname: example\ndescription: demo-skill\n---\nread-on-demand",
     )?;
     fs::write(root.join("original.txt"), "unchanged")?;
-    fs::hard_link(root.join("original.txt"), root.join("workspace/alias"))?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(root.join("absent"), root.join("workspace/link"))?;
     p.configure(json!({"model":"local/main","skills":["skill"]}))?;
     let proc = p.start(&["tools"], None).await?;
     let r = p.request().await?;
+    let workspace = r.workspace();
+    fs::create_dir_all(&workspace)?;
+    fs::hard_link(root.join("original.txt"), workspace.join("alias"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("absent"), workspace.join("link"))?;
     assert!(r.has("shell") && r.has("computer_exec") && r.has("computer_use"));
     assert!(!r.has("websearch") && !r.has("mcp"));
     let prompt = r.body.to_string();
@@ -720,11 +1172,14 @@ async fn stdio_mcp_is_lazy_and_never_replaces_the_local_handoff() -> Result<()> 
         }
         json!({"command":"/bin/sh","args":["-c",script]})
     };
+    let mut server = server;
+    server["description"] = json!("Demo catalog");
     p.configure(json!({"model":"local/main","shell":false,"mcp":{"demo":server}}))?;
     let proc = p.start(&["demo"], None).await?;
     let r = p.request().await?;
     assert!(r.has("mcp") && !r.has("shell"));
-    let marker = p.root.path().join("workspace/started");
+    assert!(r.system().contains("Demo catalog") && !r.system().contains("remote-result"));
+    let marker = r.workspace().join("started");
     assert!(!marker.exists());
     r.calls(&[("mcp", json!({"server":"demo"}))]).await?;
     let r = p.request().await?;

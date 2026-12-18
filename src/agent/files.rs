@@ -1,20 +1,53 @@
 //! Built-in file tools operate inside the chosen workspace. They never use
 //! the execution model's notebook or launch a shell to interpret a path.
-use super::Output;
+use super::{Output, Part};
+use crate::config::Modality;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
+/// Personal instructions have one fixed location, independent of the launch
+/// directory and the store selected by CYBERHAND_HOME. A missing or relative
+/// home must never turn a file in the current project into a system prompt.
+pub(super) fn user_instructions() -> Result<Option<String>> {
+    // Honor the active process profile, including a deliberately isolated
+    // profile. Do not fall back to a different user's profile on Windows.
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(unix)]
+    let home = std::env::home_dir();
+    let Some(home) = home.filter(|path| path.is_absolute()) else {
+        return Ok(None);
+    };
+    let path = home.join("cyberhand/AGENTS.md");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("cannot inspect ~/cyberhand/AGENTS.md"),
+        Ok(meta) => ensure!(
+            meta.is_file(),
+            "~/cyberhand/AGENTS.md must be a regular file"
+        ),
+    }
+    let mut text = regular(&path)
+        .and_then(read_text)
+        .context("cannot read ~/cyberhand/AGENTS.md")?;
+    // Some Windows editors write a UTF-8 signature. Keep Markdown indentation.
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok((!text.trim().is_empty()).then_some(text))
+}
+
 /// Return only public metadata from explicitly configured skill directories.
 /// Read full instructions through the file tool when a task matches.
-pub(super) fn discover(roots: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+pub(super) fn discover(roots: &[PathBuf]) -> Result<Vec<(PathBuf, String, String)>> {
     let mut entries = Vec::new();
     for dir in roots {
         let mut candidates = vec![dir.join("SKILL.md")];
@@ -57,7 +90,7 @@ pub(super) fn discover(roots: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
                     entries.len() < 128 && n.len() + d.len() <= 2048,
                     "skill catalog too large"
                 );
-                entries.push((path, format!("{n} — {d}")));
+                entries.push((path, n.to_owned(), d.to_owned()));
             }
         }
     }
@@ -73,7 +106,44 @@ pub(super) fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("expected nonempty {key}"))
 }
 
-fn resolve(root: &Path, skills: &[(PathBuf, String)], path: &str, write: bool) -> Result<PathBuf> {
+/// Only materialize a workspace when a tool needs it. Verify both new
+/// path components against the existing session store before granting a
+/// subprocess a working directory or using it as a file access boundary.
+pub(super) fn workspace(root: &Path) -> Result<PathBuf> {
+    let parent = root.parent().context("missing workspace parent")?;
+    for dir in [parent, root] {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(e) = builder.recursive(false).create(dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        let meta = dir.symlink_metadata()?;
+        ensure!(meta.is_dir(), "invalid workspace directory");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            ensure!(
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "workspace reparse point"
+            );
+        }
+    }
+    Ok(root.canonicalize()?)
+}
+
+fn resolve(
+    root: &Path,
+    skills: &[(PathBuf, String, String)],
+    path: &str,
+    write: bool,
+) -> Result<PathBuf> {
     let input = Path::new(path);
     ensure!(
         !input
@@ -116,7 +186,7 @@ fn resolve(root: &Path, skills: &[(PathBuf, String)], path: &str, write: bool) -
             || (!write
                 && skills
                     .iter()
-                    .any(|(entry, _)| entry.parent().is_some_and(|p| dest.starts_with(p)))),
+                    .any(|(entry, ..)| entry.parent().is_some_and(|p| dest.starts_with(p)))),
         "path outside workspace"
     );
     ensure!(
@@ -156,15 +226,115 @@ fn regular(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-pub(super) fn file(
+/// Bound the actual read even if a file grows after its metadata was checked.
+fn read_text(file: fs::File) -> Result<String> {
+    let mut content = String::new();
+    file.take((4 << 20) + 1).read_to_string(&mut content)?;
+    ensure!(content.len() <= 4 << 20, "text file exceeds 4 MiB");
+    Ok(content)
+}
+
+/// Read pages directly from disk so the append-only session log can be
+/// revisited past 4 MiB. A UTF-8 code point at the boundary stays intact.
+fn page(mut file: fs::File, args: &Value) -> Result<Output> {
+    let offset = args
+        .get("offset")
+        .map(|v| v.as_u64().context("expected byte offset"))
+        .transpose()?
+        .unwrap_or(0);
+    ensure!(offset <= file.metadata()?.len(), "offset past end of file");
+    file.seek(SeekFrom::Start(offset))?;
+    const PAGE: usize = 24 * 1024;
+    let mut bytes = Vec::new();
+    file.take((PAGE + 1) as u64).read_to_end(&mut bytes)?;
+    let more = bytes.len() > PAGE;
+    let data = &bytes[..bytes.len().min(PAGE)];
+    let text = match std::str::from_utf8(data) {
+        Ok(s) => s,
+        Err(e) if more && e.error_len().is_none() => std::str::from_utf8(&data[..e.valid_up_to()])?,
+        Err(_) => bail!("invalid UTF-8 offset or unsupported binary file"),
+    };
+    ensure!(!text.contains('\0'), "unsupported binary file");
+    Ok(Output::data(
+        json!({"text":text,"next_offset":more.then_some(offset + text.len() as u64)}),
+    ))
+}
+
+/// Opening files in parallel captures the correct version relative to an
+/// ordered write. Allocate their buffers in call order under one byte limit.
+pub(super) enum Media {
+    File {
+        file: fs::File,
+        mime: &'static str,
+        bytes: u64,
+    },
+    Screenshot(Vec<u8>),
+}
+
+impl Media {
+    pub(super) fn format(&self) -> (Modality, &'static str) {
+        let mime = match self {
+            Self::File { mime, .. } => *mime,
+            Self::Screenshot(_) => "image/jpeg",
+        };
+        let kind = match mime.split_once('/').unwrap().0 {
+            "image" => Modality::Image,
+            "audio" => Modality::Audio,
+            "video" => Modality::Video,
+            _ => unreachable!(),
+        };
+        (kind, mime)
+    }
+
+    pub(super) async fn load(self, remaining: &mut usize) -> Result<Part> {
+        let (kind, mime) = self.format();
+        let bytes = match &self {
+            Self::File { bytes, .. } => *bytes,
+            Self::Screenshot(data) => data.len() as u64,
+        };
+        ensure!(bytes > 0, "empty media file");
+        ensure!(
+            bytes <= *remaining as u64,
+            "media in this response exceeds 32 MiB"
+        );
+        let data = match self {
+            Self::File { mut file, .. } => {
+                tokio::task::spawn_blocking(move || {
+                    let mut data = vec![0; bytes as usize];
+                    file.read_exact(&mut data)?;
+                    ensure!(file.read(&mut [0])? == 0, "media file grew during read");
+                    Ok::<_, anyhow::Error>(data)
+                })
+                .await??
+            }
+            Self::Screenshot(data) => data,
+        };
+        *remaining -= data.len();
+        let mime = mime.into();
+        Ok(match kind {
+            Modality::Image => Part::Image { mime, data },
+            Modality::Audio => Part::Audio { mime, data },
+            Modality::Video => Part::Video { mime, data },
+            Modality::Text => unreachable!(),
+        })
+    }
+}
+
+/// The only extra read grant is the host's own journal. In particular,
+/// another UUID in the same directory never grants access to its log.
+pub(super) fn read(
     root: &Path,
-    skills: &[(PathBuf, String)],
-    images: bool,
-    name: &str,
+    log: &Path,
+    skills: &[(PathBuf, String, String)],
     args: &Value,
 ) -> Result<Output> {
-    let path = resolve(root, skills, string(args, "path")?, name != "read")?;
-    if name == "read" && path.is_dir() {
+    let input = string(args, "path")?;
+    if Path::new(input) == log {
+        ensure!(log.symlink_metadata()?.is_file(), "invalid session log");
+        return page(regular(log)?, args);
+    }
+    let path = resolve(&workspace(root)?, skills, input, false)?;
+    if path.is_dir() {
         let entries = fs::read_dir(path)?
             .take(513)
             .map(|v| v.map(|e| e.file_name().to_string_lossy().into_owned()))
@@ -173,86 +343,109 @@ pub(super) fn file(
             json!({"entries":&entries[..entries.len().min(512)],"truncated":entries.len()>512}),
         ));
     }
-    let mut content = String::new();
-    if name != "write" {
-        let file = regular(&path)?;
-        let mime = match path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
+    let file = regular(&path)?;
+    let hint: Option<Modality> = args
+        .get("modality")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    let mime = Part::file_mime(&path, hint);
+    if mime == "text/plain" {
+        return page(file, args);
+    }
+    ensure!(
+        args.get("offset").is_none_or(|v| v.as_u64() == Some(0)),
+        "offset is for text only"
+    );
+    let bytes = file.metadata()?.len();
+    Ok(Output {
+        data: json!({"mime":mime,"bytes":bytes}),
+        media: Some(Media::File { file, mime, bytes }),
+    })
+}
+
+pub(super) fn write(root: &Path, name: &str, args: &Value) -> Result<Output> {
+    let canonical = workspace(root)?;
+    let path = resolve(&canonical, &[], string(args, "path")?, true)?;
+    let text = if name == "edit" {
+        let content = read_text(regular(&path)?)?;
+        let old = string(args, "old_text")?;
+        let replacement = args["new_text"].as_str().context("missing new_text")?;
+        ensure!(
+            content.matches(old).count() == 1,
+            "old_text must match exactly once"
+        );
+        content.replacen(old, replacement, 1)
+    } else {
+        args["content"]
             .as_str()
-        {
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "png" => Some("image/png"),
-            "webp" => Some("image/webp"),
-            "gif" => Some("image/gif"),
-            _ => None,
-        };
-        if name == "read"
-            && let Some(mime) = mime
-        {
-            ensure!(images, "model does not accept images");
-            let mut bytes = vec![];
-            file.take((8 << 20) + 1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() <= 8 << 20, "image exceeds 8 MiB");
-            return Ok(Output {
-                data: json!({"mime":mime,"bytes":bytes.len()}),
-                image: Some((mime.into(), bytes)),
-            });
-        }
-        file.take((4 << 20) + 1).read_to_string(&mut content)?;
-        ensure!(content.len() <= 4 << 20, "text file exceeds 4 MiB");
+            .context("missing content")?
+            .to_owned()
+    };
+    // Commit in one rename, so cancellation or a short write cannot
+    // leave the destination truncated or follow a replaced symlink.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
+    if path.try_exists()? {
+        let permissions = regular(&path)?.metadata()?.permissions();
+        ensure!(!permissions.readonly(), "file is read-only");
+        file.as_file().set_permissions(permissions)?;
     }
-    match name {
-        "read" => {
-            let offset = args
-                .get("offset")
-                .map(|v| v.as_u64().context("expected byte offset"))
-                .transpose()?
-                .unwrap_or(0) as usize;
-            ensure!(content.is_char_boundary(offset), "invalid UTF-8 offset");
-            let end = content.floor_char_boundary((offset + 24 * 1024).min(content.len()));
-            Ok(Output::data(
-                json!({"text":&content[offset..end],"next_offset":(end<content.len()).then_some(end)}),
-            ))
-        }
-        "edit" | "write" => {
-            let text = if name == "edit" {
-                let old = string(args, "old_text")?;
-                let replacement = args["new_text"].as_str().context("missing new_text")?;
-                ensure!(
-                    content.matches(old).count() == 1,
-                    "old_text must match exactly once"
-                );
-                content.replacen(old, replacement, 1)
-            } else {
-                args["content"]
-                    .as_str()
-                    .context("missing content")?
-                    .to_owned()
-            };
-            // Commit in one rename, so cancellation or a short write cannot
-            // leave the destination truncated or follow a replaced symlink.
-            let mut file =
-                tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-            if path.try_exists()? {
-                let permissions = regular(&path)?.metadata()?.permissions();
-                ensure!(!permissions.readonly(), "file is read-only");
-                file.as_file().set_permissions(permissions)?;
-            }
-            file.write_all(text.as_bytes())?;
-            file.persist(&path).map_err(|e| e.error)?;
-            Ok(Output::data(json!({"bytes":text.len()})))
-        }
-        _ => bail!("unknown file tool"),
+    file.write_all(text.as_bytes())?;
+    file.persist(&path).map_err(|e| e.error)?;
+    // Canonical paths on Windows have a verbatim prefix that ordinary
+    // tools may reject. Report the same root spelling as the prompt.
+    let reported = root.join(path.strip_prefix(&canonical)?);
+    Ok(Output::data(json!({"bytes":text.len(), "path":reported})))
+}
+
+/// A handoff can publish files by name without listing unrelated work files.
+pub(super) fn deliverable(root: &Path, input: &str) -> Result<PathBuf> {
+    let canonical = workspace(root)?;
+    let path = resolve(&canonical, &[], input, false)?;
+    regular(&path)?;
+    Ok(root.join(path.strip_prefix(&canonical)?))
+}
+
+/// Fail early on an unusable caller-selected destination. This check is
+/// advisory only. The final publish must still be exclusive after inference.
+pub(super) fn destination(path: PathBuf) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    ensure!(
+        path.file_name().is_some() && path.parent().is_some_and(Path::is_dir),
+        "output needs a file name in an existing directory"
+    );
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(e) => Err(e.into()),
+        Ok(_) => bail!("output path already exists"),
     }
+}
+
+/// Publish only complete files. A destination created during the task
+/// belongs to somebody else, even if it is a dangling link.
+pub(super) fn export(source: &Path, destination: &Path) -> Result<()> {
+    let mut input = regular(source)?;
+    let mut pending = tempfile::NamedTempFile::new_in(destination.parent().unwrap())?;
+    std::io::copy(&mut input, pending.as_file_mut())?;
+    pending
+        .persist_noclobber(destination)
+        .map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// The shell runs with the user's privileges. Drain both pipes concurrently
 /// and bound the captured bytes even if a subprocess never closes its output.
 pub(super) async fn shell(root: &Path, args: &Value) -> Result<Output> {
     let command = string(args, "command")?;
+    let seconds = args
+        .get("timeout_s")
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| (1..=u32::MAX as u64).contains(n))
+                .context("expected positive timeout_s in seconds")
+        })
+        .transpose()?
+        .unwrap_or(60);
     #[cfg(windows)]
     let mut cmd = {
         let system = std::env::var_os("SystemRoot").context("missing Windows system directory")?;
@@ -270,7 +463,7 @@ pub(super) async fn shell(root: &Path, args: &Value) -> Result<Output> {
         cmd
     };
     let mut child = cmd
-        .current_dir(root)
+        .current_dir(workspace(root)?)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -290,7 +483,7 @@ pub(super) async fn shell(root: &Path, args: &Value) -> Result<Output> {
     }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let (status, out, err) = timeout(Duration::from_secs(60), async {
+    let (status, out, err) = timeout(Duration::from_secs(seconds), async {
         tokio::try_join!(
             async { Ok::<_, anyhow::Error>(child.wait().await?) },
             collect(stdout),

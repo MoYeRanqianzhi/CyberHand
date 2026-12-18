@@ -67,6 +67,7 @@ pub struct Service {
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
     pub command: String,
+    pub description: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
 }

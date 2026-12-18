@@ -130,7 +130,9 @@ impl Exchange {
 pub enum Observation<'a> {
     Text(&'a str),
     Jpeg(&'a [u8]),
-    Image(&'a str, &'a [u8]),
+    /// Ordered native file results and current runtime status. The model
+    /// client does not retain these after the inference request.
+    Parts(&'a [std::sync::Arc<Part>]),
 }
 
 pub struct Prompt<'a> {
@@ -147,11 +149,23 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Cache creation is included in input_tokens and may have a separate price.
+    #[serde(skip_serializing_if = "no_writes")]
+    pub cache_write_tokens: u64,
 }
+
+// Keep the original usage receipt for protocols without cache-write billing.
+fn no_writes(tokens: &u64) -> bool {
+    *tokens == 0
+}
+
 impl Usage {
     pub fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
         self.cached_input_tokens = self
             .cached_input_tokens
             .saturating_add(other.cached_input_tokens);
@@ -322,16 +336,7 @@ impl Client {
 
     /// Budget the pinned message separately from per-turn observations.
     pub fn content_tokens(&self) -> u64 {
-        self.parts
-            .iter()
-            .map(|p| match p {
-                Part::Text { text } | Part::Document { text } => (text.len() as u64).div_ceil(4),
-                Part::Image { .. } => 1200,
-                Part::Audio { data, .. } | Part::Video { data, .. } => {
-                    (data.len() as u64).div_ceil(512).max(1200)
-                }
-            })
-            .sum()
+        self.parts.iter().map(Part::estimated_tokens).sum()
     }
     pub fn endpoint(&self) -> &Url {
         &self.endpoint

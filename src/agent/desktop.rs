@@ -205,7 +205,7 @@ impl Host {
         };
         Ok(Output {
             data: info,
-            image: jpeg.map(|v| ("image/jpeg".into(), v)),
+            media: jpeg.map(super::files::Media::Screenshot),
         })
     }
 }

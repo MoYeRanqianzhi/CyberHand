@@ -1228,6 +1228,10 @@ fn xvfb_stop() -> Result<()> {
 }
 
 fn desktop_agent(home: &Path, server: &TcpListener) -> Result<Command> {
+    // The Windows known-folder API only resolves an existing profile cache.
+    // The isolated profile keeps real personal instructions out of the peer.
+    #[cfg(windows)]
+    fs::create_dir_all(home.join("AppData/Local"))?;
     fs::write(
         home.join("config.json"),
         r#"{"agent":{"model":"lab/lead","shell":false},
@@ -1245,6 +1249,8 @@ fn desktop_agent(home: &Path, server: &TcpListener) -> Result<Command> {
     let mut cmd = Command::new(exe);
     cmd.env_remove("CYBERHAND_SESSION")
         .env("CYBERHAND_HOME", home)
+        .env("USERPROFILE", home)
+        .env("HOME", home)
         .env("PATH", "")
         .current_dir(home)
         .args(["agent", "desktop test"])
@@ -1276,7 +1282,12 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         drop(pending);
         let (mut parent, next) = request(&server).await?;
         ensure!(next["model"] == "lead", "worker was retried");
-        let last = next["messages"].as_array().unwrap().last().unwrap();
+        let last = next["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|m| m["role"] == "tool")
+            .context("missing desktop receipt")?;
         let receipt: Value = serde_json::from_str(last["content"].as_str().unwrap())?;
         ensure!(
             receipt["status"] == "error"

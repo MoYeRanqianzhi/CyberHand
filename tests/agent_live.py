@@ -23,7 +23,7 @@ def voice(binary, api, home, workspace):
                     api_key_env="CYBERHAND_TEST_KEY", models=[dict(id=model, input=["text", "audio"])])
     (home / "models.json").write_text(json.dumps({"providers": {"live": provider}}))
     (home / "config.json").write_text(json.dumps({"agent": {"model": "live/" + model, "shell": False}}))
-    env = dict(os.environ, CYBERHAND_HOME=str(home), PATH="")
+    env = dict(os.environ, CYBERHAND_HOME=str(home), HOME=str(home), USERPROFILE=str(home), PATH="")
     env.pop("CYBERHAND_SESSION", None)
 
     def speak(name, text):
@@ -80,7 +80,7 @@ def voice(binary, api, home, workspace):
         result, tools = run(cwd, sound, mode)
         assert result["status"] == "done" and number in result["message"], number
         assert "write" in tools and "read" in tools[tools.index("write") + 1:], tools
-        receipt = cwd / "回执"
+        receipt = Path(result["workspace"]) / "回执"
         assert receipt.read_text(encoding="utf-8").strip() == number, number
         return result["session"], receipt
 
@@ -91,7 +91,7 @@ def voice(binary, api, home, workspace):
     session, receipt = instruction("json", second)
     assert session != original
     clip = speak("clip", f"本次测试的编号是，{spoken(reference)}。")
-    answer, _ = run(receipt.parent, clip, "attachment")
+    answer, _ = run(workspace / "json", clip, "attachment")
     assert answer["session"] == session and answer["status"] == "done"
     assert reference in answer["message"], reference
     assert receipt.read_text(encoding="utf-8").strip() == second
@@ -109,7 +109,7 @@ def exercise(binary, api, pump, home, workspace, target, check):
         "agent": {"model": profile, "shell": False},
         "exec": {"model": profile, "vision": "single"},
     }))
-    env = dict(os.environ, CYBERHAND_HOME=str(home), PATH="")
+    env = dict(os.environ, CYBERHAND_HOME=str(home), HOME=str(home), USERPROFILE=str(home), PATH="")
     env.pop("CYBERHAND_SESSION", None)
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -219,6 +219,9 @@ if __name__ == "__main__":
         sys.exit(subprocess.call(["xvfb-run", "-a", "-s", "-noreset -screen 0 960x640x24",
                                   sys.executable, *sys.argv], env=env))
     with tempfile.TemporaryDirectory() as profile_dir, tempfile.TemporaryDirectory() as cwd:
+        # Windows resolves the desktop lease's cache under the test profile.
+        if sys.platform == "win32":
+            (Path(profile_dir) / "AppData/Local").mkdir(parents=True)
         test = windows if sys.platform == "win32" else linux
         if args.voice:
             test = voice

@@ -54,7 +54,6 @@ pub(super) struct Decoder {
     pub finished: bool,
     usage: Usage,
     uncached: u64,
-    cache_written: u64,
     batch: ToolBatch,
     text_bytes: usize,
     // Chat interleaves indexed fragments, Responses repeats complete output
@@ -84,7 +83,6 @@ impl Decoder {
             finished: false,
             usage: Usage::default(),
             uncached: 0,
-            cache_written: 0,
             batch: ToolBatch::default(),
             text_bytes: 0,
             chat_types: Vec::new(),
@@ -213,6 +211,7 @@ impl Decoder {
         let usage = &v["usage"];
         if usage.is_object() {
             self.usage = Usage {
+                cache_write_tokens: 0,
                 input_tokens: usage["prompt_tokens"].as_u64().unwrap_or_default(),
                 output_tokens: usage["completion_tokens"].as_u64().unwrap_or_default(),
                 cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
@@ -327,6 +326,7 @@ impl Decoder {
         }
         let usage = &v["usage"];
         self.usage = Usage {
+            cache_write_tokens: 0,
             input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
             output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
             cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
@@ -408,11 +408,11 @@ impl Decoder {
             self.usage.cached_input_tokens = n;
         }
         if let Some(n) = v["cache_creation_input_tokens"].as_u64() {
-            self.cache_written = n;
+            self.usage.cache_write_tokens = n;
         }
         self.usage.input_tokens = self
             .uncached
-            .saturating_add(self.cache_written)
+            .saturating_add(self.usage.cache_write_tokens)
             .saturating_add(self.usage.cached_input_tokens);
         if let Some(n) = v["output_tokens"].as_u64() {
             self.usage.output_tokens = n;
@@ -638,6 +638,7 @@ mod tests {
             Usage {
                 input_tokens: 8100,
                 cached_input_tokens: 7900,
+                cache_write_tokens: 100,
                 output_tokens: 3
             }
         );

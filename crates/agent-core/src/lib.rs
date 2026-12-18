@@ -9,8 +9,8 @@ pub use schedule::schedule;
 use anyhow::{Context as _, Result, ensure};
 use compact::{Budget, Transcript};
 use cyberhand_model_api::{
-    Client, ContextOverflow, Event, Exchange, Observation, OutputLimit, Prompt, Tool, ToolCall,
-    Usage,
+    Client, ContextOverflow, Event, Exchange, Observation, OutputLimit, Part, Prompt, Tool,
+    ToolCall, Usage,
 };
 use std::{collections::VecDeque, sync::Arc};
 
@@ -47,7 +47,7 @@ pub enum View {
     None,
     Text(String),
     Jpeg(Arc<Vec<u8>>),
-    Image(String, Arc<Vec<u8>>),
+    Parts(Vec<Arc<Part>>),
 }
 
 /// Estimate one current image using the same allowance for preflight and
@@ -60,7 +60,7 @@ impl View {
             Self::None => None,
             Self::Text(text) => Some(Observation::Text(text)),
             Self::Jpeg(image) => Some(Observation::Jpeg(image)),
-            Self::Image(mime, image) => Some(Observation::Image(mime, image)),
+            Self::Parts(parts) => Some(Observation::Parts(parts)),
         }
     }
 
@@ -68,7 +68,8 @@ impl View {
         match self {
             Self::None => 0,
             Self::Text(text) => estimate(text),
-            Self::Jpeg(_) | Self::Image(..) => JPEG_TOKENS,
+            Self::Jpeg(_) => JPEG_TOKENS,
+            Self::Parts(parts) => parts.iter().map(|p| p.estimated_tokens()).sum(),
         }
     }
 }
@@ -104,6 +105,14 @@ pub struct Checkpoint<'a> {
     pub usage: Usage,
 }
 
+/// Request-local capacity and cumulative usage are separate. A compaction
+/// frees context without undoing the tokens billed for the discarded prefix.
+pub struct TurnInfo {
+    pub available: u64,
+    pub context_tokens: u64,
+    pub usage: Usage,
+}
+
 /// The loop never overlaps host callbacks. A host can use [schedule] in
 /// respond to run independent tools on the same executor, without spawning
 /// detached tasks that could survive cancellation.
@@ -121,7 +130,7 @@ pub trait Runtime {
         0
     }
 
-    async fn observe(&mut self, _available_tokens: u64) -> Result<View> {
+    async fn observe(&mut self, _turn: TurnInfo) -> Result<View> {
         Ok(View::None)
     }
 
@@ -283,7 +292,12 @@ pub async fn run<R: Runtime>(
             transcript.push(exchange, record, Usage::default(), false);
         }
         let available = budget.threshold().saturating_sub(transcript.estimated());
-        let view = match runtime.observe(available).await {
+        let turn = TurnInfo {
+            available,
+            context_tokens: transcript.pressure(),
+            usage: stats.usage,
+        };
+        let view = match runtime.observe(turn).await {
             Ok(view) => view,
             Err(error) if error.is::<ContextOverflow>() && !recovering => {
                 if transcript

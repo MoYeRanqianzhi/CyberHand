@@ -47,6 +47,7 @@ const PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
 fn usage(response: &Value) -> Usage {
     let usage = &response["usage"];
     Usage {
+        cache_write_tokens: 0,
         input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
         output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
         cached_input_tokens: usage["input_token_details"]["cached_tokens"]

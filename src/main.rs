@@ -24,11 +24,14 @@ enum Cli {
     #[command(after_help = r#"Examples
   cyberhand agent "Review the attached changes" "@changes.diff"
   cyberhand agent --no-shell "Compare @before.png and @after.png"
+  cyberhand agent --output report.md "Write a Markdown report from @orders.csv"
   cyberhand agent --continue "Verify the result"
   cyberhand agent --voice request.wav
   cyberhand agent --json   Read {"content":[{"type":"text","text":"Describe"},{"type":"image","path":"a.png"}]} from stdin.
 
-An @path reads a local file. Quote the whole argument for spaces. Use @@ for literal @.
+An @path reads a file relative to your launch directory. Quote spaces. Use @@ for literal @.
+Each session has a persistent workspace. Results include its path and any files handed off.
+Optional personal instructions are read from ~/cyberhand/AGENTS.md on each request.
 Shell runs as your OS user by default. Disable it in agent.shell or with --no-shell."#)]
     Agent(Box<AgentArgs>),
     /// Delegate a desktop task to the configured model.
@@ -140,6 +143,9 @@ struct AgentArgs {
     /// Disable the shell for this run and all its subagents.
     #[arg(long)]
     no_shell: bool,
+    /// Export one completed workspace file to a new path, without overwriting.
+    #[arg(long, value_name = "FILE")]
+    output: Option<std::path::PathBuf>,
     /// Task text and @file attachments in order. Omit with --json.
     #[arg(required_unless_present_any = ["json","voice"], num_args=1..)]
     task: Vec<String>,
@@ -165,6 +171,7 @@ impl AgentArgs {
             }),
             resume: self.resume,
             no_shell: self.no_shell,
+            output: self.output,
         };
         let cfg = Config::read(&home)?;
         agent::run(home, cfg, options, message).await

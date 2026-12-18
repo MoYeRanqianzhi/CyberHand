@@ -32,9 +32,9 @@ impl Runtime for Host {
         self.reserve
     }
 
-    async fn observe(&mut self, available: u64) -> Result<View> {
+    async fn observe(&mut self, info: cyberhand_agent_core::TurnInfo) -> Result<View> {
         self.views += 1;
-        if available < self.required_view {
+        if info.available < self.required_view {
             return Err(ContextOverflow.into());
         }
         Ok(View::Text(format!("observation {}", self.views)))

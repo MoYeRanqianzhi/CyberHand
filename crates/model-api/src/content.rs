@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_config::Modality;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use std::path::Path;
 
 /// Binary parts are bytes for embedders. Only the JSON boundary uses Base64.
 #[derive(Deserialize)]
@@ -66,6 +67,43 @@ impl std::fmt::Display for UnsupportedModality {
 impl std::error::Error for UnsupportedModality {}
 
 impl Part {
+    /// File attachments and tool reads use the same native formats. A WebM
+    /// container defaults to video unless explicitly identified as audio.
+    pub fn file_mime(path: &Path, kind: Option<Modality>) -> &'static str {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "wav" => "audio/wav",
+            "mp3" => "audio/mpeg",
+            "m4a" => "audio/mp4",
+            "ogg" => "audio/ogg",
+            "mp4" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" if kind == Some(Modality::Audio) => "audio/webm",
+            "webm" => "video/webm",
+            _ => "text/plain",
+        }
+    }
+
+    /// Use the same preflight estimate for pinned attachments and temporary
+    /// tool observations. Actual media tokenization depends on the provider.
+    pub fn estimated_tokens(&self) -> u64 {
+        match self {
+            Self::Text { text } | Self::Document { text } => (text.len() as u64).div_ceil(4),
+            Self::Image { .. } => 1200,
+            Self::Audio { data, .. } | Self::Video { data, .. } => {
+                (data.len() as u64).div_ceil(512).max(1200)
+            }
+        }
+    }
+
     pub fn modality(&self) -> Modality {
         match self {
             Self::Text { .. } | Self::Document { .. } => Modality::Text,
@@ -75,15 +113,10 @@ impl Part {
         }
     }
 
-    /// An inline format must have a native representation. Never transcribe,
-    /// decode frames, or silently send a text-only subset to another endpoint.
-    pub fn validate(parts: &[Self], model: &Model) -> Result<()> {
+    /// A declared input is usable only if the selected protocol represents it.
+    pub fn supported_input(model: &Model) -> Vec<Modality> {
         use Modality::*;
-        ensure!(
-            (1..=64).contains(&parts.len()),
-            "expected 1 to 64 message parts"
-        );
-        let supported: Vec<_> = model
+        model
             .input
             .iter()
             .copied()
@@ -92,48 +125,59 @@ impl Part {
                 Audio => model.api != Api::Anthropic,
                 Video => model.api == Api::Chat,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Check the declared modality and its wire format before allocating a
+    /// file buffer. The same rules apply to a caller's in-memory attachment.
+    pub fn check_input(model: &Model, index: usize, kind: Modality, mime: &str) -> Result<()> {
+        let supported = Self::supported_input(model);
+        if !supported.contains(&kind) {
+            return Err(UnsupportedModality {
+                model: format!("{}/{}", model.provider, model.id),
+                index,
+                modality: kind,
+                supported,
+            }
+            .into());
+        }
+        let valid = match kind {
+            Modality::Text => true,
+            Modality::Image => matches!(
+                mime,
+                "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+            ),
+            Modality::Audio => {
+                matches!(mime, "audio/wav" | "audio/mpeg" | "audio/mp3")
+                    || (model.api == Api::Openai
+                        && matches!(mime, "audio/ogg" | "audio/webm" | "audio/mp4"))
+            }
+            Modality::Video => matches!(mime, "video/mp4" | "video/webm" | "video/quicktime"),
+        };
+        ensure!(valid, "unsupported content format at content[{index}]");
+        Ok(())
+    }
+
+    /// An inline format must have a native representation. Never transcribe,
+    /// decode frames, or silently send a text-only subset to another endpoint.
+    pub fn validate(parts: &[Self], model: &Model) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&parts.len()),
+            "expected 1 to 64 message parts"
+        );
         let mut size = 0usize;
         for (index, part) in parts.iter().enumerate() {
-            let modality = part.modality();
-            if !supported.contains(&modality) {
-                return Err(UnsupportedModality {
-                    model: format!("{}/{}", model.provider, model.id),
-                    index,
-                    modality,
-                    supported,
-                }
-                .into());
-            }
-            let (valid, len) = match part {
+            let (mime, len) = match part {
                 Self::Text { text } | Self::Document { text } => {
-                    (!text.trim().is_empty(), text.len())
+                    ensure!(!text.trim().is_empty(), "empty text at content[{index}]");
+                    ("text/plain", text.len())
                 }
-                Self::Image { mime, data } => (
-                    matches!(
-                        mime.as_str(),
-                        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-                    ),
-                    data.len(),
-                ),
-                Self::Audio { mime, data } => (
-                    matches!(mime.as_str(), "audio/wav" | "audio/mpeg" | "audio/mp3")
-                        || (model.api == Api::Openai
-                            && matches!(mime.as_str(), "audio/ogg" | "audio/webm" | "audio/mp4")),
-                    data.len(),
-                ),
-                Self::Video { mime, data } => (
-                    matches!(
-                        mime.as_str(),
-                        "video/mp4" | "video/webm" | "video/quicktime"
-                    ),
-                    data.len(),
-                ),
+                Self::Image { mime, data }
+                | Self::Audio { mime, data }
+                | Self::Video { mime, data } => (mime.as_str(), data.len()),
             };
-            ensure!(
-                valid && len > 0,
-                "empty or unsupported content format at content[{index}]"
-            );
+            Self::check_input(model, index, part.modality(), mime)?;
+            ensure!(len > 0, "empty content at content[{index}]");
             size = size.saturating_add(len);
             ensure!(size <= 32 << 20, "message exceeds 32 MiB");
         }

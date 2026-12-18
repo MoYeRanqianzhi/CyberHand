@@ -134,8 +134,9 @@ def benchmark_agent(binary, samples, idle):
             data = self.rfile.read(int(self.headers["Content-Length"]))
             elapsed = (time.perf_counter_ns() - self.server.sent) / 1e6
             messages = json.loads(data)["messages"]
-            if messages[-1]["role"] == "tool":
-                receipt = json.loads(messages[-1]["content"])
+            tool = next((m for m in reversed(messages) if m["role"] == "tool"), None)
+            if tool:
+                receipt = json.loads(tool["content"])
                 assert receipt["status"] == "ok" and receipt["executed"] == 1, receipt
                 repeats.append(elapsed)
             else:
@@ -174,6 +175,10 @@ def benchmark_agent(binary, samples, idle):
         (Path(home) / "models.json").write_text(json.dumps({"providers": {"local": provider}}))
         (Path(home) / "config.json").write_text(json.dumps(config))
         env = environment(home)
+        env.update(HOME=home, USERPROFILE=home)
+        if os.name == "nt":
+            # The desktop lease uses the Windows profile's known cache folder.
+            (Path(home) / "AppData/Local").mkdir(parents=True)
         starts, repeats = [], []
         server.sent = time.perf_counter_ns()
         with subprocess.Popen([binary, "agent", "benchmark-agent"], cwd=home, env=env,

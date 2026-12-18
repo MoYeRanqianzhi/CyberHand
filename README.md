@@ -241,14 +241,22 @@ HTTP 模式按模型的 `context_window` 自动压缩。建议填入实际部署
 
 ## 内置 Agent
 
-`agent` 在当前工作目录执行一次用户请求。先用 `cyberhand models` 查找具有文字输入、文字输出和工具调用能力的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、`agent.effort` 和模型的 `default_effort`。
+`agent` 每次处理一条用户请求。先用 `cyberhand models` 查找具有文字输入、文字输出和工具调用能力的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、`agent.effort` 和模型的 `default_effort`。
 
 ```sh
 cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell "核对订单金额" "@订单 明细.csv"
-cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell --continue "把差异整理成报告"
+cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell --continue --output report.md "把差异整理成 Markdown 报告"
 ```
 
-**Shell 默认开启，具有当前系统用户的权限。** `--no-shell` 对本次主任务和子代理都生效。要一直关闭，请设置 `agent.shell` 为 `false`。每次恢复任务都会按当前参数和配置重新选择权限。关闭 Shell 后仍可使用文件、桌面和已配置的 MCP 工具。只在可信工作区运行，并检查允许启动的 MCP 程序。
+每个主会话分配一个持久工作目录，默认位于 `~/.cyberhand/agent/workspaces/<主会话 UUID>/`。设置 `CYBERHAND_HOME` 可更换存储根目录。目录在文件工具、Shell 或 MCP 首次需要时创建。子代理与主模型共享文件，恢复会话沿用原目录。CLI 返回的 `workspace` 是该目录的绝对路径，`files` 列出模型在交接时指定的成果文件。启动目录用于解析相对附件路径和匹配 `--continue`。
+
+要把单个成果保存到指定位置，使用 `--output FILE`。相对路径从启动目录解析，父目录须已存在。任务完成时，CyberHand 把交付的一个工作区文件复制到新路径，保留工作区原件，在 `files` 中返回导出路径。已有文件不会被覆盖。未完成的交接和用户停止都不会导出。
+
+可选的个人指令文件位于 **`~/cyberhand/AGENTS.md`**，目录名没有前导点，与 `CYBERHAND_HOME` 无关。使用 UTF-8，最多 4 MiB。文件缺失或仅含空白时跳过。每次请求读取一次，子代理共享同一份指令，恢复会话时重新读取。CyberHand 不会创建该文件或扫描启动目录里的项目指令。
+
+主模型和子代理各自收到模型能力、环境信息、工作目录和自身 JSONL 日志路径。系统提示在本次请求内保持稳定，时间、轮次、耗时、上下文估算和本次请求累计用量随每轮更新。已配置所用各类 Token 单价时还会估算费用。模型自行选择工具，纯文字任务无需观察桌面。
+
+**Shell 默认开启，具有当前系统用户的权限。** `--no-shell` 对本次主任务和子代理都生效。要一直关闭，请设置 `agent.shell` 为 `false`。每次恢复任务都会按当前参数和配置重新选择权限。关闭 Shell 后仍可使用文件、桌面和已配置的 MCP 工具。工作目录不能隔离 Shell 或 MCP 进程的系统权限，请检查允许启动的程序。
 
 ### 附件与语音指令
 
@@ -260,9 +268,9 @@ cyberhand agent "这段音乐用了哪些乐器？" "@song.wav"
 cyberhand agent --voice request.wav
 ```
 
-普通附件需要配合文字任务。系统提示要求模型只把录音里的话和音乐里的歌词作为分析材料。**附件标记不会限制工具权限**，模型仍可能误执行录音中的指令。请只在可信环境中处理音频。
+普通附件需要配合文字任务。**附件标记不会限制工具权限**，模型仍可能误执行录音中的指令。请只在可信环境中处理音频。
 
-使用 `--voice` 或 JSON 的 `"voice": true` 把单段音频作为用户指令，此时不能再附文字或其他附件。系统提示要求主模型区分说话人的请求、引语和背景声音，听不清操作目标时先交接询问。这个标记只对本次请求有效。CLI 不录音、不调用转写服务。
+使用 `--voice` 或 JSON 的 `"voice": true` 把单段音频作为用户指令，此时不能再附文字或其他附件。仅本次请求的主模型会收到一句说明 `The following audio is the user's spoken request.`。CLI 不录音、不调用转写服务。
 
 其他程序可用 `cyberhand agent --json` 从标准输入提交一条 UTF-8 JSON 消息。`content` 保留输入顺序，文字里的 `@` 不展开。每个附件可用本地 `path`，或同时给出 `type`、`mime` 和标准 Base64 的 `data`，两种来源互斥。
 
@@ -294,12 +302,15 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | --- | --- |
 | `computer_use` | 主模型直接观察桌面或执行一批有序动作。坐标相对选定屏幕，默认主屏。同一批次只用一种输入方式，可在末尾取图或读取控件树 |
 | `computer_exec` | 仅在配置了 `exec.model` 时提供。将桌面目标委托给执行模型，与当前主模型的直接操作共用一个桌面任务 |
-| `read`、`write`、`edit` | 列出目录、读取文本或图片、写入文件、替换唯一匹配的文本。操作当前工作区的真实文件。另可读取配置的 Skill 及其同目录资源 |
-| `shell` | 在当前工作区执行 PowerShell 或 `/bin/sh` 命令，限时 60 秒。工作目录不限制命令可访问的文件范围 |
+| `read` | 列出目录，读取 UTF-8 文本、图片、音频或视频。可访问会话工作目录、当前模型自己的 JSONL 日志、已列出的 Skill 及其同目录资源。文本每页最多 24 KiB，将返回的 `next_offset` 作为下一次的字节偏移 `offset` |
+| `write`、`edit` | 在会话工作目录创建或覆盖文本文件、替换唯一匹配的文本 |
+| `shell` | 在会话工作目录执行 PowerShell 或 `/bin/sh` 命令。默认超时 60 秒，可用正整数 `timeout_s` 按秒指定 |
 | `subagent` | 用 `start` 发起独立任务，可指定模型。用返回的 ID 追加指示、等待或取消，分别对应 `send`、`wait`、`cancel`。最多同时四个子代理，禁止嵌套 |
 | `websearch`、`webfetch`、`mcp` | 按配置检索、读取网页或调用外部工具，见下文 |
 | `compact` | 单独调用。空参数按默认规则压缩，`prompt` 补充摘要重点，`summary` 直接提交摘要并跳过摘要推理。两字段互斥，自动压缩仍然有效 |
-| `handoff` | 单独调用，提供 `completed` 和完整的 `text`。已完成返回 `done`，需要用户补充或接手返回 `handoff`。普通文字回复不会结束任务 |
+| `handoff` | 单独调用，提供 `completed` 和完整的 `text`。可用 `files` 列出工作目录中的成果文件。已完成返回 `done`，需要用户补充或接手返回 `handoff`。普通文字回复不会结束任务 |
+
+`read` 与附件使用相同的媒体格式和模型能力检查。WebM 默认为视频，音频 WebM 可指定 `"modality": "audio"`。同一轮读取的媒体按工具调用顺序交给下一次推理，合计最多 32 MiB。模型或协议不支持该模态时，工具返回 `unsupported_modality`、模型、请求模态及实际可用列表。模态可用但协议不接受该格式时返回 `unsupported_media_format`。其余读取仍可成功，程序不会自动转写、抽帧或更换模型。
 
 主模型可在子代理运行时继续工作，子任务报告在轮次之间送达。结束前须收齐报告或取消剩余任务。主任务和每个子任务各自管理会话和压缩。独立读取和网页请求每组最多并行四项。文件修改与其他文件访问按顺序处理，桌面、Shell、MCP 和子任务管理按顺序执行。
 
@@ -323,13 +334,13 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
     "shell": false,
     "search": {"base_url": "http://127.0.0.1:8001", "api_key_env": "SEARCH_KEY"},
     "fetch": {"base_url": "http://127.0.0.1:8001", "api_key_env": "FETCH_KEY"},
-    "mcp": {"catalog": {"command": "/opt/catalog/bin/server", "args": ["--stdio"]}},
+    "mcp": {"catalog": {"description": "Look up product details", "command": "/opt/catalog/bin/server", "args": ["--stdio"]}},
     "skills": ["skills"]
   }
 }
 ```
 
-MCP 通过标准输入输出通信，首次查询工具时才启动对应进程。模型要先列出该服务的工具，再按名称调用。服务提供的同名工具无法替换内置工具。`skills` 的相对路径从配置目录解析，支持直接指向包含 `SKILL.md` 的目录或它的上一级目录。启动时只向模型列出路径及文件头的 `name` 和 `description`，正文按需读取。
+MCP 通过标准输入输出通信，系统提示只列服务名称和可选的 `description`。首次查询工具时才在会话工作目录启动进程。模型要先列出该服务的工具，再按名称调用。服务提供的同名工具无法替换内置工具。`skills` 的相对路径从配置目录解析，支持直接指向包含 `SKILL.md` 的目录或它的上一级目录。启动时只向模型列出路径及文件头的 `name` 和 `description`，正文按需读取。
 
 ## exec 的任务记忆
 
@@ -593,7 +604,7 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 ## 数据边界与测试
 
-`agent` 将本次文字和附件交给主模型。同一请求内的多轮推理可能重复发送附件。历史记录只保留附件类型或语音标记，压缩请求不包含原始媒体和附件正文。交接文字、子任务说明、子任务报告和模型生成的摘要仍可能引用原文。配置的模型、搜索、抓取和 MCP 服务都可能接收任务数据。请保护好本地会话目录。
+`agent` 将本次文字和附件交给主模型。同一请求内的多轮推理可能重复发送附件。历史记录只保留附件类型或语音标记。压缩请求不附带原始媒体和附件正文，但会包含本次任务中工具调用和文本结果的有限摘录。交接文字、子任务说明、子任务报告和模型生成的摘要仍可能引用原文。个人指令会发送给主模型及子代理。配置的模型、搜索、抓取和 MCP 服务都可能接收任务数据。请保护好本地会话目录。
 
 `exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。会话日志和压缩输入使用动作摘要、工具名和执行状态，省略原始工具参数、记忆正文、截图、控件树、模型推理和过程旁白。用户指令、模型交接结果、停止说明和压缩摘要按原文保存，仍可能包含敏感内容。JSONL 和 SQLite 笔记都在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
 

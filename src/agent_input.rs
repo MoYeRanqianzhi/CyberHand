@@ -37,26 +37,7 @@ struct Local {
 impl Local {
     fn read(self, available: usize) -> Result<Part> {
         let path = self.path;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let inferred = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "png" => "image/png",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "wav" => "audio/wav",
-            "mp3" => "audio/mpeg",
-            "m4a" => "audio/mp4",
-            "ogg" => "audio/ogg",
-            "mp4" => "video/mp4",
-            "mov" => "video/quicktime",
-            "webm" if self.kind == Some(Modality::Audio) => "audio/webm",
-            "webm" => "video/webm",
-            _ => "text/plain",
-        };
+        let inferred = Part::file_mime(&path, self.kind);
         let mime = self.mime.unwrap_or_else(|| inferred.to_owned());
         let kind = match mime.split_once('/').map(|(k, _)| k) {
             Some("image") => Modality::Image,

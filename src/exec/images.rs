@@ -470,7 +470,8 @@ impl Runtime for Driver<'_, '_> {
         }
     }
 
-    async fn observe(&mut self, budget: u64) -> Result<View> {
+    async fn observe(&mut self, info: agent::TurnInfo) -> Result<View> {
+        let budget = info.available;
         let turn = &self.turn;
         let frame = match turn.request.route {
             Route::Accessibility => {
