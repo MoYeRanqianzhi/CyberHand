@@ -1,7 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! Desktop preview. The tray owns the process lifetime. Only the compiled
-//! renderer and font database are shared across input window lifetimes.
+//! Desktop preview. The tray owns the process lifetime. Hiding the editor
+//! releases its surfaces, attachment previews and microphone stream.
+mod audio;
 mod controls;
 mod glass;
 mod input;
@@ -18,7 +19,7 @@ mod wake;
 use anyhow::{Context, Result};
 use controls::{Command, Controls, Item};
 use glass::Backdrop;
-use input::{Action, Input, Line, Task};
+use input::{Action, Input, Line, Segment, Task};
 use palette::Panel;
 use placement::{Placement, Target, text_origin};
 use render::{Canvas, Frame, Graphics};
@@ -43,6 +44,7 @@ struct Preview {
     window: Arc<Window>,
     canvas: Canvas,
     input: Input,
+    recorder: audio::Recorder,
     compact: bool,
     line: Line,
     frame: Frame,
@@ -68,10 +70,26 @@ struct Preview {
 struct Resources {
     gpu: Graphics,
     fonts: cosmic_text::FontSystem,
+    recorder: audio::Recorder,
 }
 
 impl Preview {
-    fn open(events: &ActiveEventLoop, input: Input, resources: Option<Resources>) -> Result<Self> {
+    fn open(
+        events: &ActiveEventLoop,
+        mut input: Input,
+        mut resources: Option<Resources>,
+    ) -> Result<Self> {
+        // Open the endpoint alongside the first paint. Only a voice wake
+        // arrives here already listening, never a launch or a tray click.
+        let mut recorder = resources
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.recorder))
+            .unwrap_or_default();
+        let audio_error = recorder.set(input.recording()).err();
+        if audio_error.is_some() {
+            input.cancel_voice();
+            recorder.discard();
+        }
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
         let pointer = cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0);
@@ -140,6 +158,7 @@ impl Preview {
             window,
             canvas,
             input,
+            recorder,
             compact,
             line,
             frame,
@@ -162,6 +181,10 @@ impl Preview {
             request: None,
         };
         preview.ime_location();
+        if let Some(error) = audio_error {
+            eprintln!("Cannot start microphone: {error:#}");
+            preview.microphone_notice();
+        }
         preview.window.set_ime_allowed(!preview.input.native());
         preview.draw()?;
         preview.window.set_visible(true);
@@ -192,8 +215,27 @@ impl Preview {
         );
     }
 
+    fn notice(&mut self, zh: &'static str, en: &'static str) {
+        self.panel = Panel::notice(if self.line.chinese { zh } else { en });
+        self.refresh = false;
+        self.window.request_redraw();
+    }
+
+    fn microphone_notice(&mut self) {
+        self.notice(
+            "麦克风不可用，请检查设备和权限",
+            "Check microphone access and device",
+        );
+    }
+
     fn update(&mut self) {
         self.refresh = true;
+        if let Err(error) = self.recorder.set(self.input.recording()) {
+            eprintln!("Cannot start microphone: {error:#}");
+            self.recorder.discard();
+            self.input.cancel_voice();
+            self.microphone_notice();
+        }
         self.files_changed = false;
         self.tooltip.aim(None);
         self.frame.hovered = None;
@@ -249,6 +291,27 @@ impl Preview {
     fn draw(&mut self) -> Result<()> {
         if self.files_changed {
             self.update();
+        }
+        if self.input.recording() != audio::State::Off {
+            let snapshot = self.recorder.snapshot();
+            self.frame.bars = snapshot.bars;
+            self.input.set_voice_seconds(snapshot.seconds);
+            if snapshot.failed {
+                self.input.cancel_voice();
+                self.update();
+                self.microphone_notice();
+            } else if snapshot.full && self.input.recording() == audio::State::Listening {
+                if self.input.native() {
+                    self.input.pause_at_limit();
+                    self.update();
+                    self.limit_notice();
+                } else {
+                    self.input.cancel_voice();
+                    self.finish_dictation();
+                }
+            }
+        } else {
+            self.frame.bars.fill(0.);
         }
         if self.input.native() != self.compact {
             self.fit_mode()?;
@@ -330,22 +393,37 @@ impl Preview {
         }
     }
 
+    fn limit_notice(&mut self) {
+        self.notice(
+            "本段已满 10 分钟，请发送或重录",
+            "10-minute limit. Send or retake",
+        );
+    }
+
+    fn finish_dictation(&mut self) {
+        self.update();
+        self.notice(
+            "预览未连接转写服务，录音已清除",
+            "Transcription offline. Recording discarded",
+        );
+    }
+
     fn activate(&mut self, enter: bool) {
         if self.input.command().is_some() || (self.panel.active() && self.panel.expires.is_none()) {
             self.choose();
             return;
         }
-        match self.input.activate(enter) {
-            Some(Action::Transcribe) => {
-                // Stand in for the microphone and recognition service.
-                // Finish this gesture with one normal edit, never a send.
-                self.input.replace(if self.line.chinese {
-                    "这是一段转写示例"
-                } else {
-                    "Sample dictated text"
-                });
-                self.update();
+        // An early click while the driver is negotiating a format must
+        // not consume the parked attachments or start an empty task.
+        if self.input.native() && self.input.recording() != audio::State::Off {
+            let snapshot = self.recorder.snapshot();
+            if snapshot.failed || !snapshot.ready {
+                self.notice("尚未收到录音，请稍候或重录", "No audio yet. Wait or retake");
+                return;
             }
+        }
+        match self.input.activate(enter) {
+            Some(Action::Transcribe) => self.finish_dictation(),
             Some(_) => self.update(),
             None if self.input.unsupported_audio() => {
                 self.panel = Panel::notice(if self.line.chinese {
@@ -537,7 +615,12 @@ impl Preview {
                         if key.repeat {
                             return Ok(());
                         }
-                        if self.panel.active() {
+                        if self.panel.expires.is_some() && self.input.cancel_voice() {
+                            // An informational toast never takes precedence
+                            // over an explicit request to stop recording.
+                            self.panel = Panel::default();
+                            self.update();
+                        } else if self.panel.active() {
                             if self.panel.source.is_some() {
                                 self.input.set_command("");
                             }
@@ -721,10 +804,16 @@ impl Preview {
                                 }
                             }
                             Target::Segment(action)
-                                if (!self.panel.active() || self.panel.expires.is_some())
-                                    && self.input.segment(action) =>
+                                if !self.panel.active() || self.panel.expires.is_some() =>
                             {
-                                self.update();
+                                if action == Segment::Resume && self.recorder.snapshot().full {
+                                    self.limit_notice();
+                                } else if self.input.segment(action) {
+                                    if action == Segment::Retake {
+                                        self.recorder.discard();
+                                    }
+                                    self.update();
+                                }
                             }
                             Target::Button => self.activate(false),
                             _ => {}
@@ -770,10 +859,24 @@ impl App {
     }
 
     fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if let Some(v) = &self.preview {
+        self.reveal(events, false)
+    }
+
+    fn reveal(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
+        if let Some(v) = &mut self.preview {
+            if shortcut
+                && v.showcase.is_none()
+                && (!v.panel.active() || v.panel.expires.is_some())
+                && v.input.segment(Segment::Begin)
+            {
+                v.update();
+            }
             v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
+            if shortcut {
+                self.parked.segment(Segment::Begin);
+            }
             let v = Preview::open(
                 events,
                 std::mem::take(&mut self.parked),
@@ -872,6 +975,7 @@ impl App {
                     // Keep the editor and undo history, never a GPU surface,
                     // in-flight composition or a stale hover target.
                     v.window.set_visible(false);
+                    v.recorder.discard();
                     v.input.pending.clear();
                     v.input.cancel_voice();
                     v.input.hovering_files = false;
@@ -879,6 +983,7 @@ impl App {
                     self.resources = Some(Resources {
                         gpu: v.canvas.renderer.gpu.clone(),
                         fonts: v.line.into_fonts(),
+                        recorder: v.recorder,
                     });
                 }
                 // Return unused software renderer and decoder arenas to
@@ -890,6 +995,11 @@ impl App {
                 self.sync_tray();
             }
             Hide | Quit if task != Task::Idle || !self.input().empty() => {
+                if let Some(v) = &mut self.preview
+                    && v.input.cancel_voice()
+                {
+                    v.update();
+                }
                 self.panel(
                     events,
                     Panel::choices(
@@ -1086,7 +1196,10 @@ impl ApplicationHandler<Event> for App {
                     .as_ref()
                     .is_some_and(|w| self.sequence.press(w, key, time))
                 {
-                    Some(Command::Show)
+                    self.menu = None;
+                    let result = self.reveal(events, true);
+                    self.check(events, result);
+                    None
                 } else {
                     None
                 }

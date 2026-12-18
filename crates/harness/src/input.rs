@@ -11,13 +11,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
     FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
-use std::{
-    collections::VecDeque,
-    ops::Range,
-    path::PathBuf,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
 // A control byte has a grapheme boundary on both sides, even next to
@@ -108,17 +102,16 @@ pub enum Voice {
     Dictation,
 }
 
-/// A native voice turn can end without leaving the voice interface.
-/// Ready holds no start time, so restoring a window or completing a
-/// request cannot begin a new utterance.
+/// Only the displayed whole seconds live in the editor. The microphone
+/// worker owns the precise sample offset through pause and resume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     Text,
     Dictating,
     Ready,
-    Speaking(Instant),
-    Paused(Duration),
+    Speaking(u64),
+    Paused(u64),
 }
 
 /// Each gesture names its intended transition. A release after the
@@ -358,26 +351,43 @@ impl Input {
 
     pub fn voice_seconds(&self) -> Option<u64> {
         match self.mode {
-            Mode::Speaking(start) => Some(start.elapsed().as_secs()),
-            Mode::Paused(elapsed) => Some(elapsed.as_secs()),
+            Mode::Speaking(seconds) | Mode::Paused(seconds) => Some(seconds),
             _ => None,
         }
     }
 
-    /// Freeze the full duration between taps, including fractional seconds.
-    /// Only a retake resets it. Neither operation edits the parked draft,
-    /// shared attachments or the separate running task.
+    pub fn recording(&self) -> crate::audio::State {
+        match self.mode {
+            Mode::Speaking(_) | Mode::Dictating => crate::audio::State::Listening,
+            Mode::Paused(_) => crate::audio::State::Paused,
+            Mode::Text | Mode::Ready => crate::audio::State::Off,
+        }
+    }
+
+    pub fn set_voice_seconds(&mut self, seconds: u64) {
+        if let Mode::Speaking(value) | Mode::Paused(value) = &mut self.mode {
+            *value = seconds;
+        }
+    }
+
+    // A hardware limit applies even while a file drag temporarily hides
+    // the user controls. Keep the completed audio available for sending.
+    pub fn pause_at_limit(&mut self) {
+        if let Mode::Speaking(seconds) = self.mode {
+            self.mode = Mode::Paused(seconds);
+        }
+    }
+
+    /// Begin is also the global shortcut gesture. A repeated wake cannot
+    /// resume a paused take, discard a recording or enable dictation.
     pub fn segment(&mut self, action: Segment) -> bool {
         if self.hovering_files || self.overflow {
             return false;
         }
-        let now = Instant::now();
         self.mode = match (self.mode, action) {
-            (Mode::Ready, Segment::Begin) | (Mode::Paused(_), Segment::Retake) => {
-                Mode::Speaking(now)
-            }
-            (Mode::Speaking(start), Segment::Pause) => Mode::Paused(now.duration_since(start)),
-            (Mode::Paused(elapsed), Segment::Resume) => Mode::Speaking(now - elapsed),
+            (Mode::Ready, Segment::Begin) | (Mode::Paused(_), Segment::Retake) => Mode::Speaking(0),
+            (Mode::Speaking(seconds), Segment::Pause) => Mode::Paused(seconds),
+            (Mode::Paused(seconds), Segment::Resume) => Mode::Speaking(seconds),
             _ => return false,
         };
         true
@@ -408,7 +418,7 @@ impl Input {
         }
         self.mode = match self.voice {
             Voice::Unavailable => return false,
-            Voice::Native => Mode::Speaking(Instant::now()),
+            Voice::Native => Mode::Speaking(0),
             Voice::Dictation => Mode::Dictating,
         };
         true
@@ -1536,7 +1546,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_tap_starts_the_next_spoken_turn() {
+    fn only_an_explicit_begin_gesture_starts_the_next_spoken_turn() {
         let mut input = Input::default();
         input.set_voice(Voice::Native);
         assert!(!input.segment(Segment::Begin));
@@ -1567,21 +1577,49 @@ mod tests {
     }
 
     #[test]
+    fn voice_wake_never_starts_text_dictation_or_overwrites_a_take() {
+        use crate::audio::State;
+        for capability in [Voice::Unavailable, Voice::Dictation, Voice::Native] {
+            let mut input = Input::default();
+            input.set_voice(capability);
+            assert!(!input.segment(Segment::Begin));
+            assert_eq!(input.recording(), State::Off);
+        }
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.replace("draft");
+        assert!(input.toggle_voice());
+        assert!(input.cancel_voice());
+        input.set_voice(Voice::Native);
+        assert!(input.segment(Segment::Begin));
+        assert_eq!(input.recording(), State::Listening);
+        input.set_voice_seconds(600);
+        assert!(!input.segment(Segment::Begin));
+        input.hovering_files = true;
+        input.pause_at_limit();
+        input.hovering_files = false;
+        assert!(!input.segment(Segment::Begin));
+        assert_eq!(input.recording(), State::Paused);
+        assert_eq!(input.voice_seconds(), Some(600));
+        assert!(input.cancel_voice());
+        assert_eq!(input.recording(), State::Off);
+        assert_eq!(input.text, "draft");
+    }
+
+    #[test]
     fn pausing_preserves_duration_and_retake_only_resets_the_audio() {
         let mut input = Input::default();
         input.set_voice(Voice::Native);
         input.replace("parked draft");
         input.step(false, true);
         assert!(input.toggle_voice());
-        let start = Instant::now() - Duration::from_millis(5780);
-        input.mode = Mode::Speaking(start);
+        input.set_voice_seconds(5);
         assert!(!input.segment(Segment::Retake));
         assert!(input.segment(Segment::Pause));
         let Mode::Paused(duration) = input.mode else {
             unreachable!()
         };
-        assert!(duration >= Duration::from_millis(5780));
-        assert_eq!(input.voice_seconds(), Some(duration.as_secs()));
+        assert_eq!(input.voice_seconds(), Some(5));
         assert!(input.attach("recording.mp3".into()));
         assert!(!input.segment(Segment::Begin));
         input.hovering_files = true;
@@ -1594,10 +1632,9 @@ mod tests {
         assert_eq!(input.mode, Mode::Paused(duration));
         assert!(input.segment(Segment::Resume));
         assert!(input.segment(Segment::Pause));
-        assert!(matches!(input.mode, Mode::Paused(elapsed) if elapsed >= duration));
-        let restart = Instant::now();
+        assert_eq!(input.mode, Mode::Paused(duration));
         assert!(input.segment(Segment::Retake));
-        assert!(matches!(input.mode, Mode::Speaking(t) if t >= restart));
+        assert_eq!(input.mode, Mode::Speaking(0));
         assert_eq!(input.files.len(), 1);
         assert_eq!(&input.text[input.range()], "t");
         assert!(input.segment(Segment::Pause));
@@ -1672,7 +1709,7 @@ mod tests {
     fn paused_english_labels_fit_their_tap_targets_with_a_long_timer() {
         let mut input = Input::default();
         input.set_voice(Voice::Native);
-        input.mode = Mode::Paused(Duration::from_secs(123 * 60 + 45));
+        input.mode = Mode::Paused(123 * 60 + 45);
         let mut line = Line::new(360, 1.);
         line.chinese = false;
         for scale in [1., 1.25, 1.5, 2.] {

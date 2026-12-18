@@ -932,6 +932,7 @@ dependencies = [
  "http",
  "image",
  "libc",
+ "libloading",
  "png 0.17.16",
  "pollster",
  "rustix 1.1.6",
@@ -947,6 +948,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

@@ -316,6 +316,7 @@ pub struct Frame {
     pub voice: VoiceUi,
     pub voice_seconds: Option<u64>,
     pub wave: [f32; 2],
+    pub bars: [f32; crate::audio::BARS],
     pub text_width: f32,
     pub rise: f32,
     pub chips: Vec<Chip>,
@@ -343,8 +344,10 @@ pub struct Renderer {
     photos: Texture,
 }
 
-// Ten aligned rows precede the per-attachment array in the shader.
-const FRAME_FLOATS: usize = 40;
+// Ten aligned rows followed by eight vec4s of microphone levels precede
+// the per-attachment array in the shader.
+const PARAMS: usize = 40;
+const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 
 impl Graphics {
     async fn get(
@@ -699,7 +702,8 @@ impl Renderer {
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
-        let data: [f32; FRAME_FLOATS] = [
+        let mut data = [0.; FRAME_FLOATS];
+        data[..PARAMS].copy_from_slice(&[
             target.width() as f32,
             height as f32,
             f.scale,
@@ -744,7 +748,8 @@ impl Renderer {
             f.gesture[1],
             f.gesture[2],
             f.gesture[3],
-        ];
+        ]);
+        data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
             .queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
