@@ -1227,6 +1227,88 @@ fn xvfb_stop() -> Result<()> {
     xvfb_escape(2)
 }
 
+fn desktop_agent(home: &Path, server: &TcpListener) -> Result<Command> {
+    fs::write(
+        home.join("config.json"),
+        r#"{"agent":{"model":"lab/lead","shell":false},
+        "cursor":{"enabled":false},"exec":{"model":"lab/fast","vision":"on-demand"}}"#,
+    )?;
+    fs::write(
+        home.join("models.json"),
+        json!({"providers":{"lab":{
+        "base_url":format!("http://{}/v1",server.local_addr()?),
+        "models":[{"id":"lead","web_search":true},{"id":"fast","input":["text","image"]}]}}})
+        .to_string(),
+    )?;
+    let exe = env::var_os("CYBERHAND_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
+    let mut cmd = Command::new(exe);
+    cmd.env_remove("CYBERHAND_SESSION")
+        .env("CYBERHAND_HOME", home)
+        .env("PATH", "")
+        .current_dir(home)
+        .args(["agent", "desktop test"])
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+/// Lose the next worker reply after a real batch was delivered. The lead
+/// must see the count even though the worker never completed its handoff.
+#[tokio::test]
+#[ignore = "runs the CLI without images or physical input on an idle desktop"]
+async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cmd = desktop_agent(home.path(), &server)?;
+    let peer = async {
+        let (mut parent, lead) = request(&server).await?;
+        ensure!(lead["model"] == "lead");
+        let delegate = ("d", "computer_exec", json!({"task":"wait twice"}));
+        respond(&mut parent, model_turn("chat", "", Some(delegate), 10)).await?;
+        let (mut worker, task) = request(&server).await?;
+        ensure!(task["model"] == "fast");
+        let batch = json!({"actions":[{"type":"wait","ms":1},{"type":"wait","ms":1}]});
+        let call = ("w", "computer", batch);
+        respond(&mut worker, model_turn("chat", "", Some(call), 10)).await?;
+        let (pending, confirmation) = request(&server).await?;
+        ensure!(confirmation["model"] == "fast");
+        drop(pending);
+        let (mut parent, next) = request(&server).await?;
+        ensure!(next["model"] == "lead", "worker was retried");
+        let last = next["messages"].as_array().unwrap().last().unwrap();
+        let receipt: Value = serde_json::from_str(last["content"].as_str().unwrap())?;
+        ensure!(
+            receipt["status"] == "error"
+                && receipt["executed"] == 2
+                && receipt["error"].is_string(),
+            "missing delivery information: {receipt}"
+        );
+        let finish = (
+            "f",
+            "handoff",
+            json!({"completed":false,"text":"Verify before retrying."}),
+        );
+        respond(&mut parent, model_turn("chat", "", Some(finish), 10)).await
+    };
+    let (out, ()) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
+    })
+    .await??;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(out.status.success() && result["status"] == "handoff");
+    let id = result["session"].as_str().unwrap();
+    let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+    let receipt = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["role"] == "tools")
+        .context("missing tool receipt")?;
+    let saved: Value = serde_json::from_str(receipt["text"].as_str().unwrap())?;
+    ensure!(saved[0]["executed"] == 2 && saved[0]["ok"] == false);
+    Ok(())
+}
+
 /// An unanswered inference must be cancelled even when the last desktop
 /// tool has released its lease. A worker may also be operating the desktop
 /// while its parent is waiting on a completely different inference.
@@ -1239,27 +1321,7 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
     for mode in ["delegate", "child", "between"] {
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
-        fs::write(
-            home.path().join("config.json"),
-            r#"{"agent":{"model":"lab/lead","shell":false},
-            "cursor":{"enabled":false},"exec":{"model":"lab/fast","vision":"on-demand"}}"#,
-        )?;
-        fs::write(
-            home.path().join("models.json"),
-            json!({"providers":{"lab":{
-            "base_url":format!("http://{}/v1",server.local_addr()?),
-            "models":[{"id":"lead","web_search":true},{"id":"fast","input":["text","image"]}]}}})
-            .to_string(),
-        )?;
-        let exe = env::var_os("CYBERHAND_TEST_BINARY")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
-        let mut cmd = Command::new(exe);
-        cmd.env_remove("CYBERHAND_SESSION")
-            .env("CYBERHAND_HOME", home.path())
-            .env("PATH", "")
-            .current_dir(home.path())
-            .args(["agent", "stop test"])
-            .kill_on_drop(true);
+        let mut cmd = desktop_agent(home.path(), &server)?;
         let peer = async {
             let (mut parent, lead) = request(&server).await?;
             ensure!(lead["model"] == "lead");

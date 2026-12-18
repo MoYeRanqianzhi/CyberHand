@@ -3,7 +3,7 @@
 //! of the execution model's context and out of the desktop resume index.
 use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use cyberhand_computer_use::{Action, Computer, Options, Request, desktop::Region};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -168,12 +168,23 @@ impl Host {
             env.stopped.send_replace(true);
             bail!("user_stop");
         }
-        let jpeg = result.with_context(|| {
-            format!(
-                "Desktop action failed after {} confirmed operations. Inspect before retrying.",
-                info["executed"]
-            )
-        })?;
+        let jpeg = match result {
+            Ok(image) => image,
+            Err(_) => {
+                // Delivery can precede a failed observation or model reply.
+                // Keep the known count without forwarding private diagnostics
+                // or interpreting a missing receipt as zero delivered actions.
+                let mut failure = json!({
+                    "status":"error",
+                    "error":"Desktop operation failed. Effects may already be visible. Inspect the target before retrying.",
+                });
+                let field = if delegate { "actions" } else { "executed" };
+                if let Some(count) = info[field].as_u64() {
+                    failure["executed"] = json!(count);
+                }
+                return Ok(Output::data(failure));
+            }
+        };
         Ok(Output {
             data: info,
             image: jpeg.map(|v| ("image/jpeg".into(), v)),

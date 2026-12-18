@@ -505,12 +505,20 @@ impl Runtime for Host {
             }
             // File contents, page bodies, keystrokes and model arguments stay
             // out of durable logs. Persist the call identity and outcome only.
-            receipts.push(json!({
+            let mut receipt = json!({
                 "tool": call.name,
                 "id": call.id,
                 "ok": output.get("error").is_none(),
                 "status": output.get("status"),
-            }));
+            });
+            // A later handoff or compaction must not erase the distinction
+            // between a failed delivery and a failed follow-up observation.
+            if matches!(call.name.as_str(), "computer_use" | "computer_exec")
+                && let Some(count) = output.get("executed").or_else(|| output.get("actions"))
+            {
+                receipt["executed"] = count.clone();
+            }
+            receipts.push(receipt);
             let mut raw = output.to_string();
             if raw.len() > 65536 {
                 raw.truncate(raw.floor_char_boundary(65536));
