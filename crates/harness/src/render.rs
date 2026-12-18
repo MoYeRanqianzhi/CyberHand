@@ -200,6 +200,9 @@ pub struct Frame {
     pub hover: f32,
     pub filled: bool,
     pub voice: f32,
+    pub badge_width: f32,
+    pub file_hover: f32,
+    pub ripple: f32,
     pub composition: [f32; 2],
     pub action: Action,
     pub live: bool,
@@ -253,7 +256,7 @@ impl Renderer {
         });
         let uniforms = device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),
-            size: size_of::<[f32; 24]>() as u64,
+            size: size_of::<[f32; 28]>() as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
@@ -385,7 +388,7 @@ impl Renderer {
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
-        let data: [f32; 24] = [
+        let data: [f32; 28] = [
             target.width() as f32,
             height as f32,
             f.scale,
@@ -408,6 +411,10 @@ impl Renderer {
             CORNER,
             CONTROL_INSET,
             BUTTON_RADIUS,
+            f.badge_width,
+            f.file_hover,
+            f.ripple,
+            crate::placement::REMOVE_INSET,
             0.,
             0.,
         ];
