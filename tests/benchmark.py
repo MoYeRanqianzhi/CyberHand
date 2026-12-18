@@ -266,6 +266,8 @@ def benchmark_input(binary, samples):
         "repeated": "中文" * 64,
         "distinct": "".join(chr(0x4e00 + i) for i in range(80)),
         "sentence": "测试自动化桌面输入，检查按键顺序和中文恢复。切换窗口时必须停止，不得把文字发给新的目标。" * 2,
+        # Repeated words separated by native keys span several lookaheads.
+        "mixed": "你好，CyberHand 123！ 现在进行测试，xyz。" * 8,
     }
     cases = {name: ("text", text) for name, text in texts.items()}
     for steps in (10, 100):

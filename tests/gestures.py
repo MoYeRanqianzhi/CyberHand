@@ -231,6 +231,7 @@ def exercise(binary, env):
         for submit, sample in [(lambda *a: launch("--once", *a), "AbCd\r\nEfG"),
                                (send, "cyberHAND 42!\n" * 256),
                                (send, "中文" * 135 + "x中文"), (send, "Hi.测试中文.1"),
+                               (send, "中文 A12\r\n" * 34 + "第三行" + "a" * 64 + "中"),
                                (send, distinct + "012" + distinct[::-1]), (send, "café ÉéÄ")]:
             field.delete("1.0", "end")
             run(submit, "text", sample)

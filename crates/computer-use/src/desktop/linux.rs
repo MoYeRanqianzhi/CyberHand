@@ -61,6 +61,13 @@ struct Layout {
     columns: u8,
 }
 
+// A batch contains just the spare rows to install and the strokes up
+// through their last use. Native keys can occur between borrowed ones.
+struct TextBatch {
+    rows: Vec<(u8, u32)>,
+    strokes: Vec<(u8, bool)>,
+}
+
 // XTEST routes a key at dispatch time. Keep a focus check and one stroke,
 // or a keymap check and its writes, atomic with respect to other X
 // clients. Never hold the server while suspended or waiting for a user or
@@ -1567,44 +1574,21 @@ impl Native {
                 continue;
             }
 
-            // Allow clients to process one mapping update for a bounded
-            // run of text instead of sleeping twice for every Unicode scalar.
-            // Never borrow the clipboard or overwrite an assigned key.
-            // Each batch needs time on both sides of the strokes for
-            // applications to observe the shared map. Bound the borrowed
-            // rows even on a sparse keyboard, independent of text length.
-            let mut free = layout.spare.iter().rev().take(16);
-            let mut planned = Vec::new();
-            for sym in symbols.clone().take(64) {
-                if layout.key(sym).is_some() || planned.iter().any(|&(_, s)| s == sym) {
-                    continue;
-                }
-                let Some(&code) = free.next() else { break };
-                planned.push((code, sym));
-            }
-            ensure!(!planned.is_empty(), "no empty X11 keycode for text");
+            // Resolve strokes before taking the server grab. A single
+            // mapping update covers this mixed run, but the target and
+            // physical input state must still be checked per character.
+            let batch = layout.text_batch(symbols.clone())?;
             let mut temporary = TemporaryKeys {
                 native: self,
-                rows: Vec::with_capacity(planned.len()),
+                rows: Vec::with_capacity(batch.rows.len()),
             };
             let grab = step(true).await?;
             self.before_input()?;
-            temporary.change(&planned, layout.columns, grab)?;
+            temporary.change(&batch.rows, layout.columns, grab)?;
+            // Other clients need time to observe the new map before the
+            // first press and to consume the final press before restore.
             sleep(Duration::from_millis(10)).await;
-            // A repeated run can continue using its existing rows without
-            // another global remap. Beyond the initial lookahead, give the
-            // rows back at the first ordinary key or after 256 characters.
-            for i in 0..256 {
-                let Some(&sym) = symbols.peek() else { break };
-                let (code, shift) = if let Some(code) = temporary.code(sym) {
-                    (code, false)
-                } else if i < 64
-                    && let Some(key) = layout.key(sym)
-                {
-                    key
-                } else {
-                    break;
-                };
+            for (code, shift) in batch.strokes {
                 self.stroke(&layout, code, shift, step(false).await?)?;
                 symbols.next();
                 tokio::task::yield_now().await;
@@ -1676,6 +1660,41 @@ impl Layout {
             })
     }
 
+    fn text_batch(&self, symbols: impl Iterator<Item = u32>) -> Result<TextBatch> {
+        // Reserve only empty rows needed in the first 64 characters.
+        // Continue using them across ordinary keys, e.g. digits between
+        // repeated words. Don't hold global mappings for an ordinary
+        // suffix or a long gap, even when the same word occurs later.
+        const WINDOW: usize = 64;
+        let mut free = self.spare.iter().rev().take(16);
+        let mut rows = Vec::new();
+        let mut strokes = Vec::new();
+        let mut end = 0;
+        for (i, sym) in symbols.take(256).enumerate() {
+            if i - end >= WINDOW {
+                break;
+            }
+            let code = if let Some(&(code, _)) = rows.iter().find(|&&(_, s)| s == sym) {
+                code
+            } else if let Some(key) = self.key(sym) {
+                strokes.push(key);
+                continue;
+            } else {
+                if i >= WINDOW {
+                    break;
+                }
+                let Some(&code) = free.next() else { break };
+                rows.push((code, sym));
+                code
+            };
+            strokes.push((code, false));
+            end = strokes.len();
+        }
+        ensure!(!rows.is_empty(), "no empty X11 keycode for text");
+        strokes.truncate(end);
+        Ok(TextBatch { rows, strokes })
+    }
+
     fn resolve(&self, s: &str) -> Result<u8> {
         let sym = match s {
             "ctrl" | "control" => 0xffe3,
@@ -1715,12 +1734,6 @@ struct TemporaryKeys<'a> {
     rows: Vec<(u8, u32)>,
 }
 impl TemporaryKeys<'_> {
-    fn code(&self, sym: u32) -> Option<u8> {
-        self.rows
-            .iter()
-            .find(|(_, s)| *s == sym)
-            .map(|(code, _)| *code)
-    }
     fn change(&mut self, rows: &[(u8, u32)], columns: u8, grab: TextGrab<'_>) -> Result<()> {
         // Request only the individual rows we own, never the intervening
         // symbols. A single barrier covers the whole batch. Record every
@@ -1837,6 +1850,41 @@ mod tests {
         assert_eq!(layout.resolve("a")?, 8);
         assert_eq!(layout.key(0), None);
         assert_eq!(layout.key(0x01004e2d), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_strokes_reuse_only_nearby_spare_keys() -> Result<()> {
+        let mut layout = Layout {
+            group: 0,
+            keys: Box::new([[0; 256]; 2]),
+            spare: (200..=220).collect(),
+            columns: 2,
+        };
+        layout.insert(8, &[97, 65]);
+        let symbol = keysym('中');
+        let run = "中aA".repeat(80);
+        let batch = layout.text_batch(run.chars().map(keysym))?;
+        assert_eq!(batch.rows, [(220, symbol)]);
+        assert_eq!(batch.strokes.len(), 238);
+        assert_eq!(
+            batch.strokes[..4],
+            [(220, false), (8, false), (8, true), (220, false)]
+        );
+
+        // Stop before the first new symbol beyond the lookahead, an
+        // intervening all-native run, or the hard limit for borrowed rows.
+        let batch = layout.text_batch(format!("{run}文").chars().map(keysym))?;
+        assert_eq!(batch.rows, [(220, symbol)]);
+        assert_eq!(batch.strokes.len(), 238);
+        let gap = format!("中{}中", "a".repeat(64));
+        assert_eq!(layout.text_batch(gap.chars().map(keysym))?.strokes.len(), 1);
+        let batch = layout.text_batch(std::iter::repeat(symbol))?;
+        assert_eq!(batch.strokes.len(), 256);
+        let batch = layout.text_batch(symbol..)?;
+        assert_eq!((batch.rows.len(), batch.strokes.len()), (16, 16));
+        layout.spare.clear();
+        assert!(layout.text_batch([symbol].into_iter()).is_err());
         Ok(())
     }
 
