@@ -16,6 +16,15 @@ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "crates/computer-use/msv
 
 把两处 `crates/computer-use` 改为相对于宿主工作区根目录的源码路径。切换工具链后，已有的 CMake 缓存可能仍沿用原来的参数。可用 `cargo build --release --target-dir target/msvc-release` 在新目录中构建，检查 libjpeg-turbo 的 `CMakeCache.txt` 中 `CMAKE_C_FLAGS_RELEASE` 是否包含 `/O2`。
 
+保留 Windows x64 的 MSVC 目标并改用 Clang 编译原生代码时，可在装有 Ninja 和 `clang-cl` 的 x64 开发者 PowerShell 中从仓库根目录构建 CLI。CMake 首次配置 JPEG 时会读取 `CC`。只设置带目标后缀的变量，仍可能选中 `cl.exe`。请在新的构建目录中核对 `CMAKE_C_COMPILER` 指向 `clang-cl.exe`。
+
+```powershell
+$env:CC = $env:CC_x86_64_pc_windows_msvc = "clang-cl"
+$env:CXX = $env:CXX_x86_64_pc_windows_msvc = "clang-cl"
+$env:CMAKE_GENERATOR_x86_64_pc_windows_msvc = "Ninja"
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --target-dir target/clang-release --bin cyberhand
+```
+
 在 Windows x64 上也可以用 MinGW-w64 GCC 编译核心库的原生 JPEG 代码。Rust 部分仍由 `rustc` 编译。安装 `stable-x86_64-pc-windows-gnu` 工具链，将 GCC、CMake、Ninja 和 NASM 加入 `PATH` 后，可在仓库根目录用 PowerShell 测试核心库。
 
 ```powershell
