@@ -271,7 +271,7 @@ fn inkEdge(label: vec2f, size: vec2f) -> vec2f {
 // A cool edge behind the pearly strokes keeps small type visible even
 // when the live desktop underneath the lens is white. Sample the same
 // rasterized mask as the editor, only within the bounds of the label.
-fn speechLabel(base: vec4f, y: f32, label: vec2f, size: vec2f) -> vec4f {
+fn glassLabel(base: vec4f, y: f32, label: vec2f, size: vec2f) -> vec4f {
     if any(label < vec2f(0.)) || any(label >= size) { return base; }
     let edge = inkEdge(label, size);
     let coverage = textureLoad(ink, vec2i(label), 0).r;
@@ -456,6 +456,37 @@ fn glassCursor(q: vec2f, base: vec4f) -> vec4f {
     return coat(layer, pearl, .99 * inside(length(v) - .96));
 }
 
+// The footer button keeps its silhouette when the answer is incomplete.
+// The same ink mask supplies the localized label on both compositors.
+const submitCenter = vec2f(386., 386.);
+fn submitButton(p: vec2f, frag: vec2f, base: vec4f) -> vec4f {
+    let d = box(p, vec2f(50., 17.), 17.);
+    let enabled = u.action == 1.;
+    let lit = enabled && u.exhibit.y == 6.;
+    let shadow = vec3f(.055, .11, .34);
+    let pearl = vec3f(.96, .99, 1.);
+    let under = coat(base, shadow, .22 * bell((d - .9) / 2.));
+    if d > 1. { return under; }
+    let hue = smoothstep(-41., 44., p.x - .6 * p.y);
+    let tint = mix(vec3f(.06, .45, .91), vec3f(.48, .31, .94), hue);
+    let edge = mix(vec3f(.33, .94, 1.), vec3f(.87, .71, 1.), hue);
+    var lens = coat(under, tint, select(.51, .72, lit));
+    let sheen = bell((p.y + 9. + .08 * p.x - .002 * p.x * p.x) / 3.2);
+    lens = coat(lens, pearl, .17 * sheen);
+    lens = coat(lens, edge, .49 * bell((d + 2.1) / 1.9));
+    lens = coat(lens, pearl, (.77 - .013 * p.y) * bell((d + .63) / .72));
+    let arrow = p - vec2f(24., 0.);
+    let bend = vec2f(6., 2.);
+    let shaft = min(segment(arrow, vec2f(6., -5.), bend),
+                    segment(arrow, bend, vec2f(-6., 2.)));
+    let head = segment(vec2f(arrow.x, abs(arrow.y - 2.)), vec2f(-6., 0.), vec2f(-2., 4.));
+    let mark = min(shaft, head) - .94;
+    lens = coat(lens, shadow, .67 * bell((mark - .25) / 1.22));
+    lens = coat(lens, pearl, inside(mark));
+    lens = glassLabel(lens, p.y, frag, u.pixels);
+    return mix(under, lens, inside(d) * select(.45, 1., enabled));
+}
+
 // The result image uses a 416 × 156 viewport. The swatches change the
 // preview locally, preserving the original texture and its aspect ratio.
 fn showcase(q: vec2f, base: vec4f) -> vec4f {
@@ -487,7 +518,7 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
     if abs(local.y) < 21. {
         let d = box(local, vec2f(208., 18.), 12.);
         let selected = u.hover == row + 1.;
-        let lit = u.exhibit.y == row + 1. || (row == 2. && u.exhibit.y == 6.);
+        let lit = u.exhibit.y == row + 1.;
         let mixX = clamp(.5 + local.x / 416., 0., 1.);
         let accent = mix(vec3f(.20, .79, 1.), vec3f(.72, .59, 1.), mixX);
         let pearl = vec3f(.97, .99, 1.);
@@ -507,30 +538,14 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
             layer = coat(layer, shadow, .45 * bell((disc - .8) / 1.45));
             layer = coat(layer, select(warm, cool, row == 1.), inside(disc));
             layer = coat(layer, pearl, .81 * bell(disc / .72) + .16 * inside(disc + 3.));
-            if selected {
-                let a = segment(end, vec2f(-5., .1), vec2f(-1.3, 3.7));
-                let b = segment(end, vec2f(-1.3, 3.7), vec2f(5.4, -3.7));
-                let check = min(a, b) - 1.14;
-                layer = coat(layer, shadow, .72 * bell(check / 1.36));
-                layer = coat(layer, pearl, inside(check));
-            }
         } else {
-            // The pencil and submit arrow sit outside the editable strip.
+            // Reserve the same margins for the pencil and the checkmark
+            // as for the two swatches, even when the text scrolls.
             let pen = vec2f(spot.x - spot.y, spot.x + spot.y) * .7071;
             let tip = max(abs(pen.y) - (pen.x + 8.) * .66, -pen.x - 8.);
             let pencil = max(box(pen, vec2f(7.8, 2.), .7), max(tip, .63 - abs(pen.x - 4.1)));
             layer = coat(layer, shadow, .53 * bell(pencil / 1.25));
             layer = coat(layer, mix(pearl, accent, .29), inside(pencil));
-            if u.action == 1. {
-                let radius = length(end) - 11.5;
-                layer = coat(layer, shadow, .38 * bell(radius / 1.6));
-                layer = coat(layer, mix(accent, vec3f(.15, .35, .9), .52),
-                             select(.64, .91, u.exhibit.y == 6.) * inside(radius));
-                layer = coat(layer, pearl, .74 * bell((radius + .53) / .74));
-                let stem = segment(end, vec2f(0., -4.6), vec2f(0., 4.8));
-                let head = segment(vec2f(abs(end.x), end.y), vec2f(0., -4.6), vec2f(4.3, -.3));
-                layer = coat(layer, pearl, inside(min(stem, head) - .95));
-            }
             if selected && abs(local.y) < 10. {
                 let x = q.x * u.scale;
                 if x >= min(u.anchor, u.caret) && x < max(u.anchor, u.caret) {
@@ -544,6 +559,13 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
                 layer = coat(layer, vec3f(.71, .96, 1.), u.blink * inside(cursor / u.scale));
             }
         }
+        if selected && u.action == 1. {
+            let a = segment(end, vec2f(-5., .1), vec2f(-1.3, 3.7));
+            let b = segment(end, vec2f(-1.3, 3.7), vec2f(5.4, -3.7));
+            let check = min(a, b) - 1.14;
+            layer = coat(layer, shadow, .72 * bell(check / 1.36));
+            layer = coat(layer, pearl, inside(check));
+        }
     }
     return glassCursor(q, layer);
 }
@@ -554,9 +576,14 @@ fn details(frag: vec2f) -> vec4f {
     let extent = u.pixels / u.scale;
     let q = frag / u.scale;
     let p = q - extent * .5;
+    // The button paints its own pearly lettering. Suppress the second
+    // copy in the desktop contrast mask as well as in sampled glass.
+    let buttonPoint = q - submitCenter - vec2f(0., select(0., extent.y, frag.y >= u.pixels.y));
+    let submit = u.exhibit.x > 0. && all(abs(buttonPoint) < vec2f(56., 23.));
     // Popup text occupies a second full-height mask on live desktops.
     // The contrast brush follows changes underneath without a readback.
     if frag.y >= u.pixels.y {
+        if submit { return vec4f(0.); }
         let xy = vec2i(frag - vec2f(0., u.pixels.y));
         return vec4f(textureLoad(ink,xy,0).r);
     }
@@ -577,6 +604,7 @@ fn details(frag: vec2f) -> vec4f {
     layer=coat(layer,bright,(.61+.3*abs(tilt))*bell((d+.65)/.72));
     layer=mix(vec4f(.035,.06,.15,1.)*shade,layer,inside(d));
     if u.exhibit.x > 0. {
+        if submit { return submitButton(buttonPoint, frag, layer); }
         layer = showcase(q, layer);
     } else if u.info.y > 0. {
         let dims = vec2f(textureDimensions(photos));
@@ -705,7 +733,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
             body = coat(body, vec3f(.86,.97,1.), .86 * inside(d));
         }
         if abs(y) < 12. {
-            body = speechLabel(body, y, label, maskSize);
+            body = glassLabel(body, y, label, maskSize);
         }
     } else if label.x >= u.wave.x * u.scale && label.x < u.wave.y * u.scale {
         let waveX = label.x / u.scale - (u.wave.x + u.wave.y) * .5;
