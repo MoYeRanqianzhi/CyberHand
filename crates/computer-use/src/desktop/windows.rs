@@ -310,17 +310,25 @@ impl ScreenCapture {
         // Duplication tracks the whole output even for a partial copy.
         // Keep small and medium crops on the region-sized GDI path.
         if area >= 2_000_000 && area >= output - output / 4 {
-            self.acceleration.start(&self.display, self.region);
+            self.acceleration.start(&self.display, self.region.size);
         }
     }
 
     /// The next capture reuses this storage. Refuse a display resize so a
     /// previously negotiated coordinate space never refers to another image.
     pub fn frame(&mut self) -> Result<&[u8]> {
+        self.frame_at(self.region.at)
+    }
+
+    // Keep the allocation fixed, but select the requested source rectangle
+    // for both native paths. A pan must never carry over the previous pixels.
+    pub(super) fn frame_at(&mut self, at: Point) -> Result<&[u8]> {
+        let region = Region { at, ..self.region };
+        self.display.check_region(region)?;
         let _physical = PhysicalPixels::enter()?;
         let [w, h] = self.size();
         verify_display(&self.display)?;
-        if let Some(pixels) = self.acceleration.read() {
+        if let Some(pixels) = self.acceleration.read(at) {
             verify_display(&self.display)?;
             // Release the bootstrap DIB as soon as the mapped texture
             // supplies the frame. Recreate it only for an actual GDI read.
@@ -331,7 +339,7 @@ impl ScreenCapture {
             Some(bitmap) => bitmap,
             slot @ None => slot.insert(Bitmap::new([w, h])?),
         };
-        let pixels = bitmap.capture(self.region)?;
+        let pixels = bitmap.capture(region)?;
         verify_display(&self.display)?;
         Ok(pixels)
     }

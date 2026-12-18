@@ -58,14 +58,18 @@ def marker(width, height):
         assert paint and desktop
         time.sleep(.2)
 
-        def fill(white):
+        def fill(white, split=False):
             idle()
             color = 0xFFFFFF if white else 0
             assert user.FillRect(paint, c.byref(w.RECT(0, 0, 96, 96)), ptr(brush(0 if white else 4)))
+            if split:
+                assert user.FillRect(paint, c.byref(w.RECT(0, 0, 48, 96)), ptr(brush(4 if white else 0)))
             assert gdi.GdiFlush()
             for _ in range(12):
                 assert c.windll.dwmapi.DwmFlush() == 0
-                if gdi.GetPixel(desktop, cx, cy) == color:
+                if gdi.GetPixel(desktop, cx, cy) == color and (
+                        not split or (gdi.GetPixel(desktop, cx - 24, cy) == 0xFFFFFF - color
+                                      and gdi.GetPixel(desktop, cx + 24, cy) == color)):
                     return
             raise AssertionError("marker obscured or not presented")
 
@@ -122,7 +126,7 @@ def exercise(binary):
             sid = send("--no-cursor", "wait", "0")["session"]
             log(outputs=len(outputs), initial=sample(parent))
 
-            def shot(output, crop=None, white=None):
+            def shot(output, crop=None, white=None, probes=()):
                 args = ["--region", *map(str, crop)] if crop else []
                 reply = send("--session", sid, "--no-cursor", "--display", output["id"],
                              "screenshot", *args)
@@ -135,13 +139,23 @@ def exercise(binary):
                 with Image.open(reply["path"]) as image:
                     assert image.size == (width, height)
                     if white is not None:
-                        u, v = cx - x, cy - y
-                        tile = image.crop((u - 28, v - 28, u + 28, v + 28))
-                        assert all(lo >= 247 if white else hi <= 8 for lo, hi in tile.getextrema()), (
-                            "stale or shifted frame", burst, frame, crop, white)
+                        probes = [(cx, cy, 28, white)]
+                    for px, py, radius, light in probes:
+                        u, v = px - x, py - y
+                        assert radius <= u <= width - radius and radius <= v <= height - radius
+                        tile = image.crop((u - radius, v - radius, u + radius, v + radius))
+                        assert all(lo >= 247 if light else hi <= 8 for lo, hi in tile.getextrema()), (
+                            "stale or shifted frame", crop, px, py, light)
 
             # A small cold request should not pay for a second process.
             shot(primary, (1, 3, 31, 17))
+            # Keep the scene fixed while alternating origins. Repainting a
+            # uniform marker could let a worker reading the old crop pass.
+            with marker(w0, h0) as (fill, cx, cy, _):
+                fill(True, split=True)
+                probes = [(cx - 24, cy, 12, False), (cx + 24, cy, 12, True)]
+                for probe in probes * 4:
+                    shot(primary, (probe[0] - 16, cy - 16, 32, 32), probes=[probe])
             assert not parent.children()
             snapshots = []
             for burst in range(3):
@@ -163,9 +177,10 @@ def exercise(binary):
                     capture = sample(worker)
                     log(burst=burst, frames=24, crop=crop, covers_pointer=covers, service=active, worker=capture,
                         sampled_group_max_mib=round(peak / 2**20, 2))
-                    for at, light in [((9, 19), True), ((41, 23), False)]:
-                        fill(light)
-                        shot(primary, (*at, *odd), light)
+                    fill(True, split=True)
+                    probes = [(cx - 24, cy, 12, False), (cx + 24, cy, 12, True)]
+                    for at in [(9, 19), (41, 23)] * 2:
+                        shot(primary, (*at, *odd), probes=probes)
                     assert parent.children() == [worker]
                 for other in outputs:
                     if other != primary:

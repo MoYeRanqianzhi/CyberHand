@@ -124,7 +124,7 @@ pub fn capture_helper() -> Result<()> {
         "expected capture pipes"
     );
     let mut line = Vec::new();
-    let mut current = None;
+    let mut current: Option<(Display, ScreenCapture)> = None;
     let mut encoder = JpegEncoder::new()?;
     loop {
         line.clear();
@@ -138,20 +138,21 @@ pub fn capture_helper() -> Result<()> {
         }
         ensure!(line.last() == Some(&b'\n'), "invalid capture request");
         let (display, region): (Display, Region) = serde_json::from_slice(&line)?;
-        // Opening validates the actual output and the complete crop before
-        // allocating. Every later frame independently rechecks the binding.
-        if !matches!(&current, Some((d, r, _)) if d == &display && r == &region) {
-            let screen = ScreenCapture::for_region(&display, region);
-            match screen {
-                Ok(screen) => current = Some((display, region, screen)),
-                Err(e) => return report(&mut output, e),
+        // Moving a crop can reuse the staging texture and DIB. The native
+        // read checks the new origin against the original output every time.
+        let screen = match &mut current {
+            Some((d, screen)) if *d == display && screen.size() == region.size => {
+                // Only a second read proves this is a burst. An isolated
+                // screenshot should never pay the driver initialization cost.
+                screen.prepare_stream();
+                screen
             }
-        } else if let Some((_, _, screen)) = &mut current {
-            // Only a second read proves this is a burst. An isolated
-            // screenshot should never pay the driver initialization cost.
-            screen.prepare_stream();
-        }
-        let pixels = match current.as_mut().unwrap().2.frame() {
+            slot => match ScreenCapture::for_region(&display, region) {
+                Ok(screen) => &mut slot.insert((display, screen)).1,
+                Err(e) => return report(&mut output, e),
+            },
+        };
+        let pixels = match screen.frame_at(region.at) {
             Ok(pixels) => pixels,
             Err(e) => return report(&mut output, e),
         };

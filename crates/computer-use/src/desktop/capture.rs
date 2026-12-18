@@ -1,6 +1,6 @@
 //! Keep the native surface and JPEG encoder on the same thread. A frame can
 //! then go directly from GDI or MIT-SHM to the codec without a BGRA copy.
-use super::{Desktop, Display, JpegEncoder, Region, ScreenCapture, bgra};
+use super::{Desktop, Display, JpegEncoder, Point, Region, ScreenCapture, bgra};
 use anyhow::{Context, Result};
 use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
@@ -27,7 +27,7 @@ type Request = oneshot::Sender<Result<Encoding>>;
 
 pub(super) struct Worker {
     display: Display,
-    region: Region,
+    size: Point,
     request: SyncSender<(Region, Request)>,
     #[cfg(windows)]
     isolated: bool,
@@ -36,16 +36,15 @@ pub(super) struct Worker {
 impl Desktop {
     pub(crate) async fn capture_jpeg(&self, display: &Display, region: Region) -> Result<Encoding> {
         let (mut request, ready) = oneshot::channel();
-        // The same size at a different origin must not reuse a worker
-        // bound to the previous pixels. Changing outputs also rebinds it.
+        // The allocation belongs to the output and dimensions. Each read
+        // carries its own checked origin, including the first one after a pan.
         if let Some(worker) = self.screenshots.take().filter(|w| {
-            // The isolated worker rebinds its surface for each new crop.
-            // A local worker is dedicated to one immutable rectangle.
+            // The isolated worker can also replace a differently sized surface.
             #[cfg(windows)]
             if w.isolated {
                 return w.display == *display;
             }
-            w.display == *display && w.region == region
+            w.display == *display && w.size == region.size
         }) {
             // A zero-capacity rendezvous can only succeed while the worker
             // is waiting. No request can land in an expiring worker's queue.
@@ -59,7 +58,7 @@ impl Desktop {
         }
 
         let permit = SLOTS.acquire().await?;
-        let (send, receive) = mpsc::sync_channel(0);
+        let (send, receive) = mpsc::sync_channel::<(Region, Request)>(0);
         let output = display.clone();
         #[cfg(windows)]
         let isolated = self.isolate_capture && process::large(region);
@@ -80,11 +79,12 @@ impl Desktop {
                         return;
                     }
                 };
+                let mut at = region.at;
                 loop {
                     if request.is_closed() {
                         break;
                     }
-                    let pixels = match screen.frame() {
+                    let pixels = match screen.frame_at(at) {
                         Ok(frame) => frame,
                         Err(e) => {
                             let _ = request.send(Err(e));
@@ -107,15 +107,16 @@ impl Desktop {
                     if SLOTS.available_permits() == 0 {
                         break;
                     }
-                    let Ok((_, next)) = receive.recv_timeout(IDLE) else {
+                    let Ok((crop, next)) = receive.recv_timeout(IDLE) else {
                         break;
                     };
+                    at = crop.at;
                     request = next;
                 }
             })?;
         self.screenshots.set(Some(Worker {
             display: display.clone(),
-            region,
+            size: region.size,
             request: send,
             #[cfg(windows)]
             isolated,
@@ -203,6 +204,17 @@ mod tests {
         let capture = || desktop.capture_jpeg(display, display.bounds());
         let encoded = capture().await?.await??;
         assert!(encoded.starts_with(&[0xff, 0xd8]) && encoded.ends_with(&[0xff, 0xd9]));
+        released().await?;
+
+        // A reused surface must check the full rectangle, even when its
+        // first pixel is on the original display and its size is unchanged.
+        let mut crop = Region {
+            at: display.origin,
+            size: [2, 2],
+        };
+        desktop.capture_jpeg(display, crop).await?.await??;
+        crop.at = display.desktop_point([display.width - 1, 0])?;
+        assert!(desktop.capture_jpeg(display, crop).await.is_err());
         released().await?;
 
         // Exercise cancellation while the native read is in flight and
