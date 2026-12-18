@@ -124,6 +124,71 @@ def benchmark_resume(binary, samples):
                 median_peak_rss_mib=round(statistics.median(peaks), 2))
 
 
+def benchmark_agent(binary, samples, idle):
+    """Separate startup, tool round trips and waiting with the stop listener armed."""
+    class AgentPeer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            elapsed = (time.perf_counter_ns() - self.server.sent) / 1e6
+            messages = json.loads(data)["messages"]
+            if messages[-1]["role"] == "tool":
+                receipt = json.loads(messages[-1]["content"])
+                assert receipt["status"] == "ok" and receipt["executed"] == 1, receipt
+                repeats.append(elapsed)
+            else:
+                assert not repeats and b"benchmark-agent" in data
+                starts.append(elapsed)
+            done = len(repeats) == samples + 1
+            if done:
+                # The last desktop lease has been released. Withhold the final
+                # reply to observe the listener without charging inference time.
+                before = resources(proc.pid)
+                time.sleep(idle)
+                after = resources(proc.pid)
+                log(wait_seconds=idle, idle_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                    idle_start=before, idle_end=after)
+            name = "handoff" if done else "computer_use"
+            args = dict(completed=True, text="ok") if done else dict(actions=[dict(type="wait", ms=0)])
+            call = dict(type="function", id=f"c{len(repeats)}",
+                        function=dict(name=name, arguments=json.dumps(args)))
+            reply = dict(choices=[dict(finish_reason="tool_calls", message=dict(tool_calls=[call]))])
+            body = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.server.sent = time.perf_counter_ns()
+            self.wfile.write(body)
+
+    with tempfile.TemporaryDirectory(prefix="cyberhand-agent-") as home, \
+            HTTPServer(("127.0.0.1", 0), AgentPeer) as server:
+        server.timeout = 15
+        # Keep even the largest accepted sample set in one context so a
+        # summary request cannot be mistaken for a desktop round trip.
+        provider = dict(base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                        models=[dict(id="test", context_window=1_000_000)])
+        config = dict(agent=dict(model="local/test", shell=False), cursor=dict(enabled=False))
+        (Path(home) / "models.json").write_text(json.dumps({"providers": {"local": provider}}))
+        (Path(home) / "config.json").write_text(json.dumps(config))
+        env = environment(home)
+        starts, repeats = [], []
+        server.sent = time.perf_counter_ns()
+        with subprocess.Popen([binary, "agent", "benchmark-agent"], cwd=home, env=env,
+                              stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+            for _ in range(samples + 2):
+                server.handle_request()
+                if proc.poll() is not None:
+                    break
+            result = json.loads(proc.communicate(timeout=15)[0])
+            assert result["status"] == "done" and len(starts) == 1 and len(repeats) == samples + 1, result
+        log(startup_ms=round(starts[0], 3), first_desktop_ms=round(repeats[0], 3),
+            samples=samples, median_ms=round(statistics.median(repeats[1:]), 3),
+            p95_ms=round(sorted(repeats[1:])[math.ceil(.95 * samples) - 1], 3))
+
+
 def capture_workers(pid):
     """Sample between bursts, keeping process discovery out of request timing."""
     if os.name != "nt":
@@ -265,11 +330,17 @@ if __name__ == "__main__":
     parser.add_argument("--stress", type=int, default=200)
     parser.add_argument("--idle", type=float, default=8)
     parser.add_argument("--move", action="store_true")
-    parser.add_argument("--resume", action="store_true", help="only benchmark exec journal recovery")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true", help="only benchmark exec journal recovery")
+    mode.add_argument("--agent", action="store_true", help="measure local agent startup, wait tools and idle cost")
     args = parser.parse_args()
     if args.samples < 1 or args.stress < 0 or args.idle < 0:
         parser.error("expected at least one sample and non-negative stress and idle durations")
-    if args.resume:
+    if args.agent:
+        if args.samples > 254 or args.idle >= 120:
+            parser.error("agent requires at most 254 samples and an idle time below the 120-second request timeout")
+        benchmark_agent(str(args.binary.resolve()), args.samples, args.idle)
+    elif args.resume:
         benchmark_resume(str(args.binary.resolve()), args.samples)
     else:
         benchmark(str(args.binary.resolve()), args.samples, args.stress, args.idle, args.move)
