@@ -225,10 +225,13 @@ def exercise(binary, env):
         field.focus_force()
         window.update()
         original = keyboard.rows()
+        # More distinct symbols than a full set of temporary rows, plus
+        # a partial batch. The widget must see each value in order.
+        distinct = "".join(chr(0x4e00 + i) for i in range(35))
         for submit, sample in [(lambda *a: launch("--once", *a), "AbCd\r\nEfG"),
                                (send, "cyberHAND 42!\n" * 256),
                                (send, "中文" * 135 + "x中文"), (send, "Hi.测试中文.1"),
-                               (send, "测试甲乙丙丁戊己庚辛壬癸"), (send, "café ÉéÄ")]:
+                               (send, distinct + "012" + distinct[::-1]), (send, "café ÉéÄ")]:
             field.delete("1.0", "end")
             run(submit, "text", sample)
             assert field.get("1.0", "end-1c") == sample.replace("\r\n", "\n")
@@ -313,7 +316,8 @@ def exercise(binary, env):
         assert a and b and a != b
         # Cancel while a real Unicode mapping is installed. SIGINT drops
         # the local future, so no daemon or following request can repair it.
-        spare = max(i+8 for i, row in enumerate(original) if not any(row))
+        available = [i for i, row in enumerate(original) if not any(row)]
+        spare = available[-1] + 8
         run(send, "--no-cursor", "wait", 0)
         with subprocess.Popen([binary, "use", "--once", "text", "中文" * 512],
                               env=env, stdout=subprocess.PIPE) as running:
@@ -323,10 +327,14 @@ def exercise(binary, env):
             assert "interrupted" in json.loads(running.stdout.read())["error"]
         assert not keyboard.held() and keyboard.rows() == original
 
-        # If another client reclaims that keycode, cancellation must leave
-        # the new symbol alone and restore all the other borrowed rows.
-        pending = worker.submit(send, "text", "中文" * 512)
-        pump(lambda: any(keyboard.rows(spare, 1)[0]))
+        # If another client reclaims a keycode with the full batch in use,
+        # cancellation must preserve its symbol and restore the other rows.
+        def all_borrowed():
+            current = keyboard.rows()
+            return all(any(current[i]) for i in available[-16:])
+
+        pending = worker.submit(send, "text", distinct[:16] * 128)
+        pump(all_borrowed)
         try:
             keyboard.set_row(spare, original[a-8])
             pump(pending.done)

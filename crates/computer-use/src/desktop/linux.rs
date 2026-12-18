@@ -59,11 +59,20 @@ struct Layout {
     columns: u8,
 }
 
-// XTEST routes a key at dispatch time. Serialize the focus snapshot and
-// one text stroke with respect to other X clients, including the window
-// manager. Never hold the server across an await, a user-input wait or
-// a mapping delay. Also ungrab on a failed query and during unwinding.
+// XTEST routes a key at dispatch time. Keep a focus check and one stroke,
+// or a keymap check and its writes, atomic with respect to other X
+// clients. Never hold the server while suspended or waiting for a user or
+// application. Also ungrab on a failed query and during unwinding.
 struct TextGrab<'a>(&'a RustConnection);
+
+impl<'a> TextGrab<'a> {
+    // Check the grab with the first query reply. Create the guard before
+    // issuing that query so a failed request also releases the server.
+    fn begin(conn: &'a RustConnection) -> Result<(Self, VoidCookie<'a, RustConnection>)> {
+        let request = conn.grab_server()?;
+        Ok((Self(conn), request))
+    }
+}
 
 impl Drop for TextGrab<'_> {
     fn drop(&mut self) {
@@ -1045,7 +1054,7 @@ impl Native {
             changed: false,
         }));
         self.drain_keys(&[], armed.peers.as_mut(), armed.since)?;
-        self.validate_mapping(None)?;
+        self.validate_mapping(&[])?;
         // Synchronous X11 replies may have already buffered keyboard events
         // in x11rb. Drain on *every* poll, even without a fresh socket edge.
         let mut expiry = None;
@@ -1108,28 +1117,30 @@ impl Native {
 
     // XTEST can activate a virtual keyboard on the first keystroke. XKB
     // sends NewKeyboardNotify even when every symbol is unchanged. Compare
-    // the server's actual map and allow only our own temporary row to differ.
-    fn check_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
+    // the server's actual map and allow only our temporary rows to differ.
+    fn check_mapping(&self, own: &[(u8, u32)]) -> Result<()> {
         self.drain(&[])?;
         self.validate_mapping(own)
     }
-    fn validate_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
-        if !self.map_changed.replace(false) && own.is_none() {
+    fn keymap(&self) -> Result<Cookie<'_, RustConnection, GetKeyboardMappingReply>> {
+        let setup = self.conn.setup();
+        Ok(self
+            .conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?)
+    }
+    fn validate_mapping(&self, own: &[(u8, u32)]) -> Result<()> {
+        if !self.map_changed.replace(false) && own.is_empty() {
             return Ok(());
         }
-        let setup = self.conn.setup();
-        let map = self
-            .conn
-            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
-            .reply()?;
+        let map = self.keymap()?.reply()?;
         let mut expected = self.mapping.borrow_mut();
         ensure!(
             expected.len() == map.keysyms.len(),
             "keyboard layout changed"
         );
-        if let Some((code, sym)) = own {
+        for &(code, sym) in own {
             let width = usize::from(map.keysyms_per_keycode);
-            let start = usize::from(code - setup.min_keycode) * width;
+            let start = usize::from(code - self.conn.setup().min_keycode) * width;
             let row = &map.keysyms[start..start + width];
             ensure!(
                 row.first() == Some(&sym) && row.iter().all(|s| *s == 0 || *s == sym),
@@ -1154,7 +1165,7 @@ impl Native {
         let focus = self.conn.get_input_focus()?;
         let group = self.group()?;
         let focus = focus.reply()?.focus;
-        self.check_mapping(None)?;
+        self.check_mapping(&[])?;
         ensure!(focus != x11rb::NONE, "no keyboard target");
         // PointerRoot routes keyboard input to whichever window is under
         // the pointer, so the pseudo-window alone cannot identify it.
@@ -1170,15 +1181,13 @@ impl Native {
         self.map_changed.set(false);
         let (layout, symbols) = self.read_layout()?;
         *self.mapping.borrow_mut() = symbols;
-        self.check_mapping(None)?;
+        self.check_mapping(&[])?;
         Ok(layout)
     }
 
     fn read_layout(&self) -> Result<(Layout, Vec<u32>)> {
         let setup = self.conn.setup();
-        let map = self
-            .conn
-            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?;
+        let map = self.keymap()?;
         let group = self.group()?;
         let map = map.reply()?;
         let columns = map.keysyms_per_keycode;
@@ -1464,26 +1473,32 @@ impl Native {
         let target = self.keyboard_target()?;
         ensure!(target.1 == layout.group, "keyboard layout changed");
         self.press_atom()?;
-        let step = async |key: Option<(u8, bool)>| -> Result<()> {
+        let step = async |remap: bool| -> Result<TextGrab<'_>> {
             loop {
-                // Only an actual keystroke needs a stable dispatch target.
-                // A layout installation has its own live row validation.
+                // A spare keycode can be claimed after layout discovery.
+                // Read it with the other live state, under the same grab
+                // that will cover its write. Release before any retry.
                 let busy = {
-                    let request = key.map(|_| self.conn.grab_server()).transpose()?;
-                    let grab = request.as_ref().map(|_| TextGrab(&self.conn));
+                    let (grab, request) = TextGrab::begin(&self.conn)?;
+                    let map = remap.then(|| self.keymap()).transpose()?;
                     let (state, current) = self.state_with(|| self.keyboard_target())?;
-                    if let Some(request) = request {
-                        request.check()?;
-                    }
+                    request.check()?;
                     ensure!(
                         current == target,
                         "keyboard focus or layout changed during text"
                     );
+                    if let Some(map) = map {
+                        // The original layout identified all spare rows as
+                        // empty. Require the entire snapshot to still match.
+                        let map = map.reply()?;
+                        ensure!(
+                            map.keysyms_per_keycode == layout.columns
+                                && map.keysyms == *self.mapping.borrow(),
+                            "keyboard layout changed"
+                        );
+                    }
                     if state.matches(&expected) {
-                        if let (Some((code, shift)), Some(grab)) = (key, grab) {
-                            self.stroke(&layout, code, shift, grab)?;
-                        }
-                        return Ok(());
+                        return Ok(grab);
                     }
                     state
                 };
@@ -1492,8 +1507,8 @@ impl Native {
         };
         let mut symbols = text_chars(text).map(keysym).peekable();
         while let Some(&sym) = symbols.peek() {
-            if let Some(&key) = layout.keys.get(&sym) {
-                step(Some(key)).await?;
+            if let Some(&(code, shift)) = layout.keys.get(&sym) {
+                self.stroke(&layout, code, shift, step(false).await?)?;
                 symbols.next();
                 tokio::task::yield_now().await;
                 continue;
@@ -1502,27 +1517,33 @@ impl Native {
             // Allow clients to process one mapping update for a bounded
             // run of text instead of sleeping twice for every Unicode scalar.
             // Never borrow the clipboard or overwrite an assigned key.
-            let mut temporary = TemporaryKeys {
-                native: self,
-                rows: Vec::new(),
-            };
-            let mut free = layout.spare.iter().rev().take(8);
+            // Each batch needs time on both sides of the strokes for
+            // applications to observe the shared map. Bound the borrowed
+            // rows even on a sparse keyboard, independent of text length.
+            let mut free = layout.spare.iter().rev().take(16);
+            let mut planned = Vec::new();
             for sym in symbols.clone().take(64) {
-                if layout.keys.contains_key(&sym) || temporary.code(sym).is_some() {
+                if layout.keys.contains_key(&sym) || planned.iter().any(|&(_, s)| s == sym) {
                     continue;
                 }
                 let Some(&code) = free.next() else { break };
-                step(None).await?;
-                temporary.install(code, sym, layout.columns)?;
+                planned.push((code, sym));
             }
-            ensure!(!temporary.rows.is_empty(), "no empty X11 keycode for text");
+            ensure!(!planned.is_empty(), "no empty X11 keycode for text");
+            let mut temporary = TemporaryKeys {
+                native: self,
+                rows: Vec::with_capacity(planned.len()),
+            };
+            let grab = step(true).await?;
+            self.before_input()?;
+            temporary.change(&planned, layout.columns, grab)?;
             sleep(Duration::from_millis(10)).await;
             // A repeated run can continue using its existing rows without
             // another global remap. Beyond the initial lookahead, give the
             // rows back at the first ordinary key or after 256 characters.
             for i in 0..256 {
                 let Some(&sym) = symbols.peek() else { break };
-                let key = if let Some(code) = temporary.code(sym) {
+                let (code, shift) = if let Some(code) = temporary.code(sym) {
                     (code, false)
                 } else if i < 64
                     && let Some(&key) = layout.keys.get(&sym)
@@ -1531,7 +1552,7 @@ impl Native {
                 } else {
                     break;
                 };
-                step(Some(key)).await?;
+                self.stroke(&layout, code, shift, step(false).await?)?;
                 symbols.next();
                 tokio::task::yield_now().await;
             }
@@ -1630,53 +1651,66 @@ impl TemporaryKeys<'_> {
             .find(|(_, s)| *s == sym)
             .map(|(code, _)| *code)
     }
-    fn install(&mut self, code: u8, sym: u32, columns: u8) -> Result<()> {
-        let current = self.native.conn.get_keyboard_mapping(code, 1)?.reply()?;
-        ensure!(
-            current.keysyms.iter().all(|s| *s == 0),
-            "keyboard layout changed"
-        );
-        // An absent second level lets XKB synthesize an uppercase partner
-        // (é -> É). Set both levels to the same symbol so the live row can
-        // be recognized unambiguously when restoring the layout.
+    fn change(&mut self, rows: &[(u8, u32)], columns: u8, grab: TextGrab<'_>) -> Result<()> {
+        // Request only the individual rows we own, never the intervening
+        // symbols. A single barrier covers the whole batch. Record every
+        // successful install even if a different request failed, so the
+        // guard can still release exactly those rows on an early return.
         let mut row = vec![0; columns as usize];
-        row[..usize::from(columns.min(2))].fill(sym);
-        self.native.before_input()?;
-        let change = self
-            .native
-            .conn
-            .change_keyboard_mapping(1, code, columns, &row)?;
-        change.check()?;
-        self.rows.push((code, sym));
-        self.native.check_mapping(Some((code, sym)))
+        let mut changes = Vec::with_capacity(rows.len());
+        for &(code, sym) in rows {
+            // An absent second level lets XKB synthesize an uppercase
+            // partner (é -> É). Set both levels to the same symbol.
+            row[..usize::from(columns.min(2))].fill(sym);
+            changes.push(
+                self.native
+                    .conn
+                    .change_keyboard_mapping(1, code, columns, &row),
+            );
+        }
+        drop(grab);
+        let mut result = Ok(());
+        for (&(code, sym), change) in rows.iter().zip(changes) {
+            let applied = change
+                .map_err(anyhow::Error::from)
+                .and_then(|c| Ok(c.check()?));
+            if applied.is_ok() && sym != 0 {
+                self.rows.push((code, sym));
+            }
+            result = result.and(applied);
+        }
+        result?;
+        self.native.check_mapping(rows)
     }
-    fn clear(&self, code: u8, sym: u32) -> Result<()> {
-        let mut row = self.native.conn.get_keyboard_mapping(code, 1)?.reply()?;
-        ensure!(
-            row.keysyms.first() == Some(&sym) && row.keysyms.iter().all(|s| *s == sym || *s == 0),
-            "keyboard layout changed"
-        );
-        row.keysyms.fill(0);
-        let change = self.native.conn.change_keyboard_mapping(
-            1,
-            code,
-            row.keysyms_per_keycode,
-            &row.keysyms,
-        )?;
-        change.check()?;
-        self.native.check_mapping(Some((code, 0)))
+    fn clear(&mut self, mut rows: Vec<(u8, u32)>) -> Result<()> {
+        // A layout switch may have reclaimed some borrowed rows. Protect
+        // the comparison and clears together, skipping only those that
+        // another client replaced. Report the conflict after cleanup.
+        let (grab, request) = TextGrab::begin(&self.native.conn)?;
+        let map = self.native.keymap()?.reply()?;
+        request.check()?;
+        let width = usize::from(map.keysyms_per_keycode);
+        let count = rows.len();
+        rows.retain_mut(|(code, sym)| {
+            let start = usize::from(*code - self.native.conn.setup().min_keycode) * width;
+            let Some(row) = map.keysyms.get(start..start + width) else {
+                return false;
+            };
+            let owned = row.first() == Some(sym) && row.iter().all(|s| *s == *sym || *s == 0);
+            *sym = 0;
+            owned
+        });
+        self.change(&rows, map.keysyms_per_keycode, grab)?;
+        ensure!(rows.len() == count, "keyboard layout changed");
+        Ok(())
     }
     fn restore(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        while let Some((code, sym)) = self.rows.pop() {
-            let cleared = self
-                .clear(code, sym)
-                .inspect_err(|e| ReleaseErrors::note(&self.native.releases.layout, e));
-            if result.is_ok() {
-                result = cleared;
-            }
+        if self.rows.is_empty() {
+            return Ok(());
         }
-        result
+        let rows = std::mem::take(&mut self.rows);
+        self.clear(rows)
+            .inspect_err(|e| ReleaseErrors::note(&self.native.releases.layout, e))
     }
 }
 impl Drop for TemporaryKeys<'_> {
