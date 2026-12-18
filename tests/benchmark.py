@@ -1,7 +1,7 @@
 """Measure desktop performance or session recovery in a disposable profile.
 
-Run on an idle desktop. Only --move changes the pointer position, so reserve
-that option for a disposable display. Windows resource counters require psutil.
+Run on an idle desktop. Reserve --move and --xvfb-text for disposable
+displays. Windows resource counters require psutil.
 """
 import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -209,6 +209,82 @@ def capture_workers(pid):
     return workers
 
 
+def benchmark_text(binary, samples):
+    # The text goes to a real widget and temporarily changes the X11
+    # keyboard map. Never run this mode on the user's ordinary desktop.
+    display = os.environ.get("DISPLAY", "").split(".")[0]
+    if not (__debug__ and sys.platform == "linux" and display.startswith(":") and display[1:].isdigit()):
+        raise SystemExit("Text measurements require a private Xvfb and enabled assertions")
+    pid = int(Path(f"/tmp/.X{display[1:]}-lock").read_text())
+    assert Path(f"/proc/{pid}/exe").resolve().name == "Xvfb"
+    from concurrent.futures import ThreadPoolExecutor
+    import tkinter as tk
+    from gestures import Keyboard
+
+    window = tk.Tk()
+    window.geometry("1200x700+50+50")
+    field = tk.Text(window, wrap="char")
+    field.pack(fill="both", expand=True)
+    window.update()
+    field.focus_force()
+    window.update()
+    keyboard = Keyboard()
+    original = keyboard.rows()
+    focus = keyboard.focus()
+    assert focus > 1 and not keyboard.held() and not keyboard.buttons()
+    cases = {
+        "short": "CyberHand 27",
+        "plain": "cyberhand test1\n" * 32,
+        "shift": "ASDFGHJK 769?!X\n" * 32,
+        "repeated": "中文" * 64,
+        "distinct": "".join(chr(0x4e00 + i) for i in range(80)),
+        "sentence": "测试自动化桌面输入，检查按键顺序和中文恢复。切换窗口时必须停止，不得把文字发给新的目标。" * 2,
+    }
+    with tempfile.TemporaryDirectory(prefix="cyberhand-text-") as home, ThreadPoolExecutor(1) as worker:
+        env = environment(home)
+        with service(binary, env) as daemon, connection(binary, env) as send:
+            sid = send("--no-cursor", "wait", "0")["session"]
+
+            # Time only the bridge round trip. The GUI thread continues
+            # consuming key and mapping events while the bridge is busy.
+            def measure(text):
+                start = time.perf_counter_ns()
+                reply = send("--no-cursor", "--session", sid, "text", text)
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                assert reply["status"] == "ok" and reply["session"] == sid, reply
+                return elapsed
+
+            for name, text in cases.items():
+                times = []
+                for i in range(samples + 1):
+                    field.delete("1.0", "end")
+                    window.update()
+                    assert window.focus_get() == field and keyboard.focus() == focus
+                    if i == 1:
+                        before = resources(daemon)
+                    deadline = time.monotonic() + 15
+                    pending = worker.submit(measure, text)
+                    while not pending.done():
+                        assert time.monotonic() < deadline, (name, i)
+                        window.update()
+                        time.sleep(.00025)
+                    window.update()
+                    elapsed = pending.result()
+                    assert field.get("1.0", "end-1c") == text, (name, i)
+                    assert not keyboard.held() and keyboard.rows() == original
+                    if i:
+                        times.append(elapsed)
+                    else:
+                        first = elapsed
+                after = resources(daemon)
+                log(text=name, characters=len(text), samples=samples, first_ms=round(first, 3),
+                    median_ms=round(statistics.median(times), 3),
+                    p95_ms=round(sorted(times)[math.ceil(.95 * samples) - 1], 3),
+                    service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3), service=after)
+    keyboard.close(keyboard.display)
+    window.destroy()
+
+
 def benchmark(binary, samples, stress, idle, move):
     with tempfile.TemporaryDirectory(prefix="cyberhand-bench-") as home:
         env = environment(home)
@@ -337,6 +413,7 @@ if __name__ == "__main__":
     parser.add_argument("--move", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true", help="only benchmark exec journal recovery")
+    mode.add_argument("--xvfb-text", action="store_true", help="type into a Tk widget on a private Xvfb")
     mode.add_argument("--agent", action="store_true", help="measure local agent startup, wait tools and idle cost")
     args = parser.parse_args()
     if args.samples < 1 or args.stress < 0 or args.idle < 0:
@@ -345,6 +422,8 @@ if __name__ == "__main__":
         if args.samples > 254 or args.idle >= 120:
             parser.error("agent requires at most 254 samples and an idle time below the 120-second request timeout")
         benchmark_agent(str(args.binary.resolve()), args.samples, args.idle)
+    elif args.xvfb_text:
+        benchmark_text(str(args.binary.resolve()), args.samples)
     elif args.resume:
         benchmark_resume(str(args.binary.resolve()), args.samples)
     else:
