@@ -24,6 +24,9 @@ use winit::{
 const OBJECT: &str = "\u{1a}";
 pub const MAX_FILES: usize = 64;
 const MAX_TEXT: usize = 16384;
+// The editable line reserves this inset for a caret at either end.
+// Static choices beside an editable answer share its first glyph origin.
+const CARET_MARGIN: f32 = 4.;
 
 // The preview uses extensions for artwork and the audio attachment hint.
 // Actual model input still requires validation of the media and format.
@@ -388,7 +391,7 @@ impl Input {
             editor.cursor_position().map_or(0, |(x, _)| x)
         };
         let cursor = pos(index);
-        let margin = (4. * frame.scale).round() as i32;
+        let margin = (CARET_MARGIN * frame.scale).round() as i32;
         let visible_width = frame.text_width as i32;
         let max = (visible_width - margin).max(margin);
         *scroll = (*scroll)
@@ -793,9 +796,9 @@ impl Reply {
         frame.filled = !self.input.empty();
         if !frame.filled {
             text.push_str(if line.chinese {
-                "其他 · 输入你的想法"
+                "输入其他想法"
             } else {
-                "Other · Type your answer"
+                "Type another answer"
             });
         }
         self.buffer.set_text(
@@ -814,7 +817,8 @@ impl Reply {
         frame.caret += left;
         frame.anchor += left;
         frame.composition = frame.composition.map(|x| x + left);
-        let indent = if frame.filled { 0. } else { 2. };
+        // The empty hint sits just beyond the insertion point.
+        let indent = if frame.filled { 0. } else { 1. };
         let mut ink = line.popup_text(
             frame.text_width as u32,
             (26. * scale).round().max(1.) as u32,
@@ -1064,7 +1068,7 @@ impl Line {
         if fields.is_empty() {
             fields.push(if self.chinese { "文件" } else { "File" }.into());
         }
-        let summary = fields.join("   ·   ");
+        let summary = fields.join("    ");
         let mut shape = |text: &str, font: f32, height: f32| {
             let mut b = Buffer::new(&mut self.fonts, Metrics::new(font * scale, height * scale));
             b.set_wrap(&mut self.fonts, Wrap::WordOrGlyph);
@@ -1117,10 +1121,9 @@ impl Line {
             let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size * scale, 26. * scale));
             buffer.set_wrap(&mut self.fonts, Wrap::None);
             buffer.set_size(&mut self.fonts, Some(width * scale), None);
-            let mut attrs = Attrs::new().family(Family::SansSerif);
-            if size > 16. {
-                attrs = attrs.weight(cosmic_text::Weight::SEMIBOLD);
-            }
+            // A larger size supplies the hierarchy even on desktops
+            // where requesting a heavier weight changes the typeface.
+            let attrs = Attrs::new().family(Family::SansSerif);
             buffer.set_text(
                 &mut self.fonts,
                 text,
@@ -1131,52 +1134,52 @@ impl Line {
             buffer.shape_until_scroll(&mut self.fonts, true);
             lines.push((buffer, x, y - 13.));
         };
-        add(
-            "afterglow.webp   ·   1200 × 450",
-            28.,
-            194.,
-            12.,
-            300.,
-            Align::Left,
-        );
-        add(
-            if self.chinese { "预览" } else { "Preview" },
-            WIDTH - 128.,
-            194.,
-            12.,
-            100.,
-            Align::Right,
-        );
-        add(title, 27., 219., 17., WIDTH - 54., Align::Left);
+        // The image caption and key hints each have two independent
+        // columns so a wider translation never changes their alignment.
+        add("afterglow.webp", 31., 193., 12., 260., Align::Left);
+        add("1200 × 450", WIDTH - 151., 193., 12., 120., Align::Right);
+        add(title, 30., 226., 18., WIDTH - 60., Align::Left);
         for (i, label) in labels.into_iter().enumerate() {
             add(
                 label,
-                REPLY_X + 4.,
+                REPLY_X + CARET_MARGIN,
                 FIRST_ROW + ROW_STEP * i as f32,
                 14.,
-                WIDTH - 116.,
+                WIDTH - 2. * (REPLY_X + CARET_MARGIN),
                 Align::Left,
             );
         }
         add(
             if self.chinese {
-                "↑ ↓ 切换选项   ·   Esc 取消"
+                "↑↓  切换选项"
             } else {
-                "↑ ↓ Select   ·   Esc Cancel"
+                "↑↓  Select"
             },
-            28.,
+            31.,
             SUBMIT_Y,
             12.,
-            280.,
+            88.,
+            Align::Left,
+        );
+        add(
+            if self.chinese {
+                "Esc  取消"
+            } else {
+                "Esc  Cancel"
+            },
+            if self.chinese { 124. } else { 110. },
+            SUBMIT_Y,
+            12.,
+            145.,
             Align::Left,
         );
         // Center the label and return symbol together inside the button.
         add(
             if self.chinese { "提交" } else { "Submit" },
-            SUBMIT_X - 42.,
+            SUBMIT_X - 41.,
             SUBMIT_Y,
             14.,
-            62.,
+            60.,
             Align::Center,
         );
         self.popup_text(

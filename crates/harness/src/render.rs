@@ -5,7 +5,7 @@ use crate::{
     input::{Action, Line, MAX_FILES, VoiceUi},
     placement::{
         BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, MAX_CARDS,
-        SHADOW, SPEECH_OFFSET, center_y, text_origin,
+        POPUP_CORNER, POPUP_INSET, SHADOW, SPEECH_OFFSET, center_y, text_origin,
     },
     thumbnail::SIDE,
 };
@@ -708,6 +708,7 @@ impl Renderer {
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
         let height = target.height() - if f.live { self.text.height() } else { 0 };
+        let popup = f.info[0] > 0.;
         let [text_x, text_y] = text_origin(height, f.scale, self.text.height());
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
@@ -731,9 +732,9 @@ impl Renderer {
             text_x,
             text_y,
             center_y(height, f.scale),
-            SHADOW,
+            if popup { POPUP_INSET } else { SHADOW },
             GLASS_HEIGHT * 0.5,
-            CORNER,
+            if popup { POPUP_CORNER } else { CORNER },
             CONTROL_INSET,
             BUTTON_RADIUS,
             f.rise,

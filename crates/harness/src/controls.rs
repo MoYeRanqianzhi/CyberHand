@@ -272,8 +272,10 @@ impl Controls {
     }
 
     pub fn status(&self, task: Task) -> String {
+        // Leave space between fields even in native tray hosts, which
+        // render the whole status as one unstyled line.
         format!(
-            "{}  ·  {}  ·  {}",
+            "{}    {}    {}",
             self.task(task),
             self.current(),
             self.level()
@@ -378,7 +380,7 @@ impl Controls {
 
     pub fn menu(&self, task: Task, visible: bool) -> Menu {
         use Command::*;
-        let title = format!("CyberHand  ·  {}", clean(&self.status(task)));
+        let title = format!("CyberHand    {}", clean(&self.status(task)));
         let mut items = vec![
             Item::new(self.tr("打开输入框", "Show input"), Show),
             Item {

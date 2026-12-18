@@ -1,7 +1,9 @@
 //! The desktop compositor owns the live, defocused layer. A separate
 //! premultiplied swap chain above it contains the refractive rim and ink.
 //! No background capture loop or extra window is needed for either layer.
-use crate::placement::{CORNER, GLASS_HEIGHT, SHADOW, center_y, text_origin};
+use crate::placement::{
+    CORNER, GLASS_HEIGHT, POPUP_CORNER, POPUP_INSET, SHADOW, center_y, text_origin,
+};
 use anyhow::{Result, bail};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -89,15 +91,15 @@ impl Composition {
         let shape = compositor.CreateRoundedRectangleGeometry()?;
         let backdrop = compositor.CreateSpriteVisual()?;
         backdrop.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
-        backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
-        // Retain a little of the real desktop detail under the system
-        // blur. Keep the lettering on its own fully opaque visual.
-        // The narrow bar exposes more of the original desktop than a
-        // menu, where several lines must remain readable over patterns.
+        let desktop_blur = compositor.CreateHostBackdropBrush()?;
+        backdrop.SetBrush(&desktop_blur)?;
+        // Crossfade between actual and defocused desktop pixels. Neither
+        // surface needs a colored wash. Denser popup text needs more blur
+        // while the input bar preserves fine detail through the center.
         backdrop.SetOpacity(if ink_height == window.inner_size().height {
             0.88
         } else {
-            0.74
+            0.50
         })?;
         root.Children()?.InsertAtBottom(&backdrop)?;
 
@@ -115,7 +117,7 @@ impl Composition {
         coverage.SetVerticalAlignmentRatio(1.)?;
         let mask = compositor.CreateMaskBrush()?;
         mask.SetMask(&coverage)?;
-        mask.SetSource(&super::contrast::ink(&compositor)?)?;
+        mask.SetSource(&super::contrast::ink(&compositor, &desktop_blur)?)?;
         let ink = compositor.CreateSpriteVisual()?;
         ink.SetBrush(&mask)?;
         root.Children()?.InsertAtTop(&ink)?;
@@ -143,11 +145,11 @@ impl Composition {
         self.root.SetSize(extent)?;
         self.backdrop.SetSize(extent)?;
         self.overlay.SetSize(extent)?;
-        // Inset the clip one logical pixel under the opaque glint. The
-        // outside shadow must not blur a rectangular patch of desktop.
+        // Keep the host blur just inside the same rounded edge as the
+        // shader so no corner of the underlying desktop is clipped off.
         if ink_height == size.height {
-            let inset = 8. * scale;
-            let radius = 19. * scale;
+            let inset = (POPUP_INSET + 1.) * scale;
+            let radius = ((POPUP_CORNER - 1.) * scale).min(extent.Y * 0.5 - inset);
             self.shape
                 .SetSize(Vector2::new(extent.X - 2. * inset, extent.Y - 2. * inset))?;
             self.shape.SetOffset(Vector2::new(inset, inset))?;

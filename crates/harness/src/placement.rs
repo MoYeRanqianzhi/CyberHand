@@ -12,6 +12,10 @@ use winit::{
 pub const GLASS_WIDTH: f32 = 560.;
 pub const GLASS_HEIGHT: f32 = 64.;
 pub const CORNER: f32 = GLASS_HEIGHT * 0.5;
+// The inset includes the outer falloff. Short notices use the largest
+// radius that fits their height, so their ends form true semicircles.
+pub const POPUP_INSET: f32 = 7.;
+pub const POPUP_CORNER: f32 = 30.;
 pub const SHADOW: f32 = 32.;
 pub const WIDTH: f32 = GLASS_WIDTH + 2. * SHADOW;
 pub const VOICE_WIDTH: f32 = 352. + 2. * SHADOW;

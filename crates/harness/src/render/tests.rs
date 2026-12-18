@@ -257,7 +257,9 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             } else {
                 900
             };
-            assert!(alpha(clear, 120) < 13);
+            // Clear glass contributes no color or alpha between the
+            // controls. The compositor supplies all the desktop light.
+            assert_eq!(&layer[pixel(clear, 120)..pixel(clear + 1, 120)], &[0; 4]);
             if state == "attached" || state == "long" {
                 // Both ends of the inline icon and the upper half
                 // of the first card must survive the live mask strip.
@@ -268,13 +270,20 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             frame.live = false;
             let pixels = target.draw(&renderer, &frame)?;
             assert_eq!(pixels[3], 0);
-            // Outside text and buttons a little under a quarter of the
-            // original desktop should show through the defocused field.
-            assert!((192..=202).contains(&pixels[pixel(clear, 120) + 3]));
+            // In the sampled path, half the light comes from the blurred
+            // field and half from the desktop directly underneath it.
+            assert!((127..=128).contains(&pixels[pixel(clear, 120) + 3]));
+            if matches!(i, "night" | "pearl") {
+                let index = pixel(clear, 120);
+                for (channel, expected) in [color[2], color[1], color[0]].into_iter().enumerate() {
+                    let transmitted = pixels[index + channel];
+                    assert!(transmitted.abs_diff(expected / 2) <= 1);
+                }
+            }
             // Measure the rendered silhouette at 2x, excluding the low
             // alpha shadow. This catches a shifted origin or mismatched
             // uniform layout even if the placement arithmetic is correct.
-            let inside = |x, y| pixels[pixel(x, y) + 3] > 128;
+            let inside = |x, y| pixels[pixel(x, y) + 3] > 64;
             assert_eq!((0..w).filter(|&x| inside(x, 120)).count(), w as usize - 128);
             if state == "attached" || state == "long" {
                 // At 2x, each 40-DIP tile crosses the glass edge at
@@ -431,6 +440,15 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     frame.hover = 2.;
     let cool = target.draw(&renderer, &frame)?.to_vec();
     assert_ne!(cool[hotspot..hotspot + 4], base[hotspot..hotspot + 4]);
+    // Only the picture blends. During the transition, a click still
+    // addresses the new selection and the same submit button.
+    frame.exhibit[0] = 1.5;
+    let blend = target.draw(&renderer, &frame)?;
+    for i in hotspot..hotspot + 3 {
+        assert!(blend[i].abs_diff(base[i].midpoint(cool[i])) <= 1);
+    }
+    assert_eq!(blend[at(0, 400)..], cool[at(0, 400)..]);
+    frame.exhibit[0] = 2.;
     let row = |y: f32| at(330, (y * scale) as usize);
     let first = row(show::FIRST_ROW);
     let second = row(show::FIRST_ROW + show::ROW_STEP);
@@ -477,8 +495,8 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
         .max_by_key(|&i| labels.mask[i / 4])
         .unwrap();
     assert!(labels.mask[glyph / 4] > 220);
-    // The pearl gradient loses red toward the baseline. Green stays
-    // bright across the whole stroke and contrasts with the blue lens.
+    // Check real glyphs as well as the return stroke. Neither should
+    // lose contrast when the background changes.
     for point in [arrow, glyph] {
         assert!(base[point + 1] > 220);
         assert!(disabled[point + 1] > 85 && disabled[point + 1] < 175);
@@ -496,6 +514,11 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     let mut live = offscreen::Offscreen::new(&renderer.gpu.device, w, h * 2, format);
     let layers = live.draw(&renderer, &frame)?;
     let mask = &layers[at(0, h as usize)..];
+    // Unselected rows and whitespace must reveal the live desktop
+    // without an overlay, even on the larger result surface.
+    assert_eq!(&layers[first..first + 4], &[0; 4]);
+    assert_eq!(&layers[second..second + 4], &[0; 4]);
+    assert_eq!(layers[at(450, 450) + 3], 0);
     assert!(layers[glyph + 1] > 220 && layers[arrow + 1] > 220);
     assert!(mask[footer..].iter().any(|&a| a > 180));
     for y in ((show::SUBMIT_Y - 16.) * scale) as usize..((show::SUBMIT_Y + 16.) * scale) as usize {
@@ -506,6 +529,45 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
         );
     }
     frame.live = false;
+
+    // Very light backgrounds expose both a tinted center and white
+    // lettering accidentally carried over from the dark desktop.
+    let pale = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![241, 237, 232, 255],
+    };
+    let daylight = renderer.detail(
+        PhysicalSize::new(w, h),
+        &labels.mask,
+        Some(&photo),
+        Some(&pale),
+    );
+    let mut daylight_frame = Frame {
+        scale,
+        info: labels.info,
+        hover: 1.,
+        action: Action::Send,
+        exhibit: [1., 0., 0., 0.],
+        ..Frame::default()
+    };
+    let mut empty = Reply::new(&mut line, scale);
+    let placeholder = empty.layout(&mut line, &mut daylight_frame);
+    daylight.update_ink(
+        empty.origin,
+        placeholder.width,
+        placeholder.height,
+        &placeholder.mask,
+    );
+    let light = target.draw(&daylight, &daylight_frame)?;
+    let title = (at(0, 426)..at(0, 478))
+        .step_by(4)
+        .max_by_key(|&i| labels.mask[i / 4])
+        .unwrap();
+    assert!(base[title] > 210 && light[title] < 60);
+    for (i, &c) in pale.rgba[..3].iter().enumerate() {
+        assert!(light[second + i].abs_diff((f32::from(c) * 0.88) as u8) <= 1);
+    }
 
     let Some(dir) = std::env::var_os("CYBERHAND_HARNESS_PREVIEW") else {
         return Ok(());
@@ -520,6 +582,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
         Ok(())
     };
     write("show-cool.png", &cool)?;
+    write("show-light.png", light)?;
     write("show-answer.png", &other)?;
     write("show-disabled.png", &disabled)?;
     reply.input.place(0, false);
