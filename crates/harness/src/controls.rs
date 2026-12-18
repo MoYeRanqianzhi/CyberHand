@@ -1,7 +1,11 @@
 //! The tray and slash picker expose the same typed actions. Keep only
 //! public catalog metadata here. Changing a selection neither opens auth
 //! files nor rewrites a shared (possibly commented) configuration file.
-use crate::input::{Task, Voice};
+use crate::{
+    input::{Task, Voice},
+    settings::Setting,
+    wake::Wake,
+};
 use anyhow::{Result, ensure};
 use cyberhand_config::{Config, Modality};
 use serde::Deserialize;
@@ -9,10 +13,22 @@ use std::{collections::BTreeMap, path::Path};
 
 // Only the desktop application reads this file. The preview needs to
 // know whether a service was configured, never the credential or audio.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AppSettings {
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppSettings {
+    pub wake: Option<Wake>,
+    pub glass_cursor: bool,
     transcription: Option<Transcription>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            wake: Some(Wake::default()),
+            glass_cursor: true,
+            transcription: None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -23,10 +39,12 @@ struct Transcription {
 }
 
 impl AppSettings {
-    fn transcription_enabled(home: &Path) -> Result<bool> {
-        let app: Self = cyberhand_config::read_jsonc(home, "app")?;
-        let Some(service) = app.transcription else {
-            return Ok(false);
+    pub fn validate(&self) -> Result<()> {
+        if let Some(wake) = &self.wake {
+            wake.validate()?;
+        }
+        let Some(service) = &self.transcription else {
+            return Ok(());
         };
         let url = service.url.parse::<http::Uri>()?;
         ensure!(
@@ -38,7 +56,7 @@ impl AppSettings {
                 && !service.api_key_env.contains(['=', '\0']),
             "expected a transcription endpoint and key environment variable"
         );
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -47,6 +65,10 @@ pub enum Command {
     Show,
     Hide,
     Help,
+    Settings,
+    Capture,
+    Candidate(crate::wake::Chord),
+    Apply(Setting, bool),
     Status,
     Models,
     Efforts,
@@ -107,6 +129,8 @@ pub struct Controls {
     transcription: bool,
     selected: String,
     level: Option<String>,
+    pub app: AppSettings,
+    pub wake_failed: bool,
     pub chinese: bool,
     pub available: bool,
     pub failed: bool,
@@ -119,15 +143,25 @@ impl Controls {
 
     // Resolve everything before committing a reload. An invalid edit on
     // disk must not partially replace a valid model/effort pair in memory.
-    pub fn reload(&mut self) -> Result<()> {
-        let result = cyberhand_config::home().and_then(|home| self.load(&home));
+    pub fn reload(&mut self, bind: impl FnOnce(Option<&Wake>) -> Result<()>) -> Result<()> {
+        let result = cyberhand_config::home().and_then(|home| self.load_with(&home, bind));
         self.failed = result.is_err();
         result
     }
 
+    #[cfg(test)]
     fn load(&mut self, home: &Path) -> Result<()> {
+        self.load_with(home, |_| Ok(()))
+    }
+
+    fn load_with(
+        &mut self,
+        home: &Path,
+        bind: impl FnOnce(Option<&Wake>) -> Result<()>,
+    ) -> Result<()> {
         let config = Config::read(home)?;
-        let transcription = AppSettings::transcription_enabled(home)?;
+        let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
+        app.validate()?;
         let profiles = config
             .models
             .into_iter()
@@ -157,7 +191,15 @@ impl Controls {
                 next.effort(&id, Some(level))?;
             }
         }
-        self.transcription = transcription;
+        // A busy shortcut should not prevent loading the rest of the
+        // catalog on first launch. Keep the actual active shortcut visible.
+        let mut app = app;
+        self.wake_failed = bind(app.wake.as_ref()).is_err();
+        if self.wake_failed {
+            app.wake = self.app.wake.take();
+        }
+        self.transcription = app.transcription.is_some();
+        self.app = app;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
@@ -295,6 +337,11 @@ impl Controls {
         let mut items = vec![
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
+            (
+                "settings",
+                self.tr("外观和唤醒键", "Appearance and shortcut"),
+                Settings,
+            ),
             ("status", self.tr("查看当前状态", "Show status"), Status),
             (
                 "reload",
@@ -351,7 +398,9 @@ impl Controls {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
         for item in self.commands(task) {
-            if let Some(command @ (Status | Reload | Help | Stop | Resume | Quit)) = item.command {
+            if let Some(command @ (Status | Settings | Reload | Help | Stop | Resume | Quit)) =
+                item.command
+            {
                 items.push(Item::new(item.hint, command));
             }
         }
@@ -379,6 +428,37 @@ fn clean(value: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn busy_shortcut_retains_previous_registration_and_invalid_edits_do_not_register() -> Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.json");
+        let mut c = Controls::default();
+        fs::write(&path, r#"{"wake":{"keys":["alt+q"]},"glass_cursor":false}"#)?;
+        c.load_with(home.path(), |wake| {
+            assert_eq!(wake.unwrap().label(), "Alt+Q");
+            anyhow::bail!("busy")
+        })?;
+        assert!(c.wake_failed && !c.app.glass_cursor);
+        assert_eq!(c.app.wake, Some(Wake::default()));
+        for invalid in [
+            r#"{"keys":[]}"#,
+            r#"{"keys":["alt","x"]}"#,
+            r#"{"interval_ms":0}"#,
+        ] {
+            fs::write(&path, format!(r#"{{"wake":{invalid}}}"#))?;
+            assert!(
+                c.load_with(home.path(), |_| panic!("invalid hotkey"))
+                    .is_err()
+            );
+            assert_eq!(c.app.wake, Some(Wake::default()));
+        }
+        fs::write(path, r#"{"wake":null}"#)?;
+        c.load(home.path())?;
+        assert!(!c.wake_failed && c.app.wake.is_none() && c.app.glass_cursor);
+        Ok(())
+    }
 
     #[test]
     fn speech_tracks_the_selected_protocol_and_the_optional_desktop_service() {

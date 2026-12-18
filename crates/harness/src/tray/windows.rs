@@ -2,6 +2,7 @@
 //! ones. Keep this tiny owner alive independently of the GPU input window.
 use super::{Event, SIDE, pixels};
 use crate::controls::{Command, Menu};
+use crate::wake::Chord;
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
@@ -11,7 +12,11 @@ use windows_sys::Win32::{
     Foundation::*,
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics},
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -47,6 +52,13 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     _ => None,
                 },
                 RECALL => Some(Event::Invoke(Command::Show)),
+                WM_HOTKEY => Some(Event::Shortcut(
+                    Chord {
+                        modifiers: l as u8 & 15,
+                        key: (l >> 16) as u8,
+                    },
+                    GetMessageTime() as u32,
+                )),
                 WM_CLOSE => Some(Event::Invoke(Command::Quit)),
                 value if value != 0 && value == cb.recreated => Some(Event::Reinstall),
                 _ => return DefWindowProcW(hwnd, msg, w, l),
@@ -64,6 +76,7 @@ pub struct Tray {
     hwnd: HWND,
     callback: Box<Callback>,
     installed: bool,
+    hotkeys: Vec<Chord>,
 }
 
 // Serialize just discovery and owner creation. The logon id scopes the
@@ -154,8 +167,46 @@ impl Tray {
                 hwnd,
                 callback,
                 installed: false,
+                hotkeys: Vec::new(),
             }))
         }
+    }
+
+    pub fn bind(&mut self, keys: &[Chord]) -> Result<()> {
+        // The id is unique for a modifier mask and virtual key. Register
+        // additions before retiring old keys so a conflict never strands
+        // a parked editor. Only distinct chords need a native registration.
+        let id = |k: Chord| (i32::from(k.modifiers) << 8) | i32::from(k.key);
+        let mut next = Vec::new();
+        // SAFETY: This thread owns the notification window and releases
+        // its registrations before destroying it.
+        unsafe {
+            for &k in keys {
+                if next.contains(&k) {
+                    continue;
+                }
+                if !self.hotkeys.contains(&k)
+                    && RegisterHotKey(
+                        self.hwnd,
+                        id(k),
+                        u32::from(k.modifiers) | MOD_NOREPEAT,
+                        u32::from(k.key),
+                    ) == 0
+                {
+                    let error = std::io::Error::last_os_error();
+                    for added in next.iter().filter(|k| !self.hotkeys.contains(k)) {
+                        UnregisterHotKey(self.hwnd, id(*added));
+                    }
+                    return Err(error.into());
+                }
+                next.push(k);
+            }
+            for old in self.hotkeys.iter().filter(|k| !next.contains(k)) {
+                UnregisterHotKey(self.hwnd, id(*old));
+            }
+        }
+        self.hotkeys = next;
+        Ok(())
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -228,6 +279,7 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        let _ = self.bind(&[]);
         // SAFETY: Remove the icon before releasing its callback target.
         unsafe {
             if self.installed {

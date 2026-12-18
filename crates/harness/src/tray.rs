@@ -16,6 +16,9 @@ pub use linux::Tray;
 
 pub enum Event {
     Invoke(Command),
+    Shortcut(crate::wake::Chord, u32),
+    #[cfg(target_os = "linux")]
+    WakeLost,
     Available(bool),
     Popup(i32, i32),
     #[cfg(windows)]

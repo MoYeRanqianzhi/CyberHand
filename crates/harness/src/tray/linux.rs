@@ -28,6 +28,8 @@ use std::{
 };
 use winit::event_loop::EventLoopProxy;
 
+mod shortcut;
+
 const SNI: &str = "org.kde.StatusNotifierItem";
 const ITEM: &str = "/StatusNotifierItem";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -36,6 +38,8 @@ const PATH: &str = "/MenuBar";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub struct Tray {
+    proxy: EventLoopProxy<Event>,
+    listener: Option<shortcut::Listener>,
     latest: Arc<Mutex<Option<Menu>>>,
     wake: Option<UnixStream>,
 }
@@ -70,6 +74,7 @@ impl Tray {
         wake.set_nonblocking(true)?;
         let latest = Arc::new(Mutex::new(None));
         let inbox = Arc::clone(&latest);
+        let events = proxy.clone();
         thread::Builder::new().name("panel".into()).spawn(move || {
             if let Err(e) = serve(conn, read, inbox, &proxy) {
                 eprintln!("Desktop panel disconnected: {e}");
@@ -78,6 +83,8 @@ impl Tray {
         })?;
         // Activation is available whether or not a panel owns the watcher.
         Ok(Some(Self {
+            proxy: events,
+            listener: None,
             latest,
             wake: Some(wake),
         }))
@@ -103,6 +110,7 @@ impl Tray {
             }
             Err(error) => return Err(error.into()),
         };
+        let events = proxy.clone();
         thread::Builder::new()
             .name("recall".into())
             .spawn(move || {
@@ -117,9 +125,26 @@ impl Tray {
                 let _ = proxy.send_event(Event::Available(false));
             })?;
         Ok(Some(Self {
+            proxy: events,
+            listener: None,
             latest: Arc::default(),
             wake: None,
         }))
+    }
+
+    pub fn bind(&mut self, keys: &[crate::wake::Chord]) -> Result<()> {
+        if keys.is_empty() {
+            if let Some(mut listener) = self.listener.take() {
+                listener.bind(&[])?;
+            }
+        } else if let Some(listener) = &mut self.listener {
+            listener.bind(keys)?;
+        } else {
+            let mut listener = shortcut::Listener::new(self.proxy.clone())?;
+            listener.bind(keys)?;
+            self.listener = Some(listener);
+        }
+        Ok(())
     }
 
     pub fn update(&mut self, menu: &Menu) {
