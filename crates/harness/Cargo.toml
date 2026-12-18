@@ -13,6 +13,8 @@ bytemuck = "1"
 cosmic-text = "0.18.2"
 cyberhand-computer-use = { path = "../computer-use", version = "0.1.0" }
 cyberhand-config = { path = "../config", version = "0.1.0" }
+http = "1"
+serde = { version = "1", features = ["derive"] }
 # Decode local previews in process. Keep animation, parallel decoding and
 # unrelated formats out of the desktop application and the CLI.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

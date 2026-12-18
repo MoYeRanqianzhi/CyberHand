@@ -15,7 +15,7 @@ mod tray;
 use anyhow::{Context, Result};
 use controls::{Command, Controls, Item};
 use glass::Backdrop;
-use input::{Action, Input, Line, Task};
+use input::{Action, Input, Line, Task, VoiceIcon};
 use palette::Panel;
 use placement::{Placement, Target, text_origin};
 use render::{Canvas, Frame};
@@ -47,7 +47,6 @@ struct Preview {
     pressed: Option<(Target, Action)>,
     dragging: bool,
     modifiers: ModifiersState,
-    wave: Option<Instant>,
     dropped: Option<Instant>,
     files_changed: bool,
     thumbnails: thumbnail::Thumbnails,
@@ -124,7 +123,6 @@ impl Preview {
             pressed: None,
             dragging: false,
             modifiers: ModifiersState::empty(),
-            wave: None,
             dropped: None,
             files_changed: false,
             thumbnails: thumbnail::Thumbnails::default(),
@@ -163,7 +161,11 @@ impl Preview {
         self.tooltip.aim(None);
         self.frame.hovered = None;
         self.changed = Instant::now();
-        self.wave = None;
+        // Reconfiguring the IME in the middle of a composition can
+        // commit it. Only the native voice strip suspends text entry.
+        if (self.frame.voice == VoiceIcon::Keyboard) != self.input.native() {
+            self.window.set_ime_allowed(!self.input.native());
+        }
         self.line.layout(&self.input, &mut self.frame);
         self.thumbnails.sync(&mut self.frame.cards);
         self.canvas.renderer.update_text(&self.line);
@@ -185,7 +187,8 @@ impl Preview {
             let raised = card.selected || Some(card.id) == self.frame.hovered;
             card.lift += (u8::from(raised) as f32 - card.lift) * 0.42;
         }
-        self.frame.blink = if self.input.overflow
+        self.frame.blink = if self.input.native()
+            || self.input.overflow
             || self.input.hovering_files
             || self.input.selected()
             || !self.window.has_focus()
@@ -201,10 +204,6 @@ impl Preview {
         self.frame.ripple = self.dropped.map_or(0., |start| {
             (1. - (now - start).as_secs_f32() / 0.65).max(0.)
         });
-        self.frame.voice = self.wave.map_or(0., |start| {
-            let t = (now - start).as_secs_f32();
-            (t * 9.).min((2.4 - t) * 4.).clamp(0., 1.)
-        });
         self.canvas.draw(&self.frame)?;
         // Keep the material moving when focus belongs to another app.
         // Slow reflections need fewer frames without the text caret.
@@ -214,7 +213,7 @@ impl Preview {
     }
 
     fn place(&mut self, extend: bool) {
-        if self.input.pending.is_empty() && !self.input.empty() {
+        if !self.input.native() && self.input.pending.is_empty() && !self.input.empty() {
             let x = self.mouse[0] - (placement::TEXT_INSET * self.frame.scale).round();
             self.input.place(self.line.hit(x), extend);
             self.update();
@@ -228,6 +227,7 @@ impl Preview {
             self.frame.scale,
             &self.frame.cards,
             self.frame.hovered,
+            self.input.voice_icon() != VoiceIcon::None,
         )
     }
 
@@ -251,11 +251,25 @@ impl Preview {
             return;
         }
         match self.input.activate(enter) {
-            Some(Action::Voice) => {
-                self.wave = Some(Instant::now());
-                self.window.request_redraw();
+            Some(Action::Transcribe) => {
+                // Stand in for the microphone and recognition service.
+                // Finish this gesture with one normal edit, never a send.
+                self.input.replace(if self.line.chinese {
+                    "这是一段转写示例"
+                } else {
+                    "Sample dictated text"
+                });
+                self.update();
             }
             Some(_) => self.update(),
+            None if self.input.unsupported_audio() => {
+                self.panel = Panel::notice(if self.line.chinese {
+                    "当前模型不支持音频附件"
+                } else {
+                    "This model cannot receive audio attachments"
+                });
+                self.window.request_redraw();
+            }
             None => {}
         }
     }
@@ -365,6 +379,9 @@ impl Preview {
                 self.modifiers = ModifiersState::empty();
                 self.window.request_redraw();
             }
+            // Disabling the IME does not retract events already queued
+            // for the old editor. The voice strip has its own byte offsets.
+            WindowEvent::Ime(_) if self.input.native() => {}
             WindowEvent::Ime(Ime::Preedit(text, cursor))
                 if !text.is_empty() || !self.input.pending.is_empty() =>
             {
@@ -397,6 +414,8 @@ impl Preview {
                             }
                             self.panel = Panel::default();
                             self.update();
+                        } else if self.input.cancel_voice() {
+                            self.update();
                         } else {
                             self.request = Some(Command::Hide);
                         }
@@ -422,6 +441,14 @@ impl Preview {
                         }
                         return Ok(());
                     }
+                    // Menus still get navigation keys above. No editor
+                    // shortcut may change parked text, even under a notice.
+                    Key::Named(NamedKey::Backspace | NamedKey::Delete)
+                        if self.input.native() && !key.repeat && !self.panel.active() =>
+                    {
+                        self.input.delete_voice_file();
+                    }
+                    _ if self.input.native() => return Ok(()),
                     Key::Character("z" | "Z") if self.modifiers.control_key() => self.input.undo(),
                     Key::Named(NamedKey::ArrowLeft) => self.input.step(false, shift),
                     Key::Named(NamedKey::ArrowRight) => self.input.step(true, shift),
@@ -445,7 +472,7 @@ impl Preview {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = [position.x as f32, position.y as f32];
                 let target = self.target();
-                let hover = target == Target::Button;
+                let hover = target == Target::Button && self.input.action() != Action::Disabled;
                 let card = match target {
                     Target::Card(id) | Target::Remove(id) => Some(id),
                     Target::Text if !self.dragging => {
@@ -487,10 +514,14 @@ impl Preview {
                 self.tooltip
                     .aim(card.filter(|_| target == Target::Text && !self.input.hovering_files));
                 self.window.set_cursor(
-                    if hover || matches!(target, Target::Remove(_) | Target::Card(_)) {
+                    if hover
+                        || matches!(target, Target::Remove(_) | Target::Card(_) | Target::Speech)
+                    {
                         CursorIcon::Pointer
                     } else if target == Target::Handle && !self.dragging {
                         CursorIcon::Grab
+                    } else if self.input.native() || target == Target::Button {
+                        CursorIcon::Default
                     } else {
                         CursorIcon::Text
                     },
@@ -521,7 +552,7 @@ impl Preview {
                         self.update();
                         return Ok(());
                     }
-                    self.dragging = target == Target::Text;
+                    self.dragging = target == Target::Text && !self.input.native();
                     self.pressed = (!self.dragging).then(|| (target, self.input.action()));
                     if self.dragging {
                         self.place(self.modifiers.shift_key());
@@ -541,6 +572,13 @@ impl Preview {
                             Target::Card(id) => {
                                 self.input.select_file(id);
                                 self.update();
+                            }
+                            Target::Speech
+                                if !self.panel.active() || self.panel.expires.is_some() =>
+                            {
+                                if self.input.toggle_voice() {
+                                    self.update();
+                                }
                             }
                             Target::Button => self.activate(false),
                             _ => {}
@@ -581,6 +619,7 @@ impl App {
         if let Some(v) = &self.preview {
             v.window.focus_window();
         } else {
+            self.parked.set_voice(self.controls.voice());
             let v = Preview::open(events, std::mem::take(&mut self.parked))?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
@@ -620,6 +659,7 @@ impl App {
                     // in-flight composition or a stale hover target.
                     v.window.set_visible(false);
                     v.input.pending.clear();
+                    v.input.cancel_voice();
                     v.input.hovering_files = false;
                     self.parked = std::mem::take(&mut v.input);
                     drop(v);
@@ -670,11 +710,20 @@ impl App {
             }
             Model(_) | Effort(_, _) | Reload => {
                 let c = &mut self.controls;
+                let destination = matches!(cmd, Model(_) | Reload);
                 let result = match cmd {
                     Model(id) => c.model(&id),
                     Effort(id, level) => c.effort(&id, level),
                     _ => c.reload(),
                 };
+                if destination
+                    && result.is_ok()
+                    && let Some(v) = &mut self.preview
+                {
+                    v.input.set_voice(c.voice());
+                    v.pressed = None;
+                    v.update();
+                }
                 let message = if result.is_err() {
                     c.tr(
                         "无法应用，请检查模型和配置",

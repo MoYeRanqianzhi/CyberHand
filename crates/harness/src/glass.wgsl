@@ -13,6 +13,7 @@ struct Frame {
     centerY: f32, shadow: f32, halfHeight: f32, corner: f32,
     inset: f32, buttonRadius: f32, rise: f32, fileHover: f32,
     ripple: f32, cardSide: f32, info: vec2f,
+    textWidth: f32, speechOffset: f32, padding: vec2f,
     items: array<Item, 76>,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
@@ -129,11 +130,15 @@ fn emblem(point: vec2f, t: f32) -> vec4f {
     return coat(layer, pearl, inside(d) * min(1., light));
 }
 
-// The five symbol paths share a 40-unit grid. A bent arrow signals a
+// The primary symbol paths share a 40-unit grid. A bent arrow signals a
 // change of direction within a task. Values match Action.
 fn symbol(p: vec2f, t: f32) -> f32 {
     var mark = 30.;
-    if u.action == 4. {
+    if u.action == 6. {
+        // Finishing dictation inserts text. Only the send arrow submits.
+        mark = min(segment(p, vec2f(-7., 0.), vec2f(-2.5, 5.)),
+                   segment(p, vec2f(-2.5, 5.), vec2f(7., -5.))) - 1.45;
+    } else if u.action == 4. {
         // The optical center of a play triangle lies left of its bounds.
         let q = vec2f(p.x, abs(p.y));
         let edge = vec2f(-11., 6.6);
@@ -156,7 +161,7 @@ fn symbol(p: vec2f, t: f32) -> f32 {
         let tip = vec2f(8. - p.x, abs(p.y + 3.));
         let head = length(tip - vec2f(clamp(.5 * (tip.x + tip.y), 0., 5.5)));
         mark = min(head, shaft) - 1.24;
-    } else if u.action == 1. {
+    } else if u.action == 1. || u.action == 5. {
         let q = vec2f(abs(p.x), p.y);
         let e = q - vec2f(0., -8.);
         let tip = length(e - vec2f(clamp(.5 * (e.x + e.y), 0., 7.)));
@@ -165,7 +170,7 @@ fn symbol(p: vec2f, t: f32) -> f32 {
         for (var i = -2; i <= 2; i++) {
             let fi = f32(i);
             let h = 2. + 5.5 * bell(fi + .6) + 3.8 * bell(1.5 * (fi - 1.));
-            let v = mix(h, 5. + 3.9 * sin(8. * t + fi * 2.2), max(u.voice, u.hover * .62));
+            let v = mix(h, 5. + 3.9 * sin(8. * t + fi * 2.2), u.hover * .62);
             mark = min(mark, length(vec2f(p.x - fi * 4.3, max(abs(p.y) - v, 0.))) - 1.22);
         }
     }
@@ -206,9 +211,47 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     let pearl = mix(vec3f(.73, .93, 1.), vec3f(1.), smoothstep(-.45, .25, -p.y));
     // The wide stop and resume shapes transmit the desktop through
     // their center. The narrower arrow and waveform keep a clear stroke.
-    let fill = select(.9,.34,u.action>=3. && u.fileHover<.5);
+    let fill = select(.9, .34, (u.action == 3. || u.action == 4.) && u.fileHover < .5);
     lens = coat(lens, pearl, inside(mark - .12) * mix(fill,1.,bell((mark+.5)/.93)));
-    return mix(under, lens, inside(d));
+    let strength = select(1., .43 + .57 * u.fileHover, u.action == 5.);
+    return mix(under, lens, inside(d) * strength);
+}
+
+// A compact switch sits to the left of the primary action. Its glyph
+// describes the available transition: speak, return to typing, or cancel.
+fn speech(p: vec2f, base: vec4f) -> vec4f {
+    let d = length(p) - 14.;
+    var mark = 20.;
+    if u.voice == 2. {
+        let edge = abs(box(p, vec2f(7.7, 5.5), 1.9)) - .65;
+        let dotX = p.x - 3.3 * clamp(round(p.x / 3.3), -1., 1.);
+        let keys = length(vec2f(dotX, p.y + 1.7)) - .83;
+        let space = box(p - vec2f(0., 1.8), vec2f(4., .68), .6);
+        mark = min(edge, min(keys, space));
+    } else if u.voice == 3. {
+        let q = abs(p);
+        mark = length(q - vec2f(clamp(.5 * (q.x + q.y), 0., 4.25))) - 1.1;
+    } else {
+        let i = clamp(round(p.x / 3.), -2., 2.);
+        let h = 1.5 + 4.6 * bell(i + .65) + 2.9 * bell(1.5 * (i - 1.));
+        mark = length(vec2f(p.x - i * 3., max(0., abs(p.y) - h))) - .91;
+    }
+    var layer = coat(base, vec3f(.21, .32, .8), .12 * inside(d));
+    layer = coat(layer, vec3f(.63, .89, 1.), .36 * bell((d + 1.4) / 1.5));
+    layer = coat(layer, vec3f(1.), (.56 - .018 * p.y) * bell((d + .5) / .65));
+    layer = coat(layer, vec3f(.05, .11, .38), .7 * bell((mark - .24) / 1.26));
+    return coat(layer, vec3f(.95, 1., 1.), inside(mark));
+}
+
+// The preview animates synthetic levels without sampling a microphone.
+fn waveform(p: vec2f, base: vec4f, t: f32) -> vec4f {
+    let i = clamp(round(p.x / 5.), -6., 6.);
+    let level = sin(5.3 * t + .85 * i) + .6 * sin(8.1 * t - 1.5 * i);
+    let h = 1.3 + (5.2 + 3. * level) * bell(i / 4.65);
+    let d = length(vec2f(p.x - i * 5., max(0., abs(p.y) - h))) - 1.32;
+    let tint = mix(vec3f(.37, .97, 1.), vec3f(.84, .73, 1.), .5 + i / 12.);
+    var layer = coat(base, vec3f(.07, .16, .55), .62 * bell((d - .22) / 1.48));
+    return coat(layer, mix(tint, vec3f(1.), .48 - .036 * p.y), inside(d));
 }
 
 // Tile and inline glyphs use the same 40-unit drawing grid. The small
@@ -265,7 +308,7 @@ fn attachment(frag: vec2f, item: Item) -> vec4f {
     let white = vec3f(1.);
     if item.card < .5 {
         let x = frag.x - u.textOrigin.x;
-        if x < 0. || x >= f32(textureDimensions(ink).x) {return vec4f(0.);}
+        if x < 0. || x >= u.textWidth {return vec4f(0.);}
         let d = box(point, vec2f(item.halfWidth, 11.), 9.);
         // Keep the hover tint near the contrast brush's crossover.
         // Otherwise the extra blue can invert parts of a single name.
@@ -454,9 +497,13 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     if abs(emblemPoint.x) < 27. {
         let logo = emblem(emblemPoint, t);
         body = body * (1. - logo.a) + logo;
-    } else if abs(control.x) < 26. {
+    } else if abs(control.x) < 23. {
         body = button(control, body, t);
-    } else if all(label >= vec2f(0.)) && all(label < maskSize) {
+    } else if u.voice > 0. && abs(control.x + u.speechOffset) < 16. {
+        body = speech(control + vec2f(u.speechOffset, 0.), body);
+    } else if u.voice >= 2. && maskSize.x - u.textWidth > (u.speechOffset + 1.) * u.scale && abs(control.x + 99.) < 36. {
+        body = waveform(control + vec2f(99., 0.), body, t);
+    } else if all(label >= vec2f(0.)) && label.x < u.textWidth && label.y < maskSize.y {
         // Read the defocused field along the text midline. A local ink
         // choice leaves unused space completely clear, even across a split
         // desktop. Give only the glyph edges a little opposing light.

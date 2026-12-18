@@ -6,7 +6,9 @@ use std::{fs, io::ErrorKind, path::Path};
 
 /// An explicit .jsonc file and its .json spelling must never silently mask
 /// one another. In particular, the same cursor policy must apply everywhere.
-pub(crate) fn read<T: DeserializeOwned + Default>(home: &Path, name: &str) -> Result<T> {
+/// Callers supply a trusted settings basename without an extension and
+/// own the schema. An absent settings file yields the type's default.
+pub fn read<T: DeserializeOwned + Default>(home: &Path, name: &str) -> Result<T> {
     let json = home.join(format!("{name}.json"));
     let jsonc = home.join(format!("{name}.jsonc"));
     let mut data = match fs::read(&json) {

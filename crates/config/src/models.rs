@@ -110,6 +110,19 @@ struct Provider {
     redirected: bool,
 }
 
+impl Model {
+    /// A catalog can describe more modalities than its wire protocol
+    /// carries. Check both before offering an input or opening its file.
+    pub fn supports_input(&self, modality: Modality) -> bool {
+        self.input.contains(&modality)
+            && match modality {
+                Modality::Text | Modality::Image => true,
+                Modality::Audio => self.api != Api::Anthropic,
+                Modality::Video => self.api == Api::Chat,
+            }
+    }
+}
+
 fn unique<T: PartialEq>(values: &[T]) -> bool {
     values
         .iter()
