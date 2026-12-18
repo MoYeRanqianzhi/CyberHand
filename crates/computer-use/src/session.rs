@@ -214,29 +214,42 @@ impl GoalIndex {
     // Logs are append-only under the task lock. The first unexamined byte
     // is either the first user event or the old EOF. Starting there also
     // observes a goal appended by another process after many direct actions.
-    fn first(&self, meta: &Metadata, mut reader: BufReader<&File>) -> Result<Option<Entry>> {
+    fn first(
+        &self,
+        meta: &Metadata,
+        reader: &mut BufReader<File>,
+        start: u64,
+        end: u64,
+        buffered: bool,
+    ) -> Result<Option<Entry>> {
         let task = Uuid::parse_str(&meta.session)?;
-        let mut offset = reader.stream_position()?;
-        if let Some((previous, start)) = self.0.get()
-            && previous == task
-            && start > offset
-            && start <= reader.get_ref().metadata()?.len()
-        {
-            offset = reader.seek(SeekFrom::Start(start))?;
+        let mut offset = match self.0.get() {
+            Some((previous, at)) if previous == task && (start..=end).contains(&at) => at,
+            _ => start,
+        };
+        // The header read can cover a short journal through EOF. Consuming
+        // its prefix leaves the underlying file ready to append. Otherwise
+        // seek straight to the first unchecked event after any tail repair.
+        if buffered {
+            reader.consume((offset - start) as usize);
+        } else if offset < end {
+            reader.seek(SeekFrom::Start(offset))?;
         }
         let mut line = Vec::new();
-        let found = loop {
+        let mut found = None;
+        while offset < end {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break None;
-            }
             let event = Entry::parse(&line, offset, meta.version)?;
             if event.role == "user" {
-                break Some(event);
+                found = Some(event);
+                break;
             }
             offset += n as u64;
-        };
+        }
+        if !buffered && found.is_some() {
+            reader.seek(SeekFrom::Start(end))?;
+        }
         self.0.set(Some((task, offset)));
         Ok(found)
     }
@@ -438,34 +451,45 @@ impl Session {
         } else {
             // Windows append-only handles cannot repair a torn final record.
             // The task lock excludes other writers until this handle closes.
-            let (mut f, len) = checked_file(&path, OpenOptions::new().read(true).write(true))
+            let (f, len) = checked_file(&path, OpenOptions::new().read(true).write(true))
                 .context("cannot open task")?;
-            let mut reader = BufReader::new(&f);
+            let mut reader = BufReader::new(f);
             let mut header = String::new();
             ensure!(reader.read_line(&mut header)? != 0, "empty task");
             let meta: Metadata = serde_json::from_str(&header)?;
             ensure!(meta.session == id, "session ID mismatch");
             ensure!(meta.version <= 2, "unsupported task log version");
             let start = header.len() as u64;
-            drop(reader);
-            let end = prepare_append(&mut f, &path, start, len, meta.version)?;
+            // A complete buffered suffix also proves the file cursor is
+            // at EOF. A short read, missing newline or larger log still
+            // takes the normal tail check and recovery path.
+            let tail = reader.buffer();
+            let buffered = start + tail.len() as u64 == len
+                && tail.last().or_else(|| header.as_bytes().last()) == Some(&b'\n');
+            let end = if buffered {
+                len
+            } else {
+                prepare_append(reader.get_mut(), &path, start, len, meta.version)?
+            };
             let start = start + u64::from(!header.ends_with('\n'));
             // A direct action only needs the first goal when it has a title.
             // Plain actions need the header, even after thousands of strokes.
             match load {
                 History::Header => {}
                 History::FirstGoal(index) => {
-                    f.seek(SeekFrom::Start(start))?;
-                    projection
-                        .history
-                        .extend(index.first(&meta, BufReader::new(&f))?);
-                    f.seek(SeekFrom::Start(end))?;
+                    projection.history.extend(index.first(
+                        &meta,
+                        &mut reader,
+                        start,
+                        end,
+                        buffered,
+                    )?);
                 }
                 History::All => {
-                    projection = Projection::read(&mut f, start, end, meta.version)?;
+                    projection = Projection::read(reader.get_mut(), start, end, meta.version)?;
                 }
             }
-            (f, end)
+            (reader.into_inner(), end)
         };
         Ok(Self {
             id,
@@ -1084,6 +1108,53 @@ mod tests {
         let bytes = fs::read(&path)?;
         assert!(open(Some(id)).is_err());
         assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn title_reads_leave_the_writer_at_the_complete_or_repaired_end() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let index = GoalIndex::default();
+        for padding in [8, 16_384] {
+            let mut task = Session::open(home.path(), None, false, "a".into(), "dir".into())?;
+            let id = task.id.clone();
+            let path = task.log_path().to_owned();
+            task.record("direct", "first")?;
+            drop(task);
+            let open = |load| {
+                Session::open_for(
+                    home.path(),
+                    Some(id.clone()),
+                    false,
+                    "a".into(),
+                    "dir".into(),
+                    load,
+                )
+            };
+            let title = || open(History::FirstGoal(&index));
+            let mut task = title()?;
+            assert!(task.history.is_empty());
+            task.record("user", "keep")?;
+            task.record("direct", &"x".repeat(padding))?;
+            drop(task);
+            // Finding the goal early must not overwrite the bytes after it.
+            let mut task = title()?;
+            assert_eq!(task.goal(""), "keep");
+            task.record("direct", "after")?;
+            task.log.write_all(br#"{"id":"#)?;
+            drop(task);
+            let mut task = title()?;
+            assert_eq!(task.goal(""), "keep");
+            task.record("direct", "last")?;
+            drop(task);
+            let task = open(History::All)?;
+            assert_eq!(task.next_id(), fs::metadata(path)?.len());
+            assert_eq!(task.history.len(), 6);
+            assert_eq!(task.history[2].text, "x".repeat(padding));
+            assert_eq!(task.history[3].text, "after");
+            assert_eq!(task.history[4].role, "interrupted");
+            assert_eq!(task.history[5].text, "last");
+        }
         Ok(())
     }
 
