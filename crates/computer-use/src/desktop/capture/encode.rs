@@ -18,6 +18,7 @@ pub(super) struct Encoder {
     size: Point,
     rows: usize,
     group: usize,
+    references: usize,
     bands: Vec<Band>,
 }
 
@@ -30,28 +31,30 @@ struct Band {
     encoder: JpegEncoder,
     reference: Option<Box<[u8]>>,
     repeats: u8,
-    cacheable: bool,
 }
 
 impl Band {
-    fn new(cacheable: bool) -> Result<Self> {
+    fn new() -> Result<Self> {
         Ok(Self {
             encoder: JpegEncoder::new()?,
             reference: None,
-            cacheable,
             repeats: 0,
         })
     }
 
-    fn compress(&mut self, image: turbojpeg::Image<&[u8]>) -> Result<()> {
+    fn compress(&mut self, image: turbojpeg::Image<&[u8]>, free: &mut usize) -> Result<()> {
         let pixels = image.pixels;
         let before = self.encoder.output.len();
         let changed = self.reference.take().is_some();
+        // A changing strip gives up its place to another quiet strip in
+        // the same group. No other thread can claim this group's space.
+        *free += usize::from(changed);
         self.encoder.compress(image)?;
-        if self.cacheable && !changed && before == self.encoder.output.len() {
+        if *free > 0 && !changed && before == self.encoder.output.len() {
             self.repeats += 1;
             if self.repeats == 2 {
                 self.reference = Some(pixels.into());
+                *free -= 1;
             }
         } else {
             self.repeats = 0;
@@ -75,16 +78,25 @@ impl Encoder {
     fn with_bands(size: Point, threads: usize) -> Result<Self> {
         let [w, h] = size.map(|n| n as usize);
         // Within the full-frame budget, aim for one strip per 240 Ki
-        // pixels and distribute whole strips evenly. Above it, split
-        // each worker's share in two and allow only alternate strips
-        // to retain up to 4 MiB each.
+        // pixels and distribute whole strips evenly.
         let fits = w * h <= CACHE_BYTES / 4;
         let count = if threads == 1 {
             1
         } else if fits {
             threads * (w * h).div_ceil(threads * BAND_PIXELS).max(2)
         } else {
-            threads * 2
+            // Each group can retain 4 MiB. Try up to eight strips per
+            // group and minimize the MCU rows that still require JPEG
+            // work on a quiet screen. Prefer fewer strips on a tie.
+            let rows = h.div_ceil(threads * MCU);
+            let budget = MAX_REFERENCE / (4 * w * MCU);
+            let strips = (2..=8)
+                .min_by_key(|&n| {
+                    let height = rows.div_ceil(n);
+                    (rows.div_ceil(height) - budget / height) * height
+                })
+                .unwrap();
+            threads * strips
         };
         let rows = h.div_ceil(count * MCU) * MCU;
         // DRI stores the number of MCUs between restarts in two bytes.
@@ -95,16 +107,21 @@ impl Encoder {
             rows
         };
         let count = h.div_ceil(rows);
-        let bands = (0..count)
-            .map(|i| {
-                let height = rows.min(h - i * rows);
-                Band::new((fits || i % 2 == 0) && w * height <= MAX_REFERENCE / 4)
-            })
-            .collect::<Result<_>>()?;
+        let group = count.div_ceil(threads);
+        // Charge the final partial strip as a whole one. Smaller frames
+        // can keep every strip, subject to the single-reference limit.
+        let bytes = w * rows.min(h) * 4;
+        let references = if fits && bytes <= MAX_REFERENCE {
+            group
+        } else {
+            MAX_REFERENCE / bytes
+        };
+        let bands = (0..count).map(|_| Band::new()).collect::<Result<_>>()?;
         Ok(Self {
             size,
             rows,
-            group: count.div_ceil(threads),
+            group,
+            references,
             bands,
         })
     }
@@ -115,7 +132,8 @@ impl Encoder {
         if self.bands.len() == 1 {
             let band = &mut self.bands[0];
             if band.reference.as_deref() != Some(pixels) {
-                band.compress(image)?;
+                let mut free = self.references - usize::from(band.reference.is_some());
+                band.compress(image, &mut free)?;
             }
             return Ok(Cow::Borrowed(&band.encoder.output));
         }
@@ -131,14 +149,14 @@ impl Encoder {
                 .chunks_mut(self.group)
                 .zip(pixels.chunks(self.group * stride))
                 .map(|(bands, data)| {
-                    let quiet = bands.iter().all(|b| b.reference.is_some());
-                    (quiet, bands, data)
+                    let used = bands.iter().filter(|b| b.reference.is_some()).count();
+                    (used == bands.len(), self.references - used, bands, data)
                 })
                 .collect();
             parts.sort_unstable_by_key(|(quiet, ..)| *quiet);
             let last = parts.len() - 1;
             let mut jobs = Vec::new();
-            for (index, (quiet, bands, data)) in parts.into_iter().enumerate() {
+            for (index, (quiet, mut free, bands, data)) in parts.into_iter().enumerate() {
                 // Peeking skips identical strips once, without spawning a
                 // thread for an unchanged group. The first differing strip
                 // stays in the iterator for the encoder.
@@ -152,11 +170,14 @@ impl Encoder {
                 }
                 let encode = move || -> Result<()> {
                     for (band, chunk) in pending {
-                        band.compress(turbojpeg::Image {
-                            pixels: chunk,
-                            height: chunk.len() / pitch,
-                            ..image
-                        })?;
+                        band.compress(
+                            turbojpeg::Image {
+                                pixels: chunk,
+                                height: chunk.len() / pitch,
+                                ..image
+                            },
+                            &mut free,
+                        )?;
                     }
                     Ok(())
                 };
@@ -251,7 +272,7 @@ mod tests {
     fn measure_jpeg_bands() -> Result<()> {
         use std::{hint::black_box, time::Instant};
 
-        for size @ [w, h] in [[1280, 800], [2560, 1600], [3840, 2160]] {
+        for size @ [w, h] in [[1280, 800], [2560, 1600], [3840, 2160], [4096, 2160]] {
             let mut pixels = vec![245; (w * h * 4) as usize];
             for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (x, y) = (i % w as usize, i / w as usize);
@@ -420,7 +441,16 @@ mod tests {
 
     #[test]
     fn groups_bound_parallelism_and_retained_pixels() -> Result<()> {
-        for size @ [w, h] in [[2560, 1600], [3840, 2160], [4096, 2161], [5120, 2880]] {
+        for size @ [w, h] in [
+            [2560, 1600],
+            [2880, 1800],
+            [3440, 1440],
+            [3840, 2160],
+            [3840, 2400],
+            [4096, 2161],
+            [5120, 2880],
+            [7680, 4320],
+        ] {
             for threads in 1..=MAX_THREADS {
                 let encoder = Encoder::with_bands(size, threads)?;
                 assert!(encoder.bands.len().div_ceil(encoder.group) <= threads);
@@ -428,16 +458,47 @@ mod tests {
                     .bands
                     .iter()
                     .enumerate()
-                    .filter(|(_, band)| band.cacheable)
+                    .filter(|(i, _)| i % encoder.group < encoder.references)
                     .map(|(i, _)| {
                         (h as usize - i * encoder.rows).min(encoder.rows) * w as usize * 4
                     })
                     .sum();
                 assert!(bytes <= CACHE_BYTES);
-                if threads == MAX_THREADS && w <= 3840 {
-                    assert!(bytes > 0);
+                if threads == MAX_THREADS && w <= 5120 {
+                    // A split too coarse to fit a single strip would
+                    // disable reuse even on an entirely quiet desktop.
+                    assert!(bytes >= CACHE_BYTES * 3 / 4, "{size:?}: {bytes}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_strips_can_replace_a_changing_reference() -> Result<()> {
+        // Exercise a one-strip budget on a small image, with two strips
+        // per group and a partial final MCU. Alternate which strip changes.
+        let size = [67, 193];
+        let mut encoder = Encoder::with_bands(size, 2)?;
+        assert_eq!(encoder.group, 2);
+        encoder.references = 1;
+        let mut pixels = vec![0; 67 * 193 * 4];
+        for _ in 0..3 {
+            encoder.compress(&pixels)?;
+        }
+        for moving in [0, 1, 0] {
+            assert!(encoder.bands[moving].reference.is_some());
+            for _ in 0..4 {
+                pixels[moving * encoder.rows * 67 * 4] ^= 255;
+                let encoded = encoder.compress(&pixels)?;
+                let expected = jpeg(&pixels, size)?;
+                let rgb = |data: &[u8]| turbojpeg::decompress(data, turbojpeg::PixelFormat::RGB);
+                assert_eq!(rgb(&encoded)?.pixels, rgb(&expected)?.pixels);
+                for group in encoder.bands.chunks(encoder.group) {
+                    assert!(group.iter().filter(|b| b.reference.is_some()).count() <= 1);
+                }
+            }
+            assert!(encoder.bands[1 - moving].reference.is_some());
         }
         Ok(())
     }
