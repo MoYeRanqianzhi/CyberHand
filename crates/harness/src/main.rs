@@ -6,6 +6,8 @@ mod glass;
 mod input;
 mod placement;
 mod render;
+mod thumbnail;
+mod tooltip;
 
 use anyhow::{Context, Result};
 use glass::Backdrop;
@@ -42,6 +44,8 @@ struct Preview {
     wave: Option<Instant>,
     dropped: Option<Instant>,
     files_changed: bool,
+    thumbnails: thumbnail::Thumbnails,
+    tooltip: tooltip::Tooltip,
     occluded: bool,
 }
 
@@ -126,6 +130,8 @@ impl Preview {
             wave: None,
             dropped: None,
             files_changed: false,
+            thumbnails: thumbnail::Thumbnails::default(),
+            tooltip: tooltip::Tooltip::default(),
             occluded: false,
         };
         preview.ime_location();
@@ -143,16 +149,22 @@ impl Preview {
             self.line.height,
         );
         self.window.set_ime_cursor_area(
-            PhysicalPosition::new((x + self.frame.caret) as i32, y as i32),
+            PhysicalPosition::new(
+                (x + self.frame.caret) as i32,
+                (y - self.frame.rise * self.frame.scale).round() as i32,
+            ),
             PhysicalSize::new(1, self.line.height),
         );
     }
 
     fn update(&mut self) {
         self.files_changed = false;
+        self.tooltip.aim(None);
+        self.frame.hovered = None;
         self.changed = Instant::now();
         self.wave = None;
         self.line.layout(&self.input, &mut self.frame);
+        self.thumbnails.sync(&mut self.frame.cards);
         self.canvas.renderer.update_text(&self.line);
         self.ime_location();
         self.window.request_redraw();
@@ -164,13 +176,24 @@ impl Preview {
         }
         let now = Instant::now();
         self.frame.seconds = (now - self.opened).as_secs_f32();
-        self.frame.blink =
-            if self.input.hovering_files || self.input.selected() || !self.window.has_focus() {
-                0.
-            } else {
-                let t = (now - self.changed).as_secs_f32();
-                (0.5 + 1.6 * (5.5 * (t - 0.3).max(0.)).cos()).clamp(0., 1.)
-            };
+        self.thumbnails
+            .refresh(&mut self.frame.cards, &self.input.files, |slot, pixels| {
+                self.canvas.renderer.upload_photo(slot, pixels)
+            });
+        for card in &mut self.frame.cards {
+            let raised = card.selected || Some(card.id) == self.frame.hovered;
+            card.lift += (u8::from(raised) as f32 - card.lift) * 0.42;
+        }
+        self.frame.blink = if self.input.overflow
+            || self.input.hovering_files
+            || self.input.selected()
+            || !self.window.has_focus()
+        {
+            0.
+        } else {
+            let t = (now - self.changed).as_secs_f32();
+            (0.5 + 1.6 * (5.5 * (t - 0.3).max(0.)).cos()).clamp(0., 1.)
+        };
         self.frame.hover += (u8::from(self.hover) as f32 - self.frame.hover) * 0.32;
         self.frame.file_hover +=
             (u8::from(self.input.hovering_files) as f32 - self.frame.file_hover) * 0.36;
@@ -202,7 +225,8 @@ impl Preview {
             self.mouse,
             self.window.inner_size(),
             self.frame.scale,
-            self.frame.badge_width,
+            &self.frame.cards,
+            self.frame.hovered,
         )
     }
 
@@ -235,6 +259,7 @@ impl Preview {
                         self.frame.scale = placement.scale;
                         self.line.resize(size.width, placement.scale);
                         self.line.layout(&self.input, &mut self.frame);
+                        self.thumbnails.sync(&mut self.frame.cards);
                         self.canvas.resize(size, &self.line, &self.frame)?;
                         self.pressed = None;
                         self.hover = false;
@@ -244,12 +269,20 @@ impl Preview {
             }
             WindowEvent::Resized(_) => self.ime_location(),
             WindowEvent::Occluded(value) => self.occluded = value,
-            WindowEvent::RedrawRequested if !self.occluded => self.draw()?,
+            WindowEvent::RedrawRequested if !self.occluded => {
+                self.draw()?;
+                if let Err(error) = self.show_details(events) {
+                    eprintln!("Cannot open attachment details: {error}");
+                    self.tooltip.aim(None);
+                }
+            }
+            WindowEvent::Moved(_) => self.tooltip.aim(None),
             // Enter and leave affect only visual feedback. A drop can
-            // deliver a batch of paths, so shape the final label once
+            // deliver a batch of paths, so shape the final line once
             // at the next paint instead of once for every file.
             WindowEvent::HoveredFile(_) if !self.input.hovering_files => {
                 self.input.hovering_files = true;
+                self.frame.hovered = None;
                 self.pressed = None;
                 self.dragging = false;
                 self.update();
@@ -267,6 +300,7 @@ impl Preview {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
+                self.tooltip.aim(None);
                 self.dragging = false;
                 self.pressed = None;
                 self.modifiers = ModifiersState::empty();
@@ -300,6 +334,7 @@ impl Preview {
                         self.activate(true);
                         return Ok(());
                     }
+                    Key::Character("z" | "Z") if self.modifiers.control_key() => self.input.undo(),
                     Key::Named(NamedKey::ArrowLeft) => self.input.step(false, shift),
                     Key::Named(NamedKey::ArrowRight) => self.input.step(true, shift),
                     Key::Named(NamedKey::Home) => self.input.place(0, shift),
@@ -323,32 +358,79 @@ impl Preview {
                 self.mouse = [position.x as f32, position.y as f32];
                 let target = self.target();
                 let hover = target == Target::Button;
-                if self.hover != hover || self.dragging {
+                let card = match target {
+                    Target::Card(id) | Target::Remove(id) => Some(id),
+                    Target::Text if !self.dragging => {
+                        let x = (self.mouse[0]
+                            - (placement::TEXT_INSET * self.frame.scale).round())
+                            / self.frame.scale;
+                        let y = (self.mouse[1]
+                            - placement::center_y(
+                                self.window.inner_size().height,
+                                self.frame.scale,
+                            ))
+                            / self.frame.scale;
+                        self.frame
+                            .chips
+                            .iter()
+                            .find(|c| {
+                                (y + self.frame.rise).abs() <= 11.
+                                    && x >= c.left
+                                    && x < c.left + c.width
+                            })
+                            .map(|c| c.id)
+                    }
+                    _ => None,
+                };
+                if self.hover != hover || self.dragging || self.frame.hovered != card {
                     self.window.request_redraw();
                 }
                 self.hover = hover;
-                self.window
-                    .set_cursor(if hover || target == Target::Remove {
+                self.frame.hovered = card;
+                // With many short names, a partially visible chip can
+                // lead the card strip. Bring it into the decoding window
+                // without moving the caret or restarting the hover timer.
+                if let Some(id) = card
+                    && !self.frame.cards.iter().any(|c| c.id == id)
+                {
+                    self.line.layout(&self.input, &mut self.frame);
+                    self.thumbnails.sync(&mut self.frame.cards);
+                }
+                self.tooltip
+                    .aim(card.filter(|_| target == Target::Text && !self.input.hovering_files));
+                self.window.set_cursor(
+                    if hover || matches!(target, Target::Remove(_) | Target::Card(_)) {
                         CursorIcon::Pointer
                     } else if target == Target::Handle && !self.dragging {
                         CursorIcon::Grab
                     } else {
                         CursorIcon::Text
-                    });
+                    },
+                );
                 if self.dragging {
                     self.place(true);
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.hover = false,
+            WindowEvent::CursorLeft { .. } => {
+                self.hover = false;
+                self.frame.hovered = None;
+                self.tooltip.aim(None);
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
                 if state == ElementState::Pressed {
+                    self.tooltip.aim(None);
                     let target = self.target();
                     if target == Target::Handle {
                         self.window.drag_window()?;
+                        return Ok(());
+                    }
+                    if self.input.overflow && target == Target::Text {
+                        self.input.overflow = false;
+                        self.update();
                         return Ok(());
                     }
                     self.dragging = target == Target::Text;
@@ -362,11 +444,18 @@ impl Preview {
                     // draft was submitted by keyboard before release.
                     let target = self.target();
                     if self.pressed.take() == Some((target, self.input.action())) {
-                        if target == Target::Remove {
-                            self.input.detach();
-                            self.update();
-                        } else {
-                            self.activate(false);
+                        match target {
+                            Target::Remove(id) => {
+                                self.input.remove_file(id);
+                                self.frame.hovered = None;
+                                self.update();
+                            }
+                            Target::Card(id) => {
+                                self.input.select_file(id);
+                                self.update();
+                            }
+                            Target::Button => self.activate(false),
+                            _ => {}
                         }
                     }
                 }
@@ -396,7 +485,15 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(view) = &mut self.preview
+            && view.window.id() != id
+        {
+            if matches!(event, WindowEvent::RedrawRequested) {
+                view.tooltip.redraw(id);
+            }
+            return;
+        }
         if let Some(view) = &mut self.preview
             && let Err(error) = view.handle(event, events)
         {

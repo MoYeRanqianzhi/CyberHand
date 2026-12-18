@@ -1,0 +1,308 @@
+//! Decode only pictures visible on the lip of the glass. One in-flight
+//! read and a fixed number of GPU slots bound the cost of a large drop.
+//! The window thread never waits for a file, a decoder or a worker exit.
+use crate::{
+    input::{Attachment, Kind},
+    placement::{Card, MAX_CARDS},
+};
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits, imageops};
+use std::{
+    fs::{self, File},
+    io::{Cursor, Read},
+    path::Path,
+    rc::Rc,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+
+// Twice the displayed size makes the same tile usable at common desktop
+// scales. Each visible picture occupies exactly one square in the atlas.
+pub const SIDE: u32 = 80;
+const MAX_BYTES: u64 = 24 * 1024 * 1024;
+
+#[cfg(windows)]
+fn local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root contains a complete, nul-terminated drive root.
+    // Allow removable, fixed and RAM disks, excluding mapped shares.
+    matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 2 | 3 | 6)
+}
+
+// The centered card and the larger, uncropped view come from one read.
+// Keep only the fitted view on the CPU while its file is on screen.
+#[derive(Default)]
+pub struct Info {
+    pub bytes: Option<u64>,
+    pub picture: Option<image::RgbaImage>,
+    pub dimensions: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct Decoded {
+    info: Info,
+    tile: Option<Vec<u8>>,
+}
+
+fn inspect(path: &Path, kind: Kind) -> Option<Decoded> {
+    #[cfg(windows)]
+    if !local_drive(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut result = Decoded::default();
+    result.info.bytes = Some(meta.len());
+    if kind == Kind::Photo && meta.len() <= MAX_BYTES {
+        result.tile = thumbnail(path, &meta, &mut result.info);
+    }
+    Some(result)
+}
+
+fn thumbnail(path: &Path, meta: &fs::Metadata, info: &mut Info) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        // A cloud provider can turn an innocent-looking read into a
+        // download. Leave placeholders and reparse points as icons.
+        let skip = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & skip.0 != 0 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    decode(bytes, info)
+}
+
+fn decode(bytes: Vec<u8>, info: &mut Info) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let side = w.min(h);
+    if side == 0
+        || u64::from(w) * u64::from(h) > 20_000_000
+        || decoder.total_bytes() > 80 * 1024 * 1024
+    {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let image = DynamicImage::from_decoder(decoder).ok()?;
+    // The centered square is invariant under EXIF rotations and flips.
+    // Apply them to the thumbnail to avoid another full-size allocation.
+    let crop = image.view((w - side) / 2, (h - side) / 2, side, side);
+    let mut small = DynamicImage::ImageRgba8(imageops::thumbnail(&*crop, SIDE, SIDE));
+    small.apply_orientation(orientation);
+    let swaps_axes = matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    );
+    let mut fitted = if swaps_axes {
+        image.thumbnail(208, 352)
+    } else {
+        image.thumbnail(352, 208)
+    };
+    fitted.apply_orientation(orientation);
+    info.picture = Some(fitted.into_rgba8());
+    info.dimensions = Some(if swaps_axes { (h, w) } else { (w, h) });
+    Some(small.into_bytes())
+}
+
+struct Slot {
+    id: u64,
+    info: Info,
+}
+
+#[derive(Default)]
+pub struct Thumbnails {
+    active: Option<(u64, Receiver<Decoded>)>,
+    pending: bool,
+    // Store failures as well. A corrupt file must not start a decoder
+    // on every frame. IDs survive a reorder but never cross submissions.
+    slots: [Option<Slot>; MAX_CARDS],
+}
+
+impl Thumbnails {
+    pub fn info(&self, id: u64) -> Option<&Info> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|s| s.id == id)
+            .map(|s| &s.info)
+    }
+
+    pub fn refresh(
+        &mut self,
+        cards: &mut [Card],
+        files: &[Rc<Attachment>],
+        upload: impl FnOnce(usize, &[u8]),
+    ) {
+        if !self.pending {
+            return;
+        }
+        if let Some((id, rx)) = &self.active {
+            let result = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Decoded::default(),
+                Ok(result) => result,
+            };
+            // A removed file cannot write into another card's slot,
+            // even when the next draft has the same path.
+            if let Some(card) = cards.iter_mut().find(|c| c.id == *id)
+                && let Some(slot) = self.slots.iter().position(Option::is_none)
+            {
+                if let Some(pixels) = result.tile {
+                    upload(slot, &pixels);
+                    card.photo = Some(slot);
+                }
+                self.slots[slot] = Some(Slot {
+                    id: *id,
+                    info: result.info,
+                });
+            }
+            self.active = None;
+        }
+        self.pending = false;
+        for card in cards.iter() {
+            if self.info(card.id).is_some() {
+                continue;
+            }
+            let Some(file) = files.iter().find(|f| f.id == card.id) else {
+                continue;
+            };
+            let path = file.path.clone();
+            let kind = file.kind;
+            let (tx, rx) = mpsc::channel();
+            if thread::Builder::new()
+                .name("thumbnail".into())
+                .spawn(move || {
+                    let _ = tx.send(inspect(&path, kind).unwrap_or_default());
+                })
+                .is_ok()
+            {
+                self.pending = true;
+                self.active = Some((card.id, rx));
+                break;
+            }
+        }
+    }
+
+    // Reconcile on layout changes, not in the render loop. A late read
+    // may still finish after removal. It has no card to write to.
+    pub fn sync(&mut self, cards: &mut [Card]) {
+        self.pending = true;
+        for slot in &mut self.slots {
+            if slot
+                .as_ref()
+                .is_some_and(|s| !cards.iter().any(|c| c.id == s.id))
+            {
+                *slot = None;
+            }
+        }
+        for card in cards {
+            card.photo = self.slots.iter().position(|s| {
+                s.as_ref()
+                    .is_some_and(|s| s.id == card.id && s.info.picture.is_some())
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Input;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn card_is_a_center_crop_and_details_retain_the_full_image() {
+        let picture = image::RgbaImage::from_fn(240, 80, |x, _| {
+            image::Rgba(if (80..160).contains(&x) {
+                [0, 255, 0, 255]
+            } else {
+                [255, 0, 0, 255]
+            })
+        });
+        let mut png = Cursor::new(Vec::new());
+        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut info = Info::default();
+        let tile = decode(png.into_inner(), &mut info).unwrap();
+        assert_eq!(tile.len(), (SIDE * SIDE * 4) as usize);
+        assert!(
+            tile.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [0, 255, 0, 255])
+        );
+        let full = info.picture.unwrap();
+        assert_eq!(info.dimensions, Some((240, 80)));
+        assert!(full.get_pixel(0, 0)[0] > 240);
+        assert!(full.get_pixel(full.width() / 2, full.height() / 2)[1] > 240);
+        assert!(decode(b"not a picture".to_vec(), &mut Info::default()).is_none());
+    }
+
+    #[test]
+    fn an_old_result_cannot_populate_a_new_draft_with_the_same_path() {
+        let mut input = Input::default();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/paint-demo.png");
+        let mut cache = Thumbnails::default();
+        assert!(input.attach(path.clone()));
+        let first = input.files[0].id;
+        let mut old = [Card::new(0, 0, first, Kind::Photo, false)];
+        cache.sync(&mut old);
+        cache.refresh(&mut old, &input.files, |_, _| panic!("no job has finished"));
+        assert!(cache.active.is_some());
+        input.activate(true).unwrap();
+        assert!(input.attach(path));
+        let second = input.files[0].id;
+        assert_ne!(first, second);
+        let mut cards = [Card::new(0, 0, second, Kind::Photo, false)];
+        cache.sync(&mut cards);
+        let start = Instant::now();
+        let mut uploads = 0;
+        while cache.pending {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            cache.refresh(&mut cards, &input.files, |_, _| uploads += 1);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(uploads, 1);
+        assert!(cache.info(first).is_none());
+        assert!(cache.info(second).unwrap().picture.is_some());
+        assert_eq!(cards[0].photo, Some(0));
+        cache.sync(&mut []);
+        assert!(cache.info(second).is_none());
+    }
+}
