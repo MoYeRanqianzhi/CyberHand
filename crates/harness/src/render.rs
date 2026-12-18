@@ -23,18 +23,26 @@ mod offscreen;
 #[cfg(target_os = "linux")]
 mod x11;
 
-pub fn instance() -> Instance {
-    let options = InstanceDescriptor::new_without_display_handle();
-    #[cfg(windows)]
-    let options = {
-        let mut options = options;
-        // A regular HWND swap chain discards alpha. Use DirectComposition
-        // and the system compiler so the window needs no extra DLLs.
-        options.backend_options.dx12.presentation_system = Dx12SwapchainKind::DxgiFromVisual;
-        options.backend_options.dx12.shader_compiler = Dx12Compiler::Fxc;
-        options
-    };
+#[cfg(windows)]
+fn instance() -> Instance {
+    let mut options = InstanceDescriptor::new_without_display_handle();
+    // A regular HWND swap chain discards alpha. Use DirectComposition
+    // and the system compiler so the window needs no extra DLLs.
+    options.backend_options.dx12.presentation_system = Dx12SwapchainKind::DxgiFromVisual;
+    options.backend_options.dx12.shader_compiler = Dx12Compiler::Fxc;
     Instance::new(options)
+}
+
+#[cfg(target_os = "linux")]
+fn instance() -> Instance {
+    // Discovery can load EGL even when Vulkan wins. Unloading Mesa while
+    // a driver still owns thread-local destructors can crash on thread
+    // exit or register LLVM options twice on reopen. Keep the loader for
+    // the process lifetime. Devices and surfaces still belong to Canvas.
+    static INSTANCE: std::sync::OnceLock<Instance> = std::sync::OnceLock::new();
+    INSTANCE
+        .get_or_init(|| Instance::new(InstanceDescriptor::new_without_display_handle()))
+        .clone()
 }
 
 async fn adapter(instance: &Instance, surface: Option<&Surface<'_>>) -> Result<Adapter> {
@@ -64,14 +72,6 @@ enum Presentation {
     X11(Box<x11::ArgbWindow>),
 }
 
-// Some EGL drivers cannot be unloaded and initialized again on the
-// same thread (duplicate LLVM option registration). Keep only their
-// loader across hides, never the rendering device or window surfaces.
-#[cfg(target_os = "linux")]
-thread_local! {
-    static EGL: std::cell::OnceCell<Instance> = const { std::cell::OnceCell::new() };
-}
-
 impl Canvas {
     pub async fn new(
         window: Arc<Window>,
@@ -79,10 +79,7 @@ impl Canvas {
         bg: &Backdrop,
         frame: &mut Frame,
     ) -> Result<Self> {
-        #[cfg(windows)]
         let instance = instance();
-        #[cfg(target_os = "linux")]
-        let instance = EGL.with(|cache| cache.get().cloned().unwrap_or_else(instance));
         let size = window.inner_size();
         #[cfg(windows)]
         let composition =
@@ -122,11 +119,6 @@ impl Canvas {
                 gpu = gl;
             }
             let info = gpu.get_info();
-            if info.backend == Backend::Gl {
-                EGL.with(|cache| {
-                    let _ = cache.set(instance.clone());
-                });
-            }
             if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl {
                 let renderer = Renderer::new(gpu, TextureFormat::Bgra8Unorm, line, bg).await?;
                 let screen = x11::ArgbWindow::new(&window, &renderer)?;
