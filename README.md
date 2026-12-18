@@ -9,15 +9,13 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 | `cyberhand use screenshot` | 直接操作电脑，每次执行一个动作，无需模型 |
 | `cyberhand models` | 离线查看模型、输入与输出能力和可选的推理强度 |
 | `cyberhand exec "找出当前文档的交付日期"` | 用自然语言描述任务，交给快速执行模型完成 |
+| `cyberhand agent "核对未发货数量，写入报告并复核" "@订单.csv"` | 由内置主模型规划、调用工具、分派子任务并验证结果 |
 
-另有两个命令名预留给后续功能，当前版本尚未开放。
-
-- `cyberhand run` 用于执行脚本或预先编排的多步操作。
-- `cyberhand agent` 启动内置 Agent，由主模型规划任务并调度执行模型。
+`cyberhand run` 预留给脚本和预先编排的多步操作，当前版本尚未开放。
 
 核心库提供桌面操作、画面采集、光标、标签和会话管理，独立于模型传输层。设计目标是让单次调用快速启动，让常驻服务在连续操作时保持低延迟，空闲时尽量不占用计算资源。下文列出当前版本的实际依赖和实测数据。
 
-需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。`Runtime::respond` 接收一轮的全部调用。宿主可以用 `schedule` 指定并发上限和两个操作之间的冲突条件，按模型发出调用的顺序取回结果。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。CLI 的 `exec` 是带有桌面和任务记忆工具的宿主。
+需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。`Runtime::respond` 接收一轮的全部调用。宿主可以用 `schedule` 指定并发上限和两个操作之间的冲突条件，按模型发出调用的顺序取回结果。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。`agent` 和 HTTP 模式下的 `exec` 复用同一套循环，各自定义工具和上下文。
 
 ## 实机示例
 
@@ -67,7 +65,7 @@ $shot | Select-Object session, path, width, height
 | 无障碍操作 | Windows 使用系统 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线，快捷键监听还需要 X11、XInput 2.1 和 XFixes。目标应用须暴露对应控件和操作 |
 | Skydive | 进程内采集和 H.264 编码。所选屏幕长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，坐标仍以原始画面为准 |
 
-桌面采集、输入、无障碍协议和光标均由 CyberHand 直接实现。Linux 版本将 D-Bus 客户端库编入可执行文件。使用 `exec` 时还需配置可访问的模型服务。
+桌面采集、输入、无障碍协议和光标均由 CyberHand 直接实现。Linux 版本将 D-Bus 客户端库编入可执行文件。`exec` 和 `agent` 需要可访问的模型服务。仅使用文本、文件和网络工具的 `agent` 任务无需图形桌面。
 
 ## 单次操作与常驻服务
 
@@ -241,6 +239,96 @@ HTTP 模式按模型的 `context_window` 自动压缩。建议填入实际部署
 
 压缩减少发送给模型的内容，磁盘日志仍会增长。`exec` 恢复时会顺序校验日志。超过 64 KiB 的事件流先在内存中建立临时偏移索引，再加载保留范围内的事件。`use` 的普通动作只检查文件头尾，需要显示标题时会另外查找初始目标。
 
+## 内置 Agent
+
+`agent` 在当前工作目录执行一次用户请求。先用 `cyberhand models` 查找具有文字输入、文字输出和工具调用能力的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、`agent.effort` 和模型的 `default_effort`。
+
+```sh
+cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell "核对订单金额" "@订单 明细.csv"
+cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell --continue "把差异整理成报告"
+```
+
+**Shell 默认开启，具有当前系统用户的权限。** `--no-shell` 对本次主任务和子代理都生效。要一直关闭，请设置 `agent.shell` 为 `false`。每次恢复任务都会按当前参数和配置重新选择权限。关闭 Shell 后仍可使用文件、桌面和已配置的 MCP 工具。只在可信工作区运行，并检查允许启动的 MCP 程序。
+
+### 附件与语音指令
+
+正文中的 `@路径` 自动读入本地文件。带空格的路径可将整个参数写成 `"@目录/文件 名.png"`。用 `@@` 保留字面量 `@`，邮件地址中的 `@` 无需转义。UTF-8 文本文件按附件传递，图片、音频和视频由程序读取原始字节并在请求时编码为 Base64。
+
+```sh
+cyberhand agent "比较 @before.png 和 @after.png 的差异"
+cyberhand agent "这段音乐用了哪些乐器？" "@song.wav"
+cyberhand agent --voice request.wav
+```
+
+普通附件需要配合文字任务，录音里的话和音乐里的歌词只作为分析材料。只有显式使用 `--voice` 或 JSON 的 `"voice": true` 才把单段音频作为用户指令，此时不能再附文字或其他附件。系统提示要求主模型区分说话人的请求、引语和背景声音，听不清操作目标时先交接询问。这个标记只对本次请求有效。CLI 不录音、不调用转写服务。
+
+其他程序可用 `cyberhand agent --json` 从标准输入提交一条 UTF-8 JSON 消息。`content` 保留输入顺序，文字里的 `@` 不展开。每个附件可用本地 `path`，或同时给出 `type`、`mime` 和标准 Base64 的 `data`，两种来源互斥。
+
+```json
+{
+  "content": [
+    {"type": "text", "text": "核对这段录音与会议纪要的差异"},
+    {"type": "audio", "path": "meeting.wav"},
+    {"type": "text", "path": "minutes.md"}
+  ]
+}
+```
+
+在 PowerShell 中用 Base64 发送纯语音指令时，可直接读取已有的 WAV 文件。
+
+```powershell
+$audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request.wav).Path))
+@{ voice = $true; content = @(@{ type = 'audio'; mime = 'audio/wav'; data = $audio }) } |
+    ConvertTo-Json -Depth 4 -Compress | cyberhand agent --json
+```
+
+每条消息最多 64 项，解码后合计最多 32 MiB，标准输入 JSON 上限 48 MiB。图片支持 JPEG、PNG、WebP 和 GIF。`chat` 适配器可发送 WAV、MP3 音频及 MP4、WebM、MOV 视频。`openai` 适配器可发送 WAV、MP3、OGG、WebM 和 MP4 音频。`anthropic` 适配器目前只发送文本和图片。实际可用模态还取决于所选部署的 `input` 声明和接口实现。
+
+任何一项模态不支持时，整条请求在创建会话和调用模型前被拒绝。`error=unsupported_modality` 给出 `model`、从零开始的 `index`、`modality` 和 `supported`。不会删去附件、切换模型或自动转写。Rust 宿主可用 [`cyberhand::agent::run`](src/agent/mod.rs) 传递 `Message` 和包含原始字节的 `Part`，本地路径由宿主自行读取。
+
+### 工具、子代理与结束条件
+
+| 工具 | 用途 |
+| --- | --- |
+| `computer_use` | 主模型直接观察桌面或执行一批有序动作。坐标相对选定屏幕，默认主屏。同一批次只用一种输入方式，可在末尾取图或读取控件树 |
+| `computer_exec` | 仅在配置了 `exec.model` 时提供。将桌面目标委托给执行模型，与当前主模型的直接操作共用一个桌面任务 |
+| `read`、`write`、`edit` | 列出目录、读取文本或图片、写入文件、替换唯一匹配的文本。操作当前工作区的真实文件。另可读取配置的 Skill 及其同目录资源 |
+| `shell` | 在当前工作区执行 PowerShell 或 `/bin/sh` 命令，限时 60 秒。工作目录不限制命令可访问的文件范围 |
+| `subagent` | 用 `start` 发起独立任务，可指定模型。用返回的 ID 追加指示、等待或取消，分别对应 `send`、`wait`、`cancel`。最多同时四个子代理，禁止嵌套 |
+| `websearch`、`webfetch`、`mcp` | 按配置检索、读取网页或调用外部工具，见下文 |
+| `compact` | 单独调用。空参数按默认规则压缩，`prompt` 补充摘要重点，`summary` 直接提交摘要并跳过摘要推理。两字段互斥，自动压缩仍然有效 |
+| `handoff` | 单独调用，提供 `completed` 和完整的 `text`。已完成返回 `done`，需要用户补充或接手返回 `handoff`。普通文字回复不会结束任务 |
+
+主模型可在子代理运行时继续工作，子任务报告在轮次之间送达。结束前须收齐报告或取消剩余任务。主任务和每个子任务各自管理会话和压缩。独立读取和网页请求每组最多并行四项。文件修改与其他文件访问按顺序处理，桌面、Shell、MCP 和子任务管理按顺序执行。
+
+桌面操作可能在送达后才报错，例如执行模型在点击后断开连接。工具错误回执中的 `executed` 记录已确认送达的操作数，缺失时数量未知。它不能证明应用已经完成对应操作。再次提交前应先核对界面。
+
+`agent --session <UUID>`、`agent --continue` 和 `CYBERHAND_SESSION` 选择主会话。主会话保存在 `agent/sessions/`，子任务保存在 `agent/children/sessions/`。结果中的 `session` 是主会话 ID，`desktop_session` 是按需创建的桌面任务 ID，后者可以交给 `use --session` 或 `exec --session`。恢复会话不会重放已经发出的动作。原始附件不会随历史重新发送，需要再次查看时请重新附上。
+
+### 搜索、MCP 和 Skill
+
+在 `models.json` 的具体模型上设置 `"web_search": true` 可启用该部署的服务端搜索。主模型和子代理分别按自身配置选择。仅在未声明该能力且设置了 `agent.search` 时才提供外部 `websearch`。原生搜索失败不会自动改向另一家服务发送查询。返回的 `sources` 汇总服务和网页工具提供的网址。
+
+`webfetch` 可直接打开网址。默认只获取公开 HTTP(S) 地址的文本内容，逐次检查重定向，响应上限 2 MiB。设置 `agent.fetch` 后，网址交给指定服务读取。`search` 和 `fetch` 分别使用兼容 DeepSeek 的 `POST /search` 和 `POST /fetch` 接口，各自指定 API 根地址和密钥环境变量，不会借用模型凭据。
+
+以下是可合并到 `config.json` 的扩展示例。仅配置确实可用的服务和目录。
+
+```json
+{
+  "agent": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "effort": "high",
+    "shell": false,
+    "search": {"base_url": "http://127.0.0.1:8001", "api_key_env": "SEARCH_KEY"},
+    "fetch": {"base_url": "http://127.0.0.1:8001", "api_key_env": "FETCH_KEY"},
+    "mcp": {"catalog": {"command": "/opt/catalog/bin/server", "args": ["--stdio"]}},
+    "skills": ["skills"]
+  }
+}
+```
+
+MCP 通过标准输入输出通信，首次查询工具时才启动对应进程。模型要先列出该服务的工具，再按名称调用。服务提供的同名工具无法替换内置工具。`skills` 的相对路径从配置目录解析，支持直接指向包含 `SKILL.md` 的目录或它的上一级目录。启动时只向模型列出路径及文件头的 `name` 和 `description`，正文按需读取。
+
 ## exec 的任务记忆
 
 执行模型可以按需在当前任务中记下跨页面信息、计划和进度。首次使用记忆工具时，CyberHand 在配置目录中打开 `sessions/<UUID>.sqlite`，与操作记录 `sessions/<UUID>.jsonl` 分开。恢复时只自动提供根目录的第一页，模型按需读取正文。新任务不会继承其他任务的笔记。`use` 不打开记忆数据库。
@@ -281,7 +369,7 @@ Skydive 使用原生结束命令。CyberHand 约定用 `computer.label` 的 `@me
 
 | 文件 | 读写范围 |
 | --- | --- |
-| `config.json` | CLI 与桌面产品共用的执行偏好、光标和停止快捷键。`use` 只读取 `cursor` 和 `stop` |
+| `config.json` | CLI 与桌面产品共用的 `agent`、`exec`、光标和停止快捷键设置。`use` 只读取 `cursor` 和 `stop` |
 | `models.json` | 可选。定义服务商和模型，补充或覆盖内置目录 |
 | `auth.json` | 可选。按服务商保存本机密钥，仅在请求模型时读取 |
 | `app.json` | 预留给桌面产品的浮窗、语音输入、唤醒等偏好。由外壳单独读取。CLI 和内核不会创建、解析或修改它 |
@@ -303,6 +391,10 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 
 ```json
 {
+  "agent": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "shell": false
+  },
   "exec": {
     "model": "opencode-go/deepseek-v4.1-flash",
     "vision": "single"
@@ -415,6 +507,7 @@ Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接�
 最后一个动作可能只完成了一部分。已经交给应用的输入和已发出的网络数据无法撤回。`exec` 会取消排队中的记忆写入，在提交前检测到停止时回滚事务。已进入提交阶段的写入可能完成，写入线程会持有会话锁直到操作结束。
 
 - `use` 直接返回停止信息，不调用模型。
+- `agent` 从主模型或任一子代理首次取得桌面控制权起持续监听，包括两次桌面调用之间等待推理的时间。停止会结束整组任务，只请主模型做一次无工具的文字收尾。结果为 `completed=false`，说明放在 `message` 中。最多等待 10 秒，收尾失败仍返回停止信息。仅使用文件或网络的任务可用 Ctrl+C 中断进程。
 - 独立 `exec` 先结束操作和画面发送，释放桌面和光标，再向原执行模型请求文字说明。HTTP 模式发起新的纯文字请求，实时模式只复用可安全发送的连接。若 JPEG 上传被中途打断，直接放弃连接，避免收尾时继续发送旧画面。收尾阶段不执行工具、桌面动作或记忆操作。模型说明单独放在 `report`。最多等待 10 秒，超时或无法取得说明时，`report_error` 分别为 `timeout` 或 `unavailable`。
 - 在 Rust 宿主中委托 `exec` 时，给 `Request::run` 传入 `StopRecipient::MainAgent`，停止信息仅返回宿主，由宿主交给主模型。该路径不再向执行模型请求收尾。
 
@@ -498,6 +591,8 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 ## 数据边界与测试
 
+`agent` 将本次文字和附件交给主模型。同一请求内的多轮推理可能重复发送附件。历史记录只保留附件类型或语音标记，压缩请求不包含原始媒体和附件正文。交接文字、子任务说明、子任务报告和模型生成的摘要仍可能引用原文。配置的模型、搜索、抓取和 MCP 服务都可能接收任务数据。请保护好本地会话目录。
+
 `exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。会话日志和压缩输入使用动作摘要、工具名和执行状态，省略原始工具参数、记忆正文、截图、控件树、模型推理和过程旁白。用户指令、模型交接结果、停止说明和压缩摘要按原文保存，仍可能包含敏感内容。JSONL 和 SQLite 笔记都在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
 
 ```sh
@@ -534,6 +629,8 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 在上述命令后加 `--compact` 可验证长任务恢复。每种协议先在临时配置中通过 `use connect` 执行 420 次 `wait 0`，再让 `exec --session` 用 8,192 token 的本地窗口预算继续任务。测试同时核对实际控件状态、摘要记录、压缩次数及原始操作记录。
 
+`cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api chat`，环境变量与 `exec_live.py` 相同，可换用 `openai` 或 `anthropic`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。此测试不验证真实模型的音视频理解。
+
 `tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上述 GTK 测试的隔离 Xvfb 会话运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
 
 双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试使用 Tk 把色块从副屏拖到主屏，用按下、移动和释放事件及两屏前后截图确认落点，只在专用的 Xvfb 中执行。
@@ -550,6 +647,8 @@ CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
 `tests/gestures.py` 在 Tk 画布中绘制三条轨迹，用控件收到的事件和截图像素检查路径，并验证接管、取消、关闭目标和切换显示器时能释放输入。它还会在专用 Xvfb 上测试长文本、切换美式和德式键盘布局，以及恢复临时键码。测试环境需要 `libXtst` 和 `setxkbmap`。可加 `--output drawing.jpg` 保存画布截图，文件名须未使用。
 
 ## 性能实测
+
+可用 `python tests/benchmark.py target/release/cyberhand --agent --samples 24 --idle 5` 测量内置 Agent 的本地开销。Windows 路径加 `.exe`，需要 psutil。测试使用临时配置、空 `PATH` 和本地 HTTP 对端，在可用的桌面上关闭光标并调用 `computer_use` 的 `wait 0`。分别报告进程启动到首个请求、首次桌面操作、后续每次工具回复到下一次请求的 P50 和 P95。最后暂缓返回 `handoff`，观察停止监听期间的 CPU 时间和驻留内存。结果不含在线模型推理耗时。
 
 以下是提交 `1f9785a` 记录的 x86-64 发布构建端到端耗时，测量时尚未加入停止快捷键监听。Windows 使用 Core i7-13650HX，主屏 2560×1600，副屏 1920×1080。Linux 使用双核虚拟机上的 1280×800 Xvfb。两组环境与画面内容不同，适合在各自平台内比较调用方式。
 
