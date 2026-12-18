@@ -2,9 +2,9 @@
 
 ## 当前主线
 
-- [ ] [开发独立产品外壳](plan/product-architecture.md#产品外壳)。先让用户能从浮窗提交任务、查看进度、停止或恢复任务并取回成果。支持粘贴图片、录音、语音转文字退避、可选语音唤醒和外壳专用的 TTS 等工具。
+- [ ] [开发 CyberHand Harness](plan/product-architecture.md#cyberhand-harness)。支持半透明浮动输入框、粘贴图片、无窗口语音输入、可选唤醒和语音转文字退避。主模型通过专用工具选择语音播报或浮窗来交付结果和提问。
 
-## 外壳可用后的 Agent 长期实测
+## CyberHand Harness 可用后的 Agent 长期实测
 
 - [ ] [用日常任务做综合验收](plan/product-architecture.md#长期使用验收)。覆盖联网调研、文件处理、跨应用操作、多模态分析和多子代理协作，按实际失败补回归测试并修复。
 - [ ] [验证长任务可靠性](plan/product-architecture.md#完成与上下文压缩)。多次自动压缩后恢复会话，检查任务目标、进度和压缩期间送达的子代理报告。
