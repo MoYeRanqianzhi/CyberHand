@@ -41,10 +41,10 @@ fn equal(a: &[u8], b: &[u8]) -> bool {
     a == b
 }
 
-// Equal scanlines are common in document margins. A sidebar or a
-// gradient can change every row while leaving long stretches of a
-// single BGRA value. Omit only ranges that can be proved equal to an
-// earlier range by a byte comparison on each fresh frame.
+// Text and margins often repeat a full scanline. A panel can break
+// every row while leaving flat colors or whole columns unchanged.
+// Omit only ranges that can be proved equal to an earlier range by
+// a byte comparison on each fresh frame.
 struct Reference {
     data: Box<[u8]>,
     repeats: Box<[Range<u16>]>,
@@ -54,21 +54,13 @@ struct Reference {
 
 impl Reference {
     fn new(pixels: &[u8], pitch: usize, limit: usize) -> Option<Self> {
-        // Prefer whole rows. Their longer runs take fewer comparisons.
-        // Avoid splitting thumbnails and narrow columns into fragments.
-        if pixels.len() >= 256 << 10 && pitch >= 256 {
-            if let Some(saved) = Self::compact(pixels, pitch, pitch, limit) {
-                return Some(saved);
-            }
-            // A 384-byte unit covers 96 pixels. Compare it with the
-            // same range shifted back one pixel. The comparison includes
-            // the transition from the preceding literal into the run.
-            const SPAN: usize = 96 * 4;
-            if pitch > SPAN
-                && let Some(saved) = Self::compact(pixels, SPAN, 4, limit)
-            {
-                return Some(saved);
-            }
+        // A small saving isn't worth fragmenting every future comparison.
+        // Skip the scan entirely for thumbnails and narrow columns.
+        if pixels.len() >= 256 << 10
+            && pitch >= 256
+            && let Some(saved) = Self::compact(pixels, pitch, limit.min(pixels.len() / 4 * 3))
+        {
+            return Some(saved);
         }
         (pixels.len() <= limit).then(|| Self {
             data: pixels.into(),
@@ -78,40 +70,34 @@ impl Reference {
         })
     }
 
-    fn compact(pixels: &[u8], unit: usize, distance: usize, limit: usize) -> Option<Self> {
-        // Keep the first unit and any partial tail verbatim. Whole rows
-        // always fit the JPEG height field. Skip the finer scan if the
-        // exclusive end of a run would overflow its index.
-        let chunks = pixels.chunks_exact(unit);
-        let mut size = unit + chunks.remainder().len();
-        if size > limit || chunks.len() > usize::from(u16::MAX) {
-            return None;
-        }
-        let mut repeats: Vec<Range<u16>> = Vec::new();
-        let previous = pixels[unit - distance..].chunks_exact(unit);
-        for (i, (a, b)) in previous.zip(chunks.skip(1)).enumerate() {
-            if a != b {
-                size += unit;
-                if size > limit {
-                    return None;
-                }
+    fn compact(pixels: &[u8], pitch: usize, mut limit: usize) -> Option<Self> {
+        // Prefer long runs. First compare whole rows, then look for a
+        // single repeated BGRA value, then try spans in the row above.
+        // Half of a 3840 by 2160 frame fits in the cache, so stop at
+        // that ratio instead of scanning every quiet strip three times.
+        const FLAT: usize = 96 * 4;
+        // A 64-byte span often fits between columns of glyphs. Even
+        // when neighboring pixels differ, a vertical edge can repeat.
+        const COLUMN: usize = 16 * 4;
+        let mut best = None;
+        for (unit, distance) in [(pitch, pitch), (FLAT, 4), (COLUMN, pitch)] {
+            if unit > pitch {
+                break;
+            }
+            let Some((size, repeats)) = Self::runs(pixels, unit, distance, limit) else {
                 continue;
+            };
+            let bytes = size + std::mem::size_of_val(repeats.as_slice());
+            best = Some((size, repeats, unit, distance));
+            if bytes <= pixels.len() / 2 {
+                break;
             }
-            let index = (i + 1) as u16;
-            if let Some(run) = repeats.last_mut()
-                && run.end == index
-            {
-                run.end += 1;
-            } else {
-                repeats.push(index..index + 1);
-            }
+            limit = bytes - 1;
         }
-        // Charge the table to the same budget as literal pixels. A small
-        // saving isn't worth fragmenting every future comparison.
-        let bytes = size + std::mem::size_of_val(repeats.as_slice());
-        if bytes > limit || bytes > pixels.len() / 4 * 3 {
-            return None;
-        }
+
+        // Copy only the winning representation. Even while selecting
+        // between patterns there is never a second full pixel buffer.
+        let (size, repeats, unit, distance) = best?;
         let mut data = Vec::with_capacity(size);
         let mut start = 0;
         for run in &repeats {
@@ -127,13 +113,53 @@ impl Reference {
         })
     }
 
+    fn runs(
+        pixels: &[u8],
+        unit: usize,
+        distance: usize,
+        limit: usize,
+    ) -> Option<(usize, Vec<Range<u16>>)> {
+        // Keep enough complete units for the first predecessor, rounding
+        // up when a scanline is not a multiple of the span width. The
+        // partial tail is always literal. Run ends must fit the index.
+        let chunks = pixels.chunks_exact(unit);
+        let lead = distance.div_ceil(unit);
+        let prefix = lead * unit;
+        let mut size = prefix + chunks.remainder().len();
+        if size > limit || chunks.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        let mut repeats: Vec<Range<u16>> = Vec::new();
+        let previous = pixels[prefix - distance..].chunks_exact(unit);
+        for (i, (a, b)) in previous.zip(chunks.skip(lead)).enumerate() {
+            if a != b {
+                size += unit;
+                if size > limit {
+                    return None;
+                }
+                continue;
+            }
+            let index = (i + lead) as u16;
+            if let Some(run) = repeats.last_mut()
+                && run.end == index
+            {
+                run.end += 1;
+            } else {
+                repeats.push(index..index + 1);
+            }
+        }
+        // Charge the index to the same budget as literal pixels.
+        (size + std::mem::size_of_val(repeats.as_slice()) <= limit).then_some((size, repeats))
+    }
+
     fn bytes(&self) -> usize {
         self.data.len() + std::mem::size_of_val(&*self.repeats)
     }
 
     fn matches(&self, pixels: &[u8]) -> bool {
-        // A literal interval supplies the first row or pixel for each
-        // run. Check the rest against its predecessors in the new frame.
+        // Every predecessor is earlier in this band. After checking
+        // the literals, compare each run to its predecessors in the
+        // new frame, including any overlap within the run itself.
         // The ordinary uncompressed reference needs a single comparison.
         let mut start = 0;
         let mut saved = &self.data[..];
@@ -630,7 +656,7 @@ mod tests {
             };
         }
         let bytes = 19 * pitch + 3 * size_of::<Range<u16>>();
-        assert!(Reference::compact(&pixels, pitch, pitch, bytes - 1).is_none());
+        assert!(Reference::runs(&pixels, pitch, pitch, bytes - 1).is_none());
         let saved = Reference::new(&pixels, pitch, bytes).unwrap();
         assert_eq!(saved.bytes(), bytes);
         assert_eq!(&*saved.repeats, &[1..16, 25..40, 49..65]);
@@ -652,7 +678,7 @@ mod tests {
         // A fine-grained scan can exceed the index range even when
         // both image dimensions fit. Use small units to cross it here.
         let over = &tall[..(usize::from(u16::MAX) + 1) * 4];
-        assert!(Reference::compact(over, 4, 4, MAX_REFERENCE).is_none());
+        assert!(Reference::runs(over, 4, 4, MAX_REFERENCE).is_none());
     }
 
     #[test]
@@ -690,6 +716,47 @@ mod tests {
     }
 
     #[test]
+    fn partial_rows_reuse_the_same_column_across_odd_pitches() {
+        let pitch = 1025 * 4;
+        let mut pixels = vec![0; 65 * pitch];
+        for (y, row) in pixels.chunks_exact_mut(pitch).enumerate() {
+            // Vertical stripes have no equal neighboring pixels. A
+            // changing right edge prevents any complete row matches.
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *pixel = [x as u8, 19, 42, 255];
+            }
+            row[pitch - 1] = y as u8;
+        }
+        let saved = Reference::new(&pixels, pitch, pixels.len()).unwrap();
+        assert_eq!(saved.distance, pitch);
+        assert!(saved.unit < pitch);
+        assert_ne!(pitch % saved.unit, 0);
+        assert!(saved.bytes() < pixels.len() / 4);
+        assert!(Reference::new(&pixels, pitch, saved.bytes() - 1).is_none());
+        let exact = Reference::new(&pixels, pitch, saved.bytes()).unwrap();
+        assert!(exact.matches(&pixels));
+
+        // A run may start in the middle of a row and end in another.
+        // The first compared byte must have a predecessor in this band.
+        for run in &saved.repeats {
+            let first = usize::from(run.start) * saved.unit;
+            let end = usize::from(run.end) * saved.unit;
+            assert!(first >= pitch);
+            for i in [first - pitch, first - 1, first, end - 1] {
+                pixels[i] ^= 1;
+                assert!(!saved.matches(&pixels));
+                pixels[i] ^= 1;
+            }
+        }
+        // Changing an entire column preserves its vertical repetition,
+        // so only the literal copy at its head can reveal the change.
+        for row in pixels.chunks_exact_mut(pitch) {
+            row[37] ^= 1;
+        }
+        assert!(!saved.matches(&pixels));
+    }
+
+    #[test]
     fn compact_and_plain_strips_decode_like_one_pass() -> Result<()> {
         let size = [1025, 515];
         let pitch = 1025 * 4;
@@ -699,16 +766,18 @@ mod tests {
             for (i, row) in pixels
                 .chunks_exact_mut(pitch)
                 .enumerate()
-                .take(240)
+                .take(320)
                 .skip(80)
             {
-                // A changing fill breaks row repetition. Alternating
-                // pixels in the next strip also break solid-color runs.
+                // Use different representations in neighboring strips.
+                // The gradient has flat runs, the full pattern needs
+                // literal storage, and stripes repeat up to a side panel.
                 if i < 160 {
-                    row[..pitch / 2].fill(i as u8);
+                    row.fill(i as u8);
                 } else {
                     for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        *p = [x as u8, i as u8, 0, 255];
+                        let shade = if i < 240 || x >= 1000 { i as u8 } else { 0 };
+                        *p = [x as u8, shade, 0, 255];
                     }
                 }
             }
@@ -721,8 +790,11 @@ mod tests {
                 assert_eq!(flat.distance, 4);
                 assert!(!flat.repeats.is_empty());
                 assert_eq!(encoder.bands[2].retained(), pitch * encoder.rows);
+                let stripes = encoder.bands[3].reference.as_ref().unwrap();
+                assert_eq!(stripes.distance, pitch);
+                assert!(stripes.unit < pitch);
             }
-            for y in [0, 79, 80, 160, 514] {
+            for y in [0, 79, 80, 160, 240, 514] {
                 let offset = (y + 1) * pitch - 4;
                 pixels[offset..offset + 3].fill(0);
                 let actual = encoder.compress(&pixels)?;
@@ -747,11 +819,10 @@ mod tests {
             let mut encoder = Encoder::with_bands([1024, height], 1)?;
             let mut pixels = vec![31; 4096 * height as usize];
             for (i, row) in pixels.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
-                // Vary the rows and alternate pixel colors so neither
-                // representation can fit an oversized reference.
-                row[0] = i as u8;
+                // Change every other pixel on each row. No adjacent
+                // rows or repeated spans can fit an oversized reference.
                 for byte in row[4..].iter_mut().step_by(8) {
-                    *byte = 0;
+                    *byte = i as u8;
                 }
             }
             for _ in 0..4 {
