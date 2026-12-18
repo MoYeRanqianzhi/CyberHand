@@ -71,10 +71,19 @@ impl View {
     }
 }
 
+/// The host validates the trigger and admits it only at a turn boundary.
+/// A supplied checkpoint must never be sent to a second model for rewriting.
+pub enum Compact {
+    Default,
+    Focus(String),
+    Summary(String),
+}
+
 /// Return one result per call in model order, or a single feedback string
 /// for a line protocol. Only an entirely ephemeral batch may be one-shot.
 pub enum Step<T> {
     Finish(T),
+    Compact(Compact),
     Continue {
         outputs: Vec<String>,
         record: Record,
@@ -131,6 +140,10 @@ pub trait Runtime {
 
     /// A failed commit leaves the previous projection intact.
     fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()>;
+
+    /// Report an empty history explicitly so the host can advise the model
+    /// without inventing an exchange or repeating a successful tool call.
+    fn compacted(&mut self, _changed: bool) {}
 }
 
 #[derive(Default)]
@@ -232,7 +245,14 @@ pub async fn run<R: Runtime>(
                     > budget.threshold())
         {
             transcript
-                .compact(client, session, runtime, stats, &budget, false)
+                .compact(
+                    client,
+                    session,
+                    runtime,
+                    stats,
+                    &budget,
+                    compact::Trigger::Threshold,
+                )
                 .await?;
         }
         runtime.check()?;
@@ -241,7 +261,14 @@ pub async fn run<R: Runtime>(
             Ok(view) => view,
             Err(error) if error.is::<ContextOverflow>() && !recovering => {
                 if transcript
-                    .compact(client, session, runtime, stats, &budget, true)
+                    .compact(
+                        client,
+                        session,
+                        runtime,
+                        stats,
+                        &budget,
+                        compact::Trigger::Overflow,
+                    )
                     .await?
                 {
                     recovering = true;
@@ -299,7 +326,14 @@ pub async fn run<R: Runtime>(
                 // tool result stays in context and is never executed again.
                 runtime.check()?;
                 if !transcript
-                    .compact(client, session, runtime, stats, &budget, true)
+                    .compact(
+                        client,
+                        session,
+                        runtime,
+                        stats,
+                        &budget,
+                        compact::Trigger::Overflow,
+                    )
                     .await?
                 {
                     return Err(error).context("no earlier context available to compact");
@@ -314,6 +348,22 @@ pub async fn run<R: Runtime>(
         let step = runtime.respond(&text, &batch.calls, usage).await?;
         match step {
             Step::Finish(result) => return Ok(result),
+            Step::Compact(mode) => {
+                ensure!(batch.calls.len() == 1, "compact requires a separate turn");
+                // This control call is consumed locally. Replaying its raw
+                // arguments would duplicate the checkpoint it just installed.
+                let changed = transcript
+                    .compact(
+                        client,
+                        session,
+                        runtime,
+                        stats,
+                        &budget,
+                        compact::Trigger::Manual(mode),
+                    )
+                    .await?;
+                runtime.compacted(changed);
+            }
             Step::Continue {
                 outputs,
                 record,

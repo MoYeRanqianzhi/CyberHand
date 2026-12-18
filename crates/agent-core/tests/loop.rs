@@ -1,7 +1,9 @@
 //! A text-only host exercises the same loop without any desktop dependency.
 //! The peer checks real provider requests, including retries and checkpoints.
 use anyhow::{Result, ensure};
-use cyberhand_agent_core::{Checkpoint, Context, History, Record, Runtime, Stats, Step, View, run};
+use cyberhand_agent_core::{
+    Checkpoint, Compact, Context, History, Record, Runtime, Stats, Step, View, run,
+};
 use cyberhand_config::Config;
 use cyberhand_model_api::{Client, ContextOverflow, Tool, ToolCall, Usage};
 use serde_json::{Value, json};
@@ -14,6 +16,7 @@ use tokio::{
 
 #[derive(Default)]
 struct Host {
+    manual: Option<Compact>,
     views: usize,
     calls: usize,
     saved: Vec<(String, Option<u64>)>,
@@ -45,6 +48,9 @@ impl Runtime for Host {
         if calls.is_empty() {
             return Ok(Step::Finish(text.into()));
         };
+        if let Some(request) = self.manual.take() {
+            return Ok(Step::Compact(request));
+        }
         ensure!(calls.iter().all(|c| c.name == "lookup"));
         self.calls += calls.len();
         Ok(Step::Continue {
@@ -131,6 +137,51 @@ fn tool(id: u32, used: u32) -> Value {
 fn text(content: &str) -> Value {
     json!({"choices":[{"finish_reason":"stop","message":{"content":content}}],
            "usage":{"prompt_tokens":30,"completion_tokens":5}})
+}
+
+#[tokio::test]
+async fn manual_checkpoint_below_threshold_skips_inference_for_supplied_text() -> Result<()> {
+    for mode in [
+        Compact::Default,
+        Compact::Focus("retain decisions".into()),
+        Compact::Summary("checkpoint".into()),
+    ] {
+        let (server, client, mut context) = setup().await?;
+        context.history.records.push_back(Record {
+            id: 1,
+            text: "old receipt".into(),
+        });
+        let supplied = matches!(mode, Compact::Summary(_));
+        let focused = matches!(mode, Compact::Focus(_));
+        let mut host = Host {
+            manual: Some(mode),
+            ..Host::default()
+        };
+        let mut stats = Stats::default();
+        let peer = async {
+            let (socket, _) = request(&server).await?;
+            reply(socket, 200, tool(1, 200)).await?;
+            if !supplied {
+                let (socket, summary) = request(&server).await?;
+                ensure!(summary.get("tools").is_none());
+                ensure!(summary.to_string().contains("retain decisions") == focused);
+                reply(socket, 200, text("checkpoint")).await?;
+            }
+            let (socket, body) = request(&server).await?;
+            ensure!(body["tools"].is_array() && body.to_string().contains("checkpoint"));
+            ensure!(
+                !body.to_string().contains("old receipt") && !body.to_string().contains("call-1")
+            );
+            reply(socket, 200, text("done")).await
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(run(&client, "task", context, &mut host, &mut stats), peer)
+        })
+        .await??;
+        assert_eq!(stats.compactions, 1);
+        assert_eq!(host.saved, [("checkpoint".into(), None)]);
+    }
+    Ok(())
 }
 
 #[tokio::test]
