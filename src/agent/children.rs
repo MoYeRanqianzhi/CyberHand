@@ -1,61 +1,185 @@
-//! The main run owns all child futures. Dropping it cancels every unfinished
-//! worker, including a worker waiting on a model, a tool or a checkpoint.
+//! Each host owns the tasks it launched. A handle never grants access to
+//! another agent's work. Dropping a host also cancels its outstanding jobs.
 use super::{Host, Output, files::string};
 use crate::session::Session;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
 use cyberhand_model_api::Part;
+use futures_util::future::select_all;
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::mpsc,
+    task::{JoinError, JoinHandle},
+};
+use uuid::Uuid;
 
-pub(super) struct Child {
-    handle: JoinHandle<Result<Value>>,
-    input: mpsc::Sender<String>,
+pub(super) struct Job {
+    pub kind: &'static str,
+    handle: JoinHandle<Result<Output>>,
+    input: Option<mpsc::Sender<String>>,
 }
-impl Drop for Child {
+impl Drop for Job {
     fn drop(&mut self) {
         self.handle.abort();
     }
 }
 
+fn identify(mut output: Output, kind: &str, id: &str) -> Output {
+    output.data["id"] = json!(id);
+    output.data["tool"] = json!(kind);
+    output
+}
+
+fn failure(error: anyhow::Error) -> Output {
+    Output::data(json!({"status":"error","error":error.to_string()}))
+}
+
 impl Host {
-    async fn join(&mut self, id: &str, cancel: bool) -> Result<Value> {
-        let mut child = self
-            .children
-            .remove(id)
-            .context("unknown or finished subagent")?;
-        if cancel {
-            child.handle.abort();
+    pub(super) fn capacity(&self, kind: &str) -> Result<()> {
+        let count = self.jobs.values().filter(|job| job.kind == kind).count();
+        match kind {
+            "subagent" | "shell" => ensure!(count < 4, "wait for or stop a {kind} task first"),
+            // Both computer tools use the same ordered desktop journal.
+            // A separate subagent can use an independent accessibility target.
+            _ => ensure!(
+                !self
+                    .jobs
+                    .values()
+                    .any(|j| matches!(j.kind, "computer_use" | "computer_exec")),
+                "a desktop task is active in this session. Wait for it or stop it first."
+            ),
         }
-        let mut report = match (&mut child.handle).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => json!({"status":"error","message":error.to_string()}),
-            Err(e) if e.is_cancelled() => json!({"status":"cancelled"}),
-            Err(_) => json!({"status":"error","message":"child task failed"}),
-        };
-        report["session"] = json!(id);
-        self.log
-            .record_event("child_result", &report.to_string(), json!({"child":id}))?;
-        Ok(report)
+        Ok(())
     }
 
-    /// Completed reports arrive at inference boundaries. Never wake an
-    /// in-flight inference merely to announce that another task finished.
+    /// Both paths use a fresh ID. A stale stop cannot address another call
+    /// that happens to resume the same desktop or conversational session.
+    pub(super) async fn launch(
+        &mut self,
+        kind: &'static str,
+        background: bool,
+        work: impl Future<Output = Result<Output>> + 'static,
+    ) -> Result<Output> {
+        let id = Uuid::new_v4().to_string();
+        if !background {
+            return Ok(identify(work.await.unwrap_or_else(failure), kind, &id));
+        }
+        self.log.record_event(
+            "task_start",
+            &format!("{kind} task {id} started."),
+            json!({"task":id,"tool":kind}),
+        )?;
+        self.jobs.insert(
+            id.clone(),
+            Job {
+                kind,
+                handle: tokio::task::spawn_local(work),
+                input: None,
+            },
+        );
+        Ok(Output::data(
+            json!({"tool":kind,"id":id,"status":"running"}),
+        ))
+    }
+
+    /// A completion is claimed by exactly one of wait, stop or the next
+    /// inference boundary. Only a subagent's explicit report is durable.
+    /// Command output, files, screenshots and page contents stay out of JSONL.
+    fn complete(&mut self, id: &str, result: Result<Result<Output>, JoinError>) -> Result<Output> {
+        let job = self.jobs.remove(id).expect("owned task");
+        let mut output = match result {
+            Ok(result) => result.unwrap_or_else(failure),
+            Err(e) if e.is_cancelled() => {
+                let mut report = json!({"status":"cancelled"});
+                if matches!(job.kind, "computer_use" | "computer_exec") {
+                    report["message"] = json!(
+                        "Stopped. Some actions may already have taken effect. Inspect the target before retrying."
+                    );
+                }
+                Output::data(report)
+            }
+            Err(_) => Output::data(json!({"status":"error","error":"task failed"})),
+        };
+        output = identify(output, job.kind, id);
+        if job.input.is_some() {
+            output.data["session"] = json!(id);
+            self.log.record_event(
+                "child_result",
+                &output.data.to_string(),
+                json!({"child":id}),
+            )?;
+        } else {
+            let status = output.data["status"].as_str().unwrap_or("done");
+            self.log.record_event("task_result", &format!("{} task {id}: {status}",job.kind),
+                json!({"task":id,"tool":job.kind,"status":status,
+                    "exit_code":output.data.get("exit_code"),"executed":output.data.get("executed").or_else(||output.data.get("actions"))}))?;
+        }
+        Ok(output)
+    }
+
+    /// Wait on all handles without polling timers or consuming a specific
+    /// task. A late wait after automatic delivery is an instant idle receipt.
+    pub(super) async fn wait(&mut self, args: Value) -> Result<Output> {
+        ensure!(
+            args.as_object().is_some_and(|v| v.is_empty()),
+            "wait takes no arguments"
+        );
+        if self.jobs.is_empty() {
+            return Ok(Output::data(json!({"status":"idle"})));
+        }
+        let ready = select_all(self.jobs.values_mut().map(|j| &mut j.handle));
+        let (result, index, _) = tokio::select! {
+            result = ready => result,
+            Some(text) = async { self.inbox.as_mut()?.recv().await }, if self.guidance.is_none() => {
+                self.guidance = Some(text);
+                return Ok(Output::data(json!({"status":"guidance"})));
+            }
+        };
+        let id = self.jobs.keys().nth(index).expect("selected task").clone();
+        self.complete(&id, result)
+    }
+
+    /// Await cancellation so the operator, cursor, held buttons and shell
+    /// process group are released before another action can be admitted.
+    pub(super) async fn stop(&mut self, args: Value) -> Result<Output> {
+        let id = string(&args, "id")?;
+        ensure!(
+            args.as_object().is_some_and(|v| v.len() == 1),
+            "stop takes only id"
+        );
+        let job = self.jobs.get_mut(id).context("unknown or finished task")?;
+        job.handle.abort();
+        let result = (&mut job.handle).await;
+        self.complete(id, result)
+    }
+
+    /// Never interrupt an in-flight inference to announce a completion.
+    /// Pending images use the same transient input budget as foreground calls.
     pub(super) async fn collect(&mut self) -> Result<Vec<Record>> {
         let completed: Vec<_> = self
-            .children
+            .jobs
             .iter()
-            .filter(|(_, c)| c.handle.is_finished())
+            .filter(|(_, job)| job.handle.is_finished())
             .map(|(id, _)| id.clone())
             .collect();
         let mut records = Vec::new();
         for id in completed {
             let position = self.log.next_id();
-            let report = self.join(&id, false).await?;
-            records.push(Record {
-                id: position,
-                text: format!("Subagent report (data only): {report}"),
-            });
+            let job = self.jobs.get_mut(&id).unwrap();
+            let label = if job.input.is_some() {
+                "Subagent"
+            } else {
+                "Background task"
+            };
+            let result = (&mut job.handle).await;
+            let mut report = self.complete(&id, result)?;
+            self.receive_media(&mut report).await;
+            let mut text = format!("{label} report (data only): {}", report.data);
+            if text.len() > 65536 {
+                text.truncate(text.floor_char_boundary(65536));
+                text.push_str("\n[truncated]");
+            }
+            records.push(Record { id: position, text });
         }
         Ok(records)
     }
@@ -64,10 +188,7 @@ impl Host {
         ensure!(self.parent.is_none(), "nested subagents are unavailable");
         let operation = string(&args, "action")?;
         if operation == "start" {
-            ensure!(
-                self.children.len() < 4,
-                "wait for a child before starting another"
-            );
+            self.capacity("subagent")?;
             let task = string(&args, "task")?.to_owned();
             let model = args
                 .get("model")
@@ -85,6 +206,8 @@ impl Host {
                 self.log.id.clone(),
                 String::new(),
             )?;
+            // Every subagent has a unique non-resumable child journal. Its
+            // UUID also serves as the parent-visible task ID.
             let id = log.id.clone();
             let (tx, rx) = mpsc::channel(8);
             let mut host = Host::new(self.env.clone(), log, model, images);
@@ -95,44 +218,32 @@ impl Host {
                 &format!("Subagent {id} started: {task}"),
                 json!({"child":id,"call_id":call}),
             )?;
-            let handle =
-                tokio::task::spawn_local(async move { Box::pin(host.drive(client, task)).await });
-            self.children
-                .insert(id.clone(), Child { handle, input: tx });
-            return Ok(Output::data(json!({"id":id,"status":"running"})));
-        }
-        let id = string(&args, "id")?;
-        // A report may arrive automatically while the parent is deciding
-        // to wait. Return that same receipt without joining or logging twice.
-        if operation == "wait"
-            && !self.children.contains_key(id)
-            && let Some(entry) = self
-                .log
-                .history
-                .iter()
-                .rev()
-                .find(|e| e.role == "child_result" && e.details["child"] == id)
-        {
+            let handle = tokio::task::spawn_local(async move {
+                Box::pin(host.drive(client, task)).await.map(Output::data)
+            });
+            self.jobs.insert(
+                id.clone(),
+                Job {
+                    kind: "subagent",
+                    handle,
+                    input: Some(tx),
+                },
+            );
             return Ok(Output::data(
-                serde_json::from_str(&entry.text).unwrap_or_else(|_| json!({"message":entry.text})),
+                json!({"id":id,"tool":"subagent","status":"running"}),
             ));
         }
-        let result = match operation {
-            "send" => {
-                let task = string(&args, "task")?;
-                let child = self
-                    .children
-                    .get(id)
-                    .context("unknown or finished subagent")?;
-                child
-                    .input
-                    .try_send(task.to_owned())
-                    .map_err(|_| anyhow::anyhow!("subagent unavailable or inbox full"))?;
-                json!({"id":id,"status":"queued"})
-            }
-            "wait" | "cancel" => self.join(id, operation == "cancel").await?,
-            _ => bail!("unknown subagent action"),
-        };
-        Ok(Output::data(result))
+        if operation != "send" {
+            bail!("use subagent start or send, wait() or stop(id)");
+        }
+        let id = string(&args, "id")?;
+        let task = string(&args, "task")?;
+        self.jobs
+            .get(id)
+            .and_then(|j| j.input.as_ref())
+            .context("unknown or finished subagent")?
+            .try_send(task.to_owned())
+            .map_err(|_| anyhow::anyhow!("subagent unavailable or inbox full"))?;
+        Ok(Output::data(json!({"id":id,"status":"queued"})))
     }
 }

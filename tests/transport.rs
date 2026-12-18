@@ -1320,6 +1320,130 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
     Ok(())
 }
 
+/// A targeted cancellation must release the physical lease, leave unrelated
+/// work running, and never turn into the global keyboard stop notification.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cmd = desktop_agent(home.path(), &server)?;
+    let receipt = |reply: &Value| -> Result<Value> {
+        let last = reply["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|m| m["role"] == "tool")
+            .context("missing task receipt")?;
+        Ok(serde_json::from_str(last["content"].as_str().unwrap())?)
+    };
+    let peer = async {
+        let (mut parent, _) = request(&server).await?;
+        let direct = (
+            "direct",
+            "computer_use",
+            json!({"background":true,
+            "actions":[{"type":"move","at":[93,142]},{"type":"wait","ms":20000}]}),
+        );
+        respond(&mut parent, model_turn("chat", "", Some(direct), 10)).await?;
+        let (mut parent, started) = request(&server).await?;
+        let task = receipt(&started)?;
+        ensure!(task["status"] == "running", "{task}");
+        let id = task["id"].as_str().context("missing direct ID")?;
+        // Check actual delivery before cancelling. A test that cancelled an
+        // unscheduled future would never exercise a native operator's Drop.
+        while cyberhand_computer_use::desktop::pointer()?.0 != [93, 142] {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        respond(
+            &mut parent,
+            model_turn("chat", "", Some(("cancel", "stop", json!({"id":id}))), 10),
+        )
+        .await?;
+        let (mut parent, reply) = request(&server).await?;
+        let first = receipt(&reply)?;
+        ensure!(
+            first["id"] == id && first["status"] == "cancelled",
+            "{first}"
+        );
+        let delegate = (
+            "delegate",
+            "computer_exec",
+            json!({"background":true,"task":"inspect"}),
+        );
+        respond(&mut parent, model_turn("chat", "", Some(delegate), 10)).await?;
+        let mut a = request(&server).await?;
+        let mut b = request(&server).await?;
+        if a.1["model"] == "fast" {
+            std::mem::swap(&mut a, &mut b);
+        }
+        ensure!(a.1["model"] == "lead" && b.1["model"] == "fast");
+        let other = receipt(&a.1)?;
+        ensure!(other["status"] == "running" && other["id"] != id, "{other}");
+        respond(
+            &mut a.0,
+            model_turn("chat", "", Some(("late", "stop", json!({"id":id}))), 10),
+        )
+        .await?;
+        let (mut parent, reply) = request(&server).await?;
+        ensure!(receipt(&reply)?["error"].is_string());
+        respond(
+            &mut parent,
+            model_turn(
+                "chat",
+                "",
+                Some(("target", "stop", json!({"id":other["id"]}))),
+                10,
+            ),
+        )
+        .await?;
+        let (mut parent, reply) = request(&server).await?;
+        let second = receipt(&reply)?;
+        ensure!(
+            second["id"] == other["id"] && second["status"] == "cancelled",
+            "{second}"
+        );
+        // Use the physical device again before letting the execution model
+        // answer. Closing that connection must not end the main run.
+        let follow = (
+            "resume",
+            "computer_use",
+            json!({"actions":[{"type":"wait","ms":1}]}),
+        );
+        respond(&mut parent, model_turn("chat", "", Some(follow), 10)).await?;
+        let (mut parent, reply) = request(&server).await?;
+        let done = receipt(&reply)?;
+        ensure!(
+            done["executed"] == 1 && done["id"] != id && done["id"] != other["id"],
+            "{done}"
+        );
+        let finish = ("finish", "handoff", json!({"completed":true,"text":"done"}));
+        respond(&mut parent, model_turn("chat", "", Some(finish), 10)).await?;
+        drop(b);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (out, ()) = timeout(Duration::from_secs(12), async {
+        tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
+    })
+    .await??;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(
+        out.status.success() && result["status"] == "done",
+        "{result}"
+    );
+    let history = fs::read_to_string(
+        home.path()
+            .join("agent/sessions")
+            .join(format!("{}.jsonl", result["session"].as_str().unwrap())),
+    )?;
+    ensure!(history.matches("\"role\":\"desktop\"").count() == 1);
+    ensure!(history.matches("\"role\":\"task_result\"").count() == 2);
+    Ok(())
+}
+
 /// An unanswered inference must be cancelled even when the last desktop
 /// tool has released its lease. A worker may also be operating the desktop
 /// while its parent is waiting on a completely different inference.

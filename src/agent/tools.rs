@@ -1,6 +1,6 @@
 //! Expose only the tools available to this particular model and principal.
 //! Tool names are fixed. An MCP server cannot replace a local function.
-use super::{Host, Output, Part, UnsupportedModality, files, mcp, web};
+use super::{Host, Output, Part, UnsupportedModality, files, mcp, shell, web};
 use anyhow::{Result, bail};
 use cyberhand_agent_core::{Runtime, schedule};
 use cyberhand_model_api::{Tool, ToolCall};
@@ -41,7 +41,9 @@ impl Host {
                 "description":"Accessibility only. Use the exact window ID. Omit app and display entirely."
             }
         });
+        let background = json!({"type":"boolean","default":false,"description":"Return a task ID immediately. Reports arrive automatically. Use wait() for any completion or stop(id) to cancel."});
         let mut direct = target.clone();
+        direct["background"] = background.clone();
         direct["observe"] = json!({"type":"string","description":"Observe alone or after actions. Use list-displays or pointer alone.","enum":["screenshot","snapshot","list-displays","list-windows","pointer"]});
         direct["region"] = json!({"type":"object","description":"Optional screenshot crop {at:[x,y],size:[width,height]} in display pixels."});
         direct["actions"] = json!({"type":"array","description":"Ordered actions. Use display-local [x,y] pixels or qualified refs from snapshot or find, in separate batches. Click with at, drag with at and to, type with text and press with key.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
@@ -100,6 +102,7 @@ impl Host {
         if !env.config.exec.model.is_empty() {
             let mut delegate = target;
             delegate["task"] = s.clone();
+            delegate["background"] = background.clone();
             delegate["input"] = json!({
                 "type":"string","enum":["coordinate","accessibility"],
                 "description":"Defaults to coordinate. Set accessibility when targeting a window."
@@ -114,10 +117,10 @@ impl Host {
         if self.parent.is_none() {
             tools.push(tool(
                 "subagent",
-                "Start, communicate with, wait for, or cancel independent subagents. Up to four workers. Reports arrive automatically.",
+                "Start up to four independent subagents or send guidance by ID. Reports arrive automatically. Use wait() or stop(id).",
                 json!({
-                    "action":{"type":"string","enum":["start","send","wait","cancel"]},
-                    "id":{"type":"string","description":"Worker ID for send, wait or cancel."},"task":{"type":"string","description":"Assignment for start or guidance for send."},"model":{"type":"string","description":"Optional provider/model profile for start."}
+                    "action":{"type":"string","enum":["start","send"]},
+                    "id":{"type":"string","description":"Task ID for send."},"task":{"type":"string","description":"Assignment for start or guidance for send."},"model":{"type":"string","description":"Optional provider/model profile for start."}
                 }),
                 &["action"],
             ));
@@ -126,10 +129,21 @@ impl Host {
             tools.push(tool(
                 "shell",
                 "Execute a shell command in the session workspace and return its output and exit code. Desktop control and capture are reserved for CyberHand computer tools.",
-                json!({"command":s,"timeout_s":{"type":"integer","minimum":1,"maximum":u32::MAX,"default":60,"description":"Command timeout in seconds."}}),
+                json!({"command":s,"background":background,"timeout_s":{"type":"integer","minimum":1,"maximum":u32::MAX,"default":shell::DEFAULT_SECONDS,"description":"Execution deadline in seconds, including in the background. Set a larger value for long commands."}}),
                 &["command"],
             ));
         }
+        tools.push(tool(
+            "wait",
+            "Wait until any background task or subagent finishes. Takes no ID. Returns immediately if idle.",
+            json!({}), &[],
+        ));
+        tools.push(tool(
+            "stop",
+            "Cancel one of your running tasks by ID. Other tasks continue.",
+            json!({"id":{"type":"string","description":"The task ID returned at launch."}}),
+            &["id"],
+        ));
         if self.external_search() {
             tools.push(tool(
                 "websearch",
@@ -162,7 +176,6 @@ impl Host {
     // against other file access, including path aliases and directory reads.
     pub(super) async fn dispatch(&mut self, mut calls: &[ToolCall]) -> Result<Vec<Result<Output>>> {
         let mut results = Vec::with_capacity(calls.len());
-        let mut remaining = 32 << 20;
         while !calls.is_empty() {
             self.check()?;
             let count = calls
@@ -193,31 +206,49 @@ impl Host {
             self.check()?;
             calls = &calls[group.len()..];
             for mut result in group {
-                if let Ok(out) = &mut result
-                    && let Some(media) = out.media.take()
-                {
-                    let model = &self.env.config.models[&self.profile];
-                    let (kind, mime) = media.format();
-                    if let Err(error) = Part::check_input(model, 0, kind, mime) {
-                        out.data = if let Some(e) = error.downcast_ref::<UnsupportedModality>() {
-                            json!({"error":"unsupported_modality",
-                                "message":"This model or protocol does not support this input modality.",
-                                "model":e.model,"modality":e.modality,"supported":e.supported})
-                        } else {
-                            json!({"error":"unsupported_media_format","mime":mime,"model":self.profile,
-                                "message":"This input format is not supported by the selected protocol."})
-                        };
-                    } else {
-                        match media.load(&mut remaining).await {
-                            Ok(part) => self.next_media.push(std::sync::Arc::new(part)),
-                            Err(error) => result = Err(error),
-                        }
-                    }
+                if let Ok(out) = &mut result {
+                    self.receive_media(out).await;
                 }
                 results.push(result);
             }
         }
         Ok(results)
+    }
+
+    // Completed background observations share a single budget with this
+    // turn's foreground reads. Preserve task identity on a rejected image.
+    pub(super) async fn receive_media(&mut self, out: &mut Output) {
+        let Some(media) = out.media.take() else {
+            return;
+        };
+        let model = &self.env.config.models[&self.profile];
+        let (kind, mime) = media.format();
+        if let Err(error) = Part::check_input(model, 0, kind, mime) {
+            if let Some(e) = error.downcast_ref::<UnsupportedModality>() {
+                out.data = json!({"error":"unsupported_modality",
+                    "message":"This model or protocol does not support this input modality.",
+                    "model":e.model,"modality":e.modality,"supported":e.supported})
+            } else {
+                out.data = json!({"error":"unsupported_media_format","mime":mime,"model":self.profile,
+                    "message":"This input format is not supported by the selected protocol."})
+            }
+            return;
+        }
+        let used: usize = self
+            .next_media
+            .iter()
+            .map(|part| match part.as_ref() {
+                Part::Audio { data, .. } | Part::Image { data, .. } | Part::Video { data, .. } => {
+                    data.len()
+                }
+                Part::Text { text } | Part::Document { text } => text.len(),
+            })
+            .sum();
+        let mut remaining = (32usize << 20).saturating_sub(used);
+        match media.load(&mut remaining).await {
+            Ok(part) => self.next_media.push(std::sync::Arc::new(part)),
+            Err(error) => out.data["error"] = json!(error.to_string()),
+        }
     }
 
     async fn exclusive(&mut self, call: &ToolCall) -> Result<Output> {
@@ -226,13 +257,35 @@ impl Host {
         {
             bail!("inspect pending media before continuing desktop work");
         }
-        let args: Value = serde_json::from_str(&call.arguments)?;
+        let mut args: Value = serde_json::from_str(&call.arguments)?;
+        let background = if matches!(
+            call.name.as_str(),
+            "computer_use" | "computer_exec" | "shell"
+        ) {
+            args.as_object_mut()
+                .and_then(|a| a.remove("background"))
+                .map(serde_json::from_value::<bool>)
+                .transpose()?
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let env = &self.env;
         match call.name.as_str() {
-            "computer_use" => self.desktop(false, args).await,
-            "computer_exec" if !env.config.exec.model.is_empty() => self.desktop(true, args).await,
+            "computer_use" => self.desktop(false, args, background).await,
+            "computer_exec" if !env.config.exec.model.is_empty() => {
+                self.desktop(true, args, background).await
+            }
             "subagent" => self.child(&call.id, args).await,
-            "shell" if env.config.agent.shell => files::shell(&env.root, &args).await,
+            "wait" => self.wait(args).await,
+            "stop" => self.stop(args).await,
+            "shell" if env.config.agent.shell => {
+                if background {
+                    self.capacity("shell")?;
+                }
+                let work = shell::start(&env.root, args)?;
+                self.launch("shell", background, work).await
+            }
             "mcp" => {
                 mcp::call(
                     &env.config.agent.mcp,

@@ -8,10 +8,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 /// Personal instructions have one fixed location, independent of the launch
 /// directory and the store selected by CYBERHAND_HOME. A missing or relative
@@ -431,68 +428,4 @@ pub(super) fn export(source: &Path, destination: &Path) -> Result<()> {
         .persist_noclobber(destination)
         .map_err(|e| e.error)?;
     Ok(())
-}
-
-/// The shell runs with the user's privileges. Drain both pipes concurrently
-/// and bound the captured bytes even if a subprocess never closes its output.
-pub(super) async fn shell(root: &Path, args: &Value) -> Result<Output> {
-    let command = string(args, "command")?;
-    let seconds = args
-        .get("timeout_s")
-        .map(|v| {
-            v.as_u64()
-                .filter(|n| (1..=u32::MAX as u64).contains(n))
-                .context("expected positive timeout_s in seconds")
-        })
-        .transpose()?
-        .unwrap_or(60);
-    #[cfg(windows)]
-    let mut cmd = {
-        let system = std::env::var_os("SystemRoot").context("missing Windows system directory")?;
-        let mut cmd = Command::new(
-            PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
-        cmd.creation_flags(0x08000000)
-            .args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", command]);
-        cmd
-    };
-    let mut child = cmd
-        .current_dir(workspace(root)?)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    async fn collect(mut reader: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
-        let mut bytes = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buf[..n.min(16384 - bytes.len())]);
-        }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (status, out, err) = timeout(Duration::from_secs(seconds), async {
-        tokio::try_join!(
-            async { Ok::<_, anyhow::Error>(child.wait().await?) },
-            collect(stdout),
-            collect(stderr)
-        )
-    })
-    .await
-    .context("shell timed out")??;
-    Ok(Output::data(
-        json!({"exit_code":status.code(),"stdout":out,"stderr":err}),
-    ))
 }

@@ -7,6 +7,7 @@ use anyhow::{Result, bail, ensure};
 use cyberhand_computer_use::{Action, Computer, Options, Request, desktop::Region};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::rc::Rc;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -32,7 +33,7 @@ struct Delegate {
 
 #[derive(Default)]
 pub(super) struct Desktop {
-    computer: Option<Computer>,
+    computer: Option<Rc<Computer>>,
     pub id: Option<String>,
 }
 
@@ -75,7 +76,12 @@ fn actions(args: &Direct, images: bool) -> Result<Vec<Action>> {
 }
 
 impl Host {
-    pub(super) async fn desktop(&mut self, delegate: bool, args: Value) -> Result<Output> {
+    pub(super) async fn desktop(
+        &mut self,
+        delegate: bool,
+        args: Value,
+        background: bool,
+    ) -> Result<Output> {
         let mut options = Options::default();
         let mut batch = vec![];
         let mut task = String::new();
@@ -112,33 +118,19 @@ impl Host {
                 "Only accessibility accepts app or window_id. Use accessibility for a window or omit both for coordinates. No actions ran."
             );
         }
-        let env = &self.env;
-        if self.desktop.computer.is_none() {
-            self.desktop.computer = Some(Computer::new(env.home.clone())?);
-        }
-        let computer = self.desktop.computer.as_ref().unwrap();
-        if matches!(batch.as_slice(), [Action::ListDisplays | Action::Pointer]) {
-            let response = computer
-                .execute(Request::new(batch.pop().unwrap(), options)?)
-                .await
-                .into_result()?;
-            return Ok(Output::data(response.info));
-        }
-        let delegation = if delegate {
-            let (model, effort) = env.config.select(None, None)?;
-            let vision = (options.input == Input::Coordinate).then_some(env.config.exec.vision);
-            Some(exec::Request::new(
-                model,
-                options.input,
-                vision,
-                effort,
-                &env.home,
-                &task,
-            )?)
+        let kind = if delegate {
+            "computer_exec"
         } else {
-            None
+            "computer_use"
         };
-        if self.desktop.id.is_none() {
+        self.capacity(kind)?;
+        let env = self.env.clone();
+        if self.desktop.computer.is_none() {
+            self.desktop.computer = Some(Rc::new(Computer::new(env.home.clone())?));
+        }
+        let computer = self.desktop.computer.as_ref().unwrap().clone();
+        let query = matches!(batch.as_slice(), [Action::ListDisplays | Action::Pointer]);
+        if !query && self.desktop.id.is_none() {
             let session = Session::open(
                 &env.home,
                 None,
@@ -153,59 +145,86 @@ impl Host {
                 json!({"desktop":session.id}),
             )?;
         }
-        options.session = self.desktop.id.clone();
-        let mut info = json!({});
-        let origin = options.resolve()?;
-        let lease = computer
-            .begin(
-                &options,
-                origin,
-                env.config.cursor.clone(),
-                Some(if delegate { &task } else { "Computer control" }),
-                &mut info,
-            )
-            .await?;
-        env.desktop_started.notify_one();
-        let result = if let Some(req) = delegation {
-            // Keep the native capture and live transport state out of every
-            // main-agent and child future when no delegation is in progress.
-            Box::pin(req.run(
-                lease,
-                &env.config.stop,
-                exec::StopRecipient::MainAgent,
-                &mut info,
-            ))
-            .await
-            .map(|_| None)
-        } else {
-            lease
-                .perform_batch(batch, &env.config.stop, &mut info)
-                .await
-        };
-        if info["reason"] == "user_stop" {
-            env.stopped.send_replace(true);
-            bail!("user_stop");
-        }
-        let jpeg = match result {
-            Ok(image) => image,
-            Err(_) => {
-                // Delivery can precede a failed observation or model reply.
-                // Keep the known count without forwarding private diagnostics
-                // or interpreting a missing receipt as zero delivered actions.
-                let mut failure = json!({
-                    "status":"error",
-                    "error":"Desktop operation failed. Effects may already be visible. Inspect the target before retrying.",
-                });
-                let field = if delegate { "actions" } else { "executed" };
-                if let Some(count) = info[field].as_u64() {
-                    failure["executed"] = json!(count);
-                }
-                return Ok(Output::data(failure));
+        let session = self.desktop.id.clone();
+        // Own the request state so cancellation drops the real desktop lease
+        // before the job receipt. The computer cache survives the operation.
+        let work = async move {
+            if query {
+                let response = computer
+                    .execute(Request::new(batch.pop().unwrap(), options)?)
+                    .await
+                    .into_result()?;
+                return Ok(Output::data(response.info));
             }
+            let delegation = if delegate {
+                let (model, effort) = env.config.select(None, None)?;
+                let vision = (options.input == Input::Coordinate).then_some(env.config.exec.vision);
+                Some(exec::Request::new(
+                    model,
+                    options.input,
+                    vision,
+                    effort,
+                    &env.home,
+                    &task,
+                )?)
+            } else {
+                None
+            };
+            options.session = session;
+            let mut info = json!({});
+            let origin = options.resolve()?;
+            let lease = computer
+                .begin(
+                    &options,
+                    origin,
+                    env.config.cursor.clone(),
+                    Some(if delegate { &task } else { "Computer control" }),
+                    &mut info,
+                )
+                .await?;
+            env.desktop_started.notify_one();
+            let result = if let Some(req) = delegation {
+                // Keep the native capture and live transport state out of every
+                // main-agent and child future when no delegation is in progress.
+                Box::pin(req.run(
+                    lease,
+                    &env.config.stop,
+                    exec::StopRecipient::MainAgent,
+                    &mut info,
+                ))
+                .await
+                .map(|_| None)
+            } else {
+                lease
+                    .perform_batch(batch, &env.config.stop, &mut info)
+                    .await
+            };
+            if info["reason"] == "user_stop" {
+                env.stopped.send_replace(true);
+                bail!("user_stop");
+            }
+            let jpeg = match result {
+                Ok(image) => image,
+                Err(_) => {
+                    // Delivery can precede a failed observation or model reply.
+                    // Keep the known count without forwarding private diagnostics
+                    // or interpreting a missing receipt as zero delivered actions.
+                    let mut failure = json!({
+                        "status":"error",
+                        "error":"Desktop operation failed. Effects may already be visible. Inspect the target before retrying.",
+                    });
+                    let field = if delegate { "actions" } else { "executed" };
+                    if let Some(count) = info[field].as_u64() {
+                        failure["executed"] = json!(count);
+                    }
+                    return Ok(Output::data(failure));
+                }
+            };
+            Ok(Output {
+                data: info,
+                media: jpeg.map(super::files::Media::Screenshot),
+            })
         };
-        Ok(Output {
-            data: info,
-            media: jpeg.map(super::files::Media::Screenshot),
-        })
+        self.launch(kind, background, work).await
     }
 }

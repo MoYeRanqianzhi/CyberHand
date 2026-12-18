@@ -6,6 +6,7 @@ mod desktop;
 mod files;
 mod mcp;
 mod prompt;
+mod shell;
 mod tools;
 mod web;
 
@@ -130,7 +131,8 @@ struct Host {
     profile: String,
     parent: Option<(String, String)>,
     output: Option<PathBuf>,
-    children: BTreeMap<String, children::Child>,
+    jobs: BTreeMap<String, children::Job>,
+    guidance: Option<String>,
     inbox: Option<mpsc::Receiver<String>>,
     images: bool,
     voice: bool,
@@ -165,7 +167,8 @@ impl Host {
             desktop,
             parent: None,
             output: None,
-            children: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            guidance: None,
             inbox: None,
             mcp: BTreeMap::new(),
             notices: vec![],
@@ -208,7 +211,10 @@ impl Host {
                     "invalid agent batch boundary"
                 );
                 while let Some(extra) = events.next_if(|e| {
-                    matches!(e.role.as_str(), "child_start" | "child_result" | "desktop")
+                    matches!(
+                        e.role.as_str(),
+                        "child_start" | "child_result" | "task_start" | "task_result" | "desktop"
+                    )
                 }) {
                     record
                         .text
@@ -360,10 +366,14 @@ impl Host {
             );
         };
         let pending = self.inbox.as_ref().is_some_and(|rx| !rx.is_empty());
-        if !self.children.is_empty() || pending || finish.text.trim().is_empty() {
+        if !self.jobs.is_empty()
+            || self.guidance.is_some()
+            || pending
+            || finish.text.trim().is_empty()
+        {
             return self.reject(
                 std::slice::from_ref(call),
-                "Read pending messages and wait for or cancel all children. Supply a nonempty answer.",
+                "Read pending messages and use wait() or stop(id) for outstanding tasks. Supply a nonempty answer.",
             );
         }
         if self.output.is_some() && finish.completed && finish.files.len() != 1 {
@@ -439,7 +449,7 @@ impl Runtime for Host {
     async fn updates(&mut self) -> Result<Vec<Record>> {
         let mut records = self.collect().await?;
         if let Some(rx) = &mut self.inbox {
-            while let Ok(text) = rx.try_recv() {
+            while let Some(text) = self.guidance.take().or_else(|| rx.try_recv().ok()) {
                 let id = self.log.next_id();
                 self.log.record("guidance", &text)?;
                 records.push(Record {
@@ -531,8 +541,14 @@ impl Runtime for Host {
             });
             // A later handoff or compaction must not erase the distinction
             // between a failed delivery and a failed follow-up observation.
-            if matches!(call.name.as_str(), "computer_use" | "computer_exec")
-                && let Some(count) = output.get("executed").or_else(|| output.get("actions"))
+            if let Some(id) = output.get("id").filter(|_| output.get("tool").is_some()) {
+                receipt["task"] = id.clone();
+                receipt["kind"] = output["tool"].clone();
+            }
+            if matches!(
+                call.name.as_str(),
+                "computer_use" | "computer_exec" | "wait" | "stop"
+            ) && let Some(count) = output.get("executed").or_else(|| output.get("actions"))
             {
                 receipt["executed"] = count.clone();
             }
@@ -590,7 +606,7 @@ impl Runtime for Host {
             p.summary,
             json!({"first_kept_id":first,"reason":p.reason,
             "tokens_before":p.tokens_before,"usage":p.usage,"desktop":self.desktop.id,
-            "children":self.children.keys().collect::<Vec<_>>()}),
+            "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()}),
         )
     }
 }
@@ -683,7 +699,7 @@ pub async fn run(
     if !env.user_stopped() {
         return result;
     }
-    host.children.clear();
+    host.jobs.clear();
     let desktop = host.desktop.id.take();
     host.desktop = desktop::Desktop::default();
     host.mcp.clear();

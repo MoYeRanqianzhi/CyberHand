@@ -1046,7 +1046,7 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
                 "subagent",
                 json!({"action":"send","id":ids[0],"task":"verify-extra"}),
             ),
-            ("subagent", json!({"action":"cancel","id":ids[1]})),
+            ("stop", json!({"id":ids[1]})),
         ])
         .await?;
     let parent = p.request().await?;
@@ -1058,9 +1058,7 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     worker.handoff("verified-child").await?;
     parent.calls(&[("read", json!({"path":"."}))]).await?;
     let parent = p.request().await?;
-    parent
-        .calls(&[("subagent", json!({"action":"wait","id":ids[0]}))])
-        .await?;
+    parent.calls(&[("wait", json!({}))]).await?;
     let parent = p.request().await?;
     assert!(parent.body.to_string().contains("verified-child"));
     parent.handoff("all finished").await?;
@@ -1076,6 +1074,163 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     resumed.handoff("verified").await?;
     end(proc, true).await?;
     drop(second);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wait_wakes_on_any_job_and_stop_only_cancels_its_own_tree() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["manage work"], None).await?;
+    let r = p.request().await?;
+    let root = r.workspace();
+    let params = |name: &str| {
+        r.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["function"]["name"] == name)
+            .unwrap()["function"]["parameters"]
+            .clone()
+    };
+    assert_eq!(params("wait")["properties"], json!({}));
+    assert_eq!(params("stop")["required"], json!(["id"]));
+    for tool in ["shell", "computer_use", "computer_exec"] {
+        assert_eq!(params(tool)["properties"]["background"]["default"], false);
+    }
+    assert_eq!(params("shell")["properties"]["timeout_s"]["default"], 60);
+    // Both processes wait on explicit gates. The slower task has a real
+    // descendant which would leave a file behind if only the shell stopped.
+    #[cfg(unix)]
+    let (long, short) = (
+        r#"/bin/sh -c 'echo ready > ready; while [ ! -e release ]; do /bin/sleep .03; done; echo escaped > leak'; echo exit"#,
+        "while [ ! -e finish ]; do /bin/sleep .03; done; echo private-output; echo warning >&2; exit 7",
+    );
+    #[cfg(windows)]
+    let (long, short) = (
+        r#"& "$PSHOME\powershell.exe" -NoProfile -NonInteractive -Command "Set-Content ready ready; while (!(Test-Path release)) { Start-Sleep -Milliseconds 30 }; Set-Content leak escaped""#,
+        "while (!(Test-Path finish)) { Start-Sleep -Milliseconds 30 }; Write-Output private-output; [Console]::Error.WriteLine('warning'); exit 7",
+    );
+    r.calls(&[
+        (
+            "shell",
+            json!({"command":long,"background":true,"timeout_s":3600}),
+        ),
+        ("shell", json!({"command":short,"background":true})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    let ids = r.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    for job in &ids {
+        assert_eq!(job["status"], "running", "{job}");
+        uuid::Uuid::parse_str(job["id"].as_str().unwrap())?;
+    }
+    assert_ne!(ids[0]["id"], ids[1]["id"]);
+    r.handoff("premature").await?;
+    let r = p.request().await?;
+    assert!(r.last()?["error"].as_str().unwrap().contains("stop(id)"));
+    r.calls(&[("wait", json!({}))]).await?;
+    timeout(Duration::from_secs(12), async {
+        while !root.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    assert!(
+        timeout(Duration::from_millis(80), p.request())
+            .await
+            .is_err()
+    );
+    fs::write(root.join("finish"), "")?;
+    let r = p.request().await?;
+    let result = r.last()?;
+    assert_eq!(result["id"], ids[1]["id"], "{result}");
+    assert_eq!(result["exit_code"], 7);
+    assert!(
+        result["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("private-output")
+    );
+    assert!(result["stderr"].as_str().unwrap().contains("warning"));
+    r.calls(&[("stop", json!({"id":ids[1]["id"]}))]).await?;
+    let r = p.request().await?;
+    assert!(r.last()?["error"].is_string());
+    r.calls(&[("stop", json!({"id":ids[0]["id"]}))]).await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["status"], "cancelled");
+    assert_eq!(r.last()?["id"], ids[0]["id"]);
+    fs::write(root.join("release"), "")?;
+    r.calls(&[("wait", json!({}))]).await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["status"], "idle");
+    r.handoff("finished").await?;
+    let history = p.history(&end(proc, true).await?)?;
+    assert_eq!(history.matches("\"role\":\"task_result\"").count(), 2);
+    assert!(!history.contains("private-output"));
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert!(!root.join("leak").exists(), "descendant outlived stop");
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_timeout_and_automatic_delivery_are_single_use() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["watch commands"], None).await?;
+    let r = p.request().await?;
+    let delay = if cfg!(windows) {
+        "Start-Sleep -Seconds 8"
+    } else {
+        "/bin/sleep 8"
+    };
+    r.calls(&[
+        (
+            "shell",
+            json!({"command":delay,"timeout_s":1,"background":true}),
+        ),
+        ("wait", json!({})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["status"], "timeout");
+    assert_eq!(r.last()?["timeout_s"], 1);
+    r.calls(&[(
+        "shell",
+        json!({"command":"echo finished-in-parallel","background":true}),
+    )])
+    .await?;
+    // The OS may still be loading the shell, especially on a cold desktop.
+    // Let the parent do real work until a boundary delivers the report.
+    let r = timeout(Duration::from_secs(12), async {
+        loop {
+            let r = p.request().await?;
+            if r.body.to_string().contains("Background task report") {
+                return Ok::<_, anyhow::Error>(r);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            r.calls(&[("read", json!({"path":"."}))]).await?;
+        }
+    })
+    .await??;
+    assert!(r.body.to_string().contains("finished-in-parallel"));
+    r.calls(&[("wait", json!({}))]).await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["status"], "idle");
+    assert_eq!(
+        r.body.to_string().matches("Background task report").count(),
+        1
+    );
+    r.calls(&[("wait", json!({"id":"unexpected"}))]).await?;
+    let r = p.request().await?;
+    assert!(r.last()?["error"].is_string());
+    r.handoff("done").await?;
+    let history = p.history(&end(proc, true).await?)?;
+    assert!(!history.contains("finished-in-parallel"));
     Ok(())
 }
 

@@ -175,6 +175,10 @@ impl Host {
         if let Some(cost) = model.cost.as_ref().and_then(|price| cost(price, u)) {
             writeln!(text, "Total cost: ${cost:.6} (estimated)").unwrap();
         }
+        // Active IDs remain actionable even across a model-written summary.
+        for (id, job) in &self.jobs {
+            writeln!(text, "Active task: {} {id}", job.kind).unwrap();
+        }
         text.push_str("</runtime>");
         text
     }
