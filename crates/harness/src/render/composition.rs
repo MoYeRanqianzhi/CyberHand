@@ -90,6 +90,9 @@ impl Composition {
         let backdrop = compositor.CreateSpriteVisual()?;
         backdrop.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
         backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+        // Retain a little of the real desktop detail under the system
+        // blur. Keep the lettering on its own fully opaque visual.
+        backdrop.SetOpacity(0.93)?;
         root.Children()?.InsertAtBottom(&backdrop)?;
 
         // Both brushes read the same presentation. Align the material to

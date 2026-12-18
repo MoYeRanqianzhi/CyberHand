@@ -78,10 +78,18 @@ impl Preview {
         let attrs = {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs
+                .with_skip_taskbar(true)
                 .with_no_redirection_bitmap(true)
                 .with_undecorated_shadow(false)
         };
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            attrs.with_x11_window_type(vec![WindowType::Utility])
+        };
         let window = Arc::new(events.create_window(attrs)?);
+        #[cfg(target_os = "linux")]
+        placement::skip_taskbar(&window)?;
         // Windows sizes a new HWND before moving it to its destination.
         // The move can rescale it once more when the monitors use different
         // DPIs. Restore the requested physical extent before sampling pixels.
@@ -160,9 +168,10 @@ impl Preview {
             (t * 9.).min((2.4 - t) * 4.).clamp(0., 1.)
         });
         self.canvas.draw(&self.frame)?;
-        // Slow ambient motion doesn't need to run at the panel refresh
-        // rate. Editing and pointer feedback request an immediate redraw.
-        self.next = now + Duration::from_millis(33);
+        // Keep the material moving when focus belongs to another app.
+        // Slow reflections need fewer frames without the text caret.
+        // Editing and pointer feedback still request an immediate redraw.
+        self.next = now + Duration::from_millis(if self.window.has_focus() { 33 } else { 50 });
         Ok(())
     }
 
@@ -352,7 +361,6 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let Some(view) = &self.preview
             && !view.occluded
-            && view.window.has_focus()
         {
             if Instant::now() >= view.next {
                 view.window.request_redraw();
