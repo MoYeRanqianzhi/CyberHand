@@ -6,7 +6,6 @@ use crate::config::Stop;
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     os::fd::AsFd,
     time::Duration,
 };
@@ -17,21 +16,25 @@ use x11rb::{
     protocol::{
         Event,
         randr::{self, ConnectionExt as _, NotifyMask},
-        shm::ConnectionExt as _,
+        shm::{self, ConnectionExt as _},
         xfixes::{self, ConnectionExt as _},
         xinput::{self, ConnectionExt as _},
         xkb,
         xproto::*,
-        xtest::ConnectionExt as _,
+        xtest::{self, ConnectionExt as _},
     },
     rust_connection::RustConnection,
 };
+
+// The focus window and the active XKB group both affect text delivery.
+pub(super) type KeyboardTarget = (Window, u8);
 
 pub(crate) struct Native {
     conn: RustConnection,
     root: Window,
     monitors: Vec<Monitor>,
     xkb: bool,
+    xi_ready: Cell<bool>,
     mapping: RefCell<Vec<u32>>,
     map_changed: Cell<bool>,
     press_marker: Cell<Atom>,
@@ -50,9 +53,43 @@ struct Binding {
 // group does not generate a core MappingNotify, even on a warm connection.
 struct Layout {
     group: u8,
-    keys: HashMap<u32, (u8, bool)>,
+    // X11 keycodes are one byte. Most snapshots only need to resolve a
+    // stop key or a short chord, so keep the two supported levels in
+    // keycode order instead of hashing every symbol on each read.
+    keys: Box<[[u32; 256]; 2]>,
     spare: Vec<u8>,
     columns: u8,
+}
+
+// A batch contains just the spare rows to install and the strokes up
+// through their last use. Native keys can occur between borrowed ones.
+struct TextBatch {
+    rows: Vec<(u8, u32)>,
+    strokes: Vec<(u8, bool)>,
+}
+
+// XTEST routes a key at dispatch time. Keep a focus check and one stroke,
+// or a keymap check and its writes, atomic with respect to other X
+// clients. Never hold the server while suspended or waiting for a user or
+// application. Also ungrab on a failed query and during unwinding.
+struct TextGrab<'a>(&'a RustConnection);
+
+impl<'a> TextGrab<'a> {
+    // Check the grab with the first query reply. Create the guard before
+    // issuing that query so a failed request also releases the server.
+    fn begin(conn: &'a RustConnection) -> Result<(Self, VoidCookie<'a, RustConnection>)> {
+        let request = conn.grab_server()?;
+        Ok((Self(conn), request))
+    }
+}
+
+impl Drop for TextGrab<'_> {
+    fn drop(&mut self) {
+        if let Ok(request) = self.0.ungrab_server() {
+            request.ignore_error();
+            let _ = self.0.flush();
+        }
+    }
 }
 
 // An accessibility task needs only a passive X11 keyboard subscription.
@@ -64,8 +101,13 @@ pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Resu
     );
     let (conn, index) = x11rb::connect(None).context("stop keys require an X11 desktop")?;
     let root = conn.setup().roots[index].root;
+    // Resolve keyboard extensions alongside XFixes. A passive listener
+    // has no reason to query display outputs or require XTEST.
+    for extension in [xkb::X11_EXTENSION_NAME, xinput::X11_EXTENSION_NAME] {
+        conn.prefetch_extension_information(extension)?;
+    }
     let peers = PeerKeys::subscribe(&conn, root)?;
-    Native::connect(conn, root, Vec::new(), StopSource::shared(token))?
+    Native::connect(conn, root, None, StopSource::shared(token))?
         .watch(stop, Some(peers))
         .await
 }
@@ -74,7 +116,7 @@ pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Resu
 // in two server-ordered changes to a private selection, unrelated to either
 // PRIMARY or CLIPBOARD. No key value, key history or user data is published.
 // Only concurrent passive listeners subscribe. The sender queues all three
-// requests before the existing XTEST round trip, without grabbing the server.
+// requests before the existing XTEST round trip.
 const PRESS_MARKER: &[u8] = b"_CYBERHAND_XTEST_PRESS_V1";
 // Only incomplete markers wait. This bound is independent of the user's
 // shortcut interval and never applies to unmarked or physical presses.
@@ -353,12 +395,6 @@ impl Monitor {
             && self.display.size() == [i32::from(m.width), i32::from(m.height)]
     }
 
-    // SetMonitor can change an origin without a root resize or a RandR
-    // event. One live query checks the binding even on such X servers.
-    fn current(&self, conn: &RustConnection, root: Window) -> Result<bool> {
-        self.query(conn, root)?.matches(self)
-    }
-
     fn query<'a>(&self, conn: &'a RustConnection, root: Window) -> Result<CaptureLayout<'a>> {
         Ok(if self.atom.is_some() {
             CaptureLayout::Monitors(conn.randr_get_monitors(root, true)?)
@@ -458,19 +494,26 @@ pub(crate) fn open_monitors(
     {
         let version = conn.randr_query_version(1, 5)?.reply()?;
         if (version.major_version, version.minor_version) >= (1, 5) {
-            if watch {
+            let watching = if watch {
                 // Subscribe before reading geometry. A DPI or layout change
                 // can move outputs even when the root size is unchanged.
-                conn.randr_select_input(
+                Some(conn.randr_select_input(
                     root,
                     NotifyMask::SCREEN_CHANGE
                         | NotifyMask::CRTC_CHANGE
                         | NotifyMask::OUTPUT_CHANGE
                         | NotifyMask::RESOURCE_CHANGE,
-                )?
-                .check()?;
+                )?)
+            } else {
+                None
+            };
+            // The query follows the subscription on the same socket.
+            // Its reply is also the barrier for a checked subscription.
+            let monitors = active_monitors(conn, root)?;
+            if let Some(request) = watching {
+                request.check()?;
             }
-            return resolve_monitors(conn, active_monitors(conn, root)?);
+            return resolve_monitors(conn, monitors);
         }
     }
     Ok(vec![Monitor::root(size)])
@@ -542,22 +585,21 @@ struct SharedFrame {
     id: u32,
     data: *mut std::ffi::c_void,
     len: usize,
+    oversized: bool,
 }
 impl SharedFrame {
     fn attach(conn: &RustConnection, len: usize) -> Result<Self> {
+        Self::map(conn, conn.generate_id()?, len)
+    }
+
+    fn map(conn: &RustConnection, id: u32, len: usize) -> Result<Self> {
         use rustix::{fs::*, mm::*};
-        let version = conn.shm_query_version()?.reply()?;
-        ensure!(
-            (version.major_version, version.minor_version) >= (1, 2),
-            "MIT-SHM fd transfer unavailable"
-        );
         let fd = memfd_create(
             c"cyberhand-frame",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )?;
         ftruncate(&fd, len as u64)?;
         fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
-        let id = conn.generate_id()?;
         // SAFETY: the sealed length cannot shrink. Only the server writes,
         // between the request and reply. Drop closes our mapping even if
         // the server refuses fd passing (for example over remote X11).
@@ -571,9 +613,23 @@ impl SharedFrame {
                 0,
             )?
         };
-        let frame = Self { id, data, len };
+        let frame = Self {
+            id,
+            data,
+            len,
+            oversized: false,
+        };
         conn.shm_attach_fd(id, fd, false)?.check()?;
         Ok(frame)
+    }
+
+    // A single detail crop can separate two full-screen observations.
+    // Grow immediately, but trim more than 4 MiB of spare capacity only
+    // after two consecutive small reads, even if their sizes are equal.
+    fn needs_remap(&mut self, bytes: usize) -> bool {
+        let previous = self.oversized;
+        self.oversized = self.len > bytes + (4 << 20);
+        self.len < bytes || previous && self.oversized
     }
 }
 impl Drop for SharedFrame {
@@ -614,6 +670,12 @@ impl ScreenCapture {
 
     fn open_region(selected: Option<(&Display, Region)>) -> Result<Self> {
         let (conn, root, root_size) = display()?;
+        // Discover both extensions together. Negotiate fd transfer with
+        // the monitor queries, but create no mapping until the selected
+        // output and rectangle have been checked.
+        conn.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
+        conn.prefetch_extension_information(shm::X11_EXTENSION_NAME)?;
+        let shm = conn.shm_query_version().ok();
         let mut outputs = open_monitors(&conn, root, root_size, false)?;
         let (selected, region) = match selected {
             Some((d, region)) => (
@@ -630,13 +692,13 @@ impl ScreenCapture {
             }
         };
         selected.display.check_region(region)?;
-        let size = region.size;
-        let bytes = size[0] as u64 * size[1] as u64 * 4;
-        ensure!(
-            bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
-            "desktop frame too large"
-        );
-        let shared = SharedFrame::attach(&conn, bytes as usize).ok();
+        let bytes = Self::frame_bytes(region.size)?;
+        // Missing or older MIT-SHM and rejected fd transfers all use
+        // GetImage on this connection, including remote X servers.
+        let shared = shm
+            .and_then(|request| request.reply().ok())
+            .filter(|v| (v.major_version, v.minor_version) >= (1, 2))
+            .and_then(|_| SharedFrame::attach(&conn, bytes).ok());
         Ok(Self {
             conn,
             root,
@@ -651,10 +713,58 @@ impl ScreenCapture {
         self.region.size
     }
 
+    // A checked X11 rectangle has positive 16-bit dimensions. Its byte
+    // count must fit both the reply size and a Rust slice.
+    fn frame_bytes([w, h]: Point) -> Result<usize> {
+        let bytes = w as u64 * h as u64 * 4;
+        ensure!(
+            bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
+            "desktop frame too large"
+        );
+        Ok(bytes as usize)
+    }
+
+    // GetImage packs rows according to the requested width. A smaller
+    // rectangle can use the prefix of the same mapping.
+    pub(super) fn resize(&mut self, region: Region) -> Result<()> {
+        self.selected.display.check_region(region)?;
+        Self::frame_bytes(region.size)?;
+        self.region = region;
+        Ok(())
+    }
+
+    fn prepare_mapping(&mut self, bytes: usize) -> Result<()> {
+        if let Some(frame) = &mut self.shared
+            && frame.needs_remap(bytes)
+        {
+            // Requests on this connection execute in order. Reuse the
+            // segment ID after detach so repeated growth never consumes
+            // more server resources. A failed attach leaves GetImage.
+            let id = frame.id;
+            let detach = self.conn.shm_detach(id)?;
+            self.shared = None;
+            self.shared = SharedFrame::map(&self.conn, id, bytes).ok();
+            detach.check()?;
+        }
+        Ok(())
+    }
+
     /// The slice is valid until the next frame. Check the selected output
     /// on both sides of the read before handing its pixels to the encoder.
     pub fn frame(&mut self) -> Result<&[u8]> {
         self.frame_at(self.region.at)
+    }
+
+    pub(super) fn owned_frame(&mut self) -> Result<Vec<u8>> {
+        if self.shared.is_some() {
+            return Ok(self.frame()?.to_vec());
+        }
+        self.frame()?;
+        // An owned frame must start at offset zero. Shift over the header
+        // in place instead of allocating another desktop-sized buffer.
+        let mut data = std::mem::take(&mut self.owned);
+        data.drain(..IMAGE_HEADER);
+        Ok(data)
     }
 
     // A pan only changes the source coordinates of GetImage. The server
@@ -664,6 +774,9 @@ impl ScreenCapture {
             at: origin,
             size: self.region.size,
         })?;
+        let [w, h] = self.region.size;
+        let bytes = w as usize * h as usize * 4;
+        self.prepare_mapping(bytes)?;
         // MappingNotify is broadcast even to a read-only connection. A
         // long-lived video stream must not accumulate keyboard map events.
         while self.conn.poll_for_event()?.is_some() {}
@@ -680,7 +793,6 @@ impl ScreenCapture {
             Ok(())
         };
         if let Some(frame) = &self.shared {
-            let [w, h] = self.region.size;
             let image = self.conn.shm_get_image(
                 self.root,
                 origin[0].try_into()?,
@@ -695,12 +807,13 @@ impl ScreenCapture {
             validate()?;
             let image = image.reply()?;
             ensure!(
-                image.size as usize == frame.len,
+                image.size as usize == bytes && bytes <= frame.len,
                 "unexpected shared pixel format"
             );
-            // SAFETY: the reply completes the server write. The next
-            // request requires an exclusive borrow of this same stream.
-            Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), frame.len) })
+            // SAFETY: the reply completes the server write. Expose only
+            // its initialized prefix. The next request requires an
+            // exclusive borrow of this same stream.
+            Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), bytes) })
         } else {
             // Release the previous packet before reading another full frame.
             self.owned = Vec::new();
@@ -715,17 +828,24 @@ impl ScreenCapture {
 impl Native {
     pub fn open() -> Result<Self> {
         let (conn, root, size) = display()?;
-        let monitors = open_monitors(&conn, root, size, false)?;
-        conn.xtest_get_version(2, 2)?
-            .reply()
-            .context("XTEST is required")?;
-        Self::connect(conn, root, monitors, StopSource::default())
+        // Extension opcodes are local to the new connection. Queue the
+        // independent lookups before waiting for the first version reply.
+        // XI2 is still negotiated only when a stop listener is armed.
+        for extension in [
+            randr::X11_EXTENSION_NAME,
+            xtest::X11_EXTENSION_NAME,
+            xkb::X11_EXTENSION_NAME,
+            xinput::X11_EXTENSION_NAME,
+        ] {
+            conn.prefetch_extension_information(extension)?;
+        }
+        Self::connect(conn, root, Some(size), StopSource::default())
     }
 
     fn connect(
         conn: RustConnection,
         root: Window,
-        monitors: Vec<Monitor>,
+        size: Option<Point>,
         interrupt: StopSource,
     ) -> Result<Self> {
         // XKB reports group switches that have no corresponding core map
@@ -734,8 +854,8 @@ impl Native {
             .extension_information(xkb::X11_EXTENSION_NAME)?
             .is_some()
             && xkb::use_extension(&conn, 1, 0)?.reply()?.supported;
-        if xkb {
-            xkb::select_events(
+        let events = if xkb {
+            Some(xkb::select_events(
                 &conn,
                 xkb::ID::USE_CORE_KBD.into(),
                 Default::default(),
@@ -746,14 +866,28 @@ impl Native {
                     affect_state: xkb::StatePart::GROUP_STATE,
                     state_details: xkb::StatePart::GROUP_STATE,
                 }),
-            )?
-            .check()?;
-        }
+            )?)
+        } else {
+            None
+        };
+        // The checked keyboard subscription and XTEST version can share
+        // the RandR round trip. The passive listener subscribes even on
+        // servers without a physical input or capture backend.
+        let monitors = if let Some(size) = size {
+            let xtest = conn.xtest_get_version(2, 2)?;
+            let monitors = open_monitors(&conn, root, size, false)?;
+            xtest.reply().context("XTEST is required")?;
+            monitors
+        } else {
+            Vec::new()
+        };
+        events.map(VoidCookie::check).transpose()?;
         Ok(Self {
             root,
             conn,
             monitors,
             xkb,
+            xi_ready: Cell::new(false),
             mapping: RefCell::default(),
             map_changed: Cell::new(false),
             press_marker: Cell::new(x11rb::NONE),
@@ -765,9 +899,9 @@ impl Native {
 
     // XInput and XKB share the XTEST socket. The server stamps an event
     // with the last request processed for this connection. Match exactly
-    // one injected transition before its checked request returns, leaving
+    // one transition per checked request in server order, leaving
     // user presses of the same key on either side of it observable.
-    fn drain(&self, own: Option<(u64, u8, bool)>) -> Result<()> {
+    fn drain(&self, own: &[(u64, u8, bool)]) -> Result<()> {
         self.drain_keys(own, None, 0)
     }
 
@@ -805,13 +939,13 @@ impl Native {
     // waking the async listener. Check the buffered events at the point
     // of injection, even within a single poll of a multi-key gesture.
     fn before_input(&self) -> Result<()> {
-        self.drain(None)?;
+        self.drain(&[])?;
         self.interrupt.check()
     }
 
     fn drain_keys(
         &self,
-        mut own: Option<(u64, u8, bool)>,
+        mut own: &[(u64, u8, bool)],
         mut peers: Option<&mut PeerKeys>,
         since: u64,
     ) -> Result<()> {
@@ -844,8 +978,8 @@ impl Native {
             let Ok(key) = u8::try_from(event.detail) else {
                 continue;
             };
-            if own == Some((serial, key, down)) {
-                own = None;
+            if let Some(index) = own.iter().position(|&event| event == (serial, key, down)) {
+                own = &own[index + 1..];
                 continue;
             }
             if serial < since || event.flags.contains(xinput::KeyEventFlags::KEY_REPEAT) {
@@ -890,16 +1024,22 @@ impl Native {
     async fn watch(&self, stop: &Stop, peers: Option<PeerKeys>) -> Result<()> {
         use tokio::io::{Interest, unix::AsyncFd};
         use xinput::XIEventMask as Mask;
-        let version = self
-            .conn
-            .xinput_xi_query_version(2, 1)?
-            .reply()
-            .context("stop keys require XInput 2.1")?;
-        ensure!(
-            (version.major_version, version.minor_version) >= (2, 1),
-            "stop keys require XInput 2.1"
-        );
-        let layout = self.layout()?;
+        // XI2 negotiates a protocol version for the connection. The
+        // subscription, held keys and layout still belong to this run.
+        if !self.xi_ready.get() {
+            let version = self
+                .conn
+                .xinput_xi_query_version(2, 1)?
+                .reply()
+                .context("stop keys require XInput 2.1")?;
+            ensure!(
+                (version.major_version, version.minor_version) >= (2, 1),
+                "stop keys require XInput 2.1"
+            );
+            self.xi_ready.set(true);
+        }
+        self.drain(&[])?;
+        self.map_changed.set(false);
         // SAFETY: RustConnection keeps this stream open and never replaces
         // its descriptor. The registration borrows it for this task only.
         let fd = unsafe {
@@ -919,9 +1059,7 @@ impl Native {
                 if let Ok(request) = self.native.select_keys(Mask::default()) {
                     let _ = request.check();
                 }
-                let _ = self
-                    .native
-                    .drain_keys(None, self.peers.as_mut(), self.since);
+                let _ = self.native.drain_keys(&[], self.peers.as_mut(), self.since);
                 if let Some(peer) = &mut self.peers {
                     peer.flush(self.native);
                 }
@@ -937,6 +1075,11 @@ impl Native {
         // between the two. Earlier transitions are already in the bitmap.
         let held = self.conn.query_keymap()?;
         armed.since = held.sequence_number();
+        // Flush the subscription and snapshot with the map and group.
+        // Leave queued transitions untouched until the matcher can see
+        // them, including any that arrived while reading the layout.
+        let (layout, symbols) = self.read_layout()?;
+        *self.mapping.borrow_mut() = symbols;
         let mut held = State {
             keys: held.reply()?.keys,
             ..Default::default()
@@ -951,12 +1094,14 @@ impl Native {
             policy: stop.clone(),
             changed: false,
         }));
+        self.drain_keys(&[], armed.peers.as_mut(), armed.since)?;
+        self.validate_mapping(&[])?;
         // Synchronous X11 replies may have already buffered keyboard events
         // in x11rb. Drain on *every* poll, even without a fresh socket edge.
         let mut expiry = None;
         std::future::poll_fn(|cx| {
             loop {
-                self.drain_keys(None, armed.peers.as_mut(), armed.since)?;
+                self.drain_keys(&[], armed.peers.as_mut(), armed.since)?;
                 // A split socket read can end between the raw press and
                 // its closing marker. Only that case needs a deadline.
                 if let Some(peer) = &mut armed.peers {
@@ -979,12 +1124,16 @@ impl Native {
         .await
     }
 
-    pub fn refresh(&mut self) -> Result<()> {
+    pub fn refresh(&mut self) -> Result<Point> {
+        // As with a read-only observation, a warm activation needs both
+        // snapshots but neither request depends on the other's response.
+        let pointer = self.conn.query_pointer(self.root)?;
         refresh_monitors(&self.conn, self.root, &mut self.monitors)?;
+        let p = pointer.reply()?;
         // The next gesture resolves its keys from the live layout. Previous
         // notifications need not invalidate an otherwise reusable socket.
         while self.conn.poll_for_event()?.is_some() {}
-        Ok(())
+        Ok([p.root_x.into(), p.root_y.into()])
     }
     pub(super) fn pointer_window(&self) -> Result<Window> {
         let child = self.conn.query_pointer(self.root)?.reply()?.child;
@@ -994,40 +1143,52 @@ impl Native {
             child
         })
     }
-    pub(super) fn verify_window(&self, source: Window) -> Result<()> {
-        let attrs = self
-            .conn
-            .get_window_attributes(source)?
-            .reply()
-            .context("drag source window closed")?;
-        ensure!(
-            attrs.map_state == MapState::VIEWABLE,
-            "drag source window hidden"
-        );
-        Ok(())
+    pub(super) fn stroke_state(&self, display: &Display, source: Option<Window>) -> Result<State> {
+        // Queue the output and optional window checks before the pointer
+        // and key queries. One round trip covers all four snapshots. A
+        // motion request must wait for every reply to be validated.
+        self.with_verified_display(display, || {
+            let window = source
+                .map(|id| self.conn.get_window_attributes(id))
+                .transpose()?;
+            let state = self.state()?;
+            if let Some(window) = window {
+                let attrs = window.reply().context("drag source window closed")?;
+                ensure!(
+                    attrs.map_state == MapState::VIEWABLE,
+                    "drag source window hidden"
+                );
+            }
+            Ok(state)
+        })
     }
 
     // XTEST can activate a virtual keyboard on the first keystroke. XKB
     // sends NewKeyboardNotify even when every symbol is unchanged. Compare
-    // the server's actual map and allow only our own temporary row to differ.
-    fn check_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
-        self.drain(None)?;
-        if !self.map_changed.replace(false) && own.is_none() {
+    // the server's actual map and allow only our temporary rows to differ.
+    fn check_mapping(&self, own: &[(u8, u32)]) -> Result<()> {
+        self.drain(&[])?;
+        self.validate_mapping(own)
+    }
+    fn keymap(&self) -> Result<Cookie<'_, RustConnection, GetKeyboardMappingReply>> {
+        let setup = self.conn.setup();
+        Ok(self
+            .conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?)
+    }
+    fn validate_mapping(&self, own: &[(u8, u32)]) -> Result<()> {
+        if !self.map_changed.replace(false) && own.is_empty() {
             return Ok(());
         }
-        let setup = self.conn.setup();
-        let map = self
-            .conn
-            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
-            .reply()?;
+        let map = self.keymap()?.reply()?;
         let mut expected = self.mapping.borrow_mut();
         ensure!(
             expected.len() == map.keysyms.len(),
             "keyboard layout changed"
         );
-        if let Some((code, sym)) = own {
+        for &(code, sym) in own {
             let width = usize::from(map.keysyms_per_keycode);
-            let start = usize::from(code - setup.min_keycode) * width;
+            let start = usize::from(code - self.conn.setup().min_keycode) * width;
             let row = &map.keysyms[start..start + width];
             ensure!(
                 row.first() == Some(&sym) && row.iter().all(|s| *s == 0 || *s == sym),
@@ -1048,11 +1209,11 @@ impl Native {
             Ok(0)
         }
     }
-    pub(super) fn keyboard_target(&self) -> Result<(Window, u8)> {
+    pub(super) fn keyboard_target(&self) -> Result<KeyboardTarget> {
         let focus = self.conn.get_input_focus()?;
         let group = self.group()?;
         let focus = focus.reply()?.focus;
-        self.check_mapping(None)?;
+        self.check_mapping(&[])?;
         ensure!(focus != x11rb::NONE, "no keyboard target");
         // PointerRoot routes keyboard input to whichever window is under
         // the pointer, so the pseudo-window alone cannot identify it.
@@ -1064,26 +1225,24 @@ impl Native {
         Ok((window, group))
     }
     fn layout(&self) -> Result<Layout> {
-        self.drain(None)?;
+        self.drain(&[])?;
         self.map_changed.set(false);
         let (layout, symbols) = self.read_layout()?;
         *self.mapping.borrow_mut() = symbols;
-        self.check_mapping(None)?;
+        self.check_mapping(&[])?;
         Ok(layout)
     }
 
     fn read_layout(&self) -> Result<(Layout, Vec<u32>)> {
         let setup = self.conn.setup();
-        let map = self
-            .conn
-            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?;
+        let map = self.keymap()?;
         let group = self.group()?;
         let map = map.reply()?;
         let columns = map.keysyms_per_keycode;
         ensure!(columns > 0, "empty keyboard layout");
         let mut layout = Layout {
             group,
-            keys: HashMap::new(),
+            keys: Box::new([[0; 256]; 2]),
             spare: Vec::new(),
             columns,
         };
@@ -1148,73 +1307,96 @@ impl Native {
         Ok([p.root_x.into(), p.root_y.into()])
     }
     pub(super) fn state(&self) -> Result<State> {
+        self.state_with(|| Ok(())).map(|(state, ())| state)
+    }
+    fn state_with<T>(&self, query: impl FnOnce() -> Result<T>) -> Result<(State, T)> {
+        // Queue both device queries before requesting focus and the XKB
+        // group. The first reply flushes all four requests in one round
+        // trip. PointerRoot still resolves the window under the pointer
+        // after the focus reply, including any intervening motion.
         let p = self.conn.query_pointer(self.root)?;
         let keys = self.conn.query_keymap()?;
+        let target = query()?;
         let p = p.reply()?;
-        Ok(State {
+        let state = State {
             at: [p.root_x.into(), p.root_y.into()],
             // The core mask holds buttons 1..5 in bits 8..12. XKB places
             // the active keyboard group immediately above them.
             buttons: ((u16::from(p.mask) >> 8) & 0x1f) as u8,
             keys: keys.reply()?.keys,
-        })
-    }
-    pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
-        let mut data =
-            request_image(&self.conn, self.root, display.origin, display.size())?.raw_reply()?;
-        image_packet(&data, display.size())?;
-        self.verify(display)?;
-        // An owned frame must start at offset zero. Shift over the header
-        // in place instead of allocating another desktop-sized buffer.
-        data.drain(..IMAGE_HEADER);
-        Ok(data)
+        };
+        Ok((state, target))
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
+        self.with_verified_display(display, || Ok(()))
+    }
+    fn with_verified_display<T>(
+        &self,
+        display: &Display,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let monitor = self
             .monitors
             .iter()
             .find(|m| m.display == *display)
             .context("display changed. Run list-displays again")?;
+        // SetMonitor can change an origin without a root resize or a RandR
+        // event. One live query checks the binding even on such X servers.
+        let layout = monitor.query(&self.conn, self.root)?;
+        let result = read();
         ensure!(
-            monitor.current(&self.conn, self.root)?,
+            layout.matches(monitor)?,
             "display changed. Run list-displays again"
         );
-        Ok(())
+        result
     }
     pub fn contains(&self, at: Point) -> bool {
         self.monitors.iter().any(|m| m.display.contains(at))
     }
-    fn send(&self, kind: u8, detail: u8, [x, y]: Point) -> Result<()> {
+    fn pointer_request(
+        &self,
+        kind: u8,
+        detail: u8,
+        [x, y]: Point,
+    ) -> Result<VoidCookie<'_, RustConnection>> {
         if kind != BUTTON_RELEASE_EVENT {
             self.before_input()?;
         }
-        self.conn
-            .xtest_fake_input(kind, detail, 0, self.root, x.try_into()?, y.try_into()?, 0)?
-            .check()?;
-        Ok(())
+        Ok(self.conn.xtest_fake_input(
+            kind,
+            detail,
+            0,
+            self.root,
+            x.try_into()?,
+            y.try_into()?,
+            0,
+        )?)
     }
     pub fn move_to(&self, at: Point) -> Result<()> {
-        self.send(MOTION_NOTIFY_EVENT, 0, at)
-    }
-    fn mouse(&self, n: u8, down: bool) -> Result<()> {
-        self.send(
-            if down {
-                BUTTON_PRESS_EVENT
-            } else {
-                BUTTON_RELEASE_EVENT
-            },
-            n,
-            [0, 0],
-        )
+        Ok(self.pointer_request(MOTION_NOTIFY_EVENT, 0, at)?.check()?)
     }
     pub fn button(&self, b: Button, down: bool) -> Result<()> {
-        self.mouse(b as u8 + 1, down)
+        let kind = if down {
+            BUTTON_PRESS_EVENT
+        } else {
+            BUTTON_RELEASE_EVENT
+        };
+        Ok(self.pointer_request(kind, b as u8 + 1, [0, 0])?.check()?)
     }
     pub fn wheel(&self, horizontal: bool, delta: i32) -> Result<()> {
         let n = if horizontal { 6 } else { 4 } + u8::from(delta > 0);
-        self.mouse(n, true)?;
-        self.mouse(n, false)
-            .inspect_err(|e| ReleaseErrors::note(&self.releases.button, e))
+        // A wheel tick is a momentary X11 button with no hold time.
+        // Queue just that pair before the first acknowledgement. A
+        // failed press must not hide a failed release, and the next
+        // tick must still observe fresh input state and cancellation.
+        let down = self.pointer_request(BUTTON_PRESS_EVENT, n, [0, 0])?;
+        let up = self.pointer_request(BUTTON_RELEASE_EVENT, n, [0, 0]);
+        let pressed = down.check();
+        let released = up
+            .and_then(|request| Ok(request.check()?))
+            .inspect_err(|e| ReleaseErrors::note(&self.releases.button, e));
+        pressed?;
+        released
     }
     pub(super) fn publish_hold(&self, keys: &[u8]) -> Result<ActiveHold<'_>> {
         use x11rb::wrapper::ConnectionExt as _;
@@ -1263,25 +1445,28 @@ impl Native {
         }
     }
 
-    fn key_transition(&self, n: u8, down: bool) -> Result<()> {
+    // Resolve the marker before entering the first text transaction.
+    // Pointer-only work and releases never need the atom.
+    fn press_atom(&self) -> Result<Atom> {
+        if self.press_marker.get() == x11rb::NONE {
+            self.press_marker
+                .set(self.conn.intern_atom(false, PRESS_MARKER)?.reply()?.atom);
+        }
+        Ok(self.press_marker.get())
+    }
+
+    fn key_request(&self, n: u8, down: bool) -> Result<VoidCookie<'_, RustConnection>> {
         let kind = if down {
             KEY_PRESS_EVENT
         } else {
             KEY_RELEASE_EVENT
         };
-        // Releases do not advance a shortcut. Publish only presses, and
-        // resolve the atom lazily so pointer-only work pays no setup cost.
+        // Releases do not advance a shortcut. Publish only presses.
         if down {
-            if self.press_marker.get() == x11rb::NONE {
-                self.press_marker
-                    .set(self.conn.intern_atom(false, PRESS_MARKER)?.reply()?.atom);
-            }
+            let atom = self.press_atom()?;
             self.before_input()?;
-            self.conn.set_selection_owner(
-                self.root,
-                self.press_marker.get(),
-                x11rb::CURRENT_TIME,
-            )?;
+            self.conn
+                .set_selection_owner(self.root, atom, x11rb::CURRENT_TIME)?;
         }
         let request = self.conn.xtest_fake_input(kind, n, 0, self.root, 0, 0, 0)?;
         if down {
@@ -1291,11 +1476,16 @@ impl Native {
                 x11rb::CURRENT_TIME,
             )?;
         }
+        Ok(request)
+    }
+
+    fn key_transition(&self, n: u8, down: bool) -> Result<()> {
+        let request = self.key_request(n, down)?;
         let serial = request.sequence_number();
         request.check()?;
         // A successful down belongs to the caller only once this returns
         // Ok. Roll it back locally if processing the reply itself fails.
-        let result = self.drain(Some((serial, n, down)));
+        let result = self.drain(&[(serial, n, down)]);
         if down && result.is_err() {
             let _ = self.key(n, false);
         }
@@ -1305,73 +1495,113 @@ impl Native {
         let layout = self.layout()?;
         super::resolve_keys(names, |name| layout.resolve(name))
     }
-    fn stroke(&self, layout: &Layout, code: u8, shift: bool) -> Result<()> {
+    fn stroke(&self, layout: &Layout, code: u8, shift: bool, grab: TextGrab<'_>) -> Result<()> {
         let modifier = shift.then(|| layout.resolve("shift")).transpose()?;
         if let Some(k) = modifier {
             self.key(k, true)?;
         }
-        let sent = self.key(code, true).and_then(|()| self.key(code, false));
-        if let Some(k) = modifier {
-            self.key(k, false)?;
+        // A modifier must be confirmed before a dependent press. The
+        // printable key has no hold duration. Queue its release and any
+        // owned Shift release together, then let other clients run before
+        // waiting for acknowledgements. Check every queued transition even
+        // if an earlier one failed, preserving release errors separately.
+        let press = self.key_request(code, true);
+        let release = press
+            .is_ok()
+            .then(|| (code, false, self.key_request(code, false)));
+        let shift_up = modifier.map(|k| (k, false, self.key_request(k, false)));
+        drop(grab);
+        let requests = [Some((code, true, press)), release, shift_up];
+        let mut own = [(0, 0, false); 3];
+        let mut count = 0;
+        let mut result = Ok(());
+        for (key, down, request) in requests.into_iter().flatten() {
+            match request.and_then(|request| {
+                let serial = request.sequence_number();
+                request.check()?;
+                Ok(serial)
+            }) {
+                Ok(serial) => {
+                    own[count] = (serial, key, down);
+                    count += 1;
+                }
+                Err(error) => {
+                    if !down {
+                        ReleaseErrors::note(&self.releases.key, &error);
+                    }
+                    result = result.and(Err(error));
+                }
+            }
         }
-        sent
+        result.and(self.drain(&own[..count]))
     }
     pub(super) async fn type_text(
         &self,
         text: &str,
-        check: impl AsyncFn() -> Result<()>,
+        expected: State,
+        wait: impl AsyncFn(State, KeyboardTarget) -> Result<()>,
     ) -> Result<()> {
         let layout = self.layout()?;
         let target = self.keyboard_target()?;
         ensure!(target.1 == layout.group, "keyboard layout changed");
-        let check = async || -> Result<()> {
-            check().await?;
-            ensure!(
-                self.keyboard_target()? == target,
-                "keyboard focus or layout changed during text"
-            );
-            Ok(())
+        self.press_atom()?;
+        let step = async |remap: bool| -> Result<TextGrab<'_>> {
+            loop {
+                // A spare keycode can be claimed after layout discovery.
+                // Read it with the other live state, under the same grab
+                // that will cover its write. Release before any retry.
+                let busy = {
+                    let (grab, request) = TextGrab::begin(&self.conn)?;
+                    let map = remap.then(|| self.keymap()).transpose()?;
+                    let (state, current) = self.state_with(|| self.keyboard_target())?;
+                    request.check()?;
+                    ensure!(
+                        current == target,
+                        "keyboard focus or layout changed during text"
+                    );
+                    if let Some(map) = map {
+                        // The original layout identified all spare rows as
+                        // empty. Require the entire snapshot to still match.
+                        let map = map.reply()?;
+                        ensure!(
+                            map.keysyms_per_keycode == layout.columns
+                                && map.keysyms == *self.mapping.borrow(),
+                            "keyboard layout changed"
+                        );
+                    }
+                    if state.matches(&expected) {
+                        return Ok(grab);
+                    }
+                    state
+                };
+                wait(busy, target).await?;
+            }
         };
         let mut symbols = text_chars(text).map(keysym).peekable();
         while let Some(&sym) = symbols.peek() {
-            check().await?;
-            if let Some(&(code, shift)) = layout.keys.get(&sym) {
-                self.stroke(&layout, code, shift)?;
+            if let Some((code, shift)) = layout.key(sym) {
+                self.stroke(&layout, code, shift, step(false).await?)?;
                 symbols.next();
                 tokio::task::yield_now().await;
                 continue;
             }
 
-            // Allow clients to process one mapping update for a bounded
-            // run of text instead of sleeping twice for every Unicode scalar.
-            // Never borrow the clipboard or overwrite an assigned key.
+            // Resolve strokes before taking the server grab. A single
+            // mapping update covers this mixed run, but the target and
+            // physical input state must still be checked per character.
+            let batch = layout.text_batch(symbols.clone())?;
             let mut temporary = TemporaryKeys {
                 native: self,
-                rows: Vec::new(),
+                rows: Vec::with_capacity(batch.rows.len()),
             };
-            let mut free = layout.spare.iter().rev().take(8);
-            for sym in symbols.clone().take(64) {
-                if layout.keys.contains_key(&sym) || temporary.code(sym).is_some() {
-                    continue;
-                }
-                let Some(&code) = free.next() else { break };
-                check().await?;
-                temporary.install(code, sym, layout.columns)?;
-            }
-            ensure!(!temporary.rows.is_empty(), "no empty X11 keycode for text");
+            let grab = step(true).await?;
+            self.before_input()?;
+            temporary.change(&batch.rows, layout.columns, grab)?;
+            // Other clients need time to observe the new map before the
+            // first press and to consume the final press before restore.
             sleep(Duration::from_millis(10)).await;
-            for _ in 0..64 {
-                let Some(&sym) = symbols.peek() else { break };
-                let Some((code, shift)) = layout
-                    .keys
-                    .get(&sym)
-                    .copied()
-                    .or_else(|| temporary.code(sym).map(|k| (k, false)))
-                else {
-                    break;
-                };
-                check().await?;
-                self.stroke(&layout, code, shift)?;
+            for (code, shift) in batch.strokes {
+                self.stroke(&layout, code, shift, step(false).await?)?;
                 symbols.next();
                 tokio::task::yield_now().await;
             }
@@ -1417,13 +1647,66 @@ fn group_symbols(row: &xkb::KeySymMap, group: u8) -> &[u32] {
 
 impl Layout {
     fn insert(&mut self, code: u8, row: &[u32]) {
-        for (level, sym) in row.iter().take(2).enumerate() {
-            // Prefer an unshifted key when the same symbol occurs twice.
-            if *sym != 0 && (level == 0 || !self.keys.contains_key(sym)) {
-                self.keys.insert(*sym, (code, level == 1));
-            }
+        for (level, &sym) in row.iter().take(2).enumerate() {
+            self.keys[level][usize::from(code)] = sym;
         }
     }
+
+    fn key(&self, sym: u32) -> Option<(u8, bool)> {
+        // Zero means NoSymbol, including unassigned codes. Preserve
+        // duplicate resolution in ascending map order: the last plain
+        // binding wins, or the first shifted one if there is no plain key.
+        if sym == 0 {
+            return None;
+        }
+        let [plain, shifted] = &*self.keys;
+        plain
+            .iter()
+            .rposition(|&v| v == sym)
+            .map(|i| (i as u8, false))
+            .or_else(|| {
+                shifted
+                    .iter()
+                    .position(|&v| v == sym)
+                    .map(|i| (i as u8, true))
+            })
+    }
+
+    fn text_batch(&self, symbols: impl Iterator<Item = u32>) -> Result<TextBatch> {
+        // Reserve only empty rows needed in the first 64 characters.
+        // Continue using them across ordinary keys, e.g. digits between
+        // repeated words. Don't hold global mappings for an ordinary
+        // suffix or a long gap, even when the same word occurs later.
+        const WINDOW: usize = 64;
+        let mut free = self.spare.iter().rev().take(16);
+        let mut rows = Vec::new();
+        let mut strokes = Vec::new();
+        let mut end = 0;
+        for (i, sym) in symbols.take(256).enumerate() {
+            if i - end >= WINDOW {
+                break;
+            }
+            let code = if let Some(&(code, _)) = rows.iter().find(|&&(_, s)| s == sym) {
+                code
+            } else if let Some(key) = self.key(sym) {
+                strokes.push(key);
+                continue;
+            } else {
+                if i >= WINDOW {
+                    break;
+                }
+                let Some(&code) = free.next() else { break };
+                rows.push((code, sym));
+                code
+            };
+            strokes.push((code, false));
+            end = strokes.len();
+        }
+        ensure!(!rows.is_empty(), "no empty X11 keycode for text");
+        strokes.truncate(end);
+        Ok(TextBatch { rows, strokes })
+    }
+
     fn resolve(&self, s: &str) -> Result<u8> {
         let sym = match s {
             "ctrl" | "control" => 0xffe3,
@@ -1448,10 +1731,9 @@ impl Layout {
             _ if s.len() == 1 => u32::from(s.as_bytes()[0]),
             _ => 0xffbe + u32::from(key_index(s)?),
         };
-        self.keys
-            .get(&sym)
+        self.key(sym)
             .filter(|(_, shift)| !*shift)
-            .map(|(key, _)| *key)
+            .map(|(key, _)| key)
             .context("unknown X11 key or missing shift modifier")
     }
 }
@@ -1464,59 +1746,66 @@ struct TemporaryKeys<'a> {
     rows: Vec<(u8, u32)>,
 }
 impl TemporaryKeys<'_> {
-    fn code(&self, sym: u32) -> Option<u8> {
-        self.rows
-            .iter()
-            .find(|(_, s)| *s == sym)
-            .map(|(code, _)| *code)
-    }
-    fn install(&mut self, code: u8, sym: u32, columns: u8) -> Result<()> {
-        let current = self.native.conn.get_keyboard_mapping(code, 1)?.reply()?;
-        ensure!(
-            current.keysyms.iter().all(|s| *s == 0),
-            "keyboard layout changed"
-        );
-        // An absent second level lets XKB synthesize an uppercase partner
-        // (é -> É). Set both levels to the same symbol so the live row can
-        // be recognized unambiguously when restoring the layout.
+    fn change(&mut self, rows: &[(u8, u32)], columns: u8, grab: TextGrab<'_>) -> Result<()> {
+        // Request only the individual rows we own, never the intervening
+        // symbols. A single barrier covers the whole batch. Record every
+        // successful install even if a different request failed, so the
+        // guard can still release exactly those rows on an early return.
         let mut row = vec![0; columns as usize];
-        row[..usize::from(columns.min(2))].fill(sym);
-        self.native.before_input()?;
-        let change = self
-            .native
-            .conn
-            .change_keyboard_mapping(1, code, columns, &row)?;
-        change.check()?;
-        self.rows.push((code, sym));
-        self.native.check_mapping(Some((code, sym)))
+        let mut changes = Vec::with_capacity(rows.len());
+        for &(code, sym) in rows {
+            // An absent second level lets XKB synthesize an uppercase
+            // partner (é -> É). Set both levels to the same symbol.
+            row[..usize::from(columns.min(2))].fill(sym);
+            changes.push(
+                self.native
+                    .conn
+                    .change_keyboard_mapping(1, code, columns, &row),
+            );
+        }
+        drop(grab);
+        let mut result = Ok(());
+        for (&(code, sym), change) in rows.iter().zip(changes) {
+            let applied = change
+                .map_err(anyhow::Error::from)
+                .and_then(|c| Ok(c.check()?));
+            if applied.is_ok() && sym != 0 {
+                self.rows.push((code, sym));
+            }
+            result = result.and(applied);
+        }
+        result?;
+        self.native.check_mapping(rows)
     }
-    fn clear(&self, code: u8, sym: u32) -> Result<()> {
-        let mut row = self.native.conn.get_keyboard_mapping(code, 1)?.reply()?;
-        ensure!(
-            row.keysyms.first() == Some(&sym) && row.keysyms.iter().all(|s| *s == sym || *s == 0),
-            "keyboard layout changed"
-        );
-        row.keysyms.fill(0);
-        let change = self.native.conn.change_keyboard_mapping(
-            1,
-            code,
-            row.keysyms_per_keycode,
-            &row.keysyms,
-        )?;
-        change.check()?;
-        self.native.check_mapping(Some((code, 0)))
+    fn clear(&mut self, mut rows: Vec<(u8, u32)>) -> Result<()> {
+        // A layout switch may have reclaimed some borrowed rows. Protect
+        // the comparison and clears together, skipping only those that
+        // another client replaced. Report the conflict after cleanup.
+        let (grab, request) = TextGrab::begin(&self.native.conn)?;
+        let map = self.native.keymap()?.reply()?;
+        request.check()?;
+        let width = usize::from(map.keysyms_per_keycode);
+        let count = rows.len();
+        rows.retain_mut(|(code, sym)| {
+            let start = usize::from(*code - self.native.conn.setup().min_keycode) * width;
+            let Some(row) = map.keysyms.get(start..start + width) else {
+                return false;
+            };
+            let owned = row.first() == Some(sym) && row.iter().all(|s| *s == *sym || *s == 0);
+            *sym = 0;
+            owned
+        });
+        self.change(&rows, map.keysyms_per_keycode, grab)?;
+        ensure!(rows.len() == count, "keyboard layout changed");
+        Ok(())
     }
     fn restore(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        while let Some((code, sym)) = self.rows.pop() {
-            let cleared = self
-                .clear(code, sym)
-                .inspect_err(|e| ReleaseErrors::note(&self.native.releases.layout, e));
-            if result.is_ok() {
-                result = cleared;
-            }
+        if self.rows.is_empty() {
+            return Ok(());
         }
-        result
+        let rows = std::mem::take(&mut self.rows);
+        self.clear(rows)
+            .inspect_err(|e| ReleaseErrors::note(&self.native.releases.layout, e))
     }
 }
 impl Drop for TemporaryKeys<'_> {
@@ -1549,6 +1838,65 @@ mod tests {
         packet[0] = 1;
         packet[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert!(image_packet(&packet, [5, 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn layout_preserves_key_preferences_and_skips_empty_levels() -> Result<()> {
+        let mut layout = Layout {
+            group: 0,
+            keys: Box::new([[0; 256]; 2]),
+            spare: Vec::new(),
+            columns: 3,
+        };
+        // Distinct keys may share either level. A key name must never
+        // silently acquire Shift, even when text could use that binding.
+        layout.insert(8, &[97, 65, 0xff1b]);
+        layout.insert(9, &[0, 65]);
+        assert_eq!(layout.key(65), Some((8, true)));
+        assert!(layout.resolve("A").is_err());
+        assert!(layout.resolve("esc").is_err());
+        layout.insert(20, &[65]);
+        layout.insert(255, &[65, 97]);
+        assert_eq!(layout.resolve("A")?, 255);
+        assert_eq!(layout.resolve("a")?, 8);
+        assert_eq!(layout.key(0), None);
+        assert_eq!(layout.key(0x01004e2d), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_strokes_reuse_only_nearby_spare_keys() -> Result<()> {
+        let mut layout = Layout {
+            group: 0,
+            keys: Box::new([[0; 256]; 2]),
+            spare: (200..=220).collect(),
+            columns: 2,
+        };
+        layout.insert(8, &[97, 65]);
+        let symbol = keysym('中');
+        let run = "中aA".repeat(80);
+        let batch = layout.text_batch(run.chars().map(keysym))?;
+        assert_eq!(batch.rows, [(220, symbol)]);
+        assert_eq!(batch.strokes.len(), 238);
+        assert_eq!(
+            batch.strokes[..4],
+            [(220, false), (8, false), (8, true), (220, false)]
+        );
+
+        // Stop before the first new symbol beyond the lookahead, an
+        // intervening all-native run, or the hard limit for borrowed rows.
+        let batch = layout.text_batch(format!("{run}文").chars().map(keysym))?;
+        assert_eq!(batch.rows, [(220, symbol)]);
+        assert_eq!(batch.strokes.len(), 238);
+        let gap = format!("中{}中", "a".repeat(64));
+        assert_eq!(layout.text_batch(gap.chars().map(keysym))?.strokes.len(), 1);
+        let batch = layout.text_batch(std::iter::repeat(symbol))?;
+        assert_eq!(batch.strokes.len(), 256);
+        let batch = layout.text_batch(symbol..)?;
+        assert_eq!((batch.rows.len(), batch.strokes.len()), (16, 16));
+        layout.spare.clear();
+        assert!(layout.text_batch([symbol].into_iter()).is_err());
         Ok(())
     }
 
@@ -1614,6 +1962,26 @@ mod tests {
             |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
         ensure!(original.len() == 1 && original[0].name == atom(b"screen")?);
         ensure!(original[0].outputs.len() == 1);
+        // A full 1600x900 frame exceeds the spare mapping budget. The
+        // first detail view reuses it, two successive views give it up.
+        let mut stream = ScreenCapture::open()?;
+        let full = stream.region;
+        let small = Region {
+            at: full.at,
+            size: [31, 17],
+        };
+        for area in [small, full, small] {
+            stream.resize(area)?;
+            stream.frame()?;
+            if let Some(frame) = &stream.shared {
+                assert_eq!(frame.len, 1600 * 900 * 4);
+            }
+        }
+        assert_eq!(stream.frame()?.len(), 31 * 17 * 4);
+        if let Some(frame) = &stream.shared {
+            assert_eq!(frame.len, 31 * 17 * 4);
+        }
+        drop(stream);
         let left = randr::MonitorInfo {
             name: atom(b"left")?,
             width: 900,
@@ -1638,6 +2006,67 @@ mod tests {
         conn.randr_set_monitor(root, right.clone())?.check()?;
         let mut desktop = Desktop::open()?;
         assert_eq!(desktop.capture_display().origin, [900, 40]);
+        // Paint a known corner of the nonzero-origin primary on the
+        // disposable root. Each returned Vec must survive a later read
+        // through the same shared mapping or plain GetImage connection.
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, root, &CreateGCAux::new())?.check()?;
+        let paint = |color| -> Result<()> {
+            conn.change_gc(gc, &ChangeGCAux::new().foreground(color))?
+                .check()?;
+            let tile = Rectangle {
+                x: 900,
+                y: 40,
+                width: 8,
+                height: 8,
+            };
+            conn.poly_fill_rectangle(root, gc, &[tile])?.check()?;
+            Ok(())
+        };
+        paint(0x123456)?;
+        let first = desktop.pixels()?;
+        paint(0xaabbcc)?;
+        let second = desktop.pixels()?;
+        assert_eq!(first.len(), 700 * 600 * 4);
+        assert_eq!(&first[..3], &[0x56, 0x34, 0x12]);
+        assert_eq!(&second[..3], &[0xcc, 0xbb, 0xaa]);
+        // Rebind the same X11 reader to rectangles with different row
+        // strides. The last pixel of each short row is still in the tile.
+        // A smaller image may never expose the tail of the larger mapping.
+        let target = desktop.capture_display();
+        let mut tile = ScreenCapture::for_region(
+            target,
+            Region {
+                at: target.origin,
+                size: [1, 1],
+            },
+        )?;
+        let segment = tile.shared.as_ref().map(|s| s.id);
+        for size in [[7, 5], [5, 7], target.size(), [3, 5]] {
+            tile.resize(Region {
+                at: target.origin,
+                size,
+            })?;
+            assert_eq!(tile.shared.as_ref().map(|s| s.id), segment);
+            let pixels = tile.frame()?;
+            assert_eq!(pixels.len(), (size[0] * size[1] * 4) as usize);
+            for row in pixels.chunks_exact(size[0] as usize * 4).take(5) {
+                let x = (size[0].min(7) as usize - 1) * 4;
+                assert_eq!(&row[x..x + 3], &[0xcc, 0xbb, 0xaa]);
+            }
+        }
+        drop(tile);
+        conn.free_gc(gc)?.check()?;
+        // Change the binding while the pixel reader is warm, then restore
+        // it before exercising the independent JPEG worker. Two concurrent
+        // readers would cause the second to retire its surface immediately.
+        let mut moved = right.clone();
+        moved.y += 8;
+        conn.randr_delete_monitor(root, right.name)?.check()?;
+        conn.randr_set_monitor(root, moved)?.check()?;
+        assert!(desktop.pixels().is_err());
+        conn.randr_delete_monitor(root, right.name)?.check()?;
+        conn.randr_set_monitor(root, right.clone())?.check()?;
         let secondary = desktop.native.find_display("left")?.unwrap();
         desktop.native.verify(&secondary)?;
         for change_origin in [true, false] {
@@ -1669,12 +2098,16 @@ mod tests {
             assert!(tile.frame().is_err());
             assert!(desktop.native.verify(&target).is_err());
             desktop.native.verify(&secondary)?;
-            assert!(
-                desktop
-                    .capture_jpeg(&target, target.bounds())
-                    .await
-                    .is_err()
-            );
+            // Changing crop dimensions must not rebind a stale selection.
+            let crop = if change_origin {
+                Region {
+                    at: target.origin,
+                    size: [17, 3],
+                }
+            } else {
+                target.bounds()
+            };
+            assert!(desktop.capture_jpeg(&target, crop).await.is_err());
             desktop.refresh()?;
             let updated = desktop.capture_display();
             assert_eq!(updated.size(), target.size());

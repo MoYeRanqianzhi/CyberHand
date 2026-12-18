@@ -7,6 +7,7 @@ use std::{
     borrow::Cow,
     cell::Cell,
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -214,29 +215,42 @@ impl GoalIndex {
     // Logs are append-only under the task lock. The first unexamined byte
     // is either the first user event or the old EOF. Starting there also
     // observes a goal appended by another process after many direct actions.
-    fn first(&self, meta: &Metadata, mut reader: BufReader<&File>) -> Result<Option<Entry>> {
+    fn first(
+        &self,
+        meta: &Metadata,
+        reader: &mut BufReader<File>,
+        start: u64,
+        end: u64,
+        buffered: bool,
+    ) -> Result<Option<Entry>> {
         let task = Uuid::parse_str(&meta.session)?;
-        let mut offset = reader.stream_position()?;
-        if let Some((previous, start)) = self.0.get()
-            && previous == task
-            && start > offset
-            && start <= reader.get_ref().metadata()?.len()
-        {
-            offset = reader.seek(SeekFrom::Start(start))?;
+        let mut offset = match self.0.get() {
+            Some((previous, at)) if previous == task && (start..=end).contains(&at) => at,
+            _ => start,
+        };
+        // The header read can cover a short journal through EOF. Consuming
+        // its prefix leaves the underlying file ready to append. Otherwise
+        // seek straight to the first unchecked event after any tail repair.
+        if buffered {
+            reader.consume((offset - start) as usize);
+        } else if offset < end {
+            reader.seek(SeekFrom::Start(offset))?;
         }
         let mut line = Vec::new();
-        let found = loop {
+        let mut found = None;
+        while offset < end {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break None;
-            }
             let event = Entry::parse(&line, offset, meta.version)?;
             if event.role == "user" {
-                break Some(event);
+                found = Some(event);
+                break;
             }
             offset += n as u64;
-        };
+        }
+        if !buffered && found.is_some() {
+            reader.seek(SeekFrom::Start(end))?;
+        }
         self.0.set(Some((task, offset)));
         Ok(found)
     }
@@ -334,24 +348,206 @@ pub(crate) fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
 }
 
+// The rank breaks ties in directory order. Compare native timestamps
+// directly, retaining their full resolution on each filesystem.
+#[cfg(windows)]
+type LogTime = u64;
+#[cfg(target_os = "linux")]
+type LogTime = (i64, u32);
+type LogFile = (LogTime, usize, OsString);
+const LOG_SUFFIX: &[u8; 6] = b".jsonl";
+
+fn listed_logs(root: &Path) -> Result<Vec<LogFile>> {
+    // Most entries can be locks or cursor markers. Check the ASCII
+    // suffix on the bare name, excluding ".jsonl" like Path::extension.
+    // Build full paths only for the logs whose headers we actually read.
+    let mut logs = Vec::new();
+    for file in fs::read_dir(root)? {
+        let file = file?;
+        let name = file.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() <= LOG_SUFFIX.len()
+            || !bytes.ends_with(LOG_SUFFIX)
+            || !file.file_type()?.is_file()
+        {
+            continue;
+        }
+        #[cfg(windows)]
+        let modified = std::os::windows::fs::MetadataExt::last_write_time(&file.metadata()?);
+        #[cfg(target_os = "linux")]
+        let modified = {
+            use std::os::unix::fs::MetadataExt;
+            let status = file.metadata()?;
+            (status.mtime(), status.mtime_nsec() as u32)
+        };
+        logs.push((modified, logs.len(), name));
+    }
+    Ok(logs)
+}
+
+// Read the names and timestamps in batches. Reject unrelated UTF-16
+// names in the directory buffer before allocating an OsString for them.
+// Keep the ordinary directory iterator for providers without this info
+// class and for reparse points, whose type depends on the reparse tag.
+#[cfg(windows)]
+fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+            ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+        },
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FileFullDirectoryInfo,
+            GetFileInformationByHandleEx,
+        },
+    };
+
+    // Each result starts on an eight-byte boundary. Place the buffer
+    // outside the host's stack and release it before reading any headers.
+    const WORDS: usize = 8192;
+    #[repr(C, align(8))]
+    struct Page([u16; WORDS]);
+    let mut page = Box::new(Page([0; WORDS]));
+    let dir = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)?;
+    let suffix = LOG_SUFFIX.map(u16::from);
+    let mut logs = Vec::new();
+    loop {
+        // SAFETY: the open directory owns the enumeration position. The
+        // output is aligned and writable for the entire synchronous call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FileFullDirectoryInfo,
+                page.0.as_mut_ptr().cast(),
+                size_of::<Page>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_NO_MORE_FILES) => Ok(Some(logs)),
+                Some(
+                    ERROR_INVALID_FUNCTION
+                    | ERROR_INVALID_LEVEL
+                    | ERROR_INVALID_PARAMETER
+                    | ERROR_NOT_SUPPORTED,
+                ) => Ok(None),
+                _ => Err(err.into()),
+            };
+        }
+
+        let mut entries = &page.0[..];
+        loop {
+            // SAFETY: the page and each checked stride are aligned. The
+            // fixed header contains only integers. Its final WCHAR is the
+            // start of a length-delimited name, with no required NUL.
+            ensure!(
+                size_of_val(entries) >= size_of::<FILE_FULL_DIR_INFO>(),
+                "short directory entry"
+            );
+            let row = unsafe { &*entries.as_ptr().cast::<FILE_FULL_DIR_INFO>() };
+            let next = row.NextEntryOffset as usize;
+            let length = row.FileNameLength as usize;
+            const NAME: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName) / 2;
+            let end = NAME + length / 2;
+            ensure!(
+                next.is_multiple_of(8)
+                    && next <= size_of_val(entries)
+                    && length.is_multiple_of(2)
+                    && end <= entries.len()
+                    && (next == 0 || end <= next / 2),
+                "invalid directory entry"
+            );
+            let name = &entries[NAME..end];
+            if row.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                && name.len() > suffix.len()
+                && name.ends_with(&suffix)
+            {
+                if row.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Ok(None);
+                }
+                logs.push((
+                    row.LastWriteTime as u64,
+                    logs.len(),
+                    OsString::from_wide(name),
+                ));
+            }
+            if next == 0 {
+                break;
+            }
+            entries = &entries[next / 2..];
+        }
+    }
+}
+
+// Directory entries borrow this page until the next read. Skip locks
+// and cursor markers before copying names or fetching timestamps. Ask
+// for metadata relative to the same directory, without following links.
+#[cfg(target_os = "linux")]
+fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, open, statat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = open(
+        root,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
+    let mut page = Box::<[u8]>::new_uninit_slice(16 * 1024);
+    let mut entries = RawDir::new(&dir, &mut page);
+    let mut logs = Vec::new();
+    while let Some(entry) = entries.next() {
+        // A filesystem can return a name too long for a fixed buffer.
+        // Restart with the standard iterator instead of using a prefix.
+        let entry = match entry {
+            Err(rustix::io::Errno::INVAL) => return Ok(None),
+            other => other?,
+        };
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes.len() <= LOG_SUFFIX.len()
+            || !bytes.ends_with(LOG_SUFFIX)
+            || !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
+        {
+            continue;
+        }
+        // Not every filesystem reports a type during enumeration. Also
+        // reject an entry replaced by a non-file before the metadata read.
+        let status = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(status.st_mode) == FileType::RegularFile {
+            let modified = (status.st_mtime, status.st_mtime_nsec as u32);
+            logs.push((
+                modified,
+                logs.len(),
+                std::ffi::OsStr::from_bytes(bytes).to_owned(),
+            ));
+        }
+    }
+    Ok(Some(logs))
+}
+
 fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
+    let logs = match paged_logs(root)? {
+        Some(logs) => logs,
+        None => listed_logs(root)?,
+    };
     // Other CLI processes can update any log between calls. Build a heap
     // from current timestamps in linear time, then open only the headers
     // needed to find the newest match. A tied time keeps directory order.
-    let mut paths = Vec::new();
-    for (order, file) in fs::read_dir(root)?.enumerate() {
-        let file = file?;
-        let path = file.path();
-        if path.extension().is_none_or(|s| s != "jsonl") || !file.file_type()?.is_file() {
-            continue;
-        }
-        paths.push((file.metadata()?.modified()?, order, path));
-    }
-    let mut recent = std::collections::BinaryHeap::from(paths);
-    while let Some((_, _, path)) = recent.pop() {
+    let mut recent = std::collections::BinaryHeap::from(logs);
+    let mut line = String::new();
+    while let Some((_, _, name)) = recent.pop() {
+        let path = root.join(name);
         let f = open_file(&path, OpenOptions::new().read(true))?;
-        let mut reader = BufReader::new(f);
-        let mut line = String::new();
+        // Only the header and one byte of work are needed. A small read
+        // covers ordinary headers and read_line still spans longer ones.
+        let mut reader = BufReader::with_capacity(512, f);
+        line.clear();
         if reader.read_line(&mut line).is_err() || reader.fill_buf()?.is_empty() {
             // A task that never opened its desktop has no resumable work.
             continue;
@@ -359,15 +555,13 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
         let Ok(m) = serde_json::from_str::<Metadata>(&line) else {
             continue;
         };
-        if !valid(&m.session) || path.file_stem().is_none_or(|s| s != m.session.as_str()) {
-            continue;
-        }
         let matches = if caller.is_empty() {
             m.dir == dir
         } else {
             m.caller == caller
         };
-        if matches {
+        if matches && valid(&m.session) && path.file_stem().is_some_and(|s| s == m.session.as_str())
+        {
             return Ok(m.session);
         }
     }
@@ -438,34 +632,45 @@ impl Session {
         } else {
             // Windows append-only handles cannot repair a torn final record.
             // The task lock excludes other writers until this handle closes.
-            let (mut f, len) = checked_file(&path, OpenOptions::new().read(true).write(true))
+            let (f, len) = checked_file(&path, OpenOptions::new().read(true).write(true))
                 .context("cannot open task")?;
-            let mut reader = BufReader::new(&f);
+            let mut reader = BufReader::new(f);
             let mut header = String::new();
             ensure!(reader.read_line(&mut header)? != 0, "empty task");
             let meta: Metadata = serde_json::from_str(&header)?;
             ensure!(meta.session == id, "session ID mismatch");
             ensure!(meta.version <= 2, "unsupported task log version");
             let start = header.len() as u64;
-            drop(reader);
-            let end = prepare_append(&mut f, &path, start, len, meta.version)?;
+            // A complete buffered suffix also proves the file cursor is
+            // at EOF. A short read, missing newline or larger log still
+            // takes the normal tail check and recovery path.
+            let tail = reader.buffer();
+            let buffered = start + tail.len() as u64 == len
+                && tail.last().or_else(|| header.as_bytes().last()) == Some(&b'\n');
+            let end = if buffered {
+                len
+            } else {
+                prepare_append(reader.get_mut(), &path, start, len, meta.version)?
+            };
             let start = start + u64::from(!header.ends_with('\n'));
             // A direct action only needs the first goal when it has a title.
             // Plain actions need the header, even after thousands of strokes.
             match load {
                 History::Header => {}
                 History::FirstGoal(index) => {
-                    f.seek(SeekFrom::Start(start))?;
-                    projection
-                        .history
-                        .extend(index.first(&meta, BufReader::new(&f))?);
-                    f.seek(SeekFrom::Start(end))?;
+                    projection.history.extend(index.first(
+                        &meta,
+                        &mut reader,
+                        start,
+                        end,
+                        buffered,
+                    )?);
                 }
                 History::All => {
-                    projection = Projection::read(&mut f, start, end, meta.version)?;
+                    projection = Projection::read(reader.get_mut(), start, end, meta.version)?;
                 }
             }
-            (f, end)
+            (reader.into_inner(), end)
         };
         Ok(Self {
             id,
@@ -829,6 +1034,122 @@ mod tests {
     }
 
     #[test]
+    fn resume_checks_full_headers_and_matches_the_filename() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("sessions");
+        let dir = "画图".repeat(512);
+        let mut task = Session::open(home.path(), None, false, "a".into(), dir.clone())?;
+        task.record("direct", "wait")?;
+        let id = task.id.clone();
+        let path = task.log_path().to_owned();
+        drop(task);
+
+        // A header with no events is not resumable even if it spans
+        // several reads. A copy at another name cannot select this task.
+        let full = fs::read_to_string(&path)?;
+        let header = full.split_inclusive('\n').next().unwrap();
+        fs::write(&path, header)?;
+        fs::write(root.join(format!("{}.jsonl", Uuid::new_v4())), &full)?;
+        fs::write(root.join(format!("{id}.jsonl.cursor")), &full)?;
+        let error = latest(&root, "a", "elsewhere").unwrap_err();
+        assert!(error.to_string().contains("no matching task"));
+        fs::write(&path, &full)?;
+        assert_eq!(latest(&root, "", &dir)?, id);
+        assert_eq!(latest(&root, "a", "elsewhere")?, id);
+        Ok(())
+    }
+
+    #[test]
+    fn resume_across_directory_pages_preserves_order_and_time_ties() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("画图");
+        let root = home.join("sessions");
+        fs::create_dir_all(&root)?;
+        assert_eq!(paged_logs(&root)?, Some(Vec::new()));
+
+        // Fill multiple pages. Interspersed lock files, mixed case
+        // and unrelated names must not affect tie-breaking.
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for _ in 0..240 {
+            let mut task = Session::open(&home, None, false, "a".into(), "dir".into())?;
+            task.record("direct", "wait")?;
+            task.log.set_modified(stamp)?;
+        }
+        fs::create_dir(root.join("folder.jsonl"))?;
+        for name in [".jsonl", "wrong.JSONL", "其他.cursor", "尾部.jsonl.lock"] {
+            fs::write(root.join(name), b"")?;
+        }
+        let expected = listed_logs(&root)?;
+        assert_eq!(expected.len(), 240);
+        let last = expected.last().unwrap().2.clone().into_string().unwrap();
+        assert_eq!(paged_logs(&root)?, Some(expected));
+        assert_eq!(format!("{}.jsonl", latest(&root, "a", "elsewhere")?), last);
+
+        // A non-ASCII stem is still a candidate. The header reader must
+        // skip its malformed content without losing the earlier logs.
+        private_file(&root.join("未完成.jsonl"), true)?.write_all(b"invalid\nentry\n")?;
+        assert_eq!(paged_logs(&root)?, Some(listed_logs(&root)?));
+        assert_eq!(format!("{}.jsonl", latest(&root, "", "dir")?), last);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_uses_raw_names_and_never_follows_directory_links() -> Result<()> {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        // Linux filenames need not be UTF-8. A FIFO and a link beside a
+        // regular log must both be excluded, even with the same suffix.
+        let root = tempfile::tempdir()?;
+        let name = std::ffi::OsStr::from_bytes(b"task-\xff.jsonl");
+        let log = root.path().join(name);
+        let file = private_file(&log, true)?;
+        file.set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_nanos(123))?;
+        symlink(&log, root.path().join("linked.jsonl"))?;
+        mkfifoat(CWD, root.path().join("pipe.jsonl"), Mode::RUSR | Mode::WUSR)?;
+        let expected = listed_logs(root.path())?;
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].2, name);
+        assert_eq!(paged_logs(root.path())?, Some(expected));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resume_checks_reparse_points_before_opening_a_log() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut task = Session::open(home.path(), None, false, "a".into(), "dir".into())?;
+        task.record("direct", "wait")?;
+        let path = task.log_path().to_owned();
+        drop(task);
+
+        // Even a valid header with a matching name cannot redirect a
+        // resume to a journal outside the task directory. Windows may
+        // restrict symbolic links to developers and privileged users.
+        let other = home.path().join("outside");
+        fs::rename(&path, &other)?;
+        if let Err(error) = std::os::windows::fs::symlink_file(&other, &path) {
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32)
+            {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        let root = home.path().join("sessions");
+        assert!(paged_logs(&root)?.is_none());
+        assert!(listed_logs(&root)?.is_empty());
+        assert!(
+            latest(&root, "a", "dir")
+                .unwrap_err()
+                .to_string()
+                .contains("no matching task")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn resume_observes_another_process_updating_an_older_task() -> Result<()> {
         let home = tempfile::tempdir()?;
         let create = |caller: &str| -> Result<String> {
@@ -1084,6 +1405,53 @@ mod tests {
         let bytes = fs::read(&path)?;
         assert!(open(Some(id)).is_err());
         assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn title_reads_leave_the_writer_at_the_complete_or_repaired_end() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let index = GoalIndex::default();
+        for padding in [8, 16_384] {
+            let mut task = Session::open(home.path(), None, false, "a".into(), "dir".into())?;
+            let id = task.id.clone();
+            let path = task.log_path().to_owned();
+            task.record("direct", "first")?;
+            drop(task);
+            let open = |load| {
+                Session::open_for(
+                    home.path(),
+                    Some(id.clone()),
+                    false,
+                    "a".into(),
+                    "dir".into(),
+                    load,
+                )
+            };
+            let title = || open(History::FirstGoal(&index));
+            let mut task = title()?;
+            assert!(task.history.is_empty());
+            task.record("user", "keep")?;
+            task.record("direct", &"x".repeat(padding))?;
+            drop(task);
+            // Finding the goal early must not overwrite the bytes after it.
+            let mut task = title()?;
+            assert_eq!(task.goal(""), "keep");
+            task.record("direct", "after")?;
+            task.log.write_all(br#"{"id":"#)?;
+            drop(task);
+            let mut task = title()?;
+            assert_eq!(task.goal(""), "keep");
+            task.record("direct", "last")?;
+            drop(task);
+            let task = open(History::All)?;
+            assert_eq!(task.next_id(), fs::metadata(path)?.len());
+            assert_eq!(task.history.len(), 6);
+            assert_eq!(task.history[2].text, "x".repeat(padding));
+            assert_eq!(task.history[3].text, "after");
+            assert_eq!(task.history[4].role, "interrupted");
+            assert_eq!(task.history[5].text, "last");
+        }
         Ok(())
     }
 

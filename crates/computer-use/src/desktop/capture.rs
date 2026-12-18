@@ -1,7 +1,8 @@
-//! Keep the native surface and JPEG encoder on the same thread. A frame can
-//! then go directly from GDI or MIT-SHM to the codec without a BGRA copy.
-use super::{Desktop, Display, JpegEncoder, Point, Region, ScreenCapture, bgra};
+//! The capture thread owns the native surface. Encoders borrow its pixels
+//! during compression and keep bounded references only for quiet bands.
+use super::{Desktop, Display, Region, ScreenCapture};
 use anyhow::{Context, Result};
+use encode::Encoder;
 use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
     thread,
@@ -9,6 +10,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, oneshot};
 
+mod encode;
 #[cfg(windows)]
 mod process;
 #[cfg(windows)]
@@ -28,7 +30,7 @@ type Request = oneshot::Sender<Result<Encoding>>;
 // Desktop duplication needs fresh presentations to beat a direct GDI read.
 // Two successive changes in JPEG length are a cheap hint of sustained motion.
 // A single caret blink shouldn't load a graphics driver into a long-lived
-// host. Equal lengths only defer acceleration, never a read or an encode.
+// host. Equal lengths can defer acceleration but never skip a native read.
 #[cfg(windows)]
 #[derive(Default)]
 struct Activity {
@@ -46,109 +48,250 @@ impl Activity {
     }
 }
 
-pub(super) struct Worker {
-    display: Display,
-    size: Point,
-    request: SyncSender<(Region, Request)>,
+// In-process readers stay bound to one output. A crop may resize inside
+// that binding. The isolated process can also switch between outputs.
+pub(super) enum Worker {
+    Local {
+        display: Display,
+        #[cfg(windows)]
+        small_only: bool,
+        send: SyncSender<(Region, Request)>,
+    },
     #[cfg(windows)]
-    isolated: bool,
+    Isolated(SyncSender<((Display, Region), Request)>),
+    Pixels {
+        display: Display,
+        send: SyncSender<mpsc::Sender<Result<Vec<u8>>>>,
+    },
+}
+
+impl Worker {
+    fn submit(&self, display: &Display, region: Region, request: Request) -> Result<(), Request> {
+        // A zero-capacity rendezvous can only succeed while the worker
+        // is waiting. No request can land in an expiring worker's queue.
+        fn submit_to<T>(
+            send: &SyncSender<(T, Request)>,
+            target: T,
+            request: Request,
+        ) -> Result<(), Request> {
+            send.try_send((target, request)).map_err(|err| match err {
+                TrySendError::Full((_, request)) | TrySendError::Disconnected((_, request)) => {
+                    request
+                }
+            })
+        }
+        match self {
+            #[cfg(windows)]
+            Self::Isolated(send) => submit_to(send, (display.clone(), region), request),
+            Self::Local {
+                display: bound,
+                #[cfg(windows)]
+                small_only,
+                send,
+            } if bound == display => {
+                // A thumbnail must never pull a later large GDI mapping
+                // into the resident service. Route it through the helper.
+                #[cfg(windows)]
+                if *small_only && process::large(region) {
+                    return Err(request);
+                }
+                submit_to(send, region, request)
+            }
+            _ => Err(request),
+        }
+    }
 }
 
 impl Desktop {
+    // Keep native frame storage on a short-lived reader so a synchronous
+    // host can reuse a DIB or MIT-SHM surface without managing a thread,
+    // a runtime or the lifetime of the mapped pixels.
+    pub(super) fn owned_frame(&self, display: &Display) -> Result<Vec<u8>> {
+        let (mut reply, result) = mpsc::channel();
+        if let Some(worker) = self.screenshots.take()
+            && let Worker::Pixels {
+                display: bound,
+                send,
+            } = &worker
+            && bound == display
+        {
+            // The previous synchronous read has already returned. Wait
+            // for its reader to enter recv_timeout instead of losing the
+            // warm surface when the host wakes first. Send transfers the
+            // only reply handle, so a failed reader disconnects the host.
+            match send.send(reply) {
+                Ok(()) => {
+                    self.screenshots.set(Some(worker));
+                    return result.recv().context("pixel reader stopped")?;
+                }
+                Err(unsent) => reply = unsent.0,
+            }
+        }
+
+        // This synchronous entry point must never wait on an async task
+        // holding a slot on the same thread. Under contention just take one
+        // frame directly and release the native resources on return.
+        let once = || ScreenCapture::for_display(display)?.owned_frame();
+        let Ok(permit) = SLOTS.try_acquire() else {
+            return once();
+        };
+        let output = display.clone();
+        let (send, receive) = mpsc::sync_channel(0);
+        let reader = thread::Builder::new()
+            .name("cyberhand-pixels".into())
+            .spawn(move || {
+                let _permit = permit;
+                let mut screen = match ScreenCapture::for_display(&output) {
+                    Ok(screen) => screen,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                };
+                let mut reply = reply;
+                #[cfg(windows)]
+                let mut reads = 0u8;
+                loop {
+                    let frame = screen.owned_frame();
+                    let failed = frame.is_err();
+                    if reply.send(frame).is_err() || failed || SLOTS.available_permits() == 0 {
+                        break;
+                    }
+                    let Ok(next) = receive.recv_timeout(IDLE) else {
+                        break;
+                    };
+                    // Raw frames have no compressed length to signal motion.
+                    // Wait for a fourth read on the same output before
+                    // loading a driver. An abandoned burst never starts it.
+                    #[cfg(windows)]
+                    {
+                        reads = reads.saturating_add(1);
+                        if reads == 3 {
+                            screen.prepare_stream();
+                        }
+                    }
+                    reply = next;
+                }
+            });
+        if reader.is_err() {
+            return once();
+        }
+        self.screenshots.set(Some(Worker::Pixels {
+            display: display.clone(),
+            send,
+        }));
+        result.recv().context("pixel reader stopped")?
+    }
+
     pub(crate) async fn capture_jpeg(&self, display: &Display, region: Region) -> Result<Encoding> {
         let (mut request, ready) = oneshot::channel();
-        // The allocation belongs to the output and dimensions. Each read
-        // carries its own checked origin, including the first one after a pan.
-        if let Some(worker) = self.screenshots.take().filter(|w| {
-            // The isolated worker can also replace a differently sized surface.
-            #[cfg(windows)]
-            if w.isolated {
-                return w.display == *display;
-            }
-            w.display == *display && w.size == region.size
-        }) {
-            // A zero-capacity rendezvous can only succeed while the worker
-            // is waiting. No request can land in an expiring worker's queue.
-            match worker.request.try_send((region, request)) {
+        if let Some(worker) = self.screenshots.take() {
+            match worker.submit(display, region, request) {
                 Ok(()) => {
                     self.screenshots.set(Some(worker));
                     return ready.await.context("screenshot worker stopped")?;
                 }
-                Err(TrySendError::Full(r) | TrySendError::Disconnected(r)) => request = r.1,
+                Err(unsent) => request = unsent,
             }
         }
 
         let permit = SLOTS.acquire().await?;
-        let (send, receive) = mpsc::sync_channel::<(Region, Request)>(0);
         let output = display.clone();
+        let thread = thread::Builder::new().name("cyberhand-screenshot".into());
         #[cfg(windows)]
-        let isolated = self.isolate_capture && process::large(region);
-        thread::Builder::new()
-            .name("cyberhand-screenshot".into())
-            .spawn(move || {
+        if self.isolate_capture && process::large(region) {
+            let (send, receive) = mpsc::sync_channel(0);
+            thread.spawn(move || {
                 let _permit = permit;
-                #[cfg(windows)]
-                if isolated {
-                    return process::serve(output, region, request, receive);
+                process::serve((output, region), request, receive);
+            })?;
+            self.screenshots.set(Some(Worker::Isolated(send)));
+            return ready.await.context("screenshot worker stopped")?;
+        }
+
+        let (send, receive) = mpsc::sync_channel::<(Region, Request)>(0);
+        thread.spawn(move || {
+            let _permit = permit;
+            let setup = ScreenCapture::for_region(&output, region)
+                .and_then(|screen| Ok((screen, Encoder::new(region.size)?)));
+            let (mut screen, mut encoder) = match setup {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = request.send(Err(e));
+                    return;
                 }
-                let setup = ScreenCapture::for_region(&output, region)
-                    .and_then(|screen| Ok((screen, JpegEncoder::new()?)));
-                let (mut screen, mut encoder) = match setup {
-                    Ok(pair) => pair,
+            };
+            let mut at = region.at;
+            #[cfg(windows)]
+            let mut activity = Activity::default();
+            loop {
+                if request.is_closed() {
+                    break;
+                }
+                let pixels = match screen.frame_at(at) {
+                    Ok(frame) => frame,
                     Err(e) => {
                         let _ = request.send(Err(e));
-                        return;
+                        break;
                     }
                 };
-                let mut at = region.at;
+                let (image, result) = oneshot::channel();
+                if request.send(Ok(result)).is_err() || image.is_closed() {
+                    break;
+                }
+                let encoded = encoder.compress(pixels).map(|jpeg| jpeg.into_owned());
                 #[cfg(windows)]
-                let mut activity = Activity::default();
-                loop {
-                    if request.is_closed() {
-                        break;
-                    }
-                    let pixels = match screen.frame_at(at) {
-                        Ok(frame) => frame,
-                        Err(e) => {
-                            let _ = request.send(Err(e));
+                let moving = encoded
+                    .as_ref()
+                    .is_ok_and(|jpeg| activity.moving(jpeg.len()));
+                // A failed codec need not be reusable. Retire it along
+                // with the surface after delivering the error.
+                let failed = encoded.is_err();
+                if image.send(encoded).is_err() || failed {
+                    break;
+                }
+                // A burst may reuse one surface. Keep the other slot
+                // available for another controller or a cancelled encode.
+                if SLOTS.available_permits() == 0 {
+                    break;
+                }
+                let Ok((region, next)) = receive.recv_timeout(IDLE) else {
+                    break;
+                };
+                if next.is_closed() {
+                    break;
+                }
+                // Validate a new size on the bound output before allocating
+                // bands. A different stride invalidates all reference pixels
+                // and compressed lengths, even for an equal pixel count.
+                let resized = screen.size() != region.size;
+                if resized {
+                    match screen
+                        .resize(region)
+                        .and_then(|()| Encoder::new(region.size))
+                    {
+                        Ok(new) => encoder = new,
+                        Err(error) => {
+                            let _ = next.send(Err(error));
                             break;
                         }
-                    };
-                    let (image, result) = oneshot::channel();
-                    if request.send(Ok(result)).is_err() || image.is_closed() {
-                        break;
                     }
-                    let encoded = bgra(pixels, region.size).and_then(|frame| encoder.encode(frame));
-                    // A failed codec need not be reusable. Retire it along
-                    // with the surface after delivering the error.
-                    let failed = encoded.is_err();
-                    if image.send(encoded).is_err() || failed {
-                        break;
-                    }
-                    // A burst may reuse one surface. Keep the other slot
-                    // available for another controller or a cancelled encode.
-                    if SLOTS.available_permits() == 0 {
-                        break;
-                    }
-                    let Ok((crop, next)) = receive.recv_timeout(IDLE) else {
-                        break;
-                    };
-                    // Wait for another live request before starting the device.
-                    // The encoder still owns the last successful JPEG here.
-                    #[cfg(windows)]
-                    if !next.is_closed() && activity.moving(encoder.output.len()) {
-                        screen.prepare_stream();
-                    }
-                    at = crop.at;
-                    request = next;
                 }
-            })?;
-        self.screenshots.set(Some(Worker {
+                #[cfg(windows)]
+                if resized {
+                    activity = Activity::default();
+                } else if moving {
+                    screen.prepare_stream();
+                }
+                at = region.at;
+                request = next;
+            }
+        })?;
+        self.screenshots.set(Some(Worker::Local {
             display: display.clone(),
-            size: region.size,
-            request: send,
             #[cfg(windows)]
-            isolated,
+            small_only: self.isolate_capture,
+            send,
         }));
         ready.await.context("screenshot worker stopped")?
     }
@@ -158,6 +301,36 @@ impl Desktop {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[cfg(windows)]
+    #[test]
+    fn warm_thumbnail_cannot_bypass_capture_isolation() {
+        let display = Display {
+            id: "test".into(),
+            origin: [0, 0],
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        // Leave room in the channel to distinguish a policy rejection
+        // from an unavailable reader, without starting a native capture.
+        let (send, receive) = mpsc::sync_channel(1);
+        let worker = Worker::Local {
+            display: display.clone(),
+            small_only: true,
+            send,
+        };
+        let (request, _ready) = oneshot::channel();
+        let request = worker
+            .submit(&display, display.bounds(), request)
+            .unwrap_err();
+        let crop = Region {
+            at: [1, 3],
+            size: [321, 201],
+        };
+        assert!(worker.submit(&display, crop, request).is_ok());
+        assert_eq!(receive.try_recv().unwrap().0, crop);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -178,7 +351,7 @@ mod tests {
     #[test]
     #[ignore = "compares JPEG allocation strategies on synthetic frames"]
     fn measure_jpeg_reuse() -> Result<()> {
-        use crate::desktop::jpeg;
+        use crate::desktop::{JpegEncoder, bgra, jpeg};
         use std::{hint::black_box, time::Instant};
 
         for size @ [w, h] in [[320, 200], [1280, 800], [2560, 1600]] {
@@ -243,6 +416,21 @@ mod tests {
     async fn screenshot_workers_release_and_revalidate() -> Result<()> {
         let desktop = Desktop::open()?;
         let display = desktop.capture_display();
+        {
+            let len = display.width as usize * display.height as usize * 4;
+            let first = desktop.pixels()?;
+            assert_eq!(first.len(), len);
+            for _ in 0..5 {
+                let next = desktop.pixels()?;
+                assert_eq!(next.len(), len);
+                assert_ne!(next.as_ptr(), first.as_ptr());
+            }
+            released().await?;
+            // Neither slot can make progress until the synchronous call
+            // returns. It must still be able to read a fresh owned frame.
+            let _both = SLOTS.acquire_many(2).await?;
+            assert_eq!(desktop.pixels()?.len(), len);
+        }
         let capture = || desktop.capture_jpeg(display, display.bounds());
         let encoded = capture().await?.await??;
         assert!(encoded.starts_with(&[0xff, 0xd8]) && encoded.ends_with(&[0xff, 0xd9]));
@@ -252,6 +440,19 @@ mod tests {
             capture().await?.await??;
         }
         released().await?;
+
+        // Alternate the stride without changing the pixel count, grow to
+        // the full output, then shrink to an odd crop. Neither stride nor
+        // JPEG headers may survive a change of shape.
+        for size in [[3, 5], [5, 3], display.size(), [7, 3]] {
+            let region = Region {
+                at: display.origin,
+                size,
+            };
+            let bytes = desktop.capture_jpeg(display, region).await?.await??;
+            let header = turbojpeg::read_header(&bytes)?;
+            assert_eq!([header.width as i32, header.height as i32], size);
+        }
 
         // A reused surface must check the full rectangle, even when its
         // first pixel is on the original display and its size is unchanged.

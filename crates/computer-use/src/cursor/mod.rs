@@ -4,7 +4,7 @@ mod render;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{Wake, Window};
+use windows::{Image, Wake, Window};
 #[cfg(target_os = "linux")]
 mod linux;
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "linux")]
-use linux::{Wake, Window};
+use linux::{Image, Wake, Window};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -463,12 +463,13 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
     })
 }
 
-// The OS retains the composited bitmap. Keep at most one surface and two
-// fonts during a burst, independent of the number of tasks or captions.
+// Keep at most one native surface and two fonts during a burst,
+// independent of the number of tasks or captions.
 struct Surface {
     window: Window,
     renderers: [Option<render::Renderer>; 3],
     placement: Option<render::Placement>,
+    captions: render::Captions<Image>,
     last: Option<Point>,
 }
 
@@ -478,6 +479,7 @@ impl Surface {
             window: Window::new()?,
             renderers: Default::default(),
             placement: None,
+            captions: render::Captions::default(),
             last: None,
         })
     }
@@ -488,28 +490,46 @@ impl Surface {
             }
             return Ok(());
         }
+        let refresh = self.last.is_none() || resume;
         let at = if view.follow {
-            self.window.point(view.connected)?
+            self.window.point(view.connected, refresh)?
         } else {
             view.at.expect("visible semantic cursors have a target")
         };
-        if self.window.layout(at, self.last.is_none() || resume)? {
+        if self.window.layout(at, refresh)? {
             // Keep the loaded fonts across monitors. Only the rasterized
             // surface and its rounded hotspot depend on scale and edges.
             self.placement = None;
+            self.captions = render::Captions::default();
         }
         if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
             if resume || self.last != Some(at) {
-                self.window
-                    .reposition(origin, view.follow, self.last.is_none())?;
+                self.window.reposition(origin)?;
             }
         } else {
-            let renderer = self.renderers[render::Renderer::slot(view)]
-                .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
-            renderer.scale = self.window.scale;
-            let (pix, placement) = renderer.render(view, at, self.window.edge())?;
-            self.window.show(&pix, placement.origin(at), view.follow)?;
-            self.placement = Some(placement);
+            let (image, placement) = match self.captions.take(view, at) {
+                Some((image, placement)) => {
+                    self.window.paint(&image, placement.origin(at))?;
+                    (image, placement)
+                }
+                None => {
+                    let renderer = self.renderers[render::Renderer::slot(view)]
+                        .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
+                    renderer.scale = self.window.scale;
+                    let (pix, placement) = renderer.render(view, at, self.window.edge())?;
+                    let image = self.window.upload(pix, placement.origin(at))?;
+                    (image, placement)
+                }
+            };
+            let bytes = image.bytes();
+            self.captions
+                .record(view, image, bytes, self.placement.replace(placement));
+        }
+        // Painting and moving both preserve the native mapping. Only a
+        // first presentation, a capture or a park can require a new map.
+        // Always finish drawing before replacing the system pointer.
+        if self.last.is_none() {
+            self.window.reveal(view.follow)?;
         }
         self.last = Some(at);
         Ok(())
@@ -577,6 +597,7 @@ fn render_loop(
             Ok(None) => {
                 if let Some(s) = &mut surface {
                     s.window.park()?;
+                    s.captions = render::Captions::default();
                     s.last = None;
                 }
                 v = View::default();

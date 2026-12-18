@@ -112,6 +112,8 @@ let triangle = Action::Coordinate(desktop::Action::Stroke {
 
 将该动作传给 `Request::new`。每笔接受 2 至 2,048 个点，相邻点平分时长，至少每段 4 毫秒，整笔最多 60 秒。相邻两点相同可保持按下并暂停移动。路径在落笔前检查，超出选定显示器或跨越显示器间空隙时会报错。取消、用户接管或检测到目标显示器变化时会释放按钮。先检查画布，再决定如何继续。
 
+系统繁忙或等待用户松键时，实际时长可能超过设定值。X11 每次确认指针移动后，至少间隔 2 毫秒再发送下一次移动，避免把积压的拐点集中在同一毫秒发出。应用仍可能合并来不及处理的事件。画复杂路径时可延长每段时间，再按截图核对结果。
+
 `desktop::Action::Double` 和 `desktop::Action::Drag` 同样支持 `Button::Left`、`Button::Middle`、`Button::Right`。用 `desktop::Action::Scroll { dx: 0, dy: 3, at: Some([800, 400]) }` 定点向下滚动三步，传 `at: None` 在当前指针位置滚动。
 
 组合手势用 `Modified` 包住一次点击、双击、拖动、绘画或滚动。修饰键只覆盖这次手势，结束或取消时逆序释放。长按键盘用 `Hold`，长按鼠标用首尾同点的 `Stroke`。
@@ -155,6 +157,8 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
 
+需要独立持有整屏数据时，`desktop::Desktop::pixels()` 同步返回所选显示器的 BGRA 字节，每次都返回独立的 `Vec<u8>`。连续读取时，X11 复用连接和共享内存，Windows 复用 DIB，在同一显示器上读到第四帧时按下述面积条件尝试 DXGI。采集线程与 JPEG 截图共用两个名额，空闲 500 毫秒后释放。名额用尽时直接在当前线程读取一次。只在下一帧到来前使用像素时，`ScreenCapture::frame()` 可以省去复制。
+
 在 Windows 上持续读取大图时，可在采集线程上调用一次 `screen.prepare_stream()`。区域至少有 200 万像素且覆盖所选屏幕的 75% 时，库会异步初始化 DXGI 和 D3D11。初始化期间仍可调用 `frame()`。直接借用紧密排列的映射，行尾带填充时只复制有效像素。若没有取得本次请求之后提交的新画面，或驱动不支持桌面复制，会改用 GDI 读取。此路径会在宿主中加载图形驱动，增加活动时的内存开销。只取少量截图时可以省略这一步。
 
 `ScreenCapture::for_region(&output, region)` 只分配并读取指定矩形的像素。此底层接口的 `region.at` 始终使用全桌面坐标。若已有屏内坐标，用 `output.desktop_point([x, y])?` 转换。每次读取都会核对原显示器的身份和布局。
@@ -165,19 +169,37 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 cargo test --release -p cyberhand-computer-use --test capture compare_jpeg_codecs -- --ignored --nocapture --test-threads=1
 ```
 
-在同一个 `Computer` 上连续截取同一显示器的等大区域时，可以移动截图原点。采集线程每次校验新位置，复用原生画面缓冲区、JPEG 编码器和编码输出缓冲区。空闲 500 毫秒后线程退出。每个进程最多有两个这样的线程，包括请求取消后仍在完成编码的线程。返回的压缩数据由 Rust 独立持有，编码器可以立即处理下一帧。
+在同一个 `Computer` 上连续截取同一显示器时，可以改变截图位置和尺寸。采集线程每次校验整个矩形。尺寸不变时复用原生画面缓冲区、JPEG 编码器和编码输出缓冲区。改变尺寸时重新建立编码状态，Windows 同时释放原尺寸的位图和纹理。X11 保留连接，在共享内存不足时扩容。整屏和细节交替出现时，小图只用缓冲区的开头。连续两次读取都空出超过 4 MiB 时，按当前尺寸收缩。
 
-Windows 的连续 JPEG 截图先用 GDI。若同一采集器的 JPEG 字节数连续两次变化，下一次请求会按 `prepare_stream()` 的面积条件尝试启用 DXGI。这样能减少静止桌面和短序列加载显卡驱动的开销。不同画面也可能编码为相同长度，此时会推迟加速。每次请求仍会重新采集和编码，不会复用上一次的图片。
+采集线程空闲 500 毫秒后退出。每个进程最多保留两个采集线程，包括请求取消后仍在完成编码的线程。返回的压缩数据由 Rust 独立持有，编码器可以立即处理下一帧。
 
-默认的 `Computer` 和自行托管的 `Server` 都在进程内采集，不会重新启动宿主程序。Windows 可能在释放 GDI 对象后仍保留部分共享桌面映射。独立 CLI 的常驻服务将大图采集放在同一二进制的短时子进程中，子进程退出时释放这些映射。
+多核机器上的大图截图按 16 行像素的整数倍分段，末段可短于 16 行。各线程分别处理一组相邻分段，合计最多 4 个线程（含采集线程）。各段来自同一次读屏，按 JPEG 重启标记拼成一张图。辅助线程在编码结束前退出。小图和单核环境沿用单线程路径。两种路径的质量和色度采样相同，解码像素一致，压缩字节可能不同。单独调用 `desktop::jpeg` 仍为单线程编码。
 
-用下列命令分别测量编码器复用、原生采集、进程内整屏截图和局部截图。后三项需要交互式桌面。编码器测试对同一输入交错测量两条路径，并逐帧核对 JPEG 字节。局部截图测试在相邻区域比较固定位置和交替移动位置的开销，单独报告每轮首次请求的耗时。
+每次请求都会重新校验显示器并读取当前画面。某段连续三次编码长度相同时，采集器可以保留该段最后一帧的参考像素。较大的分段优先压缩连续相同的整行，也可以按 96 像素一组记录连续同色区域，或按 16 像素一组记录与上一行相同的部分。采集器先统计各方案所需的空间，压缩到原大小的一半时停止尝试，只复制选中方案需要保留的像素。连同索引节省至少四分之一时才使用压缩表示。
+
+下次读屏时，先逐字节核对保留的数据，再将省略的部分与新画面中前一行或前一个像素逐字节比较。支持 AVX2 的 Windows x64 机器会用向量指令核对长数据块，尾部仍逐字节核对。只有整段完全一致才复用对应的 JPEG。任一字节变化都会释放该段参考数据并重新编码。
+
+参考像素和重复范围表合计每段最多 4 MiB，每个采集器最多 16 MiB。原始画面超过整帧预算时，每组最多保留 4 MiB，并按分辨率选择分段高度，减少静止时仍需编码的行数。画面有变化时，同组其他静止分段可以使用释放的空间。参考数据随空闲采集线程一起释放。
+
+Windows 的连续 JPEG 截图先用 GDI。若同一采集器的 JPEG 字节数连续两次变化，下一次请求会按 `prepare_stream()` 的面积条件尝试启用 DXGI。这样能减少静止桌面和短序列加载显卡驱动的开销。不同画面也可能编码为相同长度，此时会推迟加速。
+
+默认的 `Computer` 和自行托管的 `Server` 都在进程内采集，不会重新启动宿主程序。Windows 可能在释放 GDI 对象后仍保留部分共享桌面映射。独立 CLI 的常驻服务将大图采集放在同一二进制的短时子进程中。在同一轮连续截图中切换显示器或改变截图尺寸时，服务复用子进程，重新绑定采集器并丢弃上一块屏幕的编码状态。子进程空闲退出时释放共享映射。
+
+用下列命令分别测量编码器复用、分段编码、原生采集、进程内整屏截图和局部截图。后三项需要交互式桌面。复用测试交错测量两条路径并逐帧核对 JPEG 字节。分段测试分别测量整帧变化、顶部或底部 32 行变化、静止画面、带留白的文档、局部编辑和带渐变侧栏的画面。每组预热 4 帧后取 40 帧。输出的 `retained_bytes` 是最后一帧后保留的参考数据大小，不含编码器和 JPEG 输出。局部截图测试比较固定位置、交替移动和移动时同时改变宽高三种情况，单独报告每轮首次请求的耗时。
 
 ```sh
 cargo test --release -p cyberhand-computer-use --lib measure_jpeg_reuse -- --ignored --nocapture --test-threads=1
+cargo test --release -p cyberhand-computer-use --lib measure_jpeg_bands -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_capture_stages -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_screenshots -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_moving_regions -- --ignored --nocapture --test-threads=1
+```
+
+在隔离的 X11 桌面上，可以分别测量启动输入设备及停止监听、建立采集连接及读取首张 320×200 原始画面的开销。每项测 240 次，每次都重新连接并释放资源，不注入输入。给 Xvfb 添加 `-extension MIT-SHM` 或 `-extension RANDR` 可核对缺少相应扩展时的行为。
+
+```sh
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+  cargo test --release -p cyberhand-computer-use --test capture measure_x11_connections -- --ignored --nocapture --test-threads=1
 ```
 
 ## 跨进程调用
@@ -218,6 +240,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、消息格式不兼容或传输中断会返回错误。若后台可以握手但停止协议不兼容，`client.check_compatibility()` 会返回重启提示，`can_execute()` 为 `false`。仍可查询 PID 或调用 `client.stop()`。使用 CLI 管理服务时，先确认没有其他任务在运行，再依次执行 `cyberhand use daemon stop` 和 `cyberhand use daemon start`。
 
 默认情况下，复用 `Client` 仍会逐次释放坐标光标。要获得 CLI `use connect` 的连续显示效果，在提交动作前调用 `client.keep_cursor().await?`。首次显示光标后，等待期间仍会监听停止快捷键。查询指针、显示器、窗口和控件会保留已有光标。坐标光标始终跟随系统指针并保留物理输入锁。发送允许隐藏光标的坐标动作、切换到有目标的无障碍操作或释放 `Client` 都会让出坐标光标。
+
+连续显示动作摘要时，同一坐标光标最多复用两张原生位图，用来切换动作和等待提示。每张的像素及 X11 轮廓数据上限为 256 KiB，超过上限仍正常绘制，绘制后不缓存。只有标签文字、颜色、按下状态、缩放比例和标签方向都匹配时才复用。Windows 在光标线程保留 DIB，X11 在显示服务器保留图像。退出摘要模式或释放坐标光标时清掉这两张缓存。
 
 在等待下一条指令时使用 `client.next(queue.recv()).await?`，其中 `queue` 是宿主的 Tokio 消息接收端。返回 `ipc::Next::Input(Some(request))` 时可提交请求，`Input(None)` 表示输入结束。`ipc::Next::End(response)` 表示服务在等待期间主动终止了连接。检查停止原因并放弃后续操作。等待输入的 future 需要支持取消，收到最终结果时它会被丢弃。
 

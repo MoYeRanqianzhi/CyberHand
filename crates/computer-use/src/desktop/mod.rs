@@ -10,12 +10,16 @@ pub use stop::StopToken;
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]
+use windows::KeyboardTarget;
+#[cfg(windows)]
 pub(crate) use windows::Native;
 #[cfg(windows)]
 pub use windows::{ScreenCapture, displays, pointer};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "linux")]
+use linux::KeyboardTarget;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
@@ -483,6 +487,10 @@ struct State {
 }
 
 impl State {
+    fn matches(&self, expected: &Self) -> bool {
+        self.buttons == expected.buttons && self.keys == expected.keys
+    }
+
     fn has_key(&self, key: u8) -> bool {
         self.keys[usize::from(key / 8)] & (1 << (key % 8)) != 0
     }
@@ -577,35 +585,46 @@ impl Desktop {
     }
     // Reuse only the physical connection, never a previous gesture's state.
     pub(crate) fn refresh(&mut self) -> Result<()> {
-        self.native.refresh()?;
+        let at = self.native.refresh()?;
         self.native.interrupt = StopSource::default();
         self.native.releases = ReleaseErrors::default();
         self.selected = None;
         self.expected.set(State {
-            at: self.native.point()?,
+            at,
             ..State::default()
         });
         Ok(())
     }
+    /// Read the selected display as an independently owned BGRA frame.
     pub fn pixels(&self) -> Result<Vec<u8>> {
-        self.native.pixels(self.capture_display())
+        let display = self.capture_display();
+        let pixels = self.owned_frame(display)?;
+        // A logical RandR monitor can keep its name and geometry while
+        // changing physical outputs. Check the original binding too.
+        #[cfg(target_os = "linux")]
+        self.native.verify(display)?;
+        Ok(pixels)
     }
 
     // Do not borrow a user's held modifiers, type into their chord or drag
     // their pressed button. Poll only during actual contention. The stop
     // listener remains live while an action waits for a clean boundary.
     async fn ready(&self) -> Result<Point> {
-        let expected = self.expected.get();
-        let mut state = self.native.state()?;
-        if state.buttons == expected.buttons && state.keys == expected.keys {
+        let state = self.native.state()?;
+        if state.matches(&self.expected.get()) {
             return Ok(state.at);
         }
+        self.wait_for_input(state, self.native.keyboard_target()?)
+            .await
+    }
+
+    async fn wait_for_input(&self, mut state: State, focus: KeyboardTarget) -> Result<Point> {
+        let expected = self.expected.get();
         // A foreground switch or a monitor change during contention can
         // invalidate the original destination. Bound the wait so a stuck
         // key cannot keep our own button or modifiers down indefinitely.
-        let focus = self.native.keyboard_target()?;
         let limit = Instant::now() + Duration::from_secs(2);
-        while state.buttons != expected.buttons || state.keys != expected.keys {
+        while !state.matches(&expected) {
             ensure!(state.owns(&expected), "held input was released externally");
             ensure!(Instant::now() < limit, "desktop input is busy");
             sleep(Duration::from_millis(12)).await;
@@ -640,12 +659,13 @@ impl Desktop {
         self.native.releases.report(info);
     }
 
-    async fn move_to(&self, at: Point) -> Result<()> {
+    // Move only after checking the input state. A stroke can use the
+    // snapshot taken together with its output and source checks.
+    fn move_ready(&self, at: Point) -> Result<()> {
         let at = match &self.selected {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
-        self.ready().await?;
         self.native.move_to(at)?;
         self.expected.set(State {
             at,
@@ -657,8 +677,11 @@ impl Desktop {
     // especially between the halves of a double click. Never click wherever
     // the pointer happens to be. Reacquire only this explicit target.
     async fn target(&self) -> Result<()> {
+        self.reacquire_target(self.ready().await?)
+    }
+    fn reacquire_target(&self, current: Point) -> Result<()> {
         let at = self.expected.get().at;
-        if self.ready().await? != at {
+        if current != at {
             if let Some(display) = &self.selected {
                 self.native.verify(display)?;
             }
@@ -694,8 +717,16 @@ impl Desktop {
         let start = Instant::now();
         let mut next_window_check = 100;
         let mut previous = points[0];
+        #[cfg(target_os = "linux")]
+        let mut next_motion = start;
         for (point, offset) in stroke_path(points, duration_ms) {
             let deadline = start + Duration::from_millis(offset);
+            // After a stalled X server or a held user key, overdue moves
+            // can all arrive in the same millisecond. X11 clients such as
+            // Tk merge queued motion and lose corners. Catch up between
+            // the original deadlines without sending a burst of moves.
+            #[cfg(target_os = "linux")]
+            let deadline = deadline.max(next_motion);
             if deadline > Instant::now() {
                 sleep_until(deadline).await;
             } else {
@@ -711,20 +742,35 @@ impl Desktop {
                     .find(|d| d.contains(point))
                     .context("stroke left the desktop")?
             };
-            // A monitor can move or disappear while a long stroke is asleep.
-            // Check its original identity and geometry before the next move.
-            self.native.verify(output)?;
-            // Dragging into another window is intentional. Only the
-            // disappearance of the original source invalidates the gesture.
-            if offset >= next_window_check {
-                self.native.verify_window(source)?;
+            // Dragging across windows is intentional. Check the original
+            // source periodically, and check the current output and held
+            // inputs at every sample, including a pause on the same pixel.
+            let window = (offset >= next_window_check).then_some(source);
+            if window.is_some() {
                 next_window_check = offset + 100;
             }
+            let mut state = self.native.stroke_state(output, window)?;
+            if !state.matches(&self.expected.get()) {
+                self.wait_for_input(state, self.native.keyboard_target()?)
+                    .await?;
+                // A long wait may outlive the source or a secondary output.
+                // Revalidate both before moving again, and don't restart the
+                // bounded wait if the user immediately takes control again.
+                state = self.native.stroke_state(output, Some(source))?;
+                ensure!(state.matches(&self.expected.get()), "desktop input is busy");
+            }
             if point == previous {
-                self.target().await?;
+                self.reacquire_target(state.at)?;
             } else {
-                self.move_to(point).await?;
+                self.move_ready(point)?;
                 previous = point;
+                #[cfg(target_os = "linux")]
+                {
+                    // Start at the acknowledged move, including any wait
+                    // for input. Half the minimum segment time leaves room
+                    // to regain the original schedule after a short stall.
+                    next_motion = Instant::now() + Duration::from_millis(2);
+                }
             }
         }
         hold.release()
@@ -795,16 +841,21 @@ impl Desktop {
             a.validate_with(|at| self.native.contains(at))?;
         }
         if let Action::Text { text } = a {
+            // The backend can read the device state and text destination
+            // together. Only contention needs the shared async wait.
             return self
                 .native
-                .type_text(text, async || self.ready().await.map(|_| ()))
+                .type_text(text, self.expected.get(), async |state, target| {
+                    self.wait_for_input(state, target).await.map(|_| ())
+                })
                 .await;
         }
         // Resolve the complete chord before moving, so even an unavailable
         // last modifier leaves both the pointer and keyboard untouched.
         let keys = self.gesture_keys(a, modifiers)?;
         if let Some(p) = a.at() {
-            self.move_to(p).await?
+            self.ready().await?;
+            self.move_ready(p)?;
         }
         if !keys.is_empty() {
             self.ready().await?;
@@ -960,6 +1011,11 @@ struct JpegEncoder {
     codec: turbojpeg::Compressor,
     output: turbojpeg::OutputBuf<'static>,
 }
+
+// SAFETY: Compressor is Send. Its output is always an exclusively owned
+// TurboJPEG heap allocation, with no thread-affine state or borrowed slice.
+// Moving the pair transfers both together. It is never shared concurrently.
+unsafe impl Send for JpegEncoder {}
 
 impl JpegEncoder {
     fn new() -> Result<Self> {

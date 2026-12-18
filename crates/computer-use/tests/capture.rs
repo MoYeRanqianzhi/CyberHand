@@ -165,16 +165,16 @@ async fn measure_screenshots() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires an interactive desktop, run in release mode with --nocapture"]
 async fn measure_moving_regions() -> Result<()> {
-    // Change only the origin. The same two crops occur equally often in
-    // both workloads, so differences in image detail don't favor either.
+    // Fixed and panning workloads visit the same two rectangles equally
+    // often. Also change each dimension by one pixel to exercise a new
+    // stride while keeping image detail and encode work comparable.
     let desktop = Desktop::open()?;
     let display = desktop.capture_display();
-    for size in [[32, 32], [320, 200]] {
-        let [w, h] = size;
+    for [w, h] in [[32, 32], [320, 200], [1280, 800]] {
         if display.width < 2 * w || display.height < h {
             continue;
         }
-        for moving in [false, true] {
+        for (moving, resize) in [(false, false), (true, false), (true, true)] {
             let mut times = Vec::new();
             let mut first = Vec::new();
             for side in [0, 1] {
@@ -184,6 +184,11 @@ async fn measure_moving_regions() -> Result<()> {
                 for i in 0..=40 {
                     let right = if moving { (side + i) % 2 } else { side };
                     let at = display.desktop_point([right * w, 0])?;
+                    let size = if resize && right == 1 {
+                        [w - 1, h - 1]
+                    } else {
+                        [w, h]
+                    };
                     let start = Instant::now();
                     let mut request = Request::new(
                         Action::ScreenshotRegion(Region { at, size }),
@@ -210,11 +215,50 @@ async fn measure_moving_regions() -> Result<()> {
                 }
             }
             report(
-                &format!("{w}x{h} moving={moving} first_ms={first:.3?}"),
+                &format!("{w}x{h} moving={moving} resize={resize} first_ms={first:.3?}"),
                 times,
             );
         }
     }
+    Ok(())
+}
+
+// Each sample owns a fresh connection, including teardown. Keep the
+// stop listener armed only for one poll and never inject input. The
+// capture case includes the first validated pixel read and no JPEG.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private X11 desktop, run in release mode with --nocapture"]
+async fn measure_x11_connections() -> Result<()> {
+    use cyberhand_computer_use::{config::Stop, desktop::displays};
+    let display = displays()?.remove(0);
+    let region = Region {
+        at: display.origin,
+        size: [320, 200],
+    };
+    let stop = Stop::default();
+    let mut input = Vec::new();
+    let mut capture = Vec::new();
+    for _ in 0..240 {
+        let start = Instant::now();
+        {
+            let desktop = Desktop::open()?;
+            tokio::select! {
+                biased;
+                result = desktop.monitor(&stop) => result?,
+                _ = std::future::ready(()) => {}
+            }
+        }
+        input.push(start.elapsed());
+        let start = Instant::now();
+        {
+            let mut screen = ScreenCapture::for_region(&display, region)?;
+            assert_eq!(screen.frame()?.len(), 320 * 200 * 4);
+        }
+        capture.push(start.elapsed());
+    }
+    report("X11 input with stop listener", input);
+    report("X11 first 320x200 frame", capture);
     Ok(())
 }
 
@@ -280,11 +324,19 @@ fn measure_capture_stages() -> Result<()> {
     // Isolate the separately owned path. Its allocations should not evict
     // the borrowed stream's surface from cache between repeated reads.
     let mut owned = Vec::new();
-    for _ in 0..40 {
+    for i in 0..=40 {
         let start = Instant::now();
         let pixels = desktop.pixels()?;
-        owned.push(start.elapsed());
-        drop(pixels);
+        let elapsed = start.elapsed();
+        assert_eq!(
+            pixels.len(),
+            display.width as usize * display.height as usize * 4
+        );
+        if i == 0 {
+            println!("owned first_frame_ms={:.3}", elapsed.as_secs_f64() * 1000.);
+        } else {
+            owned.push(elapsed);
+        }
     }
     report("owned", owned);
     Ok(())
