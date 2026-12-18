@@ -27,6 +27,9 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+// The focus window and the active XKB group both affect text delivery.
+pub(super) type KeyboardTarget = (Window, u8);
+
 pub(crate) struct Native {
     conn: RustConnection,
     root: Window,
@@ -55,6 +58,21 @@ struct Layout {
     columns: u8,
 }
 
+// XTEST routes a key at dispatch time. Serialize the focus snapshot and
+// one text stroke with respect to other X clients, including the window
+// manager. Never hold the server across an await, a user-input wait or
+// a mapping delay. Also ungrab on a failed query and during unwinding.
+struct TextGrab<'a>(&'a RustConnection);
+
+impl Drop for TextGrab<'_> {
+    fn drop(&mut self) {
+        if let Ok(request) = self.0.ungrab_server() {
+            request.ignore_error();
+            let _ = self.0.flush();
+        }
+    }
+}
+
 // An accessibility task needs only a passive X11 keyboard subscription.
 // Do not require XTEST, screen capture or a physical input lease for it.
 pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Result<()> {
@@ -74,7 +92,7 @@ pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Resu
 // in two server-ordered changes to a private selection, unrelated to either
 // PRIMARY or CLIPBOARD. No key value, key history or user data is published.
 // Only concurrent passive listeners subscribe. The sender queues all three
-// requests before the existing XTEST round trip, without grabbing the server.
+// requests before the existing XTEST round trip.
 const PRESS_MARKER: &[u8] = b"_CYBERHAND_XTEST_PRESS_V1";
 // Only incomplete markers wait. This bound is independent of the user's
 // shortcut interval and never applies to unmarked or physical presses.
@@ -829,9 +847,9 @@ impl Native {
 
     // XInput and XKB share the XTEST socket. The server stamps an event
     // with the last request processed for this connection. Match exactly
-    // one injected transition before its checked request returns, leaving
+    // one transition per checked request in server order, leaving
     // user presses of the same key on either side of it observable.
-    fn drain(&self, own: Option<(u64, u8, bool)>) -> Result<()> {
+    fn drain(&self, own: &[(u64, u8, bool)]) -> Result<()> {
         self.drain_keys(own, None, 0)
     }
 
@@ -869,13 +887,13 @@ impl Native {
     // waking the async listener. Check the buffered events at the point
     // of injection, even within a single poll of a multi-key gesture.
     fn before_input(&self) -> Result<()> {
-        self.drain(None)?;
+        self.drain(&[])?;
         self.interrupt.check()
     }
 
     fn drain_keys(
         &self,
-        mut own: Option<(u64, u8, bool)>,
+        mut own: &[(u64, u8, bool)],
         mut peers: Option<&mut PeerKeys>,
         since: u64,
     ) -> Result<()> {
@@ -908,8 +926,8 @@ impl Native {
             let Ok(key) = u8::try_from(event.detail) else {
                 continue;
             };
-            if own == Some((serial, key, down)) {
-                own = None;
+            if let Some(index) = own.iter().position(|&event| event == (serial, key, down)) {
+                own = &own[index + 1..];
                 continue;
             }
             if serial < since || event.flags.contains(xinput::KeyEventFlags::KEY_REPEAT) {
@@ -983,9 +1001,7 @@ impl Native {
                 if let Ok(request) = self.native.select_keys(Mask::default()) {
                     let _ = request.check();
                 }
-                let _ = self
-                    .native
-                    .drain_keys(None, self.peers.as_mut(), self.since);
+                let _ = self.native.drain_keys(&[], self.peers.as_mut(), self.since);
                 if let Some(peer) = &mut self.peers {
                     peer.flush(self.native);
                 }
@@ -1020,7 +1036,7 @@ impl Native {
         let mut expiry = None;
         std::future::poll_fn(|cx| {
             loop {
-                self.drain_keys(None, armed.peers.as_mut(), armed.since)?;
+                self.drain_keys(&[], armed.peers.as_mut(), armed.since)?;
                 // A split socket read can end between the raw press and
                 // its closing marker. Only that case needs a deadline.
                 if let Some(peer) = &mut armed.peers {
@@ -1075,7 +1091,7 @@ impl Native {
     // sends NewKeyboardNotify even when every symbol is unchanged. Compare
     // the server's actual map and allow only our own temporary row to differ.
     fn check_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
-        self.drain(None)?;
+        self.drain(&[])?;
         if !self.map_changed.replace(false) && own.is_none() {
             return Ok(());
         }
@@ -1112,7 +1128,7 @@ impl Native {
             Ok(0)
         }
     }
-    pub(super) fn keyboard_target(&self) -> Result<(Window, u8)> {
+    pub(super) fn keyboard_target(&self) -> Result<KeyboardTarget> {
         let focus = self.conn.get_input_focus()?;
         let group = self.group()?;
         let focus = focus.reply()?.focus;
@@ -1128,7 +1144,7 @@ impl Native {
         Ok((window, group))
     }
     fn layout(&self) -> Result<Layout> {
-        self.drain(None)?;
+        self.drain(&[])?;
         self.map_changed.set(false);
         let (layout, symbols) = self.read_layout()?;
         *self.mapping.borrow_mut() = symbols;
@@ -1212,16 +1228,25 @@ impl Native {
         Ok([p.root_x.into(), p.root_y.into()])
     }
     pub(super) fn state(&self) -> Result<State> {
+        self.state_with(|| Ok(())).map(|(state, ())| state)
+    }
+    fn state_with<T>(&self, query: impl FnOnce() -> Result<T>) -> Result<(State, T)> {
+        // Queue both device queries before requesting focus and the XKB
+        // group. The first reply flushes all four requests in one round
+        // trip. PointerRoot still resolves the window under the pointer
+        // after the focus reply, including any intervening motion.
         let p = self.conn.query_pointer(self.root)?;
         let keys = self.conn.query_keymap()?;
+        let target = query()?;
         let p = p.reply()?;
-        Ok(State {
+        let state = State {
             at: [p.root_x.into(), p.root_y.into()],
             // The core mask holds buttons 1..5 in bits 8..12. XKB places
             // the active keyboard group immediately above them.
             buttons: ((u16::from(p.mask) >> 8) & 0x1f) as u8,
             keys: keys.reply()?.keys,
-        })
+        };
+        Ok((state, target))
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
         let monitor = self
@@ -1317,25 +1342,28 @@ impl Native {
         }
     }
 
-    fn key_transition(&self, n: u8, down: bool) -> Result<()> {
+    // Resolve the marker before entering the first text transaction.
+    // Pointer-only work and releases never need the atom.
+    fn press_atom(&self) -> Result<Atom> {
+        if self.press_marker.get() == x11rb::NONE {
+            self.press_marker
+                .set(self.conn.intern_atom(false, PRESS_MARKER)?.reply()?.atom);
+        }
+        Ok(self.press_marker.get())
+    }
+
+    fn key_request(&self, n: u8, down: bool) -> Result<VoidCookie<'_, RustConnection>> {
         let kind = if down {
             KEY_PRESS_EVENT
         } else {
             KEY_RELEASE_EVENT
         };
-        // Releases do not advance a shortcut. Publish only presses, and
-        // resolve the atom lazily so pointer-only work pays no setup cost.
+        // Releases do not advance a shortcut. Publish only presses.
         if down {
-            if self.press_marker.get() == x11rb::NONE {
-                self.press_marker
-                    .set(self.conn.intern_atom(false, PRESS_MARKER)?.reply()?.atom);
-            }
+            let atom = self.press_atom()?;
             self.before_input()?;
-            self.conn.set_selection_owner(
-                self.root,
-                self.press_marker.get(),
-                x11rb::CURRENT_TIME,
-            )?;
+            self.conn
+                .set_selection_owner(self.root, atom, x11rb::CURRENT_TIME)?;
         }
         let request = self.conn.xtest_fake_input(kind, n, 0, self.root, 0, 0, 0)?;
         if down {
@@ -1345,11 +1373,16 @@ impl Native {
                 x11rb::CURRENT_TIME,
             )?;
         }
+        Ok(request)
+    }
+
+    fn key_transition(&self, n: u8, down: bool) -> Result<()> {
+        let request = self.key_request(n, down)?;
         let serial = request.sequence_number();
         request.check()?;
         // A successful down belongs to the caller only once this returns
         // Ok. Roll it back locally if processing the reply itself fails.
-        let result = self.drain(Some((serial, n, down)));
+        let result = self.drain(&[(serial, n, down)]);
         if down && result.is_err() {
             let _ = self.key(n, false);
         }
@@ -1359,38 +1392,86 @@ impl Native {
         let layout = self.layout()?;
         super::resolve_keys(names, |name| layout.resolve(name))
     }
-    fn stroke(&self, layout: &Layout, code: u8, shift: bool) -> Result<()> {
+    fn stroke(&self, layout: &Layout, code: u8, shift: bool, grab: TextGrab<'_>) -> Result<()> {
         let modifier = shift.then(|| layout.resolve("shift")).transpose()?;
         if let Some(k) = modifier {
             self.key(k, true)?;
         }
-        let sent = self.key(code, true).and_then(|()| self.key(code, false));
-        if let Some(k) = modifier {
-            self.key(k, false)?;
+        // A modifier must be confirmed before a dependent press. The
+        // printable key has no hold duration. Queue its release and any
+        // owned Shift release together, then let other clients run before
+        // waiting for acknowledgements. Check every queued transition even
+        // if an earlier one failed, preserving release errors separately.
+        let press = self.key_request(code, true);
+        let release = press
+            .is_ok()
+            .then(|| (code, false, self.key_request(code, false)));
+        let shift_up = modifier.map(|k| (k, false, self.key_request(k, false)));
+        drop(grab);
+        let requests = [Some((code, true, press)), release, shift_up];
+        let mut own = [(0, 0, false); 3];
+        let mut count = 0;
+        let mut result = Ok(());
+        for (key, down, request) in requests.into_iter().flatten() {
+            match request.and_then(|request| {
+                let serial = request.sequence_number();
+                request.check()?;
+                Ok(serial)
+            }) {
+                Ok(serial) => {
+                    own[count] = (serial, key, down);
+                    count += 1;
+                }
+                Err(error) => {
+                    if !down {
+                        ReleaseErrors::note(&self.releases.key, &error);
+                    }
+                    result = result.and(Err(error));
+                }
+            }
         }
-        sent
+        result.and(self.drain(&own[..count]))
     }
     pub(super) async fn type_text(
         &self,
         text: &str,
-        check: impl AsyncFn() -> Result<()>,
+        expected: State,
+        wait: impl AsyncFn(State, KeyboardTarget) -> Result<()>,
     ) -> Result<()> {
         let layout = self.layout()?;
         let target = self.keyboard_target()?;
         ensure!(target.1 == layout.group, "keyboard layout changed");
-        let check = async || -> Result<()> {
-            check().await?;
-            ensure!(
-                self.keyboard_target()? == target,
-                "keyboard focus or layout changed during text"
-            );
-            Ok(())
+        self.press_atom()?;
+        let step = async |key: Option<(u8, bool)>| -> Result<()> {
+            loop {
+                // Only an actual keystroke needs a stable dispatch target.
+                // A layout installation has its own live row validation.
+                let busy = {
+                    let request = key.map(|_| self.conn.grab_server()).transpose()?;
+                    let grab = request.as_ref().map(|_| TextGrab(&self.conn));
+                    let (state, current) = self.state_with(|| self.keyboard_target())?;
+                    if let Some(request) = request {
+                        request.check()?;
+                    }
+                    ensure!(
+                        current == target,
+                        "keyboard focus or layout changed during text"
+                    );
+                    if state.matches(&expected) {
+                        if let (Some((code, shift)), Some(grab)) = (key, grab) {
+                            self.stroke(&layout, code, shift, grab)?;
+                        }
+                        return Ok(());
+                    }
+                    state
+                };
+                wait(busy, target).await?;
+            }
         };
         let mut symbols = text_chars(text).map(keysym).peekable();
         while let Some(&sym) = symbols.peek() {
-            check().await?;
-            if let Some(&(code, shift)) = layout.keys.get(&sym) {
-                self.stroke(&layout, code, shift)?;
+            if let Some(&key) = layout.keys.get(&sym) {
+                step(Some(key)).await?;
                 symbols.next();
                 tokio::task::yield_now().await;
                 continue;
@@ -1409,23 +1490,26 @@ impl Native {
                     continue;
                 }
                 let Some(&code) = free.next() else { break };
-                check().await?;
+                step(None).await?;
                 temporary.install(code, sym, layout.columns)?;
             }
             ensure!(!temporary.rows.is_empty(), "no empty X11 keycode for text");
             sleep(Duration::from_millis(10)).await;
-            for _ in 0..64 {
+            // A repeated run can continue using its existing rows without
+            // another global remap. Beyond the initial lookahead, give the
+            // rows back at the first ordinary key or after 256 characters.
+            for i in 0..256 {
                 let Some(&sym) = symbols.peek() else { break };
-                let Some((code, shift)) = layout
-                    .keys
-                    .get(&sym)
-                    .copied()
-                    .or_else(|| temporary.code(sym).map(|k| (k, false)))
-                else {
+                let key = if let Some(code) = temporary.code(sym) {
+                    (code, false)
+                } else if i < 64
+                    && let Some(&key) = layout.keys.get(&sym)
+                {
+                    key
+                } else {
                     break;
                 };
-                check().await?;
-                self.stroke(&layout, code, shift)?;
+                step(Some(key)).await?;
                 symbols.next();
                 tokio::task::yield_now().await;
             }

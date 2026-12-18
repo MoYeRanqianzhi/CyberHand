@@ -22,6 +22,9 @@ use windows_sys::Win32::{
 };
 mod duplication;
 
+// A focus HWND can be reused. Include the owning thread and its layout.
+pub(super) type KeyboardTarget = (usize, u32, usize);
+
 pub(crate) struct Native {
     primary: Display,
     pub(super) interrupt: StopSource,
@@ -440,7 +443,7 @@ impl Native {
         );
         Ok(())
     }
-    pub(super) fn keyboard_target(&self) -> Result<(usize, u32, usize)> {
+    pub(super) fn keyboard_target(&self) -> Result<KeyboardTarget> {
         // Query the foreground input queue without attaching to it. Focus
         // may change between two fields in the same top-level application.
         let mut gui = GUITHREADINFO {
@@ -544,11 +547,15 @@ impl Native {
     pub(super) async fn type_text(
         &self,
         text: &str,
-        check: impl AsyncFn() -> Result<()>,
+        expected: State,
+        wait: impl AsyncFn(State, KeyboardTarget) -> Result<()>,
     ) -> Result<()> {
         let target = self.keyboard_target()?;
         for ch in text_chars(text) {
-            check().await?;
+            let state = self.state()?;
+            if !state.matches(&expected) {
+                wait(state, self.keyboard_target()?).await?;
+            }
             ensure!(
                 self.keyboard_target()? == target,
                 "keyboard focus or layout changed during text"

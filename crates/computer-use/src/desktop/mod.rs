@@ -10,12 +10,16 @@ pub use stop::StopToken;
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]
+use windows::KeyboardTarget;
+#[cfg(windows)]
 pub(crate) use windows::Native;
 #[cfg(windows)]
 pub use windows::{ScreenCapture, displays, pointer};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "linux")]
+use linux::KeyboardTarget;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
@@ -483,6 +487,10 @@ struct State {
 }
 
 impl State {
+    fn matches(&self, expected: &Self) -> bool {
+        self.buttons == expected.buttons && self.keys == expected.keys
+    }
+
     fn has_key(&self, key: u8) -> bool {
         self.keys[usize::from(key / 8)] & (1 << (key % 8)) != 0
     }
@@ -602,17 +610,21 @@ impl Desktop {
     // their pressed button. Poll only during actual contention. The stop
     // listener remains live while an action waits for a clean boundary.
     async fn ready(&self) -> Result<Point> {
-        let expected = self.expected.get();
-        let mut state = self.native.state()?;
-        if state.buttons == expected.buttons && state.keys == expected.keys {
+        let state = self.native.state()?;
+        if state.matches(&self.expected.get()) {
             return Ok(state.at);
         }
+        self.wait_for_input(state, self.native.keyboard_target()?)
+            .await
+    }
+
+    async fn wait_for_input(&self, mut state: State, focus: KeyboardTarget) -> Result<Point> {
+        let expected = self.expected.get();
         // A foreground switch or a monitor change during contention can
         // invalidate the original destination. Bound the wait so a stuck
         // key cannot keep our own button or modifiers down indefinitely.
-        let focus = self.native.keyboard_target()?;
         let limit = Instant::now() + Duration::from_secs(2);
-        while state.buttons != expected.buttons || state.keys != expected.keys {
+        while !state.matches(&expected) {
             ensure!(state.owns(&expected), "held input was released externally");
             ensure!(Instant::now() < limit, "desktop input is busy");
             sleep(Duration::from_millis(12)).await;
@@ -802,9 +814,13 @@ impl Desktop {
             a.validate_with(|at| self.native.contains(at))?;
         }
         if let Action::Text { text } = a {
+            // The backend can read the device state and text destination
+            // together. Only contention needs the shared async wait.
             return self
                 .native
-                .type_text(text, async || self.ready().await.map(|_| ()))
+                .type_text(text, self.expected.get(), async |state, target| {
+                    self.wait_for_input(state, target).await.map(|_| ())
+                })
                 .await;
         }
         // Resolve the complete chord before moving, so even an unavailable

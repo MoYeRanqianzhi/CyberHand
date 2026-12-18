@@ -38,6 +38,8 @@ class Keyboard:
         self.free = bind(x, "XFree", number, ptr)
         self.root = bind(x, "XDefaultRootWindow", xid, ptr)(self.display)
         self.pointer = bind(x, "XQueryPointer", number, ptr, xid, ptr, ptr, ptr, ptr, ptr, ptr, ptr)
+        self.get_focus = bind(x, "XGetInputFocus", number, ptr, ptr, ptr)
+        self.set_focus = bind(x, "XSetInputFocus", number, ptr, xid, number, xid)
         self.lock_group = bind(x, "XkbLockGroup", number, ptr, c.c_uint, c.c_uint)
         self.sync = bind(x, "XSync", number, ptr, number)
         self.close = bind(x, "XCloseDisplay", number, ptr)
@@ -78,6 +80,16 @@ class Keyboard:
     def group(self, index):
         assert self.lock_group(self.display, 0x100, index)
         self.sync(self.display, 0)
+
+    def focus(self):
+        window, mode = xid(), number()
+        assert self.get_focus(self.display, c.byref(window), c.byref(mode))
+        return window.value
+
+    def activate(self, window):
+        # RevertToParent and CurrentTime match the managed Tk windows.
+        assert self.set_focus(self.display, window, 2, 0)
+        assert self.focus() == window
 
 
 def exercise(binary, env):
@@ -215,10 +227,84 @@ def exercise(binary, env):
         original = keyboard.rows()
         for submit, sample in [(lambda *a: launch("--once", *a), "AbCd\r\nEfG"),
                                (send, "cyberHAND 42!\n" * 256),
-                               (send, "中文" * 24), (send, "Hi.测试中文.1"), (send, "café ÉéÄ")]:
+                               (send, "中文" * 135 + "x中文"), (send, "Hi.测试中文.1"),
+                               (send, "测试甲乙丙丁戊己庚辛壬癸"), (send, "café ÉéÄ")]:
             field.delete("1.0", "end")
             run(submit, "text", sample)
             assert field.get("1.0", "end-1c") == sample.replace("\r\n", "\n")
+            assert not keyboard.held() and keyboard.rows() == original
+
+        # Hold an unrelated key from a second X11 client. Use two managed
+        # windows so switching them changes the actual server focus.
+        other = keyboard.code(keyboard.display, 0xffc9)  # F12
+        assert other
+        alternate = tk.Toplevel(window)
+        destination = tk.Entry(alternate)
+        destination.pack()
+        alternate.update()
+        destination.focus_force()
+        window.update()
+        target = keyboard.focus()
+        field.focus_force()
+        window.update()
+        assert target > 1 and target != keyboard.focus()
+        sample = "abc" * 512
+        for switch in (False, True):
+            field.delete("1.0", "end")
+            pending = worker.submit(send, "text", sample)
+            wait_for_text(field, pending)
+            keyboard.user_key(other, True)
+            try:
+                time.sleep(.06)
+                window.update()
+                prefix = field.get("1.0", "end-1c")
+                assert sample.startswith(prefix) and not pending.done()
+                if switch:
+                    keyboard.activate(target)
+                    window.update()
+                time.sleep(.06)
+                window.update()
+                assert field.get("1.0", "end-1c") == prefix and keyboard.held() == {other}
+            finally:
+                keyboard.user_key(other, False)
+            pump(pending.done)
+            response = pending.result()
+            if switch:
+                assert response["status"] == "error" and "focus" in response["error"], response
+                assert field.get("1.0", "end-1c") == prefix and not destination.get()
+                field.focus_force()
+                window.update()
+            else:
+                assert response["status"] == "ok" and field.get("1.0", "end-1c") == sample
+            assert not keyboard.held()
+        # Switch from a separate X client, without pausing the sender.
+        # Switching inside Tk would retarget even events that were already
+        # queued for the old field before the server's FocusOut.
+        field.delete("1.0", "end")
+        pending = worker.submit(send, "text", "AbC" * 512)
+        wait_for_text(field, pending)
+        keyboard.activate(target)
+        window.update()
+        pump(pending.done)
+        response = pending.result()
+        assert response["status"] == "error" and "focus" in response["error"], response
+        assert window.focus_get() == destination
+        assert not destination.get() and not keyboard.held()
+        alternate.destroy()
+        field.focus_force()
+        window.update()
+
+        # A stop ends the bridge. Give a separate connection the lease
+        # and stop it between shifted strokes, including modifier cleanup.
+        field.delete("1.0", "end")
+        run(send, "--no-cursor", "wait", 0)
+        with connection(binary, env) as interruptible:
+            pending = worker.submit(interruptible, "text", "ABC" * 1024)
+            wait_for_text(field, pending)
+            stop_keys()
+            pump(pending.done)
+            response = pending.result()
+            assert response["status"] == "handoff" and response["reason"] == "user_stop", response
             assert not keyboard.held() and keyboard.rows() == original
 
         # A layout change must stop an ongoing request. The next request
