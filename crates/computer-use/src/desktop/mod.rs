@@ -590,18 +590,12 @@ impl Desktop {
     /// Read the selected display as an independently owned BGRA frame.
     pub fn pixels(&self) -> Result<Vec<u8>> {
         let display = self.capture_display();
-        #[cfg(windows)]
-        {
-            self.native.pixels(display)
-        }
+        let pixels = self.owned_frame(display)?;
+        // A logical RandR monitor can keep its name and geometry while
+        // changing physical outputs. Check the original binding too.
         #[cfg(target_os = "linux")]
-        {
-            let pixels = self.owned_frame(display)?;
-            // A logical RandR monitor can keep its name and geometry while
-            // changing physical outputs. Check the original binding too.
-            self.native.verify(display)?;
-            Ok(pixels)
-        }
+        self.native.verify(display)?;
+        Ok(pixels)
     }
 
     // Do not borrow a user's held modifiers, type into their chord or drag

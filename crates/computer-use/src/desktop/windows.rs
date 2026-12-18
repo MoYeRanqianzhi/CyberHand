@@ -320,6 +320,12 @@ impl ScreenCapture {
         self.frame_at(self.region.at)
     }
 
+    // A DIB and a mapped staging texture both belong to the capture
+    // thread. Deliver a snapshot that survives the next blit or unmap.
+    pub(super) fn owned_frame(&mut self) -> Result<Vec<u8>> {
+        Ok(self.frame()?.to_vec())
+    }
+
     // Keep the allocation fixed, but select the requested source rectangle
     // for both native paths. A pan must never carry over the previous pixels.
     pub(super) fn frame_at(&mut self, at: Point) -> Result<&[u8]> {
@@ -444,10 +450,6 @@ impl Native {
         ensure!(tid != 0, "keyboard target closed");
         Ok((target as usize, tid, unsafe { GetKeyboardLayout(tid) }
             as usize))
-    }
-    pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
-        let mut capture = ScreenCapture::for_display(display)?;
-        Ok(capture.frame()?.to_vec())
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
         let _physical = PhysicalPixels::enter()?;

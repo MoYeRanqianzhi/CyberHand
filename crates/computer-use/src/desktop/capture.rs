@@ -58,7 +58,6 @@ pub(super) enum Worker {
     },
     #[cfg(windows)]
     Isolated(SyncSender<((Display, Region), Request)>),
-    #[cfg(target_os = "linux")]
     Pixels {
         display: Display,
         send: SyncSender<mpsc::Sender<Result<Vec<u8>>>>,
@@ -94,25 +93,29 @@ impl Worker {
 }
 
 impl Desktop {
-    // An owned X11 frame can use the same private MIT-SHM mapping as a
-    // borrowed stream. Keep its socket and surface on a short-lived reader
-    // so a synchronous host needs no runtime or explicit cleanup.
-    #[cfg(target_os = "linux")]
+    // Keep native frame storage on a short-lived reader so a synchronous
+    // host can reuse a DIB or MIT-SHM surface without managing a thread,
+    // a runtime or the lifetime of the mapped pixels.
     pub(super) fn owned_frame(&self, display: &Display) -> Result<Vec<u8>> {
-        let (reply, result) = mpsc::channel();
+        let (mut reply, result) = mpsc::channel();
         if let Some(worker) = self.screenshots.take()
             && let Worker::Pixels {
                 display: bound,
                 send,
             } = &worker
             && bound == display
-            && send.try_send(reply.clone()).is_ok()
         {
-            self.screenshots.set(Some(worker));
-            // Only the reader may keep a sender while the host blocks.
-            // Its exit must disconnect the reply even on a thread panic.
-            drop(reply);
-            return result.recv().context("pixel reader stopped")?;
+            // The previous synchronous read has already returned. Wait
+            // for its reader to enter recv_timeout instead of losing the
+            // warm surface when the host wakes first. Send transfers the
+            // only reply handle, so a failed reader disconnects the host.
+            match send.send(reply) {
+                Ok(()) => {
+                    self.screenshots.set(Some(worker));
+                    return result.recv().context("pixel reader stopped")?;
+                }
+                Err(unsent) => reply = unsent.0,
+            }
         }
 
         // This synchronous entry point must never wait on an async task
@@ -136,6 +139,8 @@ impl Desktop {
                     }
                 };
                 let mut reply = reply;
+                #[cfg(windows)]
+                let mut reads = 0u8;
                 loop {
                     let frame = screen.owned_frame();
                     let failed = frame.is_err();
@@ -145,6 +150,16 @@ impl Desktop {
                     let Ok(next) = receive.recv_timeout(IDLE) else {
                         break;
                     };
+                    // Raw frames have no compressed length to signal motion.
+                    // Wait for a fourth read on the same output before
+                    // loading a driver. An abandoned burst never starts it.
+                    #[cfg(windows)]
+                    {
+                        reads = reads.saturating_add(1);
+                        if reads == 3 {
+                            screen.prepare_stream();
+                        }
+                    }
                     reply = next;
                 }
             });
@@ -340,11 +355,14 @@ mod tests {
     async fn screenshot_workers_release_and_revalidate() -> Result<()> {
         let desktop = Desktop::open()?;
         let display = desktop.capture_display();
-        #[cfg(target_os = "linux")]
         {
             let len = display.width as usize * display.height as usize * 4;
-            for _ in 0..4 {
-                assert_eq!(desktop.pixels()?.len(), len);
+            let first = desktop.pixels()?;
+            assert_eq!(first.len(), len);
+            for _ in 0..5 {
+                let next = desktop.pixels()?;
+                assert_eq!(next.len(), len);
+                assert_ne!(next.as_ptr(), first.as_ptr());
             }
             released().await?;
             // Neither slot can make progress until the synchronous call
