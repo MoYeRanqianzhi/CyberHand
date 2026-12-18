@@ -14,6 +14,6 @@
 - [ ] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。核对工具分页、取消和服务端失败。
 - [ ] [验证长会话中的子代理报告](plan/product-architecture.md#完成与上下文压缩)。核对自动压缩期间才送达的子任务结果与会话恢复。
 - [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索和外部服务的来源、失败及请求次数。
-- [ ] [验证视频时序理解和背景语音](plan/product-architecture.md#多模态输入)。检查模型能否识别视频中的先后顺序，并区分发话人和同时出现的背景声音。
+- [ ] [验证重叠人声](plan/product-architecture.md#多模态输入)。检查模型能否区分发话人和同时出现的背景声音。
 - [ ] [开发独立产品外壳](plan/product-architecture.md#产品外壳)。支持浮窗输入、粘贴图片、录音、语音转文字退避、可选语音唤醒和外壳专用的 TTS 等工具。
 - [ ] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。保持 CLI 单文件独立可用，确认嵌入方无需引入外壳依赖。
