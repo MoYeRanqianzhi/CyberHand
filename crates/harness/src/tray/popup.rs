@@ -14,7 +14,7 @@ use winit::{
     event::WindowEvent,
     event_loop::ActiveEventLoop,
     keyboard::{Key, NamedKey},
-    window::{CursorIcon, WindowId},
+    window::WindowId,
 };
 
 const WIDTH: f32 = 338.;
@@ -102,10 +102,9 @@ impl TrayMenu {
             ))?
         };
         let popup = Popup::present(window, canvas, frame)?;
-        popup.window.set_cursor(CursorIcon::Pointer);
         self.focused = false;
         Popup::focus(&popup.window)?;
-        self.panel.popup = Some(popup);
+        self.panel.present(popup);
         Ok(())
     }
 

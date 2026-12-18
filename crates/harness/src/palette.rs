@@ -32,6 +32,7 @@ pub struct Panel {
     pub popup: Option<Popup>,
     pub expires: Option<Instant>,
     pointed: Option<usize>,
+    last_pointer: Option<[i32; 2]>,
     pressed: Option<usize>,
     pub dirty: bool,
     pub settings: bool,
@@ -180,20 +181,41 @@ impl Panel {
         self.rows.get(self.selected)
     }
 
+    // Mapping a new popup can synthesize motion at a stationary cursor.
+    // Preserve the checked row or keyboard selection across page changes,
+    // but still accept a click without first requiring a physical move.
+    pub fn present(&mut self, popup: Popup) {
+        if !self.rows.is_empty() {
+            popup.window.set_cursor(CursorIcon::Pointer);
+            if let Ok(origin) = popup.window.inner_position()
+                && let Ok(([x, y], _)) = cyberhand_computer_use::desktop::pointer()
+            {
+                self.last_pointer = Some([x - origin.x, y - origin.y]);
+            }
+        }
+        self.popup = Some(popup);
+    }
+
+    fn point(&mut self, at: [i32; 2], scale: f32) {
+        self.pointed = self.hit(at[1] as f32 / scale);
+        if self.last_pointer.replace(at) != Some(at)
+            && let Some(i) = self.pointed
+            && self.selected != i
+        {
+            self.select(i, false);
+        }
+    }
+
     // Keyboard focus can stay on the editor while its non-activating
     // picker receives mouse events. The tray uses the same hit regions.
     pub fn pointer(&mut self, event: WindowEvent, scale: f32) -> bool {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                self.pointed = self.hit(position.y as f32 / scale);
-                if let Some(i) = self.pointed
-                    && self.selected != i
-                {
-                    self.select(i, false);
-                }
+                self.point([position.x as i32, position.y as i32], scale);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.pointed = None;
+                self.last_pointer = None;
                 self.pressed = None;
             }
             WindowEvent::MouseInput {
@@ -278,6 +300,7 @@ impl Panel {
     pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
         self.dirty = false;
         self.pointed = None;
+        self.last_pointer = None;
         self.pressed = None;
         let p = self;
         let end = (p.offset + PAGE).min(p.rows.len());
@@ -328,10 +351,7 @@ impl Preview {
             None,
             None,
         )?;
-        if !p.rows.is_empty() {
-            popup.window.set_cursor(CursorIcon::Pointer);
-        }
-        p.popup = Some(popup);
+        p.present(popup);
         Ok(())
     }
 }
@@ -357,6 +377,21 @@ mod tests {
         assert_eq!(p("stop").accept(), Some(Command::Stop));
         assert_eq!(p("unknown").accept(), None);
         assert_eq!(p("effort high").accept(), None);
+    }
+
+    #[test]
+    fn mapping_under_the_pointer_keeps_the_keyboard_choice_until_motion() {
+        let mut panel = Controls::default().settings();
+        let at = [95, (TOP + 1.5 * ROW) as i32];
+        panel.last_pointer = Some(at);
+        panel.point(at, 1.);
+        assert_eq!(panel.pointed, Some(1));
+        assert_eq!(panel.selected, 0);
+        panel.step(false);
+        panel.point(at, 1.);
+        assert_eq!(panel.accept(), Some(Command::Microphones));
+        panel.point([at[0] + 1, at[1]], 1.);
+        assert_eq!(panel.accept(), Some(Command::Capture));
     }
 
     #[test]
