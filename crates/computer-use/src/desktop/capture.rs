@@ -58,6 +58,11 @@ pub(super) enum Worker {
     },
     #[cfg(windows)]
     Isolated(SyncSender<((Display, Region), Request)>),
+    #[cfg(target_os = "linux")]
+    Pixels {
+        display: Display,
+        send: SyncSender<mpsc::Sender<Result<Vec<u8>>>>,
+    },
 }
 
 impl Worker {
@@ -83,12 +88,76 @@ impl Worker {
                 size,
                 send,
             } if bound == display && *size == region.size => submit_to(send, region.at, request),
-            Self::Local { .. } => Err(request),
+            _ => Err(request),
         }
     }
 }
 
 impl Desktop {
+    // An owned X11 frame can use the same private MIT-SHM mapping as a
+    // borrowed stream. Keep its socket and surface on a short-lived reader
+    // so a synchronous host needs no runtime or explicit cleanup.
+    #[cfg(target_os = "linux")]
+    pub(super) fn owned_frame(&self, display: &Display) -> Result<Vec<u8>> {
+        let (reply, result) = mpsc::channel();
+        if let Some(worker) = self.screenshots.take()
+            && let Worker::Pixels {
+                display: bound,
+                send,
+            } = &worker
+            && bound == display
+            && send.try_send(reply.clone()).is_ok()
+        {
+            self.screenshots.set(Some(worker));
+            // Only the reader may keep a sender while the host blocks.
+            // Its exit must disconnect the reply even on a thread panic.
+            drop(reply);
+            return result.recv().context("pixel reader stopped")?;
+        }
+
+        // This synchronous entry point must never wait on an async task
+        // holding a slot on the same thread. Under contention just take one
+        // frame directly and release the native resources on return.
+        let once = || ScreenCapture::for_display(display)?.owned_frame();
+        let Ok(permit) = SLOTS.try_acquire() else {
+            return once();
+        };
+        let output = display.clone();
+        let (send, receive) = mpsc::sync_channel(0);
+        let reader = thread::Builder::new()
+            .name("cyberhand-pixels".into())
+            .spawn(move || {
+                let _permit = permit;
+                let mut screen = match ScreenCapture::for_display(&output) {
+                    Ok(screen) => screen,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                };
+                let mut reply = reply;
+                loop {
+                    let frame = screen.owned_frame();
+                    let failed = frame.is_err();
+                    if reply.send(frame).is_err() || failed || SLOTS.available_permits() == 0 {
+                        break;
+                    }
+                    let Ok(next) = receive.recv_timeout(IDLE) else {
+                        break;
+                    };
+                    reply = next;
+                }
+            });
+        if reader.is_err() {
+            return once();
+        }
+        self.screenshots.set(Some(Worker::Pixels {
+            display: display.clone(),
+            send,
+        }));
+        result.recv().context("pixel reader stopped")?
+    }
+
     pub(crate) async fn capture_jpeg(&self, display: &Display, region: Region) -> Result<Encoding> {
         let (mut request, ready) = oneshot::channel();
         if let Some(worker) = self.screenshots.take() {
@@ -271,6 +340,18 @@ mod tests {
     async fn screenshot_workers_release_and_revalidate() -> Result<()> {
         let desktop = Desktop::open()?;
         let display = desktop.capture_display();
+        #[cfg(target_os = "linux")]
+        {
+            let len = display.width as usize * display.height as usize * 4;
+            for _ in 0..4 {
+                assert_eq!(desktop.pixels()?.len(), len);
+            }
+            released().await?;
+            // Neither slot can make progress until the synchronous call
+            // returns. It must still be able to read a fresh owned frame.
+            let _both = SLOTS.acquire_many(2).await?;
+            assert_eq!(desktop.pixels()?.len(), len);
+        }
         let capture = || desktop.capture_jpeg(display, display.bounds());
         let encoded = capture().await?.await??;
         assert!(encoded.starts_with(&[0xff, 0xd8]) && encoded.ends_with(&[0xff, 0xd9]));

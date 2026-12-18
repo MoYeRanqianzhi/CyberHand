@@ -280,11 +280,19 @@ fn measure_capture_stages() -> Result<()> {
     // Isolate the separately owned path. Its allocations should not evict
     // the borrowed stream's surface from cache between repeated reads.
     let mut owned = Vec::new();
-    for _ in 0..40 {
+    for i in 0..=40 {
         let start = Instant::now();
         let pixels = desktop.pixels()?;
-        owned.push(start.elapsed());
-        drop(pixels);
+        let elapsed = start.elapsed();
+        assert_eq!(
+            pixels.len(),
+            display.width as usize * display.height as usize * 4
+        );
+        if i == 0 {
+            println!("owned first_frame_ms={:.3}", elapsed.as_secs_f64() * 1000.);
+        } else {
+            owned.push(elapsed);
+        }
     }
     report("owned", owned);
     Ok(())

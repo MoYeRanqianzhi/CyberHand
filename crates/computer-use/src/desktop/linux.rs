@@ -657,6 +657,18 @@ impl ScreenCapture {
         self.frame_at(self.region.at)
     }
 
+    pub(super) fn owned_frame(&mut self) -> Result<Vec<u8>> {
+        if self.shared.is_some() {
+            return Ok(self.frame()?.to_vec());
+        }
+        self.frame()?;
+        // An owned frame must start at offset zero. Shift over the header
+        // in place instead of allocating another desktop-sized buffer.
+        let mut data = std::mem::take(&mut self.owned);
+        data.drain(..IMAGE_HEADER);
+        Ok(data)
+    }
+
     // A pan only changes the source coordinates of GetImage. The server
     // writes the same number of bytes into the existing shared segment.
     pub(super) fn frame_at(&mut self, origin: Point) -> Result<&[u8]> {
@@ -1159,16 +1171,6 @@ impl Native {
             keys: keys.reply()?.keys,
         })
     }
-    pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
-        let mut data =
-            request_image(&self.conn, self.root, display.origin, display.size())?.raw_reply()?;
-        image_packet(&data, display.size())?;
-        self.verify(display)?;
-        // An owned frame must start at offset zero. Shift over the header
-        // in place instead of allocating another desktop-sized buffer.
-        data.drain(..IMAGE_HEADER);
-        Ok(data)
-    }
     pub fn verify(&self, display: &Display) -> Result<()> {
         let monitor = self
             .monitors
@@ -1638,6 +1640,41 @@ mod tests {
         conn.randr_set_monitor(root, right.clone())?.check()?;
         let mut desktop = Desktop::open()?;
         assert_eq!(desktop.capture_display().origin, [900, 40]);
+        // Paint a known corner of the nonzero-origin primary on the
+        // disposable root. Each returned Vec must survive a later read
+        // through the same shared mapping or plain GetImage connection.
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, root, &CreateGCAux::new())?.check()?;
+        let paint = |color| -> Result<()> {
+            conn.change_gc(gc, &ChangeGCAux::new().foreground(color))?
+                .check()?;
+            let tile = Rectangle {
+                x: 900,
+                y: 40,
+                width: 8,
+                height: 8,
+            };
+            conn.poly_fill_rectangle(root, gc, &[tile])?.check()?;
+            Ok(())
+        };
+        paint(0x123456)?;
+        let first = desktop.pixels()?;
+        paint(0xaabbcc)?;
+        let second = desktop.pixels()?;
+        assert_eq!(first.len(), 700 * 600 * 4);
+        assert_eq!(&first[..3], &[0x56, 0x34, 0x12]);
+        assert_eq!(&second[..3], &[0xcc, 0xbb, 0xaa]);
+        conn.free_gc(gc)?.check()?;
+        // Change the binding while the pixel reader is warm, then restore
+        // it before exercising the independent JPEG worker. Two concurrent
+        // readers would cause the second to retire its surface immediately.
+        let mut moved = right.clone();
+        moved.y += 8;
+        conn.randr_delete_monitor(root, right.name)?.check()?;
+        conn.randr_set_monitor(root, moved)?.check()?;
+        assert!(desktop.pixels().is_err());
+        conn.randr_delete_monitor(root, right.name)?.check()?;
+        conn.randr_set_monitor(root, right.clone())?.check()?;
         let secondary = desktop.native.find_display("left")?.unwrap();
         desktop.native.verify(&secondary)?;
         for change_origin in [true, false] {

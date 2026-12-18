@@ -155,6 +155,8 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
 
+需要独立持有整屏数据时，`desktop::Desktop::pixels()` 同步返回所选显示器的 BGRA 字节。X11 下连续读取会短暂复用连接和共享内存，每次都返回独立的 `Vec<u8>`。采集线程与 JPEG 截图共用两个名额，空闲 500 毫秒后释放。名额用尽时直接在当前线程读取一次。只在下一帧到来前使用像素时，`ScreenCapture::frame()` 可以省去复制。
+
 在 Windows 上持续读取大图时，可在采集线程上调用一次 `screen.prepare_stream()`。区域至少有 200 万像素且覆盖所选屏幕的 75% 时，库会异步初始化 DXGI 和 D3D11。初始化期间仍可调用 `frame()`。直接借用紧密排列的映射，行尾带填充时只复制有效像素。若没有取得本次请求之后提交的新画面，或驱动不支持桌面复制，会改用 GDI 读取。此路径会在宿主中加载图形驱动，增加活动时的内存开销。只取少量截图时可以省略这一步。
 
 `ScreenCapture::for_region(&output, region)` 只分配并读取指定矩形的像素。此底层接口的 `region.at` 始终使用全桌面坐标。若已有屏内坐标，用 `output.desktop_point([x, y])?` 转换。每次读取都会核对原显示器的身份和布局。
