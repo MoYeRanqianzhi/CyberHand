@@ -9,6 +9,7 @@ mod palette;
 mod placement;
 mod render;
 mod settings;
+mod show;
 mod thumbnail;
 mod tooltip;
 mod tray;
@@ -59,6 +60,7 @@ struct Preview {
     tooltip: tooltip::Tooltip,
     occluded: bool,
     panel: Panel,
+    showcase: Option<show::Showcase>,
     refresh: bool,
     request: Option<Command>,
 }
@@ -136,6 +138,7 @@ impl Preview {
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
+            showcase: None,
             refresh: true,
             request: None,
         };
@@ -143,8 +146,16 @@ impl Preview {
         preview.window.set_ime_allowed(!preview.input.native());
         preview.draw()?;
         preview.window.set_visible(true);
-        preview.window.focus_window();
+        preview.focus();
         Ok(preview)
+    }
+
+    fn focus(&self) {
+        self.window.focus_window();
+        #[cfg(target_os = "linux")]
+        if let Err(error) = placement::activate_unmanaged(&self.window) {
+            eprintln!("Cannot focus the X11 editor: {error}");
+        }
     }
 
     fn ime_location(&self) {
@@ -181,6 +192,7 @@ impl Preview {
 
     fn resize(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
         self.panel.popup = None;
+        self.showcase = None;
         self.tooltip.aim(None);
         self.frame.scale = scale;
         self.line.resize(size.width, scale);
@@ -229,6 +241,9 @@ impl Preview {
         }
         let now = Instant::now();
         self.frame.seconds = (now - self.opened).as_secs_f32();
+        if let Some(card) = &mut self.showcase {
+            card.animate(now, self.frame.seconds);
+        }
         self.thumbnails
             .refresh(&mut self.frame.cards, &self.input.files, |slot, pixels| {
                 self.canvas.renderer.upload_photo(slot, pixels)
@@ -326,6 +341,13 @@ impl Preview {
     }
 
     fn popup_event(&mut self, id: WindowId, event: WindowEvent) -> Result<()> {
+        if self
+            .showcase
+            .as_ref()
+            .is_some_and(|card| card.window.id() == id)
+        {
+            return self.show_event(event);
+        }
         if !self
             .panel
             .popup
@@ -388,12 +410,15 @@ impl Preview {
                 }
                 if self.panel.active() {
                     self.show_panel(events)?;
-                } else if let Err(error) = self.show_details(events) {
+                } else if self.showcase.is_none()
+                    && let Err(error) = self.show_details(events)
+                {
                     eprintln!("Cannot open attachment details: {error}");
                     self.tooltip.aim(None);
                 }
             }
             WindowEvent::Moved(_) => {
+                self.showcase = None;
                 self.tooltip.aim(None);
                 self.panel.popup = None;
             }
@@ -455,6 +480,9 @@ impl Preview {
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if self.panel.settings => {}
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
+                if let Some(card) = &mut self.showcase {
+                    card.leave();
+                }
                 self.tooltip.aim(None);
                 self.dragging = false;
                 self.pressed = None;
@@ -496,6 +524,8 @@ impl Preview {
                             }
                             self.panel = Panel::default();
                             self.update();
+                        } else if self.showcase.take().is_some() {
+                            self.window.request_redraw();
                         } else if self.input.cancel_voice() {
                             self.update();
                         } else {
@@ -721,7 +751,7 @@ impl App {
 
     fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
         if let Some(v) = &self.preview {
-            v.window.focus_window();
+            v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
             let v = Preview::open(events, std::mem::take(&mut self.parked))?;
@@ -750,6 +780,7 @@ impl App {
         self.show(events)?;
         let v = self.preview.as_mut().unwrap();
         v.tooltip.aim(None);
+        v.showcase = None;
         v.window
             .set_ime_allowed(!panel.settings && !v.input.native());
         v.panel = panel;
@@ -848,6 +879,18 @@ impl App {
             }
             Hide | Quit | ConfirmExit => events.exit(),
             Cancel => {}
+            Showcase => {
+                self.show(events)?;
+                let v = self.preview.as_mut().unwrap();
+                v.tooltip.aim(None);
+                v.panel = Panel::default();
+                v.showcase = None;
+                v.showcase = Some(show::Showcase::open(
+                    events,
+                    v,
+                    self.controls.app.glass_cursor,
+                )?);
+            }
             Settings => self.panel(events, c.settings())?,
             Capture => self.panel(events, c.shortcuts(None))?,
             Candidate(key) => self.panel(events, c.shortcuts(Some(key)))?,
@@ -964,6 +1007,9 @@ impl App {
         let command = v.request.take();
         if std::mem::take(&mut v.refresh) {
             let query = v.input.command();
+            if query.is_some() || !v.input.empty() || v.input.native() || task != v.input.task {
+                v.showcase = None;
+            }
             if query != v.panel.source.as_deref() || query.is_none() {
                 v.panel = query
                     .map(|s| Panel::query(&self.controls, v.input.task, s))

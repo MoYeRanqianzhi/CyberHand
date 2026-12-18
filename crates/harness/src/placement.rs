@@ -296,6 +296,28 @@ pub fn x11_id(window: &winit::window::Window) -> anyhow::Result<u32> {
     })
 }
 
+/// A window manager owns activation on a managed desktop. With no
+/// manager, _NET_ACTIVE_WINDOW has no recipient and mapping alone leaves
+/// keyboard input on the root. Only focus a mapped editor on its own root.
+#[cfg(target_os = "linux")]
+pub fn activate_unmanaged(window: &winit::window::Window) -> anyhow::Result<()> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{ConnectionExt, EventMask, InputFocus, MapState},
+    };
+    let id = x11_id(window)?;
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let events = conn.get_window_attributes(root)?.reply()?.all_event_masks;
+    if !events.contains(EventMask::SUBSTRUCTURE_REDIRECT)
+        && conn.get_window_attributes(id)?.reply()?.map_state == MapState::VIEWABLE
+    {
+        conn.set_input_focus(InputFocus::POINTER_ROOT, id, x11rb::CURRENT_TIME)?
+            .check()?;
+    }
+    Ok(())
+}
+
 /// Set the initial EWMH state before mapping. Some taskbars list even
 /// utility windows unless they explicitly opt out. Preserve any existing
 /// state atoms, including the window manager's stacking preference.

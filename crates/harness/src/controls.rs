@@ -66,6 +66,7 @@ pub enum Command {
     Hide,
     Help,
     Settings,
+    Showcase,
     Capture,
     Candidate(crate::wake::Chord),
     Apply(Setting, bool),
@@ -341,6 +342,11 @@ impl Controls {
                 "settings",
                 self.tr("外观和唤醒键", "Appearance and shortcut"),
                 Settings,
+            ),
+            (
+                "show",
+                self.tr("预览展示浮窗", "Preview a result"),
+                Showcase,
             ),
             ("status", self.tr("查看当前状态", "Show status"), Status),
             (
