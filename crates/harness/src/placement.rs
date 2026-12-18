@@ -1,6 +1,6 @@
 //! Position the visible glass in the monitor's working area. The transparent
 //! margins around the lens are space for the shadow, not part of the gap.
-use crate::input::Kind;
+use crate::input::{Kind, VoiceUi};
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event_loop::ActiveEventLoop,
@@ -14,6 +14,7 @@ pub const GLASS_HEIGHT: f32 = 64.;
 pub const CORNER: f32 = GLASS_HEIGHT * 0.5;
 pub const SHADOW: f32 = 32.;
 pub const WIDTH: f32 = GLASS_WIDTH + 2. * SHADOW;
+pub const VOICE_WIDTH: f32 = 352. + 2. * SHADOW;
 pub const HEIGHT: f32 = GLASS_HEIGHT + 2. * SHADOW;
 pub const LIFT: f32 = 4.;
 pub const CONTROL_INSET: f32 = SHADOW + 33.;
@@ -84,6 +85,7 @@ pub enum Target {
     Handle,
     Button,
     Speech,
+    BeginSegment,
     Card(u64),
     Remove(u64),
     Text,
@@ -95,7 +97,7 @@ pub fn hit(
     scale: f32,
     cards: &[Card],
     hovered: Option<u64>,
-    speech: bool,
+    voice: VoiceUi,
 ) -> Target {
     let x = mouse[0] / scale;
     let y = (mouse[1] - center_y(size.height, scale)) / scale;
@@ -114,10 +116,17 @@ pub fn hit(
     }
     if (x - CONTROL_INSET).hypot(y) <= 27. {
         Target::Handle
-    } else if speech && (x - button + SPEECH_OFFSET).hypot(y) <= 18. {
+    } else if voice != VoiceUi::None && (x - button + SPEECH_OFFSET).hypot(y) <= 18. {
         Target::Speech
     } else if (x - button).hypot(y) <= 22. {
         Target::Button
+    } else if voice == VoiceUi::Ready
+        && (TEXT_INSET..button - SPEECH_OFFSET - 18.).contains(&x)
+        && y.abs() <= 20.
+    {
+        // The whole quiet strip is tappable. Cards, controls and the
+        // window's transparent margins can never start an utterance.
+        Target::BeginSegment
     } else {
         Target::Text
     }
@@ -177,7 +186,28 @@ impl Placement {
         Self::within(usable(monitor), dpi as f32)
     }
 
-    fn within([left, top, right, bottom]: [i32; 4], dpi: f32) -> Self {
+    // Size the window itself, including its input region. Keep the
+    // dragged center and bottom edge when switching modes, and pull a
+    // wide editor back on screen if the narrow strip was near an edge.
+    pub fn for_mode(mut self, native: bool) -> Self {
+        if native {
+            self.size.width = self
+                .size
+                .width
+                .min((VOICE_WIDTH * self.scale).round() as u32);
+        }
+        self
+    }
+
+    pub fn recenter(&mut self, origin: PhysicalPosition<i32>, width: u32, bounds: [i32; 4]) {
+        let x = origin.x + (width / 2) as i32 - (self.size.width / 2) as i32;
+        self.position = PhysicalPosition::new(
+            x.clamp(bounds[0], bounds[2] - self.size.width as i32),
+            origin.y,
+        );
+    }
+
+    pub fn within([left, top, right, bottom]: [i32; 4], dpi: f32) -> Self {
         let scale = dpi
             .min((right - left) as f32 / 360.)
             .min((bottom - top) as f32 / HEIGHT);
@@ -299,18 +329,58 @@ mod tests {
     }
 
     #[test]
+    fn native_strip_stays_centered_and_only_the_idle_middle_accepts_a_tap() {
+        let bounds = [-1920, 0, 0, 1080];
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let mut full = Placement::within(bounds, dpi);
+            let mut strip = Placement::within(bounds, dpi).for_mode(true);
+            strip.recenter(full.position, full.size.width, bounds);
+            assert_eq!(strip.position.x + strip.size.width as i32 / 2, -960);
+            assert_eq!(strip.size.width, (416. * dpi) as u32);
+            assert_eq!(strip.position.y, full.position.y);
+            let card = [Card::new(0, 0, 7, Kind::Photo, false)];
+            let tap = |x: f32, y: f32, voice| {
+                hit([x * dpi, y * dpi], strip.size, dpi, &card, None, voice)
+            };
+            assert_eq!(tap(208., 60., VoiceUi::Ready), Target::BeginSegment);
+            assert_eq!(tap(208., 60., VoiceUi::Speaking), Target::Text);
+            assert_eq!(tap(208., 18., VoiceUi::Ready), Target::Text);
+            assert_eq!(tap(114., 78., VoiceUi::Ready), Target::Card(7));
+            assert_eq!(tap(311., 60., VoiceUi::Ready), Target::Speech);
+            assert_eq!(tap(351., 60., VoiceUi::Ready), Target::Button);
+            full.recenter(PhysicalPosition::new(-1920, 120), strip.size.width, bounds);
+            assert_eq!(full.position, PhysicalPosition::new(-1920, 120));
+        }
+    }
+
+    #[test]
     fn smaller_artwork_retains_full_hit_areas() {
         for scale in [1., 1.25, 1.5, 2.] {
             let size = PhysicalSize::new((624. * scale) as u32, (128. * scale) as u32);
-            let target =
-                |x: f32, y: f32| hit([x * scale, y * scale], size, scale, &[], None, false);
+            let target = |x: f32, y: f32| {
+                hit(
+                    [x * scale, y * scale],
+                    size,
+                    scale,
+                    &[],
+                    None,
+                    VoiceUi::None,
+                )
+            };
             assert_eq!(target(65., 33.), Target::Handle);
             assert_eq!(target(93., 60.), Target::Text);
             assert_eq!(target(537., 60.), Target::Button);
             assert_eq!(target(559., 82.), Target::Button);
             assert_eq!(target(536., 60.), Target::Text);
             assert_eq!(
-                hit([519. * scale, 60. * scale], size, scale, &[], None, true),
+                hit(
+                    [519. * scale, 60. * scale],
+                    size,
+                    scale,
+                    &[],
+                    None,
+                    VoiceUi::Wave
+                ),
                 Target::Speech
             );
             assert_eq!(target(519., 60.), Target::Text);
@@ -319,8 +389,16 @@ mod tests {
                 Card::new(0, 0, 7, Kind::Photo, false),
                 Card::new(1, 1, 8, Kind::Video, false),
             ];
-            let on_stack =
-                |x: f32, y: f32, h| hit([x * scale, y * scale], size, scale, &cards, h, false);
+            let on_stack = |x: f32, y: f32, h| {
+                hit(
+                    [x * scale, y * scale],
+                    size,
+                    scale,
+                    &cards,
+                    h,
+                    VoiceUi::None,
+                )
+            };
             assert_eq!(on_stack(114., 92., None), Target::Card(7));
             assert_eq!(on_stack(150., 108., None), Target::Card(8));
             assert_eq!(on_stack(129., 74.5, Some(7)), Target::Remove(7));

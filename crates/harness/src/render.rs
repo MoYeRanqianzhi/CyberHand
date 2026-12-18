@@ -2,7 +2,7 @@
 //! updated only when the line changes, independently of the animated glass.
 use crate::{
     glass::Backdrop,
-    input::{Action, Line, MAX_FILES, VoiceIcon},
+    input::{Action, Line, MAX_FILES, VoiceUi},
     placement::{
         BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, MAX_CARDS,
         SHADOW, SPEECH_OFFSET, center_y, text_origin,
@@ -288,7 +288,9 @@ pub struct Frame {
     pub blink: f32,
     pub hover: f32,
     pub filled: bool,
-    pub voice: VoiceIcon,
+    pub voice: VoiceUi,
+    pub voice_seconds: Option<u64>,
+    pub wave: [f32; 2],
     pub text_width: f32,
     pub rise: f32,
     pub chips: Vec<Chip>,
@@ -299,6 +301,7 @@ pub struct Frame {
     pub composition: [f32; 2],
     pub action: Action,
     pub live: bool,
+    pub backdrop_fraction: f32,
     pub info: [f32; 2],
 }
 
@@ -676,11 +679,15 @@ impl Renderer {
             f.ripple,
             CARD_SIDE,
             f.info[0],
-            f.info[1],
+            if f.info[0] > 0. {
+                f.info[1]
+            } else {
+                f.backdrop_fraction
+            },
             f.text_width,
             SPEECH_OFFSET,
-            0.,
-            0.,
+            f.wave[0],
+            f.wave[1],
         ];
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));

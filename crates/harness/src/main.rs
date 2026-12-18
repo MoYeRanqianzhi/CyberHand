@@ -15,7 +15,7 @@ mod tray;
 use anyhow::{Context, Result};
 use controls::{Command, Controls, Item};
 use glass::Backdrop;
-use input::{Action, Input, Line, Task, VoiceIcon};
+use input::{Action, Input, Line, Task};
 use palette::Panel;
 use placement::{Placement, Target, text_origin};
 use render::{Canvas, Frame};
@@ -37,6 +37,7 @@ struct Preview {
     window: Arc<Window>,
     canvas: Canvas,
     input: Input,
+    compact: bool,
     line: Line,
     frame: Frame,
     opened: Instant,
@@ -113,6 +114,7 @@ impl Preview {
             window,
             canvas,
             input,
+            compact: false,
             line,
             frame,
             opened: now,
@@ -133,7 +135,7 @@ impl Preview {
             request: None,
         };
         preview.ime_location();
-        preview.window.set_ime_allowed(true);
+        preview.window.set_ime_allowed(!preview.input.native());
         preview.draw()?;
         preview.window.set_visible(true);
         preview.window.focus_window();
@@ -161,21 +163,64 @@ impl Preview {
         self.tooltip.aim(None);
         self.frame.hovered = None;
         self.changed = Instant::now();
-        // Reconfiguring the IME in the middle of a composition can
-        // commit it. Only the native voice strip suspends text entry.
-        if (self.frame.voice == VoiceIcon::Keyboard) != self.input.native() {
-            self.window.set_ime_allowed(!self.input.native());
+        // The next paint resizes the surface and shapes its new line
+        // together. Never upload the wide draft to the compact surface.
+        if self.input.native() == self.compact {
+            self.line.layout(&self.input, &mut self.frame);
+            self.thumbnails.sync(&mut self.frame.cards);
+            self.canvas.renderer.update_text(&self.line);
+            self.ime_location();
         }
+        self.window.request_redraw();
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
+        self.panel.popup = None;
+        self.tooltip.aim(None);
+        self.frame.scale = scale;
+        self.line.resize(size.width, scale);
         self.line.layout(&self.input, &mut self.frame);
         self.thumbnails.sync(&mut self.frame.cards);
-        self.canvas.renderer.update_text(&self.line);
+        self.canvas.resize(size, &self.line, &self.frame)?;
+        self.pressed = None;
+        self.hover = false;
         self.ime_location();
-        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn fit_mode(&mut self) -> Result<()> {
+        self.compact = self.input.native();
+        self.window.set_ime_allowed(!self.compact);
+        let monitor = self
+            .window
+            .current_monitor()
+            .context("no display for input")?;
+        let bounds = placement::usable(&monitor);
+        let full = Placement::within(bounds, self.frame.scale);
+        let width = full.size.width;
+        let mut layout = full.for_mode(self.compact);
+        layout.recenter(
+            self.window.outer_position()?,
+            self.window.inner_size().width,
+            bounds,
+        );
+        let _ = self.window.request_inner_size(layout.size);
+        self.window.set_outer_position(layout.position);
+        self.frame.backdrop_fraction = layout.size.width as f32 / width as f32;
+        self.resize(layout.size, layout.scale)
     }
 
     fn draw(&mut self) -> Result<()> {
         if self.files_changed {
             self.update();
+        }
+        if self.input.native() != self.compact {
+            self.fit_mode()?;
+        } else if self.input.voice_seconds() != self.frame.voice_seconds {
+            // The timer is the only changing glyph. Keep thumbnail slots,
+            // focus and hover delays stable across a second boundary.
+            self.line.voice_label(&self.input, &mut self.frame);
+            self.canvas.renderer.update_text(&self.line);
         }
         let now = Instant::now();
         self.frame.seconds = (now - self.opened).as_secs_f32();
@@ -227,7 +272,7 @@ impl Preview {
             self.frame.scale,
             &self.frame.cards,
             self.frame.hovered,
-            self.input.voice_icon() != VoiceIcon::None,
+            self.input.voice_ui(),
         )
     }
 
@@ -311,18 +356,14 @@ impl Preview {
                     // Always derive the new size from logical coordinates.
                     // Native drag loops can deliver a size that was already
                     // rescaled once. Applying the DPI ratio again drifts.
-                    let placement = Placement::on(&monitor, scale_factor);
+                    let full = Placement::on(&monitor, scale_factor);
+                    let width = full.size.width;
+                    let placement = full.for_mode(self.compact);
                     let size = placement.size;
                     inner_size_writer.request_inner_size(size)?;
                     if self.frame.scale != placement.scale || self.window.inner_size() != size {
-                        self.panel.popup = None;
-                        self.frame.scale = placement.scale;
-                        self.line.resize(size.width, placement.scale);
-                        self.line.layout(&self.input, &mut self.frame);
-                        self.thumbnails.sync(&mut self.frame.cards);
-                        self.canvas.resize(size, &self.line, &self.frame)?;
-                        self.pressed = None;
-                        self.hover = false;
+                        self.frame.backdrop_fraction = size.width as f32 / width as f32;
+                        self.resize(size, placement.scale)?;
                         self.window.request_redraw();
                     }
                 }
@@ -511,11 +552,20 @@ impl Preview {
                     self.line.layout(&self.input, &mut self.frame);
                     self.thumbnails.sync(&mut self.frame.cards);
                 }
-                self.tooltip
-                    .aim(card.filter(|_| target == Target::Text && !self.input.hovering_files));
+                self.tooltip.aim(card.filter(|_| {
+                    !self.input.hovering_files
+                        && (target == Target::Text
+                            || (self.input.native() && matches!(target, Target::Card(_))))
+                }));
                 self.window.set_cursor(
                     if hover
-                        || matches!(target, Target::Remove(_) | Target::Card(_) | Target::Speech)
+                        || matches!(
+                            target,
+                            Target::Remove(_)
+                                | Target::Card(_)
+                                | Target::Speech
+                                | Target::BeginSegment
+                        )
                     {
                         CursorIcon::Pointer
                     } else if target == Target::Handle && !self.dragging {
@@ -547,7 +597,8 @@ impl Preview {
                         self.window.drag_window()?;
                         return Ok(());
                     }
-                    if self.input.overflow && target == Target::Text {
+                    if self.input.overflow && matches!(target, Target::Text | Target::BeginSegment)
+                    {
                         self.input.overflow = false;
                         self.update();
                         return Ok(());
@@ -579,6 +630,12 @@ impl Preview {
                                 if self.input.toggle_voice() {
                                     self.update();
                                 }
+                            }
+                            Target::BeginSegment
+                                if (!self.panel.active() || self.panel.expires.is_some())
+                                    && self.input.begin_segment() =>
+                            {
+                                self.update();
                             }
                             Target::Button => self.activate(false),
                             _ => {}
@@ -699,7 +756,10 @@ impl App {
                     .as_mut()
                     .map_or(&mut self.parked, |v| &mut v.input);
                 match (cmd, input.task) {
-                    (Stop, Task::Running) => input.task = Task::Stopped,
+                    (Stop, Task::Running) => {
+                        input.cancel_voice();
+                        input.task = Task::Stopped;
+                    }
                     (Resume, Task::Stopped) => input.task = Task::Running,
                     _ => return Ok(()),
                 }
