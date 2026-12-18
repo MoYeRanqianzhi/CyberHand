@@ -2,6 +2,7 @@
 
 The board paints only the events delivered to its window. Both the event
 stream and a fresh screenshot must agree with the requested trajectory.
+Use --stroke-samples N to time repeated, event-checked strokes separately.
 """
 import _tkinter
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -533,7 +535,45 @@ def exercise(binary, env):
             assert all(a != b for a, b in zip(times, times[1:])), times
         elapsed = (events[-1][2] - events[0][2]) % 2**32
         assert duration - 10 <= elapsed <= duration + 500, (duration, elapsed)
-        print(mode, len(points), "vertices", len(events)-2, "moves", elapsed, "ms", flush=True)
+        if mode != "benchmark":
+            print(mode, len(points), "vertices", len(events)-2, "moves", elapsed, "ms", flush=True)
+        return elapsed
+
+    corners = [(130 + i * 13, 325 + i % 2 * 24) for i in range(61)]
+
+    def measure_strokes(samples):
+        from benchmark import log, resources
+
+        # Compare the same connected task with a live cursor. The elapsed
+        # time is the application's down-to-up interval, independent of
+        # startup and IPC. Charge all requests to the CPU totals, including
+        # the first cursor paint. Xvfb also does work for Tk and its canvas.
+        assert samples > 0
+        with service(binary, env) as daemon, connection(binary, env) as send:
+            first = send("--no-cursor", "wait", "0")
+            assert first["status"] == "ok", first
+            sid = first["session"]
+
+            def submit(*args):
+                response = send("--session", sid, *args)
+                assert response["status"] == "ok" and response["session"] == sid and response["cursor"], response
+                return response
+
+            times = []
+            before = resources(daemon)
+            server = resources(pid)
+            for _ in range(samples):
+                states.clear()
+                times.append(draw(submit, corners, 480, "benchmark"))
+                assert len(events) == len(corners) + 1, events
+                assert not keyboard.buttons() and not keyboard.held()
+                canvas.delete("all")
+                window.update()
+            after = resources(daemon)
+            log(samples=samples, segments=len(corners) - 1, median_ms=statistics.median(times),
+                p95_ms=sorted(times)[math.ceil(.95 * samples) - 1],
+                service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                xvfb_cpu_ms=round(resources(pid)["cpu_ms"] - server["cpu_ms"], 3), service=after)
 
     def stop_keys():
         esc = keyboard.code(keyboard.display, 0xff1b)
@@ -585,6 +625,11 @@ def exercise(binary, env):
               for t in (math.pi*i/120 for i in range(121))]
     with ThreadPoolExecutor(max_workers=1) as worker:
         ink = colors[0]
+        if "--stroke-samples" in sys.argv[2:]:
+            measure_strokes(int(sys.argv[sys.argv.index("--stroke-samples") + 1]))
+            keyboard.close(keyboard.display)
+            window.destroy()
+            return
         draw(launch, star, 720, "once")
         run(launch, "press", "shift", "--duration-ms", 70)
         assert not keyboard.held()
@@ -610,7 +655,6 @@ def exercise(binary, env):
             if "--output" in sys.argv:
                 with Path(sys.argv[sys.argv.index("--output")+1]).open("xb") as f:
                     f.write(raw)
-            corners = [(130 + i * 13, 325 + i % 2 * 24) for i in range(61)]
             draw(send, corners, 480, "connect", pause=True)
             events.clear()
             previous = window.winfo_pointerxy()
