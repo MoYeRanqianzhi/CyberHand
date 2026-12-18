@@ -1,6 +1,7 @@
 //! A stdio MCP server is started only when its catalog is requested. Keep
 //! one initialized connection per server and discard it on timeout or error.
-//! The server never supplies a local tool name or starts another process.
+//! Remote names remain scoped to the configured server. The executable
+//! runs with the user's permissions, independently of the shell tool.
 use super::{Output, files::string};
 use anyhow::{Context, Result, ensure};
 use cyberhand_config::McpServer;

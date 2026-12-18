@@ -177,6 +177,21 @@ async fn reject_before_session_or_inference() -> Result<()> {
     assert_eq!(result["modality"], "audio");
     assert_eq!(result["supported"], json!(["text", "image"]));
     let audio = json!({"type":"audio","mime":"audio/wav","data":"BAUG"});
+    // A modality error must remain actionable even without credentials.
+    // An invalid auth file makes any premature lookup observable.
+    peer.write("auth.json", json!({"local":{"api_key":""}}))?;
+    let result = end(
+        peer.start(
+            &["--model", "local/limited", "--json"],
+            Some(json!({"voice":true,"content":[audio]})),
+        )
+        .await?,
+        false,
+    )
+    .await?;
+    assert_eq!(result["error"], "unsupported_modality");
+    assert_eq!(result["index"], 0);
+    peer.write("auth.json", json!({}))?;
     for input in [
         json!({"content":[audio]}),
         json!({"voice":true,"content":[audio,{"type":"text","text":"oops"}]}),
@@ -247,6 +262,51 @@ async fn audio_is_an_attachment_unless_explicitly_spoken() -> Result<()> {
         assert!(!log.contains("AQID") && !log.contains("BAUG") && !log.contains("song clip.wav"));
         assert!(log.contains(&format!("\"voice\":{voice}")));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_scope_ends_at_handoff_even_when_the_conversation_continues() -> Result<()> {
+    let peer = Peer::new().await?;
+    let voice = json!({"voice":true,"content":[{"type":"audio","mime":"audio/wav","data":"AQID"}]});
+    let proc = peer.start(&["--json"], Some(voice)).await?;
+    let first = peer.request().await?;
+    let instructions = first.body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(instructions.contains("spoken instruction") && instructions.contains("clarification"));
+    first.calls(&[("read", json!({"path":"."}))]).await?;
+    let more = peer.request().await?;
+    assert_eq!(more.body["messages"][0]["content"], instructions);
+    assert_eq!(more.body.to_string().matches("AQID").count(), 1);
+    more.calls(&[("handoff", json!({"completed":false,"text":"Which file?"}))])
+        .await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["status"], "handoff");
+    assert_eq!(result["completed"], false);
+
+    // The next user message can contain another recording. The explicit
+    // instruction flag cannot be inferred from the session or the file.
+    let attachment = json!({"content":[
+        {"type":"text","text":"Analyze the music"},
+        {"type":"audio","mime":"audio/wav","data":"BAUG"}
+    ]});
+    let proc = peer
+        .start(&["--continue", "--json"], Some(attachment))
+        .await?;
+    let next = peer.request().await?;
+    let instructions = next.body["messages"][0]["content"].as_str().unwrap();
+    assert!(instructions.contains("evidence only") && !instructions.contains("spoken instruction"));
+    let payload = next.body.to_string();
+    assert!(
+        payload.contains("Which file?") && payload.contains("BAUG") && !payload.contains("AQID")
+    );
+    next.handoff("Music report").await?;
+    let resumed = end(proc, true).await?;
+    assert_eq!(resumed["session"], result["session"]);
+    let history = peer.history(&resumed)?;
+    assert!(!history.contains("AQID") && !history.contains("BAUG"));
     Ok(())
 }
 
