@@ -25,6 +25,27 @@ const IDLE: Duration = Duration::from_millis(500);
 type Encoding = oneshot::Receiver<Result<Vec<u8>>>;
 type Request = oneshot::Sender<Result<Encoding>>;
 
+// Desktop duplication needs fresh presentations to beat a direct GDI read.
+// Two successive changes in JPEG length are a cheap hint of sustained motion.
+// A single caret blink shouldn't load a graphics driver into a long-lived
+// host. Equal lengths only defer acceleration, never a read or an encode.
+#[cfg(windows)]
+#[derive(Default)]
+struct Activity {
+    last_len: Option<usize>,
+    changed: bool,
+}
+
+#[cfg(windows)]
+impl Activity {
+    fn moving(&mut self, len: usize) -> bool {
+        let changed = self.last_len.replace(len).is_some_and(|last| last != len);
+        let moving = self.changed && changed;
+        self.changed = changed;
+        moving
+    }
+}
+
 pub(super) struct Worker {
     display: Display,
     size: Point,
@@ -80,6 +101,8 @@ impl Desktop {
                     }
                 };
                 let mut at = region.at;
+                #[cfg(windows)]
+                let mut activity = Activity::default();
                 loop {
                     if request.is_closed() {
                         break;
@@ -110,6 +133,12 @@ impl Desktop {
                     let Ok((crop, next)) = receive.recv_timeout(IDLE) else {
                         break;
                     };
+                    // Wait for another live request before starting the device.
+                    // The encoder still owns the last successful JPEG here.
+                    #[cfg(windows)]
+                    if !next.is_closed() && activity.moving(encoder.output.len()) {
+                        screen.prepare_stream();
+                    }
                     at = crop.at;
                     request = next;
                 }
@@ -129,6 +158,19 @@ impl Desktop {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[cfg(windows)]
+    #[test]
+    fn duplication_waits_for_sustained_changes() {
+        let mut activity = Activity::default();
+        for len in [100, 100, 105, 105, 105, 100] {
+            assert!(!activity.moving(len));
+        }
+        assert!(activity.moving(110));
+        assert!(!activity.moving(110));
+        assert!(!activity.moving(120));
+        assert!(activity.moving(110));
+    }
 
     // Run with cargo test --release -p cyberhand-computer-use --lib
     // measure_jpeg_reuse -- --ignored --nocapture --test-threads=1
@@ -204,6 +246,11 @@ mod tests {
         let capture = || desktop.capture_jpeg(display, display.bounds());
         let encoded = capture().await?.await??;
         assert!(encoded.starts_with(&[0xff, 0xd8]) && encoded.ends_with(&[0xff, 0xd9]));
+        // A burst may launch device initialization. Even if that overlaps
+        // the last read, the idle worker must give up its slot.
+        for _ in 0..3 {
+            capture().await?.await??;
+        }
         released().await?;
 
         // A reused surface must check the full rectangle, even when its

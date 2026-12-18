@@ -2,7 +2,7 @@
 //! bitmap and DC is gone. Scope large daemon reads to a short-lived copy of
 //! the CLI. The parent retains the input lease, cursor and session. Only a
 //! checked display, a crop and binary image bytes cross the anonymous pipes.
-use super::{Display, IDLE, JpegEncoder, Region, Request, SLOTS, ScreenCapture, bgra};
+use super::{Activity, Display, IDLE, JpegEncoder, Region, Request, SLOTS, ScreenCapture, bgra};
 use crate::ipc::MAX_JPEG;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -124,7 +124,7 @@ pub fn capture_helper() -> Result<()> {
         "expected capture pipes"
     );
     let mut line = Vec::new();
-    let mut current: Option<(Display, ScreenCapture)> = None;
+    let mut current: Option<(Display, ScreenCapture, Activity)> = None;
     let mut encoder = JpegEncoder::new()?;
     loop {
         line.clear();
@@ -141,14 +141,16 @@ pub fn capture_helper() -> Result<()> {
         // Moving a crop can reuse the staging texture and DIB. The native
         // read checks the new origin against the original output every time.
         let screen = match &mut current {
-            Some((d, screen)) if *d == display && screen.size() == region.size => {
-                // Only a second read proves this is a burst. An isolated
-                // screenshot should never pay the driver initialization cost.
-                screen.prepare_stream();
+            Some((d, screen, activity)) if *d == display && screen.size() == region.size => {
+                // Only compare encodes from the same surface. A size change
+                // affects the JPEG length even on a completely static screen.
+                if activity.moving(encoder.output.len()) {
+                    screen.prepare_stream();
+                }
                 screen
             }
             slot => match ScreenCapture::for_region(&display, region) {
-                Ok(screen) => &mut slot.insert((display, screen)).1,
+                Ok(screen) => &mut slot.insert((display, screen, Activity::default())).1,
                 Err(e) => return report(&mut output, e),
             },
         };
