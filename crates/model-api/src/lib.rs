@@ -1,11 +1,13 @@
 //! A single streaming interface for turn-based model APIs. The network layer
 //! knows nothing about desktop state, SQLite or which tools an agent can run.
 //! A tool is exposed only after a successful protocol-specific terminal event.
+mod content;
 mod decode;
 mod request;
 mod stream;
 
 use anyhow::{Context, Result, ensure};
+pub use content::{Part, UnsupportedModality};
 use cyberhand_config::{Api, Model, Route};
 pub use decode::MAX_CALLS;
 pub use request::image_url;
@@ -69,6 +71,8 @@ pub struct ToolCall {
 #[derive(Default)]
 pub struct ToolBatch {
     pub calls: Vec<ToolCall>,
+    /// Public citations, separated from function calls and private reasoning.
+    pub sources: Vec<String>,
     reasoning: Vec<Value>,
     reasoning_text: String,
 }
@@ -126,6 +130,7 @@ impl Exchange {
 pub enum Observation<'a> {
     Text(&'a str),
     Jpeg(&'a [u8]),
+    Image(&'a str, &'a [u8]),
 }
 
 pub struct Prompt<'a> {
@@ -170,6 +175,10 @@ pub struct Client {
     effort: Option<String>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
+    // Fixed for one user request. Tool-free summaries and stop reports never
+    // inherit user attachments or server-side tools.
+    parts: Vec<Part>,
+    search: bool,
 }
 
 fn endpoint(model: &Model, route: Route) -> Result<(Url, bool)> {
@@ -286,11 +295,43 @@ impl Client {
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
             context_window: model.context_window,
+            parts: Vec::new(),
+            search: false,
         })
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Construct one turn-scoped model client. The caller may validate parts
+    /// first to report input errors before reading credentials.
+    pub fn for_agent(
+        model: &Model,
+        effort: Option<&str>,
+        key: Option<&str>,
+        parts: Vec<Part>,
+        search: bool,
+    ) -> Result<Self> {
+        Part::validate(&parts, model)?;
+        let mut client = Self::new(model, effort, key)?;
+        client.search = search;
+        client.parts = parts;
+        Ok(client)
+    }
+
+    /// Budget the pinned message separately from per-turn observations.
+    pub fn content_tokens(&self) -> u64 {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                Part::Text { text } => (text.len() as u64).div_ceil(4),
+                Part::Image { .. } => 1200,
+                Part::Audio { data, .. } | Part::Video { data, .. } => {
+                    (data.len() as u64).div_ceil(512).max(1200)
+                }
+            })
+            .sum()
     }
     pub fn endpoint(&self) -> &Url {
         &self.endpoint

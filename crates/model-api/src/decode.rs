@@ -96,6 +96,29 @@ impl Decoder {
         }
     }
 
+    // Hosted search can send the same URL as a result, a streaming citation
+    // and a final annotation. Treat all of them as data, never as local calls.
+    fn source(&mut self, value: &Value) {
+        if let Some(url) = value["url"]
+            .as_str()
+            .or_else(|| value["url_citation"]["url"].as_str())
+            && url.len() <= 4096
+            && (url.starts_with("https://") || url.starts_with("http://"))
+            && self.batch.sources.len() < 64
+            && !self.batch.sources.iter().any(|s| s == url)
+        {
+            self.batch.sources.push(url.to_string());
+        }
+    }
+
+    fn sources(&mut self, array: &Value) {
+        if let Some(items) = array.as_array() {
+            for item in items {
+                self.source(item);
+            }
+        }
+    }
+
     fn text(&mut self, value: &Value) -> Result<()> {
         let text = value.as_str().context("invalid assistant text")?;
         self.text_bytes += text.len();
@@ -221,6 +244,7 @@ impl Decoder {
         }
         let msg = &choice[if stream { "delta" } else { "message" }];
         ensure!(msg.is_object(), "missing model reply");
+        self.sources(&msg["annotations"]);
         if !msg["content"].is_null() {
             self.text(&msg["content"])?;
         }
@@ -270,6 +294,10 @@ impl Decoder {
         if stream {
             match v["type"].as_str() {
                 Some("response.output_text.delta") => return self.text(&v["delta"]),
+                Some("response.output_text.annotation.added") => {
+                    self.source(&v["annotation"]);
+                    return Ok(());
+                }
                 Some("response.output_item.done") => {
                     let index = match v.get("output_index") {
                         Some(index) => index.as_u64().context("invalid output index")?,
@@ -341,12 +369,17 @@ impl Decoder {
                     let call = self.begin_call(&item["call_id"], &item["name"])?;
                     append(&mut call.arguments, &item["arguments"], 256 << 10)?;
                 }
-                Some("message") if need_text => {
+                Some("web_search_call") => {
+                    self.sources(&item["action"]["sources"]);
+                    self.source(&item["action"]);
+                }
+                Some("message") => {
                     for part in item["content"]
                         .as_array()
                         .context("invalid message content")?
                     {
-                        if part["type"] == "output_text" {
+                        self.sources(&part["annotations"]);
+                        if need_text && part["type"] == "output_text" {
                             self.text(&part["text"])?;
                         }
                     }
@@ -386,8 +419,20 @@ impl Decoder {
         }
     }
 
-    fn message_block(&mut self, block: Value) -> Result<()> {
+    fn message_block(&mut self, mut block: Value) -> Result<()> {
         match block["type"].as_str() {
+            Some("text") => self.sources(&block["citations"]),
+            Some("server_tool_use") => {
+                if !self.partial.is_empty() {
+                    block["input"] = serde_json::from_str(&std::mem::take(&mut self.partial))?;
+                }
+                self.batch.reasoning.push(block);
+            }
+            Some("web_search_tool_result" | "web_fetch_tool_result") => {
+                self.sources(&block["content"]);
+                self.source(&block["content"]);
+                self.batch.reasoning.push(block);
+            }
             Some("tool_use") => {
                 let arguments = if self.partial.is_empty() {
                     block["input"].to_string()
@@ -436,7 +481,7 @@ impl Decoder {
                     let block = self.block.as_mut().context("delta outside block")?;
                     let d = &v["delta"];
                     match (block["type"].as_str(), d["type"].as_str()) {
-                        (Some("tool_use"), Some("input_json_delta")) => {
+                        (Some("tool_use" | "server_tool_use"), Some("input_json_delta")) => {
                             append(&mut self.partial, &d["partial_json"], 256 << 10)?
                         }
                         (Some("text"), Some("text_delta")) => self.text(&d["text"])?,
@@ -454,7 +499,7 @@ impl Decoder {
                             };
                             append(dest, &d[key], MAX_RESPONSE)?;
                         }
-                        (_, Some("citations_delta")) => {}
+                        (_, Some("citations_delta")) => self.source(&d["citation"]),
                         _ => bail!("unexpected message block delta"),
                     }
                 }
@@ -498,6 +543,32 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_search_does_not_turn_into_a_local_function() -> Result<()> {
+        let mut decoder = Decoder::new(Api::Anthropic);
+        for part in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv","name":"web_search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"one\"}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv","content":[{"url":"https://example.org/"}]}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"one","name":"handoff","input":{"completed":true}}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ] {
+            decoder.consume(part, true)?;
+        }
+        let Some(Event::Done { batch, .. }) = decoder.queue.pop_front() else {
+            panic!()
+        };
+        assert_eq!(batch.calls.len(), 1);
+        assert_eq!(batch.calls[0].arguments, r#"{"completed":true}"#);
+        assert_eq!(batch.sources, ["https://example.org/"]);
+        assert_eq!(batch.reasoning[0]["input"]["query"], "one");
+        Ok(())
+    }
 
     #[test]
     fn classify_input_pressure_without_retrying_quota_or_partial_tools() -> Result<()> {

@@ -19,6 +19,11 @@ impl Client {
             items.push(json!({"role":"system","content":p.instructions}));
         }
         items.push(json!({"role":"user","content":p.user}));
+        if !p.tools.is_empty() && !self.parts.is_empty() {
+            let mut input = json!({"role":"user"});
+            input["content"] = Value::Array(self.parts.iter().map(|p| p.wire(self.api)).collect());
+            items.push(input);
+        }
         for exchange in p.exchanges {
             let batch = &exchange.batch;
             if batch.calls.is_empty() {
@@ -86,13 +91,12 @@ impl Client {
         }
         match p.observation {
             Some(Observation::Text(text)) => items.push(json!({"role":"user","content":text})),
-            Some(Observation::Jpeg(bytes)) => {
-                let image = match self.api {
-                    Api::Chat => json!({"type":"image_url","image_url":{"url":image_url(bytes)}}),
-                    Api::Openai => json!({"type":"input_image","image_url":image_url(bytes)}),
-                    Api::Anthropic => json!({"type":"image","source":{
-                        "type":"base64","media_type":"image/jpeg","data":STANDARD.encode(bytes)}}),
+            Some(Observation::Jpeg(bytes) | Observation::Image(_, bytes)) => {
+                let mime = match p.observation {
+                    Some(Observation::Image(mime, _)) => mime,
+                    _ => "image/jpeg",
                 };
+                let image = super::content::image(self.api, mime, bytes);
                 // Move the encoded image rather than copying it through each
                 // nested JSON array while building the outer request.
                 let mut message = json!({"role":"user"});
@@ -145,6 +149,30 @@ impl Client {
                     body["thinking"] = json!({"type":"adaptive"});
                     body["output_config"] = json!({"effort":level});
                 }
+            }
+        }
+        if self.search && !p.tools.is_empty() {
+            // Provider-hosted calls are executed during inference. They have
+            // no local function handler, including during transcript replay.
+            match self.api {
+                Api::Chat => body["web_search_options"] = json!({}),
+                Api::Openai => {
+                    body["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"web_search"}));
+                    if body["include"].is_null() {
+                        body["include"] = json!([]);
+                    }
+                    body["include"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("web_search_call.action.sources"));
+                }
+                Api::Anthropic => body["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"web_search_20250305","name":"web_search","max_uses":5})),
             }
         }
         ensure!(!p.user.trim().is_empty(), "empty user message");

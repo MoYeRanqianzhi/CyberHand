@@ -47,6 +47,7 @@ pub enum View {
     None,
     Text(String),
     Jpeg(Arc<Vec<u8>>),
+    Image(String, Arc<Vec<u8>>),
 }
 
 /// Estimate one current image using the same allowance for preflight and
@@ -59,6 +60,7 @@ impl View {
             Self::None => None,
             Self::Text(text) => Some(Observation::Text(text)),
             Self::Jpeg(image) => Some(Observation::Jpeg(image)),
+            Self::Image(mime, image) => Some(Observation::Image(mime, image)),
         }
     }
 
@@ -66,7 +68,7 @@ impl View {
         match self {
             Self::None => 0,
             Self::Text(text) => estimate(text),
-            Self::Jpeg(_) => JPEG_TOKENS,
+            Self::Jpeg(_) | Self::Image(..) => JPEG_TOKENS,
         }
     }
 }
@@ -144,6 +146,9 @@ pub trait Runtime {
     /// Report an empty history explicitly so the host can advise the model
     /// without inventing an exchange or repeating a successful tool call.
     fn compacted(&mut self, _changed: bool) {}
+
+    /// Delivered only after the provider validates the entire response.
+    fn citations(&mut self, _sources: &[String]) {}
 }
 
 #[derive(Default)]
@@ -232,7 +237,10 @@ pub async fn run<R: Runtime>(
         history,
     } = context;
     let budget = Budget::new(client);
-    let fixed = estimate(&instructions) + estimate(&serde_json::to_string(&tools)?) + 32;
+    let fixed = estimate(&instructions)
+        + estimate(&serde_json::to_string(&tools)?)
+        + client.content_tokens()
+        + 32;
     let mut transcript = Transcript::new(history, request, local_context, fixed);
     let mut recovering = false;
     loop {
@@ -345,6 +353,7 @@ pub async fn run<R: Runtime>(
         recovering = false;
         stats.usage.add(usage);
         runtime.check()?;
+        runtime.citations(&batch.sources);
         let step = runtime.respond(&text, &batch.calls, usage).await?;
         match step {
             Step::Finish(result) => return Ok(result),
