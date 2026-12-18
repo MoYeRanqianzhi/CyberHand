@@ -25,8 +25,8 @@ pub struct Contents {
     pub info: [f32; 2],
 }
 
-struct Popup {
-    window: Arc<Window>,
+pub struct Popup {
+    pub window: Arc<Window>,
     canvas: Canvas,
     frame: Frame,
 }
@@ -85,11 +85,43 @@ impl Preview {
         };
         let scale = frame.scale;
         let contents = line.details(file, info, scale);
+        tooltip.visible = Some(Popup::open(
+            events,
+            parent,
+            canvas,
+            scale,
+            contents,
+            Some(chip.left + chip.width * 0.5),
+            info.picture.as_ref(),
+        )?);
+        Ok(())
+    }
+}
+
+impl Popup {
+    pub fn redraw(&mut self) -> Result<()> {
+        self.canvas.draw(&self.frame)
+    }
+
+    pub fn highlight(&mut self, y: f32) {
+        self.frame.info[1] = -y;
+        self.window.request_redraw();
+    }
+
+    // Both surfaces use the existing device and font system. An inspector
+    // is centered on its attachment. The command list aligns to the text.
+    pub fn open(
+        events: &ActiveEventLoop,
+        parent: &Window,
+        canvas: &Canvas,
+        scale: f32,
+        contents: Contents,
+        center: Option<f32>,
+        photo: Option<&image::RgbaImage>,
+    ) -> Result<Self> {
         let size = PhysicalSize::new(contents.width, contents.height);
         let origin = parent.inner_position()?;
-        let monitor = parent
-            .current_monitor()
-            .context("no monitor for attachment details")?;
+        let monitor = parent.current_monitor().context("no monitor for popup")?;
         let m = monitor.position();
         let extent = monitor.size();
         let [left, top, right, bottom] = work_area(&monitor).unwrap_or([
@@ -98,8 +130,11 @@ impl Preview {
             m.x + extent.width as i32,
             m.y + extent.height as i32,
         ]);
-        let x = origin.x + ((TEXT_INSET + chip.left + chip.width * 0.5) * scale).round() as i32
-            - size.width as i32 / 2;
+        let x = origin.x
+            + (TEXT_INSET * scale).round() as i32
+            + center.map_or(-(15. * scale).round() as i32, |x| {
+                (x * scale).round() as i32 - size.width as i32 / 2
+            });
         let above = origin.y + (27. * scale).round() as i32 - size.height as i32;
         let below = origin.y + (117. * scale).round() as i32;
         let y = if above < top { below } else { above };
@@ -108,7 +143,11 @@ impl Preview {
             y.clamp(top, (bottom - size.height as i32).max(top)),
         );
         let attrs = Window::default_attributes()
-            .with_title("CyberHand attachment")
+            .with_title(if center.is_some() {
+                "CyberHand attachment"
+            } else {
+                "CyberHand commands"
+            })
             .with_active(false)
             .with_visible(false)
             .with_position(at)
@@ -134,15 +173,26 @@ impl Preview {
                 .with_override_redirect(true)
         };
         let window = Arc::new(events.create_window(attrs)?);
+        #[cfg(windows)]
+        if center.is_none() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() {
+                // SAFETY: This thread owns the HWND. The command panel
+                // accepts pointer input without stealing the IME focus.
+                unsafe {
+                    let hwnd = handle.hwnd.get() as _;
+                    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as i32);
+                }
+            }
+        }
         if window.inner_size() != size {
             let _ = window.request_inner_size(size);
             window.set_outer_position(at);
         }
-        anyhow::ensure!(
-            window.inner_size() == size,
-            "attachment preview resized during creation"
-        );
-        let mut canvas = canvas.detail(window.clone(), &contents.mask, info.picture.as_ref())?;
+        anyhow::ensure!(window.inner_size() == size, "popup resized during creation");
+        let mut canvas = canvas.detail(window.clone(), &contents.mask, photo)?;
         let frame = Frame {
             scale,
             info: contents.info,
@@ -151,11 +201,10 @@ impl Preview {
         canvas.draw(&frame)?;
         window.set_visible(true);
         window.request_redraw();
-        tooltip.visible = Some(Popup {
+        Ok(Self {
             window,
             canvas,
             frame,
-        });
-        Ok(())
+        })
     }
 }

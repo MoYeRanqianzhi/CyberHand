@@ -326,7 +326,15 @@ fn details(frag: vec2f) -> vec4f {
         let image = textureSampleLevel(field, linear, pt / size + .5, 0.);
         layer = coat(layer, image.rgb, image.a * inside(distance));
     }
-    let inkColor = select(vec3f(.085,.11,.21),vec3f(.28,.32,.46),q.y >= u.info.x);
+    // The command picker uses a negative second coordinate for the
+    // center of the selected row, leaving image fitting unchanged.
+    if u.info.y < 0. {
+        let row = box(vec2f(p.x,q.y + u.info.y),vec2f(extent.x*.5-14.,15.5),10.);
+        let accent = mix(vec3f(.59,.82,1.),vec3f(.77,.72,1.),q.x/extent.x);
+        layer = coat(layer,accent,.57*inside(row));
+    }
+    let inkColor = select(vec3f(.085,.11,.21),vec3f(.28,.32,.46),
+        select(q.y >= u.info.x,q.y < u.info.x,u.info.y < 0.));
     return coat(layer, inkColor, textureLoad(ink, vec2i(frag), 0).r);
 }
 
