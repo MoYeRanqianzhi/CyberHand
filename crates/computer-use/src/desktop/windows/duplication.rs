@@ -275,14 +275,23 @@ impl Device {
             QueryPerformanceCounter(&mut requested)?;
             let cursor = CursorCheck::current()?;
             let mut copied = false;
-            for wait in [0, 12] {
+            for wait in [0, 17] {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
                 match self
                     .duplication
                     .AcquireNextFrame(wait, &mut info, &mut resource)
                 {
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                    // A fast encoder can finish before the next refresh.
+                    // Allow up to one 60 Hz refresh, even on an empty
+                    // queue. After a miss, fall back immediately on an
+                    // empty queue until a presentation signals activity.
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        if wait == 0 && self.misses == 0 {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
                     result => result?,
                 }
                 if info.LastMouseUpdateTime != 0 {

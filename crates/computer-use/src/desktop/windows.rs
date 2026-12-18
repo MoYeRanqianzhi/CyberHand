@@ -22,6 +22,9 @@ use windows_sys::Win32::{
 };
 mod duplication;
 
+// A focus HWND can be reused. Include the owning thread and its layout.
+pub(super) type KeyboardTarget = (usize, u32, usize);
+
 pub(crate) struct Native {
     primary: Display,
     pub(super) interrupt: StopSource,
@@ -300,6 +303,17 @@ impl ScreenCapture {
         self.region.size
     }
 
+    // Both the DIB stride and the staging texture belong to the original
+    // dimensions. Release them on their owning thread. The next native
+    // read verifies the display again before allocating the new bitmap.
+    pub(super) fn resize(&mut self, region: Region) -> Result<()> {
+        self.display.check_region(region)?;
+        self.bitmap = None;
+        self.acceleration = duplication::Stream::default();
+        self.region = region;
+        Ok(())
+    }
+
     /// Prepare a long-running stream. Initialization overlaps ordinary GDI
     /// reads. A short-lived embedder can omit this to avoid loading GPU
     /// drivers into its process. Only large frames justify GPU readback.
@@ -318,6 +332,12 @@ impl ScreenCapture {
     /// previously negotiated coordinate space never refers to another image.
     pub fn frame(&mut self) -> Result<&[u8]> {
         self.frame_at(self.region.at)
+    }
+
+    // A DIB and a mapped staging texture both belong to the capture
+    // thread. Deliver a snapshot that survives the next blit or unmap.
+    pub(super) fn owned_frame(&mut self) -> Result<Vec<u8>> {
+        Ok(self.frame()?.to_vec())
     }
 
     // Keep the allocation fixed, but select the requested source rectangle
@@ -357,9 +377,9 @@ impl Native {
     pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
         self.keyboard.monitor(stop, self.interrupt.token()).await
     }
-    pub fn refresh(&mut self) -> Result<()> {
+    pub fn refresh(&mut self) -> Result<Point> {
         self.primary = primary_display()?;
-        Ok(())
+        point()
     }
     pub fn primary(&self) -> &Display {
         &self.primary
@@ -415,15 +435,24 @@ impl Native {
         );
         Ok((root as usize, pid))
     }
-    pub(super) fn verify_window(&self, (root, owner): (usize, u32)) -> Result<()> {
-        let mut pid = 0;
-        ensure!(
-            unsafe { GetWindowThreadProcessId(root as HWND, &mut pid) } != 0 && pid == owner,
-            "drag source window closed"
-        );
-        Ok(())
+    pub(super) fn stroke_state(
+        &self,
+        display: &Display,
+        source: Option<(usize, u32)>,
+    ) -> Result<State> {
+        // Keep the held-key snapshot as close as possible to injection.
+        // An HWND can be reused after the drag source exits.
+        self.verify(display)?;
+        if let Some((root, owner)) = source {
+            let mut pid = 0;
+            ensure!(
+                unsafe { GetWindowThreadProcessId(root as HWND, &mut pid) } != 0 && pid == owner,
+                "drag source window closed"
+            );
+        }
+        self.state()
     }
-    pub(super) fn keyboard_target(&self) -> Result<(usize, u32, usize)> {
+    pub(super) fn keyboard_target(&self) -> Result<KeyboardTarget> {
         // Query the foreground input queue without attaching to it. Focus
         // may change between two fields in the same top-level application.
         let mut gui = GUITHREADINFO {
@@ -444,10 +473,6 @@ impl Native {
         ensure!(tid != 0, "keyboard target closed");
         Ok((target as usize, tid, unsafe { GetKeyboardLayout(tid) }
             as usize))
-    }
-    pub fn pixels(&self, display: &Display) -> Result<Vec<u8>> {
-        let mut capture = ScreenCapture::for_display(display)?;
-        Ok(capture.frame()?.to_vec())
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
         let _physical = PhysicalPixels::enter()?;
@@ -531,11 +556,15 @@ impl Native {
     pub(super) async fn type_text(
         &self,
         text: &str,
-        check: impl AsyncFn() -> Result<()>,
+        expected: State,
+        wait: impl AsyncFn(State, KeyboardTarget) -> Result<()>,
     ) -> Result<()> {
         let target = self.keyboard_target()?;
         for ch in text_chars(text) {
-            check().await?;
+            let state = self.state()?;
+            if !state.matches(&expected) {
+                wait(state, self.keyboard_target()?).await?;
+            }
             ensure!(
                 self.keyboard_target()? == target,
                 "keyboard focus or layout changed during text"

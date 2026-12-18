@@ -2,7 +2,9 @@
 
 The board paints only the events delivered to its window. Both the event
 stream and a fresh screenshot must agree with the requested trajectory.
+Use --stroke-samples N to time repeated, event-checked strokes separately.
 """
+import _tkinter
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import ctypes as c
@@ -12,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,8 @@ class Keyboard:
         self.free = bind(x, "XFree", number, ptr)
         self.root = bind(x, "XDefaultRootWindow", xid, ptr)(self.display)
         self.pointer = bind(x, "XQueryPointer", number, ptr, xid, ptr, ptr, ptr, ptr, ptr, ptr, ptr)
+        self.get_focus = bind(x, "XGetInputFocus", number, ptr, ptr, ptr)
+        self.set_focus = bind(x, "XSetInputFocus", number, ptr, xid, number, xid)
         self.lock_group = bind(x, "XkbLockGroup", number, ptr, c.c_uint, c.c_uint)
         self.sync = bind(x, "XSync", number, ptr, number)
         self.close = bind(x, "XCloseDisplay", number, ptr)
@@ -77,6 +82,16 @@ class Keyboard:
     def group(self, index):
         assert self.lock_group(self.display, 0x100, index)
         self.sync(self.display, 0)
+
+    def focus(self):
+        window, mode = xid(), number()
+        assert self.get_focus(self.display, c.byref(window), c.byref(mode))
+        return window.value
+
+    def activate(self, window):
+        # RevertToParent and CurrentTime match the managed Tk windows.
+        assert self.set_focus(self.display, window, 2, 0)
+        assert self.focus() == window
 
 
 def exercise(binary, env):
@@ -123,15 +138,29 @@ def exercise(binary, env):
     canvas.bind("<B1-Motion>", lambda e: record("move", e))
     canvas.bind("<ButtonRelease>", lambda e: record("up", e))
 
+    tick = tk.BooleanVar(window)
+
     def pump(until):
-        # Tk compresses pending motion events when its main loop is blocked.
-        # Pump on the owner thread while the CLI runs in a different process.
+        # Check the subprocess and input state every millisecond. Keep Tk
+        # dispatching events during the wait, since a sleeping GUI thread
+        # can merge consecutive moves even when X11 received every vertex.
         limit = time.monotonic() + 15
         while not until():
             assert time.monotonic() < limit, events[-4:]
-            window.update()
-            time.sleep(.001)
+            window.after(1, tick.set, True)
+            window.wait_variable(tick)
         window.update()
+
+    def wait_for_text(field, pending):
+        # update() drains the queue until idle, which can consume an entire
+        # burst before the test changes the layout or closes the window.
+        # Stop at the first event past 16 characters in the real text box.
+        limit = time.monotonic() + 15
+        while len(field.get("1.0", "end-1c")) <= 16:
+            assert time.monotonic() < limit, "no text received"
+            if not window.tk.dooneevent(_tkinter.DONT_WAIT):
+                time.sleep(.001)
+        assert not pending.done(), "text request ended before interruption"
 
     def launch(*args):
         return invoke(binary, env, *args)
@@ -201,12 +230,90 @@ def exercise(binary, env):
         field.focus_force()
         window.update()
         original = keyboard.rows()
+        # More distinct symbols than a full set of temporary rows, plus
+        # a partial batch. The widget must see each value in order.
+        distinct = "".join(chr(0x4e00 + i) for i in range(35))
         for submit, sample in [(lambda *a: launch("--once", *a), "AbCd\r\nEfG"),
                                (send, "cyberHAND 42!\n" * 256),
-                               (send, "中文" * 24), (send, "Hi.测试中文.1"), (send, "café ÉéÄ")]:
+                               (send, "中文" * 135 + "x中文"), (send, "Hi.测试中文.1"),
+                               (send, "中文 A12\r\n" * 34 + "第三行" + "a" * 64 + "中"),
+                               (send, distinct + "012" + distinct[::-1]), (send, "café ÉéÄ")]:
             field.delete("1.0", "end")
             run(submit, "text", sample)
             assert field.get("1.0", "end-1c") == sample.replace("\r\n", "\n")
+            assert not keyboard.held() and keyboard.rows() == original
+
+        # Hold an unrelated key from a second X11 client. Use two managed
+        # windows so switching them changes the actual server focus.
+        other = keyboard.code(keyboard.display, 0xffc9)  # F12
+        assert other
+        alternate = tk.Toplevel(window)
+        destination = tk.Entry(alternate)
+        destination.pack()
+        alternate.update()
+        destination.focus_force()
+        window.update()
+        target = keyboard.focus()
+        field.focus_force()
+        window.update()
+        assert target > 1 and target != keyboard.focus()
+        sample = "abc" * 512
+        for switch in (False, True):
+            field.delete("1.0", "end")
+            pending = worker.submit(send, "text", sample)
+            wait_for_text(field, pending)
+            keyboard.user_key(other, True)
+            try:
+                time.sleep(.06)
+                window.update()
+                prefix = field.get("1.0", "end-1c")
+                assert sample.startswith(prefix) and not pending.done()
+                if switch:
+                    keyboard.activate(target)
+                    window.update()
+                time.sleep(.06)
+                window.update()
+                assert field.get("1.0", "end-1c") == prefix and keyboard.held() == {other}
+            finally:
+                keyboard.user_key(other, False)
+            pump(pending.done)
+            response = pending.result()
+            if switch:
+                assert response["status"] == "error" and "focus" in response["error"], response
+                assert field.get("1.0", "end-1c") == prefix and not destination.get()
+                field.focus_force()
+                window.update()
+            else:
+                assert response["status"] == "ok" and field.get("1.0", "end-1c") == sample
+            assert not keyboard.held()
+        # Switch from a separate X client, without pausing the sender.
+        # Switching inside Tk would retarget even events that were already
+        # queued for the old field before the server's FocusOut.
+        field.delete("1.0", "end")
+        pending = worker.submit(send, "text", "AbC" * 512)
+        wait_for_text(field, pending)
+        keyboard.activate(target)
+        window.update()
+        pump(pending.done)
+        response = pending.result()
+        assert response["status"] == "error" and "focus" in response["error"], response
+        assert window.focus_get() == destination
+        assert not destination.get() and not keyboard.held()
+        alternate.destroy()
+        field.focus_force()
+        window.update()
+
+        # A stop ends the bridge. Give a separate connection the lease
+        # and stop it between shifted strokes, including modifier cleanup.
+        field.delete("1.0", "end")
+        run(send, "--no-cursor", "wait", 0)
+        with connection(binary, env) as interruptible:
+            pending = worker.submit(interruptible, "text", "ABC" * 1024)
+            wait_for_text(field, pending)
+            stop_keys()
+            pump(pending.done)
+            response = pending.result()
+            assert response["status"] == "handoff" and response["reason"] == "user_stop", response
             assert not keyboard.held() and keyboard.rows() == original
 
         # A layout change must stop an ongoing request. The next request
@@ -215,7 +322,8 @@ def exercise(binary, env):
         assert a and b and a != b
         # Cancel while a real Unicode mapping is installed. SIGINT drops
         # the local future, so no daemon or following request can repair it.
-        spare = max(i+8 for i, row in enumerate(original) if not any(row))
+        available = [i for i, row in enumerate(original) if not any(row)]
+        spare = available[-1] + 8
         run(send, "--no-cursor", "wait", 0)
         with subprocess.Popen([binary, "use", "--once", "text", "中文" * 512],
                               env=env, stdout=subprocess.PIPE) as running:
@@ -225,10 +333,14 @@ def exercise(binary, env):
             assert "interrupted" in json.loads(running.stdout.read())["error"]
         assert not keyboard.held() and keyboard.rows() == original
 
-        # If another client reclaims that keycode, cancellation must leave
-        # the new symbol alone and restore all the other borrowed rows.
-        pending = worker.submit(send, "text", "中文" * 512)
-        pump(lambda: any(keyboard.rows(spare, 1)[0]))
+        # If another client reclaims a keycode with the full batch in use,
+        # cancellation must preserve its symbol and restore the other rows.
+        def all_borrowed():
+            current = keyboard.rows()
+            return all(any(current[i]) for i in available[-16:])
+
+        pending = worker.submit(send, "text", distinct[:16] * 128)
+        pump(all_borrowed)
         try:
             keyboard.set_row(spare, original[a-8])
             pump(pending.done)
@@ -243,7 +355,7 @@ def exercise(binary, env):
 
         field.delete("1.0", "end")
         pending = worker.submit(send, "text", "abc" * 1024)
-        pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+        wait_for_text(field, pending)
         try:
             keyboard.set_row(a, original[b-8])
             keyboard.set_row(b, original[a-8])
@@ -272,7 +384,7 @@ def exercise(binary, env):
                 assert field.get("1.0", "end-1c") == "zZ yY 123 A!By"
             field.delete("1.0", "end")
             pending = worker.submit(send, "text", "abc" * 1024)
-            pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+            wait_for_text(field, pending)
             keyboard.group(0)
             pump(pending.done)
             response = pending.result()
@@ -305,7 +417,7 @@ def exercise(binary, env):
             pump(lambda: keyboard.buttons() == 1)
         else:
             pending = worker.submit(send, "text", "abc" * 1024)
-            pump(lambda: len(field.get("1.0", "end-1c")) > 16)
+            wait_for_text(field, pending)
         target.destroy()
         canvas.focus_force()
         window.update()
@@ -316,6 +428,46 @@ def exercise(binary, env):
         assert time.monotonic() - start < 1
         assert not keyboard.held() and not keyboard.buttons()
         print(action, "released after target closed", flush=True)
+
+    def hide_drag_source(send):
+        # Keep keyboard focus independent of the drag source. With F12
+        # held, hide the source before the next scheduled window check.
+        source = tk.Toplevel(window)
+        source.geometry("280x108+300+710")
+        editor = tk.Toplevel(window)
+        editor.geometry("130x70+40+700")
+        window.update()
+        run(send, "move", 320, 760)
+        editor.focus_force()
+        window.update()
+        focus = keyboard.focus()
+        key = keyboard.code(keyboard.display, 0xffc9)
+        assert focus > 1 and key and window.winfo_containing(320, 760) == source
+        pending = worker.submit(send, "stroke", "--duration-ms", "500",
+                                "320", "760", "820", "760")
+        pump(lambda: keyboard.buttons() == 1 or pending.done())
+        assert not pending.done() and keyboard.focus() == focus
+        keyboard.user_key(key, True)
+        try:
+            time.sleep(.045)
+            at = window.winfo_pointerxy()
+            source.withdraw()
+            window.update()
+            # Tk can move focus to PointerRoot when withdrawing a window.
+            keyboard.activate(focus)
+            assert keyboard.buttons() == 1
+        finally:
+            keyboard.user_key(key, False)
+        pump(pending.done)
+        response = pending.result()
+        assert response["status"] == "error" and "drag source window" in response["error"], response
+        assert not keyboard.buttons() and not keyboard.held()
+        assert window.winfo_pointerxy() == at, (at, window.winfo_pointerxy())
+        source.destroy()
+        editor.destroy()
+        canvas.focus_force()
+        window.update()
+        print("hidden source rejected before motion resumed", flush=True)
 
     def interrupt_keys(how):
         # A user-held Right Shift must survive release of synthetic Left
@@ -351,10 +503,23 @@ def exercise(binary, env):
         assert not keyboard.held()
         print(how, "interrupted a held chord", flush=True)
 
-    def draw(send, points, duration, mode):
+    def draw(send, points, duration, mode, *, pause=False):
         events.clear()
         args = ["stroke", "--duration-ms", str(duration), *(str(n) for p in points for n in p)]
         result = worker.submit(send, *args)
+        if pause:
+            # Block input for nine 8 ms segments. Draining the backlog
+            # immediately after release lets Tk fold several corners
+            # into a single motion event even on a responsive desktop.
+            pump(lambda: len(events) >= 9 or result.done())
+            assert not result.done()
+            key = keyboard.code(keyboard.display, 0xffc9)  # F12
+            assert key
+            keyboard.user_key(key, True)
+            try:
+                time.sleep(.072)
+            finally:
+                keyboard.user_key(key, False)
         pump(result.done)
         response = result.result()
         execution = "once" if mode == "once" else "daemon"
@@ -366,9 +531,52 @@ def exercise(binary, env):
         actual = iter(e[1] for e in events if e[0] == "move")
         for a, b in zip(points, points[1:]):
             assert a == b or b in actual, (b, events)
+        if pause:
+            # Server timestamps expose a burst even if this particular
+            # run happened to dispatch every move before the next one.
+            times = [t for kind, _, t, _ in events if kind == "move"]
+            assert all(a != b for a, b in zip(times, times[1:])), times
         elapsed = (events[-1][2] - events[0][2]) % 2**32
         assert duration - 10 <= elapsed <= duration + 500, (duration, elapsed)
-        print(mode, len(points), "vertices", len(events)-2, "moves", elapsed, "ms", flush=True)
+        if mode != "benchmark":
+            print(mode, len(points), "vertices", len(events)-2, "moves", elapsed, "ms", flush=True)
+        return elapsed
+
+    corners = [(130 + i * 13, 325 + i % 2 * 24) for i in range(61)]
+
+    def measure_strokes(samples):
+        from benchmark import log, resources
+
+        # Compare the same connected task with a live cursor. The elapsed
+        # time is the application's down-to-up interval, independent of
+        # startup and IPC. Charge all requests to the CPU totals, including
+        # the first cursor paint. Xvfb also does work for Tk and its canvas.
+        assert samples > 0
+        with service(binary, env) as daemon, connection(binary, env) as send:
+            first = send("--no-cursor", "wait", "0")
+            assert first["status"] == "ok", first
+            sid = first["session"]
+
+            def submit(*args):
+                response = send("--session", sid, *args)
+                assert response["status"] == "ok" and response["session"] == sid and response["cursor"], response
+                return response
+
+            times = []
+            before = resources(daemon)
+            server = resources(pid)
+            for _ in range(samples):
+                states.clear()
+                times.append(draw(submit, corners, 480, "benchmark"))
+                assert len(events) == len(corners) + 1, events
+                assert not keyboard.buttons() and not keyboard.held()
+                canvas.delete("all")
+                window.update()
+            after = resources(daemon)
+            log(samples=samples, segments=len(corners) - 1, median_ms=statistics.median(times),
+                p95_ms=sorted(times)[math.ceil(.95 * samples) - 1],
+                service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                xvfb_cpu_ms=round(resources(pid)["cpu_ms"] - server["cpu_ms"], 3), service=after)
 
     def stop_keys():
         esc = keyboard.code(keyboard.display, 0xff1b)
@@ -420,6 +628,11 @@ def exercise(binary, env):
               for t in (math.pi*i/120 for i in range(121))]
     with ThreadPoolExecutor(max_workers=1) as worker:
         ink = colors[0]
+        if "--stroke-samples" in sys.argv[2:]:
+            measure_strokes(int(sys.argv[sys.argv.index("--stroke-samples") + 1]))
+            keyboard.close(keyboard.display)
+            window.destroy()
+            return
         draw(launch, star, 720, "once")
         run(launch, "press", "shift", "--duration-ms", 70)
         assert not keyboard.held()
@@ -445,6 +658,7 @@ def exercise(binary, env):
             if "--output" in sys.argv:
                 with Path(sys.argv[sys.argv.index("--output")+1]).open("xb") as f:
                     f.write(raw)
+            draw(send, corners, 480, "connect", pause=True)
             events.clear()
             previous = window.winfo_pointerxy()
             bad = send("stroke", "--duration-ms", "80", "100", "780", "500", "780", "1600", "800")
@@ -453,15 +667,23 @@ def exercise(binary, env):
             for args, button, count, end in [
                 (["double", "220", "770", "right"], 3, 2, (220, 770)),
                 (["drag", "240", "770", "360", "770", "middle"], 2, 1, (360, 770)),
-                (["scroll", "0", "1", "--at", "600", "790"], 5, 1, (600, 790)),
+                (["scroll", "0", "12", "--at", "600", "790"], 5, 12, (600, 790)),
+                (["scroll", "0", "-12"], 4, 12, (600, 790)),
             ]:
                 events.clear()
                 assert send(*args)["status"] == "ok"
                 window.update()
                 assert [e[3] for e in events if e[0] == "down"] == [button]*count, events
+                if args[0] == "scroll":
+                    # A burst must deliver every complete tick to the same
+                    # point, including the final release in each direction.
+                    assert [(kind, pos, num) for kind, pos, _, num in events] == [
+                        ("down", end, button), ("up", end, button)] * count, events
+                    assert not keyboard.buttons()
                 assert window.winfo_pointerxy() == end
             check_chords(send)
             check_text(send)
+            hide_drag_source(send)
             for action in ("press", "click", "text"):
                 close_target(send, action)
             # These interruptions use separate clients. The bridge probes
