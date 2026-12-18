@@ -3,12 +3,14 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use cyberhand::{
+    agent,
     config::{self, Config, Input, Vision},
     exec,
 };
 use cyberhand_computer_use::{
     Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
 };
+mod agent_input;
 mod resident;
 use serde_json::{Value, json};
 use std::{env, io::Write, time::Duration};
@@ -18,6 +20,17 @@ use std::{env, io::Write, time::Duration};
 enum Cli {
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
+    /// Use the built-in agent for reasoning, tools and desktop delegation.
+    #[command(after_help = r#"Examples
+  cyberhand agent "Review the attached changes" "@changes.diff"
+  cyberhand agent --no-shell "Compare @before.png and @after.png"
+  cyberhand agent --continue "Verify the result"
+  cyberhand agent --voice request.wav
+  cyberhand agent --json   Read {"content":[{"type":"text","text":"Describe"},{"type":"image","path":"a.png"}]} from stdin.
+
+An @path reads a local file. Quote the whole argument for spaces. Use @@ for literal @.
+Shell runs as your OS user by default. Disable it in agent.shell or with --no-shell."#)]
+    Agent(Box<AgentArgs>),
     /// Delegate a desktop task to the configured model.
     #[command(after_help = r#"Examples
   cyberhand exec "Find the delivery date in the current document"
@@ -105,6 +118,59 @@ Accessibility actions (use --session with refs from the same snapshot)
     },
 }
 
+#[derive(clap::Args)]
+struct AgentArgs {
+    /// Main model profile (provider/model). Independent of exec.model.
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    /// Resume a main conversation UUID.
+    #[arg(long, conflicts_with = "resume")]
+    session: Option<String>,
+    /// Resume the latest main conversation for the caller or current directory.
+    #[arg(long = "continue")]
+    resume: bool,
+    /// Read one JSON message with ordered content and Base64 media on stdin.
+    #[arg(long, conflicts_with = "task")]
+    json: bool,
+    /// Treat a single recording as the user's instruction. No transcription.
+    #[arg(long,value_name="FILE",conflicts_with_all=["task","json"])]
+    voice: Option<std::path::PathBuf>,
+    /// Disable the shell for this run and all its subagents.
+    #[arg(long)]
+    no_shell: bool,
+    /// Task text and @file attachments in order. Omit with --json.
+    #[arg(required_unless_present_any = ["json","voice"], num_args=1..)]
+    task: Vec<String>,
+}
+
+impl AgentArgs {
+    async fn execute(self, home: std::path::PathBuf) -> Result<Value> {
+        let message = if self.json {
+            agent_input::json(std::io::stdin().lock())?
+        } else if let Some(path) = self.voice {
+            agent_input::voice(path)?
+        } else {
+            agent_input::command(self.task)?
+        };
+        let options = agent::Options {
+            model: self.model,
+            effort: self.effort,
+            session: self.session.or_else(|| {
+                (!self.resume)
+                    .then(|| env::var("CYBERHAND_SESSION").ok())
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            }),
+            resume: self.resume,
+            no_shell: self.no_shell,
+        };
+        let cfg = Config::read(&home)?;
+        agent::run(home, cfg, options, message).await
+    }
+}
+
 fn deliver(
     response: Response,
     destination: Option<Screenshot>,
@@ -128,9 +194,14 @@ fn deliver(
 async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     let home = config::home()?;
     match cli {
+        Cli::Agent(args) => {
+            *out = json!({});
+            *out = args.execute(home).await?;
+            Ok(())
+        }
         Cli::Models => {
             let catalog = Config::read(&home)?;
-            *out = json!({"default": catalog.exec.model, "models": catalog.models});
+            *out = json!({"default": catalog.exec.model,"agent":catalog.agent.model, "models": catalog.models});
             Ok(())
         }
         Cli::Use {
@@ -251,7 +322,13 @@ fn main() {
     };
     if let Err(e) = &result {
         out["status"] = json!("error");
-        out["error"] = json!(format!("{e:#}"))
+        if let Some(err) = e.downcast_ref::<agent::UnsupportedModality>() {
+            out = json!(err);
+            out["status"] = json!("error");
+            out["error"] = json!("unsupported_modality");
+        } else {
+            out["error"] = json!(format!("{e:#}"))
+        }
     }
     if out.is_null() {
         return;
@@ -286,9 +363,12 @@ mod tests {
             Cli::try_parse_from(["cyberhand", "exec", "inspect the screen"]),
             Ok(Cli::Exec { task, .. }) if task == "inspect the screen"
         ));
-        // Reserve `run` for scripts and multi-step operations, and `agent`
-        // for the built-in planner. Neither should silently delegate a task.
-        for name in ["direct", "run", "agent"] {
+        assert!(matches!(
+            Cli::try_parse_from(["cyberhand", "agent", "--model", "test/main", "task"]),
+            Ok(Cli::Agent(_))
+        ));
+        // Scripts and multi-step operations have their own reserved verb.
+        for name in ["direct", "run"] {
             assert!(matches!(
                 Cli::try_parse_from(["cyberhand", name, "screenshot"]),
                 Err(e) if e.kind() == clap::error::ErrorKind::InvalidSubcommand
