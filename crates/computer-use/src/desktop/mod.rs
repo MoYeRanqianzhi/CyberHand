@@ -533,6 +533,9 @@ impl Desktop {
     pub fn size(&self) -> Point {
         self.capture_display().size()
     }
+    pub(crate) fn local_coordinates(&self) -> bool {
+        self.selected.is_some()
+    }
     /// The image always describes one output, even when direct pointer
     /// operations are allowed to span the full physical desktop.
     pub fn capture_display(&self) -> &Display {

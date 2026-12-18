@@ -384,8 +384,10 @@ pub fn directory() -> Result<String> {
 }
 
 impl Session {
-    #[cfg(test)]
-    fn open(
+    /// Open an append-only task journal without acquiring a desktop. Separate
+    /// host directories keep independent kinds of conversation out of one
+    /// another's resume index. An explicit UUID always means an existing log.
+    pub fn open(
         home: &Path,
         explicit: Option<String>,
         resume: bool,

@@ -391,6 +391,95 @@ pub struct Task<'a> {
 }
 
 impl Task<'_> {
+    /// Execute an ordered batch under one input lease and one continuous stop
+    /// listener. Validate the whole batch before the first side effect. A
+    /// caller must inspect the stop receipt and any partial delivery count.
+    /// Only the last operation can return an image. Coordinates are relative
+    /// to the selected output, as for a model-driven observation loop.
+    pub async fn perform_batch(
+        mut self,
+        actions: Vec<Action>,
+        stop: &config::Stop,
+        info: &mut Value,
+    ) -> Result<Option<Vec<u8>>> {
+        ensure!(
+            (1..=33).contains(&actions.len()),
+            "expected up to 32 actions and an observation"
+        );
+        info["executed"] = serde_json::json!(0);
+        let mut jpeg = None;
+        let op = &self.operator;
+        let result = op
+            .run_until_stopped(stop, async {
+                for (i, action) in actions.iter().enumerate() {
+                    ensure!(
+                        i < 32
+                            || matches!(
+                                action,
+                                Action::Screenshot | Action::ScreenshotRegion(_) | Action::Snapshot
+                            ),
+                        "too many actions"
+                    );
+                    match action {
+                        Action::Coordinate(a) => {
+                            let device = op.desktop()?;
+                            ensure!(
+                                device.local_coordinates(),
+                                "batch requires a selected display"
+                            );
+                            a.validate(device.size())?;
+                            device.validate_keys(a)?;
+                        }
+                        Action::Accessibility(a) => {
+                            op.controls()?;
+                            a.summary()?;
+                        }
+                        Action::Snapshot | Action::ListWindows => {
+                            op.controls()?;
+                        }
+                        Action::Screenshot | Action::ScreenshotRegion(_) => {
+                            let device = op.desktop()?;
+                            ensure!(i + 1 == actions.len(), "image must be last");
+                            if let Action::ScreenshotRegion(area) = action {
+                                device.resolve_region(*area)?;
+                            }
+                        }
+                        Action::ListDisplays | Action::Pointer => {
+                            anyhow::bail!("use a standalone desktop query")
+                        }
+                    }
+                }
+                let mut results = Vec::new();
+                for (index, action) in actions.into_iter().enumerate() {
+                    // Let the biased guard observe a stop even if the entire
+                    // preceding native operation completed synchronously.
+                    tokio::task::yield_now().await;
+                    op.stop_token().check()?;
+                    let (summary, data, image) = op.perform(action).await?;
+                    info["executed"] = serde_json::json!(index + 1);
+                    self.session.record("direct", &summary)?;
+                    if !data.is_null() {
+                        results.push(data);
+                    }
+                    if let Some(image) = image {
+                        if let Some((display, region)) = image.crop {
+                            describe_region(info, &display, region);
+                        }
+                        jpeg = Some(image.jpeg);
+                    }
+                }
+                info["data"] = Value::Array(results);
+                info["status"] = serde_json::json!("ok");
+                Ok(())
+            })
+            .await;
+        self.finish(result, info).await?;
+        if info["reason"] == "user_stop" {
+            jpeg = None;
+        }
+        Ok(jpeg)
+    }
+
     /// Stop input and release the desktop before any report to a model.
     /// The surviving session has no UI capabilities. Cleanup failures are
     /// secondary to the stop receipt and appear in its `cleanup_errors`.
