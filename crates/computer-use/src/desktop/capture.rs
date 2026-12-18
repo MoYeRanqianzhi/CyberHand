@@ -1,6 +1,6 @@
 //! The capture thread owns the native surface. Encoders borrow its pixels
 //! during compression and keep bounded references only for quiet bands.
-use super::{Desktop, Display, Point, Region, ScreenCapture};
+use super::{Desktop, Display, Region, ScreenCapture};
 use anyhow::{Context, Result};
 use encode::Encoder;
 use std::{
@@ -48,13 +48,14 @@ impl Activity {
     }
 }
 
-// In-process surfaces stay bound to one output and size. The isolated
-// process owns its own binding and can replace it between requests.
+// In-process readers stay bound to one output. A crop may resize inside
+// that binding. The isolated process can also switch between outputs.
 pub(super) enum Worker {
     Local {
         display: Display,
-        size: Point,
-        send: SyncSender<(Point, Request)>,
+        #[cfg(windows)]
+        small_only: bool,
+        send: SyncSender<(Region, Request)>,
     },
     #[cfg(windows)]
     Isolated(SyncSender<((Display, Region), Request)>),
@@ -84,9 +85,18 @@ impl Worker {
             Self::Isolated(send) => submit_to(send, (display.clone(), region), request),
             Self::Local {
                 display: bound,
-                size,
+                #[cfg(windows)]
+                small_only,
                 send,
-            } if bound == display && *size == region.size => submit_to(send, region.at, request),
+            } if bound == display => {
+                // A thumbnail must never pull a later large GDI mapping
+                // into the resident service. Route it through the helper.
+                #[cfg(windows)]
+                if *small_only && process::large(region) {
+                    return Err(request);
+                }
+                submit_to(send, region, request)
+            }
             _ => Err(request),
         }
     }
@@ -199,7 +209,7 @@ impl Desktop {
             return ready.await.context("screenshot worker stopped")?;
         }
 
-        let (send, receive) = mpsc::sync_channel::<(Point, Request)>(0);
+        let (send, receive) = mpsc::sync_channel::<(Region, Request)>(0);
         thread.spawn(move || {
             let _permit = permit;
             let setup = ScreenCapture::for_region(&output, region)
@@ -245,21 +255,42 @@ impl Desktop {
                 if SLOTS.available_permits() == 0 {
                     break;
                 }
-                let Ok((origin, next)) = receive.recv_timeout(IDLE) else {
+                let Ok((region, next)) = receive.recv_timeout(IDLE) else {
                     break;
                 };
-                // Wait for another live request before starting the device.
+                if next.is_closed() {
+                    break;
+                }
+                // Validate a new size on the bound output before allocating
+                // bands. A different stride invalidates all reference pixels
+                // and compressed lengths, even for an equal pixel count.
+                let resized = screen.size() != region.size;
+                if resized {
+                    match screen
+                        .resize(region)
+                        .and_then(|()| Encoder::new(region.size))
+                    {
+                        Ok(new) => encoder = new,
+                        Err(error) => {
+                            let _ = next.send(Err(error));
+                            break;
+                        }
+                    }
+                }
                 #[cfg(windows)]
-                if !next.is_closed() && moving {
+                if resized {
+                    activity = Activity::default();
+                } else if moving {
                     screen.prepare_stream();
                 }
-                at = origin;
+                at = region.at;
                 request = next;
             }
         })?;
         self.screenshots.set(Some(Worker::Local {
             display: display.clone(),
-            size: region.size,
+            #[cfg(windows)]
+            small_only: self.isolate_capture,
             send,
         }));
         ready.await.context("screenshot worker stopped")?
@@ -270,6 +301,36 @@ impl Desktop {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[cfg(windows)]
+    #[test]
+    fn warm_thumbnail_cannot_bypass_capture_isolation() {
+        let display = Display {
+            id: "test".into(),
+            origin: [0, 0],
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        // Leave room in the channel to distinguish a policy rejection
+        // from an unavailable reader, without starting a native capture.
+        let (send, receive) = mpsc::sync_channel(1);
+        let worker = Worker::Local {
+            display: display.clone(),
+            small_only: true,
+            send,
+        };
+        let (request, _ready) = oneshot::channel();
+        let request = worker
+            .submit(&display, display.bounds(), request)
+            .unwrap_err();
+        let crop = Region {
+            at: [1, 3],
+            size: [321, 201],
+        };
+        assert!(worker.submit(&display, crop, request).is_ok());
+        assert_eq!(receive.try_recv().unwrap().0, crop);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -379,6 +440,19 @@ mod tests {
             capture().await?.await??;
         }
         released().await?;
+
+        // Alternate the stride without changing the pixel count, grow to
+        // the full output, then shrink to an odd crop. Neither stride nor
+        // JPEG headers may survive a change of shape.
+        for size in [[3, 5], [5, 3], display.size(), [7, 3]] {
+            let region = Region {
+                at: display.origin,
+                size,
+            };
+            let bytes = desktop.capture_jpeg(display, region).await?.await??;
+            let header = turbojpeg::read_header(&bytes)?;
+            assert_eq!([header.width as i32, header.height as i32], size);
+        }
 
         // A reused surface must check the full rectangle, even when its
         // first pixel is on the original display and its size is unchanged.

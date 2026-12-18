@@ -300,6 +300,17 @@ impl ScreenCapture {
         self.region.size
     }
 
+    // Both the DIB stride and the staging texture belong to the original
+    // dimensions. Release them on their owning thread. The next native
+    // read verifies the display again before allocating the new bitmap.
+    pub(super) fn resize(&mut self, region: Region) -> Result<()> {
+        self.display.check_region(region)?;
+        self.bitmap = None;
+        self.acceleration = duplication::Stream::default();
+        self.region = region;
+        Ok(())
+    }
+
     /// Prepare a long-running stream. Initialization overlaps ordinary GDI
     /// reads. A short-lived embedder can omit this to avoid loading GPU
     /// drivers into its process. Only large frames justify GPU readback.

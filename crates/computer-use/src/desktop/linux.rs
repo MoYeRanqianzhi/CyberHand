@@ -542,22 +542,26 @@ struct SharedFrame {
     id: u32,
     data: *mut std::ffi::c_void,
     len: usize,
+    oversized: bool,
 }
 impl SharedFrame {
     fn attach(conn: &RustConnection, len: usize) -> Result<Self> {
-        use rustix::{fs::*, mm::*};
         let version = conn.shm_query_version()?.reply()?;
         ensure!(
             (version.major_version, version.minor_version) >= (1, 2),
             "MIT-SHM fd transfer unavailable"
         );
+        Self::map(conn, conn.generate_id()?, len)
+    }
+
+    fn map(conn: &RustConnection, id: u32, len: usize) -> Result<Self> {
+        use rustix::{fs::*, mm::*};
         let fd = memfd_create(
             c"cyberhand-frame",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )?;
         ftruncate(&fd, len as u64)?;
         fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
-        let id = conn.generate_id()?;
         // SAFETY: the sealed length cannot shrink. Only the server writes,
         // between the request and reply. Drop closes our mapping even if
         // the server refuses fd passing (for example over remote X11).
@@ -571,9 +575,23 @@ impl SharedFrame {
                 0,
             )?
         };
-        let frame = Self { id, data, len };
+        let frame = Self {
+            id,
+            data,
+            len,
+            oversized: false,
+        };
         conn.shm_attach_fd(id, fd, false)?.check()?;
         Ok(frame)
+    }
+
+    // A single detail crop can separate two full-screen observations.
+    // Grow immediately, but trim more than 4 MiB of spare capacity only
+    // after two consecutive small reads, even if their sizes are equal.
+    fn needs_remap(&mut self, bytes: usize) -> bool {
+        let previous = self.oversized;
+        self.oversized = self.len > bytes + (4 << 20);
+        self.len < bytes || previous && self.oversized
     }
 }
 impl Drop for SharedFrame {
@@ -630,13 +648,8 @@ impl ScreenCapture {
             }
         };
         selected.display.check_region(region)?;
-        let size = region.size;
-        let bytes = size[0] as u64 * size[1] as u64 * 4;
-        ensure!(
-            bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
-            "desktop frame too large"
-        );
-        let shared = SharedFrame::attach(&conn, bytes as usize).ok();
+        let bytes = Self::frame_bytes(region.size)?;
+        let shared = SharedFrame::attach(&conn, bytes).ok();
         Ok(Self {
             conn,
             root,
@@ -649,6 +662,42 @@ impl ScreenCapture {
 
     pub fn size(&self) -> Point {
         self.region.size
+    }
+
+    // A checked X11 rectangle has positive 16-bit dimensions. Its byte
+    // count must fit both the reply size and a Rust slice.
+    fn frame_bytes([w, h]: Point) -> Result<usize> {
+        let bytes = w as u64 * h as u64 * 4;
+        ensure!(
+            bytes <= u32::MAX as u64 && bytes <= isize::MAX as u64,
+            "desktop frame too large"
+        );
+        Ok(bytes as usize)
+    }
+
+    // GetImage packs rows according to the requested width. A smaller
+    // rectangle can use the prefix of the same mapping.
+    pub(super) fn resize(&mut self, region: Region) -> Result<()> {
+        self.selected.display.check_region(region)?;
+        Self::frame_bytes(region.size)?;
+        self.region = region;
+        Ok(())
+    }
+
+    fn prepare_mapping(&mut self, bytes: usize) -> Result<()> {
+        if let Some(frame) = &mut self.shared
+            && frame.needs_remap(bytes)
+        {
+            // Requests on this connection execute in order. Reuse the
+            // segment ID after detach so repeated growth never consumes
+            // more server resources. A failed attach leaves GetImage.
+            let id = frame.id;
+            let detach = self.conn.shm_detach(id)?;
+            self.shared = None;
+            self.shared = SharedFrame::map(&self.conn, id, bytes).ok();
+            detach.check()?;
+        }
+        Ok(())
     }
 
     /// The slice is valid until the next frame. Check the selected output
@@ -676,6 +725,9 @@ impl ScreenCapture {
             at: origin,
             size: self.region.size,
         })?;
+        let [w, h] = self.region.size;
+        let bytes = w as usize * h as usize * 4;
+        self.prepare_mapping(bytes)?;
         // MappingNotify is broadcast even to a read-only connection. A
         // long-lived video stream must not accumulate keyboard map events.
         while self.conn.poll_for_event()?.is_some() {}
@@ -692,7 +744,6 @@ impl ScreenCapture {
             Ok(())
         };
         if let Some(frame) = &self.shared {
-            let [w, h] = self.region.size;
             let image = self.conn.shm_get_image(
                 self.root,
                 origin[0].try_into()?,
@@ -707,12 +758,13 @@ impl ScreenCapture {
             validate()?;
             let image = image.reply()?;
             ensure!(
-                image.size as usize == frame.len,
+                image.size as usize == bytes && bytes <= frame.len,
                 "unexpected shared pixel format"
             );
-            // SAFETY: the reply completes the server write. The next
-            // request requires an exclusive borrow of this same stream.
-            Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), frame.len) })
+            // SAFETY: the reply completes the server write. Expose only
+            // its initialized prefix. The next request requires an
+            // exclusive borrow of this same stream.
+            Ok(unsafe { std::slice::from_raw_parts(frame.data.cast(), bytes) })
         } else {
             // Release the previous packet before reading another full frame.
             self.owned = Vec::new();
@@ -1616,6 +1668,26 @@ mod tests {
             |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
         ensure!(original.len() == 1 && original[0].name == atom(b"screen")?);
         ensure!(original[0].outputs.len() == 1);
+        // A full 1600x900 frame exceeds the spare mapping budget. The
+        // first detail view reuses it, two successive views give it up.
+        let mut stream = ScreenCapture::open()?;
+        let full = stream.region;
+        let small = Region {
+            at: full.at,
+            size: [31, 17],
+        };
+        for area in [small, full, small] {
+            stream.resize(area)?;
+            stream.frame()?;
+            if let Some(frame) = &stream.shared {
+                assert_eq!(frame.len, 1600 * 900 * 4);
+            }
+        }
+        assert_eq!(stream.frame()?.len(), 31 * 17 * 4);
+        if let Some(frame) = &stream.shared {
+            assert_eq!(frame.len, 31 * 17 * 4);
+        }
+        drop(stream);
         let left = randr::MonitorInfo {
             name: atom(b"left")?,
             width: 900,
@@ -1664,6 +1736,32 @@ mod tests {
         assert_eq!(first.len(), 700 * 600 * 4);
         assert_eq!(&first[..3], &[0x56, 0x34, 0x12]);
         assert_eq!(&second[..3], &[0xcc, 0xbb, 0xaa]);
+        // Rebind the same X11 reader to rectangles with different row
+        // strides. The last pixel of each short row is still in the tile.
+        // A smaller image may never expose the tail of the larger mapping.
+        let target = desktop.capture_display();
+        let mut tile = ScreenCapture::for_region(
+            target,
+            Region {
+                at: target.origin,
+                size: [1, 1],
+            },
+        )?;
+        let segment = tile.shared.as_ref().map(|s| s.id);
+        for size in [[7, 5], [5, 7], target.size(), [3, 5]] {
+            tile.resize(Region {
+                at: target.origin,
+                size,
+            })?;
+            assert_eq!(tile.shared.as_ref().map(|s| s.id), segment);
+            let pixels = tile.frame()?;
+            assert_eq!(pixels.len(), (size[0] * size[1] * 4) as usize);
+            for row in pixels.chunks_exact(size[0] as usize * 4).take(5) {
+                let x = (size[0].min(7) as usize - 1) * 4;
+                assert_eq!(&row[x..x + 3], &[0xcc, 0xbb, 0xaa]);
+            }
+        }
+        drop(tile);
         conn.free_gc(gc)?.check()?;
         // Change the binding while the pixel reader is warm, then restore
         // it before exercising the independent JPEG worker. Two concurrent
@@ -1706,12 +1804,16 @@ mod tests {
             assert!(tile.frame().is_err());
             assert!(desktop.native.verify(&target).is_err());
             desktop.native.verify(&secondary)?;
-            assert!(
-                desktop
-                    .capture_jpeg(&target, target.bounds())
-                    .await
-                    .is_err()
-            );
+            // Changing crop dimensions must not rebind a stale selection.
+            let crop = if change_origin {
+                Region {
+                    at: target.origin,
+                    size: [17, 3],
+                }
+            } else {
+                target.bounds()
+            };
+            assert!(desktop.capture_jpeg(&target, crop).await.is_err());
             desktop.refresh()?;
             let updated = desktop.capture_display();
             assert_eq!(updated.size(), target.size());

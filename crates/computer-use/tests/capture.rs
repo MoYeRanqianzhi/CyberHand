@@ -165,16 +165,16 @@ async fn measure_screenshots() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires an interactive desktop, run in release mode with --nocapture"]
 async fn measure_moving_regions() -> Result<()> {
-    // Change only the origin. The same two crops occur equally often in
-    // both workloads, so differences in image detail don't favor either.
+    // Fixed and panning workloads visit the same two rectangles equally
+    // often. Also change each dimension by one pixel to exercise a new
+    // stride while keeping image detail and encode work comparable.
     let desktop = Desktop::open()?;
     let display = desktop.capture_display();
-    for size in [[32, 32], [320, 200]] {
-        let [w, h] = size;
+    for [w, h] in [[32, 32], [320, 200], [1280, 800]] {
         if display.width < 2 * w || display.height < h {
             continue;
         }
-        for moving in [false, true] {
+        for (moving, resize) in [(false, false), (true, false), (true, true)] {
             let mut times = Vec::new();
             let mut first = Vec::new();
             for side in [0, 1] {
@@ -184,6 +184,11 @@ async fn measure_moving_regions() -> Result<()> {
                 for i in 0..=40 {
                     let right = if moving { (side + i) % 2 } else { side };
                     let at = display.desktop_point([right * w, 0])?;
+                    let size = if resize && right == 1 {
+                        [w - 1, h - 1]
+                    } else {
+                        [w, h]
+                    };
                     let start = Instant::now();
                     let mut request = Request::new(
                         Action::ScreenshotRegion(Region { at, size }),
@@ -210,7 +215,7 @@ async fn measure_moving_regions() -> Result<()> {
                 }
             }
             report(
-                &format!("{w}x{h} moving={moving} first_ms={first:.3?}"),
+                &format!("{w}x{h} moving={moving} resize={resize} first_ms={first:.3?}"),
                 times,
             );
         }

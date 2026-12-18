@@ -158,8 +158,10 @@ def exercise(binary):
             with marker(primary) as (fill, cx, cy, _):
                 fill(True, split=True)
                 probes = [(cx - 24, cy, 12, False), (cx + 24, cy, 12, True)]
-                for probe in probes * 4:
-                    shot(primary, (probe[0] - 16, cy - 16, 32, 32), probes=[probe])
+                for width, height in [(32, 32), (32, 32), (31, 33), (33, 31)]:
+                    for probe in probes:
+                        shot(primary, (probe[0] - width // 2, cy - height // 2, width, height),
+                             probes=[probe])
             assert not parent.children()
             snapshots = []
             for burst in range(3):
@@ -192,12 +194,13 @@ def exercise(binary):
                     if min(other["width"], other["height"]) >= 256:
                         # Switch between equal-sized crops so a size change
                         # alone cannot invalidate the previous binding.
-                        with marker(other) as (paint, x, y, _):
+                        with marker(other) as (paint, x, y, covers):
                             shot(primary, (0, 0, 96, 96))
                             for white in [False, True]:
                                 paint(white)
                                 shot(other, (x - 48, y - 48, 96, 96), probes=[(x, y, 28, white)])
                             shot(other, probes=[(x, y, 28, True)])
+                            log(burst=burst, secondary_origin=other["origin"], covers_pointer=covers)
                     else:
                         shot(other)
                     assert parent.children() == [worker], "switch restarted the capture process"
