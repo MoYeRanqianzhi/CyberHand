@@ -16,20 +16,25 @@ impl Backdrop {
     /// the lettering and the highlights back through the blur.
     pub fn behind(window: &Window, scale: f32) -> Result<Self> {
         let origin = window.inner_position()?;
-        let at = [origin.x, origin.y];
+        let size = window.inner_size();
+        Self::sample([origin.x, origin.y], size.width, size.height, scale)
+    }
+
+    // The central voice strip may expand into the full text editor.
+    // Sample that full extent once while both are still invisible.
+    pub fn sample(at: [i32; 2], width: u32, height: u32, scale: f32) -> Result<Self> {
         let display = displays()?
             .into_iter()
             .find(|d| d.contains(at))
             .context("input window outside the desktop")?;
-        let size = window.inner_size();
         let mut capture = ScreenCapture::for_region(
             &display,
             Region {
                 at,
-                size: [size.width as i32, size.height as i32],
+                size: [width as i32, height as i32],
             },
         )?;
-        Ok(Self::blur(capture.frame()?, size.width, size.height, scale))
+        Ok(Self::blur(capture.frame()?, width, height, scale))
     }
 
     /// Average four logical pixels per side before applying a separable

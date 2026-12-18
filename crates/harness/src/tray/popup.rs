@@ -5,7 +5,7 @@ use crate::{
     input::Line,
     palette::Panel,
     placement::{monitor_at, usable},
-    render::Canvas,
+    render::{Canvas, Frame, Graphics},
     tooltip::Popup,
 };
 use anyhow::{Context, Result};
@@ -37,6 +37,7 @@ impl TrayMenu {
         anchor: [i32; 2],
         controls: &Controls,
         canvas: Option<&Canvas>,
+        cached: Option<&Graphics>,
     ) -> Result<Self> {
         let screen = monitor_at(events, Some(anchor)).context("no screen for tray")?;
         let area = usable(&screen);
@@ -60,7 +61,7 @@ impl TrayMenu {
             area,
             scale,
         };
-        view.show(events, canvas)?;
+        view.show(events, canvas, cached)?;
         Ok(view)
     }
 
@@ -68,19 +69,39 @@ impl TrayMenu {
         self.panel.popup.as_ref().unwrap().window.id()
     }
 
-    fn show(&mut self, events: &ActiveEventLoop, canvas: Option<&Canvas>) -> Result<()> {
+    fn show(
+        &mut self,
+        events: &ActiveEventLoop,
+        canvas: Option<&Canvas>,
+        cached: Option<&Graphics>,
+    ) -> Result<()> {
         let contents = self.panel.contents(&mut self.line, self.scale, WIDTH);
         let size = PhysicalSize::new(contents.width, contents.height);
         let at = position(self.area, self.anchor, size);
         let window = Popup::window(events, at, size, true, false)?;
-        let popup = Popup::present(
-            window,
-            canvas,
-            self.scale,
-            contents,
-            None,
-            Some(&mut self.line),
-        )?;
+        let mut frame = Frame {
+            scale: self.scale,
+            info: contents.info,
+            ..Default::default()
+        };
+        let canvas = if let Some(parent) = canvas {
+            parent.detail(window.clone(), &contents.mask, None, &mut frame)?
+        } else {
+            // A hidden editor still owns a compiled pipeline, but no
+            // backdrop or glyph mask suitable for use by the tray.
+            let bg = crate::glass::Backdrop::behind(&window, self.scale)?;
+            self.line.width = contents.width;
+            self.line.height = contents.height;
+            self.line.mask = contents.mask;
+            pollster::block_on(Canvas::new(
+                window.clone(),
+                &self.line,
+                &bg,
+                &mut frame,
+                cached,
+            ))?
+        };
+        let popup = Popup::present(window, canvas, frame)?;
         popup.window.set_cursor(CursorIcon::Pointer);
         self.focused = false;
         #[cfg(windows)]
@@ -106,7 +127,7 @@ impl TrayMenu {
         let old = self.panel.popup.take().unwrap();
         old.window.set_visible(false);
         navigate(self);
-        self.show(events, Some(&old.canvas))
+        self.show(events, Some(&old.canvas), None)
     }
 
     pub fn handle(

@@ -207,10 +207,12 @@ impl Placement {
     // wide editor back on screen if the narrow strip was near an edge.
     pub fn for_mode(mut self, native: bool) -> Self {
         if native {
+            let full = self.size.width;
             self.size.width = self
                 .size
                 .width
                 .min((VOICE_WIDTH * self.scale).round() as u32);
+            self.position.x += (full / 2) as i32 - (self.size.width / 2) as i32;
         }
         self
     }
@@ -372,6 +374,9 @@ mod tests {
         for dpi in [1., 1.25, 1.5, 2.] {
             let mut full = Placement::within(bounds, dpi);
             let mut strip = Placement::within(bounds, dpi).for_mode(true);
+            // The very first mapped frame after a hotkey is already
+            // narrow and centered, even on a negative-origin monitor.
+            assert_eq!(strip.position.x + strip.size.width as i32 / 2, -960);
             strip.recenter(full.position, full.size.width, bounds);
             assert_eq!(strip.position.x + strip.size.width as i32 / 2, -960);
             assert_eq!(strip.size.width, (416. * dpi) as u32);

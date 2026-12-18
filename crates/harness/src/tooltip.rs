@@ -151,7 +151,13 @@ impl Popup {
             y.clamp(top, (bottom - size.height as i32).max(top)),
         );
         let window = Self::window(events, at, size, false, center.is_some())?;
-        Self::present(window, Some(canvas), scale, contents, photo, None)
+        let mut frame = Frame {
+            scale,
+            info: contents.info,
+            ..Default::default()
+        };
+        let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
+        Self::present(window, canvas, frame)
     }
 
     pub fn window(
@@ -220,31 +226,7 @@ impl Popup {
         Ok(window)
     }
 
-    pub fn present(
-        window: Arc<Window>,
-        parent: Option<&Canvas>,
-        scale: f32,
-        contents: Contents,
-        photo: Option<&image::RgbaImage>,
-        line: Option<&mut crate::input::Line>,
-    ) -> Result<Self> {
-        let mut frame = Frame {
-            scale,
-            info: contents.info,
-            ..Default::default()
-        };
-        let mut canvas = if let Some(parent) = parent {
-            parent.detail(window.clone(), &contents.mask, photo, &mut frame)?
-        } else {
-            // A tray menu can be the only mapped window. Allocate a device
-            // on demand and release it along with this temporary surface.
-            let bg = crate::glass::Backdrop::behind(&window, scale)?;
-            let line = line.context("missing menu text")?;
-            line.width = contents.width;
-            line.height = contents.height;
-            line.mask = contents.mask;
-            pollster::block_on(Canvas::new(window.clone(), line, &bg, &mut frame))?
-        };
+    pub fn present(window: Arc<Window>, mut canvas: Canvas, frame: Frame) -> Result<Self> {
         canvas.draw(&frame)?;
         window.set_visible(true);
         window.request_redraw();

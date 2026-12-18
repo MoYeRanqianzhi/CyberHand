@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! Desktop preview. The tray owns the process lifetime. GPU resources and
-//! decoded thumbnails belong only to an open input window.
+//! Desktop preview. The tray owns the process lifetime. Only the compiled
+//! renderer and font database are shared across input window lifetimes.
 mod controls;
 mod glass;
 mod input;
@@ -21,7 +21,7 @@ use glass::Backdrop;
 use input::{Action, Input, Line, Task};
 use palette::Panel;
 use placement::{Placement, Target, text_origin};
-use render::{Canvas, Frame};
+use render::{Canvas, Frame, Graphics};
 use settings::Setting;
 use std::{
     sync::Arc,
@@ -65,17 +65,26 @@ struct Preview {
     request: Option<Command>,
 }
 
+struct Resources {
+    gpu: Graphics,
+    fonts: cosmic_text::FontSystem,
+}
+
 impl Preview {
-    fn open(events: &ActiveEventLoop, input: Input) -> Result<Self> {
+    fn open(events: &ActiveEventLoop, input: Input, resources: Option<Resources>) -> Result<Self> {
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
         let pointer = cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0);
         let monitor = placement::monitor_at(events, pointer).context("no desktop display")?;
+        let full = Placement::on(&monitor, monitor.scale_factor());
+        let sample = [full.position.x, full.position.y];
+        let width = full.size.width;
+        let compact = input.native();
         let Placement {
             position,
             size,
             scale,
-        } = Placement::on(&monitor, monitor.scale_factor());
+        } = full.for_mode(compact);
         let attrs = Window::default_attributes()
             .with_title("CyberHand Harness")
             .with_visible(false)
@@ -110,18 +119,28 @@ impl Preview {
         }
         let mut frame = Frame {
             scale,
+            backdrop_fraction: size.width as f32 / width as f32,
             ..Frame::default()
         };
-        let mut line = Line::new(window.inner_size().width, scale);
+        let (mut line, graphics) = match resources {
+            Some(r) => (Line::with_fonts(size.width, scale, r.fonts), Some(r.gpu)),
+            None => (Line::new(size.width, scale), None),
+        };
         line.layout(&input, &mut frame);
-        let bg = Backdrop::behind(&window, scale)?;
-        let canvas = pollster::block_on(Canvas::new(window.clone(), &line, &bg, &mut frame))?;
+        let bg = Backdrop::sample(sample, width, size.height, scale)?;
+        let canvas = pollster::block_on(Canvas::new(
+            window.clone(),
+            &line,
+            &bg,
+            &mut frame,
+            graphics.as_ref(),
+        ))?;
         let now = Instant::now();
         let mut preview = Self {
             window,
             canvas,
             input,
-            compact: false,
+            compact,
             line,
             frame,
             opened: now,
@@ -729,6 +748,7 @@ enum SettingsError {
 struct App {
     preview: Option<Preview>,
     parked: Input,
+    resources: Option<Resources>,
     controls: Controls,
     tray: Option<Tray>,
     menu: Option<tray::TrayMenu>,
@@ -754,7 +774,11 @@ impl App {
             v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
-            let v = Preview::open(events, std::mem::take(&mut self.parked))?;
+            let v = Preview::open(
+                events,
+                std::mem::take(&mut self.parked),
+                self.resources.take(),
+            )?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
             if self.controls.wake_failed {
@@ -851,14 +875,17 @@ impl App {
                     v.input.pending.clear();
                     v.input.cancel_voice();
                     v.input.hovering_files = false;
-                    self.parked = std::mem::take(&mut v.input);
-                    drop(v);
-                    // Software Vulkan can leave large, now unused arenas
-                    // in glibc after destroying its compiler and surfaces.
-                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    unsafe {
-                        libc::malloc_trim(0);
-                    }
+                    self.parked = v.input;
+                    self.resources = Some(Resources {
+                        gpu: v.canvas.renderer.gpu.clone(),
+                        fonts: v.line.into_fonts(),
+                    });
+                }
+                // Return unused software renderer and decoder arenas to
+                // the OS after the per-window resources have been dropped.
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                unsafe {
+                    libc::malloc_trim(0);
                 }
                 self.sync_tray();
             }
@@ -1091,6 +1118,7 @@ impl ApplicationHandler<Event> for App {
                     [x, y],
                     &self.controls,
                     self.preview.as_ref().map(|v| &v.canvas),
+                    self.resources.as_ref().map(|r| &r.gpu),
                 ) {
                     Ok(menu) => {
                         self.menu = Some(menu);
