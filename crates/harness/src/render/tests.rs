@@ -67,6 +67,10 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
         let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
         let renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?;
         let mut target = offscreen::Offscreen::new(&renderer.device, w, h, format);
+        // On a live desktop the shader supplies only reflections and
+        // controls. Leave room for the compositor's separate text mask.
+        let mut live = offscreen::Offscreen::new(&renderer.device, w, h + line.height, format);
+        let pixel = |x: u32, y: u32| (4 * (y * w + x)) as usize;
         for (state, action, seconds) in [
             ("empty", Action::Voice, 0.),
             ("typing", Action::Send, 2.),
@@ -88,22 +92,24 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             assert_eq!(frame.action, action);
             renderer.update_text(&line);
             frame.seconds = seconds;
+            frame.live = true;
+            let layer = live.draw(&renderer, &frame)?;
+            // Measure the lens by coverage. Its color and highlights
+            // change with time and should never define the hit geometry.
+            let alpha = |x, y| layer[pixel(x, y) + 3];
+            let mut face = (1074..1162).filter(|&x| alpha(x, 120) > 115);
+            assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
+            assert!(alpha(900, 120) < 13);
+            frame.live = false;
             let pixels = target.draw(&renderer, &frame)?;
             assert_eq!(pixels[3], 0);
             assert!(pixels[4 * (w * h / 2 + w / 2) as usize + 3] > 200);
             // Measure the rendered silhouette at 2x, excluding the low
             // alpha shadow. This catches a shifted origin or mismatched
             // uniform layout even if the placement arithmetic is correct.
-            let pixel = |x: u32, y: u32| (4 * (y * w + x)) as usize;
             let inside = |x, y| pixels[pixel(x, y) + 3] > 128;
             assert_eq!((0..w).filter(|&x| inside(x, 120)).count(), 1120);
             assert_eq!((0..h).filter(|&y| inside(w / 2, y)).count(), 128);
-            if i == "pearl" {
-                // Sample only the control area. The bevel has a dark
-                // inner rim of its own near the right edge.
-                let mut face = (1074..1162).filter(|&x| pixels[pixel(x, 120)] < 128);
-                assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
-            }
             // The light side of a split desktop should remain clear even
             // when the prompt begins on the dark side.
             if i == "split" {

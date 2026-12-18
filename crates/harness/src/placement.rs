@@ -9,7 +9,7 @@ use winit::{
 // targets share the same center line, including on fractional-DPI displays.
 pub const GLASS_WIDTH: f32 = 560.;
 pub const GLASS_HEIGHT: f32 = 64.;
-pub const CORNER: f32 = 21.;
+pub const CORNER: f32 = GLASS_HEIGHT * 0.5;
 pub const SHADOW: f32 = 32.;
 pub const WIDTH: f32 = GLASS_WIDTH + 2. * SHADOW;
 pub const HEIGHT: f32 = GLASS_HEIGHT + 2. * SHADOW;
@@ -144,6 +144,35 @@ fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
         x.checked_add_unsigned(values.next()?)?,
         y.checked_add_unsigned(values.next()?)?,
     ])
+}
+
+/// Set the initial EWMH state before mapping. Some taskbars list even
+/// utility windows unless they explicitly opt out. Preserve any existing
+/// state atoms, including the window manager's stacking preference.
+#[cfg(target_os = "linux")]
+pub fn skip_taskbar(window: &winit::window::Window) -> anyhow::Result<()> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{
+        protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
+        wrapper::ConnectionExt as _,
+    };
+    let id = match window.window_handle()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => anyhow::bail!("expected an X11 window"),
+    };
+    let (conn, _) = x11rb::connect(None)?;
+    let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
+    let skip = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")?;
+    conn.change_property32(
+        PropMode::APPEND,
+        id,
+        state.reply()?.atom,
+        AtomEnum::ATOM,
+        &[skip.reply()?.atom],
+    )?
+    .check()?;
+    Ok(())
 }
 
 #[cfg(test)]
