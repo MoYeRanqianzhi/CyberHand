@@ -1,0 +1,135 @@
+//! Deterministic backgrounds exercise the same shader without capturing a
+//! user's desktop. Only this test binary can export frames to PNG.
+use super::*;
+use crate::{
+    input::Input,
+    placement::{HEIGHT, WIDTH},
+};
+
+// Thin ridges and curved bands make it easy to see where light is bent
+// at the lip, where the desktop is defocused, and where it is untouched.
+fn wallpaper(x: f32, y: f32) -> [u8; 4] {
+    let t = y * 0.26 + (x * 5.3 + 0.4).cos() * 0.23 + x * 0.63;
+    let v = (t * 4.4).fract();
+    let rim = (-60. * v).exp();
+    let light = v * v * 0.46 + rim * 0.45;
+    let hue = (x * 4.5 - y * 0.5).sin() * 0.5 + 0.5;
+    let rgb = [
+        0.09 + 0.59 * hue,
+        0.24 + 0.15 * hue,
+        0.54 + 0.19 * (1. - hue),
+    ]
+    .map(|c| (255. * (c + light)) as u8);
+    [rgb[2], rgb[1], rgb[0], 255]
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn preview_glass_on_contrasting_desktops() -> Result<()> {
+    let dir = std::env::var_os("CYBERHAND_HARNESS_PREVIEW").map(std::path::PathBuf::from);
+    if let Some(path) = &dir {
+        std::fs::create_dir_all(path)?;
+    }
+    let w = (WIDTH * 2.) as u32;
+    let h = (HEIGHT * 2.) as u32;
+    let instance = instance();
+    let mut line = Line::new(w, 2.);
+    for (i, color) in [
+        ("pearl", [235, 229, 224, 255]),
+        ("night", [53, 34, 26, 255]),
+        ("split", [0; 4]),
+        ("silk", [0; 4]),
+    ] {
+        let mut desktop = color.repeat((w * h) as usize);
+        if i == "split" || i == "silk" {
+            for (j, p) in desktop.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = (j as u32 % w) as f32 / w as f32;
+                let y = (j as u32 / w) as f32 / h as f32;
+                let tone = if i == "silk" {
+                    wallpaper(x, y)
+                } else if x + y * 0.18 < 0.52 {
+                    [74, 39, 15, 255]
+                } else {
+                    [208, 222, 249, 255]
+                };
+                p.copy_from_slice(&tone);
+            }
+        }
+        let bg = Backdrop::blur(&desktop, w, h, 2.);
+        let mut frame = Frame {
+            scale: 2.,
+            blink: 1.,
+            ..Frame::default()
+        };
+        let mut input = Input::default();
+        line.layout(&input, &mut frame);
+        let format = TextureFormat::Rgba8Unorm;
+        let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
+        let renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?;
+        let mut target = offscreen::Offscreen::new(&renderer.device, w, h, format);
+        for (state, action, seconds) in [
+            ("empty", Action::Voice, 0.),
+            ("typing", Action::Send, 2.),
+            ("running", Action::Stop, 3.),
+            ("steer", Action::Steer, 4.),
+            ("stopped", Action::Start, 5.),
+        ] {
+            match action {
+                Action::Voice => {}
+                Action::Send => input.replace("把今天的会议记录整理成一份简报"),
+                Action::Stop => assert_eq!(input.activate(true), Some(Action::Send)),
+                Action::Steer => input.replace("把待办事项放在最前面"),
+                Action::Start => {
+                    assert_eq!(input.activate(true), Some(Action::Steer));
+                    assert_eq!(input.activate(false), Some(Action::Stop));
+                }
+            }
+            line.layout(&input, &mut frame);
+            assert_eq!(frame.action, action);
+            renderer.update_text(&line);
+            frame.seconds = seconds;
+            let pixels = target.draw(&renderer, &frame)?;
+            assert_eq!(pixels[3], 0);
+            assert!(pixels[4 * (w * h / 2 + w / 2) as usize + 3] > 200);
+            // Measure the rendered silhouette at 2x, excluding the low
+            // alpha shadow. This catches a shifted origin or mismatched
+            // uniform layout even if the placement arithmetic is correct.
+            let pixel = |x: u32, y: u32| (4 * (y * w + x)) as usize;
+            let inside = |x, y| pixels[pixel(x, y) + 3] > 128;
+            assert_eq!((0..w).filter(|&x| inside(x, 120)).count(), 1120);
+            assert_eq!((0..h).filter(|&y| inside(w / 2, y)).count(), 128);
+            if i == "pearl" {
+                // Sample only the control area. The bevel has a dark
+                // inner rim of its own near the right edge.
+                let mut face = (1074..1162).filter(|&x| pixels[pixel(x, 120)] < 128);
+                assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
+            }
+            // The light side of a split desktop should remain clear even
+            // when the prompt begins on the dark side.
+            if i == "split" {
+                assert!(pixels[4 * (w * h / 2 + w * 3 / 4) as usize] > 190);
+            }
+            let Some(dir) = &dir else { continue };
+            // Composite premultiplied pixels over the unblurred desktop.
+            for (p, bg) in pixels
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(desktop.as_chunks::<4>().0)
+            {
+                let transmission = 255 - p[3] as u32;
+                for c in 0..3 {
+                    p[c] =
+                        p[c].saturating_add(((transmission * bg[2 - c] as u32 + 127) / 255) as u8);
+                }
+                p[3] = 255;
+            }
+            let out = std::fs::File::create_new(dir.join(format!("{i}-{state}.png")))?;
+            let mut encoder = png::Encoder::new(out, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(pixels)?;
+        }
+    }
+    Ok(())
+}

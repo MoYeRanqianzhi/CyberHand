@@ -1,0 +1,157 @@
+//! The desktop compositor owns the live, defocused layer. A separate
+//! premultiplied swap chain above it contains the refractive rim and ink.
+//! No background capture loop or extra window is needed for either layer.
+use crate::placement::{CORNER, GLASS_HEIGHT, SHADOW, center_y, text_origin};
+use anyhow::{Result, bail};
+use std::{
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    sync::Arc,
+};
+use windows::{
+    System::{DispatcherQueue, DispatcherQueueController},
+    UI::Composition::{
+        CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual,
+        Desktop::DesktopWindowTarget, SpriteVisual,
+    },
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            DirectComposition::{
+                COMPOSITIONOBJECT_READ, COMPOSITIONOBJECT_WRITE, DCompositionCreateSurfaceHandle,
+            },
+            Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
+        },
+        System::WinRT::{
+            Composition::{ICompositorDesktopInterop, ICompositorInterop},
+            CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        },
+    },
+    core::Interface,
+};
+use windows_numerics::{Vector2, Vector3};
+use winit::{
+    dpi::PhysicalSize,
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    window::Window,
+};
+
+/// Kept after the wgpu surface in Canvas so its borrowed handle stays
+/// valid until DXGI has released the swap chain, including on errors.
+pub(super) struct Composition {
+    root: ContainerVisual,
+    shape: CompositionRoundedRectangleGeometry,
+    backdrop: SpriteVisual,
+    overlay: SpriteVisual,
+    ink: SpriteVisual,
+    _target: DesktopWindowTarget,
+    _handle: OwnedHandle,
+    _queue: Option<DispatcherQueueController>,
+    _window: Arc<Window>,
+}
+
+impl Composition {
+    pub fn attach(window: Arc<Window>, scale: f32, ink_height: u32) -> Result<Self> {
+        let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
+            bail!("native composition needs a Win32 window");
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        // Only request a host brush when DWM supports it. Older compositors
+        // can still present the in-memory blur through a regular visual.
+        let enabled = 1i32;
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                std::ptr::from_ref(&enabled).cast(),
+                size_of_val(&enabled) as u32,
+            )?;
+        }
+        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            // Winit pumps this thread's messages and owns its COM apartment.
+            Some(unsafe {
+                CreateDispatcherQueueController(DispatcherQueueOptions {
+                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                    threadType: DQTYPE_THREAD_CURRENT,
+                    apartmentType: DQTAT_COM_NONE,
+                })?
+            })
+        };
+        let compositor = Compositor::new()?;
+        let interop: ICompositorInterop = compositor.cast()?;
+        let access = (COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE) as u32;
+        let raw = unsafe { DCompositionCreateSurfaceHandle(access, None)? };
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let surface = unsafe { interop.CreateCompositionSurfaceForHandle(raw)? };
+        let root = compositor.CreateContainerVisual()?;
+        let shape = compositor.CreateRoundedRectangleGeometry()?;
+        let backdrop = compositor.CreateSpriteVisual()?;
+        backdrop.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
+        backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+        root.Children()?.InsertAtBottom(&backdrop)?;
+
+        // Both brushes read the same presentation. Align the material to
+        // the top of the surface and the extra glyph-mask strip to the
+        // bottom. A single present keeps the caret and letters in sync.
+        let glass = compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        glass.SetStretch(CompositionStretch::None)?;
+        glass.SetVerticalAlignmentRatio(0.)?;
+        let overlay = compositor.CreateSpriteVisual()?;
+        overlay.SetBrush(&glass)?;
+        root.Children()?.InsertAtTop(&overlay)?;
+        let coverage = compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        coverage.SetStretch(CompositionStretch::None)?;
+        coverage.SetVerticalAlignmentRatio(1.)?;
+        let mask = compositor.CreateMaskBrush()?;
+        mask.SetMask(&coverage)?;
+        mask.SetSource(&super::contrast::ink(&compositor)?)?;
+        let ink = compositor.CreateSpriteVisual()?;
+        ink.SetBrush(&mask)?;
+        root.Children()?.InsertAtTop(&ink)?;
+        let desktop: ICompositorDesktopInterop = compositor.cast()?;
+        let target = unsafe { desktop.CreateDesktopWindowTarget(hwnd, false)? };
+        target.SetRoot(&root)?;
+        let size = window.inner_size();
+        let layers = Self {
+            root,
+            shape,
+            backdrop,
+            overlay,
+            ink,
+            _target: target,
+            _handle: handle,
+            _queue: queue,
+            _window: window,
+        };
+        layers.resize(size, scale, ink_height)?;
+        Ok(layers)
+    }
+
+    pub fn resize(&self, size: PhysicalSize<u32>, scale: f32, ink_height: u32) -> Result<()> {
+        let extent = Vector2::new(size.width as f32, size.height as f32);
+        self.root.SetSize(extent)?;
+        self.backdrop.SetSize(extent)?;
+        self.overlay.SetSize(extent)?;
+        // Inset the clip one logical pixel under the opaque glint. The
+        // outside shadow must not blur a rectangular patch of desktop.
+        let x = (SHADOW + 1.) * scale;
+        let h = (GLASS_HEIGHT - 2.) * scale;
+        let radius = (CORNER - 1.) * scale;
+        self.shape.SetSize(Vector2::new(extent.X - 2. * x, h))?;
+        self.shape
+            .SetOffset(Vector2::new(x, center_y(size.height, scale) - h * 0.5))?;
+        self.shape.SetCornerRadius(Vector2::new(radius, radius))?;
+        self.ink
+            .SetSize(Vector2::new(extent.X, ink_height as f32))?;
+        let [_, y] = text_origin(size.height, scale, ink_height);
+        self.ink.SetOffset(Vector3::new(0., y, 0.))?;
+        Ok(())
+    }
+
+    pub fn surface_target(&self) -> wgpu::SurfaceTargetUnsafe {
+        use std::os::windows::io::AsRawHandle;
+        wgpu::SurfaceTargetUnsafe::SurfaceHandle(self._handle.as_raw_handle())
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "cyberhand-harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "CyberHand Harness floating desktop input"
+repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+cosmic-text = "0.18.2"
+cyberhand-computer-use = { path = "../computer-use", version = "0.1.0" }
+pollster = "0.4"
+unicode-segmentation = "1"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
+
+# Keep platform graphics drivers out of the other targets and the CLI.
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["std", "dx12", "wgsl"] }
+windows = { version = "0.62", features = [
+    "Graphics_Effects", "System", "UI_Composition_Desktop", "Win32_Foundation", "Win32_Security",
+    "Win32_Graphics_DirectComposition", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_WinRT_Composition",
+    "Win32_Graphics_Direct2D", "Win32_System_WinRT_Graphics_Direct2D",
+] }
+windows-core = "0.62"
+windows-numerics = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+x11rb = "0.13"
+
+[dev-dependencies]
+png = "0.17"

@@ -56,7 +56,11 @@
 
 ## CyberHand Harness
 
-独立 Rust 包 `cyberhand-harness` 在进程内复用 Agent 和 Computer Use。原生窗口负责焦点、快捷键和系统输入法，文本单独排版，用 `wgpu` 和自研 WGSL 着色器绘制半透明输入框与流光。浮窗渲染、录音和播报所需的依赖只由外壳引入，桌面核心的光标和标签继续独立绘制。
+独立 Rust 包 `cyberhand-harness` 已提供[可交互预览](../../README.md#预览-cyberhand-harness)。`crates/harness/src/placement.rs` 统一定义可见区域、阴影、点击范围和文字位置。原生窗口处理焦点和输入法，`cosmic-text` 完成排版，`wgpu` 和自研 WGSL 绘制玻璃、图标和流光。外壳直接复用 Computer Use 采集唤出区域，桌面核心的光标和标签继续独立绘制。
+
+在有图形设备的环境中运行 `cargo test --locked -p cyberhand-harness -- --include-ignored`，检查渲染尺寸及四种背景上的五种按钮状态。设置 `CYBERHAND_HARNESS_PREVIEW` 为新的绝对目录，可导出测试图。离屏测试不含系统桌面合成，仍需在实际桌面检查透明度、字色、点击区域和多屏缩放。
+
+预览用进程内状态模拟任务。下一步接入 Agent 的实际生命周期，提交与追加引导分别送往新任务与当前任务。停止后保留可恢复的任务。确认位置偏好的配置格式后再持久化拖动结果。将唤出延迟、动画开销和隐藏后释放的资源分开测量。
 
 桌面产品与 CLI 共用 `~/.cyberhand/`（或 `CYBERHAND_HOME`）内的 `config.json`、`models.json` 和可选的 `auth.json`。预留同目录的 `app.json` 给桌面产品独有的偏好。由外壳单独读取，支持与内核相同的 JSONC 语法。内核和 CLI 不创建、不解析该文件。不要在其中重复保存共享设置。
 
