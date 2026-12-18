@@ -138,14 +138,17 @@ def exercise(binary, env):
     canvas.bind("<B1-Motion>", lambda e: record("move", e))
     canvas.bind("<ButtonRelease>", lambda e: record("up", e))
 
+    tick = tk.BooleanVar(window)
+
     def pump(until):
-        # Tk compresses pending motion events when its main loop is blocked.
-        # Pump on the owner thread while the CLI runs in a different process.
+        # Check the subprocess and input state every millisecond. Keep Tk
+        # dispatching events during the wait, since a sleeping GUI thread
+        # can merge consecutive moves even when X11 received every vertex.
         limit = time.monotonic() + 15
         while not until():
             assert time.monotonic() < limit, events[-4:]
-            window.update()
-            time.sleep(.001)
+            window.after(1, tick.set, True)
+            window.wait_variable(tick)
         window.update()
 
     def wait_for_text(field, pending):
