@@ -1,22 +1,45 @@
 // Distances are in logical pixels. The narrow specular edges and caret use
 // the physical pixel size so they stay sharp at fractional desktop scales.
+struct Item {
+    center: vec2f, halfWidth: f32, kind: f32,
+    angle: f32, lift: f32, photo: f32, card: f32,
+}
+
 struct Frame {
     pixels: vec2f, scale: f32, time: f32,
     caret: f32, anchor: f32, blink: f32, hover: f32,
     filled: f32, voice: f32, composition: vec2f,
     action: f32, live: f32, textOrigin: vec2f,
     centerY: f32, shadow: f32, halfHeight: f32, corner: f32,
-    inset: f32, buttonRadius: f32, badgeWidth: f32, fileHover: f32,
-    ripple: f32, removeInset: f32,
+    inset: f32, buttonRadius: f32, rise: f32, fileHover: f32,
+    ripple: f32, cardSide: f32, info: vec2f,
+    items: array<Item, 76>,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 @group(0) @binding(1) var ink: texture_2d<f32>;
 @group(0) @binding(2) var field: texture_2d<f32>;
 @group(0) @binding(3) var linear: sampler;
+@group(0) @binding(4) var photos: texture_2d<f32>;
+
+// The first instance covers the window. A second draw adds tightly
+// bounded quads for inline chips and the stack across the lower lip.
+struct Vertex {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) instance: u32,
+}
 
 @vertex
-fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0., 1.);
+fn vertex(@builtin(vertex_index) i: u32, @builtin(instance_index) instance: u32) -> Vertex {
+    if instance == 0u {
+        let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+        return Vertex(vec4f(xy, 0., 1.), 0u);
+    }
+    let item = u.items[instance - 1u];
+    let corner = vec2f(select(-1., 1., i == 1u || i >= 4u), select(-1., 1., i == 2u || i == 3u || i == 5u));
+    let radius = select(vec2f(item.halfWidth + 1., 12.), vec2f(32.), item.card > 0.);
+    let xy = vec2f(0., u.centerY) + u.scale * (item.center + radius * corner);
+    let unit = xy / u.pixels * 2. - 1.;
+    return Vertex(vec4f(unit.x, -unit.y, 0., 1.), instance);
 }
 
 fn box(p: vec2f, halfSize: vec2f, r: f32) -> f32 {
@@ -177,8 +200,143 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     return mix(under, lens, inside(d));
 }
 
+// Tile and inline glyphs use the same 40-unit drawing grid. The small
+// icons omit fine details that would collapse below one physical pixel.
+fn artwork(p: vec2f, kind: f32, small: bool) -> vec3f {
+    var high = vec3f(.52, .95, .98);
+    var mid = vec3f(.10, .65, .78);
+    var low = vec3f(.05, .34, .72);
+    let white = vec3f(.995, 1., 1.);
+    var symbolD = 30.;
+    var fold = 0.;
+    if kind == 1. {
+        high = vec3f(.52, .90, 1.);
+        mid = vec3f(.05, .56, .89);
+        low = vec3f(.31, .28, .89);
+        let sun = length(p - vec2f(5.6, -8.)) - 3.9;
+        let peaks = min(abs(p.x + 6.) * 1.31 - 5., abs(p.x - 7.) * 1.1 + .1);
+        symbolD = min(sun, max(peaks - p.y, p.y - 10.));
+    } else if kind == 2. {
+        high = vec3f(1., .77, .71);
+        mid = vec3f(.97, .30, .55);
+        low = vec3f(.64, .13, .56);
+        let j = clamp(round(p.x / 5.2), -2., 2.);
+        let h = 4. + 6. * bell(j + .7) + 4.4 * bell((j - 1.) * 1.6);
+        symbolD = length(vec2f(p.x - j * 5.2, max(0., abs(p.y) - h))) - select(1.18, 1.48, small);
+    } else if kind == 3. {
+        high = vec3f(.82, .71, 1.);
+        mid = vec3f(.57, .36, .96);
+        low = vec3f(.25, .21, .81);
+        let v = vec2f(p.x, abs(p.y));
+        let side = segment(v, vec2f(-5.6, 8.), vec2f(7.8, 0.));
+        let left = length(v - vec2f(-5.6, min(v.y, 8.)));
+        let outside = max(-p.x - 5.6, v.y + (p.x - 7.8) * (8. / 13.4));
+        symbolD = sign(outside) * min(side, left) - 1.4;
+    } else if small {
+        let row = clamp(round(p.y / 8.), -1., 1.);
+        symbolD = length(vec2f(p.x - clamp(p.x, -10., select(10., 3., row > 0.)), p.y - row * 8.)) - 1.6;
+    } else {
+        let sheet = max(box(p, vec2f(9.1,12.1), 2.), .707 * (p.x - p.y - 14.1));
+        fold = inside(max(2.1 - p.x, p.y + 5.1));
+        let row = clamp(round((p.y - 2.) / 4.), -1., 1.);
+        let line = length(vec2f(p.x - clamp(p.x, -5., select(5., 1., row > 0.)), p.y - 2. - 4. * row));
+        symbolD = max(sheet, .84 - line);
+    }
+    let v = clamp(.47 + dot(vec2f(.16, .97), p) / 40., 0., 1.);
+    var base = mix(mix(high, mid, min(v * 2., 1.)), low, max(v * 2. - 1., 0.));
+    base += vec3f(.11 * bell(length(p + vec2f(6., 11.)) / 10.));
+    let mark = inside(symbolD * select(1., .40, small));
+    return mix(base, mix(white, high, .83 * fold), mark);
+}
+
+fn attachment(frag: vec2f, item: Item) -> vec4f {
+    let point = (frag - vec2f(0., u.centerY)) / u.scale - item.center;
+    let white = vec3f(1.);
+    if item.card < .5 {
+        let x = frag.x - u.textOrigin.x;
+        if x < 0. || x >= f32(textureDimensions(ink).x) {return vec4f(0.);}
+        let d = box(point, vec2f(item.halfWidth, 11.), 9.);
+        // Keep the hover tint near the contrast brush's crossover.
+        // Otherwise the extra blue can invert parts of a single name.
+        let frost = mix(vec3f(.55, .74, 1.), vec3f(.19, .505, .89), item.lift);
+        var layer = vec4f(frost, 1.) * ((.19 + .12 * item.lift) * inside(d));
+        let edge = (.51 + .28 * item.lift) * bell((d + .47) / .54);
+        layer = coat(layer, white, edge);
+        let q = point + vec2f(item.halfWidth - 12., 0.);
+        if abs(q.x) < 9. {
+            let rect = box(q, vec2f(8.), 4.6);
+            layer = coat(layer, artwork(q * 2.5, item.kind, true), inside(rect));
+        }
+        return layer;
+    }
+    // Draw a premultiplied layer across both sides of the rim. Its
+    // shadow falls on the lens above and on the desktop below.
+    let a = item.angle * (1. - item.lift);
+    let basis = vec2f(cos(a), sin(a));
+    let v = point + vec2f(0., 3. * item.lift);
+    let q = vec2f(dot(v, basis), dot(v, vec2f(-basis.y, basis.x)));
+    let halfSide = item.halfWidth;
+    let d = box(q, vec2f(halfSide), 9.);
+    let s = max(0., box(q - vec2f(0., 2.), vec2f(halfSide - .75), 9.));
+    let shadow = .18 * bell(s / 4.8) + .19 * bell(s / 1.65);
+    var layer = vec4f(.04, .06, .20, 1.) * shadow;
+    if d < 1. {
+        var face = artwork(q, item.kind, false);
+        if item.photo >= 0. {
+            let dims = vec2f(textureDimensions(photos));
+            let at = clamp((q / u.cardSide + .5) * dims.y, vec2f(.5), vec2f(dims.y - .5));
+            let uv = (vec2f(item.photo * dims.y, 0.) + at) / dims;
+            let photo = textureSampleLevel(photos, linear, uv, 0.);
+            face = mix(vec3f(.87,.92,.99), photo.rgb, photo.a);
+        }
+        let arc = abs(length(q - vec2f(1., 2.)) - 19.);
+        let shine = bell(arc / .48) * smoothstep(16., 25., -q.x - q.y);
+        let bottom = .20 * bell((q.y - 17.1 + .005 * q.x * q.x) / 1.35);
+        face = mix(face, white, .43 * shine + bottom);
+        face = mix(face, white, .90 * (1. - inside(d + 1.12)));
+        layer = coat(layer, face, inside(d));
+    }
+    if item.lift > .02 {
+        let close = point - vec2f(15., -18.);
+        let r = length(close);
+        let cross = segment(abs(close), vec2f(0.), vec2f(2.3)) - .72;
+        layer = coat(layer, vec3f(.13, .18, .34), .87 * item.lift * inside(r - 6.6));
+        layer = coat(layer, white, item.lift * max(.76 * bell((r - 6.1) / .65), inside(cross)));
+    }
+    return layer;
+}
+
+// A separate, non-activating window uses the same pipeline. The fitted
+// image is never sampled from the square card, even for panoramas.
+fn details(frag: vec2f) -> vec4f {
+    let extent = u.pixels / u.scale;
+    let q = frag / u.scale;
+    let p = q - extent * .5;
+    let d = box(p, extent * .5 - 7., 17.);
+    let shade = .26 * bell(max(0., box(p - vec2f(0., 2.), extent * .5 - 7., 17.)) / 4.);
+    var layer = vec4f(.045,.075,.22,1.) * shade;
+    let tint = mix(vec3f(.83,.95,1.),vec3f(.95,.91,1.),q.x / extent.x);
+    let face = mix(tint, vec3f(1.), .53 + .37 * bell((d + 1.) / 1.3));
+    layer = coat(layer, face, .93 * inside(d));
+    if u.info.y > 0. {
+        let dims = vec2f(textureDimensions(field));
+        let size = dims * min(228. / dims.x, u.info.y / dims.y);
+        let pt = q - vec2f(.5 * extent.x, 18. + .5 * u.info.y);
+        let distance = box(pt, size * .5, min(10., min(size.x, size.y) * .5));
+        let image = textureSampleLevel(field, linear, pt / size + .5, 0.);
+        layer = coat(layer, image.rgb, image.a * inside(distance));
+    }
+    let inkColor = select(vec3f(.085,.11,.21),vec3f(.28,.32,.46),q.y >= u.info.x);
+    return coat(layer, inkColor, textureLoad(ink, vec2i(frag), 0).r);
+}
+
 @fragment
-fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
+fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
+    let frag = vertexIn.position;
+    if u.info.x > 0. {return details(frag.xy);}
+    if vertexIn.instance != 0u {
+        return attachment(frag.xy, u.items[vertexIn.instance - 1u]);
+    }
     let origin = u.textOrigin;
     let maskSize = vec2f(textureDimensions(ink));
     if frag.y >= u.pixels.y {
@@ -186,7 +344,7 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
         // brush. Keep it in the same swap chain as the animated glass.
         let pos = frag.xy - vec2f(origin.x, u.pixels.y);
         if pos.x < 0. || pos.x >= maskSize.x { return vec4f(0.); }
-        let inkStrength = select(.75 + .25 * u.filled, 1., pos.x < u.badgeWidth);
+        let inkStrength = (.75 + .25 * u.filled);
         let a = textureLoad(ink, vec2i(pos), 0).r * inkStrength;
         return vec4f(a);
     }
@@ -269,19 +427,9 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
         let mid = vec2f(uv.x, u.centerY / u.pixels.y);
         let darkInk = step(.43, luminance(behind(mid)));
         let foreground = mix(vec3f(.99, .995, 1.), vec3f(.028, .037, .065), darkInk);
-        if label.x < u.badgeWidth {
-            let width = u.badgeWidth / u.scale;
-            let px = label.x / u.scale;
-            let chip = box(vec2f(px - .5 * width, p.y), vec2f(.5 * width, 13.), 13.);
-            let frost = mix(vec3f(.59, .8, 1.), vec3f(.3, .52, .97), darkInk);
-            body = coat(body, frost, .22 * inside(chip));
-            body = coat(body, vec3f(1.), .5 * bell((chip + .8) / .7));
-            let q = abs(vec2f(px - width + u.removeInset, p.y));
-            let cross = length(q - vec2f(min(3., .5 * (q.x + q.y)))) - .8;
-            body = coat(body, foreground, .86 * inside(cross));
-        }
+        let lineY = p.y + u.rise;
         let ends = vec2f(min(u.caret, u.anchor), max(u.caret, u.anchor));
-        if label.x > ends.x && label.x < ends.y && abs(p.y) < 11. {
+        if label.x > ends.x && label.x < ends.y && abs(lineY) < 11. {
             body = coat(body, vec3f(.20, .52, 1.), .38);
         }
         if u.live < .5 {
@@ -295,13 +443,13 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
             let contrast = abs(luminance(body.rgb + back * (1. - body.a)) - luminance(foreground));
             let outline = fringe * (.06 + .62 * (1. - smoothstep(.12, .61, contrast)));
             body = coat(body, vec3f(darkInk), outline);
-            let strength = select(.76 + .24 * u.filled, 1., label.x < u.badgeWidth);
+            let strength = .76 + .24 * u.filled;
             body = coat(body, foreground, coverage * strength);
         }
-        if label.x >= u.composition.x && label.x < u.composition.y && abs(p.y - 10.) <= .6 {
+        if label.x >= u.composition.x && label.x < u.composition.y && abs(lineY - 10.) <= .6 {
             body = vec4f(foreground, 1.);
         }
-        let cursor = box(vec2f((label.x - u.caret) / u.scale, p.y), vec2f(.8, 9.5), .8);
+        let cursor = box(vec2f((label.x - u.caret) / u.scale, lineY), vec2f(.8, 9.5), .8);
         body = coat(body, mix(vec3f(.48, .81, 1.), vec3f(.15, .30, .86), darkInk), inside(cursor) * u.blink);
     }
     return mix(outer, body, cover);

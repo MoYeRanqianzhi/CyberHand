@@ -1,19 +1,72 @@
 //! One editable line. IME preedit participates in shaping but never changes
 //! committed text until the system sends a commit event.
 use crate::{
-    placement::{FONT_SIZE, LINE_HEIGHT, TEXT_INSET},
+    placement::{
+        CARD_SIDE, CARD_STEP, Card, Chip, FONT_SIZE, LINE_HEIGHT, MAX_CARDS, TEXT_INSET, TEXT_RISE,
+    },
     render::Frame,
 };
 use cosmic_text::{
-    Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
+    Align, Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
     FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
-use std::{ops::Range, path::PathBuf};
+use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
-// A native drop is a stream of paths with no declared upper bound. Keep
-// at most one CLI message's worth of file entries in the visual preview.
-const MAX_FILES: usize = 64;
+// A control byte has a grapheme boundary on both sides, even next to
+// a combining mark. Text entry never accepts controls. A one-byte space
+// takes its place during shaping so IME and hit offsets stay byte-exact.
+const OBJECT: &str = "\u{1a}";
+pub const MAX_FILES: usize = 64;
+const MAX_TEXT: usize = 16384;
+
+// The shader shares these tags for the small inline icon and the larger
+// card. Extensions choose artwork only, never a decoder or a model type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Kind {
+    Document,
+    Photo,
+    Audio,
+    Video,
+}
+
+pub struct Attachment {
+    pub id: u64,
+    pub path: PathBuf,
+    pub kind: Kind,
+    label: String,
+}
+
+impl Attachment {
+    fn new(id: u64, path: PathBuf) -> Option<Self> {
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let kind = match extension.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Kind::Photo,
+            "wav" | "mp3" | "m4a" | "aac" | "ogg" | "flac" | "opus" => Kind::Audio,
+            "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => Kind::Video,
+            _ => Kind::Document,
+        };
+        // Keep line breaks and directional overrides from disguising
+        // extensions. The display label never replaces the original path.
+        let label = path.file_name()?.to_string_lossy().replace(
+            |c: char| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            },
+            " ",
+        );
+        Some(Self {
+            id,
+            path,
+            kind,
+            label,
+        })
+    }
+}
 
 /// Stopping retains the current task. Only a fresh prompt from idle starts
 /// a different task. The preview simulates these transitions locally.
@@ -37,6 +90,15 @@ pub enum Action {
     Start = 4,
 }
 
+// Snapshots share file identities. Undo never holds decoded pictures or
+// permits an unfinished thumbnail to identify a different file by index.
+struct Snapshot {
+    text: String,
+    files: Vec<Rc<Attachment>>,
+    cursor: usize,
+    anchor: usize,
+}
+
 #[derive(Default)]
 pub struct Input {
     task: Task,
@@ -46,59 +108,112 @@ pub struct Input {
     pub pending: String,
     pub pending_cursor: usize,
     pub hovering_files: bool,
-    files: Vec<PathBuf>,
-    overflow: bool,
+    pub files: Vec<Rc<Attachment>>,
+    pub overflow: bool,
+    next_id: u64,
+    undo: VecDeque<Snapshot>,
 }
 
 impl Input {
-    // A native drop supplies one path per event. Retain the exact path
-    // without opening it, resolving links or reading network shares.
+    // The order of the objects in the string is the order of the paths.
+    // Count before editing, including when a drop replaces a mixed range.
+    fn file_range(&self, range: &Range<usize>) -> Range<usize> {
+        let start = self.text[..range.start].matches(OBJECT).count();
+        start..start + self.text[range.clone()].matches(OBJECT).count()
+    }
+
     pub fn attach(&mut self, path: PathBuf) -> bool {
         self.hovering_files = false;
-        if path.file_name().is_none() || self.files.contains(&path) {
+        let Some(file) = Attachment::new(self.next_id, path) else {
+            return false;
+        };
+        let range = self.file_range(&self.range());
+        if self
+            .files
+            .iter()
+            .enumerate()
+            .any(|(i, f)| !range.contains(&i) && f.path == file.path)
+        {
             return false;
         }
-        if self.files.len() == MAX_FILES {
+        if self.files.len() - range.len() >= MAX_FILES {
             self.overflow = true;
             return false;
         }
-        self.files.push(path);
+        self.next_id += 1;
+        self.edit_range(self.range(), OBJECT, Some(Rc::new(file)));
         true
     }
 
-    pub fn detach(&mut self) {
-        // Closing the overflow notice only acknowledges the partial drop.
-        // The next removal acts on the file whose name is visible again.
-        if !std::mem::take(&mut self.overflow) {
-            self.files.pop();
+    // A card identifies the same one-byte object as a Shift+Arrow selection.
+    // Never retarget a delayed button release to a newly dropped neighbour.
+    pub fn select_file(&mut self, id: u64) {
+        if !self.pending.is_empty() {
+            return;
+        }
+        if let Some(((offset, _), _)) = self
+            .text
+            .match_indices(OBJECT)
+            .zip(&self.files)
+            .find(|(_, f)| f.id == id)
+        {
+            self.anchor = offset;
+            self.cursor = offset + 1;
         }
     }
 
-    fn file_label(&self, chinese: bool) -> Option<String> {
-        if self.overflow {
-            return Some(if chinese {
-                format!("仅保留前 {MAX_FILES} 个文件")
-            } else {
-                format!("Kept first {MAX_FILES} files")
-            });
+    pub fn remove_file(&mut self, id: u64) {
+        if !self.pending.is_empty() {
+            return;
         }
-        let name = self.files.last()?.file_name()?.to_string_lossy();
-        // Keep line breaks and directional overrides from disguising
-        // extensions. The display label never replaces the original path.
-        let mut label = name.replace(
-            |c: char| {
-                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            },
-            " ",
-        );
-        if self.files.len() > 1 {
-            label.push_str(&format!("  +{}", self.files.len() - 1));
+        let Some(((offset, _), _)) = self
+            .text
+            .match_indices(OBJECT)
+            .zip(&self.files)
+            .find(|(_, f)| f.id == id)
+        else {
+            return;
+        };
+        let after = |pos: usize| pos - usize::from(pos > offset);
+        let (cursor, anchor) = (after(self.cursor), after(self.anchor));
+        self.edit_range(offset..offset + 1, "", None);
+        self.cursor = cursor;
+        self.anchor = anchor;
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(old) = self.undo.pop_back() {
+            self.text = old.text;
+            self.files = old.files;
+            self.cursor = old.cursor;
+            self.anchor = old.anchor;
+            self.overflow = false;
         }
-        Some(label)
+    }
+
+    fn edit_range(&mut self, range: Range<usize>, replacement: &str, file: Option<Rc<Attachment>>) {
+        self.pending.clear();
+        if range.is_empty() && replacement.is_empty() {
+            return;
+        }
+        if self.undo.len() == 32 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(Snapshot {
+            text: self.text.clone(),
+            files: self.files.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        });
+        let files = self.file_range(&range);
+        self.files.splice(files, file);
+        self.cursor = range.start + replacement.len();
+        self.text.replace_range(range, replacement);
+        self.anchor = self.cursor;
     }
 
     fn has_draft(&self) -> bool {
-        !self.files.is_empty() || !self.text.trim().is_empty()
+        !self.text.trim().is_empty()
     }
 
     pub fn action(&self) -> Action {
@@ -130,6 +245,7 @@ impl Input {
         };
         *self = Self {
             task,
+            next_id: self.next_id,
             ..Self::default()
         };
         Some(action)
@@ -141,13 +257,6 @@ impl Input {
                 "松开以添加附件"
             } else {
                 "Drop to attach"
-            };
-        }
-        if !self.files.is_empty() {
-            return if chinese {
-                "补充说明…"
-            } else {
-                "Add a message…"
             };
         }
         match (self.task, chinese) {
@@ -175,14 +284,17 @@ impl Input {
     pub fn replace(&mut self, s: &str) {
         self.pending.clear();
         let range = self.range();
-        // Bound shaping work even for a very large commit. The floating
-        // control only accepts one line, regardless of the input method.
-        if self.text.len() - range.len() + s.len() > 16384 || s.chars().any(char::is_control) {
+        // A full length text draft can still accept all its attachments.
+        // No input method can inject a marker with an untracked path.
+        let retained_files = self.files.len() - self.file_range(&range).len();
+        if self.overflow
+            || self.text.len() - range.len() - retained_files + s.len() > MAX_TEXT
+            || s.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
             return;
         }
-        self.cursor = range.start + s.len();
-        self.text.replace_range(range, s);
-        self.anchor = self.cursor;
+        self.edit_range(range, s, None);
     }
 
     pub fn place(&mut self, offset: usize, extend: bool) {
@@ -199,7 +311,14 @@ impl Input {
             } else {
                 self.range().start
             }
-        } else if right {
+        } else {
+            self.neighbor(right)
+        };
+        self.place(next, extend);
+    }
+
+    fn neighbor(&self, right: bool) -> usize {
+        if right {
             self.cursor
                 + self.text[self.cursor..]
                     .graphemes(true)
@@ -211,20 +330,29 @@ impl Input {
                     .graphemes(true)
                     .next_back()
                     .map_or(0, str::len)
-        };
-        self.place(next, extend);
+        }
     }
 
     pub fn delete(&mut self, right: bool) {
-        if !right && self.cursor == 0 && !self.selected() {
-            self.detach();
+        if std::mem::take(&mut self.overflow) {
             return;
         }
-        if !self.selected() {
-            self.step(right, true);
-        }
-        self.replace("");
+        // Computing the interval without modifying the selection also
+        // restores the exact insertion point when this edit is undone.
+        let range = if self.selected() {
+            self.range()
+        } else {
+            let other = self.neighbor(right);
+            other.min(self.cursor)..other.max(self.cursor)
+        };
+        self.edit_range(range, "", None);
     }
+}
+
+struct Label {
+    id: u64,
+    buffer: Buffer,
+    width: f32,
 }
 
 pub struct Line {
@@ -235,8 +363,8 @@ pub struct Line {
     cache: SwashCache,
     buffer: Buffer,
     scroll: i32,
-    start: i32,
-    badge_label: Option<String>,
+    labels: Vec<Label>,
+    first_card: usize,
     chinese: bool,
 }
 
@@ -289,8 +417,8 @@ impl Line {
             cache: SwashCache::new(),
             buffer,
             scroll: 0,
-            start: 0,
-            badge_label: None,
+            labels: Vec::new(),
+            first_card: 0,
             chinese,
         }
     }
@@ -301,8 +429,7 @@ impl Line {
         (self.width, self.height) = Self::dimensions(width, scale);
         self.mask.resize((self.width * self.height) as usize, 0);
         self.scroll = 0;
-        self.start = 0;
-        self.badge_label = None;
+        self.labels.clear();
         self.cache = SwashCache::new();
         self.buffer.set_metrics(
             &mut self.fonts,
@@ -312,25 +439,24 @@ impl Line {
 
     pub fn hit(&self, x: f32) -> usize {
         self.buffer
-            .hit(
-                x + (self.scroll - self.start) as f32,
-                self.height as f32 * 0.5,
-            )
+            .hit(x + self.scroll as f32, self.height as f32 * 0.5)
             .map_or(0, |c| c.index)
     }
 
-    // The attachment and editable text share the same alpha texture.
-    // Clip each run to its own interval so a scrolled draft can never
-    // cover the name or the remove button.
-    fn paint(&mut self, badge: Option<&Buffer>, shift: i32, clip: Range<i32>) {
+    // The same glyph mask drives the native contrast brush and the
+    // captured-backdrop renderer. Names are clipped to their own slots.
+    fn paint(&mut self, label: Option<usize>, shift: i32, rise: i32, clip: Range<i32>) {
         let (w, h) = (self.width as i32, self.height as i32);
-        badge.unwrap_or(&self.buffer).draw(
+        label.map_or(&self.buffer, |i| &self.labels[i].buffer).draw(
             &mut self.fonts,
             &mut self.cache,
             Color::rgb(255, 255, 255),
             |x, y, dx, dy, c| {
+                let y = y - rise;
                 for j in y.max(0)..(y + dy as i32).min(h) {
-                    for i in (x + shift).max(clip.start)..(x + shift + dx as i32).min(clip.end) {
+                    for i in (x + shift).max(clip.start).max(0)
+                        ..(x + shift + dx as i32).min(clip.end).min(w)
+                    {
                         let v = &mut self.mask[(j * w + i) as usize];
                         *v = (*v).max(c.a());
                     }
@@ -339,7 +465,7 @@ impl Line {
         );
     }
 
-    fn badge(&mut self, name: &str, scale: f32) -> i32 {
+    fn label(&mut self, file: &Attachment, scale: f32) -> Label {
         let mut label = Buffer::new(
             &mut self.fonts,
             Metrics::new(13. * scale, self.height as f32),
@@ -353,57 +479,185 @@ impl Line {
         label.set_size(&mut self.fonts, Some(limit), None);
         label.set_text(
             &mut self.fonts,
-            name,
+            &file.label,
             &Attrs::new().family(Family::SansSerif),
             Shaping::Advanced,
-            None,
+            Some(Align::Left),
         );
         label.shape_until_scroll(&mut self.fonts, true);
         let width = label
             .layout_runs()
             .next()
             .map_or(0., |run| run.line_w.min(limit));
-        let left = (10. * scale).round() as i32;
-        let right = (left + width.ceil() as i32).min(self.width as i32);
-        self.paint(Some(&label), left, left..right);
-        right + (26. * scale).round() as i32
+        Label {
+            id: file.id,
+            buffer: label,
+            width: width.ceil() + 32. * scale,
+        }
+    }
+
+    // Each blank has the measured advance of a whole attachment plus
+    // the natural word space. It has the same byte length as OBJECT.
+    // The shaper therefore supplies cursor, hit and selection positions
+    // for the entire draft in a single coordinate system.
+    fn shape(&mut self, text: &str, files: &[&Attachment], scale: f32) {
+        let mut previous = std::mem::take(&mut self.labels);
+        self.labels = files
+            .iter()
+            .map(|file| {
+                if let Some(i) = previous.iter().position(|label| {
+                    label.id == file.id && label.buffer.lines[0].text() == file.label
+                }) {
+                    previous.swap_remove(i)
+                } else {
+                    self.label(file, scale)
+                }
+            })
+            .collect();
+        let attrs = Attrs::new().family(Family::SansSerif);
+        if files.is_empty() {
+            self.buffer
+                .set_text(&mut self.fonts, text, &attrs, Shaping::Advanced, None);
+        } else {
+            let mut spans = Vec::with_capacity(files.len() * 2 + 1);
+            for (i, part) in text.split(OBJECT).enumerate() {
+                if i > 0 {
+                    let gap = self.labels[i - 1].width / (FONT_SIZE * scale);
+                    spans.push((" ", attrs.clone().metadata(i).letter_spacing(gap)));
+                }
+                if !part.is_empty() {
+                    spans.push((part, attrs.clone()));
+                }
+            }
+            self.buffer
+                .set_rich_text(&mut self.fonts, spans, &attrs, Shaping::Advanced, None);
+        }
+        self.buffer.shape_until_scroll(&mut self.fonts, true);
+    }
+
+    // Reuse the editing font system at the current monitor scale. The
+    // tooltip has room for the original name, including a suffix hidden
+    // by the inline ellipsis. Its metadata is a separate, quieter line.
+    pub fn details(
+        &mut self,
+        file: &Attachment,
+        info: &crate::thumbnail::Info,
+        scale: f32,
+    ) -> crate::tooltip::Contents {
+        let mut fields = Vec::new();
+        if let Some((_, ext)) = file.label.rsplit_once('.')
+            && !ext.is_empty()
+            && ext.len() <= 12
+        {
+            fields.push(ext.to_ascii_uppercase());
+        }
+        if let Some((w, h)) = info.dimensions {
+            fields.push(format!("{w} × {h}"));
+        }
+        if let Some(bytes) = info.bytes {
+            fields.push(if bytes < 1024 {
+                format!("{bytes} B")
+            } else if bytes < 1024 * 1024 {
+                format!("{:.1} KiB", bytes as f64 / 1024.)
+            } else {
+                format!("{:.1} MiB", bytes as f64 / 1048576.)
+            });
+        }
+        if file.kind == Kind::Photo && info.picture.is_none() {
+            fields.push(
+                if self.chinese {
+                    "无预览"
+                } else {
+                    "Preview unavailable"
+                }
+                .into(),
+            );
+        }
+        if fields.is_empty() {
+            fields.push(if self.chinese { "文件" } else { "File" }.into());
+        }
+        let summary = fields.join("   ·   ");
+        let mut shape = |text: &str, font: f32, height: f32| {
+            let mut b = Buffer::new(&mut self.fonts, Metrics::new(font * scale, height * scale));
+            b.set_wrap(&mut self.fonts, Wrap::WordOrGlyph);
+            b.set_size(&mut self.fonts, Some(240. * scale), None);
+            b.set_text(
+                &mut self.fonts,
+                text,
+                &Attrs::new().family(Family::SansSerif),
+                Shaping::Advanced,
+                Some(Align::Center),
+            );
+            b.shape_until_scroll(&mut self.fonts, true);
+            b
+        };
+        let title = shape(&file.label, 13., 19.);
+        let caption = shape(&summary, 11.5, 17.);
+        let picture_height = info.picture.as_ref().map_or(0., |p| {
+            (228. * p.height() as f32 / p.width() as f32).clamp(56., 128.)
+        });
+        let start = 18.
+            + if picture_height > 0. {
+                picture_height + 8.
+            } else {
+                0.
+            };
+        let second = start + title.layout_runs().count() as f32 * 19. + 2.;
+        let height = second + caption.layout_runs().count() as f32 * 17. + 18.;
+        let width = (284. * scale).round() as u32;
+        let height = (height * scale).round() as u32;
+        let mut mask = vec![0; (width * height) as usize];
+        for (b, y) in [(title, start), (caption, second)] {
+            let left = (22. * scale).round() as i32;
+            let top = (y * scale).round() as i32;
+            b.draw(
+                &mut self.fonts,
+                &mut self.cache,
+                Color::rgb(255, 255, 255),
+                |x, y, dx, dy, c| {
+                    for j in (top + y).max(0)..(top + y + dy as i32).min(height as i32) {
+                        for i in (left + x).max(0)..(left + x + dx as i32).min(width as i32) {
+                            let v = &mut mask[(j * width as i32 + i) as usize];
+                            *v = (*v).max(c.a());
+                        }
+                    }
+                },
+            );
+        }
+        crate::tooltip::Contents {
+            width,
+            height,
+            mask,
+            info: [second, picture_height],
+        }
     }
 
     pub fn layout(&mut self, input: &Input, frame: &mut Frame) {
         let scale = frame.scale;
-        let gap = (6. * scale).round() as i32;
-        let label = input.file_label(self.chinese);
-        // File names change much less often than the selection or IME.
-        // Keep their shaped pixels in the left part of the existing mask.
-        if self.badge_label != label {
-            self.mask.fill(0);
-            self.start = label.as_deref().map_or(0, |s| self.badge(s, scale) + gap);
-            self.badge_label = label;
-        } else if self.start == 0 {
-            self.mask.fill(0);
-        } else {
-            for row in self.mask.chunks_exact_mut(self.width as usize) {
-                row[self.start as usize..].fill(0);
-            }
-        }
-        let start = self.start;
-        frame.badge_width = (start - gap).max(0) as f32;
+        self.mask.fill(0);
         let mut line = input.text.clone();
         let mut index = input.cursor;
-        if input.empty() {
+        let mut files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
+        let preedit = !input.pending.is_empty() && !input.overflow;
+        if input.overflow {
+            line = if self.chinese {
+                "最多 64 个附件，点击此处关闭提示"
+            } else {
+                "64 files retained. Click to dismiss"
+            }
+            .into();
+            files.clear();
+            index = 0;
+        } else if input.empty() {
             line.push_str(input.hint(self.chinese));
-        } else if !input.pending.is_empty() {
-            line.replace_range(input.range(), &input.pending);
-            index = input.range().start + input.pending.floor_char_boundary(input.pending_cursor);
+        } else if preedit {
+            files.drain(input.file_range(&input.range()));
+            let pending = input.pending.replace(OBJECT, " ");
+            line.replace_range(input.range(), &pending);
+            index = input.range().start
+                + pending.floor_char_boundary(input.pending_cursor.min(pending.len()));
         }
-        self.buffer.set_text(
-            &mut self.fonts,
-            &line,
-            &Attrs::new().family(Family::SansSerif),
-            Shaping::Advanced,
-            None,
-        );
-        self.buffer.shape_until_scroll(&mut self.fonts, true);
+        self.shape(&line, &files, scale);
         let width = self
             .buffer
             .layout_runs()
@@ -416,37 +670,104 @@ impl Line {
         };
         let cursor = pos(index);
         let margin = (4. * scale).round() as i32;
-        let max = (self.width as i32 - start - margin).max(margin);
-        // Pull the start of the line back into view after deleting text
-        // from a scrolled draft, even if the caret is still visible.
+        let max = (self.width as i32 - margin).max(margin);
+        // Pull the start back into view after deleting from a scrolled draft.
         self.scroll = self
             .scroll
             .clamp(cursor - max, cursor - margin)
             .clamp(-margin, (width - max).max(-margin));
         frame.filled = !input.empty();
         frame.action = input.action();
-        // The beginning of a selection or an IME preedit may have
-        // scrolled off the left edge. Keep its highlight off the badge.
-        let origin = start - self.scroll;
-        let visible = |x: i32| (x + origin).max(start) as f32;
+        let origin = -self.scroll;
+        let visible = |x: i32| (x + origin).max(0) as f32;
         frame.caret = visible(cursor);
-        frame.anchor = if input.selected() {
+        frame.anchor = if input.selected() && !input.overflow {
             visible(pos(input.anchor))
         } else {
             frame.caret
         };
-        frame.composition = if input.pending.is_empty() {
-            [0.; 2]
-        } else {
+        frame.composition = if preedit {
             [
                 input.range().start,
                 input.range().start + input.pending.len(),
             ]
             .map(|i| visible(pos(i)))
+        } else {
+            [0.; 2]
         };
-        // Keep the empty hint a few pixels away from the blinking caret.
-        let shift = origin + if input.empty() { margin } else { 0 };
-        self.paint(None, shift, start..self.width as i32);
+        frame.rise = if files.is_empty() { 0. } else { TEXT_RISE };
+        let rise = (frame.rise * scale).round() as i32;
+        self.paint(
+            None,
+            origin + if input.empty() { margin } else { 0 },
+            rise,
+            0..self.width as i32,
+        );
+        frame.chips.clear();
+        // Derive the icon, name, and glass rect from the actual glyph,
+        // including any fractional spacing chosen by the desktop font.
+        let mut names = Vec::new();
+        for glyph in self.buffer.layout_runs().flat_map(|r| r.glyphs) {
+            if glyph.metadata == 0 {
+                continue;
+            }
+            let i = glyph.metadata - 1;
+            let width = self.labels[i].width;
+            let left = glyph.x + origin as f32 + 0.5 * (glyph.w - width);
+            if left + width <= 0. || left >= self.width as f32 {
+                continue;
+            }
+            let file = files[i];
+            frame.chips.push(Chip {
+                id: file.id,
+                kind: file.kind,
+                left: left / scale,
+                width: width / scale,
+            });
+            names.push((
+                i,
+                (left + 24. * scale).round() as i32,
+                (left + width - 5. * scale).round() as i32,
+            ));
+        }
+        for (i, start, end) in names {
+            self.paint(Some(i), start, rise, start..end);
+        }
+        // Small screens show a moving slice of the file sequence. The
+        // card nearest the caret remains reachable by keyboard at either
+        // end of a long draft, independently of text scrolling.
+        let count = (((self.width as f32 / scale - CARD_SIDE - 4.) / CARD_STEP).floor() as usize
+            + 1)
+        .min(MAX_CARDS);
+        let offsets: Vec<_> = line.match_indices(OBJECT).map(|(i, _)| i).collect();
+        let focus = files
+            .iter()
+            .position(|f| Some(f.id) == frame.hovered)
+            .unwrap_or_else(|| {
+                let before = offsets.partition_point(|&i| i < index);
+                if input.selected()
+                    && input.cursor < input.anchor
+                    && offsets.get(before) == Some(&index)
+                {
+                    before
+                } else {
+                    before.saturating_sub(1)
+                }
+            });
+        self.first_card = self
+            .first_card
+            .min(focus)
+            .max((focus + 1).saturating_sub(count))
+            .min(files.len().saturating_sub(count));
+        let old = std::mem::take(&mut frame.cards);
+        for (i, file) in files.iter().enumerate().skip(self.first_card).take(count) {
+            let selected = input.selected() && input.range().contains(&offsets[i]);
+            let mut card = Card::new(i, i - self.first_card, file.id, file.kind, selected);
+            if let Some(previous) = old.iter().find(|c| c.id == file.id) {
+                card.lift = previous.lift;
+            }
+            frame.cards.push(card);
+        }
     }
 }
 
@@ -497,28 +818,45 @@ mod tests {
     }
 
     #[test]
-    fn hovering_never_submits_and_backspace_removes_only_the_last_file() {
+    fn mixed_ranges_have_one_undoable_slot_per_path() {
         let mut input = Input::default();
-        input.replace("keep this draft");
+        input.replace("把做成明信片");
         input.hovering_files = true;
         assert_eq!(input.activate(true), None);
-        input.hovering_files = false;
-        assert_eq!(input.text, "keep this draft");
-        input.attach("photos/海面.png".into());
-        input.attach("photos/海面.png".into());
-        input.attach("notes/notes.md".into());
-        assert_eq!(input.file_label(false).as_deref(), Some("notes.md  +1"));
+        input.place("把".len(), false);
+        assert!(input.attach("a/湖畔.jpg".into()));
+        assert!(!input.attach("a/湖畔.jpg".into()));
+        assert!(input.attach("b/湖畔.jpg".into()));
+        input.step(false, false);
+        assert!(input.attach("花影.jpg".into()));
+        assert_eq!(input.files[1].label, "花影.jpg");
+        assert_eq!(input.text, "把\u{1a}\u{1a}\u{1a}做成明信片");
+        input.delete(true);
+        input.delete(false);
+        assert_eq!(input.files.len(), 1);
+        assert_eq!(input.text, "把\u{1a}做成明信片");
         input.place(0, false);
         input.delete(false);
-        assert_eq!(input.file_label(false).as_deref(), Some("海面.png"));
-        assert_eq!(input.text, "keep this draft");
-        assert_eq!(input.activate(true), Some(Action::Send));
+        assert_eq!(input.files.len(), 1);
+        input.step(true, true);
+        input.step(true, true);
+        input.replace("改");
         assert!(input.files.is_empty());
+        assert_eq!(input.text, "改做成明信片");
+        input.undo();
+        assert_eq!(input.files[0].path, PathBuf::from("a/湖畔.jpg"));
+        input.remove_file(input.files[0].id);
+        assert_eq!(input.text, "把做成明信片");
+        input.replace(OBJECT);
+        assert_eq!(input.text, "把做成明信片");
+        input.undo();
+        assert_eq!(input.activate(true), Some(Action::Send));
+        input.undo();
+        assert!(input.empty());
         input.attach("one.mp3".into());
+        assert!(!input.empty());
         assert_eq!(input.action(), Action::Steer);
         assert_eq!(input.activate(true), Some(Action::Steer));
-        assert_eq!(input.activate(true), None);
-        assert_eq!(input.action(), Action::Stop);
     }
 
     #[test]
@@ -531,58 +869,101 @@ mod tests {
         assert!(!input.attach("0/photo.png".into()));
         assert!(!input.overflow);
         assert!(!input.attach("extra.png".into()));
-        assert!(input.file_label(true).unwrap().contains("仅保留"));
+        assert!(input.overflow);
         assert_eq!(input.activate(false), None);
         assert_eq!(input.activate(true), None);
-        input.detach();
+        input.delete(false);
         assert_eq!(input.files.len(), MAX_FILES);
-        assert_eq!(input.text, "保留草稿");
+        assert_eq!(input.text.trim_end_matches(OBJECT), "保留草稿");
         assert_eq!(input.activate(true), Some(Action::Send));
     }
 
     #[test]
-    fn attachment_and_scrolled_text_have_separate_hit_and_ink_regions() {
-        let mut input = Input::default();
-        input.attach(format!("{}.png", "海边的日落".repeat(10)).into());
+    fn chips_share_hit_positions_scroll_and_preedit_with_surrounding_text() {
         let mut line = Line::new(780, 1.25);
-        let mut frame = Frame {
-            scale: 1.25,
-            ..Default::default()
-        };
         for (width, scale) in [(780, 1.25), (936, 1.5), (360, 1.)] {
-            frame.scale = scale;
+            let mut frame = Frame {
+                scale,
+                ..Default::default()
+            };
             line.resize(width, scale);
+            let mut input = Input::default();
+            let full = format!("{}.png", "海边的日落".repeat(10));
+            input.attach(full.clone().into());
+            line.layout(&input, &mut frame);
+            assert_eq!(line.buffer.lines[0].text(), " ");
+            assert_eq!(frame.chips.len(), 1);
+            assert_eq!(input.files[0].label, full);
+            let chip = &frame.chips[0];
+            assert!(chip.width > 32. && chip.width * scale < line.width as f32 * 0.5);
+            assert_eq!(line.hit((chip.left + 4.) * scale), 0);
+            assert_eq!(line.hit((chip.left + chip.width - 4.) * scale), 1);
+            assert_eq!(line.hit(frame.caret), 1);
+            input.place(0, false);
+            input.replace("按");
+            input.step(true, false);
+            input.attach("photo.jpg".into());
+            input.replace("做");
+            line.layout(&input, &mut frame);
+            assert_eq!(frame.cards.len(), 2);
+            assert!(frame.cards[0].angle < 0. && frame.cards[1].angle > 0.);
+            assert!((frame.cards[0].y - 32.).abs() <= 1.);
+            let id = input.files[0].id;
+            input.select_file(id);
+            line.layout(&input, &mut frame);
+            assert!(frame.cards[0].selected);
+            assert_eq!(line.hit(frame.caret), "按".len() + 1);
+            input.pending = "hua".into();
+            input.pending_cursor = 2;
+            line.layout(&input, &mut frame);
+            assert_eq!(frame.cards.len(), 1);
+            assert_eq!(frame.cards[0].id, input.files[1].id);
+            assert!(frame.composition[0] < frame.caret && frame.caret < frame.composition[1]);
+            input.pending.clear();
+            input.place(usize::MAX, false);
             input.replace(&"abcd ".repeat(50));
             line.layout(&input, &mut frame);
-            assert!(frame.badge_width > 0. && frame.badge_width < line.width as f32 * 0.5);
-            assert!(frame.caret > frame.badge_width && frame.caret < line.width as f32);
+            assert!(frame.chips.is_empty());
             assert_eq!(line.hit(frame.caret), input.cursor);
-            let end = input.cursor;
-            input.place(0, false);
-            input.place(end, true);
-            line.layout(&input, &mut frame);
-            assert_eq!(frame.anchor, line.start as f32);
-            input.place(end, false);
-            let badge_pixels = |line: &Line| {
-                line.mask
-                    .chunks_exact(line.width as usize)
-                    .flat_map(|row| row[..line.start as usize].iter().copied())
-                    .collect::<Vec<_>>()
-            };
-            let name = badge_pixels(&line);
-            assert!(name.iter().any(|&v| v != 0));
             input.place(0, true);
-            input.replace("abc");
             line.layout(&input, &mut frame);
-            assert_eq!(badge_pixels(&line), name);
-            assert_eq!(line.hit(frame.caret), input.cursor);
+            assert_eq!(frame.cards.len(), 2);
+            assert_eq!(frame.chips[0].id, id);
         }
+    }
+
+    #[test]
+    fn a_narrow_stack_follows_the_keyboard_without_losing_files() {
+        let mut input = Input::default();
+        let mut line = Line::new(360, 1.);
+        let mut frame = Frame {
+            scale: 1.,
+            ..Default::default()
+        };
+        for i in 0..20 {
+            input.attach(format!("{i}.md").into());
+        }
+        line.layout(&input, &mut frame);
+        assert_eq!(frame.cards.last().unwrap().id, 19);
+        assert!(frame.cards.len() <= 4);
+        input.place(0, false);
+        line.layout(&input, &mut frame);
+        assert_eq!(frame.cards[0].id, 0);
+        assert_eq!(input.files.len(), 20);
+        frame.hovered = Some(7);
+        line.layout(&input, &mut frame);
+        assert!(frame.cards.iter().any(|c| c.id == 7));
+        input.delete(true);
+        input.undo();
+        assert!(!input.selected());
+        assert_eq!(input.cursor, 0);
+        assert!(frame.chips[0].left + frame.chips[0].width <= frame.chips[1].left);
     }
 
     #[test]
     fn shrinking_a_scrolled_draft_reveals_the_start() {
         let mut line = Line::new(780, 1.25);
-        assert_eq!((line.width, line.height), (550, 35));
+        assert_eq!((line.width, line.height), (550, 40));
         let mut input = Input::default();
         let mut frame = Frame {
             scale: 1.25,
@@ -599,7 +980,7 @@ mod tests {
         frame.scale = 1.5;
         line.resize(936, frame.scale);
         line.layout(&input, &mut frame);
-        assert_eq!((line.width, line.height), (660, 42));
+        assert_eq!((line.width, line.height), (660, 48));
         assert_eq!(line.scroll, -6);
         assert_eq!(line.hit(frame.caret), input.cursor);
     }

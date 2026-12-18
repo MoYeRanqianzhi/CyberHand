@@ -1,11 +1,13 @@
-//! The material, logo, caret and controls share one draw. The text mask is
+//! The material, logo, caret and controls share a pass. The text mask is
 //! updated only when the line changes, independently of the animated glass.
 use crate::{
     glass::Backdrop,
-    input::{Action, Line},
+    input::{Action, Line, MAX_FILES},
     placement::{
-        BUTTON_RADIUS, CONTROL_INSET, CORNER, GLASS_HEIGHT, SHADOW, center_y, text_origin,
+        BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, MAX_CARDS,
+        SHADOW, center_y, text_origin,
     },
+    thumbnail::SIDE,
 };
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
@@ -46,6 +48,7 @@ async fn adapter(instance: &Instance, surface: Option<&Surface<'_>>) -> Result<A
 }
 
 pub struct Canvas {
+    instance: Instance,
     presentation: Presentation,
     pub renderer: Renderer,
 }
@@ -99,6 +102,7 @@ impl Canvas {
                 let renderer = Renderer::new(gpu, TextureFormat::Bgra8Unorm, line, bg).await?;
                 let screen = x11::ArgbWindow::new(&window, &renderer)?;
                 return Ok(Self {
+                    instance,
                     presentation: Presentation::X11(Box::new(screen)),
                     renderer,
                 });
@@ -129,12 +133,49 @@ impl Canvas {
         let renderer = Renderer::new(adapter, config.format, line, bg).await?;
         surface.configure(&renderer.device, &config);
         Ok(Self {
+            instance,
             presentation: Presentation::Native {
                 surface,
                 #[cfg(windows)]
                 composition,
                 config,
             },
+            renderer,
+        })
+    }
+
+    // A transient preview shares the device, pipeline and atlas. It
+    // presents only on expose and owns no independent animation clock.
+    pub fn detail(
+        &self,
+        window: Arc<Window>,
+        mask: &[u8],
+        photo: Option<&image::RgbaImage>,
+    ) -> Result<Self> {
+        let size = window.inner_size();
+        let renderer = self.renderer.detail(size, mask, photo);
+        let presentation = match &self.presentation {
+            Presentation::Native { config, .. } => {
+                let surface = self.instance.create_surface(window)?;
+                let mut config = config.clone();
+                config.width = size.width;
+                config.height = size.height;
+                surface.configure(&renderer.device, &config);
+                Presentation::Native {
+                    surface,
+                    config,
+                    #[cfg(windows)]
+                    composition: None,
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Presentation::X11(_) => {
+                Presentation::X11(Box::new(x11::ArgbWindow::new(&window, &renderer)?))
+            }
+        };
+        Ok(Self {
+            instance: self.instance.clone(),
+            presentation,
             renderer,
         })
     }
@@ -188,8 +229,8 @@ impl Canvas {
     }
 }
 
-/// Positions in this structure, including selection endpoints and the cursor,
-/// are physical pixels. Only the shader converts to logical dimensions.
+/// Text endpoints are physical pixels from the shaper. Attachments and
+/// their vertical offset share logical geometry with pointer hit testing.
 #[derive(Default)]
 pub struct Frame {
     pub scale: f32,
@@ -200,12 +241,16 @@ pub struct Frame {
     pub hover: f32,
     pub filled: bool,
     pub voice: f32,
-    pub badge_width: f32,
+    pub rise: f32,
+    pub chips: Vec<Chip>,
+    pub cards: Vec<Card>,
+    pub hovered: Option<u64>,
     pub file_hover: f32,
     pub ripple: f32,
     pub composition: [f32; 2],
     pub action: Action,
     pub live: bool,
+    pub info: [f32; 2],
 }
 
 pub struct Renderer {
@@ -216,6 +261,7 @@ pub struct Renderer {
     uniforms: Buffer,
     text: Texture,
     backdrop: Texture,
+    photos: Texture,
 }
 
 impl Renderer {
@@ -245,7 +291,11 @@ impl Renderer {
             fragment: Some(FragmentState {
                 module: &module,
                 entry_point: Some("fragment"),
-                targets: &[Some(format.into())],
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -256,7 +306,7 @@ impl Renderer {
         });
         let uniforms = device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),
-            size: size_of::<[f32; 28]>() as u64,
+            size: size_of::<[f32; 28 + 8 * (MAX_FILES + MAX_CARDS)]>() as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
@@ -276,7 +326,21 @@ impl Renderer {
             },
             backdrop.size(),
         );
-        let (text, bindings) = Self::inputs(&device, &pipeline, &uniforms, &backdrop, line);
+        let photos = Self::texture(
+            &device,
+            "Visible thumbnails",
+            SIDE * MAX_CARDS as u32,
+            SIDE,
+            TextureFormat::Rgba8Unorm,
+        );
+        let (text, bindings) = Self::inputs(
+            &device,
+            &pipeline,
+            &uniforms,
+            &backdrop,
+            &photos,
+            [line.width, line.height],
+        );
         let renderer = Self {
             device,
             queue,
@@ -285,9 +349,68 @@ impl Renderer {
             uniforms,
             text,
             backdrop,
+            photos,
         };
         renderer.update_text(line);
         Ok(renderer)
+    }
+
+    fn detail(
+        &self,
+        size: PhysicalSize<u32>,
+        mask: &[u8],
+        photo: Option<&image::RgbaImage>,
+    ) -> Self {
+        let backdrop = if let Some(photo) = photo {
+            let target = Self::texture(
+                &self.device,
+                "Uncropped picture",
+                photo.width(),
+                photo.height(),
+                TextureFormat::Rgba8Unorm,
+            );
+            self.queue.write_texture(
+                target.as_image_copy(),
+                photo.as_raw(),
+                TexelCopyBufferLayout {
+                    bytes_per_row: Some(photo.width() * 4),
+                    ..Default::default()
+                },
+                target.size(),
+            );
+            target
+        } else {
+            self.backdrop.clone()
+        };
+        // Both windows submit on the same queue. An encode always writes
+        // its own frame constants immediately before submitting the draw.
+        let (text, bindings) = Self::inputs(
+            &self.device,
+            &self.pipeline,
+            &self.uniforms,
+            &backdrop,
+            &self.photos,
+            [size.width, size.height],
+        );
+        self.queue.write_texture(
+            text.as_image_copy(),
+            mask,
+            TexelCopyBufferLayout {
+                bytes_per_row: Some(size.width),
+                ..Default::default()
+            },
+            text.size(),
+        );
+        Self {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            pipeline: self.pipeline.clone(),
+            uniforms: self.uniforms.clone(),
+            photos: self.photos.clone(),
+            backdrop,
+            text,
+            bindings,
+        }
     }
 
     fn texture(
@@ -319,7 +442,8 @@ impl Renderer {
             &self.pipeline,
             &self.uniforms,
             &self.backdrop,
-            line,
+            &self.photos,
+            [line.width, line.height],
         );
         self.update_text(line);
     }
@@ -329,15 +453,10 @@ impl Renderer {
         pipeline: &RenderPipeline,
         uniforms: &Buffer,
         backdrop: &Texture,
-        line: &Line,
+        photos: &Texture,
+        [width, height]: [u32; 2],
     ) -> (Texture, BindGroup) {
-        let text = Self::texture(
-            device,
-            "Ink",
-            line.width,
-            line.height,
-            TextureFormat::R8Unorm,
-        );
+        let text = Self::texture(device, "Ink", width, height, TextureFormat::R8Unorm);
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -365,6 +484,12 @@ impl Renderer {
                     binding: 3,
                     resource: BindingResource::Sampler(&sampler),
                 },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(
+                        &photos.create_view(&Default::default()),
+                    ),
+                },
             ],
         });
         (text, bindings)
@@ -380,6 +505,77 @@ impl Renderer {
             },
             self.text.size(),
         );
+    }
+
+    pub fn upload_photo(&self, slot: usize, rgba: &[u8]) {
+        let mut tile = self.photos.as_image_copy();
+        tile.origin.x = slot as u32 * SIDE;
+        self.queue.write_texture(
+            tile,
+            rgba,
+            TexelCopyBufferLayout {
+                bytes_per_row: Some(SIDE * 4),
+                ..Default::default()
+            },
+            Extent3d {
+                width: SIDE,
+                height: SIDE,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    // Each item covers only its own quad. Upload geometry, never the
+    // underlying pictures or shaped text, while a hover is animating.
+    fn items(&self, f: &Frame, text_x: f32) -> u32 {
+        if f.cards.is_empty() && f.chips.is_empty() {
+            return 0;
+        }
+        let mut items = [[0f32; 8]; MAX_FILES + MAX_CARDS];
+        let mut count = 0;
+        for chip in &f.chips {
+            let lift = f
+                .cards
+                .iter()
+                .find(|c| c.id == chip.id)
+                .map_or(0., |c| c.lift);
+            items[count] = [
+                text_x / f.scale + chip.left + chip.width * 0.5,
+                -f.rise,
+                chip.width * 0.5,
+                chip.kind as u32 as f32,
+                0.,
+                lift,
+                -1.,
+                0.,
+            ];
+            count += 1;
+        }
+        // A raised card overlaps both neighbours, so paint it last.
+        for c in f
+            .cards
+            .iter()
+            .filter(|c| Some(c.id) != f.hovered)
+            .chain(f.cards.iter().filter(|c| Some(c.id) == f.hovered))
+        {
+            items[count] = [
+                c.x,
+                c.y,
+                CARD_SIDE * 0.5,
+                c.kind as u32 as f32,
+                c.angle,
+                c.lift,
+                c.photo.map_or(-1., |slot| slot as f32),
+                1.,
+            ];
+            count += 1;
+        }
+        self.queue.write_buffer(
+            &self.uniforms,
+            size_of::<[f32; 28]>() as u64,
+            bytemuck::cast_slice(&items[..count]),
+        );
+        count as u32
     }
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
@@ -411,15 +607,16 @@ impl Renderer {
             CORNER,
             CONTROL_INSET,
             BUTTON_RADIUS,
-            f.badge_width,
+            f.rise,
             f.file_hover,
             f.ripple,
-            crate::placement::REMOVE_INSET,
-            0.,
-            0.,
+            CARD_SIDE,
+            f.info[0],
+            f.info[1],
         ];
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
+        let items = self.items(f, text_x);
         let view = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -438,6 +635,14 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bindings, &[]);
             pass.draw(0..3, 0..1);
+            if items > 0 {
+                // The live swap chain has an extra glyph strip below
+                // the desktop. Project card quads into just the visible
+                // window or their upper edges clip at fractional DPI.
+                pass.set_viewport(0., 0., target.width() as f32, height as f32, 0., 1.);
+                pass.set_scissor_rect(0, 0, target.width(), height);
+                pass.draw(0..6, 1..items + 1);
+            }
         }
         encoder
     }

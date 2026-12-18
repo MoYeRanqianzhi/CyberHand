@@ -77,9 +77,25 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             ("running", Action::Stop, 3.),
             ("steer", Action::Steer, 4.),
             ("stopped", Action::Start, 5.),
+            ("attached", Action::Send, 0.7),
+            ("long", Action::Send, 0.7),
         ] {
             match action {
                 Action::Voice => {}
+                Action::Send if state == "attached" => {
+                    input = Input::default();
+                    input.replace("按照");
+                    input.attach("脚本.md".into());
+                    input.replace("给");
+                    input.attach("片头.mp4".into());
+                    input.replace("加上");
+                    input.attach("配乐.mp3".into());
+                }
+                Action::Send if state == "long" => {
+                    input = Input::default();
+                    input.attach("2026年的旅行记录第一章秋日湖畔与山谷的日落完整版终稿.jpg".into());
+                    input.replace(" 做成明信片");
+                }
                 Action::Send => input.replace("把今天的会议记录整理成一份简报"),
                 Action::Stop => assert_eq!(input.activate(true), Some(Action::Send)),
                 Action::Steer => input.replace("把待办事项放在最前面"),
@@ -100,6 +116,13 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             let mut face = (1074..1162).filter(|&x| alpha(x, 120) > 115);
             assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
             assert!(alpha(900, 120) < 13);
+            if state == "attached" || state == "long" {
+                // Both ends of the inline icon and the upper half
+                // of the first card must survive the live mask strip.
+                let icon = (frame.chips[0].left * frame.scale + 208.).round() as u32;
+                assert!(alpha(icon, 103) > 210 && alpha(icon, 121) > 210);
+                assert!(alpha(228, 151) > 210 && alpha(228, 216) > 210);
+            }
             frame.live = false;
             let pixels = target.draw(&renderer, &frame)?;
             assert_eq!(pixels[3], 0);
@@ -109,6 +132,14 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             // uniform layout even if the placement arithmetic is correct.
             let inside = |x, y| pixels[pixel(x, y) + 3] > 128;
             assert_eq!((0..w).filter(|&x| inside(x, 120)).count(), 1120);
+            if state == "attached" || state == "long" {
+                // At 2x, each 40-DIP tile crosses the glass edge at
+                // y=184. Inspect both sides of the edge and the area
+                // immediately under the first shadow.
+                assert!(inside(228, 151) && inside(228, 216));
+                assert!(!inside(228, 237));
+                assert_eq!(inside(372, 216), state == "attached");
+            }
             assert_eq!((0..h).filter(|&y| inside(w / 2, y)).count(), 128);
             // The light side of a split desktop should remain clear even
             // when the prompt begins on the dark side.

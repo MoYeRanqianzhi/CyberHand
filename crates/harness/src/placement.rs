@@ -1,5 +1,6 @@
 //! Position the visible glass in the monitor's working area. The transparent
 //! margins around the lens are space for the shadow, not part of the gap.
+use crate::input::Kind;
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     monitor::MonitorHandle,
@@ -17,9 +18,8 @@ pub const LIFT: f32 = 4.;
 pub const CONTROL_INSET: f32 = SHADOW + 33.;
 pub const BUTTON_RADIUS: f32 = 17.;
 pub const TEXT_INSET: f32 = CONTROL_INSET + 27.;
-pub const REMOVE_INSET: f32 = 13.;
 pub const FONT_SIZE: f32 = 16.;
-pub const LINE_HEIGHT: f32 = 28.;
+pub const LINE_HEIGHT: f32 = 32.;
 const BOTTOM_GAP: f32 = 72.;
 
 pub fn center_y(height: u32, scale: f32) -> f32 {
@@ -33,26 +33,84 @@ pub fn text_origin(height: u32, scale: f32, line_height: u32) -> [f32; 2] {
     ]
 }
 
+// Cards straddle the lower lip of the glass. Their resting footprints
+// stay fixed during a hover so a raised card cannot oscillate in and out
+// of the pointer's reach. Keep both the hit targets and artwork in DIPs.
+pub const CARD_SIDE: f32 = 40.;
+pub const CARD_STEP: f32 = 36.;
+pub const MAX_CARDS: usize = 12;
+pub const TEXT_RISE: f32 = 4.;
+
+pub struct Chip {
+    pub id: u64,
+    pub kind: Kind,
+    pub left: f32,
+    pub width: f32,
+}
+
+pub struct Card {
+    pub id: u64,
+    pub kind: Kind,
+    pub x: f32,
+    pub y: f32,
+    pub angle: f32,
+    pub selected: bool,
+    pub lift: f32,
+    pub photo: Option<usize>,
+}
+
+impl Card {
+    pub fn new(index: usize, position: usize, id: u64, kind: Kind, selected: bool) -> Self {
+        let (angle, dy): (f32, f32) = [(-8., 0.5), (6., -0.5), (-5., 1.), (8., -0.75)][index % 4];
+        Self {
+            id,
+            kind,
+            selected,
+            x: TEXT_INSET + 2. + CARD_SIDE * 0.5 + position as f32 * CARD_STEP,
+            y: GLASS_HEIGHT * 0.5 + dy,
+            angle: angle.to_radians(),
+            lift: 0.,
+            photo: None,
+        }
+    }
+}
+
 // The clickable diameters of the handle and button stay at 54 and 44
 // logical pixels. The smaller artwork leaves room for imprecise clicks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Handle,
     Button,
-    Remove,
+    Card(u64),
+    Remove(u64),
     Text,
 }
 
-pub fn hit(mouse: [f32; 2], size: PhysicalSize<u32>, scale: f32, badge_width: f32) -> Target {
+pub fn hit(
+    mouse: [f32; 2],
+    size: PhysicalSize<u32>,
+    scale: f32,
+    cards: &[Card],
+    hovered: Option<u64>,
+) -> Target {
     let x = mouse[0] / scale;
     let y = (mouse[1] - center_y(size.height, scale)) / scale;
-    let remove = ((TEXT_INSET * scale).round() + badge_width) / scale - REMOVE_INSET;
+    for c in cards {
+        if (Some(c.id) == hovered || c.selected) && (x - c.x - 15.).hypot(y - c.y + 18.) <= 7. {
+            return Target::Remove(c.id);
+        }
+    }
+    if let Some(card) = cards
+        .iter()
+        .filter(|c| (x - c.x).abs() <= CARD_SIDE * 0.5 && (y - c.y).abs() <= CARD_SIDE * 0.5)
+        .min_by(|a, b| (x - a.x).abs().total_cmp(&(x - b.x).abs()))
+    {
+        return Target::Card(card.id);
+    }
     if (x - CONTROL_INSET).hypot(y) <= 27. {
         Target::Handle
     } else if (x - (size.width as f32 / scale - CONTROL_INSET)).hypot(y) <= 22. {
         Target::Button
-    } else if badge_width > 0. && (x - remove).hypot(y) <= 12. {
-        Target::Remove
     } else {
         Target::Text
     }
@@ -107,7 +165,7 @@ impl Placement {
 }
 
 #[cfg(windows)]
-fn work_area(monitor: &MonitorHandle) -> Option<[i32; 4]> {
+pub fn work_area(monitor: &MonitorHandle) -> Option<[i32; 4]> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
     use winit::platform::windows::MonitorHandleExtWindows;
     let mut info = MONITORINFO {
@@ -121,7 +179,7 @@ fn work_area(monitor: &MonitorHandle) -> Option<[i32; 4]> {
 }
 
 #[cfg(target_os = "linux")]
-fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
+pub fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
     use x11rb::{
         connection::Connection,
         protocol::xproto::{AtomEnum, ConnectionExt},
@@ -202,17 +260,22 @@ mod tests {
     fn smaller_artwork_retains_full_hit_areas() {
         for scale in [1., 1.25, 1.5, 2.] {
             let size = PhysicalSize::new((624. * scale) as u32, (128. * scale) as u32);
-            let target = |x: f32, y: f32| hit([x * scale, y * scale], size, scale, 0.);
+            let target = |x: f32, y: f32| hit([x * scale, y * scale], size, scale, &[], None);
             assert_eq!(target(65., 33.), Target::Handle);
             assert_eq!(target(93., 60.), Target::Text);
             assert_eq!(target(537., 60.), Target::Button);
             assert_eq!(target(559., 82.), Target::Button);
             assert_eq!(target(536., 60.), Target::Text);
             assert_eq!(target(179., 60.), Target::Text);
-            assert_eq!(
-                hit([179. * scale, 60. * scale], size, scale, 100. * scale),
-                Target::Remove
-            );
+            let cards = [
+                Card::new(0, 0, 7, Kind::Photo, false),
+                Card::new(1, 1, 8, Kind::Video, false),
+            ];
+            let on_stack = |x: f32, y: f32, h| hit([x * scale, y * scale], size, scale, &cards, h);
+            assert_eq!(on_stack(114., 92., None), Target::Card(7));
+            assert_eq!(on_stack(150., 108., None), Target::Card(8));
+            assert_eq!(on_stack(129., 74.5, Some(7)), Target::Remove(7));
+            assert_eq!(on_stack(129., 74.5, None), Target::Card(7));
         }
     }
 }
