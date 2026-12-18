@@ -15,6 +15,7 @@ struct Frame {
     ripple: f32, cardSide: f32, info: vec2f,
     textWidth: f32, speechOffset: f32, wave: vec2f,
     exhibit: vec4f, gesture: vec4f,
+    light: vec3f, stale: f32,
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -63,6 +64,9 @@ fn luminance(c: vec3f) -> f32 {
 }
 
 fn behind(uv: vec2f) -> vec3f {
+    // A moved or expired patch must not even influence the choice of
+    // foreground ink. The fallback text has an opposing outline.
+    if u.stale > .5 { return vec3f(.5); }
     // A compact input uses the middle of the original desktop sample.
     // Popup windows have their own sample and use info for their rows.
     if u.info.x == 0. && u.info.y > 0. {
@@ -75,6 +79,80 @@ fn behind(uv: vec2f) -> vec3f {
 // Keep the result premultiplied all the way to the compositor.
 fn coat(base: vec4f, color: vec3f, opacity: f32) -> vec4f {
     return mix(base, vec4f(color, 1.), opacity);
+}
+
+// A shallow convex face magnifies the desktop about the optical center
+// of the capsule. Only the last few pixels roll down to the edge. The
+// surface slope there bends light back along the local normal, including
+// around the circular ends. All distances here are logical pixels.
+fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> vec4f {
+    if u.stale > .5 { return vec4f(0.); }
+    let band = min(14., radius * .46);
+    let roll = clamp(1. + d / band, 0., 1.);
+    let slope = roll * roll;
+    // For normal viewing, sin(incidence) equals the lateral component
+    // of the surface normal. Snell's law gives the slope of the ray
+    // inside the glass. Limit the grazing angle to avoid sharp folds.
+    let s = .94 * slope;
+    let c = sqrt(1. - s * s);
+    let transmitted = s / 1.46;
+    let inner = s * sqrt(1. - transmitted * transmitted) - c * transmitted;
+    let turn = inner * inverseSqrt(1. - inner * inner);
+    let pixel = u.scale / u.pixels;
+    let curve = normal * (turn * band * 1.18);
+    let delta = curve + p * (1. - 1. / 1.026);
+    let sampleAt = uv - delta * pixel;
+    var bent = behind(sampleAt);
+    if roll > .0 {
+        // The red and blue rays diverge by a fraction of a pixel except
+        // near grazing incidence. There is no fringe on a flat desktop.
+        let spread = curve * .055 * pixel;
+        bent.r = behind(sampleAt + spread).r;
+        bent.b = behind(sampleAt - spread).b;
+    }
+    // Replace the entire blurred footprint of a displaced edge. Fading
+    // just at the silhouette exposes the wider native blur next to it,
+    // producing a second bright or dark band. Uniform areas stay clear.
+    let original = behind(uv);
+    let dx = vec2f(pixel.x * 13., 0.);
+    let dy = vec2f(0., pixel.y * 13.);
+    let nearby = .25 * (behind(uv - dx) + behind(uv + dx) + behind(uv - dy) + behind(uv + dy));
+    let diff = max(abs(bent - original), abs(nearby - original));
+    let detail = smoothstep(.003, .055, max(diff.x, max(diff.y, diff.z)));
+    let amount = mix(.50 * (1. - u.live), .985, detail);
+    return vec4f(bent, 1.) * amount;
+}
+
+// A thin dark return and two opposing highlights make a rounded edge
+// readable on both light and dark desktops. The pointer changes where
+// the light catches the rim, never the shape or its hit targets.
+fn polishedRim(base: vec4f, p: vec2f, n: vec2f, d: f32, light: vec3f) -> vec4f {
+    if d < -12. { return base; }
+    let r = p - light.xy;
+    let proximity = light.z * exp2(-dot(r, r) / 7800.);
+    let axis = normalize(vec2f(-.62, -.78) - proximity * r * .011);
+    let facing = dot(axis, n);
+    let diagonal = facing * facing;
+    let shine = diagonal * diagonal * diagonal;
+    // Only the editor has an animation clock. Popups redraw on demand
+    // and should not jump between phases when a cursor enters or leaves.
+    let travel = p.x * .013 + p.y * .019 - select(u.time, 0., u.info.x > 0.) * .68;
+    let beam = bell(3.3 * sin(travel));
+    let flash = min(1., shine + .34 * beam + .62 * proximity);
+    let split = .5 + .5 * sin(travel + 1.1);
+    let hue = mix(vec3f(.50, .91, 1.), vec3f(.93, .77, 1.), split);
+    let glint = mix(vec3f(.95, .98, 1.), hue, .18 + .42 * beam);
+    let under = vec3f(.055, .075, .135);
+    let foot = max(-facing, 0.);
+    let shadow = (.057 + .112 * foot) * bell((d + 2.7) / 2.65);
+    var layer = coat(base, under, shadow);
+    let caustic = (.034 + .13 * foot + .12 * flash) * bell((d + 3.8) / 2.7);
+    layer = coat(layer, hue, caustic);
+    let seam = (.30 - .19 * flash) * bell((d + 1.38) / .70);
+    layer = coat(layer, under, seam);
+    let arc = (.18 + .66 * flash) * bell((d + .64) / .65);
+    let pool = (.08 + .17 * flash) * bell((d + 1.28) / 1.7);
+    return coat(layer, glint, min(1., arc + pool));
 }
 
 // Fold the pointer around its shaft. The short return below the wing
@@ -193,7 +271,7 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     let under = coat(base, vec3f(.08, .12, .39), .15 * shadow);
     if d > 1. { return under; }
     let p = point / radius;
-    let top = clamp(.5 - .5 * dot(p, vec2f(.48, .87)), 0., 1.);
+    let top = clamp(.5 - .5 * dot(p, vec2f(.58, .81)), 0., 1.);
     let edge = bell(d / 4.);
     let violet = vec3f(.63, .52, .95);
     let cyan = vec3f(.37, .87, 1.);
@@ -205,7 +283,8 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     lens = coat(lens,vec3f(.94,.99,1.),.12*reflection);
     let pool = bell((d + 2.2) / 2.45) * (1. - top);
     lens = coat(lens, mix(cyan, vec3f(.91, .74, 1.), hue), .48 * pool);
-    let specular = bell((d + .75) / .85) * (.31 + .54 * top);
+    let gleam = abs(dot(p, vec2f(.58, .81)));
+    let specular = bell((d + .75) / .82) * (.25 + .64 * gleam * gleam);
     let crown = bell((p.y + .78 - .55 * p.x * p.x) / .18);
     lens = coat(lens, vec3f(1.), min(specular + .51 * top * crown, 1.));
     // Bring the two crossed strokes into view in place of the action
@@ -619,15 +698,14 @@ fn details(frag: vec2f) -> vec4f {
     if d > 1. { return outer; }
     let normal = p - clamp(p, radius - halfSize, halfSize - radius);
     let n = normal / max(.001, length(normal));
-    let tilt = dot(n, vec2f(-.46, -.89));
     let uv = frag / u.pixels;
-    let split = behind(uv - n * bell(d / 5.) * 11. / extent);
-    var layer = vec4f(split, 1.) * (1. - u.live) * .88;
-    let tint = mix(vec3f(.65, .90, 1.), vec3f(.86, .78, 1.), uv.x);
-    let bright = mix(tint, vec3f(1.), .55 + .40 * tilt);
-    layer = coat(layer, vec3f(.08, .11, .23), .075 * bell((d + 2.) / 1.65));
-    layer = coat(layer, tint, (.065 + .055 * abs(tilt)) * bell((d + 3.) / 2.7));
-    layer = coat(layer, bright, (.41 + .20 * tilt) * bell((d + .69) / .86));
+    // A native popup has its own compositor blur, independent of the
+    // editor texture. Never displace a photograph or its caption.
+    var split = vec3f(0.);
+    if u.live < .5 {
+        split = behind(uv - (n * bell(d / 5.) * 11. + p * .012) / extent);
+    }
+    var layer = polishedRim(vec4f(split, 1.) * (1. - u.live) * .88, p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
     if exhibit {
         if submit { return submitButton(buttonPoint, frag, layer); }
@@ -685,7 +763,6 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let edge = p - clamp(p, radius - halfSize, halfSize - radius);
     let normal = edge / max(length(edge), .001);
     let x = p.x / halfSize.x;
-    let y = p.y / halfSize.y;
 
     // A diffuse shadow lifts the glass. Only the curved lip splits light
     // into colors. The center transmits the desktop without a base tint.
@@ -697,39 +774,12 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     }
 
     let uv = frag.xy / u.pixels;
-    let bend = bell(d / 6.);
-    let ray = normal * u.scale / u.pixels;
-    // As the glass rolls off, its surface turns the image back toward
-    // the center. A hint of dispersion separates the edge reflections.
-    let sampleAt = uv - ray * (16. * bend);
-    let back = vec3f(behind(sampleAt + 1.8 * bend * ray).r, behind(sampleAt).g,
-                     behind(sampleAt - 1.8 * bend * ray).b);
-    // The native compositor supplies the moving background. Match its
-    // half-strength blur when mixing a captured field with the desktop.
-    let captured = mix(.50 + .50 * bend, .12 * bend, u.live);
-    var body = vec4f(back, 1.) * captured;
-    let phase = 3.3 * x + .95 * y + .48 * t + .44 * sin(4. * x - .53 * t);
-    let cool = mix(vec3f(.17, .61, 1.), vec3f(.47, 1., .94), .5 + .5 * cos(phase * 1.5));
-    let warm = mix(vec3f(.68, .50, 1.), vec3f(1., .65, .81), .5 + .5 * sin(phase));
-    let spectrum = mix(cool, warm, smoothstep(-.6, .55, cos(phase - .8)));
-    let streak = bell(3.8 * sin(phase + 1.25));
-    let bevel = dot(normal, vec2f(-.53, -.85));
-    let shine = max(bevel, 0.);
-    let foot = max(-bevel, 0.);
-    let shade = bell((d + 2.25) / 1.75) * (.068 + .095 * foot);
-    body = coat(body, vec3f(.025, .04, .11), shade);
-    let flare = (.032 + .18 * streak) * bell((d + 3.1) / 3.2);
-    body = coat(body, spectrum, flare);
-    let caustic = (.10 * foot + .13 * streak) * bell((d + 4.5) / 2.);
-    body = coat(body, mix(spectrum, vec3f(1.), .65), caustic);
-    let rim = mix(spectrum, vec3f(1.), .27 + .65 * shine);
-    let lip = (.44 + .26 * abs(bevel)) * bell((d + .68) / .83);
-    body = coat(body, rim, lip);
-    let gloss = .19 * shine * bell((d + 1.2) / 1.85);
-    body = coat(body, vec3f(1.), gloss);
+    let lens = refractDesktop(p, uv, normal, d, radius);
+    var body = polishedRim(lens, p, normal, d, u.light);
     // Liquid light flows in from both ends during a drag. On release
     // the wave travels left to right from the newly attached file.
     if u.fileHover > .001 || u.ripple > 0. {
+        let bend = bell(d / 6.);
         let sweep = bell((x - 1.25 + 2.5 * u.ripple) / .18);
         let glide = .5 + .5 * cos(7. * x * x + 5. * t);
         let accent = mix(vec3f(.22, .94, 1.), vec3f(.62, .43, 1.), glide);
@@ -779,8 +829,8 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         if u.live < .5 {
             let coverage = textureLoad(ink, vec2i(label), 0).r;
             let fringe = inkEdge(label, maskSize).x;
-            let contrast = abs(luminance(body.rgb + back * (1. - body.a)) - luminance(foreground));
-            let outline = fringe * (.06 + .62 * (1. - smoothstep(.12, .61, contrast)));
+            let contrast = abs(luminance(body.rgb + behind(uv) * (1. - body.a)) - luminance(foreground));
+            let outline = fringe * (.06 + .62 * max(u.stale, 1. - smoothstep(.12, .61, contrast)));
             body = coat(body, vec3f(darkInk), outline);
             let strength = .76 + .24 * u.filled;
             body = coat(body, foreground, coverage * strength);

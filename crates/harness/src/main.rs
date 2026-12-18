@@ -18,7 +18,8 @@ mod wake;
 
 use anyhow::{Context, Result};
 use controls::{Command, Controls, Item};
-use glass::Backdrop;
+use cyberhand_computer_use::desktop::Region;
+use glass::Lens;
 use input::{Action, Input, Line, Segment, Task};
 use palette::Panel;
 use placement::{Placement, Target, text_origin};
@@ -43,6 +44,7 @@ use winit::{
 struct Preview {
     window: Arc<Window>,
     canvas: Canvas,
+    lens: Lens,
     input: Input,
     recorder: audio::Recorder,
     compact: bool,
@@ -52,6 +54,7 @@ struct Preview {
     changed: Instant,
     next: Instant,
     mouse: [f32; 2],
+    pointing: bool,
     hover: bool,
     pressed: Option<(Target, Action)>,
     dragging: bool,
@@ -69,6 +72,7 @@ struct Preview {
 
 struct Resources {
     gpu: Graphics,
+    lens: Lens,
     fonts: cosmic_text::FontSystem,
     recorder: audio::Recorder,
 }
@@ -95,8 +99,10 @@ impl Preview {
         let pointer = cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0);
         let monitor = placement::monitor_at(events, pointer).context("no desktop display")?;
         let full = Placement::on(&monitor, monitor.scale_factor());
-        let sample = [full.position.x, full.position.y];
-        let width = full.size.width;
+        let sample = Region {
+            at: [full.position.x, full.position.y],
+            size: [full.size.width as i32, full.size.height as i32],
+        };
         let compact = input.native();
         let Placement {
             position,
@@ -137,15 +143,18 @@ impl Preview {
         }
         let mut frame = Frame {
             scale,
-            backdrop_fraction: size.width as f32 / width as f32,
             ..Frame::default()
         };
-        let (mut line, graphics) = match resources {
-            Some(r) => (Line::with_fonts(size.width, scale, r.fonts), Some(r.gpu)),
-            None => (Line::new(size.width, scale), None),
+        let (mut line, graphics, mut lens) = match resources {
+            Some(r) => (
+                Line::with_fonts(size.width, scale, r.fonts),
+                Some(r.gpu),
+                r.lens,
+            ),
+            None => (Line::new(size.width, scale), None, Lens::default()),
         };
         line.layout(&input, &mut frame);
-        let bg = Backdrop::sample(sample, width, size.height, scale)?;
+        let bg = lens.prepare(position, sample, scale);
         let canvas = pollster::block_on(Canvas::new(
             window.clone(),
             &line,
@@ -157,6 +166,7 @@ impl Preview {
         let mut preview = Self {
             window,
             canvas,
+            lens,
             input,
             recorder,
             compact,
@@ -166,6 +176,7 @@ impl Preview {
             next: now,
             changed: now,
             mouse: [0.; 2],
+            pointing: false,
             hover: false,
             pressed: None,
             dragging: false,
@@ -275,7 +286,6 @@ impl Preview {
             .context("no display for input")?;
         let bounds = placement::usable(&monitor);
         let full = Placement::within(bounds, self.frame.scale);
-        let width = full.size.width;
         let mut layout = full.for_mode(self.compact);
         layout.recenter(
             self.window.outer_position()?,
@@ -284,7 +294,7 @@ impl Preview {
         );
         let _ = self.window.request_inner_size(layout.size);
         self.window.set_outer_position(layout.position);
-        self.frame.backdrop_fraction = layout.size.width as f32 / width as f32;
+        self.lens.moved(layout.position);
         self.resize(layout.size, layout.scale)
     }
 
@@ -346,6 +356,27 @@ impl Preview {
             (0.5 + 1.6 * (5.5 * (t - 0.3).max(0.)).cos()).clamp(0., 1.)
         };
         self.frame.hover += (u8::from(self.hover) as f32 - self.frame.hover) * 0.32;
+        // Ease the reflection in lens coordinates. Hit testing and text
+        // selection keep using the exact physical position of the pointer.
+        let size = self.window.inner_size();
+        #[cfg(windows)]
+        if let Some(bg) = self.lens.refresh(&self.window, size, self.frame.scale) {
+            self.canvas.renderer.update_background(&self.line, &bg);
+        }
+        let range = self.lens.fraction(size);
+        self.frame.stale = range.is_none();
+        self.frame.backdrop_fraction = range.unwrap_or(1.);
+        let center = [
+            size.width as f32 * 0.5,
+            placement::center_y(size.height, self.frame.scale),
+        ];
+        let light = &mut self.frame.light;
+        let follow = if light[2] < 0.01 { 1. } else { 0.42 };
+        for axis in 0..2 {
+            let offset = (self.mouse[axis] - center[axis]) / self.frame.scale;
+            light[axis] += (offset - light[axis]) * follow;
+        }
+        light[2] += (f32::from(self.pointing) - light[2]) * 0.36;
         self.frame.file_hover +=
             (u8::from(self.input.hovering_files) as f32 - self.frame.file_hover) * 0.36;
         self.frame.ripple = self.dropped.map_or(0., |start| {
@@ -494,19 +525,23 @@ impl Preview {
                     // Native drag loops can deliver a size that was already
                     // rescaled once. Applying the DPI ratio again drifts.
                     let full = Placement::on(&monitor, scale_factor);
-                    let width = full.size.width;
                     let placement = full.for_mode(self.compact);
                     let size = placement.size;
                     inner_size_writer.request_inner_size(size)?;
                     if self.frame.scale != placement.scale || self.window.inner_size() != size {
-                        self.frame.backdrop_fraction = size.width as f32 / width as f32;
                         self.resize(size, placement.scale)?;
                         self.window.request_redraw();
                     }
                 }
             }
             WindowEvent::Resized(_) => self.ime_location(),
-            WindowEvent::Occluded(value) => self.occluded = value,
+            WindowEvent::Occluded(value) => {
+                self.occluded = value;
+                #[cfg(windows)]
+                if value {
+                    self.lens.suspend();
+                }
+            }
             WindowEvent::RedrawRequested if !self.occluded => {
                 self.draw()?;
                 if self
@@ -526,7 +561,9 @@ impl Preview {
                     self.tooltip.aim(None);
                 }
             }
-            WindowEvent::Moved(_) => {
+            WindowEvent::Moved(position) => {
+                self.lens.moved(position);
+                self.window.request_redraw();
                 self.showcase = None;
                 self.tooltip.aim(None);
                 self.panel.popup = None;
@@ -665,6 +702,7 @@ impl Preview {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = [position.x as f32, position.y as f32];
+                self.pointing = true;
                 let target = self.target();
                 let hover = target == Target::Button && self.input.action() != Action::Disabled;
                 let card = match target {
@@ -734,6 +772,7 @@ impl Preview {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                self.pointing = false;
                 self.hover = false;
                 self.frame.hovered = None;
                 self.tooltip.aim(None);
@@ -963,6 +1002,7 @@ impl App {
                     // Keep the editor and undo history, never a GPU surface,
                     // in-flight composition or a stale hover target.
                     v.window.set_visible(false);
+                    v.lens.suspend();
                     v.recorder.discard();
                     v.input.pending.clear();
                     v.input.cancel_voice();
@@ -970,6 +1010,7 @@ impl App {
                     self.parked = v.input;
                     self.resources = Some(Resources {
                         gpu: v.canvas.renderer.gpu.clone(),
+                        lens: v.lens,
                         fonts: v.line.into_fonts(),
                         recorder: v.recorder,
                     });

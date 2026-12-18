@@ -58,7 +58,7 @@
 
 独立 Rust 包 `cyberhand-harness` 已提供[可交互预览](../../README.md#预览-cyberhand-harness)。`crates/harness/src/placement.rs` 统一定义可见区域、阴影、点击范围和文字位置。原生窗口处理焦点和输入法，`cosmic-text` 完成排版，`wgpu` 和自研 WGSL 绘制玻璃、图标和流光。外壳直接复用 Computer Use 采集唤出区域，桌面核心的光标和标签继续独立绘制。
 
-在有图形设备的环境中运行 `cargo test --locked -p cyberhand-harness -- --include-ignored`，检查渲染尺寸及四种背景上的任务按钮、语音控件和附件。设置 `CYBERHAND_HARNESS_PREVIEW` 为新的绝对目录，可导出测试图。离屏测试不含系统桌面合成，仍需在实际桌面检查透明度、字色、点击区域和多屏缩放。
+在有图形设备的环境中运行 `cargo test --locked -p cyberhand-harness -- --include-ignored`，检查背景放大率、弧边折射、文字掩码以及四种背景上的任务按钮、语音控件和附件。设置 `CYBERHAND_HARNESS_PREVIEW` 为新的绝对目录，可导出测试图。离屏测试不含系统桌面合成，仍需在实际桌面检查透明度、字色、点击区域和多屏缩放。用穿过玻璃的色条测量边线相对中心的偏移，再移动浮窗和改变底图，检查残影与重叠模糊。
 
 预览用进程内状态模拟任务。下一步接入 Agent 的实际生命周期，提交与追加引导分别送往新任务与当前任务。停止后保留可恢复的任务。确认位置偏好的配置格式后再持久化拖动结果。将唤出延迟、动画开销和隐藏后释放的资源分开测量。
 

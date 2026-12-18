@@ -1,7 +1,7 @@
 //! A constant Direct2D color matrix evaluated by the desktop compositor.
 //! It turns the blurred pixels directly beneath the type into high-contrast
-//! ink, including while the host is idle. No desktop pixels cross back to
-//! the process when another window changes behind the input.
+//! ink. Text contrast follows the desktop independently of the lens,
+//! including while the application waits for a fresh sample.
 use windows::{
     Foundation::{IPropertyValue, PropertyValue},
     Graphics::Effects::{

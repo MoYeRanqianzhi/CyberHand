@@ -1,6 +1,5 @@
-//! The desktop compositor owns the live, defocused layer. A separate
-//! premultiplied swap chain above it contains the refractive rim and ink.
-//! No background capture loop or extra window is needed for either layer.
+//! The desktop compositor owns the live text contrast and fallback blur.
+//! A separate premultiplied swap chain carries the refraction, rim and ink.
 use crate::placement::{
     CORNER, GLASS_HEIGHT, POPUP_CORNER, POPUP_INSET, SHADOW, center_y, text_origin,
 };
@@ -44,6 +43,7 @@ pub(super) struct Composition {
     root: ContainerVisual,
     shape: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
+    refracting: bool,
     overlay: SpriteVisual,
     ink: SpriteVisual,
     _target: DesktopWindowTarget,
@@ -129,6 +129,7 @@ impl Composition {
             root,
             shape,
             backdrop,
+            refracting: false,
             overlay,
             ink,
             _target: target,
@@ -138,6 +139,17 @@ impl Composition {
         };
         layers.resize(size, scale, ink_height)?;
         Ok(layers)
+    }
+
+    // A wide host blur under the narrower optical field leaves bright
+    // bands beside high-contrast edges. Use one blur at a time. The
+    // independent contrast brush remains live throughout the switch.
+    pub fn refract(&mut self, enabled: bool) -> Result<()> {
+        if enabled != self.refracting {
+            self.backdrop.SetOpacity(if enabled { 0. } else { 0.50 })?;
+            self.refracting = enabled;
+        }
+        Ok(())
     }
 
     pub fn resize(&self, size: PhysicalSize<u32>, scale: f32, ink_height: u32) -> Result<()> {

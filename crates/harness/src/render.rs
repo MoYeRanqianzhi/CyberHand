@@ -253,8 +253,8 @@ impl Canvas {
         })
     }
 
-    // Reuse the graphics device, shaders and initial defocused field when
-    // moving across displays. Only pixel-sized resources depend on DPI.
+    // Reuse the graphics device and shaders when moving across displays.
+    // Only pixel-sized resources depend on DPI.
     pub fn resize(&mut self, size: PhysicalSize<u32>, line: &Line, frame: &Frame) -> Result<()> {
         self.renderer.resize_text(line);
         match &mut self.presentation {
@@ -281,8 +281,19 @@ impl Canvas {
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
         let (surface, config) = match &mut self.presentation {
             Presentation::Native {
-                surface, config, ..
-            } => (surface, config),
+                surface,
+                config,
+                #[cfg(windows)]
+                composition,
+            } => {
+                #[cfg(windows)]
+                if let Some(layers) = composition
+                    && state.info[0] == 0.
+                {
+                    layers.refract(!state.stale)?;
+                }
+                (surface, config)
+            }
             #[cfg(target_os = "linux")]
             Presentation::X11(window) => return window.draw(&self.renderer, state),
         };
@@ -333,6 +344,10 @@ pub struct Frame {
     // separate press origin keeps an expanding ring fixed during motion.
     pub exhibit: [f32; 4], // selected option, hovered target, tip x/y
     pub gesture: [f32; 4], // press x/y, remaining life, pointer visible
+    // Light coordinates are relative to the center of the visible
+    // capsule. A stale sample must never follow a moving window.
+    pub light: [f32; 3],
+    pub stale: bool,
 }
 
 pub struct Renderer {
@@ -344,9 +359,9 @@ pub struct Renderer {
     photos: Texture,
 }
 
-// Ten aligned rows followed by eight vec4s of microphone levels precede
+// Eleven aligned rows followed by eight vec4s of microphone levels precede
 // the per-attachment array in the shader.
-const PARAMS: usize = 40;
+const PARAMS: usize = 44;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 
 impl Graphics {
@@ -519,6 +534,11 @@ impl Renderer {
             bg.height,
             TextureFormat::Rgba8Unorm,
         );
+        Self::upload_background(queue, &target, bg);
+        target
+    }
+
+    fn upload_background(queue: &Queue, target: &Texture, bg: &Backdrop) {
         queue.write_texture(
             target.as_image_copy(),
             &bg.rgba,
@@ -528,7 +548,19 @@ impl Renderer {
             },
             target.size(),
         );
-        target
+    }
+
+    // A content change only needs a texture write. A DPI or voice-mode
+    // change can resize the field, so reconnect the inputs to the new
+    // view without touching the surface or the thumbnail atlas.
+    #[cfg(any(windows, test))]
+    pub fn update_background(&mut self, line: &Line, bg: &Backdrop) {
+        if (self.backdrop.width(), self.backdrop.height()) == (bg.width, bg.height) {
+            Self::upload_background(&self.gpu.queue, &self.backdrop, bg);
+        } else {
+            self.backdrop = Self::background(&self.gpu.device, &self.gpu.queue, bg);
+            self.resize_text(line);
+        }
     }
 
     fn texture(
@@ -759,6 +791,10 @@ impl Renderer {
             f.gesture[1],
             f.gesture[2],
             f.gesture[3],
+            f.light[0],
+            f.light[1],
+            f.light[2],
+            u8::from(f.stale) as f32,
         ]);
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu

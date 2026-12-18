@@ -30,6 +30,95 @@ fn wallpaper(x: f32, y: f32) -> [u8; 4] {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Rgba8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    for scale in [1.25, 2.] {
+        let (w, h) = ((WIDTH * scale) as u32, (HEIGHT * scale) as u32);
+        let mut line = Line::new(w, scale);
+        let mut frame = Frame {
+            scale,
+            live: true,
+            ..Frame::default()
+        };
+        let mut input = Input::default();
+        input.replace("Glass");
+        line.layout(&input, &mut frame);
+        let flat = Backdrop {
+            width: 1,
+            height: 1,
+            rgba: vec![32, 32, 32, 255],
+        };
+        let mut renderer = Renderer::new(gpu.clone(), &line, &flat);
+        let mut target =
+            offscreen::Offscreen::new(&renderer.gpu.device, w, h + line.height, format);
+        let at = |x, y| (4 * (y * w + x)) as usize;
+        let center = w / 2;
+        let mid = center_y(h, scale) as u32;
+        let mask = at(0, h);
+        let original = target.draw(&renderer, &frame)?.to_vec();
+        assert!(original[mask..].iter().any(|&a| a > 190));
+
+        // A white strip with two vertical edges at equal offsets lets us
+        // measure magnification from pixels independently of the shader.
+        let span = (160. * scale) as u32;
+        let mut pixels = [32, 32, 32, 255].repeat((w * h) as usize);
+        for y in 0..h {
+            pixels[at(center - span, y)..at(center + span, y)].fill(224);
+        }
+        let stripes = Backdrop::blur(&pixels, w, h, scale);
+        renderer.update_background(&line, &stripes);
+        let layer = target.draw(&renderer, &frame)?;
+        assert!(layer[mask..] == original[mask..]);
+        let transmitted = |x| {
+            let i = at(x, mid);
+            u32::from(layer[i]) + u32::from(255 - layer[i + 3]) * u32::from(pixels[i]) / 255
+        };
+        let mut strip = (center - span - 24..center + span + 24).filter(|&x| transmitted(x) >= 128);
+        let (left, right) = (strip.next().unwrap(), strip.next_back().unwrap() + 1);
+        let zoom = (right - left) as f32 / (2 * span) as f32;
+        assert!((1.020..=1.032).contains(&zoom), "{scale}x zoom {zoom}");
+        assert!(center.abs_diff(left.midpoint(right)) <= 1);
+        assert_eq!(layer[at(center, mid) + 3], 0);
+
+        // A late field must disappear completely on move. The image
+        // before and after that invalidation has the very same ink mask.
+        frame.stale = true;
+        assert!(target.draw(&renderer, &frame)? == original);
+        frame.stale = false;
+        // Move the two edges to the rounded ends and update a texture
+        // of the same size. Light two pixels inside each lip travels
+        // farther than it would under uniform magnification alone.
+        let inset = ((SHADOW + 11.) * scale) as u32;
+        for y in 0..h {
+            pixels[at(inset, y)..at(w - inset, y)].fill(224);
+        }
+        renderer.update_background(&line, &Backdrop::blur(&pixels, w, h, scale));
+        let ends = target.draw(&renderer, &frame)?.to_vec();
+        let x = ((SHADOW + 2.) * scale) as u32;
+        for end in [x, w - 1 - x] {
+            let i = at(end, mid);
+            assert!(
+                ends[i] > 110,
+                "dim return at {scale}x, x={end}: {}",
+                ends[i]
+            );
+        }
+        frame.light = [-275., 0., 1.];
+        let lit = target.draw(&renderer, &frame)?;
+        assert!(lit[at(0, mid)..at(inset, mid)] != ends[at(0, mid)..at(inset, mid)]);
+        assert!(lit[at(w - inset, mid)..at(w, mid)] == ends[at(w - inset, mid)..at(w, mid)]);
+        assert!(lit[mask..] == original[mask..]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn preview_glass_on_contrasting_desktops() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,8 +169,10 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
         let gpu = pollster::block_on(Graphics::get(instance.clone(), gpu, format, None))?;
         let mut renderer = Renderer::new(gpu, &line, &bg);
         let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
-        // On a live desktop the shader supplies only reflections and
-        // controls. Leave room for the compositor's separate text mask.
+        // Leave room for the compositor's separate text mask. Measure
+        // the coverage of controls without counting refracted patterns
+        // as button edges or microphone activity. Uniform fields must
+        // remain fully clear even with the refraction pass enabled.
         let mut live = offscreen::Offscreen::new(&renderer.gpu.device, w, h + line.height, format);
         let mut surface_width = w;
         for (state, action, seconds) in [
@@ -159,6 +250,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             renderer.update_text(&line);
             frame.seconds = seconds;
             frame.live = true;
+            frame.stale = matches!(i, "split" | "silk");
             if matches!(frame.voice, VoiceUi::Speaking | VoiceUi::Dictating) {
                 frame.bars.fill(0.);
                 let silence = live.draw(&renderer, &frame)?;
@@ -257,8 +349,8 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             } else {
                 900
             };
-            // Clear glass contributes no color or alpha between the
-            // controls. The compositor supplies all the desktop light.
+            // Neither a uniform field nor an unavailable background
+            // should paint a tint between the controls.
             assert_eq!(&layer[pixel(clear, 120)..pixel(clear + 1, 120)], &[0; 4]);
             if state == "attached" || state == "long" {
                 // Both ends of the inline icon and the upper half
@@ -268,13 +360,14 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 assert!(alpha(228, 151) > 210 && alpha(228, 216) > 210);
             }
             frame.live = false;
+            frame.stale = false;
             let pixels = target.draw(&renderer, &frame)?;
             assert_eq!(pixels[3], 0);
-            // In the sampled path, half the light comes from the blurred
-            // field and half from the desktop directly underneath it.
-            assert!((127..=128).contains(&pixels[pixel(clear, 120) + 3]));
             if matches!(i, "night" | "pearl") {
+                // In flat areas the sampled path blends equal parts of
+                // the blurred field and the actual desktop underneath.
                 let index = pixel(clear, 120);
+                assert!((127..=128).contains(&pixels[index + 3]));
                 for (channel, expected) in [color[2], color[1], color[0]].into_iter().enumerate() {
                     let transmitted = pixels[index + channel];
                     assert!(transmitted.abs_diff(expected / 2) <= 1);
@@ -435,7 +528,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     );
     assert_eq!(ripple[hotspot..hotspot + 4], base[hotspot..hotspot + 4]);
     frame.gesture = [0.; 4];
-    assert_eq!(target.draw(&renderer, &frame)?, base);
+    assert!(target.draw(&renderer, &frame)? == base);
     frame.exhibit[0] = 2.;
     frame.hover = 2.;
     let cool = target.draw(&renderer, &frame)?.to_vec();
