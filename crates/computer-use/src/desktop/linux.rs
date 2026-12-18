@@ -6,7 +6,6 @@ use crate::config::Stop;
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     os::fd::AsFd,
     time::Duration,
 };
@@ -54,7 +53,10 @@ struct Binding {
 // group does not generate a core MappingNotify, even on a warm connection.
 struct Layout {
     group: u8,
-    keys: HashMap<u32, (u8, bool)>,
+    // X11 keycodes are one byte. Most snapshots only need to resolve a
+    // stop key or a short chord, so keep the two supported levels in
+    // keycode order instead of hashing every symbol on each read.
+    keys: Box<[[u32; 256]; 2]>,
     spare: Vec<u8>,
     columns: u8,
 }
@@ -1232,7 +1234,7 @@ impl Native {
         ensure!(columns > 0, "empty keyboard layout");
         let mut layout = Layout {
             group,
-            keys: HashMap::new(),
+            keys: Box::new([[0; 256]; 2]),
             spare: Vec::new(),
             columns,
         };
@@ -1558,7 +1560,7 @@ impl Native {
         };
         let mut symbols = text_chars(text).map(keysym).peekable();
         while let Some(&sym) = symbols.peek() {
-            if let Some(&(code, shift)) = layout.keys.get(&sym) {
+            if let Some((code, shift)) = layout.key(sym) {
                 self.stroke(&layout, code, shift, step(false).await?)?;
                 symbols.next();
                 tokio::task::yield_now().await;
@@ -1574,7 +1576,7 @@ impl Native {
             let mut free = layout.spare.iter().rev().take(16);
             let mut planned = Vec::new();
             for sym in symbols.clone().take(64) {
-                if layout.keys.contains_key(&sym) || planned.iter().any(|&(_, s)| s == sym) {
+                if layout.key(sym).is_some() || planned.iter().any(|&(_, s)| s == sym) {
                     continue;
                 }
                 let Some(&code) = free.next() else { break };
@@ -1597,7 +1599,7 @@ impl Native {
                 let (code, shift) = if let Some(code) = temporary.code(sym) {
                     (code, false)
                 } else if i < 64
-                    && let Some(&key) = layout.keys.get(&sym)
+                    && let Some(key) = layout.key(sym)
                 {
                     key
                 } else {
@@ -1649,13 +1651,31 @@ fn group_symbols(row: &xkb::KeySymMap, group: u8) -> &[u32] {
 
 impl Layout {
     fn insert(&mut self, code: u8, row: &[u32]) {
-        for (level, sym) in row.iter().take(2).enumerate() {
-            // Prefer an unshifted key when the same symbol occurs twice.
-            if *sym != 0 && (level == 0 || !self.keys.contains_key(sym)) {
-                self.keys.insert(*sym, (code, level == 1));
-            }
+        for (level, &sym) in row.iter().take(2).enumerate() {
+            self.keys[level][usize::from(code)] = sym;
         }
     }
+
+    fn key(&self, sym: u32) -> Option<(u8, bool)> {
+        // Zero means NoSymbol, including unassigned codes. Preserve
+        // duplicate resolution in ascending map order: the last plain
+        // binding wins, or the first shifted one if there is no plain key.
+        if sym == 0 {
+            return None;
+        }
+        let [plain, shifted] = &*self.keys;
+        plain
+            .iter()
+            .rposition(|&v| v == sym)
+            .map(|i| (i as u8, false))
+            .or_else(|| {
+                shifted
+                    .iter()
+                    .position(|&v| v == sym)
+                    .map(|i| (i as u8, true))
+            })
+    }
+
     fn resolve(&self, s: &str) -> Result<u8> {
         let sym = match s {
             "ctrl" | "control" => 0xffe3,
@@ -1680,10 +1700,9 @@ impl Layout {
             _ if s.len() == 1 => u32::from(s.as_bytes()[0]),
             _ => 0xffbe + u32::from(key_index(s)?),
         };
-        self.keys
-            .get(&sym)
+        self.key(sym)
             .filter(|(_, shift)| !*shift)
-            .map(|(key, _)| *key)
+            .map(|(key, _)| key)
             .context("unknown X11 key or missing shift modifier")
     }
 }
@@ -1794,6 +1813,30 @@ mod tests {
         packet[0] = 1;
         packet[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert!(image_packet(&packet, [5, 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn layout_preserves_key_preferences_and_skips_empty_levels() -> Result<()> {
+        let mut layout = Layout {
+            group: 0,
+            keys: Box::new([[0; 256]; 2]),
+            spare: Vec::new(),
+            columns: 3,
+        };
+        // Distinct keys may share either level. A key name must never
+        // silently acquire Shift, even when text could use that binding.
+        layout.insert(8, &[97, 65, 0xff1b]);
+        layout.insert(9, &[0, 65]);
+        assert_eq!(layout.key(65), Some((8, true)));
+        assert!(layout.resolve("A").is_err());
+        assert!(layout.resolve("esc").is_err());
+        layout.insert(20, &[65]);
+        layout.insert(255, &[65, 97]);
+        assert_eq!(layout.resolve("A")?, 255);
+        assert_eq!(layout.resolve("a")?, 8);
+        assert_eq!(layout.key(0), None);
+        assert_eq!(layout.key(0x01004e2d), None);
         Ok(())
     }
 
