@@ -36,10 +36,12 @@ struct Preview {
     next: Instant,
     mouse: [f32; 2],
     hover: bool,
-    pressed: Option<Action>,
+    pressed: Option<(Target, Action)>,
     dragging: bool,
     modifiers: ModifiersState,
     wave: Option<Instant>,
+    dropped: Option<Instant>,
+    files_changed: bool,
     occluded: bool,
 }
 
@@ -122,6 +124,8 @@ impl Preview {
             dragging: false,
             modifiers: ModifiersState::empty(),
             wave: None,
+            dropped: None,
+            files_changed: false,
             occluded: false,
         };
         preview.ime_location();
@@ -145,6 +149,7 @@ impl Preview {
     }
 
     fn update(&mut self) {
+        self.files_changed = false;
         self.changed = Instant::now();
         self.wave = None;
         self.line.layout(&self.input, &mut self.frame);
@@ -154,15 +159,24 @@ impl Preview {
     }
 
     fn draw(&mut self) -> Result<()> {
+        if self.files_changed {
+            self.update();
+        }
         let now = Instant::now();
         self.frame.seconds = (now - self.opened).as_secs_f32();
-        self.frame.blink = if self.input.selected() || !self.window.has_focus() {
-            0.
-        } else {
-            let t = (now - self.changed).as_secs_f32();
-            (0.5 + 1.6 * (5.5 * (t - 0.3).max(0.)).cos()).clamp(0., 1.)
-        };
+        self.frame.blink =
+            if self.input.hovering_files || self.input.selected() || !self.window.has_focus() {
+                0.
+            } else {
+                let t = (now - self.changed).as_secs_f32();
+                (0.5 + 1.6 * (5.5 * (t - 0.3).max(0.)).cos()).clamp(0., 1.)
+            };
         self.frame.hover += (u8::from(self.hover) as f32 - self.frame.hover) * 0.32;
+        self.frame.file_hover +=
+            (u8::from(self.input.hovering_files) as f32 - self.frame.file_hover) * 0.36;
+        self.frame.ripple = self.dropped.map_or(0., |start| {
+            (1. - (now - start).as_secs_f32() / 0.65).max(0.)
+        });
         self.frame.voice = self.wave.map_or(0., |start| {
             let t = (now - start).as_secs_f32();
             (t * 9.).min((2.4 - t) * 4.).clamp(0., 1.)
@@ -184,7 +198,12 @@ impl Preview {
     }
 
     fn target(&self) -> Target {
-        placement::hit(self.mouse, self.window.inner_size(), self.frame.scale)
+        placement::hit(
+            self.mouse,
+            self.window.inner_size(),
+            self.frame.scale,
+            self.frame.badge_width,
+        )
     }
 
     fn activate(&mut self, enter: bool) {
@@ -226,6 +245,26 @@ impl Preview {
             WindowEvent::Resized(_) => self.ime_location(),
             WindowEvent::Occluded(value) => self.occluded = value,
             WindowEvent::RedrawRequested if !self.occluded => self.draw()?,
+            // Enter and leave affect only visual feedback. A drop can
+            // deliver a batch of paths, so shape the final label once
+            // at the next paint instead of once for every file.
+            WindowEvent::HoveredFile(_) if !self.input.hovering_files => {
+                self.input.hovering_files = true;
+                self.pressed = None;
+                self.dragging = false;
+                self.update();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.input.hovering_files = false;
+                self.update();
+            }
+            WindowEvent::DroppedFile(path) => {
+                if self.input.attach(path) {
+                    self.dropped = Some(Instant::now());
+                }
+                self.files_changed = true;
+                self.window.request_redraw();
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
                 self.dragging = false;
@@ -288,13 +327,14 @@ impl Preview {
                     self.window.request_redraw();
                 }
                 self.hover = hover;
-                self.window.set_cursor(if hover {
-                    CursorIcon::Pointer
-                } else if target == Target::Handle && !self.dragging {
-                    CursorIcon::Grab
-                } else {
-                    CursorIcon::Text
-                });
+                self.window
+                    .set_cursor(if hover || target == Target::Remove {
+                        CursorIcon::Pointer
+                    } else if target == Target::Handle && !self.dragging {
+                        CursorIcon::Grab
+                    } else {
+                        CursorIcon::Text
+                    });
                 if self.dragging {
                     self.place(true);
                 }
@@ -306,12 +346,13 @@ impl Preview {
                 ..
             } => {
                 if state == ElementState::Pressed {
-                    if self.target() == Target::Handle {
+                    let target = self.target();
+                    if target == Target::Handle {
                         self.window.drag_window()?;
                         return Ok(());
                     }
-                    self.pressed = self.hover.then(|| self.input.action());
-                    self.dragging = !self.hover;
+                    self.dragging = target == Target::Text;
+                    self.pressed = (!self.dragging).then(|| (target, self.input.action()));
                     if self.dragging {
                         self.place(self.modifiers.shift_key());
                     }
@@ -319,8 +360,14 @@ impl Preview {
                     self.dragging = false;
                     // A press begun on Send must not become a Stop if the
                     // draft was submitted by keyboard before release.
-                    if self.pressed.take() == Some(self.input.action()) && self.hover {
-                        self.activate(false);
+                    let target = self.target();
+                    if self.pressed.take() == Some((target, self.input.action())) {
+                        if target == Target::Remove {
+                            self.input.detach();
+                            self.update();
+                        } else {
+                            self.activate(false);
+                        }
                     }
                 }
             }

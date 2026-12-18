@@ -6,7 +6,8 @@ struct Frame {
     filled: f32, voice: f32, composition: vec2f,
     action: f32, live: f32, textOrigin: vec2f,
     centerY: f32, shadow: f32, halfHeight: f32, corner: f32,
-    inset: f32, buttonRadius: f32,
+    inset: f32, buttonRadius: f32, badgeWidth: f32, fileHover: f32,
+    ripple: f32, removeInset: f32,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 @group(0) @binding(1) var ink: texture_2d<f32>;
@@ -65,7 +66,7 @@ fn emblem(point: vec2f, t: f32) -> vec4f {
     let running = u.action == 2. || u.action == 3.;
     let paused = u.action == 4.;
     let cycle = fract(t * select(.32, .73, running));
-    let tap = select(bell((cycle - .24) / .09), 0., paused);
+    let tap = max(select(bell((cycle - .24) / .09), 0., paused), u.ripple * u.ripple);
     let angle = .47 - tap * .05;
     let basis = vec2f(cos(angle), sin(angle));
     let local = vec2f(dot(point, vec2f(basis.x, -basis.y)), dot(point, basis.yx));
@@ -143,26 +144,30 @@ fn symbol(p: vec2f, t: f32) -> f32 {
 // Smaller, more strongly curved glass above the clear bar. Pigment collects
 // under the glyph so its polished surface stays readable over white windows.
 fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
-    let radius = u.buttonRadius + u.hover;
+    let radius = u.buttonRadius + max(u.hover, 1.5 * u.fileHover);
     let d = length(point) - radius;
     let shadow = bell((length(point - vec2f(0., 2.)) - radius + .7) / 3.1);
     let under = coat(base, vec3f(.08, .12, .39), .19 * shadow);
     if d > 1. { return under; }
     let p = point / radius;
-    let top = .5 - .5 * dot(p, vec2f(.48, .87));
+    let top = clamp(.5 - .5 * dot(p, vec2f(.48, .87)), 0., 1.);
     let edge = bell(d / 4.);
     let violet = vec3f(.54, .32, .98);
     let cyan = vec3f(.11, .91, 1.);
     let blue = vec3f(.13, .33, .92);
     let hue = smoothstep(-.55, .95, p.x - .48 * p.y + .28 * sin(t * 1.4));
-    let tint = mix(blue, violet, hue);
+    let tint = mix(mix(blue, violet, hue), vec3f(.06, .54, .84), u.fileHover);
     var lens = coat(base, tint, .60 + .1 * u.hover - .27 * edge);
     let pool = bell((d + 2.2) / 2.45) * (1. - top);
     lens = coat(lens, mix(cyan, vec3f(.91, .65, 1.), hue), .85 * pool);
     let specular = bell((d + .75) / .75) * (.34 + .64 * top);
     let crown = bell((p.y + .78 - .55 * p.x * p.x) / .18);
     lens = coat(lens, vec3f(1.), min(specular + .38 * top * crown, 1.));
-    let mark = symbol(p * 20., t) * radius / 20.;
+    // Bring the two crossed strokes into view in place of the action
+    // glyph. The control itself stays anchored during a native drag.
+    let q = abs(point);
+    let plus = length(vec2f(max(max(q.x, q.y) - 6.6, 0.), min(q.x, q.y))) - 1.15;
+    let mark = mix(symbol(p * 20., t) * radius / 20., plus, u.fileHover);
     lens = coat(lens, vec3f(.1, .14, .57), .42 * bell(mark / 1.55));
     let pearl = mix(vec3f(.73, .93, 1.), vec3f(1.), smoothstep(-.45, .25, -p.y));
     lens = coat(lens, pearl, inside(mark - .12));
@@ -178,7 +183,8 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
         // brush. Keep it in the same swap chain as the animated glass.
         let pos = frag.xy - vec2f(origin.x, u.pixels.y);
         if pos.x < 0. || pos.x >= maskSize.x { return vec4f(0.); }
-        let a = textureLoad(ink, vec2i(pos), 0).r * (.75 + .25 * u.filled);
+        let inkStrength = select(.75 + .25 * u.filled, 1., pos.x < u.badgeWidth);
+        let a = textureLoad(ink, vec2i(pos), 0).r * inkStrength;
         return vec4f(a);
     }
     let size = u.pixels / u.scale;
@@ -234,6 +240,16 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
     body = coat(body, rim, lip);
     let gloss = .26 * shine * bell((d + 1.2) / 1.65);
     body = coat(body, vec3f(1.), gloss);
+    // Liquid light flows in from both ends during a drag. On release
+    // the wave travels left to right from the newly attached file.
+    if u.fileHover > .001 || u.ripple > 0. {
+        let sweep = bell((x - 1.25 + 2.5 * u.ripple) / .18);
+        let glide = .5 + .5 * cos(7. * x * x + 5. * t);
+        let accent = mix(vec3f(.22, .94, 1.), vec3f(.62, .43, 1.), glide);
+        let amount = u.fileHover * (.09 + (.23 + .43 * glide) * bell((d + 3.) / 6.));
+        body = coat(body, accent, amount);
+        body = coat(body, vec3f(.86, 1., 1.), sweep * (.16 + .55 * bend));
+    }
     let offset = vec2f(size.x * .5 - u.inset, 0.);
     let emblemPoint = p + offset;
     let control = p - offset;
@@ -250,6 +266,17 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
         let mid = vec2f(uv.x, u.centerY / u.pixels.y);
         let darkInk = step(.43, luminance(behind(mid)));
         let foreground = mix(vec3f(.99, .995, 1.), vec3f(.028, .037, .065), darkInk);
+        if label.x < u.badgeWidth {
+            let width = u.badgeWidth / u.scale;
+            let px = label.x / u.scale;
+            let chip = box(vec2f(px - .5 * width, p.y), vec2f(.5 * width, 13.), 13.);
+            let frost = mix(vec3f(.59, .8, 1.), vec3f(.3, .52, .97), darkInk);
+            body = coat(body, frost, .22 * inside(chip));
+            body = coat(body, vec3f(1.), .5 * bell((chip + .8) / .7));
+            let q = abs(vec2f(px - width + u.removeInset, p.y));
+            let cross = length(q - vec2f(min(3., .5 * (q.x + q.y)))) - .8;
+            body = coat(body, foreground, .86 * inside(cross));
+        }
         let ends = vec2f(min(u.caret, u.anchor), max(u.caret, u.anchor));
         if label.x > ends.x && label.x < ends.y && abs(p.y) < 11. {
             body = coat(body, vec3f(.20, .52, 1.), .38);
@@ -265,7 +292,8 @@ fn fragment(@builtin(position) frag: vec4f) -> @location(0) vec4f {
             let contrast = abs(luminance(body.rgb + back * (1. - body.a)) - luminance(foreground));
             let outline = fringe * (.06 + .62 * (1. - smoothstep(.12, .61, contrast)));
             body = coat(body, vec3f(darkInk), outline);
-            body = coat(body, foreground, coverage * (.76 + .24 * u.filled));
+            let strength = select(.76 + .24 * u.filled, 1., label.x < u.badgeWidth);
+            body = coat(body, foreground, coverage * strength);
         }
         if label.x >= u.composition.x && label.x < u.composition.y && abs(p.y - 10.) <= .6 {
             body = vec4f(foreground, 1.);
