@@ -1,0 +1,332 @@
+//! Edit only the option explicitly chosen in the settings panel. Model
+//! selections, session overrides and credentials never get serialized here.
+use crate::{
+    controls::{AppSettings, Command, Controls, Item},
+    palette::Panel,
+    wake::{Chord, Wake},
+};
+use anyhow::{Context, Result, ensure};
+use serde::de::IgnoredAny;
+use std::{fs, io::Write, path::Path};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Glass(bool),
+    Wake(Option<Wake>),
+}
+
+impl Controls {
+    pub fn settings(&self) -> Panel {
+        let tr = |zh, en| self.tr(zh, en);
+        let toggle = if self.app.glass_cursor {
+            tr("关闭流光光标", "Turn off glass cursor")
+        } else {
+            tr("开启流光光标", "Turn on glass cursor")
+        };
+        let mut panel = Panel::choices(
+            tr(
+                "设置     Enter 保存     S 仅本次",
+                "Settings     Enter Save     S This session",
+            ),
+            vec![
+                Item::new(
+                    toggle,
+                    Command::Apply(Setting::Glass(!self.app.glass_cursor), true),
+                ),
+                Item {
+                    hint: self
+                        .app
+                        .wake
+                        .as_ref()
+                        .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
+                    ..Item::new(tr("修改唤醒键", "Change wake shortcut"), Command::Capture)
+                },
+            ],
+        );
+        panel.settings = true;
+        panel
+    }
+
+    pub fn shortcuts(&self, candidate: Option<Chord>) -> Panel {
+        let mut rows = Vec::new();
+        let apply = |wake| Command::Apply(Setting::Wake(wake), true);
+        let interval = self.app.wake.as_ref().map_or(400, |w| w.interval_ms);
+        if let Some(chord) = candidate {
+            for count in 1..=2 {
+                let w = Wake {
+                    keys: vec![chord; count],
+                    interval_ms: interval,
+                };
+                rows.push(Item::new(w.label(), apply(Some(w))));
+            }
+        }
+        rows.push(Item::new(
+            self.tr("恢复 Alt+X", "Restore Alt+X"),
+            apply(Some(Wake::default())),
+        ));
+        rows.push(Item::new(
+            self.tr("关闭快捷键", "Disable shortcut"),
+            apply(None),
+        ));
+        let mut panel = Panel::choices(
+            self.tr(
+                "按新组合键     Enter 保存     S 仅本次",
+                "Press shortcut     Enter Save     S This session",
+            ),
+            rows,
+        );
+        panel.settings = true;
+        panel.capture = true;
+        panel
+    }
+}
+
+// Capture only while the user is in the shortcut picker. Use the same
+// parser as the configuration file so the two cannot create divergent keys.
+pub fn capture(key: &Key, mods: ModifiersState) -> Option<Chord> {
+    let mut text = String::new();
+    for (enabled, name) in [
+        (mods.control_key(), "ctrl+"),
+        (mods.alt_key(), "alt+"),
+        (mods.shift_key(), "shift+"),
+        (mods.super_key(), "super+"),
+    ] {
+        if enabled {
+            text.push_str(name);
+        }
+    }
+    match key {
+        Key::Character(ch) => text.push_str(ch),
+        Key::Named(NamedKey::Space) => text.push_str("space"),
+        Key::Named(n) => text.push_str(&format!("{n:?}")),
+        _ => return None,
+    }
+    text.parse().ok()
+}
+
+impl Setting {
+    pub fn save(&self, home: &Path) -> Result<()> {
+        let json = home.join("app.json");
+        let jsonc = home.join("app.jsonc");
+        let path = if jsonc.try_exists()? { &jsonc } else { &json };
+        let old = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "settings must be a regular file");
+                Some(fs::read_to_string(path)?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
+        let (name, value) = match self {
+            Self::Glass(value) => ("glass_cursor", value.to_string()),
+            Self::Wake(None) => ("wake", "null".into()),
+            Self::Wake(Some(w)) => {
+                let keys = w
+                    .keys
+                    .iter()
+                    .map(|key| key.to_string().to_ascii_lowercase())
+                    .collect::<Vec<_>>();
+                (
+                    "wake",
+                    format!(
+                        r#"{{"keys":{},"interval_ms":{}}}"#,
+                        serde_json::to_string(&keys)?,
+                        w.interval_ms
+                    ),
+                )
+            }
+        };
+        update_field(&mut updated, name, &value)?;
+        parse(&updated)?.1.validate()?;
+
+        // Prepare the new file beside the original. A failed edit or
+        // interrupted write cannot leave a truncated configuration behind.
+        fs::create_dir_all(home)?;
+        let mut pending = tempfile::NamedTempFile::new_in(home)?;
+        pending.write_all(updated.as_bytes())?;
+        pending.as_file().sync_all()?;
+        ensure!(
+            !(json.try_exists()? && jsonc.try_exists()?),
+            "ambiguous settings"
+        );
+        if let Some(old) = old {
+            ensure!(
+                fs::read(path)? == old.as_bytes(),
+                "settings changed during edit"
+            );
+            pending.persist(path).map_err(|error| error.error)?;
+        } else {
+            ensure!(!jsonc.try_exists()?, "settings changed during edit");
+            pending
+                .persist_noclobber(path)
+                .map_err(|error| error.error)?;
+        }
+        Ok(())
+    }
+}
+
+// Mask the BOM and comments without shifting byte offsets. Deserialize
+// before indexing to reject duplicate fields and malformed objects.
+fn parse(source: &str) -> Result<(Vec<u8>, AppSettings)> {
+    let mut data = source.as_bytes().to_vec();
+    if source.starts_with('\u{feff}') {
+        data[..3].fill(b' ');
+    }
+    cyberhand_config::strip_jsonc(&mut data)?;
+    let settings = serde_json::from_slice(&data)?;
+    Ok((data, settings))
+}
+
+fn update_field(source: &mut String, name: &str, value: &str) -> Result<()> {
+    let (data, _) = parse(source)?;
+    let skip = |i: usize| {
+        i + data[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_whitespace())
+            .count()
+    };
+    ensure!(data[skip(0)] == b'{', "settings must be an object");
+    let start = skip(0) + 1;
+    let mut i = skip(start);
+    while data[i] != b'}' {
+        let mut key = serde_json::Deserializer::from_slice(&data[i..]).into_iter::<String>();
+        let field = key.next().context("missing key")??;
+        i = skip(skip(i + key.byte_offset()) + 1);
+        let mut current =
+            serde_json::Deserializer::from_slice(&data[i..]).into_iter::<IgnoredAny>();
+        current.next().context("missing value")??;
+        let end = i + current.byte_offset();
+        if field == name {
+            // A shortcut object may contain comments between keys. Keep
+            // each comment near the replacement, including its newline.
+            let mut replacement = value.to_owned();
+            let mut pos = i;
+            while pos < end {
+                match source.as_bytes()[pos] {
+                    b'"' => {
+                        let mut s = serde_json::Deserializer::from_slice(&data[pos..])
+                            .into_iter::<String>();
+                        s.next().context("missing string")??;
+                        pos += s.byte_offset();
+                    }
+                    b'/' => {
+                        let tail = &source[pos..end];
+                        let n = if tail.starts_with("//") {
+                            tail.find(['\n', '\r']).unwrap_or(tail.len())
+                        } else {
+                            tail.find("*/").context("unfinished comment")? + 2
+                        };
+                        replacement.push(' ');
+                        replacement.push_str(&tail[..n]);
+                        if tail.starts_with("//") {
+                            replacement.push_str(if tail[n..].starts_with("\r\n") {
+                                "\r\n"
+                            } else {
+                                "\n"
+                            });
+                        }
+                        pos += n;
+                    }
+                    _ => pos += 1,
+                }
+            }
+            source.replace_range(i..end, &replacement);
+            return Ok(());
+        }
+        i = skip(end);
+        if data[i] == b',' {
+            i = skip(i + 1);
+        }
+    }
+    // Inserting at the front leaves trailing comments, commas and the
+    // original indentation of every existing key untouched.
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let empty = data[skip(start)] == b'}';
+    let suffix = if empty {
+        eol
+    } else if data[start].is_ascii_whitespace() {
+        ","
+    } else if eol == "\n" {
+        ",\n  "
+    } else {
+        ",\r\n  "
+    };
+    source.insert_str(start, &format!("{eol}  \"{name}\": {value}{suffix}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_capture_shares_the_file_syntax() {
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let chord = capture(&Key::Character("s".into()), mods).unwrap();
+        assert_eq!(chord.to_string(), "Ctrl+Shift+S");
+        assert!(capture(&Key::Character("s".into()), ModifiersState::empty()).is_none());
+        assert_eq!(
+            capture(&Key::Named(NamedKey::F7), ModifiersState::empty())
+                .unwrap()
+                .to_string(),
+            "F7"
+        );
+    }
+
+    #[test]
+    fn preserve_comments_bom_and_unrelated_fields_across_saves() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        let original = "\u{feff}{ // wake\r\n  \"transcription\":{\"url\":\"https://example.org/a//b\",\"api_key_env\":\"KEY\"},\r\n  \"wa\\u006be\": {\"keys\": [/* one */\"alt+q\"], // timing\r\n \"interval_ms\":275,},\r\n}\r\n";
+        fs::write(&path, original)?;
+        Setting::Glass(false).save(home.path())?;
+        Setting::Wake(None).save(home.path())?;
+        let result = fs::read_to_string(&path)?;
+        assert!(result.starts_with('\u{feff}'));
+        for kept in [
+            "// wake",
+            "/* one */",
+            "// timing\r\n",
+            "https://example.org/a//b",
+            "wa\\u006be",
+        ] {
+            assert_eq!(result.matches(kept).count(), 1);
+        }
+        assert!(!home.path().join("app.json").exists());
+        let app: AppSettings = cyberhand_config::read_jsonc(home.path(), "app")?;
+        assert!(!app.glass_cursor && app.wake.is_none());
+        Setting::Wake(Some(Wake::default())).save(home.path())?;
+        assert_eq!(
+            parse(&fs::read_to_string(path)?)?.1.wake,
+            Some(Wake::default())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_settings_and_failed_edits_are_isolated() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.json");
+        Setting::Glass(false).save(home.path())?;
+        let app: AppSettings = cyberhand_config::read_jsonc(home.path(), "app")?;
+        assert!(!app.glass_cursor);
+        assert_eq!(app.wake, Some(Wake::default()));
+        for bad in [
+            r#"{"wake":{"keys":["x"]}}"#,
+            r#"{"wake":null,"wake":null}"#,
+            "{",
+            "[]",
+        ] {
+            fs::write(&path, bad)?;
+            assert!(Setting::Glass(true).save(home.path()).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bad);
+        }
+        Ok(())
+    }
+}

@@ -8,9 +8,11 @@ mod input;
 mod palette;
 mod placement;
 mod render;
+mod settings;
 mod thumbnail;
 mod tooltip;
 mod tray;
+mod wake;
 
 use anyhow::{Context, Result};
 use controls::{Command, Controls, Item};
@@ -19,11 +21,14 @@ use input::{Action, Input, Line, Task};
 use palette::Panel;
 use placement::{Placement, Target, text_origin};
 use render::{Canvas, Frame};
+use settings::Setting;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tray::{Event, Tray};
+use wake::Chord;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
@@ -413,6 +418,41 @@ impl Preview {
                 self.files_changed = true;
                 self.window.request_redraw();
             }
+            // The picker consumes shortcuts locally. In particular, Ctrl+S
+            // is a candidate, while bare S applies only for this session.
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } if self.panel.settings && key.state.is_pressed() && !key.repeat => {
+                let plain = self.modifiers.is_empty();
+                let logical = key.key_without_modifiers();
+                match logical.as_ref() {
+                    Key::Named(NamedKey::Escape) => {
+                        self.panel = Panel::default();
+                        self.window.set_ime_allowed(!self.input.native());
+                        self.update();
+                    }
+                    Key::Named(n @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+                        self.panel.step(n == NamedKey::ArrowDown);
+                        self.window.request_redraw();
+                    }
+                    Key::Named(NamedKey::Enter) if plain => self.choose(),
+                    Key::Character("s" | "S") if plain => {
+                        self.choose();
+                        if let Some(Command::Apply(_, save)) = &mut self.request {
+                            *save = false;
+                        }
+                    }
+                    _ if self.panel.capture => {
+                        if let Some(k) = settings::capture(&logical, self.modifiers) {
+                            self.request = Some(Command::Candidate(k));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if self.panel.settings => {}
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
                 self.tooltip.aim(None);
@@ -649,6 +689,12 @@ impl Preview {
     }
 }
 
+#[derive(Debug)]
+enum SettingsError {
+    Register(anyhow::Error),
+    Save(anyhow::Error),
+}
+
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
@@ -658,6 +704,7 @@ struct App {
     menu: Option<tray::TrayMenu>,
     error: Option<anyhow::Error>,
     started: bool,
+    sequence: wake::Sequence,
 }
 
 impl App {
@@ -680,7 +727,13 @@ impl App {
             let v = Preview::open(events, std::mem::take(&mut self.parked))?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
-            if self.controls.failed {
+            if self.controls.wake_failed {
+                v.panel = Panel::notice(self.controls.tr(
+                    "唤醒键不可用，请用 /settings 更改",
+                    "Shortcut unavailable. Change it in /settings",
+                ));
+                v.refresh = false;
+            } else if self.controls.failed {
                 v.panel = Panel::notice(self.controls.tr(
                     "配置无效，请检查后用 /reload 重读",
                     "Configuration invalid. Fix it and /reload",
@@ -697,9 +750,58 @@ impl App {
         self.show(events)?;
         let v = self.preview.as_mut().unwrap();
         v.tooltip.aim(None);
+        v.window
+            .set_ime_allowed(!panel.settings && !v.input.native());
         v.panel = panel;
         v.refresh = false;
         v.window.request_redraw();
+        Ok(())
+    }
+
+    fn bind(tray: &mut Option<Tray>, keys: &[Chord]) -> Result<()> {
+        if tray.is_none() && keys.is_empty() {
+            return Ok(());
+        }
+        tray.as_mut().context("no desktop listener")?.bind(keys)
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        self.sequence = wake::Sequence::default();
+        self.controls
+            .reload(|wake| Self::bind(&mut self.tray, wake.map_or(&[], |w| w.keys.as_slice())))
+    }
+
+    fn apply(&mut self, setting: Setting, save: bool) -> Result<(), SettingsError> {
+        let previous = self
+            .controls
+            .app
+            .wake
+            .as_ref()
+            .map_or(&[][..], |w| &w.keys[..]);
+        let mut requested = None;
+        if let Setting::Wake(wake) = &setting {
+            let keys = wake.as_ref().map_or(&[][..], |w| &w.keys[..]);
+            // Reserve both bindings until the write commits. A busy key
+            // or a read-only file must leave the old shortcut usable.
+            Self::bind(&mut self.tray, &[previous, keys].concat())
+                .map_err(SettingsError::Register)?;
+            requested = Some(keys);
+        }
+        if save && let Err(error) = cyberhand_config::home().and_then(|home| setting.save(&home)) {
+            if requested.is_some() {
+                Self::bind(&mut self.tray, previous).map_err(SettingsError::Register)?;
+            }
+            return Err(SettingsError::Save(error));
+        }
+        if let Some(keys) = requested {
+            Self::bind(&mut self.tray, keys).map_err(SettingsError::Register)?;
+            self.sequence = wake::Sequence::default();
+            self.controls.wake_failed = false;
+        }
+        match setting {
+            Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
+            Setting::Wake(wake) => self.controls.app.wake = wake,
+        }
         Ok(())
     }
 
@@ -746,6 +848,32 @@ impl App {
             }
             Hide | Quit | ConfirmExit => events.exit(),
             Cancel => {}
+            Settings => self.panel(events, c.settings())?,
+            Capture => self.panel(events, c.shortcuts(None))?,
+            Candidate(key) => self.panel(events, c.shortcuts(Some(key)))?,
+            Apply(setting, save) => {
+                let result = self.apply(setting, save);
+                let c = &self.controls;
+                let message = match result {
+                    Ok(()) if save => c.tr("已保存设置", "Settings saved"),
+                    Ok(()) => c.tr("仅本次运行生效", "Applied for this session"),
+                    Err(SettingsError::Save(e)) => {
+                        eprintln!("Cannot save settings: {e:#}");
+                        c.tr(
+                            "保存失败，请检查 app.json 和写入权限",
+                            "Cannot save. Check app.json and permissions",
+                        )
+                    }
+                    Err(SettingsError::Register(e)) => {
+                        eprintln!("Shortcut registration failed: {e:#}");
+                        c.tr(
+                            "唤醒键不可用，原设置已保留",
+                            "Shortcut unavailable. Previous setting kept",
+                        )
+                    }
+                };
+                self.panel(events, Panel::notice(message))?;
+            }
             Help => self.panel(events, Panel::help(c, task))?,
             Status => self.panel(events, Panel::notice(c.status(task)))?,
             Models => self.panel(events, Panel::models(c))?,
@@ -769,13 +897,13 @@ impl App {
                 self.sync_tray();
             }
             Model(_) | Effort(_, _) | Reload => {
-                let c = &mut self.controls;
                 let destination = matches!(cmd, Model(_) | Reload);
                 let result = match cmd {
-                    Model(id) => c.model(&id),
-                    Effort(id, level) => c.effort(&id, level),
-                    _ => c.reload(),
+                    Model(id) => self.controls.model(&id),
+                    Effort(id, level) => self.controls.effort(&id, level),
+                    _ => self.reload(),
                 };
+                let c = &self.controls;
                 if destination
                     && result.is_ok()
                     && let Some(v) = &mut self.preview
@@ -790,12 +918,18 @@ impl App {
                         "Check model and configuration",
                     )
                     .to_owned()
+                } else if c.wake_failed {
+                    c.tr(
+                        "唤醒键不可用，原快捷键已保留",
+                        "Shortcut unavailable. Previous shortcut kept",
+                    )
+                    .to_owned()
                 } else {
                     c.status(task)
                 };
                 // A selection made in the notification area while hidden
                 // must not steal focus from another application.
-                if self.preview.is_some() || result.is_err() {
+                if self.preview.is_some() || result.is_err() || c.wake_failed {
                     self.panel(events, Panel::notice(message))?;
                 }
                 self.sync_tray();
@@ -865,6 +999,31 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
             Event::Invoke(cmd) => Some(cmd),
+            Event::Shortcut(key, time) => {
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|v| v.window.has_focus() && v.panel.capture)
+                {
+                    Some(Command::Candidate(key))
+                } else if self
+                    .controls
+                    .app
+                    .wake
+                    .as_ref()
+                    .is_some_and(|w| self.sequence.press(w, key, time))
+                {
+                    Some(Command::Show)
+                } else {
+                    None
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Event::WakeLost => {
+                self.controls.wake_failed = true;
+                self.controls.app.wake = None;
+                Some(Command::Show)
+            }
             Event::Available(ok) => {
                 self.controls.available = ok;
                 if let Some(v) = &mut self.preview
@@ -947,7 +1106,9 @@ fn main() -> Result<()> {
     {
         app.controls.available = app.tray.is_some();
     }
-    let _ = app.controls.reload();
+    // Until the first successful registration no shortcut is active.
+    app.controls.app.wake = None;
+    let _ = app.reload();
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

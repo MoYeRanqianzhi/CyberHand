@@ -18,7 +18,7 @@ use winit::{
 pub const ROW: f32 = 34.;
 pub const TOP: f32 = 44.;
 // Keep the entire root menu visible, including Quit during a task.
-const PAGE: usize = 9;
+const PAGE: usize = 10;
 
 #[derive(Default)]
 pub struct Panel {
@@ -33,6 +33,8 @@ pub struct Panel {
     pointed: Option<usize>,
     pressed: Option<usize>,
     pub dirty: bool,
+    pub settings: bool,
+    pub capture: bool,
 }
 
 impl Panel {

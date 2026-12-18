@@ -7,7 +7,7 @@ mod models;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
-pub use jsonc::read as read_jsonc;
+pub use jsonc::{clean as strip_jsonc, read as read_jsonc};
 pub use models::{Api, Cost, Modality, Model};
 use serde::{Deserialize, Serialize};
 use std::{

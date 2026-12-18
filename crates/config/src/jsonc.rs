@@ -47,7 +47,11 @@ pub fn read<T: DeserializeOwned + Default>(home: &Path, name: &str) -> Result<T>
     })
 }
 
-fn clean(bytes: &mut [u8]) -> Result<()> {
+/// Replace comments and trailing commas with spaces in UTF-8 JSONC
+/// without a BOM. Byte offsets still address the original source, so an
+/// editor can update one setting without serializing the whole file.
+/// The result still needs to be parsed and validated as JSON.
+pub fn clean(bytes: &mut [u8]) -> Result<()> {
     let mut i = 0;
     let mut previous = None;
     let mut trailing = None;

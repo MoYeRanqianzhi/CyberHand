@@ -42,7 +42,7 @@ impl TrayMenu {
         let area = usable(&screen);
         let scale = (screen.scale_factor() as f32)
             .min((area[2] - area[0]) as f32 / WIDTH)
-            .min((area[3] - area[1]) as f32 / 364.);
+            .min((area[3] - area[1]) as f32 / 398.);
         for item in &mut menu.items {
             if !item.children.is_empty() {
                 item.hint = "›".into();
