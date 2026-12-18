@@ -80,6 +80,7 @@ struct Pair {
 pub(super) struct Transcript {
     history: History,
     request: String,
+    ordered_content: bool,
     local: String,
     fixed: u64,
     user: String,
@@ -92,10 +93,17 @@ pub(super) struct Transcript {
 }
 
 impl Transcript {
-    pub fn new(history: History, request: String, local: String, fixed: u64) -> Self {
+    pub fn new(
+        history: History,
+        request: String,
+        local: String,
+        fixed: u64,
+        ordered_content: bool,
+    ) -> Self {
         let mut transcript = Self {
             history,
             request,
+            ordered_content,
             local,
             fixed,
             user: String::new(),
@@ -132,9 +140,20 @@ impl Transcript {
             }
         }
         self.user.push_str("Current user request: ");
-        self.user.push_str(&self.request);
+        // An ordered multimodal request already carries the actual text in
+        // its original position. Only the text projection goes to summaries.
+        self.user
+            .push_str(Self::request_label(self.ordered_content, &self.request));
         self.user.push_str(&self.local);
         self.base = self.fixed + estimate(&self.user);
+    }
+
+    fn request_label(ordered: bool, request: &str) -> &str {
+        if ordered {
+            "The next message is the current user input, in order."
+        } else {
+            request
+        }
     }
 
     pub fn user(&self) -> &str {
@@ -194,7 +213,7 @@ impl Transcript {
             .threshold()
             .saturating_sub(
                 self.fixed
-                    + estimate(&self.request)
+                    + estimate(Self::request_label(self.ordered_content, &self.request))
                     + estimate(&self.local)
                     + estimate(self.history.goal.as_deref().unwrap_or_default())
                     + u64::from(budget.summary_limit()),

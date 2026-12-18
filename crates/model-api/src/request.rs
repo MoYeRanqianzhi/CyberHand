@@ -27,6 +27,18 @@ impl Client {
         for exchange in p.exchanges {
             let batch = &exchange.batch;
             if batch.calls.is_empty() {
+                // A hosted search can finish with ordinary text before the
+                // model returns a local completion call. Keep that evidence
+                // for its next turn. Plain host notifications have no answer.
+                if self.api == Api::Anthropic && !batch.reasoning.is_empty() {
+                    let mut blocks = batch.reasoning.clone();
+                    if !exchange.text.is_empty() {
+                        blocks.push(json!({"type":"text","text":exchange.text}));
+                    }
+                    items.push(json!({"role":"assistant","content":blocks}));
+                } else if !exchange.text.is_empty() {
+                    items.push(json!({"role":"assistant","content":exchange.text}));
+                }
                 items.push(json!({"role":"user","content":exchange.outputs[0]}));
                 continue;
             }

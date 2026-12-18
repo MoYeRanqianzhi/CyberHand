@@ -325,7 +325,7 @@ impl Client {
         self.parts
             .iter()
             .map(|p| match p {
-                Part::Text { text } => (text.len() as u64).div_ceil(4),
+                Part::Text { text } | Part::Document { text } => (text.len() as u64).div_ceil(4),
                 Part::Image { .. } => 1200,
                 Part::Audio { data, .. } | Part::Video { data, .. } => {
                     (data.len() as u64).div_ceil(512).max(1200)

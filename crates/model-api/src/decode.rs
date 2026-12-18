@@ -533,7 +533,13 @@ impl Decoder {
             matches!(
                 (self.stop.as_deref(), !self.batch.calls.is_empty()),
                 (Some("tool_use"), true) | (Some("end_turn" | "stop_sequence"), false)
-            ),
+            ) || (self.stop.as_deref() == Some("pause_turn")
+                && self.batch.calls.is_empty()
+                && self
+                    .batch
+                    .reasoning
+                    .iter()
+                    .any(|b| b["type"] == "server_tool_use")),
             "model response interrupted"
         );
         self.finish()

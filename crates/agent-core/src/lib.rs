@@ -125,6 +125,13 @@ pub trait Runtime {
         Ok(View::None)
     }
 
+    /// Deliver durable asynchronous messages between turns. Unlike a frame
+    /// or a transient status, a worker report must survive the next request
+    /// and participate in the same chronological checkpoint as tool results.
+    async fn updates(&mut self) -> Result<Vec<Record>> {
+        Ok(Vec::new())
+    }
+
     /// Only protocols that execute incremental text should consume deltas.
     /// Once consumed, even a late overflow cannot replay this response.
     async fn consume_delta(&mut self, _text: &str) -> Result<bool> {
@@ -241,7 +248,13 @@ pub async fn run<R: Runtime>(
         + estimate(&serde_json::to_string(&tools)?)
         + client.content_tokens()
         + 32;
-    let mut transcript = Transcript::new(history, request, local_context, fixed);
+    let mut transcript = Transcript::new(
+        history,
+        request,
+        local_context,
+        fixed,
+        client.content_tokens() > 0,
+    );
     let mut recovering = false;
     loop {
         runtime.check()?;
@@ -264,6 +277,11 @@ pub async fn run<R: Runtime>(
                 .await?;
         }
         runtime.check()?;
+        for record in runtime.updates().await? {
+            let exchange =
+                Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
+            transcript.push(exchange, record, Usage::default(), false);
+        }
         let available = budget.threshold().saturating_sub(transcript.estimated());
         let view = match runtime.observe(available).await {
             Ok(view) => view,

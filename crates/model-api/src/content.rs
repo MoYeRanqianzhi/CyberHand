@@ -14,6 +14,12 @@ pub enum Part {
     Text {
         text: String,
     },
+    /// The CLI can attach a UTF-8 file. It travels as text, but its body
+    /// must not become part of the durable user instruction or a checkpoint.
+    #[serde(skip)]
+    Document {
+        text: String,
+    },
     Image {
         mime: String,
         #[serde(deserialize_with = "bytes")]
@@ -62,7 +68,7 @@ impl std::error::Error for UnsupportedModality {}
 impl Part {
     pub fn modality(&self) -> Modality {
         match self {
-            Self::Text { .. } => Modality::Text,
+            Self::Text { .. } | Self::Document { .. } => Modality::Text,
             Self::Image { .. } => Modality::Image,
             Self::Audio { .. } => Modality::Audio,
             Self::Video { .. } => Modality::Video,
@@ -100,7 +106,9 @@ impl Part {
                 .into());
             }
             let (valid, len) = match part {
-                Self::Text { text } => (!text.trim().is_empty(), text.len()),
+                Self::Text { text } | Self::Document { text } => {
+                    (!text.trim().is_empty(), text.len())
+                }
                 Self::Image { mime, data } => (
                     matches!(
                         mime.as_str(),
@@ -134,7 +142,7 @@ impl Part {
 
     pub(super) fn wire(&self, api: Api) -> Value {
         match self {
-            Self::Text { text } => {
+            Self::Text { text } | Self::Document { text } => {
                 json!({"type":if api == Api::Openai {"input_text"} else {"text"}, "text":text})
             }
             Self::Image { mime, data } => image(api, mime, data),
