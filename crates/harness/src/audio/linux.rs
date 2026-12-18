@@ -1,11 +1,11 @@
 //! Use the local desktop's PulseAudio or PipeWire-Pulse service. A
 //! synchronous recording API could block forever after device loss, so the
 //! worker drives the asynchronous interface with a bounded poll instead.
-use super::{BLOCK, Interval, RATE, Take};
-use anyhow::{Result, bail, ensure};
+use super::{BLOCK, Device, Inputs, Interval, RATE, Take};
+use anyhow::{Context, Result, bail, ensure};
 use libloading::Library;
 use std::{
-    ffi::{CString, c_char, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -31,10 +31,40 @@ struct BufferAttr {
 
 const PA_CONTEXT_NOAUTOSPAWN: u32 = 1;
 const PA_STREAM_ADJUST_LATENCY: u32 = 0x2000;
+const PA_STREAM_DONT_MOVE: u32 = 0x0200;
 const PA_CONTEXT_READY: c_int = 4;
 const PA_STREAM_READY: c_int = 2;
 
 type Handle = *mut c_void;
+
+// Prefixes of the public pa_source_info and pa_server_info structures.
+// Both channel arrays use PA_CHANNELS_MAX entries. Only read fields
+// initialized by the server, never copy a whole foreign structure.
+#[repr(C)]
+struct SourceInfo {
+    name: *const c_char,
+    index: u32,
+    description: *const c_char,
+    spec: SampleSpec,
+    channels: u8,
+    positions: [c_int; 32],
+    owner: u32,
+    volume_channels: u8,
+    volumes: [u32; 32],
+    mute: c_int,
+    monitor_of_sink: u32,
+}
+
+#[repr(C)]
+struct ServerInfo {
+    identity: [*const c_char; 4],
+    spec: SampleSpec,
+    sink: *const c_char,
+    source: *const c_char,
+}
+
+type SourceCallback = unsafe extern "C" fn(Handle, *const SourceInfo, c_int, Handle);
+type ServerCallback = unsafe extern "C" fn(Handle, *const ServerInfo, Handle);
 
 // Bind only the public C functions used by a recording. Keep the library
 // alive for the full lifetime of its function pointers and opaque handles.
@@ -72,9 +102,14 @@ pulse! {
     pa_context_get_state(Handle) -> c_int;
     pa_context_disconnect(Handle);
     pa_context_unref(Handle);
+    pa_context_get_source_info_list(Handle, SourceCallback, Handle) -> Handle;
+    pa_context_get_server_info(Handle, ServerCallback, Handle) -> Handle;
+    pa_operation_cancel(Handle);
+    pa_operation_unref(Handle);
     pa_stream_new(Handle, *const c_char, *const SampleSpec, *const c_void) -> Handle;
     pa_stream_connect_record(Handle, *const c_char, *const BufferAttr, u32) -> c_int;
     pa_stream_get_state(Handle) -> c_int;
+    pa_stream_get_device_name(Handle) -> *const c_char;
     pa_stream_peek(Handle, *mut *const c_void, *mut usize) -> c_int;
     pa_stream_drop(Handle) -> c_int;
     pa_stream_disconnect(Handle) -> c_int;
@@ -129,6 +164,175 @@ fn server() -> Result<CString> {
         format!("{base}/pulse")
     });
     local_socket(&format!("{runtime}/native"))
+}
+
+#[derive(Default)]
+struct Query {
+    inputs: Inputs,
+    sources_done: c_int,
+    server_done: bool,
+}
+
+unsafe extern "C" fn source_info(_: Handle, info: *const SourceInfo, end: c_int, data: Handle) {
+    // SAFETY: Only dispatch on the querying thread can call this function.
+    // Pulse lends the source and its strings for this callback only.
+    unsafe {
+        let query = &mut *data.cast::<Query>();
+        if end != 0 {
+            query.sources_done = end;
+            return;
+        }
+        // Hardware and virtual inputs have PA_INVALID_INDEX here. A sink
+        // monitor would record desktop playback, even if named like a mic.
+        if info.is_null() || (*info).monitor_of_sink != u32::MAX || (*info).name.is_null() {
+            return;
+        }
+        let Ok(id) = CStr::from_ptr((*info).name).to_str() else {
+            return;
+        };
+        let name = if (*info).description.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr((*info).description)
+                .to_string_lossy()
+                .into_owned()
+        };
+        query.inputs.devices.push(Device {
+            id: id.into(),
+            name,
+        });
+    }
+}
+
+unsafe extern "C" fn server_info(_: Handle, info: *const ServerInfo, data: Handle) {
+    // SAFETY: The query lives until both operations have been cancelled.
+    // The default is a symbolic source name, never a numeric source index.
+    unsafe {
+        let query = &mut *data.cast::<Query>();
+        if !info.is_null() && !(*info).source.is_null() {
+            query.inputs.default = CStr::from_ptr((*info).source)
+                .to_str()
+                .ok()
+                .map(str::to_owned);
+        }
+        query.server_done = true;
+    }
+}
+
+impl Session {
+    fn connect() -> Result<Self> {
+        let address = server()?;
+        let pulse = Pulse::load()?;
+        // SAFETY: The worker exclusively drives the mainloop. Session
+        // releases any partially initialized handles on error.
+        unsafe {
+            let mainloop = (pulse.pa_mainloop_new)();
+            ensure!(!mainloop.is_null(), "cannot allocate audio loop");
+            let mut session = Self {
+                pulse,
+                mainloop,
+                context: null_mut(),
+                stream: null_mut(),
+            };
+            let p = &session.pulse;
+            session.context = (p.pa_context_new)(
+                (p.pa_mainloop_get_api)(mainloop),
+                c"CyberHand Harness".as_ptr(),
+            );
+            ensure!(!session.context.is_null(), "cannot create audio context");
+            ensure!(
+                (p.pa_context_connect)(
+                    session.context,
+                    address.as_ptr(),
+                    PA_CONTEXT_NOAUTOSPAWN,
+                    null()
+                ) >= 0,
+                "cannot connect to desktop audio"
+            );
+            Ok(session)
+        }
+    }
+
+    fn poll(&self, progress: Instant) -> Result<bool> {
+        ensure!(
+            progress.elapsed() < Duration::from_secs(3),
+            "audio service stopped responding"
+        );
+        // SAFETY: All dispatches and callbacks run on this thread.
+        // The timeout is in microseconds so cancellation is bounded
+        // even if the server sends neither a reply nor an audio packet.
+        let p = &self.pulse;
+        unsafe {
+            ensure!(
+                (p.pa_mainloop_prepare)(self.mainloop, 20_000) >= 0
+                    && (p.pa_mainloop_poll)(self.mainloop) >= 0
+                    && (p.pa_mainloop_dispatch)(self.mainloop) >= 0,
+                "audio dispatch failed"
+            );
+            match (p.pa_context_get_state)(self.context) {
+                1..=3 => Ok(false),
+                PA_CONTEXT_READY => Ok(true),
+                _ => bail!("desktop audio unavailable"),
+            }
+        }
+    }
+
+    fn inputs(&self, stopped: impl Fn() -> bool) -> Result<Inputs> {
+        let start = Instant::now();
+        while !self.poll(start)? {
+            ensure!(!stopped(), "microphone selection cancelled");
+        }
+        let mut query = Query::default();
+        let data = (&raw mut query).cast();
+        let p = &self.pulse;
+        // SAFETY: Issue both requests together. The stack slot stays put
+        // through dispatch. Cancel both operations on every return path
+        // before their callbacks could observe a dangling pointer.
+        unsafe {
+            let sources = (p.pa_context_get_source_info_list)(self.context, source_info, data);
+            let server = (p.pa_context_get_server_info)(self.context, server_info, data);
+            let result = loop {
+                if sources.is_null() || server.is_null() {
+                    break Err(anyhow::anyhow!("cannot list audio inputs"));
+                }
+                if query.sources_done != 0 && query.server_done {
+                    break Ok(());
+                }
+                if stopped() {
+                    break Err(anyhow::anyhow!("microphone selection cancelled"));
+                }
+                if let Err(error) = self.poll(start) {
+                    break Err(error);
+                }
+            };
+            for op in [sources, server] {
+                if !op.is_null() {
+                    (p.pa_operation_cancel)(op);
+                    (p.pa_operation_unref)(op);
+                }
+            }
+            result?;
+        }
+        ensure!(query.sources_done > 0, "audio input enumeration failed");
+        Ok(query.inputs)
+    }
+}
+
+pub fn inputs() -> Result<Inputs> {
+    Session::connect()?.inputs(|| false)
+}
+
+// Resolve the default afresh on every start. A name from a config file
+// must exactly match a source, never a server alias, index or monitor.
+fn source(inputs: &Inputs, device: Option<&str>) -> Result<CString> {
+    let id = device
+        .or(inputs.default.as_deref())
+        .context("no default microphone")?;
+    ensure!(
+        inputs.devices.iter().any(|item| item.id == id),
+        "selected microphone unavailable"
+    );
+    Ok(CString::new(id)?)
 }
 
 // The server may group multiple 20 ms periods into a single fragment.
@@ -204,84 +408,57 @@ impl Startup {
 }
 
 pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
-    let address = server()?;
-    let pulse = Pulse::load()?;
-    // SAFETY: The worker exclusively owns the mainloop and all handles
-    // derived from it. No callbacks or borrowed data outlive this session.
+    let mut session = Session::connect()?;
+    let inputs = session.inputs(|| interval.stopped())?;
+    let selected = source(&inputs, interval.device.as_deref())?;
+    if interval.stopped() {
+        return Ok(());
+    }
+    let spec = SampleSpec {
+        format: if cfg!(target_endian = "little") { 3 } else { 4 },
+        rate: RATE as u32,
+        channels: 1,
+    };
+    let attr = BufferAttr {
+        maxlength: (MAX_FRAGMENT * 2) as u32,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: (RATE / 50 * 2) as u32,
+    };
+    // SAFETY: The worker exclusively owns the mainloop and stream. Pin
+    // this interval to one input, including when the server changes its
+    // default or attempts to rescue streams from an unplugged device.
     unsafe {
-        let mainloop = (pulse.pa_mainloop_new)();
-        ensure!(!mainloop.is_null(), "cannot allocate audio loop");
-        let mut session = Session {
-            pulse,
-            mainloop,
-            context: null_mut(),
-            stream: null_mut(),
-        };
         let p = &session.pulse;
-        session.context = (p.pa_context_new)(
-            (p.pa_mainloop_get_api)(mainloop),
-            c"CyberHand Harness".as_ptr(),
-        );
-        ensure!(!session.context.is_null(), "cannot create audio context");
-        let context = session.context;
+        let stream = (p.pa_stream_new)(session.context, c"Voice input".as_ptr(), &spec, null());
+        ensure!(!stream.is_null(), "cannot create recording stream");
+        session.stream = stream;
         ensure!(
-            (p.pa_context_connect)(context, address.as_ptr(), PA_CONTEXT_NOAUTOSPAWN, null()) >= 0,
-            "cannot connect to desktop audio"
+            (p.pa_stream_connect_record)(
+                stream,
+                selected.as_ptr(),
+                &attr,
+                PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE,
+            ) >= 0,
+            "cannot open microphone"
         );
         let mut progress = Instant::now();
         let mut startup = Startup::new();
         while !interval.stopped() && !take.full() {
-            ensure!(
-                progress.elapsed() < Duration::from_secs(3),
-                "audio service stopped responding"
-            );
-            // pa_mainloop_prepare takes microseconds. Stop is observed even
-            // if no microphone packet or connection event ever arrives.
-            ensure!(
-                (p.pa_mainloop_prepare)(mainloop, 20_000) >= 0
-                    && (p.pa_mainloop_poll)(mainloop) >= 0
-                    && (p.pa_mainloop_dispatch)(mainloop) >= 0,
-                "audio dispatch failed"
-            );
-            if interval.stopped() {
-                break;
+            if !session.poll(progress)? || interval.stopped() {
+                continue;
             }
-            match (p.pa_context_get_state)(context) {
-                1..=3 => continue,
-                PA_CONTEXT_READY => {}
-                _ => bail!("desktop audio unavailable"),
-            }
-            if session.stream.is_null() {
-                let spec = SampleSpec {
-                    format: if cfg!(target_endian = "little") { 3 } else { 4 },
-                    rate: RATE as u32,
-                    channels: 1,
-                };
-                let attr = BufferAttr {
-                    maxlength: (MAX_FRAGMENT * 2) as u32,
-                    tlength: u32::MAX,
-                    prebuf: u32::MAX,
-                    minreq: u32::MAX,
-                    fragsize: (RATE / 50 * 2) as u32,
-                };
-                session.stream = (p.pa_stream_new)(context, c"Voice input".as_ptr(), &spec, null());
-                ensure!(!session.stream.is_null(), "cannot create recording stream");
-                ensure!(
-                    (p.pa_stream_connect_record)(
-                        session.stream,
-                        null(),
-                        &attr,
-                        PA_STREAM_ADJUST_LATENCY
-                    ) >= 0,
-                    "cannot open default input"
-                );
-            }
-            let stream = session.stream;
             match (p.pa_stream_get_state)(stream) {
                 1 => continue,
                 PA_STREAM_READY => {}
                 _ => bail!("microphone disconnected"),
             }
+            let actual = (p.pa_stream_get_device_name)(stream);
+            ensure!(
+                !actual.is_null() && CStr::from_ptr(actual) == selected.as_c_str(),
+                "microphone changed unexpectedly"
+            );
             while !interval.stopped() && !take.full() {
                 let mut data = null();
                 let mut bytes = 0;
@@ -321,6 +498,34 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requires_an_exact_input_even_when_the_server_offers_a_fallback() -> Result<()> {
+        let mut inputs = Inputs {
+            default: Some("headset".into()),
+            devices: vec![
+                Device {
+                    id: "desk".into(),
+                    name: "USB".into(),
+                },
+                Device {
+                    id: "headset".into(),
+                    name: "USB".into(),
+                },
+            ],
+        };
+        assert_eq!(source(&inputs, None)?.as_bytes(), b"headset");
+        assert_eq!(source(&inputs, Some("desk"))?.as_bytes(), b"desk");
+        for invalid in ["", "2", "USB", "missing", "@DEFAULT_SOURCE@", "desk\0usb"] {
+            assert!(source(&inputs, Some(invalid)).is_err());
+        }
+        inputs.default = Some("speaker.monitor".into());
+        assert!(source(&inputs, None).is_err());
+        inputs.default = None;
+        assert!(source(&inputs, None).is_err());
+        assert_eq!(source(&inputs, Some("desk"))?.as_bytes(), b"desk");
+        Ok(())
+    }
 
     #[test]
     fn buffered_startup_cannot_enter_a_resumed_take() -> Result<()> {

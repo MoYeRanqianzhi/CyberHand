@@ -469,9 +469,9 @@ impl Input {
         }
     }
 
-    // A hardware limit applies even while a file drag temporarily hides
-    // the user controls. Keep the completed audio available for sending.
-    pub fn pause_at_limit(&mut self) {
+    // Device loss and the recording limit apply even during a file drag.
+    // Keep captured audio available for sending or an explicit resume.
+    pub fn pause_recording(&mut self) {
         if let Mode::Speaking(seconds) = self.mode {
             self.mode = Mode::Paused(seconds);
         }
@@ -1813,7 +1813,7 @@ mod tests {
         input.set_voice_seconds(600);
         assert!(!input.segment(Segment::Begin));
         input.hovering_files = true;
-        input.pause_at_limit();
+        input.pause_recording();
         input.hovering_files = false;
         assert!(!input.segment(Segment::Begin));
         assert_eq!(input.recording(), State::Paused);

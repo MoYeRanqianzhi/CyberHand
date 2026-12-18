@@ -82,6 +82,7 @@ impl Preview {
         events: &ActiveEventLoop,
         mut input: Input,
         mut resources: Option<Resources>,
+        microphone: Option<&str>,
     ) -> Result<Self> {
         // Open the endpoint alongside the first paint. Only a voice wake
         // arrives here already listening, never a launch or a tray click.
@@ -89,6 +90,7 @@ impl Preview {
             .as_mut()
             .map(|r| std::mem::take(&mut r.recorder))
             .unwrap_or_default();
+        recorder.select(microphone);
         let audio_error = recorder.set(input.recording()).err();
         if audio_error.is_some() {
             input.cancel_voice();
@@ -233,18 +235,31 @@ impl Preview {
     }
 
     fn microphone_notice(&mut self) {
-        self.notice(
-            "麦克风不可用，请检查设备和权限",
-            "Check mic and permissions",
-        );
+        if self.input.recording() == audio::State::Paused {
+            self.notice("麦克风不可用，已保留录音", "Mic unavailable. Audio kept");
+        } else {
+            self.notice(
+                "麦克风不可用，请检查设备和权限",
+                "Check mic and permissions",
+            );
+        }
+    }
+
+    fn microphone_failed(&mut self) {
+        if self.input.native() && self.recorder.snapshot().ready {
+            self.input.pause_recording();
+        } else {
+            self.input.cancel_voice();
+        }
     }
 
     fn update(&mut self) {
         self.refresh = true;
         if let Err(error) = self.recorder.set(self.input.recording()) {
             eprintln!("Cannot start microphone: {error:#}");
-            self.recorder.discard();
-            self.input.cancel_voice();
+            self.microphone_failed();
+            // Neither pausing nor discarding needs to open an endpoint.
+            let _ = self.recorder.set(self.input.recording());
             self.microphone_notice();
         }
         self.files_changed = false;
@@ -307,12 +322,12 @@ impl Preview {
             self.frame.bars = snapshot.bars;
             self.input.set_voice_seconds(snapshot.seconds);
             if snapshot.failed {
-                self.input.cancel_voice();
+                self.microphone_failed();
                 self.update();
                 self.microphone_notice();
             } else if snapshot.full && self.input.recording() == audio::State::Listening {
                 if self.input.native() {
-                    self.input.pause_at_limit();
+                    self.input.pause_recording();
                     self.update();
                     self.limit_notice();
                 } else {
@@ -777,12 +792,47 @@ impl Preview {
                 self.frame.hovered = None;
                 self.tooltip.aim(None);
             }
+            // Native voice hides the text editor. Keep device choice
+            // reachable without switching to text and losing the take.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if !self.panel.settings
+                && match self.target() {
+                    Target::Speech | Target::Segment(_) => true,
+                    Target::Text if self.input.voice_ui() == input::VoiceUi::Dictating => {
+                        placement::on_meter(
+                            self.mouse,
+                            self.window.inner_size().height,
+                            self.frame.scale,
+                            self.frame.rise,
+                            self.frame.wave,
+                        )
+                    }
+                    Target::Button => self.input.action() == Action::Voice,
+                    _ => false,
+                } =>
+            {
+                self.pressed = None;
+                self.request = Some(Command::Microphones);
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
                 if state == ElementState::Pressed {
+                    // Only a row, Enter or S may apply a setting. A click
+                    // back on the editor dismisses the picker, even over
+                    // the primary voice button, without starting capture.
+                    if self.panel.settings {
+                        self.pressed = None;
+                        self.panel = Panel::default();
+                        self.window.set_ime_allowed(!self.input.native());
+                        self.window.request_redraw();
+                        return Ok(());
+                    }
                     if self.showcase.take().is_some() {
                         self.focus();
                         self.ime_location();
@@ -867,6 +917,7 @@ struct App {
     error: Option<anyhow::Error>,
     started: bool,
     sequence: wake::Sequence,
+    inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
 }
 
 impl App {
@@ -906,6 +957,7 @@ impl App {
                 events,
                 std::mem::take(&mut self.parked),
                 self.resources.take(),
+                self.controls.microphone.as_deref(),
             )?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
@@ -1059,6 +1111,33 @@ impl App {
                 v.refresh = false;
             }
             Settings => self.panel(events, c.settings())?,
+            Microphones => {
+                // Enumerate only when requested. Opening the picker
+                // rapidly shares a single in-flight driver query.
+                if self.inputs.as_ref().is_none_or(|job| job.is_finished()) {
+                    let job = std::thread::Builder::new()
+                        .name("audio-inputs".into())
+                        .spawn(audio::inputs);
+                    match job {
+                        Ok(job) => self.inputs = Some(job),
+                        Err(error) => return self.panel(events, c.microphones(Err(error.into()))),
+                    }
+                }
+                let mut panel =
+                    Panel::choices(c.tr("正在查找麦克风…", "Finding microphones…"), vec![]);
+                panel.loading_inputs = true;
+                panel.settings = true;
+                self.panel(events, panel)?;
+            }
+            Microphone(device) => {
+                self.controls.microphone = device;
+                if let Some(v) = &mut self.preview {
+                    v.recorder.select(self.controls.microphone.as_deref());
+                    v.update();
+                    v.notice("仅本次运行生效", "Applied for this session");
+                    v.window.set_ime_allowed(!v.input.native());
+                }
+            }
             Capture => self.panel(events, c.shortcuts(None))?,
             Candidate(key) => self.panel(events, c.shortcuts(Some(key)))?,
             Apply(setting, save) => {
@@ -1165,6 +1244,18 @@ impl App {
         let Some(v) = &mut self.preview else {
             return Ok(());
         };
+        // A visible editor already repaints for its reflections. Consume
+        // only completed queries here. Dismissed pickers must stay closed.
+        if self.inputs.as_ref().is_some_and(|job| job.is_finished()) {
+            let job = self.inputs.take().unwrap();
+            if v.panel.loading_inputs {
+                let devices = job
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("device query failed")));
+                v.panel = self.controls.microphones(devices);
+                v.window.request_redraw();
+            }
+        }
         let task = v.input.task;
         if v.window.id() == id {
             v.handle(event, events)?;

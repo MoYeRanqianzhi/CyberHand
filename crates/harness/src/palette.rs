@@ -18,7 +18,8 @@ use winit::{
 pub const ROW: f32 = 34.;
 pub const TOP: f32 = 44.;
 // Keep the entire root menu visible, including Quit during a task.
-const PAGE: usize = 10;
+const PAGE: usize = 11;
+pub const MAX_HEIGHT: f32 = TOP + PAGE as f32 * ROW + 14.;
 
 #[derive(Default)]
 pub struct Panel {
@@ -35,6 +36,7 @@ pub struct Panel {
     pub dirty: bool,
     pub settings: bool,
     pub capture: bool,
+    pub loading_inputs: bool,
 }
 
 impl Panel {
@@ -307,7 +309,15 @@ impl Preview {
             return Ok(());
         }
         p.popup = None;
-        let width = (self.line.width as f32 / self.frame.scale + 30.).min(470.);
+        // A voice strip has only a waveform between its controls. Use
+        // the full window width for settings so input names and shortcut
+        // hints are not squeezed into the much narrower waveform slot.
+        let width = if p.settings && self.input.native() {
+            self.window.inner_size().width as f32 / self.frame.scale
+        } else {
+            self.line.width as f32 / self.frame.scale + 30.
+        }
+        .min(470.);
         let contents = p.contents(&mut self.line, self.frame.scale, width);
         let popup = Popup::open(
             events,
@@ -347,6 +357,76 @@ mod tests {
         assert_eq!(p("stop").accept(), Some(Command::Stop));
         assert_eq!(p("unknown").accept(), None);
         assert_eq!(p("effort high").accept(), None);
+    }
+
+    #[test]
+    fn microphone_picker_marks_exact_ids_across_pages_and_handles_disconnects() {
+        use crate::audio::{Device, Inputs};
+        let mut c = Controls::default();
+        let catalog = || Inputs {
+            default: Some("02".into()),
+            devices: (0..14)
+                .rev()
+                .map(|i| Device {
+                    id: format!("{i:02}"),
+                    name: "USB\nMic".into(),
+                })
+                .collect(),
+        };
+        let mut panel = c.microphones(Ok(catalog()));
+        assert!(panel.settings && !panel.capture);
+        assert_eq!(panel.accept(), Some(Command::Microphone(None)));
+        assert_eq!(panel.selected_item().unwrap().hint, "3   USB Mic");
+        panel.step(true);
+        assert_eq!(panel.selected_item().unwrap().label, "1   USB Mic");
+        assert_eq!(panel.accept(), Some(Command::Microphone(Some("00".into()))));
+        c.microphone = Some("13".into());
+        let mut panel = c.microphones(Ok(catalog()));
+        assert!(panel.offset > 0);
+        assert_eq!(
+            panel.accept(),
+            Some(Command::Microphone(c.microphone.clone()))
+        );
+        assert_eq!(
+            panel
+                .rows
+                .iter()
+                .filter(|item| item.checked == Some(true))
+                .count(),
+            1
+        );
+        panel.step(true);
+        assert_eq!(panel.accept(), Some(Command::Microphones));
+        c.chinese = true;
+        let mut offline = c.microphones(Ok(Inputs::default()));
+        assert_eq!(offline.accept(), None);
+        assert!(offline.selected_item().unwrap().label.contains("不可用"));
+        offline.step(false);
+        assert_eq!(offline.accept(), Some(Command::Microphone(None)));
+        assert_eq!(c.microphone.as_deref(), Some("13"));
+    }
+
+    #[test]
+    fn microphones_are_accessible_from_the_editor_and_tray_without_voice_support() {
+        let mut c = Controls::default();
+        c.available = true;
+        for task in [Task::Idle, Task::Stopped, Task::Running] {
+            assert_eq!(
+                Panel::query(&c, task, "mic").accept(),
+                Some(Command::Microphones)
+            );
+            assert_eq!(Panel::query(&c, task, "mi").accept(), None);
+            let root = c.menu(task, true);
+            assert!(root.items.len() <= PAGE);
+            assert!(
+                root.items
+                    .iter()
+                    .any(|item| item.command == Some(Command::Microphones))
+            );
+            let mut settings = c.settings();
+            settings.step(false);
+            assert_eq!(settings.accept(), Some(Command::Microphones));
+        }
     }
 
     #[test]

@@ -66,6 +66,8 @@ pub enum Command {
     Hide,
     Help,
     Settings,
+    Microphones,
+    Microphone(Option<String>),
     Showcase,
     Capture,
     Candidate(crate::wake::Chord),
@@ -101,7 +103,7 @@ impl Item {
         }
     }
 
-    fn choice(label: String, hint: String, command: Command, checked: bool) -> Self {
+    pub fn choice(label: String, hint: String, command: Command, checked: bool) -> Self {
         Self {
             hint,
             checked: Some(checked),
@@ -131,6 +133,7 @@ pub struct Controls {
     selected: String,
     level: Option<String>,
     pub app: AppSettings,
+    pub microphone: Option<String>,
     pub wake_failed: bool,
     pub chinese: bool,
     pub available: bool,
@@ -342,8 +345,16 @@ impl Controls {
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
             (
                 "settings",
-                self.tr("外观和唤醒键", "Appearance and shortcut"),
+                self.tr(
+                    "外观、麦克风和唤醒键",
+                    "Appearance, microphone and shortcut",
+                ),
                 Settings,
+            ),
+            (
+                "mic",
+                self.tr("选择麦克风", "Choose microphone"),
+                Microphones,
             ),
             (
                 "show",
@@ -406,10 +417,16 @@ impl Controls {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
         for item in self.commands(task) {
-            if let Some(command @ (Status | Settings | Reload | Help | Stop | Resume | Quit)) =
-                item.command
+            if let Some(
+                command @ (Status | Settings | Microphones | Reload | Help | Stop | Resume | Quit),
+            ) = item.command
             {
-                items.push(Item::new(item.hint, command));
+                let label = if command == Settings {
+                    self.tr("设置", "Settings").to_owned()
+                } else {
+                    item.hint
+                };
+                items.push(Item::new(label, command));
             }
         }
         Menu { title, items, task }
@@ -418,7 +435,7 @@ impl Controls {
 
 // Menu labels cross UTF-16 and D-Bus boundaries. Only the displayed string
 // is sanitized, never the actual profile id sent back by a selection.
-fn clean(value: &str) -> String {
+pub fn clean(value: &str) -> String {
     value
         .chars()
         .take(200)

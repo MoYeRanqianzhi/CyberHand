@@ -140,7 +140,8 @@ impl Popup {
     }
 
     // Both surfaces use the existing device and font system. An inspector
-    // is centered on its attachment. The command list aligns to the text.
+    // is centered on its attachment. The command list stays centered
+    // over the editor even when the list is wider than its text field.
     pub fn open(
         events: &ActiveEventLoop,
         parent: &Window,
@@ -154,11 +155,11 @@ impl Popup {
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
         let [left, top, right, bottom] = usable(&monitor);
-        let x = origin.x
-            + (TEXT_INSET * scale).round() as i32
-            + center.map_or(-(15. * scale).round() as i32, |x| {
-                (x * scale).round() as i32 - size.width as i32 / 2
-            });
+        let anchor = center.map_or_else(
+            || parent.inner_size().width as i32 / 2,
+            |x| (TEXT_INSET * scale).round() as i32 + (x * scale).round() as i32,
+        );
+        let x = origin.x + anchor - size.width as i32 / 2;
         let above = origin.y + (27. * scale).round() as i32 - size.height as i32;
         let below = origin.y + (117. * scale).round() as i32;
         let y = if above < top { below } else { above };

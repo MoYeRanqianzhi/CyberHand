@@ -1,21 +1,26 @@
-//! Shared-mode WASAPI capture. The default input endpoint performs format
+//! Shared-mode WASAPI capture. The selected input endpoint performs format
 //! conversion. The UI thread never waits for COM or an audio packet.
-use super::{Interval, RATE, Take};
+use super::{Device, Inputs, Interval, RATE, Take};
 use anyhow::{Result, ensure};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::Win32::{
+    Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
     Foundation::{HANDLE, WAIT_OBJECT_0},
     Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole,
+        DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+        IMMEndpoint, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole,
     },
     System::{
-        Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize, STGM_READ,
+        },
         Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
     },
 };
+use windows::core::{HSTRING, Interface};
 
 pub(super) struct Event(OwnedHandle);
 
@@ -46,6 +51,70 @@ impl Drop for Apartment {
     }
 }
 
+// GetId returns a COM allocation even if UTF-16 conversion subsequently
+// fails. Copy the opaque ID before releasing it on the same worker.
+fn id(device: &IMMDevice) -> Result<String> {
+    // SAFETY: GetId lends a terminated string until CoTaskMemFree.
+    unsafe {
+        let raw = device.GetId()?;
+        let value = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(value?)
+    }
+}
+
+pub fn inputs() -> Result<Inputs> {
+    // SAFETY: This worker owns its COM apartment. Listing endpoints and
+    // reading their properties does not activate a microphone or stream.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _apartment = Apartment;
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let default = devices
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()
+            .and_then(|d| id(&d).ok());
+        let endpoints = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let mut inputs = Inputs {
+            default,
+            devices: Vec::new(),
+        };
+        for index in 0..endpoints.GetCount()? {
+            // One USB endpoint may vanish mid-enumeration. Keep all the
+            // others, including those with a temporarily missing label.
+            let Ok(device) = endpoints.Item(index) else {
+                continue;
+            };
+            let Ok(id) = id(&device) else { continue };
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|s| s.GetValue(&PKEY_Device_FriendlyName))
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            inputs.devices.push(Device { id, name });
+        }
+        Ok(inputs)
+    }
+}
+
+fn endpoint(devices: &IMMDeviceEnumerator, selected: Option<&str>) -> Result<IMMDevice> {
+    // SAFETY: The ID string stays alive for the call. A manually edited
+    // ID could refer to a speaker or a disconnected device. Never route
+    // an explicit selection to the default input after a failure.
+    unsafe {
+        let Some(id) = selected else {
+            return Ok(devices.GetDefaultAudioEndpoint(eCapture, eConsole)?);
+        };
+        let device = devices.GetDevice(&HSTRING::from(id))?;
+        ensure!(
+            device.cast::<IMMEndpoint>()?.GetDataFlow()? == eCapture
+                && device.GetState()? == DEVICE_STATE_ACTIVE,
+            "selected input is unavailable"
+        );
+        Ok(device)
+    }
+}
+
 pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -63,7 +132,7 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
         let _apartment = Apartment;
         let packet = Event::new()?;
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(eCapture, eConsole)?;
+        let device = endpoint(&devices, interval.device.as_deref())?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         if interval.stopped() {
             return Ok(());

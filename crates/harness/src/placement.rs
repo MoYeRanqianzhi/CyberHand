@@ -95,6 +95,20 @@ pub enum Target {
     Text,
 }
 
+// The meter shares an editable text row during dictation. Only its
+// context menu has a separate hit area. A normal click still places
+// the caret and never pauses, sends or starts a recording.
+pub fn on_meter(
+    [x, y]: [f32; 2],
+    height: u32,
+    scale: f32,
+    rise: f32,
+    [left, right]: [f32; 2],
+) -> bool {
+    let local = (x - (TEXT_INSET * scale).round()) / scale;
+    (left..right).contains(&local) && ((y - center_y(height, scale)) / scale + rise).abs() <= 20.
+}
+
 pub fn hit(
     mouse: [f32; 2],
     size: PhysicalSize<u32>,
@@ -461,6 +475,13 @@ mod tests {
                 Target::Speech
             );
             assert_eq!(target(519., 60.), Target::Text);
+            let meter = |x: f32, y: f32| {
+                on_meter([x * scale, y * scale], size.height, scale, 0., [336., 400.])
+            };
+            assert!(!meter(419., 60.));
+            assert!(meter(461., 60.));
+            assert!(!meter(461., 83.));
+            assert!(!meter(519., 60.));
             assert_eq!(target(179., 60.), Target::Text);
             let cards = [
                 Card::new(0, 0, 7, Kind::Photo, false),

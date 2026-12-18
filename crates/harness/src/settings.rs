@@ -1,7 +1,8 @@
 //! Edit only the option explicitly chosen in the settings panel. Model
 //! selections, session overrides and credentials never get serialized here.
 use crate::{
-    controls::{AppSettings, Command, Controls, Item},
+    audio::Inputs,
+    controls::{AppSettings, Command, Controls, Item, clean},
     palette::Panel,
     wake::{Chord, Wake},
 };
@@ -42,8 +43,80 @@ impl Controls {
                         .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
                     ..Item::new(tr("修改唤醒键", "Change wake shortcut"), Command::Capture)
                 },
+                Item {
+                    hint: if self.microphone.is_none() {
+                        tr("跟随系统", "System default")
+                    } else {
+                        tr("指定设备", "Custom device")
+                    }
+                    .into(),
+                    ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
+                },
             ],
         );
+        panel.settings = true;
+        panel
+    }
+
+    pub fn microphones(&self, inputs: Result<Inputs>) -> Panel {
+        let tr = |zh, en| self.tr(zh, en);
+        let mut inputs = inputs.unwrap_or_else(|error| {
+            eprintln!("Cannot list microphones: {error:#}");
+            Inputs::default()
+        });
+        // The system may enumerate identical USB devices in a different
+        // order after a reconnect. Disambiguate equal labels in ID order,
+        // keeping the identifier and any control characters out of the UI.
+        for device in &mut inputs.devices {
+            device.name = clean(&device.name).trim().to_owned();
+            if device.name.is_empty() {
+                device.name = tr("麦克风", "Microphone").into();
+            }
+        }
+        inputs
+            .devices
+            .sort_unstable_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        for group in inputs.devices.chunk_by_mut(|a, b| a.name == b.name) {
+            if group.len() > 1 {
+                for (i, device) in group.iter_mut().enumerate() {
+                    device.name = format!("{}   {}", i + 1, device.name);
+                }
+            }
+        }
+        let selected = self.microphone.as_deref();
+        let default = inputs
+            .devices
+            .iter()
+            .find(|d| Some(&d.id) == inputs.default.as_ref());
+        let mut rows = vec![Item::choice(
+            tr("跟随系统默认", "System default").into(),
+            default.map_or_else(|| tr("不可用", "Unavailable").into(), |d| d.name.clone()),
+            Command::Microphone(None),
+            selected.is_none(),
+        )];
+        if selected.is_some_and(|id| !inputs.devices.iter().any(|d| d.id == id)) {
+            // Do not imply that an unplugged microphone was reset to
+            // default. The unavailable row has no action, including Enter.
+            rows.push(Item {
+                label: tr("所选麦克风不可用", "Selected microphone unavailable").into(),
+                checked: Some(true),
+                ..Default::default()
+            });
+        }
+        for device in inputs.devices {
+            let checked = selected == Some(&device.id);
+            rows.push(Item::choice(
+                device.name,
+                String::new(),
+                Command::Microphone(Some(device.id)),
+                checked,
+            ));
+        }
+        rows.push(Item::new(
+            tr("刷新设备列表", "Refresh devices"),
+            Command::Microphones,
+        ));
+        let mut panel = Panel::choices(tr("麦克风", "Microphone"), rows);
         panel.settings = true;
         panel
     }

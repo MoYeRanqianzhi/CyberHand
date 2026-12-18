@@ -16,7 +16,23 @@ mod platform;
 #[path = "audio/windows.rs"]
 mod platform;
 
-// The system audio engine converts the default capture endpoint into one
+/// Endpoint IDs are opaque and scoped to the local audio service. Labels
+/// can change or collide and must never be used to route a recording.
+#[derive(Debug, Default)]
+pub struct Inputs {
+    pub default: Option<String>,
+    pub devices: Vec<Device>,
+}
+
+#[derive(Debug)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+pub use platform::inputs;
+
+// The system audio engine converts the selected capture endpoint into one
 // signed 16-bit voice channel. Limit a take to ten minutes (19.2 MB). The
 // vector reserves once on the worker and touches pages only as they fill.
 const RATE: usize = 16_000;
@@ -27,7 +43,6 @@ const HISTORY: usize = 128;
 
 struct Meter {
     samples: AtomicUsize,
-    failed: AtomicBool,
     // Pack a 10 ms RMS and peak into one word. A slow renderer can skip
     // snapshots without stretching time or holding up the audio thread.
     levels: [AtomicU32; HISTORY],
@@ -37,7 +52,6 @@ impl Default for Meter {
     fn default() -> Self {
         Self {
             samples: AtomicUsize::new(0),
-            failed: AtomicBool::new(false),
             levels: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -121,15 +135,19 @@ impl Take {
 // Resuming cannot clear a cancellation still in flight on the old device.
 struct Interval {
     meter: Arc<Meter>,
+    device: Option<String>,
+    failed: AtomicBool,
     stopped: AtomicBool,
     #[cfg(windows)]
     stop: platform::Event,
 }
 
 impl Interval {
-    fn new(meter: Arc<Meter>) -> Result<Self> {
+    fn new(meter: Arc<Meter>, device: Option<String>) -> Result<Self> {
         Ok(Self {
             meter,
+            device,
+            failed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             #[cfg(windows)]
             stop: platform::Event::new()?,
@@ -186,9 +204,10 @@ impl Inbox {
                     if let Err(error) = listen(&mut take, &interval)
                         && !interval.stopped()
                     {
-                        take = None;
+                        // A disconnected endpoint ends this interval only.
+                        // The user can still send or resume an earlier take.
                         eprintln!("Microphone unavailable: {error:#}");
-                        interval.meter.failed.store(true, Ordering::Release);
+                        interval.failed.store(true, Ordering::Release);
                     }
                 }
             }
@@ -224,6 +243,7 @@ pub enum State {
 
 #[derive(Default)]
 pub struct Recorder {
+    device: Option<String>,
     inbox: Option<Arc<Inbox>>,
     worker: Option<std::thread::JoinHandle<()>>,
     meter: Option<Arc<Meter>>,
@@ -231,6 +251,18 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    // Selection alone never starts capture. End the old interval before
+    // the next state update, retaining its PCM and sample clock. The same
+    // worker closes one device before opening the next, even on rapid edits.
+    pub fn select(&mut self, device: Option<&str>) {
+        if self.device.as_deref() != device {
+            if let Some(active) = self.active.take() {
+                active.cancel();
+            }
+            self.device = device.map(str::to_owned);
+        }
+    }
+
     pub fn discard(&mut self) {
         if let Some(active) = self.active.take() {
             active.cancel();
@@ -264,7 +296,7 @@ impl Recorder {
             meter.samples.load(Ordering::Acquire) < LIMIT,
             "recording limit reached"
         );
-        let interval = Arc::new(Interval::new(meter.clone())?);
+        let interval = Arc::new(Interval::new(meter.clone(), self.device.clone())?);
         if self.inbox.is_none() {
             let inbox = Arc::<Inbox>::default();
             let worker = inbox.clone();
@@ -287,9 +319,13 @@ impl Recorder {
         let Some(meter) = &self.meter else {
             return Snapshot::default();
         };
+        let failed = self
+            .active
+            .as_ref()
+            .is_some_and(|i| i.failed.load(Ordering::Acquire));
         let samples = meter.samples.load(Ordering::Acquire);
         Snapshot {
-            failed: meter.failed.load(Ordering::Acquire),
+            failed,
             full: samples == LIMIT,
             ready: samples != 0,
             seconds: (samples / RATE) as u64,
@@ -383,17 +419,18 @@ mod tests {
         let mut take = Take::new(meter.clone())?;
         let mut recorder = Recorder {
             meter: Some(meter.clone()),
+            device: None,
             inbox: None,
             worker: None,
             active: None,
         };
         take.append(None, RATE - 1);
-        let old = Arc::new(Interval::new(meter.clone())?);
+        let old = Arc::new(Interval::new(meter.clone(), None)?);
         recorder.active = Some(old.clone());
         recorder.set(State::Paused)?;
         assert!(old.stopped());
         assert_eq!(recorder.snapshot().seconds, 0);
-        recorder.active = Some(Arc::new(Interval::new(meter)?));
+        recorder.active = Some(Arc::new(Interval::new(meter, None)?));
         assert!(!recorder.active.as_ref().unwrap().stopped());
         take.append(Some(&[i16::MAX]), 1);
         let snapshot = recorder.snapshot();
@@ -403,6 +440,69 @@ mod tests {
         recorder.discard();
         assert!(!recorder.snapshot().ready);
         assert!(old.stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_serializes_intervals_and_preserves_audio_through_device_loss() -> Result<()> {
+        // Inspect the worker's real one-slot mailbox without opening a
+        // microphone. Selection, pause and cancellation must never post
+        // an unsolicited Listen or clear a partially recorded take.
+        let inbox = Arc::<Inbox>::default();
+        let mut recorder = Recorder {
+            device: None,
+            meter: None,
+            active: None,
+            worker: None,
+            inbox: Some(inbox.clone()),
+        };
+        let next = || {
+            inbox
+                .pending
+                .lock()
+                .unwrap()
+                .take()
+                .expect("missing recording request")
+        };
+        recorder.select(Some("first"));
+        assert!(inbox.pending.lock().unwrap().is_none());
+        recorder.set(State::Listening)?;
+        let Request::Listen(first) = next() else {
+            panic!()
+        };
+        assert_eq!(first.device.as_deref(), Some("first"));
+        let mut take = Take::new(first.meter.clone())?;
+        take.append(None, RATE);
+        recorder.select(Some("first"));
+        recorder.set(State::Listening)?;
+        assert!(!first.stopped() && inbox.pending.lock().unwrap().is_none());
+        recorder.select(Some("second"));
+        assert!(first.stopped());
+        recorder.set(State::Listening)?;
+        let Request::Listen(second) = next() else {
+            panic!()
+        };
+        assert_eq!(second.device.as_deref(), Some("second"));
+        assert!(Arc::ptr_eq(&first.meter, &second.meter));
+        first.failed.store(true, Ordering::Release);
+        assert!(!recorder.snapshot().failed);
+        second.failed.store(true, Ordering::Release);
+        assert!(recorder.snapshot().failed && recorder.snapshot().ready);
+        recorder.set(State::Paused)?;
+        recorder.select(None);
+        assert!(second.stopped() && !recorder.snapshot().failed);
+        assert!(inbox.pending.lock().unwrap().is_none());
+        assert_eq!(recorder.snapshot().seconds, 1);
+        recorder.set(State::Listening)?;
+        let Request::Listen(default) = next() else {
+            panic!()
+        };
+        assert!(default.device.is_none() && Arc::ptr_eq(&take.meter, &default.meter));
+        take.append(None, RATE);
+        assert_eq!(recorder.snapshot().seconds, 2);
+        recorder.discard();
+        assert!(matches!(next(), Request::Discard));
+        assert!(default.stopped() && !recorder.snapshot().ready);
         Ok(())
     }
 
@@ -424,7 +524,7 @@ mod tests {
     fn cancelling_an_unopened_retake_still_discards_old_pcm() -> Result<()> {
         let mut take = Some(Take::new(Arc::default())?);
         take.as_mut().unwrap().append(Some(&[1, 2]), 2);
-        let next = Interval::new(Arc::default())?;
+        let next = Interval::new(Arc::default(), None)?;
         next.cancel();
         listen(&mut take, &next)?;
         assert!(take.is_none());
