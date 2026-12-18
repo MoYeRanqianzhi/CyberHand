@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
+members = ["crates/agent-core", "crates/computer-use", "crates/config", "crates/harness", "crates/model-api"]
 default-members = [".", "crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
 resolver = "3"
 

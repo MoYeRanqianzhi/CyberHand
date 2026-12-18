@@ -1,0 +1,179 @@
+//! Position the visible glass in the monitor's working area. The transparent
+//! margins around the lens are space for the shadow, not part of the gap.
+use winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    monitor::MonitorHandle,
+};
+
+// All distances are logical pixels. The compositor, shader, IME and mouse
+// targets share the same center line, including on fractional-DPI displays.
+pub const GLASS_WIDTH: f32 = 560.;
+pub const GLASS_HEIGHT: f32 = 64.;
+pub const CORNER: f32 = 21.;
+pub const SHADOW: f32 = 32.;
+pub const WIDTH: f32 = GLASS_WIDTH + 2. * SHADOW;
+pub const HEIGHT: f32 = GLASS_HEIGHT + 2. * SHADOW;
+pub const LIFT: f32 = 4.;
+pub const CONTROL_INSET: f32 = SHADOW + 33.;
+pub const BUTTON_RADIUS: f32 = 17.;
+pub const TEXT_INSET: f32 = CONTROL_INSET + 27.;
+pub const FONT_SIZE: f32 = 16.;
+pub const LINE_HEIGHT: f32 = 28.;
+const BOTTOM_GAP: f32 = 72.;
+
+pub fn center_y(height: u32, scale: f32) -> f32 {
+    height as f32 * 0.5 - LIFT * scale
+}
+
+pub fn text_origin(height: u32, scale: f32, line_height: u32) -> [f32; 2] {
+    [
+        (TEXT_INSET * scale).round(),
+        (center_y(height, scale) - line_height as f32 * 0.5).round(),
+    ]
+}
+
+// The clickable diameters of the handle and button stay at 54 and 44
+// logical pixels. The smaller artwork leaves room for imprecise clicks.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Handle,
+    Button,
+    Text,
+}
+
+pub fn hit(mouse: [f32; 2], size: PhysicalSize<u32>, scale: f32) -> Target {
+    let x = mouse[0] / scale;
+    let y = (mouse[1] - center_y(size.height, scale)) / scale;
+    if (x - CONTROL_INSET).hypot(y) <= 27. {
+        Target::Handle
+    } else if (x - (size.width as f32 / scale - CONTROL_INSET)).hypot(y) <= 22. {
+        Target::Button
+    } else {
+        Target::Text
+    }
+}
+
+pub struct Placement {
+    pub position: PhysicalPosition<i32>,
+    pub size: PhysicalSize<u32>,
+    pub scale: f32,
+}
+
+impl Placement {
+    pub fn on(monitor: &MonitorHandle, dpi: f64) -> Self {
+        let origin = monitor.position();
+        let size = monitor.size();
+        let bounds = [
+            origin.x,
+            origin.y,
+            origin.x + size.width as i32,
+            origin.y + size.height as i32,
+        ];
+        Self::within(bounds, work_area(monitor), dpi as f32)
+    }
+
+    fn within(bounds: [i32; 4], work: Option<[i32; 4]>, dpi: f32) -> Self {
+        // X11 commonly reports one root-wide rectangle for all monitors.
+        // Intersect it with this monitor and ignore stale disjoint geometry.
+        let [left, top, right, bottom] = work
+            .map(|w| {
+                [
+                    w[0].max(bounds[0]),
+                    w[1].max(bounds[1]),
+                    w[2].min(bounds[2]),
+                    w[3].min(bounds[3]),
+                ]
+            })
+            .filter(|w| w[0] < w[2] && w[1] < w[3])
+            .unwrap_or(bounds);
+        let scale = dpi
+            .min((right - left) as f32 / 360.)
+            .min((bottom - top) as f32 / HEIGHT);
+        let width = ((WIDTH * scale).round() as i32).min(right - left);
+        let height = (HEIGHT * scale).round() as i32;
+        let lower_edge = center_y(height as u32, scale) + GLASS_HEIGHT * 0.5 * scale;
+        let y = bottom - (BOTTOM_GAP * scale + lower_edge).round() as i32;
+        Self {
+            position: PhysicalPosition::new(left + (right - left - width) / 2, y.max(top)),
+            size: PhysicalSize::new(width as u32, height as u32),
+            scale,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn work_area(monitor: &MonitorHandle) -> Option<[i32; 4]> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    use winit::platform::windows::MonitorHandleExtWindows;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let handle = HMONITOR(monitor.hmonitor() as *mut _);
+    unsafe { GetMonitorInfoW(handle, &mut info) }.ok().ok()?;
+    let r = info.rcWork;
+    Some([r.left, r.top, r.right, r.bottom])
+}
+
+#[cfg(target_os = "linux")]
+fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ConnectionExt},
+    };
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let read = |name: &[u8], offset, length| {
+        let atom = conn.intern_atom(true, name).ok()?.reply().ok()?.atom;
+        if atom == 0 {
+            return None;
+        }
+        conn.get_property(false, root, atom, AtomEnum::CARDINAL, offset, length)
+            .ok()?
+            .reply()
+            .ok()
+    };
+    let desktop = read(b"_NET_CURRENT_DESKTOP", 0, 1)?.value32()?.next()?;
+    let area = read(b"_NET_WORKAREA", desktop.checked_mul(4)?, 4)?;
+    let mut values = area.value32()?;
+    let x = values.next()? as i32;
+    let y = values.next()? as i32;
+    Some([
+        x,
+        y,
+        x.checked_add_unsigned(values.next()?)?,
+        y.checked_add_unsigned(values.next()?)?,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_edge_excludes_the_shadow_and_taskbar_on_each_screen() {
+        let primary = Placement::within([0, 0, 2560, 1600], Some([0, 0, 2560, 1528]), 1.5);
+        assert_eq!(primary.size, PhysicalSize::new(936, 192));
+        assert_eq!(primary.position, PhysicalPosition::new(812, 1282));
+        assert_eq!(primary.position.y + 138 + 108, 1528);
+        let left = Placement::within([-2560, 160, 0, 1600], Some([-2560, 0, 2560, 1540]), 1.25);
+        assert_eq!(left.size, PhysicalSize::new(780, 160));
+        assert_eq!(left.position, PhysicalPosition::new(-1670, 1335));
+        assert_eq!(left.position.y + 115 + 90, 1540);
+        let short = Placement::within([0, 0, 512, 180], None, 1.);
+        assert_eq!(short.position, PhysicalPosition::new(0, 16));
+    }
+
+    #[test]
+    fn smaller_artwork_retains_full_hit_areas() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let size = PhysicalSize::new((624. * scale) as u32, (128. * scale) as u32);
+            let target = |x: f32, y: f32| hit([x * scale, y * scale], size, scale);
+            assert_eq!(target(65., 33.), Target::Handle);
+            assert_eq!(target(93., 60.), Target::Text);
+            assert_eq!(target(537., 60.), Target::Button);
+            assert_eq!(target(559., 82.), Target::Button);
+            assert_eq!(target(536., 60.), Target::Text);
+        }
+    }
+}
