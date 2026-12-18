@@ -70,8 +70,8 @@ impl Attachment {
 
 /// Stopping retains the current task. Only a fresh prompt from idle starts
 /// a different task. The preview simulates these transitions locally.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Task {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Task {
     #[default]
     Idle,
     Running,
@@ -101,7 +101,7 @@ struct Snapshot {
 
 #[derive(Default)]
 pub struct Input {
-    task: Task,
+    pub task: Task,
     text: String,
     cursor: usize,
     anchor: usize,
@@ -214,6 +214,28 @@ impl Input {
 
     fn has_draft(&self) -> bool {
         !self.text.trim().is_empty()
+    }
+
+    /// Only a leading slash in committed, attachment-free text addresses
+    /// the local controls. A double slash leaves an ordinary draft alone.
+    pub fn command(&self) -> Option<&str> {
+        if !self.pending.is_empty()
+            || !self.files.is_empty()
+            || self.hovering_files
+            || self.overflow
+            || self.text.starts_with("//")
+        {
+            return None;
+        }
+        self.text.strip_prefix('/')
+    }
+
+    // Replacing a command must never consume a draft behind a tray action.
+    // Keep the previous selection available through ordinary editor undo.
+    pub fn set_command(&mut self, text: &str) {
+        if self.command().is_some() || self.empty() {
+            self.edit_range(0..self.text.len(), text, None);
+        }
     }
 
     pub fn action(&self) -> Action {
@@ -365,7 +387,7 @@ pub struct Line {
     scroll: i32,
     labels: Vec<Label>,
     first_card: usize,
-    chinese: bool,
+    pub chinese: bool,
 }
 
 fn fonts() -> FontSystem {
@@ -606,9 +628,99 @@ impl Line {
         let height = second + caption.layout_runs().count() as f32 * 17. + 18.;
         let width = (284. * scale).round() as u32;
         let height = (height * scale).round() as u32;
+        self.popup_text(
+            width,
+            height,
+            scale,
+            [second, picture_height],
+            [(title, 22., start), (caption, 22., second)],
+        )
+    }
+
+    pub fn command_list(
+        &mut self,
+        scale: f32,
+        title: &str,
+        rows: &[crate::controls::Item],
+        selected: Option<usize>,
+    ) -> crate::tooltip::Contents {
+        use crate::palette::{ROW, TOP};
+        let width = (self.width as f32 / scale + 30.).min(470.);
+        let mut lines = Vec::new();
+        let mut add = |text: &str, x: f32, y: f32, size: f32, max: f32, align: Align| {
+            let mut b = Buffer::new(&mut self.fonts, Metrics::new(size * scale, ROW * scale));
+            b.set_wrap(&mut self.fonts, Wrap::None);
+            b.set_ellipsize(
+                &mut self.fonts,
+                Ellipsize::End(EllipsizeHeightLimit::Lines(1)),
+            );
+            b.set_size(&mut self.fonts, Some((max * scale).max(1.)), None);
+            b.set_text(
+                &mut self.fonts,
+                text,
+                &Attrs::new().family(Family::SansSerif),
+                Shaping::Advanced,
+                Some(align),
+            );
+            b.shape_until_scroll(&mut self.fonts, true);
+            lines.push((b, x, y));
+        };
+        add(title, 24., 10., 12.5, width - 48., Align::Left);
+        for (i, item) in rows.iter().enumerate() {
+            let y = TOP + i as f32 * ROW;
+            let right = if item.hint.is_empty() {
+                0.
+            } else {
+                width * 0.34
+            };
+            let left = if item.checked.is_some() { 44. } else { 24. };
+            if item.checked == Some(true) {
+                add("✓", 22., y, 14., 20., Align::Left);
+            }
+            add(
+                &item.label,
+                left,
+                y,
+                14.,
+                width - left - 24. - right,
+                Align::Left,
+            );
+            if right > 0. {
+                add(
+                    &item.hint,
+                    width - right - 20.,
+                    y,
+                    12.,
+                    right - 4.,
+                    Align::Right,
+                );
+            }
+        }
+        let height = if rows.is_empty() {
+            ROW + 20.
+        } else {
+            TOP + rows.len() as f32 * ROW + 14.
+        };
+        self.popup_text(
+            (width * scale).round() as u32,
+            (height * scale).round() as u32,
+            scale,
+            [TOP, -selected.map_or(0., |v| TOP + ROW * (v as f32 + 0.5))],
+            lines,
+        )
+    }
+
+    fn popup_text(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        info: [f32; 2],
+        lines: impl IntoIterator<Item = (Buffer, f32, f32)>,
+    ) -> crate::tooltip::Contents {
         let mut mask = vec![0; (width * height) as usize];
-        for (b, y) in [(title, start), (caption, second)] {
-            let left = (22. * scale).round() as i32;
+        for (b, x, y) in lines {
+            let left = (x * scale).round() as i32;
             let top = (y * scale).round() as i32;
             b.draw(
                 &mut self.fonts,
@@ -628,7 +740,7 @@ impl Line {
             width,
             height,
             mask,
-            info: [second, picture_height],
+            info,
         }
     }
 

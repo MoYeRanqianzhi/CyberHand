@@ -1,27 +1,33 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! Standalone visual preview. This process has no model, microphone or
-//! persistent input history. Closing it drops the draft and GPU resources.
+//! Desktop preview. The tray owns the process lifetime. GPU resources and
+//! decoded thumbnails belong only to an open input window.
+mod controls;
 mod glass;
 mod input;
+mod palette;
 mod placement;
 mod render;
 mod thumbnail;
 mod tooltip;
+mod tray;
 
 use anyhow::{Context, Result};
+use controls::{Command, Controls, Item};
 use glass::Backdrop;
-use input::{Action, Input, Line};
+use input::{Action, Input, Line, Task};
+use palette::Panel;
 use placement::{Placement, Target, text_origin};
 use render::{Canvas, Frame};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tray::{Event, Tray};
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Ime, MouseButton, WindowEvent},
+    event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window, WindowId, WindowLevel},
@@ -47,10 +53,14 @@ struct Preview {
     thumbnails: thumbnail::Thumbnails,
     tooltip: tooltip::Tooltip,
     occluded: bool,
+    panel: Panel,
+    pointed: Option<usize>,
+    refresh: bool,
+    request: Option<Command>,
 }
 
 impl Preview {
-    fn open(events: &ActiveEventLoop) -> Result<Self> {
+    fn open(events: &ActiveEventLoop, input: Input) -> Result<Self> {
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
         let pointer = cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0);
@@ -107,7 +117,6 @@ impl Preview {
             scale,
             ..Frame::default()
         };
-        let input = Input::default();
         let mut line = Line::new(window.inner_size().width, scale);
         line.layout(&input, &mut frame);
         let bg = Backdrop::behind(&window, scale)?;
@@ -133,6 +142,10 @@ impl Preview {
             thumbnails: thumbnail::Thumbnails::default(),
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
+            panel: Panel::default(),
+            pointed: None,
+            refresh: true,
+            request: None,
         };
         preview.ime_location();
         preview.window.set_ime_allowed(true);
@@ -158,6 +171,7 @@ impl Preview {
     }
 
     fn update(&mut self) {
+        self.refresh = true;
         self.files_changed = false;
         self.tooltip.aim(None);
         self.frame.hovered = None;
@@ -230,7 +244,25 @@ impl Preview {
         )
     }
 
+    fn choose(&mut self) {
+        if let Some(cmd) = self.panel.accept() {
+            if self.panel.source.is_some() {
+                self.input.set_command("");
+            }
+            self.panel = Panel::default();
+            self.update();
+            self.request = Some(cmd);
+        } else if let Some(text) = self.panel.completion() {
+            self.input.set_command(&text);
+            self.update();
+        }
+    }
+
     fn activate(&mut self, enter: bool) {
+        if self.input.command().is_some() || (self.panel.active() && self.panel.expires.is_none()) {
+            self.choose();
+            return;
+        }
         match self.input.activate(enter) {
             Some(Action::Voice) => {
                 self.wave = Some(Instant::now());
@@ -241,9 +273,63 @@ impl Preview {
         }
     }
 
+    fn popup_event(&mut self, id: WindowId, event: WindowEvent) -> Result<()> {
+        if !self
+            .panel
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.window.id() == id)
+        {
+            if matches!(event, WindowEvent::RedrawRequested) {
+                self.tooltip.redraw(id);
+            }
+            return Ok(());
+        }
+        match event {
+            WindowEvent::RedrawRequested => self.panel.popup.as_mut().unwrap().redraw()?,
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointed = self.panel.hit(position.y as f32 / self.frame.scale);
+                if let Some(i) = self.pointed {
+                    self.panel.select(i);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointed = None;
+                self.panel.pressed = None;
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if state.is_pressed() {
+                    self.panel.pressed = self.pointed;
+                } else if let Some(i) = self.panel.pressed.take()
+                    && self.pointed == Some(i)
+                {
+                    self.panel.select(i);
+                    self.choose();
+                    self.window.focus_window();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                if dy != 0. {
+                    self.panel.step(dy < 0.);
+                    self.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, event: WindowEvent, events: &ActiveEventLoop) -> Result<()> {
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => self.request = Some(Command::Hide),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 mut inner_size_writer,
@@ -256,6 +342,7 @@ impl Preview {
                     let size = placement.size;
                     inner_size_writer.request_inner_size(size)?;
                     if self.frame.scale != placement.scale || self.window.inner_size() != size {
+                        self.panel.popup = None;
                         self.frame.scale = placement.scale;
                         self.line.resize(size.width, placement.scale);
                         self.line.layout(&self.input, &mut self.frame);
@@ -271,12 +358,24 @@ impl Preview {
             WindowEvent::Occluded(value) => self.occluded = value,
             WindowEvent::RedrawRequested if !self.occluded => {
                 self.draw()?;
-                if let Err(error) = self.show_details(events) {
+                if self
+                    .panel
+                    .expires
+                    .is_some_and(|until| Instant::now() >= until)
+                {
+                    self.panel = Panel::default();
+                }
+                if self.panel.active() {
+                    self.show_panel(events)?;
+                } else if let Err(error) = self.show_details(events) {
                     eprintln!("Cannot open attachment details: {error}");
                     self.tooltip.aim(None);
                 }
             }
-            WindowEvent::Moved(_) => self.tooltip.aim(None),
+            WindowEvent::Moved(_) => {
+                self.tooltip.aim(None);
+                self.panel.popup = None;
+            }
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
             // at the next paint instead of once for every file.
@@ -327,11 +426,38 @@ impl Preview {
                 let shift = self.modifiers.shift_key();
                 match key.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => {
-                        events.exit();
+                        if key.repeat {
+                            return Ok(());
+                        }
+                        if self.panel.active() {
+                            if self.panel.source.is_some() {
+                                self.input.set_command("");
+                            }
+                            self.panel = Panel::default();
+                            self.update();
+                        } else {
+                            self.request = Some(Command::Hide);
+                        }
+                        return Ok(());
+                    }
+                    Key::Named(direction @ (NamedKey::ArrowDown | NamedKey::ArrowUp))
+                        if self.panel.active() =>
+                    {
+                        self.panel.step(direction == NamedKey::ArrowDown);
+                        self.window.request_redraw();
+                        return Ok(());
+                    }
+                    Key::Named(NamedKey::Tab) if self.panel.active() => {
+                        if let Some(text) = self.panel.completion() {
+                            self.input.set_command(&text);
+                            self.update();
+                        }
                         return Ok(());
                     }
                     Key::Named(NamedKey::Enter) => {
-                        self.activate(true);
+                        if !key.repeat {
+                            self.activate(true);
+                        }
                         return Ok(());
                     }
                     Key::Character("z" | "Z") if self.modifiers.control_key() => self.input.undo(),
@@ -469,37 +595,218 @@ impl Preview {
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
+    parked: Input,
+    controls: Controls,
+    tray: Option<Tray>,
     error: Option<anyhow::Error>,
+    started: bool,
 }
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.preview.is_none() {
-            match Preview::open(events) {
-                Ok(view) => self.preview = Some(view),
-                Err(error) => {
-                    self.error = Some(error);
-                    events.exit();
-                }
+impl App {
+    fn input(&self) -> &Input {
+        self.preview.as_ref().map_or(&self.parked, |v| &v.input)
+    }
+
+    fn sync_tray(&mut self) {
+        let task = self.input().task;
+        if let Some(tray) = &mut self.tray {
+            tray.update(&self.controls.menu(task, self.preview.is_some()));
+        }
+    }
+
+    fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if let Some(v) = &self.preview {
+            v.window.focus_window();
+        } else {
+            let v = Preview::open(events, std::mem::take(&mut self.parked))?;
+            self.controls.chinese = v.line.chinese;
+            let mut v = v;
+            if self.controls.failed {
+                v.panel = Panel::notice(self.controls.tr(
+                    "配置无效，请检查后用 /reload 重读",
+                    "Configuration invalid. Fix it and /reload",
+                ));
+                v.refresh = false;
             }
+            self.preview = Some(v);
+            self.sync_tray();
+        }
+        Ok(())
+    }
+
+    fn panel(&mut self, events: &ActiveEventLoop, panel: Panel) -> Result<()> {
+        self.show(events)?;
+        let v = self.preview.as_mut().unwrap();
+        v.tooltip.aim(None);
+        v.panel = panel;
+        v.refresh = false;
+        v.window.request_redraw();
+        Ok(())
+    }
+
+    fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
+        use Command::*;
+        let task = self.input().task;
+        let c = &self.controls;
+        match cmd {
+            Show => self.show(events)?,
+            Hide if c.available => {
+                if let Some(mut v) = self.preview.take() {
+                    // Keep the editor and undo history, never a GPU surface,
+                    // in-flight composition or a stale hover target.
+                    v.window.set_visible(false);
+                    v.input.pending.clear();
+                    v.input.hovering_files = false;
+                    self.parked = v.input;
+                }
+                self.sync_tray();
+            }
+            Hide | Quit if task != Task::Idle || !self.input().empty() => {
+                self.panel(
+                    events,
+                    Panel::choices(
+                        c.tr(
+                            "退出将清空草稿和任务状态",
+                            "Quit and discard draft and task state?",
+                        ),
+                        vec![
+                            Item::new(c.tr("取消", "Cancel"), Cancel),
+                            Item::new(c.tr("确认退出", "Discard and quit"), ConfirmExit),
+                        ],
+                    ),
+                )?;
+            }
+            Hide | Quit | ConfirmExit => events.exit(),
+            Cancel => {}
+            Help => self.panel(events, Panel::help(c, task))?,
+            Status => self.panel(events, Panel::notice(c.status(task)))?,
+            Models => self.panel(events, Panel::models(c))?,
+            Efforts => self.panel(events, Panel::efforts(c))?,
+            Stop | Resume => {
+                let input = self
+                    .preview
+                    .as_mut()
+                    .map_or(&mut self.parked, |v| &mut v.input);
+                match (cmd, input.task) {
+                    (Stop, Task::Running) => input.task = Task::Stopped,
+                    (Resume, Task::Stopped) => input.task = Task::Running,
+                    _ => return Ok(()),
+                }
+                if let Some(v) = &mut self.preview {
+                    v.update();
+                }
+                self.sync_tray();
+            }
+            Model(_) | Effort(_, _) | Reload => {
+                let c = &mut self.controls;
+                let result = match cmd {
+                    Model(id) => c.model(&id),
+                    Effort(id, level) => c.effort(&id, level),
+                    _ => c.reload(),
+                };
+                let message = if result.is_err() {
+                    c.tr(
+                        "无法应用，请检查模型和配置",
+                        "Check model and configuration",
+                    )
+                    .to_owned()
+                } else {
+                    c.status(task)
+                };
+                // A selection made in the notification area while hidden
+                // must not steal focus from another application.
+                if self.preview.is_some() || result.is_err() {
+                    self.panel(events, Panel::notice(message))?;
+                }
+                self.sync_tray();
+            }
+        }
+        Ok(())
+    }
+
+    fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        let Some(v) = &mut self.preview else {
+            return Ok(());
+        };
+        let task = v.input.task;
+        if v.window.id() == id {
+            v.handle(event, events)?;
+        } else {
+            v.popup_event(id, event)?;
+        }
+        if let Some(cmd) = v.request.take() {
+            return self.execute(events, cmd);
+        }
+        if std::mem::take(&mut v.refresh) {
+            let query = v.input.command();
+            if query != v.panel.source.as_deref() || query.is_none() {
+                v.panel = query
+                    .map(|s| Panel::query(&self.controls, v.input.task, s))
+                    .unwrap_or_default();
+                v.pointed = None;
+            }
+        }
+        if task != v.input.task {
+            self.sync_tray();
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, events: &ActiveEventLoop, result: Result<()>) {
+        if let Err(error) = result {
+            self.error = Some(error);
+            events.exit();
+        }
+    }
+}
+
+impl ApplicationHandler<Event> for App {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if !self.started {
+            self.started = true;
+            let result = self.show(events);
+            self.check(events, result);
+        }
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        let cmd = match event {
+            Event::Invoke(cmd) => Some(cmd),
+            Event::Available(ok) => {
+                self.controls.available = ok;
+                if let Some(v) = &mut self.preview
+                    && let Some(query) = v.input.command()
+                {
+                    v.panel = Panel::query(&self.controls, v.input.task, query);
+                    v.window.request_redraw();
+                }
+                (!ok && self.preview.is_none()).then_some(Command::Show)
+            }
+            #[cfg(windows)]
+            Event::Popup(x, y) => self.tray.as_ref().and_then(|tray| {
+                tray.popup(
+                    &self
+                        .controls
+                        .menu(self.input().task, self.preview.is_some()),
+                    x,
+                    y,
+                )
+            }),
+            #[cfg(windows)]
+            Event::Reinstall => {
+                self.sync_tray();
+                None
+            }
+        };
+        if let Some(cmd) = cmd {
+            let result = self.execute(events, cmd);
+            self.check(events, result);
         }
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if let Some(view) = &mut self.preview
-            && view.window.id() != id
-        {
-            if matches!(event, WindowEvent::RedrawRequested) {
-                view.tooltip.redraw(id);
-            }
-            return;
-        }
-        if let Some(view) = &mut self.preview
-            && let Err(error) = view.handle(event, events)
-        {
-            self.error = Some(error);
-            events.exit();
-        }
+        let result = self.route(events, id, event);
+        self.check(events, result);
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
@@ -517,7 +824,20 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> Result<()> {
-    let mut app = App::default();
-    EventLoop::new()?.run_app(&mut app)?;
+    let events = EventLoop::<Event>::with_user_event().build()?;
+    let tray = match Tray::start(events.create_proxy()) {
+        Ok(Some(tray)) => Some(tray),
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("Tray unavailable: {error}");
+            None
+        }
+    };
+    let mut app = App {
+        tray,
+        ..Default::default()
+    };
+    let _ = app.controls.reload();
+    events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

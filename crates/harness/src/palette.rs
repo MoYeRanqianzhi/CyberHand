@@ -1,0 +1,289 @@
+//! Slash commands are a local UI. A highlighted suggestion does not turn
+//! a misspelled argument into an action: Enter needs an exact match or an
+//! explicit selection. The original input window retains keyboard focus.
+use crate::{
+    Preview,
+    controls::{Command, Controls, Item},
+    input::Task,
+    tooltip::Popup,
+};
+use anyhow::Result;
+use std::time::{Duration, Instant};
+use winit::{event_loop::ActiveEventLoop, window::CursorIcon};
+
+pub const ROW: f32 = 34.;
+pub const TOP: f32 = 44.;
+const PAGE: usize = 7;
+
+#[derive(Default)]
+pub struct Panel {
+    title: String,
+    rows: Vec<Item>,
+    selected: usize,
+    offset: usize,
+    navigated: bool,
+    pub source: Option<String>,
+    pub popup: Option<Popup>,
+    pub expires: Option<Instant>,
+    pub pressed: Option<usize>,
+}
+
+impl Panel {
+    pub fn notice(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            expires: Some(Instant::now() + Duration::from_secs(3)),
+            ..Default::default()
+        }
+    }
+
+    pub fn choices(title: &str, rows: Vec<Item>) -> Self {
+        let selected = rows
+            .iter()
+            .position(|i| i.checked == Some(true))
+            .unwrap_or(0);
+        Self {
+            title: title.into(),
+            rows,
+            selected,
+            offset: (selected / PAGE) * PAGE,
+            ..Default::default()
+        }
+    }
+
+    pub fn help(c: &Controls, task: Task) -> Self {
+        Self::choices(
+            c.tr(
+                "指令      ↑ ↓ 选择     Tab 补全     Enter 确认",
+                "Commands     ↑ ↓ Select     Tab Complete     Enter Accept",
+            ),
+            c.commands(task),
+        )
+    }
+
+    pub fn models(c: &Controls) -> Self {
+        Self::choices(c.tr("主模型   /model", "Main model   /model"), c.models())
+    }
+
+    pub fn efforts(c: &Controls) -> Self {
+        let items = c.efforts();
+        Self::choices(
+            if items.is_empty() {
+                c.no_effort()
+            } else {
+                c.tr("思考强度   /effort", "Reasoning effort   /effort")
+            },
+            items,
+        )
+    }
+
+    pub fn query(c: &Controls, task: Task, query: &str) -> Self {
+        let (name, arg) = query
+            .split_once(char::is_whitespace)
+            .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        let mut panel = match name {
+            "model" => Self::models(c),
+            "effort" => Self::efforts(c),
+            _ => Self::help(c, task),
+        };
+        let argument = matches!(name, "model" | "effort");
+        let needle = if argument { arg } else { query.trim_end() };
+        if !needle.is_empty() && !panel.rows.is_empty() {
+            let lower = needle.to_lowercase();
+            panel.rows.retain(|item| {
+                if argument {
+                    item.label.to_lowercase().contains(&lower)
+                        || (name == "model" && item.hint.to_lowercase().contains(&lower))
+                        || (name == "effort"
+                            && item.checked.is_some()
+                            && matches!(item.command, Some(Command::Effort(_, None)))
+                            && "default".starts_with(&lower))
+                } else {
+                    item.label[1..].starts_with(&lower)
+                }
+            });
+            panel.selected = panel
+                .rows
+                .iter()
+                .position(|i| {
+                    matches!(i.command, Some(Command::Effort(_, Some(_)))) && i.label == needle
+                })
+                .or_else(|| {
+                    panel
+                        .rows
+                        .iter()
+                        .position(|i| i.label.trim_start_matches('/') == needle)
+                })
+                .unwrap_or(0);
+            panel.offset = (panel.selected / PAGE) * PAGE;
+            if panel.rows.is_empty() {
+                panel.title = c
+                    .tr(
+                        "没有匹配项，输入 / 查看指令",
+                        "No matches. Type / to list commands",
+                    )
+                    .into();
+            }
+        }
+        panel.source = Some(query.into());
+        panel
+    }
+
+    pub fn active(&self) -> bool {
+        !self.title.is_empty()
+    }
+
+    pub fn step(&mut self, down: bool) {
+        let n = self.rows.len();
+        if n != 0 {
+            self.select(if down {
+                (self.selected + 1) % n
+            } else {
+                (self.selected + n - 1) % n
+            });
+        }
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.navigated = true;
+        self.selected = index;
+        let offset = index / PAGE * PAGE;
+        if self.offset != offset {
+            self.offset = offset;
+            self.popup = None;
+            self.pressed = None;
+        }
+        if let Some(p) = &mut self.popup {
+            p.highlight(TOP + (index - offset) as f32 * ROW + ROW * 0.5);
+        }
+    }
+
+    pub fn hit(&self, y: f32) -> Option<usize> {
+        let index = ((y - TOP) / ROW).floor();
+        let i = self.offset + index as usize;
+        (index >= 0. && index < PAGE as f32 && i < self.rows.len()).then_some(i)
+    }
+
+    pub fn completion(&self) -> Option<String> {
+        let source = self.source.as_ref()?;
+        let item = self.rows.get(self.selected)?;
+        let text = match item.command.as_ref()? {
+            Command::Model(id) => format!("/model {id}"),
+            Command::Effort(_, value) => {
+                format!("/effort {}", value.as_deref().unwrap_or("default"))
+            }
+            _ => format!(
+                "{}{}",
+                item.label,
+                if matches!(item.command, Some(Command::Models | Command::Efforts)) {
+                    " "
+                } else {
+                    ""
+                }
+            ),
+        };
+        (text != format!("/{source}")).then_some(text)
+    }
+
+    pub fn accept(&self) -> Option<Command> {
+        let command = self.rows.get(self.selected)?.command.clone()?;
+        if let Some(s) = &self.source
+            && !self.navigated
+        {
+            let (name, arg) = s
+                .split_once(char::is_whitespace)
+                .map_or((s.as_str(), ""), |(n, a)| (n, a.trim()));
+            if arg.is_empty() && matches!(name, "model" | "effort") {
+                return Some(if name == "model" {
+                    Command::Models
+                } else {
+                    Command::Efforts
+                });
+            }
+            if self
+                .completion()
+                .is_some_and(|text| text.trim_end() != format!("/{s}").trim_end())
+            {
+                return None;
+            }
+        }
+        Some(command)
+    }
+}
+
+impl Preview {
+    pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let p = &mut self.panel;
+        if !p.active() || p.popup.is_some() {
+            return Ok(());
+        }
+        let end = (p.offset + PAGE).min(p.rows.len());
+        let title = if p.rows.len() > PAGE {
+            format!(
+                "{}     {}–{} / {}",
+                p.title,
+                p.offset + 1,
+                end,
+                p.rows.len()
+            )
+        } else {
+            p.title.clone()
+        };
+        let contents = self.line.command_list(
+            self.frame.scale,
+            &title,
+            &p.rows[p.offset..end],
+            (!p.rows.is_empty()).then_some(p.selected - p.offset),
+        );
+        let popup = Popup::open(
+            events,
+            &self.window,
+            &self.canvas,
+            self.frame.scale,
+            contents,
+            None,
+            None,
+        )?;
+        if !p.rows.is_empty() {
+            popup.window.set_cursor(CursorIcon::Pointer);
+        }
+        p.popup = Some(popup);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Input;
+
+    #[test]
+    fn incomplete_names_never_trigger_exit_or_task_changes() {
+        let c = Controls::default();
+        let p = |s| Panel::query(&c, Task::Running, s);
+        assert_eq!(p("q").completion().as_deref(), Some("/quit"));
+        assert_eq!(p("q").accept(), None);
+        assert_eq!(p("quit").accept(), Some(Command::Quit));
+        assert_eq!(p("stop now").accept(), None);
+        assert_eq!(p("stop").accept(), Some(Command::Stop));
+        assert_eq!(p("unknown").accept(), None);
+        assert_eq!(p("effort high").accept(), None);
+    }
+
+    #[test]
+    fn attachments_and_ime_never_become_commands() {
+        let mut input = Input::default();
+        input.replace("/quit");
+        assert_eq!(input.command(), Some("quit"));
+        input.pending = "中".into();
+        assert!(input.command().is_none());
+        input.pending.clear();
+        input.attach("notice.pdf".into());
+        assert!(input.command().is_none());
+        input.set_command("");
+        assert_eq!(input.files.len(), 1);
+        input.undo();
+        input.set_command("//home");
+        assert!(input.command().is_none());
+    }
+}
