@@ -104,18 +104,7 @@ impl TrayMenu {
         let popup = Popup::present(window, canvas, frame)?;
         popup.window.set_cursor(CursorIcon::Pointer);
         self.focused = false;
-        #[cfg(windows)]
-        popup.window.focus_window();
-        #[cfg(target_os = "linux")]
-        {
-            // Override-redirect menus are outside the window manager's
-            // activation policy. Focus only this explicitly invoked menu.
-            use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
-            let id = crate::placement::x11_id(&popup.window)?;
-            let (conn, _) = x11rb::connect(None)?;
-            conn.set_input_focus(InputFocus::POINTER_ROOT, id, x11rb::CURRENT_TIME)?
-                .check()?;
-        }
+        Popup::focus(&popup.window)?;
         self.panel.popup = Some(popup);
         Ok(())
     }

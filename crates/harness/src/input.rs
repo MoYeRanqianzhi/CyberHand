@@ -13,6 +13,10 @@ use cosmic_text::{
 };
 use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
+use winit::{
+    event::{Ime, KeyEvent},
+    keyboard::{Key, ModifiersState, NamedKey},
+};
 
 // A control byte has a grapheme boundary on both sides, even next to
 // a combining mark. Text entry never accepts controls. A one-byte space
@@ -310,6 +314,98 @@ impl Input {
 
     fn has_draft(&self) -> bool {
         !self.text.trim().is_empty()
+    }
+
+    // Only the outer editor interprets slash commands and task actions.
+    // A question can use the same grapheme editing and undo behavior
+    // without submitting its contents to the command picker.
+    pub fn edit_key(&mut self, key: &KeyEvent, modifiers: ModifiersState) -> bool {
+        let shift = modifiers.shift_key();
+        match key.logical_key.as_ref() {
+            Key::Character("z" | "Z") if modifiers.control_key() => self.undo(),
+            Key::Named(NamedKey::ArrowLeft) => self.step(false, shift),
+            Key::Named(NamedKey::ArrowRight) => self.step(true, shift),
+            Key::Named(NamedKey::Home) => self.place(0, shift),
+            Key::Named(NamedKey::End) => self.place(usize::MAX, shift),
+            Key::Named(NamedKey::Backspace) => self.delete(false),
+            Key::Named(NamedKey::Delete) => self.delete(true),
+            Key::Character("a" | "A") if modifiers.control_key() => {
+                self.place(0, false);
+                self.place(usize::MAX, true);
+            }
+            _ if !modifiers.control_key() && !modifiers.super_key() => {
+                let Some(text) = &key.text else { return false };
+                self.replace(text);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn ime(&mut self, event: Ime) -> bool {
+        match event {
+            Ime::Preedit(text, cursor) if !text.is_empty() || !self.pending.is_empty() => {
+                self.pending_cursor = cursor.map_or(text.len(), |c| c.0);
+                self.pending = text;
+            }
+            Ime::Commit(text) => self.replace(&text),
+            Ime::Disabled if !self.pending.is_empty() => self.pending.clear(),
+            _ => return false,
+        }
+        true
+    }
+
+    // Temporarily replace the selection while composing. Both layouts
+    // must use byte positions in the displayed string, never in the hint.
+    fn display_text(&self) -> (String, usize) {
+        let mut line = self.text.clone();
+        if self.pending.is_empty() {
+            return (line, self.cursor);
+        }
+        let pending = self.pending.replace(OBJECT, " ");
+        line.replace_range(self.range(), &pending);
+        let index = self.range().start
+            + pending.floor_char_boundary(self.pending_cursor.min(pending.len()));
+        (line, index)
+    }
+
+    // Scroll the shaped line just enough to keep the editing caret in
+    // view. A long selection can extend beyond either end of the texture.
+    fn position_text(
+        &self,
+        buffer: &mut Buffer,
+        index: usize,
+        scroll: &mut i32,
+        frame: &mut Frame,
+    ) {
+        let width = buffer
+            .layout_runs()
+            .next()
+            .map_or(0, |r| r.line_w.ceil() as i32);
+        let mut editor = Editor::new(buffer);
+        let mut pos = |offset| {
+            editor.set_cursor(Cursor::new(0, offset));
+            editor.cursor_position().map_or(0, |(x, _)| x)
+        };
+        let cursor = pos(index);
+        let margin = (4. * frame.scale).round() as i32;
+        let visible_width = frame.text_width as i32;
+        let max = (visible_width - margin).max(margin);
+        *scroll = (*scroll)
+            .clamp(cursor - max, cursor - margin)
+            .clamp(-margin, (width - max).max(-margin));
+        let visible = |x: i32| (x - *scroll).clamp(0, visible_width) as f32;
+        frame.caret = visible(cursor);
+        frame.anchor = if self.selected() && !self.overflow {
+            visible(pos(self.anchor))
+        } else {
+            frame.caret
+        };
+        frame.composition = if !self.pending.is_empty() && !self.overflow {
+            [self.range().start, self.range().start + self.pending.len()].map(|i| visible(pos(i)))
+        } else {
+            [0.; 2]
+        };
     }
 
     /// Only a leading slash in committed, attachment-free text addresses
@@ -654,6 +750,92 @@ pub struct Line {
     pub chinese: bool,
 }
 
+/// A question has its own cursor, undo stack and shaping buffer, but uses
+/// the editor's font database and glyph cache. Upload only this small
+/// rectangle while typing, leaving the image and static labels untouched.
+pub struct Reply {
+    pub input: Input,
+    buffer: Buffer,
+    scroll: i32,
+    pub origin: [u32; 2],
+}
+
+impl Reply {
+    pub fn new(line: &mut Line, scale: f32) -> Self {
+        use crate::show::{REPLY_X, REPLY_Y};
+        let mut buffer = Buffer::new(&mut line.fonts, Metrics::new(14. * scale, 26. * scale));
+        buffer.set_wrap(&mut line.fonts, Wrap::None);
+        Self {
+            input: Input::default(),
+            buffer,
+            scroll: 0,
+            origin: [REPLY_X, REPLY_Y - 13.].map(|v| (v * scale).round() as u32),
+        }
+    }
+
+    pub fn answer(&self) -> Option<&str> {
+        (self.input.has_draft() && self.input.pending.is_empty()).then(|| self.input.text.trim())
+    }
+
+    pub fn place(&mut self, x: f32, extend: bool) {
+        if !self.input.pending.is_empty() {
+            return;
+        }
+        let offset = x - self.origin[0] as f32 + self.scroll as f32;
+        let byte = self.buffer.hit(offset, 0.).map_or(0, |c| c.index);
+        self.input.place(byte, extend);
+    }
+
+    pub fn layout(&mut self, line: &mut Line, frame: &mut Frame) -> crate::tooltip::Contents {
+        use crate::show::{REPLY_X, WIDTH};
+        let scale = frame.scale;
+        let (mut text, index) = self.input.display_text();
+        frame.filled = !self.input.empty();
+        if !frame.filled {
+            text.push_str(if line.chinese {
+                "其他 · 输入你的想法"
+            } else {
+                "Other · Type your answer"
+            });
+        }
+        self.buffer.set_text(
+            &mut line.fonts,
+            &text,
+            &Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
+        self.buffer.shape_until_scroll(&mut line.fonts, true);
+        frame.text_width = ((WIDTH - REPLY_X * 2.) * scale).round().max(1.);
+        self.input
+            .position_text(&mut self.buffer, index, &mut self.scroll, frame);
+        // The shader and IME both address the complete popup in pixels.
+        let left = self.origin[0] as f32;
+        frame.caret += left;
+        frame.anchor += left;
+        frame.composition = frame.composition.map(|x| x + left);
+        frame.action = if self.answer().is_some() {
+            Action::Send
+        } else {
+            Action::Disabled
+        };
+        let indent = if frame.filled { 0. } else { 2. };
+        let mut ink = line.popup_text(
+            frame.text_width as u32,
+            (26. * scale).round().max(1.) as u32,
+            scale,
+            [0.; 2],
+            [(&self.buffer, indent - self.scroll as f32 / scale, 0.)],
+        );
+        if !frame.filled {
+            for alpha in &mut ink.mask {
+                *alpha = (u16::from(*alpha) * 3 / 4) as u8;
+            }
+        }
+        ink
+    }
+}
+
 fn fonts() -> FontSystem {
     #[cfg(windows)]
     {
@@ -929,14 +1111,11 @@ impl Line {
     // Keep the artwork, metadata, question and choices on a shared
     // logical grid. The same glyph mask works over live and sampled glass.
     pub fn show_text(&mut self, scale: f32) -> crate::tooltip::Contents {
-        use crate::show::{BUTTON_Y, CENTERS, HEIGHT, WIDTH};
+        use crate::show::{FIRST_ROW, HEIGHT, REPLY_X, ROW_STEP, WIDTH};
         let (title, labels) = if self.chinese {
-            ("你更喜欢哪种色调？", ["暖霞", "蓝调", "其他…"])
+            ("你更喜欢哪种色调？", ["暖霞", "蓝调"])
         } else {
-            (
-                "Which palette do you prefer?",
-                ["Sunset", "Blue hour", "Other…"],
-            )
+            ("Which palette do you prefer?", ["Sunset", "Blue hour"])
         };
         let mut lines = Vec::new();
         let mut add = |text: &str, x: f32, y: f32, size: f32, width: f32, align: Align| {
@@ -974,15 +1153,21 @@ impl Line {
             Align::Right,
         );
         add(title, 27., 219., 17., WIDTH - 54., Align::Left);
-        for (i, (label, x)) in labels.into_iter().zip(CENTERS).enumerate() {
-            let dot = if i < 2 { 8. } else { 0. };
-            add(label, x - 51. + dot, BUTTON_Y, 14., 102., Align::Center);
+        for (i, label) in labels.into_iter().enumerate() {
+            add(
+                label,
+                REPLY_X + 4.,
+                FIRST_ROW + ROW_STEP * i as f32,
+                14.,
+                WIDTH - 116.,
+                Align::Left,
+            );
         }
         self.popup_text(
             (WIDTH * scale).round() as u32,
             (HEIGHT * scale).round() as u32,
             scale,
-            [BUTTON_Y, 0.],
+            [FIRST_ROW, ROW_STEP],
             lines,
         )
     }
@@ -1062,19 +1247,19 @@ impl Line {
         )
     }
 
-    fn popup_text(
+    fn popup_text<B: std::borrow::Borrow<Buffer>>(
         &mut self,
         width: u32,
         height: u32,
         scale: f32,
         info: [f32; 2],
-        lines: impl IntoIterator<Item = (Buffer, f32, f32)>,
+        lines: impl IntoIterator<Item = (B, f32, f32)>,
     ) -> crate::tooltip::Contents {
         let mut mask = vec![0; (width * height) as usize];
         for (b, x, y) in lines {
             let left = (x * scale).round() as i32;
             let top = (y * scale).round() as i32;
-            b.draw(
+            b.borrow().draw(
                 &mut self.fonts,
                 &mut self.cache,
                 Color::rgb(255, 255, 255),
@@ -1231,10 +1416,8 @@ impl Line {
         }
         frame.voice_seconds = None;
         self.mask.fill(0);
-        let mut line = input.text.clone();
-        let mut index = input.cursor;
+        let (mut line, mut index) = input.display_text();
         let mut files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
-        let preedit = !input.pending.is_empty() && !input.overflow;
         if input.overflow {
             line = if self.chinese {
                 "最多 64 个附件，点击此处关闭提示"
@@ -1246,62 +1429,26 @@ impl Line {
             index = 0;
         } else if input.empty() && input.mode != Mode::Dictating {
             line.push_str(input.hint(self.chinese));
-        } else if preedit {
+        } else if !input.pending.is_empty() {
             files.drain(input.file_range(&input.range()));
-            let pending = input.pending.replace(OBJECT, " ");
-            line.replace_range(input.range(), &pending);
-            index = input.range().start
-                + pending.floor_char_boundary(input.pending_cursor.min(pending.len()));
         }
         self.buffer.set_metrics(
             &mut self.fonts,
             Metrics::new(FONT_SIZE * scale, LINE_HEIGHT * scale),
         );
         self.shape(&line, &files, scale);
-        let width = self
-            .buffer
-            .layout_runs()
-            .next()
-            .map_or(0, |r| r.line_w.ceil() as i32);
-        let mut editor = Editor::new(&mut self.buffer);
-        let mut pos = |offset| {
-            editor.set_cursor(Cursor::new(0, offset));
-            editor.cursor_position().map_or(0, |(x, _)| x)
-        };
-        let cursor = pos(index);
         let margin = (4. * scale).round() as i32;
         let reserved = frame.voice.reserved(self.width as f32 / scale);
         let visible_width = (self.width as i32 - (reserved * scale).round() as i32).max(1);
         frame.text_width = visible_width as f32;
-        let max = (visible_width - margin).max(margin);
-        // Pull the start back into view after deleting from a scrolled draft.
-        self.scroll = self
-            .scroll
-            .clamp(cursor - max, cursor - margin)
-            .clamp(-margin, (width - max).max(-margin));
+        input.position_text(&mut self.buffer, index, &mut self.scroll, frame);
         frame.filled = !input.empty();
         let origin = -self.scroll;
-        let visible = |x: i32| (x + origin).clamp(0, visible_width) as f32;
-        frame.caret = visible(cursor);
         // Dictation never replaces the draft or overlays the caret. On a
         // narrow display the meter shrinks before the editable line does.
         let end = self.width as f32 / scale - SPEECH_OFFSET;
         frame.wave = if frame.voice == VoiceUi::Dictating {
             [visible_width as f32 / scale + 12., end]
-        } else {
-            [0.; 2]
-        };
-        frame.anchor = if input.selected() && !input.overflow {
-            visible(pos(input.anchor))
-        } else {
-            frame.caret
-        };
-        frame.composition = if preedit {
-            [
-                input.range().start,
-                input.range().start + input.pending.len(),
-            ]
-            .map(|i| visible(pos(i)))
         } else {
             [0.; 2]
         };
@@ -1434,6 +1581,57 @@ mod tests {
         input.place(0, false);
         input.delete(true);
         assert_eq!(input.text, "一只");
+    }
+
+    #[test]
+    fn inline_reply_isolated_from_commands_and_parked_text_at_every_scale() {
+        let mut draft = Input::default();
+        draft.replace("parked draft");
+        draft.step(false, true);
+        let mut line = Line::new(624, 1.);
+        let mut original = Frame {
+            scale: 1.,
+            ..Default::default()
+        };
+        line.layout(&draft, &mut original);
+        let original_ink = line.mask.clone();
+        for scale in [0.8, 1., 1.25, 1.5, 2.] {
+            let mut reply = Reply::new(&mut line, scale);
+            let mut frame = Frame {
+                scale,
+                ..Default::default()
+            };
+            let blank = reply.layout(&mut line, &mut frame);
+            assert!(blank.mask.iter().any(|&a| a != 0));
+            assert_eq!(reply.answer(), None);
+            reply.input.replace("/quit");
+            reply.layout(&mut line, &mut frame);
+            assert_eq!(reply.answer(), Some("/quit"));
+            let end = frame.caret;
+            reply.place(0., false);
+            reply.place(end + 1., true);
+            reply.layout(&mut line, &mut frame);
+            assert!(frame.caret > frame.anchor);
+            assert_eq!(&reply.input.text[reply.input.range()], "/quit");
+            assert!(reply.input.ime(Ime::Preedit("lan".into(), Some((2, 2)))));
+            reply.layout(&mut line, &mut frame);
+            assert_eq!(reply.answer(), None);
+            assert!(frame.composition[0] < frame.caret && frame.caret < frame.composition[1]);
+            assert!(reply.input.ime(Ime::Commit("蓝".into())));
+            assert_eq!(reply.answer(), Some("蓝"));
+            reply.input.undo();
+            assert_eq!(reply.answer(), Some("/quit"));
+            reply.input.replace(&"preview text ".repeat(50));
+            reply.layout(&mut line, &mut frame);
+            assert!(reply.scroll > 0);
+            assert!(frame.caret < reply.origin[0] as f32 + frame.text_width);
+            reply.input.place(0, false);
+            reply.layout(&mut line, &mut frame);
+            assert!(reply.scroll <= 0);
+        }
+        assert_eq!(&draft.text[draft.range()], "t");
+        assert_eq!(draft.task, Task::Idle);
+        assert_eq!(line.mask, original_ink);
     }
 
     #[test]

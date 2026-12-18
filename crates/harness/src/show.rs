@@ -1,8 +1,8 @@
-//! A local, non-activating result and question preview. Its only input
-//! is an embedded landscape. Neither selection nor dismissal runs a tool.
+//! A local question about an embedded landscape. The answer lives only in
+//! this window. Closing it never edits the task draft or runs a command.
 use crate::{
     Preview,
-    palette::Panel,
+    input::{Line, Reply},
     placement::usable,
     render::{Canvas, Frame},
     tooltip::Popup,
@@ -13,17 +13,20 @@ use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::{MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
+    keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window},
 };
 
 pub const WIDTH: f32 = 456.;
-pub const HEIGHT: f32 = 308.;
-pub const BUTTON_Y: f32 = 261.;
-pub const CENTERS: [f32; 3] = [90., 228., 366.];
+pub const HEIGHT: f32 = 378.;
+pub const FIRST_ROW: f32 = 256.;
+pub const ROW_STEP: f32 = 42.;
+pub const REPLY_Y: f32 = FIRST_ROW + ROW_STEP * 2.;
+pub const REPLY_X: f32 = 58.;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Hit {
+enum Hit {
     #[default]
     None,
     Sunset,
@@ -31,9 +34,20 @@ pub enum Hit {
     Other,
     Close,
     Photo,
+    Submit,
 }
 
-fn hit([x, y]: [f32; 2]) -> Hit {
+impl Hit {
+    fn step(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::Sunset, true) | (Self::Other, false) => Self::BlueHour,
+            (Self::BlueHour, true) | (Self::Sunset, false) => Self::Other,
+            _ => Self::Sunset,
+        }
+    }
+}
+
+fn hit([x, y]: [f32; 2], can_send: bool) -> Hit {
     if (x - 410.).hypot(y - 46.) <= 15. {
         return Hit::Close;
     }
@@ -41,11 +55,15 @@ fn hit([x, y]: [f32; 2]) -> Hit {
     if (x - x.clamp(34., 422.)).hypot(y - y.clamp(34., 162.)) <= 14. {
         return Hit::Photo;
     }
-    for (center, choice) in CENTERS
+    if can_send && (x - 414.).hypot(y - REPLY_Y) <= 16. {
+        return Hit::Submit;
+    }
+    for (index, choice) in [Hit::Sunset, Hit::BlueHour, Hit::Other]
         .into_iter()
-        .zip([Hit::Sunset, Hit::BlueHour, Hit::Other])
+        .enumerate()
     {
-        if ((x - center).abs() - 45.).max(0.).hypot(y - BUTTON_Y) <= 18. {
+        let dy = y - FIRST_ROW - index as f32 * ROW_STEP;
+        if (x - x.clamp(32., WIDTH - 32.)).hypot(dy - dy.clamp(-6., 6.)) <= 12. {
             return choice;
         }
     }
@@ -67,6 +85,10 @@ pub struct Showcase {
     glass: bool,
     hover: Hit,
     pressed: Hit,
+    selected: Hit,
+    reply: Reply,
+    changed: Instant,
+    modifiers: ModifiersState,
     clicked: Option<Instant>,
 }
 
@@ -96,37 +118,81 @@ impl Showcase {
             x.clamp(left, (right - size.width as i32).max(left)),
             y.clamp(top, (bottom - size.height as i32).max(top)),
         );
-        let window = Popup::window(events, at, size, false, false)?;
+        let window = Popup::window(events, at, size, true, false)?;
         window.set_title("CyberHand show");
         let mut frame = Frame {
             scale,
             info: contents.info,
+            hover: Hit::Sunset as u8 as f32,
             exhibit: [Hit::Sunset as u8 as f32, 0., 0., 0.],
             ..Frame::default()
         };
-        let mut canvas = parent.canvas.detail(
+        let canvas = parent.canvas.detail(
             window.clone(),
             &contents.mask,
             Some(&landscape()?),
             &mut frame,
         )?;
-        canvas.draw(&frame)?;
-        window.set_visible(true);
-        window.request_redraw();
-        Ok(Self {
+        let mut view = Self {
             window,
             canvas,
             frame,
             glass,
             hover: Hit::None,
             pressed: Hit::None,
+            selected: Hit::Sunset,
+            reply: Reply::new(&mut parent.line, scale),
+            changed: Instant::now(),
+            modifiers: ModifiersState::empty(),
             clicked: None,
-        })
+        };
+        view.window.set_ime_allowed(true);
+        view.layout(&mut parent.line);
+        view.canvas.draw(&view.frame)?;
+        view.window.set_visible(true);
+        Popup::focus(&view.window)?;
+        Ok(view)
     }
 
-    // The editor already has an animation clock. Do not wake the second
-    // surface while the image is still or while its pointer is disabled.
+    fn layout(&mut self, line: &mut Line) {
+        let ink = self.reply.layout(line, &mut self.frame);
+        self.canvas
+            .renderer
+            .update_ink(self.reply.origin, ink.width, ink.height, &ink.mask);
+        self.window.set_ime_cursor_area(
+            PhysicalPosition::new(self.frame.caret.round() as i32, self.reply.origin[1] as i32),
+            PhysicalSize::new(1, ink.height),
+        );
+        // Typing can create or remove the send target under a stationary
+        // pointer. A click must hit the icon that is visible now.
+        self.point([self.frame.exhibit[2], self.frame.exhibit[3]]);
+        self.changed = Instant::now();
+        self.window.request_redraw();
+    }
+
+    fn select(&mut self, hit: Hit) {
+        self.selected = hit;
+        self.frame.hover = hit as u8 as f32;
+        // Keep the last previewed palette visible while editing a custom
+        // answer. Keyboard navigation never erases that answer either.
+        if hit != Hit::Other {
+            self.frame.exhibit[0] = self.frame.hover;
+        }
+        self.changed = Instant::now();
+        self.window.request_redraw();
+    }
+
+    // The editor already has an animation clock. Redraw the second
+    // surface only for pointer effects or a change in caret visibility.
     pub fn animate(&mut self, now: Instant, seconds: f32) {
+        let caret = self.selected == Hit::Other
+            && self.window.has_focus()
+            && !self.reply.input.selected()
+            && now.saturating_duration_since(self.changed).as_millis() % 1060 < 560;
+        if self.frame.blink != f32::from(caret) {
+            self.frame.blink = f32::from(caret);
+            self.window.request_redraw();
+        }
         if self.frame.gesture[3] != 0. || self.clicked.is_some() {
             self.frame.seconds = seconds;
             if let Some(start) = self.clicked {
@@ -141,30 +207,29 @@ impl Showcase {
     }
 
     fn point(&mut self, point: [f32; 2]) {
-        let hover = hit(point);
+        let hover = hit(point, self.frame.action == crate::input::Action::Send);
+        self.frame.exhibit[2..].copy_from_slice(&point);
         if hover != self.hover {
             self.hover = hover;
             let glass = self.glass && hover == Hit::Photo;
             self.window.set_cursor_visible(!glass);
-            self.window
-                .set_cursor(if matches!(hover, Hit::None | Hit::Photo) {
-                    CursorIcon::Default
-                } else {
-                    CursorIcon::Pointer
-                });
+            self.window.set_cursor(match hover {
+                Hit::None | Hit::Photo => CursorIcon::Default,
+                Hit::Other => CursorIcon::Text,
+                _ => CursorIcon::Pointer,
+            });
             self.frame.gesture[3] = f32::from(glass);
             self.frame.exhibit[1] = hover as u8 as f32;
             self.window.request_redraw();
         }
         if self.frame.gesture[3] != 0. {
-            self.frame.exhibit[2..].copy_from_slice(&point);
             self.window.request_redraw();
         }
     }
 
     // Return only a completed choice. A press followed by a drag outside
     // the original target cannot dismiss the window or select an answer.
-    fn event(&mut self, event: WindowEvent) -> Result<Hit> {
+    fn event(&mut self, event: WindowEvent, line: &mut Line) -> Result<Hit> {
         match event {
             WindowEvent::RedrawRequested => self.canvas.draw(&self.frame)?,
             WindowEvent::CloseRequested => return Ok(Hit::Close),
@@ -173,8 +238,61 @@ impl Showcase {
                     position.x as f32 / self.frame.scale,
                     position.y as f32 / self.frame.scale,
                 ]);
+                if self.pressed == Hit::Other {
+                    self.reply.place(position.x as f32, true);
+                    self.layout(line);
+                }
             }
-            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => self.leave(),
+            WindowEvent::CursorLeft { .. } => self.leave(),
+            WindowEvent::Focused(false) => {
+                self.leave();
+                self.modifiers = ModifiersState::empty();
+                if !self.reply.input.pending.is_empty() {
+                    self.reply.input.pending.clear();
+                    self.layout(line);
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::Ime(event) => {
+                if self.reply.input.ime(event) {
+                    self.select(Hit::Other);
+                    self.layout(line);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } if key.state.is_pressed() && self.reply.input.pending.is_empty() => {
+                let typed = key
+                    .text
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control));
+                match key.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) if !key.repeat => return Ok(Hit::Close),
+                    Key::Named(NamedKey::Enter) if !key.repeat => {
+                        if self.selected != Hit::Other || self.reply.answer().is_some() {
+                            return Ok(self.selected);
+                        }
+                    }
+                    Key::Named(key @ (NamedKey::Tab | NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+                        let forward = key == NamedKey::ArrowDown
+                            || (key == NamedKey::Tab && !self.modifiers.shift_key());
+                        self.select(self.selected.step(forward));
+                    }
+                    // Do not let a repeated Enter or a control key turn
+                    // selection into a text edit. Ordinary typing jumps
+                    // straight into the last row.
+                    Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
+                    _ if (self.selected == Hit::Other || typed)
+                        && self.reply.input.edit_key(&key, self.modifiers) =>
+                    {
+                        self.select(Hit::Other);
+                        self.layout(line);
+                    }
+                    _ => {}
+                }
+            }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state,
@@ -182,7 +300,14 @@ impl Showcase {
             } => {
                 if state.is_pressed() {
                     self.pressed = self.hover;
-                    if self.glass && self.hover == Hit::Photo {
+                    if self.hover == Hit::Other {
+                        self.select(Hit::Other);
+                        self.reply.place(
+                            self.frame.exhibit[2] * self.frame.scale,
+                            self.modifiers.shift_key(),
+                        );
+                        self.layout(line);
+                    } else if self.glass && self.hover == Hit::Photo {
                         // A ripple stays at the press, even when the
                         // pointer immediately moves to another target.
                         self.clicked = Some(Instant::now());
@@ -191,12 +316,13 @@ impl Showcase {
                         self.window.request_redraw();
                     }
                 } else if std::mem::take(&mut self.pressed) == self.hover {
-                    if matches!(self.hover, Hit::Close | Hit::Other) {
-                        return Ok(self.hover);
-                    }
-                    if matches!(self.hover, Hit::Sunset | Hit::BlueHour) {
-                        self.frame.exhibit[0] = self.hover as u8 as f32;
-                        self.window.request_redraw();
+                    match self.hover {
+                        Hit::Close => return Ok(Hit::Close),
+                        Hit::Submit if self.reply.answer().is_some() => return Ok(Hit::Other),
+                        Hit::Sunset | Hit::BlueHour if self.reply.input.pending.is_empty() => {
+                            self.select(self.hover);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -205,7 +331,7 @@ impl Showcase {
         Ok(Hit::None)
     }
 
-    pub fn leave(&mut self) {
+    fn leave(&mut self) {
         self.pressed = Hit::None;
         self.point([0.; 2]);
     }
@@ -221,20 +347,25 @@ impl Drop for Showcase {
 
 impl Preview {
     pub fn show_event(&mut self, event: WindowEvent) -> Result<()> {
-        let answer = self.showcase.as_mut().unwrap().event(event)?;
-        if answer == Hit::Close || answer == Hit::Other {
-            self.showcase = None;
-            self.window.focus_window();
-            if answer == Hit::Other {
-                self.panel = Panel::notice(if self.line.chinese {
-                    "在下方输入你的想法"
-                } else {
-                    "Type your own suggestion below"
-                });
-                self.refresh = false;
-                self.window.request_redraw();
-            }
+        let card = self.showcase.as_mut().unwrap();
+        let answer = card.event(event, &mut self.line)?;
+        let zh = self.line.chinese;
+        let text = match answer {
+            Hit::Close => None,
+            Hit::Sunset => Some(if zh { "暖霞" } else { "Sunset" }),
+            Hit::BlueHour => Some(if zh { "蓝调" } else { "Blue hour" }),
+            Hit::Other => card.reply.answer(),
+            _ => return Ok(()),
+        };
+        if let Some(text) = text {
+            let title = if zh { "你的回答" } else { "Your answer" };
+            self.panel = crate::palette::Panel::notice(format!("{title}  ·  {text}"));
+            self.refresh = false;
         }
+        self.showcase = None;
+        self.focus();
+        self.ime_location();
+        self.window.request_redraw();
         Ok(())
     }
 }
@@ -245,11 +376,28 @@ mod tests {
     #[test]
     fn image_and_choices_have_separate_hit_regions() -> Result<()> {
         assert_eq!(landscape()?.dimensions(), (1200, 450));
-        assert!(hit([410., 46.]) == Hit::Close);
-        assert!(hit([20., 20.]) == Hit::None);
-        assert!(hit([228., 98.]) == Hit::Photo);
-        assert!(hit([159., BUTTON_Y]) == Hit::None);
-        assert!(hit([366., BUTTON_Y]) == Hit::Other);
+        assert_eq!(hit([410., 46.], false), Hit::Close);
+        assert_eq!(hit([20., 20.], false), Hit::None);
+        assert_eq!(hit([228., 98.], false), Hit::Photo);
+        for x in [32., 119., 210., 382., 420.] {
+            assert_eq!(hit([x, FIRST_ROW], false), Hit::Sunset);
+            assert_eq!(hit([x, FIRST_ROW + ROW_STEP * 0.5], false), Hit::None);
+            assert_eq!(hit([x, FIRST_ROW + ROW_STEP], false), Hit::BlueHour);
+            assert_eq!(hit([x, REPLY_Y], false), Hit::Other);
+        }
+        assert_eq!(hit([414., REPLY_Y], true), Hit::Submit);
+        assert_eq!(hit([397., REPLY_Y], true), Hit::Other);
         Ok(())
+    }
+
+    #[test]
+    fn navigation_cycles_in_both_directions() {
+        let mut row = Hit::Sunset;
+        for expected in [Hit::BlueHour, Hit::Other, Hit::Sunset] {
+            let previous = row;
+            row = row.step(true);
+            assert_eq!(row, expected);
+            assert_eq!(row.step(false), previous);
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! user's desktop. Only this test binary can export frames to PNG.
 use super::*;
 use crate::{
-    input::{Input, Segment, Voice},
+    input::{Input, Reply, Segment, Voice},
     placement::{HEIGHT, VOICE_WIDTH, WIDTH},
 };
 
@@ -390,9 +390,13 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     let mut frame = Frame {
         scale,
         info: labels.info,
+        hover: 1.,
         exhibit: [1., 5., 186., 92.],
         ..Frame::default()
     };
+    let mut reply = Reply::new(&mut line, scale);
+    let ink = reply.layout(&mut line, &mut frame);
+    renderer.update_ink(reply.origin, ink.width, ink.height, &ink.mask);
     let base = target.draw(&renderer, &frame)?.to_vec();
     frame.gesture = [186., 92., 0., 1.];
     let tip = target.draw(&renderer, &frame)?.to_vec();
@@ -423,8 +427,32 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     frame.gesture = [0.; 4];
     assert_eq!(target.draw(&renderer, &frame)?, base);
     frame.exhibit[0] = 2.;
-    let cool = target.draw(&renderer, &frame)?;
+    frame.hover = 2.;
+    let cool = target.draw(&renderer, &frame)?.to_vec();
     assert_ne!(cool[hotspot..hotspot + 4], base[hotspot..hotspot + 4]);
+    let row = |y: f32| at(330, (y * scale) as usize);
+    let first = row(show::FIRST_ROW);
+    let second = row(show::FIRST_ROW + show::ROW_STEP);
+    assert!(base[first + 2] > cool[first + 2]);
+    assert!(base[second + 2] < cool[second + 2]);
+
+    // An edit changes only the last strip of ink. The picture stays at
+    // its last palette while the active row and insertion point move.
+    frame.hover = 3.;
+    frame.blink = 1.;
+    reply.input.replace(if line.chinese {
+        "保留蓝调，加一点暖光"
+    } else {
+        "Blue hour with a warmer glow"
+    });
+    let ink = reply.layout(&mut line, &mut frame);
+    renderer.update_ink(reply.origin, ink.width, ink.height, &ink.mask);
+    let other = target.draw(&renderer, &frame)?.to_vec();
+    assert_eq!(other[..at(0, 400)], cool[..at(0, 400)]);
+    let caret = at(frame.caret as usize, (show::REPLY_Y * scale) as usize);
+    assert!(other[caret + 2] > 180);
+    let arrow = at(828, (show::REPLY_Y * scale) as usize);
+    assert!(other[arrow + 2] > 220 && cool[arrow + 2] < 180);
 
     let Some(dir) = std::env::var_os("CYBERHAND_HARNESS_PREVIEW") else {
         return Ok(());
@@ -438,7 +466,15 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
         encoder.write_header()?.write_image_data(pixels)?;
         Ok(())
     };
-    write("show-cool.png", cool)?;
+    write("show-cool.png", &cool)?;
+    write("show-answer.png", &other)?;
+    reply.input.place(0, false);
+    reply.input.place(usize::MAX, true);
+    reply.input.replace("");
+    let ink = reply.layout(&mut line, &mut frame);
+    renderer.update_ink(reply.origin, ink.width, ink.height, &ink.mask);
+    frame.blink = 0.;
+    frame.hover = 1.;
     frame.exhibit = [1., 5., 186., 92.];
     frame.gesture = [186., 92., 0.73, 1.];
     write("show.png", target.draw(&renderer, &frame)?)?;
