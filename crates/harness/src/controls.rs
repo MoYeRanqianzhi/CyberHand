@@ -18,6 +18,8 @@ use std::{collections::BTreeMap, path::Path};
 pub struct AppSettings {
     pub wake: Option<Wake>,
     pub glass_cursor: bool,
+    // An explicit main journal is independent of the CLI's caller and directory.
+    pub pinned_session: Option<String>,
     // A missing ID follows the default input at the start of each
     // recording interval. Never freeze today's default into the file.
     pub microphone: Option<String>,
@@ -29,6 +31,7 @@ impl Default for AppSettings {
         Self {
             wake: Some(Wake::default()),
             glass_cursor: true,
+            pinned_session: None,
             microphone: None,
             transcription: None,
         }
@@ -46,6 +49,12 @@ impl AppSettings {
     pub fn validate(&self) -> Result<()> {
         if let Some(wake) = &self.wake {
             wake.validate()?;
+        }
+        if let Some(id) = &self.pinned_session {
+            ensure!(
+                cyberhand_computer_use::session::valid(id),
+                "expected a canonical pinned_session UUID"
+            );
         }
         if let Some(id) = &self.microphone {
             // Endpoint IDs are opaque. Do not trim or look them up here:
@@ -90,7 +99,10 @@ pub enum Command {
     Effort(String, Option<String>),
     Reload,
     Stop,
-    Resume,
+    Continue,
+    New,
+    Sessions,
+    Pin(String),
     Quit,
     ConfirmExit,
     Cancel,
@@ -164,7 +176,7 @@ impl Controls {
     }
 
     #[cfg(test)]
-    fn load(&mut self, home: &Path) -> Result<()> {
+    pub(crate) fn load(&mut self, home: &Path) -> Result<()> {
         self.load_with(home, |_| Ok(()))
     }
 
@@ -288,10 +300,14 @@ impl Controls {
         // Leave space between fields even in native tray hosts, which
         // render the whole status as one unstyled line.
         format!(
-            "{}    {}    {}",
+            "{}    {}    {}{}",
             self.task(task),
             self.current(),
-            self.level()
+            self.level(),
+            self.app
+                .pinned_session
+                .as_deref()
+                .map_or_else(String::new, |id| format!("    {}", &id[..8]))
         )
     }
 
@@ -380,8 +396,23 @@ impl Controls {
         ];
         match task {
             Task::Running => items.push(("stop", self.tr("停止任务", "Stop task"), Stop)),
-            Task::Stopped => items.push(("resume", self.tr("继续任务", "Resume task"), Resume)),
+            Task::Stopped => items.push((
+                "continue",
+                self.tr("继续当前任务", "Continue task"),
+                Continue,
+            )),
             Task::Idle => {}
+        }
+        if task != Task::Running {
+            items.extend([
+                ("new", self.tr("新建并固定会话", "New conversation"), New),
+                (
+                    "resume",
+                    self.tr("恢复并固定会话", "Resume conversation"),
+                    Sessions,
+                ),
+                ("pin", self.tr("固定会话", "Pin conversation"), Sessions),
+            ]);
         }
         if self.available {
             items.push(("hide", self.tr("收起输入框", "Hide input"), Hide));
@@ -423,14 +454,29 @@ impl Controls {
                 ..Item::default()
             },
         ];
+        if task != Task::Running {
+            items.push(Item {
+                label: self.tr("会话", "Conversations").into(),
+                children: vec![
+                    Item::new(self.tr("新建并固定", "New conversation"), New),
+                    Item::new(self.tr("恢复并固定", "Resume and pin"), Sessions),
+                    Item::new(self.tr("查看当前状态", "Show status"), Status),
+                ],
+                ..Item::default()
+            });
+        }
         if visible {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
         for item in self.commands(task) {
             if let Some(
-                command @ (Status | Settings | Microphones | Reload | Help | Stop | Resume | Quit),
+                command
+                @ (Status | Settings | Microphones | Reload | Help | Stop | Continue | Quit),
             ) = item.command
             {
+                if command == Status && task != Task::Running {
+                    continue;
+                }
                 let label = if command == Settings {
                     self.tr("设置", "Settings").to_owned()
                 } else {

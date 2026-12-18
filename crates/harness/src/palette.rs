@@ -93,6 +93,18 @@ impl Panel {
         let (name, arg) = query
             .split_once(char::is_whitespace)
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        // Do not enumerate journals on every key stroke. The bare command
+        // opens the picker. A typed UUID must be complete, never a prefix.
+        if task != Task::Running && matches!(name, "resume" | "pin") && !arg.is_empty() {
+            let rows = if cyberhand_computer_use::session::valid(arg) {
+                vec![Item::new(format!("/{query}"), Command::Pin(arg.into()))]
+            } else {
+                vec![]
+            };
+            let mut panel = Self::choices(c.tr("输入完整会话 ID", "Enter a full session ID"), rows);
+            panel.source = Some(query.into());
+            return panel;
+        }
         let mut panel = match name {
             "model" => Self::models(c),
             "effort" => Self::efforts(c),
@@ -377,6 +389,35 @@ mod tests {
         assert_eq!(p("stop").accept(), Some(Command::Stop));
         assert_eq!(p("unknown").accept(), None);
         assert_eq!(p("effort high").accept(), None);
+    }
+
+    #[test]
+    fn session_commands_never_guess_ids_or_continue_a_stopped_task() {
+        let c = Controls::default();
+        let id = "606fe343-d040-4b2c-92d6-7d7601ae5cb1";
+        for name in ["resume", "pin"] {
+            let query = |s: &str| Panel::query(&c, Task::Stopped, s).accept();
+            assert_eq!(query(name), Some(Command::Sessions));
+            assert_eq!(
+                query(&format!("{name} {id}")),
+                Some(Command::Pin(id.into()))
+            );
+            assert_eq!(query(&format!("{name} ../bad")), None);
+            assert_eq!(query(&format!("{name} {}", &id[..8])), None);
+            assert_eq!(
+                Panel::query(&c, Task::Running, &format!("{name} {id}")).accept(),
+                None
+            );
+        }
+        assert_eq!(
+            Panel::query(&c, Task::Stopped, "continue").accept(),
+            Some(Command::Continue)
+        );
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "new").accept(),
+            Some(Command::New)
+        );
+        assert_eq!(Panel::query(&c, Task::Running, "new").accept(), None);
     }
 
     #[test]

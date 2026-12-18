@@ -1034,6 +1034,7 @@ impl App {
             self.controls.wake_failed = false;
         }
         match setting {
+            Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::Wake(wake) => self.controls.app.wake = wake,
             Setting::Microphone(device) => {
@@ -1165,7 +1166,61 @@ impl App {
             Status => self.panel(events, Panel::notice(c.status(task)))?,
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
-            Stop | Resume => {
+            New | Sessions | Pin(_) | Reload if task == Task::Running => {
+                self.panel(
+                    events,
+                    Panel::notice(c.tr(
+                        "请先停止当前任务再切换会话或重载配置",
+                        "Stop the current task before switching or reloading",
+                    )),
+                )?;
+            }
+            Sessions => {
+                let panel = cyberhand_config::home()
+                    .and_then(|home| c.sessions(&home))
+                    .unwrap_or_else(|_| {
+                        Panel::notice(c.tr("无法读取会话", "Cannot read conversations"))
+                    });
+                self.panel(events, panel)?;
+            }
+            New | Pin(_) => {
+                let target = match cmd {
+                    Pin(id) => Some(id),
+                    _ => None,
+                };
+                let previous = c.app.pinned_session.clone();
+                let result =
+                    cyberhand_config::home().and_then(|home| self.controls.pin(&home, target));
+                let c = &self.controls;
+                let message = if let Err(error) = result {
+                    eprintln!("Cannot pin conversation: {error:#}");
+                    c.tr(
+                        "会话不可用或配置已改变，请检查后 /reload",
+                        "Check the session ID and /reload settings",
+                    )
+                    .to_owned()
+                } else {
+                    if previous != c.app.pinned_session {
+                        let input = self
+                            .preview
+                            .as_mut()
+                            .map_or(&mut self.parked, |v| &mut v.input);
+                        input.task = Task::Idle;
+                        input.cancel_voice();
+                        if let Some(v) = &mut self.preview {
+                            v.update();
+                        }
+                    }
+                    format!(
+                        "{}  {}",
+                        c.tr("已固定", "Pinned"),
+                        c.app.pinned_session.as_deref().unwrap()
+                    )
+                };
+                self.panel(events, Panel::notice(message))?;
+                self.sync_tray();
+            }
+            Stop | Continue => {
                 let input = self
                     .preview
                     .as_mut()
@@ -1175,7 +1230,7 @@ impl App {
                         input.cancel_voice();
                         input.task = Task::Stopped;
                     }
-                    (Resume, Task::Stopped) => input.task = Task::Running,
+                    (Continue, Task::Stopped) => input.task = Task::Running,
                     _ => return Ok(()),
                 }
                 if let Some(v) = &mut self.preview {
@@ -1184,6 +1239,7 @@ impl App {
                 self.sync_tray();
             }
             Model(_) | Effort(_, _) | Reload => {
+                let previous = c.app.pinned_session.clone();
                 let destination = matches!(cmd, Model(_) | Reload);
                 let result = match cmd {
                     Model(id) => self.controls.model(&id),
@@ -1191,6 +1247,12 @@ impl App {
                     _ => self.reload(),
                 };
                 let c = &self.controls;
+                if previous != c.app.pinned_session {
+                    self.preview
+                        .as_mut()
+                        .map_or(&mut self.parked, |v| &mut v.input)
+                        .task = Task::Idle;
+                }
                 if destination
                     && result.is_ok()
                     && let Some(v) = &mut self.preview
@@ -1213,7 +1275,7 @@ impl App {
                     )
                     .to_owned()
                 } else {
-                    c.status(task)
+                    c.status(self.input().task)
                 };
                 // A selection made in the notification area while hidden
                 // must not steal focus from another application.

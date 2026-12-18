@@ -344,7 +344,9 @@ pub fn lock(path: &Path, message: &str) -> Result<File> {
     Ok(f)
 }
 
-pub(crate) fn valid(id: &str) -> bool {
+/// Only a canonical UUID can name a journal. Reject path fragments and aliases
+/// before constructing file names, including for read-only conversation lists.
+pub fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
 }
 
@@ -577,7 +579,69 @@ pub fn directory() -> Result<String> {
     Ok(dir)
 }
 
+/// Lightweight information for a session picker. Reading this does not
+/// acquire the writer lock, repair a tail or materialize the history.
+pub struct Summary {
+    pub id: String,
+    pub first_request: Option<String>,
+}
+
 impl Session {
+    /// Check a particular journal in the selected store. Do not follow file
+    /// links or use a session ID from a different journal's header.
+    pub fn summary(home: &Path, id: &str) -> Result<Summary> {
+        ensure!(valid(id), "invalid CyberHand session ID");
+        let path = home.join("sessions").join(format!("{id}.jsonl"));
+        let file = open_file(&path, OpenOptions::new().read(true))?;
+        // The header and first request are enough for a picker. A long
+        // message may lose its preview but never makes the list unbounded.
+        let mut reader = BufReader::with_capacity(1024, file.take(64 * 1024));
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let meta: Metadata = serde_json::from_str(&line)?;
+        ensure!(
+            meta.session == id && meta.version <= 2,
+            "invalid session header"
+        );
+        line.clear();
+        let first_request = reader
+            .read_line(&mut line)
+            .ok()
+            .and_then(|_| serde_json::from_str::<Entry>(&line).ok())
+            .filter(|entry| entry.role == "user")
+            .map(|entry| entry.text.chars().take(140).collect());
+        Ok(Summary {
+            id: meta.session,
+            first_request,
+        })
+    }
+
+    /// List the newest journals within one store. An unreadable or partially
+    /// created entry must not keep unrelated conversations out of the picker.
+    pub fn recent(home: &Path, limit: usize) -> Result<Vec<Summary>> {
+        let root = home.join("sessions");
+        if limit == 0 || !root.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let logs = match paged_logs(&root)? {
+            Some(logs) => logs,
+            None => listed_logs(&root)?,
+        };
+        let mut entries = std::collections::BinaryHeap::from(logs);
+        let mut sessions = Vec::new();
+        while sessions.len() < limit {
+            let Some((_, _, name)) = entries.pop() else {
+                break;
+            };
+            if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".jsonl"))
+                && let Ok(summary) = Self::summary(home, id)
+            {
+                sessions.push(summary);
+            }
+        }
+        Ok(sessions)
+    }
+
     /// Open an append-only task journal without acquiring a desktop. Separate
     /// host directories keep independent kinds of conversation out of one
     /// another's resume index. An explicit UUID always means an existing log.
@@ -1030,6 +1094,29 @@ mod tests {
             caller(|k| Some(k.into())),
             "CODEX_THREAD_ID:CODEX_THREAD_ID"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn picker_reads_only_matching_journals_without_taking_the_writer_lock() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        assert!(Session::recent(home, 5)?.is_empty());
+        let mut a = Session::open(home, None, false, "".into(), "".into())?;
+        a.record("user", "first question")?;
+        a.record("user", "private follow-up")?;
+        let other = Session::open(&home.join("children"), None, false, "".into(), "".into())?;
+        assert!(Session::summary(home, &other.id).is_err());
+        assert!(Session::summary(home, "../children").is_err());
+        let wrong = Uuid::new_v4();
+        fs::copy(a.log_path(), home.join(format!("sessions/{wrong}.jsonl")))?;
+        let rows = Session::recent(home, 5)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, a.id);
+        assert_eq!(rows[0].first_request.as_deref(), Some("first question"));
+        let b = Session::open(home, None, false, "".into(), "".into())?;
+        assert_eq!(Session::recent(home, 1)?.len(), 1);
+        assert!(Session::summary(home, &b.id)?.first_request.is_none());
         Ok(())
     }
 

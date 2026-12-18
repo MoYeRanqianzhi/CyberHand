@@ -1,5 +1,5 @@
-//! Edit only the option explicitly chosen in the settings panel. Model
-//! selections, session overrides and credentials never get serialized here.
+//! Persist one desktop setting at a time. Model selections, temporary
+//! overrides and credentials never get serialized here.
 use crate::{
     audio::Inputs,
     controls::{AppSettings, Command, Controls, Item, clean},
@@ -16,9 +16,60 @@ pub enum Setting {
     Glass(bool),
     Wake(Option<Wake>),
     Microphone(Option<String>),
+    Session {
+        previous: Option<String>,
+        id: String,
+    },
 }
 
 impl Controls {
+    // The pinned UUID, not the last modified log or launch directory,
+    // determines the next conversation. A failed save leaves the old
+    // destination active. Explicit new conversations are the only empty
+    // journals created by opening a picker or waking the application.
+    pub fn pin(&mut self, home: &Path, target: Option<String>) -> Result<()> {
+        use cyberhand_computer_use::session::Session;
+        let store = home.join("agent");
+        let id = match target {
+            Some(id) => Session::summary(&store, &id)?.id,
+            None => Session::open(&store, None, false, String::new(), String::new())?.id,
+        };
+        Setting::Session {
+            previous: self.app.pinned_session.clone(),
+            id: id.clone(),
+        }
+        .save(home)?;
+        self.app.pinned_session = Some(id);
+        Ok(())
+    }
+
+    pub fn sessions(&self, home: &Path) -> Result<Panel> {
+        use cyberhand_computer_use::session::Session;
+        let recent = Session::recent(&home.join("agent"), 64)?;
+        let rows = recent
+            .into_iter()
+            .map(|s| {
+                let checked = Some(&s.id) == self.app.pinned_session.as_ref();
+                let label = s
+                    .first_request
+                    .map(|text| clean(&text))
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| self.tr("新会话", "New conversation").into());
+                Item::choice(label, s.id[..8].to_owned(), Command::Pin(s.id), checked)
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return Ok(Panel::notice(self.tr("还没有会话", "No conversations yet")));
+        }
+        Ok(Panel::choices(
+            self.tr(
+                "最近会话     Enter 恢复并固定",
+                "Recent conversations     Enter to pin",
+            ),
+            rows,
+        ))
+    }
+
     pub fn settings(&self) -> Panel {
         let tr = |zh, en| self.tr(zh, en);
         let toggle = if self.app.glass_cursor {
@@ -201,6 +252,15 @@ impl Setting {
         };
         let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
         let (name, value) = match self {
+            Self::Session { previous, id } => {
+                // An external edit while the application was running wins.
+                // Never silently point a draft at a different conversation.
+                ensure!(
+                    &parse(&updated)?.1.pinned_session == previous,
+                    "pinned session changed, reload settings"
+                );
+                ("pinned_session", serde_json::to_string(id)?)
+            }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
             Self::Microphone(id) => ("microphone", serde_json::to_string(id)?),
             Self::Wake(None) => ("wake", "null".into()),
@@ -346,6 +406,59 @@ fn update_field(source: &mut String, name: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_survive_restart_without_stealing_the_cli_resume_index() -> Result<()> {
+        use cyberhand_computer_use::session::Session;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let agent = home.join("agent");
+        let mut cli = Session::open(&agent, None, false, "external".into(), "project".into())?;
+        cli.record("user", "CLI request")?;
+        let cli_id = cli.id.clone();
+        drop(cli);
+        let path = home.join("app.jsonc");
+        fs::write(&path, "{ // keep this\n \"glass_cursor\": false, }")?;
+        let mut c = Controls::default();
+        c.pin(home, None)?;
+        let first = c.app.pinned_session.clone().unwrap();
+        let mut log = Session::open(
+            &agent,
+            Some(first.clone()),
+            false,
+            String::new(),
+            String::new(),
+        )?;
+        log.record("user", "Harness request")?;
+        drop(log);
+        let mut restarted = Controls::default();
+        restarted.load(home)?;
+        assert_eq!(
+            restarted.app.pinned_session.as_deref(),
+            Some(first.as_str())
+        );
+        assert!(!restarted.app.glass_cursor);
+        assert_eq!(
+            restarted.sessions(home)?.accept(),
+            Some(Command::Pin(first.clone()))
+        );
+        assert_eq!(
+            Session::open(&agent, None, true, String::new(), "project".into())?.id,
+            cli_id
+        );
+        for bad in ["../child", "a1629aa1-8734-4d5c-9fa6-03139bdf7e4e"] {
+            assert!(restarted.pin(home, Some(bad.into())).is_err());
+            assert_eq!(restarted.app.pinned_session.as_ref(), Some(&first));
+        }
+        restarted.pin(home, None)?;
+        assert_ne!(restarted.app.pinned_session.as_ref(), Some(&first));
+        assert!(c.pin(home, Some(cli_id)).is_err());
+        restarted.pin(home, Some(first.clone()))?;
+        assert!(fs::read_to_string(&path)?.contains("// keep this"));
+        c.load(home)?;
+        assert_eq!(c.app.pinned_session, Some(first));
+        Ok(())
+    }
 
     #[test]
     fn shortcut_capture_shares_the_file_syntax() {
