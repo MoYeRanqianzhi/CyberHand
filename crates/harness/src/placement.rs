@@ -3,6 +3,7 @@
 use crate::input::Kind;
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
+    event_loop::ActiveEventLoop,
     monitor::MonitorHandle,
 };
 
@@ -122,33 +123,55 @@ pub struct Placement {
     pub scale: f32,
 }
 
-impl Placement {
-    pub fn on(monitor: &MonitorHandle, dpi: f64) -> Self {
-        let origin = monitor.position();
-        let size = monitor.size();
-        let bounds = [
+/// Resolve physical desktop points from the pointer or a tray host.
+pub fn monitor_at(events: &ActiveEventLoop, point: Option<[i32; 2]>) -> Option<MonitorHandle> {
+    events
+        .available_monitors()
+        .find(|m| {
+            let origin = m.position();
+            let size = m.size();
+            point.is_some_and(|[x, y]| {
+                (0..size.width as i32).contains(&x.saturating_sub(origin.x))
+                    && (0..size.height as i32).contains(&y.saturating_sub(origin.y))
+            })
+        })
+        .or_else(|| events.primary_monitor())
+}
+
+pub fn usable(monitor: &MonitorHandle) -> [i32; 4] {
+    let origin = monitor.position();
+    let size = monitor.size();
+    intersection(
+        [
             origin.x,
             origin.y,
             origin.x + size.width as i32,
             origin.y + size.height as i32,
-        ];
-        Self::within(bounds, work_area(monitor), dpi as f32)
+        ],
+        work_area(monitor),
+    )
+}
+
+fn intersection(bounds: [i32; 4], work: Option<[i32; 4]>) -> [i32; 4] {
+    // X11 can report one desktop-wide work area for all monitors.
+    work.map(|w| {
+        [
+            w[0].max(bounds[0]),
+            w[1].max(bounds[1]),
+            w[2].min(bounds[2]),
+            w[3].min(bounds[3]),
+        ]
+    })
+    .filter(|w| w[0] < w[2] && w[1] < w[3])
+    .unwrap_or(bounds)
+}
+
+impl Placement {
+    pub fn on(monitor: &MonitorHandle, dpi: f64) -> Self {
+        Self::within(usable(monitor), dpi as f32)
     }
 
-    fn within(bounds: [i32; 4], work: Option<[i32; 4]>, dpi: f32) -> Self {
-        // X11 commonly reports one root-wide rectangle for all monitors.
-        // Intersect it with this monitor and ignore stale disjoint geometry.
-        let [left, top, right, bottom] = work
-            .map(|w| {
-                [
-                    w[0].max(bounds[0]),
-                    w[1].max(bounds[1]),
-                    w[2].min(bounds[2]),
-                    w[3].min(bounds[3]),
-                ]
-            })
-            .filter(|w| w[0] < w[2] && w[1] < w[3])
-            .unwrap_or(bounds);
+    fn within([left, top, right, bottom]: [i32; 4], dpi: f32) -> Self {
         let scale = dpi
             .min((right - left) as f32 / 360.)
             .min((bottom - top) as f32 / HEIGHT);
@@ -209,21 +232,28 @@ pub fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
     ])
 }
 
+// Xlib and XCB expose the same X11 window ID on the display selected
+// by winit. Use that ID on a short-lived connection for window metadata.
+#[cfg(target_os = "linux")]
+pub fn x11_id(window: &winit::window::Window) -> anyhow::Result<u32> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    Ok(match window.window_handle()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => anyhow::bail!("expected an X11 window"),
+    })
+}
+
 /// Set the initial EWMH state before mapping. Some taskbars list even
 /// utility windows unless they explicitly opt out. Preserve any existing
 /// state atoms, including the window manager's stacking preference.
 #[cfg(target_os = "linux")]
 pub fn skip_taskbar(window: &winit::window::Window) -> anyhow::Result<()> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use x11rb::{
         protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
         wrapper::ConnectionExt as _,
     };
-    let id = match window.window_handle()?.as_raw() {
-        RawWindowHandle::Xlib(handle) => handle.window as u32,
-        RawWindowHandle::Xcb(handle) => handle.window.get(),
-        _ => anyhow::bail!("expected an X11 window"),
-    };
+    let id = x11_id(window)?;
     let (conn, _) = x11rb::connect(None)?;
     let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
     let skip = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")?;
@@ -244,15 +274,21 @@ mod tests {
 
     #[test]
     fn visible_edge_excludes_the_shadow_and_taskbar_on_each_screen() {
-        let primary = Placement::within([0, 0, 2560, 1600], Some([0, 0, 2560, 1528]), 1.5);
+        let primary = Placement::within(
+            intersection([0, 0, 2560, 1600], Some([0, 0, 2560, 1528])),
+            1.5,
+        );
         assert_eq!(primary.size, PhysicalSize::new(936, 192));
         assert_eq!(primary.position, PhysicalPosition::new(812, 1282));
         assert_eq!(primary.position.y + 138 + 108, 1528);
-        let left = Placement::within([-2560, 160, 0, 1600], Some([-2560, 0, 2560, 1540]), 1.25);
+        let left = Placement::within(
+            intersection([-2560, 160, 0, 1600], Some([-2560, 0, 2560, 1540])),
+            1.25,
+        );
         assert_eq!(left.size, PhysicalSize::new(780, 160));
         assert_eq!(left.position, PhysicalPosition::new(-1670, 1335));
         assert_eq!(left.position.y + 115 + 90, 1540);
-        let short = Placement::within([0, 0, 512, 180], None, 1.);
+        let short = Placement::within(intersection([0, 0, 512, 180], None), 1.);
         assert_eq!(short.position, PhysicalPosition::new(0, 16));
     }
 

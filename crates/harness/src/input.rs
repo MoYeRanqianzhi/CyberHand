@@ -234,7 +234,7 @@ impl Input {
     // Keep the previous selection available through ordinary editor undo.
     pub fn set_command(&mut self, text: &str) {
         if self.command().is_some() || self.empty() {
-            self.edit_range(0..self.text.len(), text, None);
+            self.replace_text(0..self.text.len(), text);
         }
     }
 
@@ -305,7 +305,12 @@ impl Input {
 
     pub fn replace(&mut self, s: &str) {
         self.pending.clear();
-        let range = self.range();
+        self.replace_text(self.range(), s);
+    }
+
+    // Command completions include names from the local model catalog.
+    // They obey the same size and character limits as typed input.
+    fn replace_text(&mut self, range: Range<usize>, s: &str) {
         // A full length text draft can still accept all its attachments.
         // No input method can inject a marker with an untracked path.
         let retained_files = self.files.len() - self.file_range(&range).len();
@@ -640,12 +645,12 @@ impl Line {
     pub fn command_list(
         &mut self,
         scale: f32,
+        width: f32,
         title: &str,
         rows: &[crate::controls::Item],
         selected: Option<usize>,
     ) -> crate::tooltip::Contents {
         use crate::palette::{ROW, TOP};
-        let width = (self.width as f32 / scale + 30.).min(470.);
         let mut lines = Vec::new();
         let mut add = |text: &str, x: f32, y: f32, size: f32, max: f32, align: Align| {
             let mut b = Buffer::new(&mut self.fonts, Metrics::new(size * scale, ROW * scale));
@@ -668,7 +673,9 @@ impl Line {
         add(title, 24., 10., 12.5, width - 48., Align::Left);
         for (i, item) in rows.iter().enumerate() {
             let y = TOP + i as f32 * ROW;
-            let right = if item.hint.is_empty() {
+            let right = if item.hint == "›" {
+                22.
+            } else if item.hint.is_empty() {
                 0.
             } else {
                 width * 0.34

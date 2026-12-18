@@ -126,7 +126,9 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             frame.live = false;
             let pixels = target.draw(&renderer, &frame)?;
             assert_eq!(pixels[3], 0);
-            assert!(pixels[4 * (w * h / 2 + w / 2) as usize + 3] > 200);
+            // Outside text and buttons a little under a quarter of the
+            // original desktop should show through the defocused field.
+            assert!((192..=202).contains(&pixels[pixel(900, 120) + 3]));
             // Measure the rendered silhouette at 2x, excluding the low
             // alpha shadow. This catches a shifted origin or mismatched
             // uniform layout even if the placement arithmetic is correct.
@@ -144,7 +146,10 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             // The light side of a split desktop should remain clear even
             // when the prompt begins on the dark side.
             if i == "split" {
-                assert!(pixels[4 * (w * h / 2 + w * 3 / 4) as usize] > 190);
+                let p = pixel(w * 3 / 4, h / 2);
+                // The texture stores premultiplied colors. Compare the
+                // reflected red channel independently of transmission.
+                assert!(u32::from(pixels[p]) * 255 > 190 * u32::from(pixels[p + 3]));
             }
             // Only the emblem settles when paused. Restrict the sample
             // to its interior so the animated outer rim cannot mask a

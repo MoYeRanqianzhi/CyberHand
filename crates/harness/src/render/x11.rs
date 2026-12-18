@@ -1,13 +1,9 @@
 //! Present premultiplied BGRA pixels to the same 32-bit window that owns
 //! focus and input. X11 releases the graphics context with this connection.
 use super::{Frame, Renderer, offscreen::Offscreen};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use wgpu::TextureFormat;
-use winit::{
-    dpi::PhysicalSize,
-    raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::Window,
-};
+use winit::{dpi::PhysicalSize, window::Window};
 use x11rb::{
     connection::{Connection, RequestConnection},
     protocol::xproto::{ConnectionExt, CreateGCAux, ImageFormat, ImageOrder},
@@ -26,11 +22,7 @@ pub(super) struct ArgbWindow {
 impl ArgbWindow {
     pub fn new(window: &Window, renderer: &Renderer) -> Result<Self> {
         let size = window.inner_size();
-        let window = match window.window_handle()?.as_raw() {
-            RawWindowHandle::Xlib(handle) => handle.window as u32,
-            RawWindowHandle::Xcb(handle) => handle.window.get(),
-            _ => bail!("expected an X11 window"),
-        };
+        let window = crate::placement::x11_id(window)?;
         let (conn, _) = x11rb::connect(None)?;
         ensure!(
             conn.get_geometry(window)?.reply()?.depth == 32
