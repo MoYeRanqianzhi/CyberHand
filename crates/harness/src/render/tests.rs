@@ -2,7 +2,7 @@
 //! user's desktop. Only this test binary can export frames to PNG.
 use super::*;
 use crate::{
-    input::Input,
+    input::{Input, Voice},
     placement::{HEIGHT, WIDTH},
 };
 
@@ -62,6 +62,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             ..Frame::default()
         };
         let mut input = Input::default();
+        input.set_voice(Voice::Native);
         line.layout(&input, &mut frame);
         let format = TextureFormat::Rgba8Unorm;
         let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
@@ -79,9 +80,25 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             ("stopped", Action::Start, 5.),
             ("attached", Action::Send, 0.7),
             ("long", Action::Send, 0.7),
+            ("native", Action::Send, 1.2),
+            ("dictation", Action::Transcribe, 1.2),
+            ("unavailable", Action::Disabled, 1.2),
         ] {
             match action {
+                Action::Disabled => input = Input::default(),
+                Action::Transcribe => {
+                    input = Input::default();
+                    input.set_voice(Voice::Dictation);
+                    input.replace("明天见");
+                    assert!(input.toggle_voice());
+                }
                 Action::Voice => {}
+                Action::Send if state == "native" => {
+                    input = Input::default();
+                    input.set_voice(Voice::Native);
+                    assert!(input.toggle_voice());
+                    input.attach("photo.jpg".into());
+                }
                 Action::Send if state == "attached" => {
                     input = Input::default();
                     input.replace("按照");
@@ -106,6 +123,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             }
             line.layout(&input, &mut frame);
             assert_eq!(frame.action, action);
+            frame.blink = if input.native() { 0. } else { 1. };
             renderer.update_text(&line);
             frame.seconds = seconds;
             frame.live = true;
@@ -113,9 +131,22 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             // Measure the lens by coverage. Its color and highlights
             // change with time and should never define the hit geometry.
             let alpha = |x, y| layer[pixel(x, y) + 3];
-            let mut face = (1074..1162).filter(|&x| alpha(x, 120) > 115);
-            assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
-            assert!(alpha(900, 120) < 13);
+            if action == Action::Disabled {
+                assert!(alpha(1118, 120) < 115);
+                assert!((1008..1068).all(|x| alpha(x, 120) < 13));
+            } else {
+                let mut face = (1074..1162).filter(|&x| alpha(x, 120) > 115);
+                assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
+            }
+            let speaking = matches!(state, "native" | "dictation");
+            if speaking {
+                // The meter and the keyboard/cancel switch are outside
+                // the text mask. Both must survive live composition.
+                assert!((858..983).filter(|&x| alpha(x, 120) > 190).count() > 30);
+                assert!((1008..1068).any(|x| alpha(x, 120) > 190));
+            }
+            let clear = if speaking { 816 } else { 900 };
+            assert!(alpha(clear, 120) < 13);
             if state == "attached" || state == "long" {
                 // Both ends of the inline icon and the upper half
                 // of the first card must survive the live mask strip.
@@ -128,7 +159,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             assert_eq!(pixels[3], 0);
             // Outside text and buttons a little under a quarter of the
             // original desktop should show through the defocused field.
-            assert!((192..=202).contains(&pixels[pixel(900, 120) + 3]));
+            assert!((192..=202).contains(&pixels[pixel(clear, 120) + 3]));
             // Measure the rendered silhouette at 2x, excluding the low
             // alpha shadow. This catches a shifted origin or mismatched
             // uniform layout even if the placement arithmetic is correct.
@@ -146,7 +177,9 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             // The light side of a split desktop should remain clear even
             // when the prompt begins on the dark side.
             if i == "split" {
-                let p = pixel(w * 3 / 4, h / 2);
+                // The meter crosses the old three-quarter mark. Sample
+                // the same clear glass used for the alpha check above.
+                let p = pixel(clear, h / 2);
                 // The texture stores premultiplied colors. Compare the
                 // reflected red channel independently of transmission.
                 assert!(u32::from(pixels[p]) * 255 > 190 * u32::from(pixels[p + 3]));

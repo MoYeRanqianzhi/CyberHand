@@ -17,6 +17,7 @@ pub const WIDTH: f32 = GLASS_WIDTH + 2. * SHADOW;
 pub const HEIGHT: f32 = GLASS_HEIGHT + 2. * SHADOW;
 pub const LIFT: f32 = 4.;
 pub const CONTROL_INSET: f32 = SHADOW + 33.;
+pub const SPEECH_OFFSET: f32 = 40.;
 pub const BUTTON_RADIUS: f32 = 17.;
 pub const TEXT_INSET: f32 = CONTROL_INSET + 27.;
 pub const FONT_SIZE: f32 = 16.;
@@ -82,6 +83,7 @@ impl Card {
 pub enum Target {
     Handle,
     Button,
+    Speech,
     Card(u64),
     Remove(u64),
     Text,
@@ -93,9 +95,11 @@ pub fn hit(
     scale: f32,
     cards: &[Card],
     hovered: Option<u64>,
+    speech: bool,
 ) -> Target {
     let x = mouse[0] / scale;
     let y = (mouse[1] - center_y(size.height, scale)) / scale;
+    let button = size.width as f32 / scale - CONTROL_INSET;
     for c in cards {
         if (Some(c.id) == hovered || c.selected) && (x - c.x - 15.).hypot(y - c.y + 18.) <= 7. {
             return Target::Remove(c.id);
@@ -110,7 +114,9 @@ pub fn hit(
     }
     if (x - CONTROL_INSET).hypot(y) <= 27. {
         Target::Handle
-    } else if (x - (size.width as f32 / scale - CONTROL_INSET)).hypot(y) <= 22. {
+    } else if speech && (x - button + SPEECH_OFFSET).hypot(y) <= 18. {
+        Target::Speech
+    } else if (x - button).hypot(y) <= 22. {
         Target::Button
     } else {
         Target::Text
@@ -296,18 +302,25 @@ mod tests {
     fn smaller_artwork_retains_full_hit_areas() {
         for scale in [1., 1.25, 1.5, 2.] {
             let size = PhysicalSize::new((624. * scale) as u32, (128. * scale) as u32);
-            let target = |x: f32, y: f32| hit([x * scale, y * scale], size, scale, &[], None);
+            let target =
+                |x: f32, y: f32| hit([x * scale, y * scale], size, scale, &[], None, false);
             assert_eq!(target(65., 33.), Target::Handle);
             assert_eq!(target(93., 60.), Target::Text);
             assert_eq!(target(537., 60.), Target::Button);
             assert_eq!(target(559., 82.), Target::Button);
             assert_eq!(target(536., 60.), Target::Text);
+            assert_eq!(
+                hit([519. * scale, 60. * scale], size, scale, &[], None, true),
+                Target::Speech
+            );
+            assert_eq!(target(519., 60.), Target::Text);
             assert_eq!(target(179., 60.), Target::Text);
             let cards = [
                 Card::new(0, 0, 7, Kind::Photo, false),
                 Card::new(1, 1, 8, Kind::Video, false),
             ];
-            let on_stack = |x: f32, y: f32, h| hit([x * scale, y * scale], size, scale, &cards, h);
+            let on_stack =
+                |x: f32, y: f32, h| hit([x * scale, y * scale], size, scale, &cards, h, false);
             assert_eq!(on_stack(114., 92., None), Target::Card(7));
             assert_eq!(on_stack(150., 108., None), Target::Card(8));
             assert_eq!(on_stack(129., 74.5, Some(7)), Target::Remove(7));

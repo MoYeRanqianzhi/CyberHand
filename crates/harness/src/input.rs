@@ -2,7 +2,8 @@
 //! committed text until the system sends a commit event.
 use crate::{
     placement::{
-        CARD_SIDE, CARD_STEP, Card, Chip, FONT_SIZE, LINE_HEIGHT, MAX_CARDS, TEXT_INSET, TEXT_RISE,
+        CARD_SIDE, CARD_STEP, Card, Chip, FONT_SIZE, LINE_HEIGHT, MAX_CARDS, SPEECH_OFFSET,
+        TEXT_INSET, TEXT_RISE,
     },
     render::Frame,
 };
@@ -20,8 +21,8 @@ const OBJECT: &str = "\u{1a}";
 pub const MAX_FILES: usize = 64;
 const MAX_TEXT: usize = 16384;
 
-// The shader shares these tags for the small inline icon and the larger
-// card. Extensions choose artwork only, never a decoder or a model type.
+// The preview uses extensions for artwork and the audio attachment hint.
+// Actual model input still requires validation of the media and format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Kind {
@@ -88,6 +89,41 @@ pub enum Action {
     Steer = 2,
     Stop = 3,
     Start = 4,
+    Disabled = 5,
+    Transcribe = 6,
+}
+
+/// Only a spoken request can use dictation. Audio files stay attachments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Voice {
+    #[default]
+    Unavailable,
+    Native,
+    Dictation,
+}
+
+/// The secondary button is present when the task already owns the main
+/// action. During speech it switches back to typing or cancels dictation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VoiceIcon {
+    #[default]
+    None = 0,
+    Wave = 1,
+    Keyboard = 2,
+    Cancel = 3,
+}
+
+impl VoiceIcon {
+    pub fn reserved(self, available: f32) -> f32 {
+        // On a narrow display keep the editing area and both buttons.
+        // The decorative meter is the first thing to give up space.
+        match self {
+            Self::None => 0.,
+            Self::Keyboard | Self::Cancel if available >= 260. => SPEECH_OFFSET + 76.,
+            _ => SPEECH_OFFSET,
+        }
+    }
 }
 
 // Snapshots share file identities. Undo never holds decoded pictures or
@@ -102,6 +138,9 @@ struct Snapshot {
 #[derive(Default)]
 pub struct Input {
     pub task: Task,
+    voice: Voice,
+    speaking: bool,
+    voice_selection: Option<u64>,
     text: String,
     cursor: usize,
     anchor: usize,
@@ -127,7 +166,14 @@ impl Input {
         let Some(file) = Attachment::new(self.next_id, path) else {
             return false;
         };
-        let range = self.file_range(&self.range());
+        // The native voice strip shows files independently of the parked
+        // text selection. A drop there must never replace hidden text.
+        let insert = if self.native() {
+            self.text.len()..self.text.len()
+        } else {
+            self.range()
+        };
+        let range = self.file_range(&insert);
         if self
             .files
             .iter()
@@ -141,13 +187,22 @@ impl Input {
             return false;
         }
         self.next_id += 1;
-        self.edit_range(self.range(), OBJECT, Some(Rc::new(file)));
+        let parked = self.native().then_some((self.cursor, self.anchor));
+        self.edit_range(insert, OBJECT, Some(Rc::new(file)));
+        if let Some(selection) = parked {
+            (self.cursor, self.anchor) = selection;
+            self.voice_selection = None;
+        }
         true
     }
 
     // A card identifies the same one-byte object as a Shift+Arrow selection.
     // Never retarget a delayed button release to a newly dropped neighbour.
     pub fn select_file(&mut self, id: u64) {
+        if self.native() {
+            self.voice_selection = Some(id);
+            return;
+        }
         if !self.pending.is_empty() {
             return;
         }
@@ -175,10 +230,27 @@ impl Input {
             return;
         };
         let after = |pos: usize| pos - usize::from(pos > offset);
+        if self.voice_selection == Some(id) {
+            self.voice_selection = None;
+        }
         let (cursor, anchor) = (after(self.cursor), after(self.anchor));
         self.edit_range(offset..offset + 1, "", None);
         self.cursor = cursor;
         self.anchor = anchor;
+    }
+
+    /// The voice strip has no text caret. Delete only a visible attachment,
+    /// independent of any selection in the parked editor.
+    pub fn delete_voice_file(&mut self) {
+        if std::mem::take(&mut self.overflow) {
+            return;
+        }
+        if let Some(id) = self
+            .voice_selection
+            .or_else(|| self.files.last().map(|f| f.id))
+        {
+            self.remove_file(id);
+        }
     }
 
     pub fn undo(&mut self) {
@@ -219,7 +291,8 @@ impl Input {
     /// Only a leading slash in committed, attachment-free text addresses
     /// the local controls. A double slash leaves an ordinary draft alone.
     pub fn command(&self) -> Option<&str> {
-        if !self.pending.is_empty()
+        if self.speaking
+            || !self.pending.is_empty()
             || !self.files.is_empty()
             || self.hovering_files
             || self.overflow
@@ -238,9 +311,65 @@ impl Input {
         }
     }
 
+    /// Changing the destination invalidates any in-progress utterance.
+    /// Preserve all text and attachments, including unsent edits.
+    pub fn set_voice(&mut self, voice: Voice) {
+        self.voice = voice;
+        self.cancel_voice();
+    }
+
+    pub fn native(&self) -> bool {
+        self.speaking && self.voice == Voice::Native
+    }
+
+    pub fn cancel_voice(&mut self) -> bool {
+        self.voice_selection = None;
+        std::mem::take(&mut self.speaking)
+    }
+
+    pub fn toggle_voice(&mut self) -> bool {
+        if self.speaking {
+            return self.cancel_voice();
+        }
+        if self.voice == Voice::Unavailable
+            || self.command().is_some()
+            || !self.pending.is_empty()
+            || self.hovering_files
+            || self.overflow
+        {
+            return false;
+        }
+        self.speaking = true;
+        true
+    }
+
+    pub fn voice_icon(&self) -> VoiceIcon {
+        if self.native() {
+            VoiceIcon::Keyboard
+        } else if self.speaking {
+            VoiceIcon::Cancel
+        } else if self.voice == Voice::Unavailable
+            || self.action() == Action::Voice
+            || self.command().is_some()
+            || self.overflow
+        {
+            VoiceIcon::None
+        } else {
+            VoiceIcon::Wave
+        }
+    }
+
+    pub fn unsupported_audio(&self) -> bool {
+        self.voice != Voice::Native && self.files.iter().any(|f| f.kind == Kind::Audio)
+    }
+
     pub fn action(&self) -> Action {
-        let draft = self.has_draft() || !self.pending.is_empty();
+        if self.speaking && self.voice == Voice::Dictation {
+            return Action::Transcribe;
+        }
+        let draft = self.native() || self.has_draft() || !self.pending.is_empty();
         match (self.task, draft) {
+            (Task::Idle, false) if self.voice == Voice::Unavailable => Action::Disabled,
             (Task::Idle, false) => Action::Voice,
             (Task::Idle, true) => Action::Send,
             (Task::Running, false) => Action::Stop,
@@ -256,17 +385,46 @@ impl Input {
         if self.hovering_files
             || self.overflow
             || !self.pending.is_empty()
-            || (enter && !self.has_draft())
+            || (enter && !self.speaking && !self.has_draft())
         {
             return None;
         }
         let task = match action {
-            Action::Voice => return Some(action),
-            Action::Send | Action::Steer | Action::Start => Task::Running,
+            Action::Disabled => return None,
+            Action::Voice => return self.toggle_voice().then_some(action),
+            Action::Transcribe => {
+                // Return to the existing editor. Insertion is an ordinary
+                // undoable text edit and does not advance the task.
+                self.cancel_voice();
+                return Some(action);
+            }
+            Action::Send | Action::Steer | Action::Start => {
+                if self.unsupported_audio() {
+                    return None;
+                }
+                Task::Running
+            }
             Action::Stop => Task::Stopped,
+        };
+        // A spoken turn consumes the shared attachments but leaves any
+        // unspoken text ready for a later turn. Do not resurrect sent
+        // attachments through the undo stack.
+        let (text, cursor, anchor) = if self.native() {
+            let remaining = |pos| pos - self.text[..pos].matches(OBJECT).count();
+            (
+                self.text.replace(OBJECT, ""),
+                remaining(self.cursor),
+                remaining(self.anchor),
+            )
+        } else {
+            (String::new(), 0, 0)
         };
         *self = Self {
             task,
+            voice: self.voice,
+            cursor,
+            anchor,
+            text,
             next_id: self.next_id,
             ..Self::default()
         };
@@ -279,6 +437,14 @@ impl Input {
                 "松开以添加附件"
             } else {
                 "Drop to attach"
+            };
+        }
+        if self.speaking {
+            return match (self.native(), chinese) {
+                (true, true) => "语音预览",
+                (true, false) => "Voice preview",
+                (false, true) => "转写预览",
+                (false, false) => "Dictation preview",
             };
         }
         match (self.task, chinese) {
@@ -754,10 +920,19 @@ impl Line {
     pub fn layout(&mut self, input: &Input, frame: &mut Frame) {
         let scale = frame.scale;
         self.mask.fill(0);
-        let mut line = input.text.clone();
-        let mut index = input.cursor;
+        let native = input.native() && !input.overflow;
+        let mut line = if native {
+            format!(
+                "{}  {}",
+                input.hint(self.chinese),
+                OBJECT.repeat(input.files.len())
+            )
+        } else {
+            input.text.clone()
+        };
+        let mut index = if native { line.len() } else { input.cursor };
         let mut files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
-        let preedit = !input.pending.is_empty() && !input.overflow;
+        let preedit = !native && !input.pending.is_empty() && !input.overflow;
         if input.overflow {
             line = if self.chinese {
                 "最多 64 个附件，点击此处关闭提示"
@@ -767,7 +942,7 @@ impl Line {
             .into();
             files.clear();
             index = 0;
-        } else if input.empty() {
+        } else if !native && input.empty() {
             line.push_str(input.hint(self.chinese));
         } else if preedit {
             files.drain(input.file_range(&input.range()));
@@ -789,18 +964,22 @@ impl Line {
         };
         let cursor = pos(index);
         let margin = (4. * scale).round() as i32;
-        let max = (self.width as i32 - margin).max(margin);
+        frame.voice = input.voice_icon();
+        let reserved = frame.voice.reserved(self.width as f32 / scale);
+        let visible_width = (self.width as i32 - (reserved * scale).round() as i32).max(1);
+        frame.text_width = visible_width as f32;
+        let max = (visible_width - margin).max(margin);
         // Pull the start back into view after deleting from a scrolled draft.
         self.scroll = self
             .scroll
             .clamp(cursor - max, cursor - margin)
             .clamp(-margin, (width - max).max(-margin));
-        frame.filled = !input.empty();
+        frame.filled = native || !input.empty();
         frame.action = input.action();
         let origin = -self.scroll;
-        let visible = |x: i32| (x + origin).max(0) as f32;
+        let visible = |x: i32| (x + origin).clamp(0, visible_width) as f32;
         frame.caret = visible(cursor);
-        frame.anchor = if input.selected() && !input.overflow {
+        frame.anchor = if !native && input.selected() && !input.overflow {
             visible(pos(input.anchor))
         } else {
             frame.caret
@@ -818,9 +997,9 @@ impl Line {
         let rise = (frame.rise * scale).round() as i32;
         self.paint(
             None,
-            origin + if input.empty() { margin } else { 0 },
+            origin + if !frame.filled { margin } else { 0 },
             rise,
-            0..self.width as i32,
+            0..visible_width,
         );
         frame.chips.clear();
         // Derive the icon, name, and glass rect from the actual glyph,
@@ -833,7 +1012,7 @@ impl Line {
             let i = glyph.metadata - 1;
             let width = self.labels[i].width;
             let left = glyph.x + origin as f32 + 0.5 * (glyph.w - width);
-            if left + width <= 0. || left >= self.width as f32 {
+            if left + width <= 0. || left >= visible_width as f32 {
                 continue;
             }
             let file = files[i];
@@ -850,18 +1029,18 @@ impl Line {
             ));
         }
         for (i, start, end) in names {
-            self.paint(Some(i), start, rise, start..end);
+            self.paint(Some(i), start, rise, start..end.min(visible_width));
         }
         // Small screens show a moving slice of the file sequence. The
         // card nearest the caret remains reachable by keyboard at either
         // end of a long draft, independently of text scrolling.
-        let count = (((self.width as f32 / scale - CARD_SIDE - 4.) / CARD_STEP).floor() as usize
-            + 1)
-        .min(MAX_CARDS);
+        let count =
+            (((visible_width as f32 / scale - CARD_SIDE - 4.) / CARD_STEP).floor() as usize + 1)
+                .min(MAX_CARDS);
         let offsets: Vec<_> = line.match_indices(OBJECT).map(|(i, _)| i).collect();
         let focus = files
             .iter()
-            .position(|f| Some(f.id) == frame.hovered)
+            .position(|f| Some(f.id) == frame.hovered.or(input.voice_selection))
             .unwrap_or_else(|| {
                 let before = offsets.partition_point(|&i| i < index);
                 if input.selected()
@@ -880,7 +1059,11 @@ impl Line {
             .min(files.len().saturating_sub(count));
         let old = std::mem::take(&mut frame.cards);
         for (i, file) in files.iter().enumerate().skip(self.first_card).take(count) {
-            let selected = input.selected() && input.range().contains(&offsets[i]);
+            let selected = if native {
+                input.voice_selection == Some(file.id)
+            } else {
+                input.selected() && input.range().contains(&offsets[i])
+            };
             let mut card = Card::new(i, i - self.first_card, file.id, file.kind, selected);
             if let Some(previous) = old.iter().find(|c| c.id == file.id) {
                 card.lift = previous.lift;
@@ -913,7 +1096,11 @@ mod tests {
     #[test]
     fn the_same_button_steers_stops_and_restarts_one_task() {
         let mut input = Input::default();
+        assert_eq!(input.activate(false), None);
+        assert!(!input.toggle_voice());
+        input.set_voice(Voice::Native);
         assert_eq!(input.activate(false), Some(Action::Voice));
+        assert!(input.cancel_voice());
         input.replace("画一幅画");
         assert_eq!(input.activate(true), Some(Action::Send));
         assert_eq!(input.action(), Action::Stop);
@@ -934,6 +1121,138 @@ mod tests {
         input.replace("从上一笔继续");
         assert_eq!(input.activate(true), Some(Action::Start));
         assert_eq!(input.action(), Action::Stop);
+    }
+
+    #[test]
+    fn dictation_is_one_edit_and_never_advances_the_task() {
+        for task in [Task::Idle, Task::Running, Task::Stopped] {
+            let mut input = Input {
+                task,
+                ..Input::default()
+            };
+            input.set_voice(Voice::Dictation);
+            input.replace("把它放这里");
+            input.attach("湖畔.jpg".into());
+            input.place("把".len(), false);
+            input.step(true, true);
+            assert_eq!(input.voice_icon(), VoiceIcon::Wave);
+            assert!(input.toggle_voice());
+            assert_eq!(input.voice_icon(), VoiceIcon::Cancel);
+            assert!(!input.native());
+            assert_eq!(input.activate(false), Some(Action::Transcribe));
+            input.replace("这张图");
+            assert_eq!(input.text, "把这张图放这里\u{1a}");
+            assert_eq!(input.cursor, "把这张图".len());
+            assert_eq!(input.files.len(), 1);
+            assert_eq!(input.task, task);
+            input.undo();
+            assert_eq!(&input.text[input.range()], "它");
+            assert!(input.toggle_voice());
+            assert!(input.cancel_voice());
+            assert_eq!(input.text, "把它放这里\u{1a}");
+            input.replace("照片");
+            assert_eq!(input.text, "把照片放这里\u{1a}");
+            let expected = match task {
+                Task::Idle => Action::Send,
+                Task::Running => Action::Steer,
+                Task::Stopped => Action::Start,
+            };
+            assert_eq!(input.activate(true), Some(expected));
+            assert!(input.empty());
+        }
+    }
+
+    #[test]
+    fn spoken_turns_share_files_but_leave_parked_text_at_its_caret() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.attach("song.mp3".into());
+        input.replace("我的草稿");
+        input.step(false, true);
+        assert!(input.toggle_voice());
+        assert!(input.native());
+        assert_eq!(input.voice_icon(), VoiceIcon::Keyboard);
+        assert!(input.attach("notes.txt".into()));
+        assert!(input.attach("image.jpg".into()));
+        input.select_file(input.files[1].id);
+        input.delete_voice_file();
+        assert_eq!(input.files.len(), 2);
+        assert_eq!(input.files[0].kind, Kind::Audio);
+        assert_eq!(input.files[1].kind, Kind::Photo);
+        assert!(input.toggle_voice());
+        assert_eq!(&input.text[input.range()], "稿");
+        assert!(input.toggle_voice());
+        assert_eq!(input.activate(true), Some(Action::Send));
+        input.undo();
+        assert!(input.files.is_empty());
+        assert_eq!(input.text, "我的草稿");
+        assert_eq!(&input.text[input.range()], "稿");
+        assert_eq!(input.activate(true), Some(Action::Steer));
+        assert_eq!(input.action(), Action::Stop);
+        assert!(input.toggle_voice());
+        assert_eq!(input.activate(false), Some(Action::Steer));
+        assert_eq!(input.activate(false), Some(Action::Stop));
+        assert!(input.toggle_voice());
+        assert_eq!(input.activate(true), Some(Action::Start));
+        assert_eq!(input.task, Task::Running);
+    }
+
+    #[test]
+    fn model_changes_cancel_speech_and_never_turn_files_into_dictation() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.pending = "pinyin".into();
+        assert!(!input.toggle_voice());
+        input.replace("听一下");
+        assert!(input.toggle_voice());
+        assert!(input.attach("sample.WAV".into()));
+        input.set_voice(Voice::Dictation);
+        assert!(!input.native());
+        assert_eq!(input.voice_icon(), VoiceIcon::Wave);
+        assert!(input.unsupported_audio());
+        for task in [Task::Idle, Task::Running, Task::Stopped] {
+            input.task = task;
+            assert_eq!(input.activate(true), None);
+            assert_eq!(input.activate(false), None);
+            assert_eq!(input.task, task);
+        }
+        assert!(input.toggle_voice());
+        input.set_voice(Voice::Unavailable);
+        assert_eq!(input.voice_icon(), VoiceIcon::None);
+        assert_eq!(input.activate(true), None);
+        assert_eq!(input.text, "听一下\u{1a}");
+        assert_eq!(input.files.len(), 1);
+        input.set_voice(Voice::Native);
+        assert_eq!(input.activate(true), Some(Action::Start));
+    }
+
+    #[test]
+    fn speech_controls_leave_the_caret_and_files_inside_the_editor() {
+        let mut line = Line::new(360, 1.);
+        let mut input = Input::default();
+        input.replace(&"草稿".repeat(100));
+        input.attach("photo.png".into());
+        for (width, scale) in [(360, 1.), (780, 1.25), (936, 1.5)] {
+            line.resize(width, scale);
+            let mut frame = Frame {
+                scale,
+                ..Default::default()
+            };
+            for voice in [Voice::Native, Voice::Dictation] {
+                input.set_voice(voice);
+                assert!(input.toggle_voice());
+                line.layout(&input, &mut frame);
+                assert_eq!(frame.chips.len(), 1);
+                assert!(frame.caret <= frame.text_width);
+                assert!(frame.text_width / scale >= 135.);
+                for row in line.mask.chunks_exact(line.width as usize) {
+                    assert!(row[frame.text_width as usize..].iter().all(|&a| a == 0));
+                }
+                assert!(input.cancel_voice());
+                line.layout(&input, &mut frame);
+                assert_eq!(line.hit(frame.caret), input.cursor);
+            }
+        }
     }
 
     #[test]
@@ -972,6 +1291,7 @@ mod tests {
         assert_eq!(input.activate(true), Some(Action::Send));
         input.undo();
         assert!(input.empty());
+        input.set_voice(Voice::Native);
         input.attach("one.mp3".into());
         assert!(!input.empty());
         assert_eq!(input.action(), Action::Steer);

@@ -1,10 +1,46 @@
 //! The tray and slash picker expose the same typed actions. Keep only
 //! public catalog metadata here. Changing a selection neither opens auth
 //! files nor rewrites a shared (possibly commented) configuration file.
-use crate::input::Task;
+use crate::input::{Task, Voice};
 use anyhow::{Result, ensure};
 use cyberhand_config::{Config, Modality};
+use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
+
+// Only the desktop application reads this file. The preview needs to
+// know whether a service was configured, never the credential or audio.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppSettings {
+    transcription: Option<Transcription>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transcription {
+    url: String,
+    api_key_env: String,
+}
+
+impl AppSettings {
+    fn transcription_enabled(home: &Path) -> Result<bool> {
+        let app: Self = cyberhand_config::read_jsonc(home, "app")?;
+        let Some(service) = app.transcription else {
+            return Ok(false);
+        };
+        let url = service.url.parse::<http::Uri>()?;
+        ensure!(
+            matches!(url.scheme_str(), Some("https" | "http"))
+                && url
+                    .authority()
+                    .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+                && !service.api_key_env.trim().is_empty()
+                && !service.api_key_env.contains(['=', '\0']),
+            "expected a transcription endpoint and key environment variable"
+        );
+        Ok(true)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -59,6 +95,7 @@ pub struct Menu {
 }
 
 struct Profile {
+    audio: bool,
     name: String,
     levels: Vec<String>,
     default: Option<String>,
@@ -67,6 +104,7 @@ struct Profile {
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
+    transcription: bool,
     selected: String,
     level: Option<String>,
     pub chinese: bool,
@@ -89,6 +127,7 @@ impl Controls {
 
     fn load(&mut self, home: &Path) -> Result<()> {
         let config = Config::read(home)?;
+        let transcription = AppSettings::transcription_enabled(home)?;
         let profiles = config
             .models
             .into_iter()
@@ -99,6 +138,7 @@ impl Controls {
                 (
                     id,
                     Profile {
+                        audio: m.supports_input(Modality::Audio),
                         name: m.name,
                         levels: m.efforts,
                         default: m.default_effort,
@@ -117,10 +157,23 @@ impl Controls {
                 next.effort(&id, Some(level))?;
             }
         }
+        self.transcription = transcription;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
         Ok(())
+    }
+
+    // The recording is a spoken instruction only when the main model can
+    // consume it directly. A transcription never grants attachment support.
+    pub fn voice(&self) -> Voice {
+        if self.profiles.get(&self.selected).is_some_and(|m| m.audio) {
+            Voice::Native
+        } else if self.transcription {
+            Voice::Dictation
+        } else {
+            Voice::Unavailable
+        }
     }
 
     pub fn model(&mut self, id: &str) -> Result<()> {
@@ -326,6 +379,57 @@ fn clean(value: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn speech_tracks_the_selected_protocol_and_the_optional_desktop_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(
+            home.join("models.json"),
+            r#"{"providers":{"local":{"models":[
+            {"id":"plain"},{"id":"voice","input":["text","audio"]},
+            {"id":"other","api":"anthropic","input":["text","audio"]},
+            {"id":"output","output":["text","audio"]}
+        ]}}}"#,
+        )
+        .unwrap();
+        let mut c = Controls::default();
+        c.load(home).unwrap();
+        assert_eq!(c.voice(), Voice::Unavailable);
+        for id in ["plain", "other", "output"] {
+            c.model(&format!("local/{id}")).unwrap();
+            assert_eq!(c.voice(), Voice::Unavailable);
+        }
+        c.model("local/voice").unwrap();
+        assert_eq!(c.voice(), Voice::Native);
+        let app = home.join("app.jsonc");
+        fs::write(
+            &app,
+            r#"{/* optional */ "transcription":{
+                "url":"https://speech.test/listen","api_key_env":"DEEPSEEK_API_KEY"
+            },}"#,
+        )
+        .unwrap();
+        c.load(home).unwrap();
+        c.model("local/plain").unwrap();
+        assert_eq!(c.voice(), Voice::Dictation);
+        c.model("local/other").unwrap();
+        assert_eq!(c.voice(), Voice::Dictation);
+        c.model("local/voice").unwrap();
+        assert_eq!(c.voice(), Voice::Native);
+        fs::write(
+            &app,
+            r#"{"transcription":{"url":"file:///data","api_key_env":"KEY"}}"#,
+        )
+        .unwrap();
+        assert!(c.load(home).is_err());
+        assert_eq!(c.voice(), Voice::Native);
+        fs::write(&app, "{}").unwrap();
+        c.load(home).unwrap();
+        assert_eq!(c.voice(), Voice::Unavailable);
+        fs::write(home.join("app.json"), "{}").unwrap();
+        assert!(c.load(home).is_err());
+    }
 
     #[test]
     fn main_catalog_is_independent_of_exec_and_credentials() {

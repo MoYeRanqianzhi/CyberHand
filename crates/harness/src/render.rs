@@ -2,10 +2,10 @@
 //! updated only when the line changes, independently of the animated glass.
 use crate::{
     glass::Backdrop,
-    input::{Action, Line, MAX_FILES},
+    input::{Action, Line, MAX_FILES, VoiceIcon},
     placement::{
         BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, MAX_CARDS,
-        SHADOW, center_y, text_origin,
+        SHADOW, SPEECH_OFFSET, center_y, text_origin,
     },
     thumbnail::SIDE,
 };
@@ -288,7 +288,8 @@ pub struct Frame {
     pub blink: f32,
     pub hover: f32,
     pub filled: bool,
-    pub voice: f32,
+    pub voice: VoiceIcon,
+    pub text_width: f32,
     pub rise: f32,
     pub chips: Vec<Chip>,
     pub cards: Vec<Card>,
@@ -311,6 +312,9 @@ pub struct Renderer {
     backdrop: Texture,
     photos: Texture,
 }
+
+// Eight aligned rows precede the per-attachment array in the shader.
+const FRAME_FLOATS: usize = 32;
 
 impl Renderer {
     async fn new(
@@ -356,7 +360,7 @@ impl Renderer {
         });
         let uniforms = device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),
-            size: size_of::<[f32; 28 + 8 * (MAX_FILES + MAX_CARDS)]>() as u64,
+            size: size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
@@ -632,7 +636,7 @@ impl Renderer {
         }
         self.queue.write_buffer(
             &self.uniforms,
-            size_of::<[f32; 28]>() as u64,
+            size_of::<[f32; FRAME_FLOATS]>() as u64,
             bytemuck::cast_slice(&items[..count]),
         );
         count as u32
@@ -644,7 +648,7 @@ impl Renderer {
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
-        let data: [f32; 28] = [
+        let data: [f32; FRAME_FLOATS] = [
             target.width() as f32,
             height as f32,
             f.scale,
@@ -654,7 +658,7 @@ impl Renderer {
             f.blink,
             f.hover,
             u8::from(f.filled) as f32,
-            f.voice,
+            f.voice as u32 as f32,
             f.composition[0],
             f.composition[1],
             f.action as u32 as f32,
@@ -673,6 +677,10 @@ impl Renderer {
             CARD_SIDE,
             f.info[0],
             f.info[1],
+            f.text_width,
+            SPEECH_OFFSET,
+            0.,
+            0.,
         ];
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
