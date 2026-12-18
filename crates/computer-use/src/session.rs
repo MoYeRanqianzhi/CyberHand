@@ -352,8 +352,8 @@ pub(crate) fn valid(id: &str) -> bool {
 // directly, retaining their full resolution on each filesystem.
 #[cfg(windows)]
 type LogTime = u64;
-#[cfg(not(windows))]
-type LogTime = SystemTime;
+#[cfg(target_os = "linux")]
+type LogTime = (i64, u32);
 type LogFile = (LogTime, usize, OsString);
 const LOG_SUFFIX: &[u8; 6] = b".jsonl";
 
@@ -374,8 +374,12 @@ fn listed_logs(root: &Path) -> Result<Vec<LogFile>> {
         }
         #[cfg(windows)]
         let modified = std::os::windows::fs::MetadataExt::last_write_time(&file.metadata()?);
-        #[cfg(not(windows))]
-        let modified = file.metadata()?.modified()?;
+        #[cfg(target_os = "linux")]
+        let modified = {
+            use std::os::unix::fs::MetadataExt;
+            let status = file.metadata()?;
+            (status.mtime(), status.mtime_nsec() as u32)
+        };
         logs.push((modified, logs.len(), name));
     }
     Ok(logs)
@@ -481,14 +485,57 @@ fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
     }
 }
 
+// Directory entries borrow this page until the next read. Skip locks
+// and cursor markers before copying names or fetching timestamps. Ask
+// for metadata relative to the same directory, without following links.
+#[cfg(target_os = "linux")]
+fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, open, statat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = open(
+        root,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
+    let mut page = Box::<[u8]>::new_uninit_slice(16 * 1024);
+    let mut entries = RawDir::new(&dir, &mut page);
+    let mut logs = Vec::new();
+    while let Some(entry) = entries.next() {
+        // A filesystem can return a name too long for a fixed buffer.
+        // Restart with the standard iterator instead of using a prefix.
+        let entry = match entry {
+            Err(rustix::io::Errno::INVAL) => return Ok(None),
+            other => other?,
+        };
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes.len() <= LOG_SUFFIX.len()
+            || !bytes.ends_with(LOG_SUFFIX)
+            || !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
+        {
+            continue;
+        }
+        // Not every filesystem reports a type during enumeration. Also
+        // reject an entry replaced by a non-file before the metadata read.
+        let status = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(status.st_mode) == FileType::RegularFile {
+            let modified = (status.st_mtime, status.st_mtime_nsec as u32);
+            logs.push((
+                modified,
+                logs.len(),
+                std::ffi::OsStr::from_bytes(bytes).to_owned(),
+            ));
+        }
+    }
+    Ok(Some(logs))
+}
+
 fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
-    #[cfg(windows)]
     let logs = match paged_logs(root)? {
         Some(logs) => logs,
         None => listed_logs(root)?,
     };
-    #[cfg(not(windows))]
-    let logs = listed_logs(root)?;
     // Other CLI processes can update any log between calls. Build a heap
     // from current timestamps in linear time, then open only the headers
     // needed to find the newest match. A tied time keeps directory order.
@@ -1012,7 +1059,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
     fn resume_across_directory_pages_preserves_order_and_time_ties() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1021,8 +1067,8 @@ mod tests {
         fs::create_dir_all(&root)?;
         assert_eq!(paged_logs(&root)?, Some(Vec::new()));
 
-        // Logs alone fill multiple pages. Interspersed lock files, mixed
-        // case and unrelated UTF-16 names must not affect tie-breaking.
+        // Fill multiple pages. Interspersed lock files, mixed case
+        // and unrelated names must not affect tie-breaking.
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         for _ in 0..240 {
             let mut task = Session::open(&home, None, false, "a".into(), "dir".into())?;
@@ -1041,9 +1087,31 @@ mod tests {
 
         // A non-ASCII stem is still a candidate. The header reader must
         // skip its malformed content without losing the earlier logs.
-        fs::write(root.join("未完成.jsonl"), b"invalid\nentry\n")?;
+        private_file(&root.join("未完成.jsonl"), true)?.write_all(b"invalid\nentry\n")?;
         assert_eq!(paged_logs(&root)?, Some(listed_logs(&root)?));
         assert_eq!(format!("{}.jsonl", latest(&root, "", "dir")?), last);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_uses_raw_names_and_never_follows_directory_links() -> Result<()> {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        // Linux filenames need not be UTF-8. A FIFO and a link beside a
+        // regular log must both be excluded, even with the same suffix.
+        let root = tempfile::tempdir()?;
+        let name = std::ffi::OsStr::from_bytes(b"task-\xff.jsonl");
+        let log = root.path().join(name);
+        let file = private_file(&log, true)?;
+        file.set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_nanos(123))?;
+        symlink(&log, root.path().join("linked.jsonl"))?;
+        mkfifoat(CWD, root.path().join("pipe.jsonl"), Mode::RUSR | Mode::WUSR)?;
+        let expected = listed_logs(root.path())?;
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].2, name);
+        assert_eq!(paged_logs(root.path())?, Some(expected));
         Ok(())
     }
 
