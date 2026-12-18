@@ -7,6 +7,7 @@ use std::{
     borrow::Cow,
     cell::Cell,
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -347,21 +348,147 @@ pub(crate) fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
 }
 
-fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
+// The rank breaks ties in directory order. Compare native timestamps
+// directly, retaining their full resolution on each filesystem.
+#[cfg(windows)]
+type LogTime = u64;
+#[cfg(not(windows))]
+type LogTime = SystemTime;
+type LogFile = (LogTime, usize, OsString);
+const LOG_SUFFIX: &[u8; 6] = b".jsonl";
+
+fn listed_logs(root: &Path) -> Result<Vec<LogFile>> {
     // Most entries can be locks or cursor markers. Check the ASCII
     // suffix on the bare name, excluding ".jsonl" like Path::extension.
     // Build full paths only for the logs whose headers we actually read.
-    const SUFFIX: &[u8] = b".jsonl";
     let mut logs = Vec::new();
-    for (order, file) in fs::read_dir(root)?.enumerate() {
+    for file in fs::read_dir(root)? {
         let file = file?;
         let name = file.file_name();
         let bytes = name.as_encoded_bytes();
-        if bytes.len() <= SUFFIX.len() || !bytes.ends_with(SUFFIX) || !file.file_type()?.is_file() {
+        if bytes.len() <= LOG_SUFFIX.len()
+            || !bytes.ends_with(LOG_SUFFIX)
+            || !file.file_type()?.is_file()
+        {
             continue;
         }
-        logs.push((file.metadata()?.modified()?, order, name));
+        #[cfg(windows)]
+        let modified = std::os::windows::fs::MetadataExt::last_write_time(&file.metadata()?);
+        #[cfg(not(windows))]
+        let modified = file.metadata()?.modified()?;
+        logs.push((modified, logs.len(), name));
     }
+    Ok(logs)
+}
+
+// Read the names and timestamps in batches. Reject unrelated UTF-16
+// names in the directory buffer before allocating an OsString for them.
+// Keep the ordinary directory iterator for providers without this info
+// class and for reparse points, whose type depends on the reparse tag.
+#[cfg(windows)]
+fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+            ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+        },
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FileFullDirectoryInfo,
+            GetFileInformationByHandleEx,
+        },
+    };
+
+    // Each result starts on an eight-byte boundary. Place the buffer
+    // outside the host's stack and release it before reading any headers.
+    const WORDS: usize = 8192;
+    #[repr(C, align(8))]
+    struct Page([u16; WORDS]);
+    let mut page = Box::new(Page([0; WORDS]));
+    let dir = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)?;
+    let suffix = LOG_SUFFIX.map(u16::from);
+    let mut logs = Vec::new();
+    loop {
+        // SAFETY: the open directory owns the enumeration position. The
+        // output is aligned and writable for the entire synchronous call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FileFullDirectoryInfo,
+                page.0.as_mut_ptr().cast(),
+                size_of::<Page>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_NO_MORE_FILES) => Ok(Some(logs)),
+                Some(
+                    ERROR_INVALID_FUNCTION
+                    | ERROR_INVALID_LEVEL
+                    | ERROR_INVALID_PARAMETER
+                    | ERROR_NOT_SUPPORTED,
+                ) => Ok(None),
+                _ => Err(err.into()),
+            };
+        }
+
+        let mut entries = &page.0[..];
+        loop {
+            // SAFETY: the page and each checked stride are aligned. The
+            // fixed header contains only integers. Its final WCHAR is the
+            // start of a length-delimited name, with no required NUL.
+            ensure!(
+                size_of_val(entries) >= size_of::<FILE_FULL_DIR_INFO>(),
+                "short directory entry"
+            );
+            let row = unsafe { &*entries.as_ptr().cast::<FILE_FULL_DIR_INFO>() };
+            let next = row.NextEntryOffset as usize;
+            let length = row.FileNameLength as usize;
+            const NAME: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName) / 2;
+            let end = NAME + length / 2;
+            ensure!(
+                next.is_multiple_of(8)
+                    && next <= size_of_val(entries)
+                    && length.is_multiple_of(2)
+                    && end <= entries.len()
+                    && (next == 0 || end <= next / 2),
+                "invalid directory entry"
+            );
+            let name = &entries[NAME..end];
+            if row.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                && name.len() > suffix.len()
+                && name.ends_with(&suffix)
+            {
+                if row.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Ok(None);
+                }
+                logs.push((
+                    row.LastWriteTime as u64,
+                    logs.len(),
+                    OsString::from_wide(name),
+                ));
+            }
+            if next == 0 {
+                break;
+            }
+            entries = &entries[next / 2..];
+        }
+    }
+}
+
+fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
+    #[cfg(windows)]
+    let logs = match paged_logs(root)? {
+        Some(logs) => logs,
+        None => listed_logs(root)?,
+    };
+    #[cfg(not(windows))]
+    let logs = listed_logs(root)?;
     // Other CLI processes can update any log between calls. Build a heap
     // from current timestamps in linear time, then open only the headers
     // needed to find the newest match. A tied time keeps directory order.
@@ -882,6 +1009,75 @@ mod tests {
         fs::write(&path, &full)?;
         assert_eq!(latest(&root, "", &dir)?, id);
         assert_eq!(latest(&root, "a", "elsewhere")?, id);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resume_across_directory_pages_preserves_order_and_time_ties() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("画图");
+        let root = home.join("sessions");
+        fs::create_dir_all(&root)?;
+        assert_eq!(paged_logs(&root)?, Some(Vec::new()));
+
+        // Logs alone fill multiple pages. Interspersed lock files, mixed
+        // case and unrelated UTF-16 names must not affect tie-breaking.
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for _ in 0..240 {
+            let mut task = Session::open(&home, None, false, "a".into(), "dir".into())?;
+            task.record("direct", "wait")?;
+            task.log.set_modified(stamp)?;
+        }
+        fs::create_dir(root.join("folder.jsonl"))?;
+        for name in [".jsonl", "wrong.JSONL", "其他.cursor", "尾部.jsonl.lock"] {
+            fs::write(root.join(name), b"")?;
+        }
+        let expected = listed_logs(&root)?;
+        assert_eq!(expected.len(), 240);
+        let last = expected.last().unwrap().2.clone().into_string().unwrap();
+        assert_eq!(paged_logs(&root)?, Some(expected));
+        assert_eq!(format!("{}.jsonl", latest(&root, "a", "elsewhere")?), last);
+
+        // A non-ASCII stem is still a candidate. The header reader must
+        // skip its malformed content without losing the earlier logs.
+        fs::write(root.join("未完成.jsonl"), b"invalid\nentry\n")?;
+        assert_eq!(paged_logs(&root)?, Some(listed_logs(&root)?));
+        assert_eq!(format!("{}.jsonl", latest(&root, "", "dir")?), last);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resume_checks_reparse_points_before_opening_a_log() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut task = Session::open(home.path(), None, false, "a".into(), "dir".into())?;
+        task.record("direct", "wait")?;
+        let path = task.log_path().to_owned();
+        drop(task);
+
+        // Even a valid header with a matching name cannot redirect a
+        // resume to a journal outside the task directory. Windows may
+        // restrict symbolic links to developers and privileged users.
+        let other = home.path().join("outside");
+        fs::rename(&path, &other)?;
+        if let Err(error) = std::os::windows::fs::symlink_file(&other, &path) {
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32)
+            {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        let root = home.path().join("sessions");
+        assert!(paged_logs(&root)?.is_none());
+        assert!(listed_logs(&root)?.is_empty());
+        assert!(
+            latest(&root, "a", "dir")
+                .unwrap_err()
+                .to_string()
+                .contains("no matching task")
+        );
         Ok(())
     }
 
