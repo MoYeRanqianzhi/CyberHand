@@ -1012,24 +1012,36 @@ impl Line {
         );
         self.shape(&label, &[], scale);
         let measured = self.buffer.layout_runs().next().map_or(0., |r| r.line_w);
-        let start = if timing {
-            2. * scale
+        // The clock's typesetting area stays fixed as digits change.
+        // The invitation can be wider in other languages, so fit its
+        // lens to the shaped text and leave room for dots on both sides.
+        let half = if timing {
+            (20. * scale).max(measured * 0.5)
         } else {
-            (self.width as f32 - measured) * 0.5
+            measured * 0.5
         };
-        let inset = if timing { 50. } else { 43. };
+        let center = if timing {
+            half
+        } else {
+            self.width as f32 * 0.5
+        };
+        // Leave the same clearance on both sides of the wave, even
+        // when the minutes gain a third digit in a wide typeface.
+        let inset = if timing { 2. * half / scale + 10. } else { 36. };
         frame.wave = if input.overflow || input.hovering_files {
             [0.; 2]
         } else {
             [inset, width - inset]
         };
-        frame.caret = start.round();
+        // Without an editor the collapsed caret carries the half width
+        // of the label in physical pixels, including the timer padding.
+        frame.caret = half;
         frame.anchor = frame.caret;
         frame.text_width = self.width as f32;
         self.mask.fill(0);
         self.paint(
             None,
-            start.round() as i32,
+            (center - measured * 0.5).round() as i32,
             (frame.rise * scale).round() as i32,
             0..self.width as i32,
         );
