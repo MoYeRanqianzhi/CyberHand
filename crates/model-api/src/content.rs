@@ -115,16 +115,11 @@ impl Part {
 
     /// A declared input is usable only if the selected protocol represents it.
     pub fn supported_input(model: &Model) -> Vec<Modality> {
-        use Modality::*;
         model
             .input
             .iter()
             .copied()
-            .filter(|m| match m {
-                Text | Image => true,
-                Audio => model.api != Api::Anthropic,
-                Video => model.api == Api::Chat,
-            })
+            .filter(|m| model.supports_input(*m))
             .collect()
     }
 
