@@ -93,11 +93,34 @@ impl Host {
             ),
             tool(
                 "handoff",
-                "End the current task and deliver the final response. Call separately.",
+                if self.interaction.is_some() {
+                    "Close this task and record the outcome privately. Call separately after any user-facing presentation."
+                } else {
+                    "End the current task and deliver the final response. Call separately."
+                },
                 json!({"completed":{"type":"boolean"},"text":s,"files":{"type":"array","items":s,"description":delivery}}),
                 &["completed", "text"],
             ),
         ];
+        if let Some(ui) = &self.interaction {
+            let wait = json!({"type":"boolean","default":false,"description":"Wait for one user reply. Adjacent show and speak can share a reply."});
+            tools.push(tool(
+                "show", "Display content or ask a question in a floating window. Use local workspace paths for images and files. A question always accepts free input.",
+                json!({"title":s,"text":s,"image":s,
+                    "files":{"type":"array","items":s,"maxItems":16},
+                    "table":{"type":"array","items":{"type":"array","items":s,"maxItems":8},"maxItems":64},
+                    "options":{"type":"array","items":s,"maxItems":8,"description":"Choices when waiting for a reply. The app adds Other."},
+                    "wait_for_reply":wait}), &[],
+            ));
+            if ui.speech {
+                tools.push(tool(
+                    "speak",
+                    "Read a message aloud or ask a spoken question.",
+                    json!({"text":s,"wait_for_reply":wait}),
+                    &["text"],
+                ));
+            }
+        }
         let env = &self.env;
         if !env.config.exec.model.is_empty() {
             let mut delegate = target;
@@ -188,7 +211,26 @@ impl Host {
                 })
                 .count()
                 .min(4);
-            let group = if count == 0 {
+            let group = if matches!(calls[0].name.as_str(), "show" | "speak")
+                && self.interaction.is_some()
+            {
+                let pair = calls.get(1).is_some_and(|call| {
+                    matches!(
+                        (calls[0].name.as_str(), call.name.as_str()),
+                        ("show", "speak") | ("speak", "show")
+                    )
+                }) && self.interaction.as_ref().is_some_and(|ui| ui.speech);
+                let result = self.present(&calls[..if pair { 2 } else { 1 }]).await;
+                if pair {
+                    let second = match &result {
+                        Ok(out) => Ok(Output::data(out.data.clone())),
+                        Err(error) => Err(anyhow::anyhow!(error.to_string())),
+                    };
+                    vec![result, second]
+                } else {
+                    vec![result]
+                }
+            } else if count == 0 {
                 vec![self.exclusive(&calls[0]).await]
             } else {
                 let file = |c: &&ToolCall| matches!(c.name.as_str(), "read" | "write" | "edit");

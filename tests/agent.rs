@@ -220,6 +220,181 @@ async fn end(proc: Child, success: bool) -> Result<Value> {
     Ok(message)
 }
 
+/// Exercise a real passive keyboard listener and a local model peer. Nothing
+/// is typed on the desktop. The two runs deliberately share one journal.
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Answer, Event, Interaction},
+        },
+        config::Config,
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let message = |text: &str| Message {
+        voice: false,
+        content: vec![Part::Text { text: text.into() }],
+    };
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control, ui) = Interaction::new(true, move |event| {
+        tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+    });
+    let run = agent::run_interactive(
+        home.to_owned(),
+        Config::read(home)?,
+        Default::default(),
+        Message {
+            voice: true,
+            content: vec![
+                Part::Audio {
+                    mime: "audio/wav".into(),
+                    data: vec![1, 2, 3],
+                },
+                Part::Audio {
+                    mime: "audio/mpeg".into(),
+                    data: vec![4, 5, 6],
+                },
+            ],
+        },
+        ui,
+    );
+    let model = async {
+        let Some(Event::Ready { session, accept }) = events.recv().await else {
+            anyhow::bail!("missing session")
+        };
+        accept.send(Ok(())).unwrap();
+        let request = peer.request().await?;
+        assert!(request.has("show") && request.has("speak"));
+        assert!(request.system().contains("first audio"));
+        assert!(
+            request.body.to_string().contains("AQID") && request.body.to_string().contains("BAUG")
+        );
+        request
+            .calls(&[("subagent", json!({"action":"start","task":"child-latch"}))])
+            .await?;
+        let (one, two) = (peer.request().await?, peer.request().await?);
+        let (parent, child) = if one.has("subagent") {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert!(!child.has("show") && !child.has("speak"));
+        let id = parent.last()?["id"].clone();
+        parent.calls(&[("wait", json!({}))]).await?;
+        // The child is still blocked on its model. Only guidance can wake wait.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        control.steer(message("update the question"))?;
+        let request = peer.request().await?;
+        assert!(request.body.to_string().contains("update the question"));
+        assert_eq!(request.last()?["status"], "guidance");
+        request
+            .calls(&[
+                ("stop", json!({"id":id})),
+                (
+                    "show",
+                    json!({"title":"Select","options":["A","B"],"wait_for_reply":true}),
+                ),
+                ("speak", json!({"text":"Choose one","wait_for_reply":true})),
+            ])
+            .await?;
+        let Some(Event::Present(display)) = events.recv().await else {
+            anyhow::bail!("missing question")
+        };
+        assert_eq!(display.speech.as_deref(), Some("Choose one"));
+        assert_eq!(display.card.unwrap().options, ["A", "B"]);
+        assert!(display.wait_for_reply);
+        assert!(display.reply.send(Ok(Answer::Choice(1))).is_ok());
+        let request = peer.request().await?;
+        assert_eq!(request.last()?["answer"], "B");
+        control.steer(message("last minute change"))?;
+        assert!(control.steer(message("overflow")).is_err());
+        request.handoff("obsolete").await?;
+        let request = peer.request().await?;
+        assert!(request.body.to_string().contains("last minute change"));
+        request
+            .calls(&[("show", json!({"text":"Reply","wait_for_reply":true}))])
+            .await?;
+        let Some(Event::Present(display)) = events.recv().await else {
+            anyhow::bail!("missing second question")
+        };
+        assert!(display.reply.send(Ok(Answer::Voice(vec![7, 8, 9]))).is_ok());
+        let request = peer.request().await?;
+        assert!(request.body.to_string().contains("BwgJ"));
+        request.handoff("finished").await?;
+        Ok::<_, anyhow::Error>(session)
+    };
+    let (result, session) = timeout(Duration::from_secs(20), async {
+        tokio::try_join!(Box::pin(run), model)
+    })
+    .await??;
+    assert_eq!(result["session"], session);
+    let history = peer.history(&result)?;
+    assert!(history.contains("last minute change"));
+    for private in ["AQID", "BAUG", "BwgJ", "obsolete"] {
+        assert!(!history.contains(private));
+    }
+    assert!(control.steer(message("too late")).is_err());
+
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control2, ui) = Interaction::new(false, move |event| {
+        tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+    });
+    let options = agent::Options {
+        session: Some(session.clone()),
+        ..Default::default()
+    };
+    let run = agent::run_interactive(
+        home.to_owned(),
+        Config::read(home)?,
+        options,
+        message("resume"),
+        ui,
+    );
+    let model = async {
+        let Some(Event::Ready {
+            session: id,
+            accept,
+        }) = events.recv().await
+        else {
+            anyhow::bail!("missing session")
+        };
+        assert_eq!(id, session);
+        accept.send(Ok(())).unwrap();
+        let request = peer.request().await?;
+        assert!(request.body.to_string().contains("finished"));
+        assert!(request.has("show") && !request.has("speak"));
+        request
+            .calls(&[("show", json!({"title":"Wait","wait_for_reply":true}))])
+            .await?;
+        let Some(Event::Present(display)) = events.recv().await else {
+            anyhow::bail!("missing question")
+        };
+        control.stop();
+        control2.stop();
+        assert!(matches!(events.recv().await, Some(Event::Stopped)));
+        assert!(
+            display
+                .reply
+                .send(Ok(Answer::Text("stale".into())))
+                .is_err()
+        );
+        let stopped = peer.request().await?;
+        assert!(!stopped.has("show") && !stopped.has("shell"));
+        stopped.say("stopped").await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(20), async {
+        tokio::try_join!(Box::pin(run), model)
+    })
+    .await??;
+    assert_eq!(result["reason"], "user_stop");
+    assert!(!peer.history(&result)?.contains("stale"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn reject_before_session_or_inference() -> Result<()> {
     let peer = Peer::new().await?;

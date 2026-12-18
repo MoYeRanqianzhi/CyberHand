@@ -1,0 +1,336 @@
+//! A single interactive request owns one control channel. It cannot outlive
+//! the main agent or deliver a delayed answer to the next request, even when
+//! both requests belong to the same conversation.
+use super::{Host, Message, Output, Part, files};
+use crate::config::Model;
+use anyhow::{Context, Result, bail, ensure};
+use cyberhand_agent_core::Record;
+use cyberhand_model_api::ToolCall;
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::sync::{Notify, oneshot, watch};
+
+/// User-visible content. File paths are checked within the session workspace
+/// before the host receives them. No network URLs or executable markup.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Card {
+    pub title: String,
+    pub text: String,
+    pub image: Option<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub table: Vec<Vec<String>>,
+    pub options: Vec<String>,
+    pub wait_for_reply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Speech {
+    text: String,
+    #[serde(default)]
+    wait_for_reply: bool,
+}
+
+/// A one-shot reply is also the delivery acknowledgement for a notification.
+/// A question may be answered by voice regardless of how it was presented.
+pub struct Presentation {
+    pub card: Option<Card>,
+    pub speech: Option<String>,
+    pub wait_for_reply: bool,
+    pub reply: oneshot::Sender<Result<Answer>>,
+}
+
+pub enum Answer {
+    Delivered,
+    Cancelled,
+    Choice(usize),
+    Text(String),
+    Voice(Vec<u8>),
+}
+
+pub enum Event {
+    /// The model, message and journal are valid. The host can persist the
+    /// pin and hide its editor before allowing any model or desktop activity.
+    Ready {
+        session: String,
+        accept: oneshot::Sender<Result<()>>,
+    },
+    Present(Box<Presentation>),
+    /// Input leases have been released. Do not wait for the closing model
+    /// response before dismissing an outstanding question or stopping audio.
+    Stopped,
+}
+
+#[derive(Default)]
+struct Inbox {
+    pending: Option<Message>,
+    closed: bool,
+}
+
+struct Shared {
+    model: OnceLock<Model>,
+    inbox: Mutex<Inbox>,
+    ready: Notify,
+    stopped: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+pub struct Control(Arc<Shared>);
+
+impl Control {
+    /// Cancel the whole request, including child jobs and pending questions.
+    pub fn stop(&self) {
+        self.0.stopped.send_replace(true);
+    }
+
+    /// Apply backpressure before accepting another potentially large message.
+    /// Admission and handoff take the same lock so neither can win silently.
+    pub fn steer(&self, message: Message) -> Result<()> {
+        let model = self.0.model.get().context("agent is not ready")?;
+        message.describe(true)?;
+        Part::validate(&message.content, model)?;
+        let mut inbox = self.0.inbox.lock().unwrap();
+        ensure!(!inbox.closed && !*self.0.stopped.borrow(), "request ended");
+        ensure!(inbox.pending.is_none(), "guidance already queued");
+        inbox.pending = Some(message);
+        self.0.ready.notify_one();
+        Ok(())
+    }
+}
+
+/// The event sink should enqueue events and return immediately. Only the
+/// main model has access to this interface. Children get their own inboxes.
+pub struct Interaction {
+    shared: Arc<Shared>,
+    pub(super) speech: bool,
+    post: Box<dyn Fn(Event) -> Result<()> + Send + Sync>,
+}
+
+impl Interaction {
+    pub fn new(
+        speech: bool,
+        post: impl Fn(Event) -> Result<()> + Send + Sync + 'static,
+    ) -> (Control, Self) {
+        let shared = Arc::new(Shared {
+            model: OnceLock::new(),
+            inbox: Mutex::default(),
+            ready: Notify::new(),
+            stopped: watch::channel(false).0,
+        });
+        (
+            Control(shared.clone()),
+            Self {
+                shared,
+                speech,
+                post: Box::new(post),
+            },
+        )
+    }
+
+    pub(super) fn stopped(&self) -> watch::Sender<bool> {
+        self.shared.stopped.clone()
+    }
+
+    pub(super) async fn start(&self, model: &Model, session: &str) -> Result<()> {
+        let (accept, rx) = oneshot::channel();
+        self.shared.model.get_or_init(|| model.clone());
+        (self.post)(Event::Ready {
+            session: session.into(),
+            accept,
+        })?;
+        rx.await.context("editor closed")?
+    }
+
+    pub(super) fn stop(&self) {
+        self.close();
+        let _ = (self.post)(Event::Stopped);
+    }
+
+    fn close(&self) {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        inbox.closed = true;
+        inbox.pending = None;
+    }
+
+    pub(super) fn finish(&self) -> bool {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        if inbox.pending.is_some() {
+            return false;
+        }
+        inbox.closed = true;
+        true
+    }
+
+    pub(super) async fn guided(&self) {
+        loop {
+            if self.shared.inbox.lock().unwrap().pending.is_some() {
+                return;
+            }
+            self.shared.ready.notified().await;
+        }
+    }
+}
+
+impl Drop for Interaction {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Card {
+    fn check(&mut self, root: &std::path::Path) -> Result<()> {
+        ensure!(
+            !self.text.trim().is_empty()
+                || !self.title.trim().is_empty()
+                || self.image.is_some()
+                || !self.files.is_empty()
+                || !self.table.is_empty(),
+            "provide content to show"
+        );
+        ensure!(
+            self.title.len() <= 512 && self.text.len() <= 16384,
+            "display text too long"
+        );
+        ensure!(
+            self.options.is_empty() || self.wait_for_reply,
+            "options require wait_for_reply"
+        );
+        ensure!(
+            self.options.len() <= 8
+                && self
+                    .options
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.len() <= 512),
+            "invalid options"
+        );
+        ensure!(
+            self.table.len() <= 64
+                && self.table.iter().all(|row| (1..=8).contains(&row.len())
+                    && row.len() == self.table[0].len()
+                    && row.iter().all(|s| s.len() <= 512)),
+            "provide a rectangular table of up to 64 rows and 8 columns"
+        );
+        ensure!(self.files.len() <= 16, "too many files");
+        for path in self.files.iter_mut().chain(&mut self.image) {
+            *path = files::deliverable(root, path.to_str().context("invalid file path")?)?;
+        }
+        Ok(())
+    }
+}
+
+impl Host {
+    pub(super) fn user_updates(&mut self, records: &mut Vec<Record>) -> Result<()> {
+        let Some(ui) = &self.interaction else {
+            return Ok(());
+        };
+        let message = ui.shared.inbox.lock().unwrap().pending.take();
+        if let Some(message) = message {
+            let text = message.describe(true)?;
+            let id = self.log.next_id();
+            self.log
+                .record_event("guidance", &text, json!({"voice":message.voice}))?;
+            let attached = message
+                .content
+                .iter()
+                .any(|part| !matches!(part, Part::Text { .. }));
+            let note = if attached {
+                // Only the user instruction and file placeholders enter the
+                // journal. The original interleaving travels in the next view.
+                let note = if message.voice {
+                    "User guidance follows. Its first audio is the spoken instruction. Remaining parts are attachments."
+                } else {
+                    "The following parts are new user guidance and attachments."
+                };
+                self.next_media
+                    .push(Arc::new(Part::Text { text: note.into() }));
+                self.next_media
+                    .extend(message.content.into_iter().map(Arc::new));
+                " (see the accompanying input)"
+            } else {
+                ""
+            };
+            records.push(Record {
+                id,
+                text: format!("User guidance{note}: {text}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// A visual question and its narration in the same turn share one
+    /// reply. Separate tool receipts still match the provider's call IDs.
+    pub(super) async fn present(&mut self, calls: &[ToolCall]) -> Result<Output> {
+        let ui = self
+            .interaction
+            .as_ref()
+            .context("interactive tools unavailable")?;
+        let mut card = None;
+        let mut speech = None;
+        let mut wait = false;
+        for call in calls {
+            match call.name.as_str() {
+                "show" => {
+                    let mut display: Card = serde_json::from_str(&call.arguments)?;
+                    display.check(&self.env.root)?;
+                    wait |= display.wait_for_reply;
+                    card = Some(display);
+                }
+                "speak" if ui.speech => {
+                    let spoken: Speech = serde_json::from_str(&call.arguments)?;
+                    ensure!(
+                        !spoken.text.trim().is_empty() && spoken.text.len() <= 8192,
+                        "invalid speech length"
+                    );
+                    wait |= spoken.wait_for_reply;
+                    speech = Some(spoken.text);
+                }
+                _ => bail!("unavailable presentation tool"),
+            }
+        }
+        let options = card.as_ref().map(|c| c.options.clone()).unwrap_or_default();
+        let (reply, rx) = oneshot::channel();
+        (ui.post)(Event::Present(Box::new(Presentation {
+            card,
+            speech,
+            wait_for_reply: wait,
+            reply,
+        })))?;
+        let answer = rx.await.context("presentation closed")??;
+        let data = match answer {
+            Answer::Delivered if !wait => json!({"status":"delivered"}),
+            Answer::Cancelled => json!({"status":"cancelled"}),
+            Answer::Choice(i) if wait => {
+                let text = options.get(i).context("invalid choice")?;
+                json!({"status":"answered","choice":i,"answer":text})
+            }
+            Answer::Text(text) if wait && !text.trim().is_empty() && text.len() <= 16384 => {
+                json!({"status":"answered","answer":text})
+            }
+            Answer::Voice(data) if wait => {
+                let part = Part::Audio {
+                    mime: "audio/wav".into(),
+                    data,
+                };
+                Part::validate(
+                    std::slice::from_ref(&part),
+                    &self.env.config.models[&self.profile],
+                )?;
+                self.next_media.push(Arc::new(Part::Text {
+                    text: format!(
+                        "The next audio is the user's spoken answer to {}.",
+                        calls[0].id
+                    ),
+                }));
+                self.next_media.push(Arc::new(part));
+                json!({"status":"answered","voice":true})
+            }
+            _ => bail!("invalid presentation reply"),
+        };
+        Ok(Output::data(data))
+    }
+}

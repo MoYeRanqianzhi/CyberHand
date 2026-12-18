@@ -4,6 +4,7 @@
 mod children;
 mod desktop;
 mod files;
+pub mod interaction;
 mod mcp;
 mod prompt;
 mod shell;
@@ -51,10 +52,39 @@ pub struct Options {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub content: Vec<Part>,
-    /// Only an explicitly marked, single audio part carries the instruction.
+    /// Only explicitly marked audio carries the instruction. The interactive
+    /// host can also provide attachments after this first part.
     /// Audio in an ordinary request can be speech, music or other evidence.
     #[serde(default)]
     pub voice: bool,
+}
+
+impl Message {
+    // CLI voice requests remain a single part. The interactive editor keeps
+    // the first spoken instruction separate from the user's attached audio.
+    fn describe(&self, interactive: bool) -> Result<String> {
+        if self.voice {
+            ensure!(
+                matches!(self.content.first(), Some(Part::Audio { .. }))
+                    && (interactive || self.content.len() == 1)
+                    && !self.content.iter().any(|p| matches!(p, Part::Text { .. })),
+                "voice requires exactly one audio part and no text"
+            );
+        }
+        Ok(self
+            .content
+            .iter()
+            .enumerate()
+            .map(|(i, part)| match part {
+                Part::Text { text } => text.clone(),
+                Part::Audio { .. } if self.voice && i == 0 => {
+                    "[Spoken user instruction. Audio is not retained.]".into()
+                }
+                _ => format!("[{:?} attachment]", part.modality()),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
 }
 
 struct Environment {
@@ -130,6 +160,7 @@ struct Host {
     log: Session,
     profile: String,
     parent: Option<(String, String)>,
+    interaction: Option<interaction::Interaction>,
     output: Option<PathBuf>,
     jobs: BTreeMap<String, children::Job>,
     guidance: Option<String>,
@@ -166,6 +197,7 @@ impl Host {
             voice: false,
             desktop,
             parent: None,
+            interaction: None,
             output: None,
             jobs: BTreeMap::new(),
             guidance: None,
@@ -241,12 +273,34 @@ impl Host {
     // child jobs are not replayable. Consult the last durable child receipt.
     fn recover(&mut self) -> Result<()> {
         let mut ids = BTreeSet::new();
+        let mut tasks = BTreeMap::new();
+        if let Some(active) = self
+            .log
+            .compaction
+            .as_ref()
+            .and_then(|cp| cp.details["tasks"].as_object())
+        {
+            for (id, tool) in active {
+                if let Some(name) = tool.as_str() {
+                    tasks.insert(id.clone(), name.to_owned());
+                }
+            }
+        }
         if let Some(cp) = &self.log.compaction
             && let Some(active) = cp.details["children"].as_array()
         {
             ids.extend(active.iter().filter_map(|s| s.as_str().map(str::to_string)));
         }
         for event in &self.log.history {
+            if let Some(id) = event.details["task"].as_str() {
+                if event.role == "task_start"
+                    && let Some(tool) = event.details["tool"].as_str()
+                {
+                    tasks.insert(id.into(), tool.into());
+                } else if event.role == "task_result" {
+                    tasks.remove(id);
+                }
+            }
             if let Some(id) = event.details["child"].as_str() {
                 if event.role == "child_start" {
                     ids.insert(id.to_string());
@@ -255,6 +309,17 @@ impl Host {
                     ids.remove(id);
                 }
             }
+        }
+        // No process handle survives a restart. The absence of a receipt
+        // means effects are unknown, even if a command normally finishes fast.
+        for (id, tool) in tasks {
+            self.log.record_event(
+                "task_result",
+                &format!(
+                    "{tool} task {id} was interrupted. Check partial effects before retrying."
+                ),
+                json!({"task":id,"tool":tool,"status":"interrupted"}),
+            )?;
         }
         for id in ids {
             let child = Session::open(
@@ -394,6 +459,12 @@ impl Host {
                 }
             }
         }
+        if self.interaction.as_ref().is_some_and(|ui| !ui.finish()) {
+            return self.reject(
+                std::slice::from_ref(call),
+                "New user guidance is pending. Read it before finishing.",
+            );
+        }
         if finish.completed
             && let Some(destination) = &self.output
         {
@@ -448,6 +519,7 @@ impl Runtime for Host {
     }
     async fn updates(&mut self) -> Result<Vec<Record>> {
         let mut records = self.collect().await?;
+        self.user_updates(&mut records)?;
         if let Some(rx) = &mut self.inbox {
             while let Some(text) = self.guidance.take().or_else(|| rx.try_recv().ok()) {
                 let id = self.log.next_id();
@@ -552,6 +624,15 @@ impl Runtime for Host {
             {
                 receipt["executed"] = count.clone();
             }
+            // An explicit user answer is conversation history. Never
+            // persist the audio bytes or a model-supplied display payload.
+            if matches!(call.name.as_str(), "show" | "speak") && output["status"] == "answered" {
+                if let Some(answer) = output.get("answer") {
+                    receipt["user_answer"] = answer.clone();
+                } else if output["voice"] == true {
+                    receipt["voice_answer"] = json!(true);
+                }
+            }
             receipts.push(receipt);
             let mut raw = output.to_string();
             if raw.len() > 65536 {
@@ -606,6 +687,7 @@ impl Runtime for Host {
             p.summary,
             json!({"first_kept_id":first,"reason":p.reason,
             "tokens_before":p.tokens_before,"usage":p.usage,"desktop":self.desktop.id,
+            "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()}),
         )
     }
@@ -615,9 +697,35 @@ impl Runtime for Host {
 /// LocalSet permits independent native UI futures on the calling thread.
 pub async fn run(
     home: PathBuf,
+    config: Config,
+    options: Options,
+    message: Message,
+) -> Result<Value> {
+    run_request(home, config, options, message, None).await
+}
+
+/// An interactive host owns its conversation selection, task control and
+/// presentation surface. It never participates in directory-based resume.
+pub async fn run_interactive(
+    home: PathBuf,
+    config: Config,
+    options: Options,
+    message: Message,
+    ui: interaction::Interaction,
+) -> Result<Value> {
+    ensure!(
+        !options.resume,
+        "interactive sessions require an explicit ID or a new conversation"
+    );
+    run_request(home, config, options, message, Some(ui)).await
+}
+
+async fn run_request(
+    home: PathBuf,
     mut config: Config,
     options: Options,
     message: Message,
+    ui: Option<interaction::Interaction>,
 ) -> Result<Value> {
     let profile = options.model.unwrap_or_else(|| config.agent.model.clone());
     ensure!(
@@ -627,23 +735,7 @@ pub async fn run(
     let effort = options.effort.or_else(|| config.agent.effort.take());
     config.agent.shell &= !options.no_shell;
     let home = std::path::absolute(home)?;
-    let request = if message.voice {
-        ensure!(
-            matches!(message.content.as_slice(), [Part::Audio { .. }]),
-            "voice requires exactly one audio part and no text"
-        );
-        "[Spoken user instruction. Audio is not retained.]".into()
-    } else {
-        message
-            .content
-            .iter()
-            .map(|p| match p {
-                Part::Text { text } => text.clone(),
-                _ => format!("[{:?} attachment]", p.modality()),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let request = message.describe(ui.is_some())?;
     let has_text = message
         .content
         .iter()
@@ -651,21 +743,29 @@ pub async fn run(
     let (client, images) =
         Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?;
     ensure!(
-        message.voice || has_text,
+        ui.is_some() || message.voice || has_text,
         "attachments require a text instruction; for a spoken request use --voice or JSON voice=true"
     );
     let user_instructions = files::user_instructions()?;
     let skills = Arc::new(files::discover(&config.agent.skills)?);
     let output = options.output.map(files::destination).transpose()?;
+    let (caller, dir) = if ui.is_some() {
+        (String::new(), String::new())
+    } else {
+        (session::caller(|k| env::var(k).ok()), session::directory()?)
+    };
     let log = Session::open(
         &home.join("agent"),
         options.session,
         options.resume,
-        session::caller(|k| env::var(k).ok()),
-        session::directory()?,
+        caller,
+        dir,
     )?;
     let id = log.id.clone();
-    let (stopped, mut rx) = watch::channel(false);
+    let stopped = ui
+        .as_ref()
+        .map_or_else(|| watch::channel(false).0, |ui| ui.stopped());
+    let mut rx = stopped.subscribe();
     // The caller directory still selects --continue and resolves @files.
     // An explicit resume from a different directory keeps the same workspace.
     let env = Rc::new(Environment {
@@ -681,17 +781,28 @@ pub async fn run(
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
     host.output = output;
     host.voice = message.voice;
+    host.interaction = ui;
+    if host.interaction.is_some() {
+        // A desktop application also has to stop while a model, an audio
+        // response or a user question is pending, before the first action.
+        env.desktop_started.notify_one();
+    }
     let local = tokio::task::LocalSet::new();
     let result = local
         .run_until(async {
             tokio::select! {
                 biased;
-                _ = rx.changed() => Err(anyhow::anyhow!("user_stop")),
+                _ = rx.wait_for(|&stop| stop) => Err(anyhow::anyhow!("user_stop")),
                 listener = env.monitor() => {
                     listener?;
                     anyhow::bail!("stop listener ended unexpectedly")
                 },
-                result = Box::pin(host.drive(client, request)) => result,
+                result = Box::pin(async {
+                    if let Some(ui) = &host.interaction {
+                        ui.start(&env.config.models[&profile], &id).await?;
+                    }
+                    host.drive(client, request).await
+                }) => result,
             }
         })
         .await;
@@ -703,8 +814,16 @@ pub async fn run(
     let desktop = host.desktop.id.take();
     host.desktop = desktop::Desktop::default();
     host.mcp.clear();
+    if let Some(ui) = &host.interaction {
+        ui.stop();
+    }
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
+    if host.request_id == 0 {
+        // Cancelling before the editor admits the request must not contact a
+        // provider or add an interruption to a previously completed session.
+        return Ok(receipt);
+    }
     if let Some(desktop) = desktop {
         receipt["desktop_session"] = json!(desktop);
     }

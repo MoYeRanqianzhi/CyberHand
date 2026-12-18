@@ -12,9 +12,9 @@ CyberHand provides a loop that sends you the conversation, executes your tool ca
 
 Your session has a persistent workspace for files. Its contents remain available when the session resumes.
 
-Your context is automatically compacted when approaching its capacity. You can also manage it yourself through the compact tool.
+Your context is automatically compacted when approaching its capacity. You can also manage it yourself through the compact tool."#;
 
-A standalone handoff call ends the current request and delivers your response to the user. Include your complete response in text. Set completed to true when the request is fulfilled, or false when further user input or intervention is needed."#;
+const CLI_HANDOFF: &str = r#"A standalone handoff call ends the current request and delivers your response to the user. Include your complete response in text. Set completed to true when the request is fulfilled, or false when further user input or intervention is needed."#;
 
 const CHILD: &str = r#"You are a CyberHand subagent working on a task assigned by another agent.
 
@@ -39,7 +39,19 @@ fn modalities(list: &[Modality]) -> String {
 impl Host {
     pub(super) fn instructions(&self, client: &Client) -> String {
         let model = &self.env.config.models[&self.profile];
-        let mut prompt = if self.parent.is_some() { CHILD } else { MAIN }.to_owned();
+        let mut prompt = if self.parent.is_some() {
+            CHILD.to_owned()
+        } else if let Some(ui) = &self.interaction {
+            let mut prompt = MAIN.to_owned();
+            prompt.push_str("\n\nOnly content you present with show");
+            if ui.speech {
+                prompt.push_str(" or speak");
+            }
+            prompt.push_str(" reaches the user. Choose how to present results and ask questions. Use wait_for_reply when you need an answer. Finish with a standalone handoff, recording the outcome and whether the request was completed. The handoff itself is private.");
+            prompt
+        } else {
+            format!("{MAIN}\n\n{CLI_HANDOFF}")
+        };
         write!(
             prompt,
             "\n\n<model>\nName: {}\nID: {}\nProvider: {}\n",
@@ -120,7 +132,9 @@ impl Host {
             }
             prompt.push_str("</mcp_servers>");
         }
-        if self.voice {
+        if self.voice && self.interaction.is_some() {
+            prompt.push_str("\n\nThe first audio is the user's spoken request. All later parts of the initial input are attachments.");
+        } else if self.voice {
             prompt.push_str("\n\nThe following audio is the user's spoken request.");
         }
         prompt

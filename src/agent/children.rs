@@ -130,6 +130,9 @@ impl Host {
         let ready = select_all(self.jobs.values_mut().map(|j| &mut j.handle));
         let (result, index, _) = tokio::select! {
             result = ready => result,
+            _ = async { self.interaction.as_ref().unwrap().guided().await }, if self.interaction.is_some() => {
+                return Ok(Output::data(json!({"status":"guidance"})));
+            }
             Some(text) = async { self.inbox.as_mut()?.recv().await }, if self.guidance.is_none() => {
                 self.guidance = Some(text);
                 return Ok(Output::data(json!({"status":"guidance"})));
