@@ -362,6 +362,8 @@ mod tests {
     #[test]
     fn microphone_picker_marks_exact_ids_across_pages_and_handles_disconnects() {
         use crate::audio::{Device, Inputs};
+        use crate::settings::Setting;
+        let saved = |id| Some(Command::Apply(Setting::Microphone(id), true));
         let mut c = Controls::default();
         let catalog = || Inputs {
             default: Some("02".into()),
@@ -375,18 +377,15 @@ mod tests {
         };
         let mut panel = c.microphones(Ok(catalog()));
         assert!(panel.settings && !panel.capture);
-        assert_eq!(panel.accept(), Some(Command::Microphone(None)));
+        assert_eq!(panel.accept(), saved(None));
         assert_eq!(panel.selected_item().unwrap().hint, "3   USB Mic");
         panel.step(true);
         assert_eq!(panel.selected_item().unwrap().label, "1   USB Mic");
-        assert_eq!(panel.accept(), Some(Command::Microphone(Some("00".into()))));
-        c.microphone = Some("13".into());
+        assert_eq!(panel.accept(), saved(Some("00".into())));
+        c.app.microphone = Some("13".into());
         let mut panel = c.microphones(Ok(catalog()));
         assert!(panel.offset > 0);
-        assert_eq!(
-            panel.accept(),
-            Some(Command::Microphone(c.microphone.clone()))
-        );
+        assert_eq!(panel.accept(), saved(c.app.microphone.clone()));
         assert_eq!(
             panel
                 .rows
@@ -402,8 +401,8 @@ mod tests {
         assert_eq!(offline.accept(), None);
         assert!(offline.selected_item().unwrap().label.contains("不可用"));
         offline.step(false);
-        assert_eq!(offline.accept(), Some(Command::Microphone(None)));
-        assert_eq!(c.microphone.as_deref(), Some("13"));
+        assert_eq!(offline.accept(), saved(None));
+        assert_eq!(c.app.microphone.as_deref(), Some("13"));
     }
 
     #[test]

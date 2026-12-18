@@ -15,6 +15,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 pub enum Setting {
     Glass(bool),
     Wake(Option<Wake>),
+    Microphone(Option<String>),
 }
 
 impl Controls {
@@ -44,7 +45,7 @@ impl Controls {
                     ..Item::new(tr("修改唤醒键", "Change wake shortcut"), Command::Capture)
                 },
                 Item {
-                    hint: if self.microphone.is_none() {
+                    hint: if self.app.microphone.is_none() {
                         tr("跟随系统", "System default")
                     } else {
                         tr("指定设备", "Custom device")
@@ -83,7 +84,8 @@ impl Controls {
                 }
             }
         }
-        let selected = self.microphone.as_deref();
+        let selected = self.app.microphone.as_deref();
+        let apply = |id| Command::Apply(Setting::Microphone(id), true);
         let default = inputs
             .devices
             .iter()
@@ -91,7 +93,7 @@ impl Controls {
         let mut rows = vec![Item::choice(
             tr("跟随系统默认", "System default").into(),
             default.map_or_else(|| tr("不可用", "Unavailable").into(), |d| d.name.clone()),
-            Command::Microphone(None),
+            apply(None),
             selected.is_none(),
         )];
         if selected.is_some_and(|id| !inputs.devices.iter().any(|d| d.id == id)) {
@@ -108,7 +110,7 @@ impl Controls {
             rows.push(Item::choice(
                 device.name,
                 String::new(),
-                Command::Microphone(Some(device.id)),
+                apply(Some(device.id)),
                 checked,
             ));
         }
@@ -116,7 +118,13 @@ impl Controls {
             tr("刷新设备列表", "Refresh devices"),
             Command::Microphones,
         ));
-        let mut panel = Panel::choices(tr("麦克风", "Microphone"), rows);
+        let mut panel = Panel::choices(
+            tr(
+                "麦克风    Enter 保存    S 仅本次",
+                "Microphone    Enter Save    S This session",
+            ),
+            rows,
+        );
         panel.settings = true;
         panel
     }
@@ -194,6 +202,7 @@ impl Setting {
         let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
         let (name, value) = match self {
             Self::Glass(value) => ("glass_cursor", value.to_string()),
+            Self::Microphone(id) => ("microphone", serde_json::to_string(id)?),
             Self::Wake(None) => ("wake", "null".into()),
             Self::Wake(Some(w)) => {
                 let keys = w
@@ -379,6 +388,29 @@ mod tests {
             parse(&fs::read_to_string(path)?)?.1.wake,
             Some(Wake::default())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_saves_only_the_endpoint_and_can_return_to_system_default() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        let existing = "  // Keep my settings\r\n  \"glass_cursor\": false,\r\n";
+        fs::write(&path, format!("{{\r\n{existing}}}\r\n"))?;
+        let id = "USB\\input \"二\" // A";
+        Setting::Microphone(Some(id.into())).save(home.path())?;
+        let first = fs::read_to_string(&path)?;
+        assert!(first.contains(existing));
+        let app: AppSettings = cyberhand_config::read_jsonc(home.path(), "app")?;
+        assert_eq!(app.microphone.as_deref(), Some(id));
+        assert!(!app.glass_cursor);
+        Setting::Microphone(None).save(home.path())?;
+        let second = fs::read_to_string(&path)?;
+        assert!(second.contains(existing));
+        assert!(second.contains("\"microphone\": null"));
+        assert!(!second.contains("USB"));
+        assert!(!home.path().join("app.json").exists());
+        assert!(parse(&second)?.1.microphone.is_none());
         Ok(())
     }
 

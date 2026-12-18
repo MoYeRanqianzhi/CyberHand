@@ -18,6 +18,9 @@ use std::{collections::BTreeMap, path::Path};
 pub struct AppSettings {
     pub wake: Option<Wake>,
     pub glass_cursor: bool,
+    // A missing ID follows the default input at the start of each
+    // recording interval. Never freeze today's default into the file.
+    pub microphone: Option<String>,
     transcription: Option<Transcription>,
 }
 
@@ -26,6 +29,7 @@ impl Default for AppSettings {
         Self {
             wake: Some(Wake::default()),
             glass_cursor: true,
+            microphone: None,
             transcription: None,
         }
     }
@@ -42,6 +46,14 @@ impl AppSettings {
     pub fn validate(&self) -> Result<()> {
         if let Some(wake) = &self.wake {
             wake.validate()?;
+        }
+        if let Some(id) = &self.microphone {
+            // Endpoint IDs are opaque. Do not trim or look them up here:
+            // a headset can be disconnected while the app is launched.
+            ensure!(
+                !id.trim().is_empty() && !id.contains('\0'),
+                "expected a microphone device ID or null"
+            );
         }
         let Some(service) = &self.transcription else {
             return Ok(());
@@ -67,7 +79,6 @@ pub enum Command {
     Help,
     Settings,
     Microphones,
-    Microphone(Option<String>),
     Showcase,
     Capture,
     Candidate(crate::wake::Chord),
@@ -133,7 +144,6 @@ pub struct Controls {
     selected: String,
     level: Option<String>,
     pub app: AppSettings,
-    pub microphone: Option<String>,
     pub wake_failed: bool,
     pub chinese: bool,
     pub available: bool,
@@ -482,6 +492,31 @@ mod tests {
         fs::write(path, r#"{"wake":null}"#)?;
         c.load(home.path())?;
         assert!(!c.wake_failed && c.app.wake.is_none() && c.app.glass_cursor);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_restores_the_saved_microphone_without_opening_a_device() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.json");
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        assert!(c.app.microphone.is_none());
+        fs::write(&path, r#"{"microphone":"unplugged"}"#)?;
+        c.app.microphone = Some("temporary".into());
+        c.load(home.path())?;
+        assert_eq!(c.app.microphone.as_deref(), Some("unplugged"));
+        for invalid in [r#""""#, r#"" \t""#, r#""a\u0000b""#, "23", "false"] {
+            fs::write(&path, format!(r#"{{"microphone":{invalid}}}"#))?;
+            assert!(c.load(home.path()).is_err());
+            assert_eq!(c.app.microphone.as_deref(), Some("unplugged"));
+        }
+        for default in [r#"{"microphone":null}"#, "{}"] {
+            c.app.microphone = Some("temporary".into());
+            fs::write(&path, default)?;
+            c.load(home.path())?;
+            assert!(c.app.microphone.is_none());
+        }
         Ok(())
     }
 

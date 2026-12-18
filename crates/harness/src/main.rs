@@ -955,7 +955,7 @@ impl App {
                 events,
                 std::mem::take(&mut self.parked),
                 self.resources.take(),
-                self.controls.microphone.as_deref(),
+                self.controls.app.microphone.as_deref(),
             )?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
@@ -1036,6 +1036,15 @@ impl App {
         match setting {
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::Wake(wake) => self.controls.app.wake = wake,
+            Setting::Microphone(device) => {
+                // Change the active interval only after a requested save
+                // succeeds. A write error leaves the current mic live.
+                self.controls.app.microphone = device;
+                if let Some(v) = &mut self.preview {
+                    v.recorder.select(self.controls.app.microphone.as_deref());
+                    v.update();
+                }
+            }
         }
         Ok(())
     }
@@ -1127,14 +1136,6 @@ impl App {
                 panel.settings = true;
                 self.panel(events, panel)?;
             }
-            Microphone(device) => {
-                self.controls.microphone = device;
-                if let Some(v) = &mut self.preview {
-                    v.recorder.select(self.controls.microphone.as_deref());
-                    v.update();
-                    v.notice("仅本次运行生效", "Applied for this session");
-                }
-            }
             Capture => self.panel(events, c.shortcuts(None))?,
             Candidate(key) => self.panel(events, c.shortcuts(Some(key)))?,
             Apply(setting, save) => {
@@ -1195,6 +1196,7 @@ impl App {
                     && let Some(v) = &mut self.preview
                 {
                     v.input.set_voice(c.voice());
+                    v.recorder.select(c.app.microphone.as_deref());
                     v.pressed = None;
                     v.update();
                 }
