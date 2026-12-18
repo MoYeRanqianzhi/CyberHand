@@ -559,12 +559,19 @@ def exercise(binary, env):
             for args, button, count, end in [
                 (["double", "220", "770", "right"], 3, 2, (220, 770)),
                 (["drag", "240", "770", "360", "770", "middle"], 2, 1, (360, 770)),
-                (["scroll", "0", "1", "--at", "600", "790"], 5, 1, (600, 790)),
+                (["scroll", "0", "12", "--at", "600", "790"], 5, 12, (600, 790)),
+                (["scroll", "0", "-12"], 4, 12, (600, 790)),
             ]:
                 events.clear()
                 assert send(*args)["status"] == "ok"
                 window.update()
                 assert [e[3] for e in events if e[0] == "down"] == [button]*count, events
+                if args[0] == "scroll":
+                    # A burst must deliver every complete tick to the same
+                    # point, including the final release in each direction.
+                    assert [(kind, pos, num) for kind, pos, _, num in events] == [
+                        ("down", end, button), ("up", end, button)] * count, events
+                    assert not keyboard.buttons()
                 assert window.winfo_pointerxy() == end
             check_chords(send)
             check_text(send)

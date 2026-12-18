@@ -1294,37 +1294,50 @@ impl Native {
     pub fn contains(&self, at: Point) -> bool {
         self.monitors.iter().any(|m| m.display.contains(at))
     }
-    fn send(&self, kind: u8, detail: u8, [x, y]: Point) -> Result<()> {
+    fn pointer_request(
+        &self,
+        kind: u8,
+        detail: u8,
+        [x, y]: Point,
+    ) -> Result<VoidCookie<'_, RustConnection>> {
         if kind != BUTTON_RELEASE_EVENT {
             self.before_input()?;
         }
-        self.conn
-            .xtest_fake_input(kind, detail, 0, self.root, x.try_into()?, y.try_into()?, 0)?
-            .check()?;
-        Ok(())
+        Ok(self.conn.xtest_fake_input(
+            kind,
+            detail,
+            0,
+            self.root,
+            x.try_into()?,
+            y.try_into()?,
+            0,
+        )?)
     }
     pub fn move_to(&self, at: Point) -> Result<()> {
-        self.send(MOTION_NOTIFY_EVENT, 0, at)
-    }
-    fn mouse(&self, n: u8, down: bool) -> Result<()> {
-        self.send(
-            if down {
-                BUTTON_PRESS_EVENT
-            } else {
-                BUTTON_RELEASE_EVENT
-            },
-            n,
-            [0, 0],
-        )
+        Ok(self.pointer_request(MOTION_NOTIFY_EVENT, 0, at)?.check()?)
     }
     pub fn button(&self, b: Button, down: bool) -> Result<()> {
-        self.mouse(b as u8 + 1, down)
+        let kind = if down {
+            BUTTON_PRESS_EVENT
+        } else {
+            BUTTON_RELEASE_EVENT
+        };
+        Ok(self.pointer_request(kind, b as u8 + 1, [0, 0])?.check()?)
     }
     pub fn wheel(&self, horizontal: bool, delta: i32) -> Result<()> {
         let n = if horizontal { 6 } else { 4 } + u8::from(delta > 0);
-        self.mouse(n, true)?;
-        self.mouse(n, false)
-            .inspect_err(|e| ReleaseErrors::note(&self.releases.button, e))
+        // A wheel tick is a momentary X11 button with no hold time.
+        // Queue just that pair before the first acknowledgement. A
+        // failed press must not hide a failed release, and the next
+        // tick must still observe fresh input state and cancellation.
+        let down = self.pointer_request(BUTTON_PRESS_EVENT, n, [0, 0])?;
+        let up = self.pointer_request(BUTTON_RELEASE_EVENT, n, [0, 0]);
+        let pressed = down.check();
+        let released = up
+            .and_then(|request| Ok(request.check()?))
+            .inspect_err(|e| ReleaseErrors::note(&self.releases.button, e));
+        pressed?;
+        released
     }
     pub(super) fn publish_hold(&self, keys: &[u8]) -> Result<ActiveHold<'_>> {
         use x11rb::wrapper::ConnectionExt as _;
