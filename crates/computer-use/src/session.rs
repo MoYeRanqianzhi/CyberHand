@@ -348,23 +348,32 @@ pub(crate) fn valid(id: &str) -> bool {
 }
 
 fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
+    // Most entries can be locks or cursor markers. Check the ASCII
+    // suffix on the bare name, excluding ".jsonl" like Path::extension.
+    // Build full paths only for the logs whose headers we actually read.
+    const SUFFIX: &[u8] = b".jsonl";
+    let mut logs = Vec::new();
+    for (order, file) in fs::read_dir(root)?.enumerate() {
+        let file = file?;
+        let name = file.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() <= SUFFIX.len() || !bytes.ends_with(SUFFIX) || !file.file_type()?.is_file() {
+            continue;
+        }
+        logs.push((file.metadata()?.modified()?, order, name));
+    }
     // Other CLI processes can update any log between calls. Build a heap
     // from current timestamps in linear time, then open only the headers
     // needed to find the newest match. A tied time keeps directory order.
-    let mut paths = Vec::new();
-    for (order, file) in fs::read_dir(root)?.enumerate() {
-        let file = file?;
-        let path = file.path();
-        if path.extension().is_none_or(|s| s != "jsonl") || !file.file_type()?.is_file() {
-            continue;
-        }
-        paths.push((file.metadata()?.modified()?, order, path));
-    }
-    let mut recent = std::collections::BinaryHeap::from(paths);
-    while let Some((_, _, path)) = recent.pop() {
+    let mut recent = std::collections::BinaryHeap::from(logs);
+    let mut line = String::new();
+    while let Some((_, _, name)) = recent.pop() {
+        let path = root.join(name);
         let f = open_file(&path, OpenOptions::new().read(true))?;
-        let mut reader = BufReader::new(f);
-        let mut line = String::new();
+        // Only the header and one byte of work are needed. A small read
+        // covers ordinary headers and read_line still spans longer ones.
+        let mut reader = BufReader::with_capacity(512, f);
+        line.clear();
         if reader.read_line(&mut line).is_err() || reader.fill_buf()?.is_empty() {
             // A task that never opened its desktop has no resumable work.
             continue;
@@ -372,15 +381,13 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
         let Ok(m) = serde_json::from_str::<Metadata>(&line) else {
             continue;
         };
-        if !valid(&m.session) || path.file_stem().is_none_or(|s| s != m.session.as_str()) {
-            continue;
-        }
         let matches = if caller.is_empty() {
             m.dir == dir
         } else {
             m.caller == caller
         };
-        if matches {
+        if matches && valid(&m.session) && path.file_stem().is_some_and(|s| s == m.session.as_str())
+        {
             return Ok(m.session);
         }
     }
@@ -849,6 +856,32 @@ mod tests {
             caller(|k| Some(k.into())),
             "CODEX_THREAD_ID:CODEX_THREAD_ID"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_checks_full_headers_and_matches_the_filename() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("sessions");
+        let dir = "画图".repeat(512);
+        let mut task = Session::open(home.path(), None, false, "a".into(), dir.clone())?;
+        task.record("direct", "wait")?;
+        let id = task.id.clone();
+        let path = task.log_path().to_owned();
+        drop(task);
+
+        // A header with no events is not resumable even if it spans
+        // several reads. A copy at another name cannot select this task.
+        let full = fs::read_to_string(&path)?;
+        let header = full.split_inclusive('\n').next().unwrap();
+        fs::write(&path, header)?;
+        fs::write(root.join(format!("{}.jsonl", Uuid::new_v4())), &full)?;
+        fs::write(root.join(format!("{id}.jsonl.cursor")), &full)?;
+        let error = latest(&root, "a", "elsewhere").unwrap_err();
+        assert!(error.to_string().contains("no matching task"));
+        fs::write(&path, &full)?;
+        assert_eq!(latest(&root, "", &dir)?, id);
+        assert_eq!(latest(&root, "a", "elsewhere")?, id);
         Ok(())
     }
 

@@ -147,6 +147,61 @@ def benchmark_resume(binary, samples):
                 median_peak_rss_mib=round(statistics.median(peaks), 2))
 
 
+def benchmark_lookup(binary, samples):
+    """Measure use --continue on a live connection with unrelated tasks."""
+    with tempfile.TemporaryDirectory(prefix="cyberhand-lookup-") as home:
+        caller = str(uuid.uuid4())
+        env = dict(environment(home), CODEX_THREAD_ID=caller)
+        with service(binary, env) as pid, connection(binary, env) as send:
+            first = send("--no-cursor", "wait", "0")
+            assert first["status"] == "ok", first
+            sid = first["session"]
+            root = Path(home) / "sessions"
+            target = root / (sid + ".jsonl")
+            template = target.read_bytes()
+            assert json.loads(template.splitlines()[0])["caller"] == "CODEX_THREAD_ID:" + caller
+
+            epoch = 1_700_000_000
+
+            def measure(count, rank):
+                # A successful wait appends a receipt. Reset its timestamp
+                # outside the timed region so the same number of newer,
+                # unrelated logs must be skipped on every request.
+                stamp = epoch + (count - rank) * 4 + 2
+                times = []
+                for i in range(samples + 1):
+                    os.utime(target, (stamp, stamp))
+                    if i == 1:
+                        before = resources(pid)
+                    start = time.perf_counter_ns()
+                    result = send("--continue", "--no-cursor", "wait", "0")
+                    times.append((time.perf_counter_ns() - start) / 1e6)
+                    assert result["status"] == "ok" and result["session"] == sid, result
+                    assert result["execution"] == "daemon" and not result["cursor"], result
+                after = resources(pid)
+                first_ms = times.pop(0)
+                log(sessions=count, rank=rank, samples=samples, first_ms=round(first_ms, 3),
+                    median_ms=round(statistics.median(times), 3),
+                    p95_ms=round(sorted(times)[math.ceil(.95 * samples) - 1], 3),
+                    service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3), service=after)
+
+            measure(1, 1)
+            # Replace only equal-length UUIDs to preserve journal offsets.
+            # Locks and cursor markers share the directory with task logs.
+            for i in range(1, 1000):
+                other = str(uuid.uuid4())
+                path = root / (other + ".jsonl")
+                data = template.replace(sid.encode(), other.encode(), 1)
+                path.write_bytes(data.replace(caller.encode(), str(uuid.uuid4()).encode(), 1))
+                path.chmod(0o600)
+                stamp = epoch + i * 4
+                os.utime(path, (stamp, stamp))
+                path.with_suffix(".lock").touch()
+                path.with_suffix(".cursor").write_text(str(uuid.uuid4()))
+            for rank in (1, 32, 240):
+                measure(1000, rank)
+
+
 def benchmark_agent(binary, samples, idle):
     """Separate startup, tool round trips and waiting with the stop listener armed."""
     class AgentPeer(BaseHTTPRequestHandler):
@@ -457,6 +512,7 @@ if __name__ == "__main__":
     parser.add_argument("--move", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true", help="only benchmark exec journal recovery")
+    mode.add_argument("--lookup", action="store_true", help="measure use --continue in a large task directory")
     mode.add_argument("--xvfb-input", action="store_true", help="type and scroll in a Tk widget on a private Xvfb")
     mode.add_argument("--agent", action="store_true", help="measure local agent startup, wait tools and idle cost")
     args = parser.parse_args()
@@ -470,5 +526,7 @@ if __name__ == "__main__":
         benchmark_input(str(args.binary.resolve()), args.samples)
     elif args.resume:
         benchmark_resume(str(args.binary.resolve()), args.samples)
+    elif args.lookup:
+        benchmark_lookup(str(args.binary.resolve()), args.samples)
     else:
         benchmark(str(args.binary.resolve()), args.samples, args.stress, args.idle, args.move)
