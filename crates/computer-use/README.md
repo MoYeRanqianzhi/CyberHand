@@ -191,6 +191,13 @@ cargo test --release -p cyberhand-computer-use --test capture measure_screenshot
 cargo test --release -p cyberhand-computer-use --test capture measure_moving_regions -- --ignored --nocapture --test-threads=1
 ```
 
+在隔离的 X11 桌面上，可以分别测量启动输入设备及停止监听、建立采集连接及读取首张 320×200 原始画面的开销。每项测 240 次，每次都重新连接并释放资源，不注入输入。给 Xvfb 添加 `-extension MIT-SHM` 或 `-extension RANDR` 可核对缺少相应扩展时的行为。
+
+```sh
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+  cargo test --release -p cyberhand-computer-use --test capture measure_x11_connections -- --ignored --nocapture --test-threads=1
+```
+
 ## 跨进程调用
 
 可以自行托管服务，或连接同一桌面上由 `cyberhand use daemon start` 启动的服务。自行托管时，让一个进程在运行时线程上执行下面的程序。`serve` 会一直运行到收到停止请求或发生错误。它使用线程本地任务，适合直接在 `main` 中等待。

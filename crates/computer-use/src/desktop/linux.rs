@@ -17,12 +17,12 @@ use x11rb::{
     protocol::{
         Event,
         randr::{self, ConnectionExt as _, NotifyMask},
-        shm::ConnectionExt as _,
+        shm::{self, ConnectionExt as _},
         xfixes::{self, ConnectionExt as _},
         xinput::{self, ConnectionExt as _},
         xkb,
         xproto::*,
-        xtest::ConnectionExt as _,
+        xtest::{self, ConnectionExt as _},
     },
     rust_connection::RustConnection,
 };
@@ -92,8 +92,13 @@ pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Resu
     );
     let (conn, index) = x11rb::connect(None).context("stop keys require an X11 desktop")?;
     let root = conn.setup().roots[index].root;
+    // Resolve keyboard extensions alongside XFixes. A passive listener
+    // has no reason to query display outputs or require XTEST.
+    for extension in [xkb::X11_EXTENSION_NAME, xinput::X11_EXTENSION_NAME] {
+        conn.prefetch_extension_information(extension)?;
+    }
     let peers = PeerKeys::subscribe(&conn, root)?;
-    Native::connect(conn, root, Vec::new(), StopSource::shared(token))?
+    Native::connect(conn, root, None, StopSource::shared(token))?
         .watch(stop, Some(peers))
         .await
 }
@@ -486,19 +491,26 @@ pub(crate) fn open_monitors(
     {
         let version = conn.randr_query_version(1, 5)?.reply()?;
         if (version.major_version, version.minor_version) >= (1, 5) {
-            if watch {
+            let watching = if watch {
                 // Subscribe before reading geometry. A DPI or layout change
                 // can move outputs even when the root size is unchanged.
-                conn.randr_select_input(
+                Some(conn.randr_select_input(
                     root,
                     NotifyMask::SCREEN_CHANGE
                         | NotifyMask::CRTC_CHANGE
                         | NotifyMask::OUTPUT_CHANGE
                         | NotifyMask::RESOURCE_CHANGE,
-                )?
-                .check()?;
+                )?)
+            } else {
+                None
+            };
+            // The query follows the subscription on the same socket.
+            // Its reply is also the barrier for a checked subscription.
+            let monitors = active_monitors(conn, root)?;
+            if let Some(request) = watching {
+                request.check()?;
             }
-            return resolve_monitors(conn, active_monitors(conn, root)?);
+            return resolve_monitors(conn, monitors);
         }
     }
     Ok(vec![Monitor::root(size)])
@@ -574,11 +586,6 @@ struct SharedFrame {
 }
 impl SharedFrame {
     fn attach(conn: &RustConnection, len: usize) -> Result<Self> {
-        let version = conn.shm_query_version()?.reply()?;
-        ensure!(
-            (version.major_version, version.minor_version) >= (1, 2),
-            "MIT-SHM fd transfer unavailable"
-        );
         Self::map(conn, conn.generate_id()?, len)
     }
 
@@ -660,6 +667,12 @@ impl ScreenCapture {
 
     fn open_region(selected: Option<(&Display, Region)>) -> Result<Self> {
         let (conn, root, root_size) = display()?;
+        // Discover both extensions together. Negotiate fd transfer with
+        // the monitor queries, but create no mapping until the selected
+        // output and rectangle have been checked.
+        conn.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
+        conn.prefetch_extension_information(shm::X11_EXTENSION_NAME)?;
+        let shm = conn.shm_query_version().ok();
         let mut outputs = open_monitors(&conn, root, root_size, false)?;
         let (selected, region) = match selected {
             Some((d, region)) => (
@@ -677,7 +690,12 @@ impl ScreenCapture {
         };
         selected.display.check_region(region)?;
         let bytes = Self::frame_bytes(region.size)?;
-        let shared = SharedFrame::attach(&conn, bytes).ok();
+        // Missing or older MIT-SHM and rejected fd transfers all use
+        // GetImage on this connection, including remote X servers.
+        let shared = shm
+            .and_then(|request| request.reply().ok())
+            .filter(|v| (v.major_version, v.minor_version) >= (1, 2))
+            .and_then(|_| SharedFrame::attach(&conn, bytes).ok());
         Ok(Self {
             conn,
             root,
@@ -807,17 +825,24 @@ impl ScreenCapture {
 impl Native {
     pub fn open() -> Result<Self> {
         let (conn, root, size) = display()?;
-        let monitors = open_monitors(&conn, root, size, false)?;
-        conn.xtest_get_version(2, 2)?
-            .reply()
-            .context("XTEST is required")?;
-        Self::connect(conn, root, monitors, StopSource::default())
+        // Extension opcodes are local to the new connection. Queue the
+        // independent lookups before waiting for the first version reply.
+        // XI2 is still negotiated only when a stop listener is armed.
+        for extension in [
+            randr::X11_EXTENSION_NAME,
+            xtest::X11_EXTENSION_NAME,
+            xkb::X11_EXTENSION_NAME,
+            xinput::X11_EXTENSION_NAME,
+        ] {
+            conn.prefetch_extension_information(extension)?;
+        }
+        Self::connect(conn, root, Some(size), StopSource::default())
     }
 
     fn connect(
         conn: RustConnection,
         root: Window,
-        monitors: Vec<Monitor>,
+        size: Option<Point>,
         interrupt: StopSource,
     ) -> Result<Self> {
         // XKB reports group switches that have no corresponding core map
@@ -826,8 +851,8 @@ impl Native {
             .extension_information(xkb::X11_EXTENSION_NAME)?
             .is_some()
             && xkb::use_extension(&conn, 1, 0)?.reply()?.supported;
-        if xkb {
-            xkb::select_events(
+        let events = if xkb {
+            Some(xkb::select_events(
                 &conn,
                 xkb::ID::USE_CORE_KBD.into(),
                 Default::default(),
@@ -838,9 +863,22 @@ impl Native {
                     affect_state: xkb::StatePart::GROUP_STATE,
                     state_details: xkb::StatePart::GROUP_STATE,
                 }),
-            )?
-            .check()?;
-        }
+            )?)
+        } else {
+            None
+        };
+        // The checked keyboard subscription and XTEST version can share
+        // the RandR round trip. The passive listener subscribes even on
+        // servers without a physical input or capture backend.
+        let monitors = if let Some(size) = size {
+            let xtest = conn.xtest_get_version(2, 2)?;
+            let monitors = open_monitors(&conn, root, size, false)?;
+            xtest.reply().context("XTEST is required")?;
+            monitors
+        } else {
+            Vec::new()
+        };
+        events.map(VoidCookie::check).transpose()?;
         Ok(Self {
             root,
             conn,

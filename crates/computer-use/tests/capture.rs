@@ -223,6 +223,45 @@ async fn measure_moving_regions() -> Result<()> {
     Ok(())
 }
 
+// Each sample owns a fresh connection, including teardown. Keep the
+// stop listener armed only for one poll and never inject input. The
+// capture case includes the first validated pixel read and no JPEG.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private X11 desktop, run in release mode with --nocapture"]
+async fn measure_x11_connections() -> Result<()> {
+    use cyberhand_computer_use::{config::Stop, desktop::displays};
+    let display = displays()?.remove(0);
+    let region = Region {
+        at: display.origin,
+        size: [320, 200],
+    };
+    let stop = Stop::default();
+    let mut input = Vec::new();
+    let mut capture = Vec::new();
+    for _ in 0..240 {
+        let start = Instant::now();
+        {
+            let desktop = Desktop::open()?;
+            tokio::select! {
+                biased;
+                result = desktop.monitor(&stop) => result?,
+                _ = std::future::ready(()) => {}
+            }
+        }
+        input.push(start.elapsed());
+        let start = Instant::now();
+        {
+            let mut screen = ScreenCapture::for_region(&display, region)?;
+            assert_eq!(screen.frame()?.len(), 320 * 200 * 4);
+        }
+        capture.push(start.elapsed());
+    }
+    report("X11 input with stop listener", input);
+    report("X11 first 320x200 frame", capture);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an interactive desktop, run in release mode with --nocapture"]
 fn measure_capture_stages() -> Result<()> {

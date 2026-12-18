@@ -8,11 +8,11 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use std::{os::fd::OwnedFd, time::Instant};
 use tiny_skia::Pixmap;
 use x11rb::{
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         composite::{ConnectionExt as _, Redirect},
-        shape::{ConnectionExt as _, SK, SO},
+        shape::{self, ConnectionExt as _, SK, SO},
         xfixes::ConnectionExt as _,
         xinput::{self, ConnectionExt as _},
         xproto::*,
@@ -71,6 +71,9 @@ impl Window {
             screen.width_in_pixels.into(),
             screen.height_in_pixels.into(),
         ];
+        // SHAPE is needed for the empty input region. Discover its
+        // opcode with RandR before creating the window.
+        conn.prefetch_extension_information(shape::X11_EXTENSION_NAME)?;
         let outputs = open_monitors(&conn, root, size, true)?;
         let (id, gc) = (conn.generate_id()?, conn.generate_id()?);
         let window = conn.create_window(
