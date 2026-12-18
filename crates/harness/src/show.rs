@@ -2,7 +2,7 @@
 //! this window. Closing it never edits the task draft or runs a command.
 use crate::{
     Preview,
-    input::{Line, Reply},
+    input::{Action, Line, Reply},
     placement::usable,
     render::{Canvas, Frame},
     tooltip::Popup,
@@ -18,11 +18,15 @@ use winit::{
 };
 
 pub const WIDTH: f32 = 456.;
-pub const HEIGHT: f32 = 378.;
 pub const FIRST_ROW: f32 = 256.;
 pub const ROW_STEP: f32 = 42.;
 pub const REPLY_Y: f32 = FIRST_ROW + ROW_STEP * 2.;
 pub const REPLY_X: f32 = 58.;
+// The footer shares the rows' right inset. The entire capsule is one
+// target, including the label and the return symbol.
+pub const SUBMIT_X: f32 = WIDTH - 70.;
+pub const SUBMIT_Y: f32 = REPLY_Y + 46.;
+pub const HEIGHT: f32 = SUBMIT_Y + 37.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -38,6 +42,16 @@ enum Hit {
 }
 
 impl Hit {
+    // The editor may still contain a draft while a preset is selected.
+    // Only the active row determines the button state and the answer.
+    fn submission(self, reply: &Reply) -> Self {
+        match self {
+            Self::Sunset | Self::BlueHour => self,
+            Self::Other if reply.answer().is_some() => self,
+            _ => Self::None,
+        }
+    }
+
     fn step(self, forward: bool) -> Self {
         match (self, forward) {
             (Self::Sunset, true) | (Self::Other, false) => Self::BlueHour,
@@ -55,7 +69,8 @@ fn hit([x, y]: [f32; 2], can_send: bool) -> Hit {
     if (x - x.clamp(34., 422.)).hypot(y - y.clamp(34., 162.)) <= 14. {
         return Hit::Photo;
     }
-    if can_send && (x - 414.).hypot(y - REPLY_Y) <= 16. {
+    let dx = x - SUBMIT_X;
+    if can_send && (dx - dx.clamp(-33., 33.)).hypot(y - SUBMIT_Y) <= 17. {
         return Hit::Submit;
     }
     for (index, choice) in [Hit::Sunset, Hit::BlueHour, Hit::Other]
@@ -123,8 +138,6 @@ impl Showcase {
         let mut frame = Frame {
             scale,
             info: contents.info,
-            hover: Hit::Sunset as u8 as f32,
-            exhibit: [Hit::Sunset as u8 as f32, 0., 0., 0.],
             ..Frame::default()
         };
         let canvas = parent.canvas.detail(
@@ -147,14 +160,14 @@ impl Showcase {
             clicked: None,
         };
         view.window.set_ime_allowed(true);
-        view.layout(&mut parent.line);
+        view.layout(&mut parent.line, view.selected);
         view.canvas.draw(&view.frame)?;
         view.window.set_visible(true);
         Popup::focus(&view.window)?;
         Ok(view)
     }
 
-    fn layout(&mut self, line: &mut Line) {
+    fn layout(&mut self, line: &mut Line, selected: Hit) {
         let ink = self.reply.layout(line, &mut self.frame);
         self.canvas
             .renderer
@@ -163,11 +176,7 @@ impl Showcase {
             PhysicalPosition::new(self.frame.caret.round() as i32, self.reply.origin[1] as i32),
             PhysicalSize::new(1, ink.height),
         );
-        // Typing can create or remove the send target under a stationary
-        // pointer. A click must hit the icon that is visible now.
-        self.point([self.frame.exhibit[2], self.frame.exhibit[3]]);
-        self.changed = Instant::now();
-        self.window.request_redraw();
+        self.select(selected);
     }
 
     fn select(&mut self, hit: Hit) {
@@ -178,6 +187,17 @@ impl Showcase {
         if hit != Hit::Other {
             self.frame.exhibit[0] = self.frame.hover;
         }
+        // A key can change the answer or enable the button under a
+        // stationary pointer. Never release a press onto a new answer.
+        if self.pressed == Hit::Submit {
+            self.pressed = Hit::None;
+        }
+        self.frame.action = if hit.submission(&self.reply) == Hit::None {
+            Action::Disabled
+        } else {
+            Action::Send
+        };
+        self.point([self.frame.exhibit[2], self.frame.exhibit[3]]);
         self.changed = Instant::now();
         self.window.request_redraw();
     }
@@ -207,7 +227,7 @@ impl Showcase {
     }
 
     fn point(&mut self, point: [f32; 2]) {
-        let hover = hit(point, self.frame.action == crate::input::Action::Send);
+        let hover = hit(point, self.frame.action == Action::Send);
         self.frame.exhibit[2..].copy_from_slice(&point);
         if hover != self.hover {
             self.hover = hover;
@@ -240,7 +260,7 @@ impl Showcase {
                 ]);
                 if self.pressed == Hit::Other {
                     self.reply.place(position.x as f32, true);
-                    self.layout(line);
+                    self.layout(line, Hit::Other);
                 }
             }
             WindowEvent::CursorLeft { .. } => self.leave(),
@@ -249,14 +269,13 @@ impl Showcase {
                 self.modifiers = ModifiersState::empty();
                 if !self.reply.input.pending.is_empty() {
                     self.reply.input.pending.clear();
-                    self.layout(line);
+                    self.layout(line, self.selected);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Ime(event) => {
                 if self.reply.input.ime(event) {
-                    self.select(Hit::Other);
-                    self.layout(line);
+                    self.layout(line, Hit::Other);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -271,9 +290,7 @@ impl Showcase {
                 match key.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) if !key.repeat => return Ok(Hit::Close),
                     Key::Named(NamedKey::Enter) if !key.repeat => {
-                        if self.selected != Hit::Other || self.reply.answer().is_some() {
-                            return Ok(self.selected);
-                        }
+                        return Ok(self.selected.submission(&self.reply));
                     }
                     Key::Named(key @ (NamedKey::Tab | NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
                         let forward = key == NamedKey::ArrowDown
@@ -287,8 +304,7 @@ impl Showcase {
                     _ if (self.selected == Hit::Other || typed)
                         && self.reply.input.edit_key(&key, self.modifiers) =>
                     {
-                        self.select(Hit::Other);
-                        self.layout(line);
+                        self.layout(line, Hit::Other);
                     }
                     _ => {}
                 }
@@ -301,12 +317,11 @@ impl Showcase {
                 if state.is_pressed() {
                     self.pressed = self.hover;
                     if self.hover == Hit::Other {
-                        self.select(Hit::Other);
                         self.reply.place(
                             self.frame.exhibit[2] * self.frame.scale,
                             self.modifiers.shift_key(),
                         );
-                        self.layout(line);
+                        self.layout(line, Hit::Other);
                     } else if self.glass && self.hover == Hit::Photo {
                         // A ripple stays at the press, even when the
                         // pointer immediately moves to another target.
@@ -318,7 +333,7 @@ impl Showcase {
                 } else if std::mem::take(&mut self.pressed) == self.hover {
                     match self.hover {
                         Hit::Close => return Ok(Hit::Close),
-                        Hit::Submit if self.reply.answer().is_some() => return Ok(Hit::Other),
+                        Hit::Submit => return Ok(self.selected.submission(&self.reply)),
                         Hit::Sunset | Hit::BlueHour if self.reply.input.pending.is_empty() => {
                             self.select(self.hover);
                         }
@@ -385,9 +400,37 @@ mod tests {
             assert_eq!(hit([x, FIRST_ROW + ROW_STEP], false), Hit::BlueHour);
             assert_eq!(hit([x, REPLY_Y], false), Hit::Other);
         }
-        assert_eq!(hit([414., REPLY_Y], true), Hit::Submit);
-        assert_eq!(hit([397., REPLY_Y], true), Hit::Other);
+        assert_eq!(hit([414., REPLY_Y], true), Hit::Other);
+        for dx in [-49., -20., 0., 28., 49.] {
+            assert_eq!(hit([SUBMIT_X + dx, SUBMIT_Y], true), Hit::Submit);
+            assert_eq!(hit([SUBMIT_X + dx, SUBMIT_Y], false), Hit::None);
+        }
+        assert_eq!(hit([SUBMIT_X + 48., SUBMIT_Y - 16.], true), Hit::None);
+        assert_eq!(hit([SUBMIT_X, SUBMIT_Y - 18.], true), Hit::None);
+        assert_eq!(hit([SUBMIT_X, SUBMIT_Y + 18.], true), Hit::None);
         Ok(())
+    }
+
+    #[test]
+    fn submit_follows_the_selected_row_and_waits_for_committed_text() {
+        use winit::event::Ime;
+        let mut line = Line::new(WIDTH as u32, 1.);
+        let mut reply = Reply::new(&mut line, 1.);
+        assert_eq!(Hit::Sunset.submission(&reply), Hit::Sunset);
+        assert_eq!(Hit::BlueHour.submission(&reply), Hit::BlueHour);
+        assert_eq!(Hit::Other.submission(&reply), Hit::None);
+        reply.input.replace("  \u{3000}");
+        assert_eq!(Hit::Other.submission(&reply), Hit::None);
+        reply.input.replace("warmer");
+        assert_eq!(Hit::Other.submission(&reply), Hit::Other);
+        assert_eq!(Hit::BlueHour.submission(&reply), Hit::BlueHour);
+        assert_eq!(Hit::Sunset.submission(&reply), Hit::Sunset);
+        assert_eq!(reply.answer(), Some("warmer"));
+        assert!(reply.input.ime(Ime::Preedit("lan".into(), None)));
+        assert_eq!(Hit::Other.submission(&reply), Hit::None);
+        assert!(reply.input.ime(Ime::Commit("蓝".into())));
+        assert_eq!(Hit::Other.submission(&reply), Hit::Other);
+        assert_eq!(reply.answer(), Some("warmer蓝"));
     }
 
     #[test]

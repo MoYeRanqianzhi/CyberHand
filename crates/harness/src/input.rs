@@ -814,11 +814,6 @@ impl Reply {
         frame.caret += left;
         frame.anchor += left;
         frame.composition = frame.composition.map(|x| x + left);
-        frame.action = if self.answer().is_some() {
-            Action::Send
-        } else {
-            Action::Disabled
-        };
         let indent = if frame.filled { 0. } else { 2. };
         let mut ink = line.popup_text(
             frame.text_width as u32,
@@ -1111,7 +1106,7 @@ impl Line {
     // Keep the artwork, metadata, question and choices on a shared
     // logical grid. The same glyph mask works over live and sampled glass.
     pub fn show_text(&mut self, scale: f32) -> crate::tooltip::Contents {
-        use crate::show::{FIRST_ROW, HEIGHT, REPLY_X, ROW_STEP, WIDTH};
+        use crate::show::{FIRST_ROW, HEIGHT, REPLY_X, ROW_STEP, SUBMIT_X, SUBMIT_Y, WIDTH};
         let (title, labels) = if self.chinese {
             ("你更喜欢哪种色调？", ["暖霞", "蓝调"])
         } else {
@@ -1163,6 +1158,27 @@ impl Line {
                 Align::Left,
             );
         }
+        add(
+            if self.chinese {
+                "↑ ↓ 切换选项   ·   Esc 取消"
+            } else {
+                "↑ ↓ Select   ·   Esc Cancel"
+            },
+            28.,
+            SUBMIT_Y,
+            12.,
+            280.,
+            Align::Left,
+        );
+        // Center the label and return symbol together inside the button.
+        add(
+            if self.chinese { "提交" } else { "Submit" },
+            SUBMIT_X - 42.,
+            SUBMIT_Y,
+            14.,
+            62.,
+            Align::Center,
+        );
         self.popup_text(
             (WIDTH * scale).round() as u32,
             (HEIGHT * scale).round() as u32,

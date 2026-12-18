@@ -391,6 +391,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
         scale,
         info: labels.info,
         hover: 1.,
+        action: Action::Send,
         exhibit: [1., 5., 186., 92.],
         ..Frame::default()
     };
@@ -440,6 +441,8 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     // its last palette while the active row and insertion point move.
     frame.hover = 3.;
     frame.blink = 1.;
+    frame.action = Action::Disabled;
+    let disabled = target.draw(&renderer, &frame)?.to_vec();
     reply.input.replace(if line.chinese {
         "保留蓝调，加一点暖光"
     } else {
@@ -447,12 +450,62 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     });
     let ink = reply.layout(&mut line, &mut frame);
     renderer.update_ink(reply.origin, ink.width, ink.height, &ink.mask);
+    frame.action = Action::Send;
     let other = target.draw(&renderer, &frame)?.to_vec();
     assert_eq!(other[..at(0, 400)], cool[..at(0, 400)]);
     let caret = at(frame.caret as usize, (show::REPLY_Y * scale) as usize);
     assert!(other[caret + 2] > 180);
-    let arrow = at(828, (show::REPLY_Y * scale) as usize);
-    assert!(other[arrow + 2] > 220 && cool[arrow + 2] < 180);
+    // Every valid answer shares the footer. The return symbol and label
+    // stay visible when the last row is empty, with reduced contrast.
+    let footer = at(0, ((show::SUBMIT_Y - 18.) * scale) as usize);
+    assert_eq!(base[footer..], cool[footer..]);
+    assert_eq!(base[footer..], other[footer..]);
+    let button = |x: f32, y: f32| {
+        at(
+            ((show::SUBMIT_X + x) * scale) as usize,
+            ((show::SUBMIT_Y + y) * scale) as usize,
+        )
+    };
+    let arrow = button(24., 2.);
+    // Locate an actual letter in the uploaded mask independently of
+    // locale, font metrics and the colors produced by the shader.
+    let glyph = (0..(20. * scale) as usize)
+        .flat_map(|i| {
+            let y = i as f32 / scale - 10.;
+            (button(-40., y)..button(17., y)).step_by(4)
+        })
+        .max_by_key(|&i| labels.mask[i / 4])
+        .unwrap();
+    assert!(labels.mask[glyph / 4] > 220);
+    // The pearl gradient loses red toward the baseline. Green stays
+    // bright across the whole stroke and contrasts with the blue lens.
+    for point in [arrow, glyph] {
+        assert!(base[point + 1] > 220);
+        assert!(disabled[point + 1] > 85 && disabled[point + 1] < 175);
+    }
+    frame.exhibit[1] = 6.;
+    let over = target.draw(&renderer, &frame)?;
+    assert_eq!(other[..footer], over[..footer]);
+    let fill = button(-38., 0.);
+    assert!(over[fill + 2] > other[fill + 2]);
+    frame.exhibit[1] = 0.;
+
+    // Live glass has a second text layer. The label is painted once,
+    // directly on the button, while the keyboard hints use that layer.
+    frame.live = true;
+    let mut live = offscreen::Offscreen::new(&renderer.gpu.device, w, h * 2, format);
+    let layers = live.draw(&renderer, &frame)?;
+    let mask = &layers[at(0, h as usize)..];
+    assert!(layers[glyph + 1] > 220 && layers[arrow + 1] > 220);
+    assert!(mask[footer..].iter().any(|&a| a > 180));
+    for y in ((show::SUBMIT_Y - 16.) * scale) as usize..((show::SUBMIT_Y + 16.) * scale) as usize {
+        assert!(
+            mask[at(((show::SUBMIT_X - 50.) * scale) as usize, y)..at(w as usize, y)]
+                .iter()
+                .all(|&a| a == 0)
+        );
+    }
+    frame.live = false;
 
     let Some(dir) = std::env::var_os("CYBERHAND_HARNESS_PREVIEW") else {
         return Ok(());
@@ -468,6 +521,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     };
     write("show-cool.png", &cool)?;
     write("show-answer.png", &other)?;
+    write("show-disabled.png", &disabled)?;
     reply.input.place(0, false);
     reply.input.place(usize::MAX, true);
     reply.input.replace("");
