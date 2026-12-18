@@ -48,112 +48,135 @@ impl Activity {
     }
 }
 
-pub(super) struct Worker {
-    display: Display,
-    size: Point,
-    request: SyncSender<(Region, Request)>,
+// In-process surfaces stay bound to one output and size. The isolated
+// process owns its own binding and can replace it between requests.
+pub(super) enum Worker {
+    Local {
+        display: Display,
+        size: Point,
+        send: SyncSender<(Point, Request)>,
+    },
     #[cfg(windows)]
-    isolated: bool,
+    Isolated(SyncSender<((Display, Region), Request)>),
+}
+
+impl Worker {
+    fn submit(&self, display: &Display, region: Region, request: Request) -> Result<(), Request> {
+        // A zero-capacity rendezvous can only succeed while the worker
+        // is waiting. No request can land in an expiring worker's queue.
+        fn submit_to<T>(
+            send: &SyncSender<(T, Request)>,
+            target: T,
+            request: Request,
+        ) -> Result<(), Request> {
+            send.try_send((target, request)).map_err(|err| match err {
+                TrySendError::Full((_, request)) | TrySendError::Disconnected((_, request)) => {
+                    request
+                }
+            })
+        }
+        match self {
+            #[cfg(windows)]
+            Self::Isolated(send) => submit_to(send, (display.clone(), region), request),
+            Self::Local {
+                display: bound,
+                size,
+                send,
+            } if bound == display && *size == region.size => submit_to(send, region.at, request),
+            Self::Local { .. } => Err(request),
+        }
+    }
 }
 
 impl Desktop {
     pub(crate) async fn capture_jpeg(&self, display: &Display, region: Region) -> Result<Encoding> {
         let (mut request, ready) = oneshot::channel();
-        // The allocation belongs to the output and dimensions. Each read
-        // carries its own checked origin, including the first one after a pan.
-        if let Some(worker) = self.screenshots.take().filter(|w| {
-            // The isolated worker can also replace a differently sized surface.
-            #[cfg(windows)]
-            if w.isolated {
-                return w.display == *display;
-            }
-            w.display == *display && w.size == region.size
-        }) {
-            // A zero-capacity rendezvous can only succeed while the worker
-            // is waiting. No request can land in an expiring worker's queue.
-            match worker.request.try_send((region, request)) {
+        if let Some(worker) = self.screenshots.take() {
+            match worker.submit(display, region, request) {
                 Ok(()) => {
                     self.screenshots.set(Some(worker));
                     return ready.await.context("screenshot worker stopped")?;
                 }
-                Err(TrySendError::Full(r) | TrySendError::Disconnected(r)) => request = r.1,
+                Err(unsent) => request = unsent,
             }
         }
 
         let permit = SLOTS.acquire().await?;
-        let (send, receive) = mpsc::sync_channel::<(Region, Request)>(0);
         let output = display.clone();
+        let thread = thread::Builder::new().name("cyberhand-screenshot".into());
         #[cfg(windows)]
-        let isolated = self.isolate_capture && process::large(region);
-        thread::Builder::new()
-            .name("cyberhand-screenshot".into())
-            .spawn(move || {
+        if self.isolate_capture && process::large(region) {
+            let (send, receive) = mpsc::sync_channel(0);
+            thread.spawn(move || {
                 let _permit = permit;
-                #[cfg(windows)]
-                if isolated {
-                    return process::serve(output, region, request, receive);
+                process::serve((output, region), request, receive);
+            })?;
+            self.screenshots.set(Some(Worker::Isolated(send)));
+            return ready.await.context("screenshot worker stopped")?;
+        }
+
+        let (send, receive) = mpsc::sync_channel::<(Point, Request)>(0);
+        thread.spawn(move || {
+            let _permit = permit;
+            let setup = ScreenCapture::for_region(&output, region)
+                .and_then(|screen| Ok((screen, Encoder::new(region.size)?)));
+            let (mut screen, mut encoder) = match setup {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = request.send(Err(e));
+                    return;
                 }
-                let setup = ScreenCapture::for_region(&output, region)
-                    .and_then(|screen| Ok((screen, Encoder::new(region.size)?)));
-                let (mut screen, mut encoder) = match setup {
-                    Ok(pair) => pair,
+            };
+            let mut at = region.at;
+            #[cfg(windows)]
+            let mut activity = Activity::default();
+            loop {
+                if request.is_closed() {
+                    break;
+                }
+                let pixels = match screen.frame_at(at) {
+                    Ok(frame) => frame,
                     Err(e) => {
                         let _ = request.send(Err(e));
-                        return;
+                        break;
                     }
                 };
-                let mut at = region.at;
-                #[cfg(windows)]
-                let mut activity = Activity::default();
-                loop {
-                    if request.is_closed() {
-                        break;
-                    }
-                    let pixels = match screen.frame_at(at) {
-                        Ok(frame) => frame,
-                        Err(e) => {
-                            let _ = request.send(Err(e));
-                            break;
-                        }
-                    };
-                    let (image, result) = oneshot::channel();
-                    if request.send(Ok(result)).is_err() || image.is_closed() {
-                        break;
-                    }
-                    let encoded = encoder.compress(pixels).map(|jpeg| jpeg.into_owned());
-                    #[cfg(windows)]
-                    let moving = encoded
-                        .as_ref()
-                        .is_ok_and(|jpeg| activity.moving(jpeg.len()));
-                    // A failed codec need not be reusable. Retire it along
-                    // with the surface after delivering the error.
-                    let failed = encoded.is_err();
-                    if image.send(encoded).is_err() || failed {
-                        break;
-                    }
-                    // A burst may reuse one surface. Keep the other slot
-                    // available for another controller or a cancelled encode.
-                    if SLOTS.available_permits() == 0 {
-                        break;
-                    }
-                    let Ok((crop, next)) = receive.recv_timeout(IDLE) else {
-                        break;
-                    };
-                    // Wait for another live request before starting the device.
-                    #[cfg(windows)]
-                    if !next.is_closed() && moving {
-                        screen.prepare_stream();
-                    }
-                    at = crop.at;
-                    request = next;
+                let (image, result) = oneshot::channel();
+                if request.send(Ok(result)).is_err() || image.is_closed() {
+                    break;
                 }
-            })?;
-        self.screenshots.set(Some(Worker {
+                let encoded = encoder.compress(pixels).map(|jpeg| jpeg.into_owned());
+                #[cfg(windows)]
+                let moving = encoded
+                    .as_ref()
+                    .is_ok_and(|jpeg| activity.moving(jpeg.len()));
+                // A failed codec need not be reusable. Retire it along
+                // with the surface after delivering the error.
+                let failed = encoded.is_err();
+                if image.send(encoded).is_err() || failed {
+                    break;
+                }
+                // A burst may reuse one surface. Keep the other slot
+                // available for another controller or a cancelled encode.
+                if SLOTS.available_permits() == 0 {
+                    break;
+                }
+                let Ok((origin, next)) = receive.recv_timeout(IDLE) else {
+                    break;
+                };
+                // Wait for another live request before starting the device.
+                #[cfg(windows)]
+                if !next.is_closed() && moving {
+                    screen.prepare_stream();
+                }
+                at = origin;
+                request = next;
+            }
+        })?;
+        self.screenshots.set(Some(Worker::Local {
             display: display.clone(),
             size: region.size,
-            request: send,
-            #[cfg(windows)]
-            isolated,
+            send,
         }));
         ready.await.context("screenshot worker stopped")?
     }

@@ -52,9 +52,9 @@ fn read_bytes(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn begin(child: &mut Child, display: &Display, region: Region) -> Result<()> {
+fn begin(child: &mut Child, target: &(Display, Region)) -> Result<()> {
     let stdin = child.stdin.as_mut().unwrap();
-    let mut message = serde_json::to_vec(&(display, region))?;
+    let mut message = serde_json::to_vec(target)?;
     message.push(b'\n');
     stdin.write_all(&message)?;
     let stdout = child.stdout.as_mut().unwrap();
@@ -71,10 +71,9 @@ fn begin(child: &mut Child, display: &Display, region: Region) -> Result<()> {
 }
 
 pub(super) fn serve(
-    display: Display,
-    mut region: Region,
+    mut target: (Display, Region),
     mut request: Request,
-    receive: Receiver<(Region, Request)>,
+    receive: Receiver<((Display, Region), Request)>,
 ) {
     let mut child = match start() {
         Ok(child) => child,
@@ -84,7 +83,7 @@ pub(super) fn serve(
         }
     };
     while !request.is_closed() {
-        if let Err(error) = begin(&mut child, &display, region) {
+        if let Err(error) = begin(&mut child, &target) {
             let _ = request.send(Err(error));
             break;
         }
@@ -100,7 +99,7 @@ pub(super) fn serve(
         let Ok(next) = receive.recv_timeout(IDLE) else {
             break;
         };
-        (region, request) = next;
+        (target, request) = next;
     }
     // A cancelled reader may leave the peer blocked writing a large JPEG.
     // Close both ends before waiting. Parent exit also closes the pipes.
@@ -139,8 +138,9 @@ pub fn capture_helper() -> Result<()> {
         }
         ensure!(line.last() == Some(&b'\n'), "invalid capture request");
         let (display, region): (Display, Region) = serde_json::from_slice(&line)?;
-        // Moving a crop can reuse the staging texture and DIB. The native
-        // read checks the new origin against the original output every time.
+        // Reuse the staging texture and DIB only for a pan on the same
+        // output. Even an equal-sized neighboring display needs a fresh
+        // native binding, encoder and activity history.
         let (screen, encoder) = match &mut current {
             Some((d, screen, encoder)) if *d == display && screen.size() == region.size => {
                 if moving {

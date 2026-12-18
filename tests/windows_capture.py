@@ -23,7 +23,7 @@ from resident import connection, environment, flags, service
 
 
 @contextmanager
-def marker(width, height):
+def marker(display):
     user, gdi = c.windll.user32, c.windll.gdi32
     assert user.SetThreadDpiAwarenessContext(ptr(-4))
     foreground = bind(user, "GetForegroundWindow", ptr)
@@ -36,12 +36,16 @@ def marker(width, height):
         assert age > 3000 and foreground() == active, "desktop in use"
 
     idle()
-    # If the pointer is on the primary, place the fixture under it without
+    # If the pointer is on this display, place the fixture under it without
     # moving it. A baked-in pointer would break the uniform color check.
+    ox, oy = display["origin"]
+    width, height = display["width"], display["height"]
     point = w.POINT()
     assert user.GetCursorPos(c.byref(point))
-    covers = 110 <= point.x < width - 110 and 110 <= point.y < height - 110
-    cx, cy = (point.x, point.y) if covers else (176, 176)
+    covers = 110 <= point.x - ox < width - 110 and 110 <= point.y - oy < height - 110
+    # Window placement and GDI use signed desktop coordinates. Pixel
+    # probes on a screenshot are local to the selected display.
+    cx, cy = (point.x, point.y) if covers else (ox + 176, oy + 176)
     create = bind(user, "CreateWindowExW", ptr, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
                   c.c_int, c.c_int, c.c_int, c.c_int, ptr, ptr, ptr, ptr)
     get_dc = bind(user, "GetDC", ptr, ptr)
@@ -73,7 +77,7 @@ def marker(width, height):
                     return
             raise AssertionError("marker obscured or not presented")
 
-        yield fill, cx, cy, covers
+        yield fill, cx - ox, cy - oy, covers
         idle()
     finally:
         user.ReleaseDC(None, desktop)
@@ -151,7 +155,7 @@ def exercise(binary):
             shot(primary, (1, 3, 31, 17))
             # Keep the scene fixed while alternating origins. Repainting a
             # uniform marker could let a worker reading the old crop pass.
-            with marker(w0, h0) as (fill, cx, cy, _):
+            with marker(primary) as (fill, cx, cy, _):
                 fill(True, split=True)
                 probes = [(cx - 24, cy, 12, False), (cx + 24, cy, 12, True)]
                 for probe in probes * 4:
@@ -159,7 +163,7 @@ def exercise(binary):
             assert not parent.children()
             snapshots = []
             for burst in range(3):
-                with marker(w0, h0) as (fill, cx, cy, covers):
+                with marker(primary) as (fill, cx, cy, covers):
                     # Odd widths exercise padded staging rows. The second
                     # origin forces a rebind without changing the dimensions.
                     odd = ((w0 - 64) | 1, (h0 - 64) | 1)
@@ -183,9 +187,22 @@ def exercise(binary):
                         shot(primary, (*at, *odd), probes=probes)
                     assert parent.children() == [worker]
                 for other in outputs:
-                    if other != primary:
+                    if other == primary:
+                        continue
+                    if min(other["width"], other["height"]) >= 256:
+                        # Switch between equal-sized crops so a size change
+                        # alone cannot invalidate the previous binding.
+                        with marker(other) as (paint, x, y, _):
+                            shot(primary, (0, 0, 96, 96))
+                            for white in [False, True]:
+                                paint(white)
+                                shot(other, (x - 48, y - 48, 96, 96), probes=[(x, y, 28, white)])
+                            shot(other, probes=[(x, y, 28, True)])
+                    else:
                         shot(other)
+                    assert parent.children() == [worker], "switch restarted the capture process"
                 shot(primary)
+                assert parent.children() == [worker], "return to primary restarted the capture process"
                 end = time.monotonic()
                 for delay in ([1, 3, 13] if burst == 2 else [1]):
                     time.sleep(max(0, end + delay - time.monotonic()))

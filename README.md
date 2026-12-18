@@ -650,7 +650,7 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试使用 Tk 把色块从副屏拖到主屏，用按下、移动和释放事件及两屏前后截图确认落点，只在专用的 Xvfb 中执行。
 
-在空闲的 Windows 桌面运行 `python tests/windows_capture.py target/release/cyberhand.exe --interactive`，需要 Pillow 和 psutil。测试会在主屏短暂显示黑白色块，不发送输入。它先用系统读点确认颜色已变化，再逐张核验 JPEG，并检查采集进程复用、断开和退出后的内存。主屏至少需要 1024×640。若连接了其他屏幕，还会检查切屏后的截图尺寸和原点。
+在空闲的 Windows 桌面运行 `python tests/windows_capture.py target/release/cyberhand.exe --interactive`，需要 Pillow 和 psutil。测试会在屏幕上短暂显示黑白色块，不发送输入。它先用系统读点确认颜色已变化，再逐张核验 JPEG，并检查采集进程复用、断开和退出后的内存。主屏至少需要 1024×640。若连接了其他屏幕，还会检查切屏后的截图尺寸、原点和子进程复用，并在至少 256×256 的副屏上核验同尺寸跨屏裁剪和整屏截图的像素。
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 tests/displays.py target/release/cyberhand --xvfb
