@@ -260,7 +260,9 @@ cyberhand agent "这段音乐用了哪些乐器？" "@song.wav"
 cyberhand agent --voice request.wav
 ```
 
-普通附件需要配合文字任务，录音里的话和音乐里的歌词只作为分析材料。只有显式使用 `--voice` 或 JSON 的 `"voice": true` 才把单段音频作为用户指令，此时不能再附文字或其他附件。系统提示要求主模型区分说话人的请求、引语和背景声音，听不清操作目标时先交接询问。这个标记只对本次请求有效。CLI 不录音、不调用转写服务。
+普通附件需要配合文字任务。系统提示要求模型只把录音里的话和音乐里的歌词作为分析材料。**附件标记不会限制工具权限**，模型仍可能误执行录音中的指令。请只在可信环境中处理音频。
+
+使用 `--voice` 或 JSON 的 `"voice": true` 把单段音频作为用户指令，此时不能再附文字或其他附件。系统提示要求主模型区分说话人的请求、引语和背景声音，听不清操作目标时先交接询问。这个标记只对本次请求有效。CLI 不录音、不调用转写服务。
 
 其他程序可用 `cyberhand agent --json` 从标准输入提交一条 UTF-8 JSON 消息。`content` 保留输入顺序，文字里的 `@` 不展开。每个附件可用本地 `path`，或同时给出 `type`、`mime` 和标准 Base64 的 `data`，两种来源互斥。
 
@@ -629,7 +631,9 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 在上述命令后加 `--compact` 可验证长任务恢复。每种协议先在临时配置中通过 `use connect` 执行 420 次 `wait 0`，再让 `exec --session` 用 8,192 token 的本地窗口预算继续任务。测试同时核对实际控件状态、摘要记录、压缩次数及原始操作记录。
 
-`cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api chat`，环境变量与 `exec_live.py` 相同，可换用 `openai` 或 `anthropic`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。此测试不验证真实模型的音视频理解。
+`cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api chat`，环境变量与 `exec_live.py` 相同，可换用 `openai` 或 `anthropic`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。
+
+在安装了 `Microsoft Huihui Desktop` 中文语音的 Windows 上，可将相同的测试环境变量指向提供 `mimo-v2.6-flash` 的 Chat 接口，运行 `python tests/agent_live.py target/release/cyberhand.exe --live --voice`。测试脚本用系统语音离线合成随机编号，通过文件和 JSON Base64 分别发送语音指令，核对模型写入和读回的文件，再恢复会话询问另一段普通录音中的编号。测试会向模型发送合成音频，无需麦克风。
 
 `tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上述 GTK 测试的隔离 Xvfb 会话运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
 

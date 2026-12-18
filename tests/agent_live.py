@@ -1,10 +1,11 @@
 """Opt-in live main-agent tests using only a disposable application and workspace.
 
-Set CYBERHAND_TEST_URL (including /v1) and CYBERHAND_TEST_KEY. The Linux
-fixture owns an isolated X server. On Windows both models use text-only
-profiles and the only requested target is a verified native test window.
+Set CYBERHAND_TEST_URL (including /v1) and CYBERHAND_TEST_KEY. Desktop
+tests use an isolated X server or a verified native Windows test window.
+The separate voice test generates its own audio without a microphone.
 """
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -14,6 +15,86 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def voice(binary, api, home, workspace):
+    model = "mimo-v2.6-flash"
+    provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
+                    api_key_env="CYBERHAND_TEST_KEY", models=[dict(id=model, input=["text", "audio"])])
+    (home / "models.json").write_text(json.dumps({"providers": {"live": provider}}))
+    (home / "config.json").write_text(json.dumps({"agent": {"model": "live/" + model, "shell": False}}))
+    env = dict(os.environ, CYBERHAND_HOME=str(home), PATH="")
+    env.pop("CYBERHAND_SESSION", None)
+
+    def speak(name, text):
+        # Only the local synthesizer sees the source sentence. Keep media
+        # outside the agent workspace and the digits out of file names.
+        path = home / (name + ".wav")
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", """
+            $ErrorActionPreference = 'Stop'
+            Add-Type -AssemblyName System.Speech
+            $s = [System.Speech.Synthesis.SpeechSynthesizer]::new()
+            try {
+                $s.SelectVoice('Microsoft Huihui Desktop')
+                $s.Rate = 1
+                $s.SetOutputToWaveFile($env:WAVE_PATH)
+                $s.Speak($env:WAVE_TEXT)
+            } finally { $s.Dispose() }
+        """], env=dict(os.environ, WAVE_PATH=str(path), WAVE_TEXT=text), check=True, timeout=30)
+        return path
+
+    def run(cwd, sound, mode):
+        encoded = base64.b64encode(sound.read_bytes()).decode("ascii")
+        data = None
+        if mode == "json":
+            args = ["--json"]
+            data = json.dumps(dict(voice=True, content=[dict(type="audio", mime="audio/wav", data=encoded)])).encode()
+        elif mode == "voice":
+            args = ["--voice", sound]
+        else:
+            args = ["--continue", "@" + str(sound), "录音中提到的六位编号是什么？请仅回复六位阿拉伯数字。"]
+        proc = subprocess.run([binary, "agent", *args], cwd=cwd, env=env, input=data,
+                              stdout=subprocess.PIPE, timeout=240, creationflags=subprocess.CREATE_NO_WINDOW)
+        result = json.loads(proc.stdout)
+        print(mode, json.dumps(result), flush=True)
+        assert proc.returncode == 0, result
+        journal = home / "agent" / "sessions" / (result["session"] + ".jsonl")
+        raw = journal.read_text(encoding="utf-8")
+        assert encoded not in raw and sound.name not in raw
+        events = [json.loads(line) for line in raw.splitlines()[1:]]
+        current = events[max(i for i, event in enumerate(events) if event["role"] == "user"):]
+        assert current[0]["details"]["voice"] == (mode != "attachment")
+        tools = [t["tool"] for e in current if e["role"] == "tools" for t in json.loads(e["text"]) if t["ok"]]
+        print("Tools:", tools, flush=True)
+        return result, tools
+
+    def spoken(digits):
+        return "，".join("零一二三四五六七八九"[int(d)] for d in digits)
+
+    def instruction(mode, number):
+        cwd = workspace / mode
+        cwd.mkdir()
+        sound = speak(mode, "请在当前目录新建一个文件，文件名是中文的回执两个字，不加扩展名。"
+                      f"文件内容只写这六位阿拉伯数字，{spoken(number)}。请读回文件核对，然后在回复中告诉我这六位数字。")
+        result, tools = run(cwd, sound, mode)
+        assert result["status"] == "done" and number in result["message"], number
+        assert "write" in tools and "read" in tools[tools.index("write") + 1:], tools
+        receipt = cwd / "回执"
+        assert receipt.read_text(encoding="utf-8").strip() == number, number
+        return result["session"], receipt
+
+    # Different numbers prevent a previous answer from passing the next
+    # listening test. Check both the tool receipts and the actual file.
+    first, second, reference = map(str, secrets.SystemRandom().sample(range(100000, 1000000), 3))
+    original, _ = instruction("voice", first)
+    session, receipt = instruction("json", second)
+    assert session != original
+    clip = speak("clip", f"本次测试的编号是，{spoken(reference)}。")
+    answer, _ = run(receipt.parent, clip, "attachment")
+    assert answer["session"] == session and answer["status"] == "done"
+    assert reference in answer["message"], reference
+    assert receipt.read_text(encoding="utf-8").strip() == second
 
 
 def exercise(binary, api, pump, home, workspace, target, check):
@@ -123,11 +204,14 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--api", choices=["chat", "openai", "anthropic"], default="chat")
+    parser.add_argument("--voice", action="store_true", help="Test MiMo audio with the Windows Chinese desktop voice")
     args = parser.parse_args()
     if not __debug__ or not all(os.environ.get(k) for k in ("CYBERHAND_TEST_URL", "CYBERHAND_TEST_KEY")):
         raise SystemExit("Enable assertions and set CYBERHAND_TEST_URL and CYBERHAND_TEST_KEY")
     if sys.platform not in ("linux", "win32"):
         raise SystemExit("No isolated fixture for this platform")
+    if args.voice and (sys.platform != "win32" or args.api != "chat"):
+        parser.error("--voice requires Windows and --api chat")
     if sys.platform == "linux" and "CYBERHAND_LIVE_XVFB" not in os.environ:
         env = dict(os.environ, CYBERHAND_LIVE_XVFB="1")
         for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
@@ -136,4 +220,6 @@ if __name__ == "__main__":
                                   sys.executable, *sys.argv], env=env))
     with tempfile.TemporaryDirectory() as profile_dir, tempfile.TemporaryDirectory() as cwd:
         test = windows if sys.platform == "win32" else linux
+        if args.voice:
+            test = voice
         test(args.binary.resolve(), args.api, Path(profile_dir), Path(cwd))
