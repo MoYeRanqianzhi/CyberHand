@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     input::{Input, Voice},
-    placement::{HEIGHT, WIDTH},
+    placement::{HEIGHT, VOICE_WIDTH, WIDTH},
 };
 
 // Thin ridges and curved bands make it easy to see where light is bent
@@ -56,6 +56,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             }
         }
         let bg = Backdrop::blur(&desktop, w, h, 2.);
+        line.resize(w, 2.);
         let mut frame = Frame {
             scale: 2.,
             blink: 1.,
@@ -66,12 +67,12 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
         line.layout(&input, &mut frame);
         let format = TextureFormat::Rgba8Unorm;
         let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
-        let renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?;
+        let mut renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?;
         let mut target = offscreen::Offscreen::new(&renderer.device, w, h, format);
         // On a live desktop the shader supplies only reflections and
         // controls. Leave room for the compositor's separate text mask.
         let mut live = offscreen::Offscreen::new(&renderer.device, w, h + line.height, format);
-        let pixel = |x: u32, y: u32| (4 * (y * w + x)) as usize;
+        let mut surface_width = w;
         for (state, action, seconds) in [
             ("empty", Action::Voice, 0.),
             ("typing", Action::Send, 2.),
@@ -81,6 +82,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             ("attached", Action::Send, 0.7),
             ("long", Action::Send, 0.7),
             ("native", Action::Send, 1.2),
+            ("waiting", Action::Stop, 1.2),
             ("dictation", Action::Transcribe, 1.2),
             ("unavailable", Action::Disabled, 1.2),
         ] {
@@ -121,6 +123,21 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                     assert_eq!(input.activate(false), Some(Action::Stop));
                 }
             }
+            let full = w;
+            let w = if input.native() {
+                (VOICE_WIDTH * frame.scale) as u32
+            } else {
+                full
+            };
+            if surface_width != w {
+                surface_width = w;
+                line.resize(w, frame.scale);
+                renderer.resize_text(&line);
+                frame.backdrop_fraction = w as f32 / full as f32;
+                target = offscreen::Offscreen::new(&renderer.device, w, h, format);
+                live = offscreen::Offscreen::new(&renderer.device, w, h + line.height, format);
+            }
+            let pixel = |x: u32, y: u32| (4 * (y * w + x)) as usize;
             line.layout(&input, &mut frame);
             assert_eq!(frame.action, action);
             frame.blink = if input.native() { 0. } else { 1. };
@@ -135,17 +152,39 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 assert!(alpha(1118, 120) < 115);
                 assert!((1008..1068).all(|x| alpha(x, 120) < 13));
             } else {
-                let mut face = (1074..1162).filter(|&x| alpha(x, 120) > 115);
-                assert_eq!((face.next(), face.next_back()), (Some(1084), Some(1151)));
+                let mut face = (w - 174..w - 86).filter(|&x| alpha(x, 120) > 115);
+                assert_eq!(
+                    (face.next(), face.next_back()),
+                    (Some(w - 164), Some(w - 97))
+                );
             }
-            let speaking = matches!(state, "native" | "dictation");
-            if speaking {
-                // The meter and the keyboard/cancel switch are outside
-                // the text mask. Both must survive live composition.
-                assert!((858..983).filter(|&x| alpha(x, 120) > 190).count() > 30);
-                assert!((1008..1068).any(|x| alpha(x, 120) > 190));
+            if input.native() || action == Action::Transcribe {
+                // The keyboard/cancel switch is outside the text mask.
+                assert!((w - 240..w - 180).any(|x| alpha(x, 120) > 190));
+                let [left, right] = frame.wave.map(|x| ((92. + x) * 2.).round() as u32);
+                let mid = 120 - (frame.rise * 2.) as u32;
+                if input.ready_to_speak() {
+                    assert_eq!(frame.voice, VoiceUi::Ready);
+                    assert_eq!(frame.voice_seconds, None);
+                    assert!((left..right).all(|x| alpha(x, mid - 9) < 20));
+                    assert!((left..right).any(|x| alpha(x, mid) > 100));
+                } else {
+                    assert!((left..right).filter(|&x| alpha(x, mid) > 190).count() > 30);
+                    assert!((left..right).any(|x| alpha(x, mid - 9) > 180));
+                }
+                if input.native() {
+                    assert_eq!(left + right, w);
+                } else {
+                    assert!(left > w * 2 / 3);
+                }
             }
-            let clear = if speaking { 816 } else { 900 };
+            let clear = if input.native() {
+                w - 245
+            } else if action == Action::Transcribe {
+                816
+            } else {
+                900
+            };
             assert!(alpha(clear, 120) < 13);
             if state == "attached" || state == "long" {
                 // Both ends of the inline icon and the upper half
@@ -164,7 +203,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             // alpha shadow. This catches a shifted origin or mismatched
             // uniform layout even if the placement arithmetic is correct.
             let inside = |x, y| pixels[pixel(x, y) + 3] > 128;
-            assert_eq!((0..w).filter(|&x| inside(x, 120)).count(), 1120);
+            assert_eq!((0..w).filter(|&x| inside(x, 120)).count(), w as usize - 128);
             if state == "attached" || state == "long" {
                 // At 2x, each 40-DIP tile crosses the glass edge at
                 // y=184. Inspect both sides of the edge and the area
@@ -173,7 +212,15 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 assert!(!inside(228, 237));
                 assert_eq!(inside(372, 216), state == "attached");
             }
-            assert_eq!((0..h).filter(|&y| inside(w / 2, y)).count(), 128);
+            // A spoken turn centers its photo on the bottom lip. Check
+            // the card there and measure the glass beside it.
+            let column = if state == "native" {
+                assert!(inside(w / 2, 216) && !inside(w / 2, 237));
+                w / 2 + 80
+            } else {
+                w / 2
+            };
+            assert_eq!((0..h).filter(|&y| inside(column, y)).count(), 128);
             // The light side of a split desktop should remain clear even
             // when the prompt begins on the dark side.
             if i == "split" {
@@ -207,12 +254,10 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             }
             let Some(dir) = &dir else { continue };
             // Composite premultiplied pixels over the unblurred desktop.
-            for (p, bg) in pixels
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(desktop.as_chunks::<4>().0)
-            {
+            for (j, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let offset = (full - w) / 2;
+                let index = j as u32 / w * full + j as u32 % w + offset;
+                let bg = &desktop.as_chunks::<4>().0[index as usize];
                 let transmission = 255 - p[3] as u32;
                 for c in 0..3 {
                     p[c] =

@@ -74,7 +74,22 @@ impl Preview {
         if tooltip.visible.is_some() || since.elapsed() < DELAY {
             return Ok(());
         }
-        let Some(chip) = frame.chips.iter().find(|c| c.id == id) else {
+        // The compact voice strip only has thumbnail cards. Both anchors
+        // use the same origin as the text editor's inline file chips.
+        let center = if input.native() {
+            frame
+                .cards
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.x - TEXT_INSET)
+        } else {
+            frame
+                .chips
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.left + c.width * 0.5)
+        };
+        let Some(center) = center else {
             return Ok(());
         };
         let Some(file) = input.files.iter().find(|f| f.id == id) else {
@@ -91,7 +106,7 @@ impl Preview {
             canvas,
             scale,
             contents,
-            Some(chip.left + chip.width * 0.5),
+            Some(center),
             info.picture.as_ref(),
         )?);
         Ok(())

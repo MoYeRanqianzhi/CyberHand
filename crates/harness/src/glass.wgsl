@@ -13,7 +13,7 @@ struct Frame {
     centerY: f32, shadow: f32, halfHeight: f32, corner: f32,
     inset: f32, buttonRadius: f32, rise: f32, fileHover: f32,
     ripple: f32, cardSide: f32, info: vec2f,
-    textWidth: f32, speechOffset: f32, padding: vec2f,
+    textWidth: f32, speechOffset: f32, wave: vec2f,
     items: array<Item, 76>,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
@@ -61,6 +61,11 @@ fn luminance(c: vec3f) -> f32 {
 }
 
 fn behind(uv: vec2f) -> vec3f {
+    // A compact input uses the middle of the original desktop sample.
+    // Popup windows have their own sample and use info for their rows.
+    if u.info.x == 0. && u.info.y > 0. {
+        return textureSampleLevel(field, linear, vec2f(.5 + (uv.x - .5) * u.info.y, uv.y), 0.).rgb;
+    }
     return textureSampleLevel(field, linear, uv, 0.).rgb;
 }
 
@@ -222,7 +227,7 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
 fn speech(p: vec2f, base: vec4f) -> vec4f {
     let d = length(p) - 14.;
     var mark = 20.;
-    if u.voice == 2. {
+    if u.voice == 2. || u.voice == 4. {
         let edge = abs(box(p, vec2f(7.7, 5.5), 1.9)) - .65;
         let dotX = p.x - 3.3 * clamp(round(p.x / 3.3), -1., 1.);
         let keys = length(vec2f(dotX, p.y + 1.7)) - .83;
@@ -244,14 +249,36 @@ fn speech(p: vec2f, base: vec4f) -> vec4f {
 }
 
 // The preview animates synthetic levels without sampling a microphone.
+// Evaluate only the closest bar, even when the wave spans the editor.
 fn waveform(p: vec2f, base: vec4f, t: f32) -> vec4f {
-    let i = clamp(round(p.x / 5.), -6., 6.);
-    let level = sin(5.3 * t + .85 * i) + .6 * sin(8.1 * t - 1.5 * i);
-    let h = 1.3 + (5.2 + 3. * level) * bell(i / 4.65);
-    let d = length(vec2f(p.x - i * 5., max(0., abs(p.y) - h))) - 1.32;
-    let tint = mix(vec3f(.37, .97, 1.), vec3f(.84, .73, 1.), .5 + i / 12.);
-    var layer = coat(base, vec3f(.07, .16, .55), .62 * bell((d - .22) / 1.48));
-    return coat(layer, mix(tint, vec3f(1.), .48 - .036 * p.y), inside(d));
+    let radius = (u.wave.y - u.wave.x) * .5;
+    let count = floor((radius - 2.) / 5.);
+    let i = clamp(round(p.x / 5.), -count, count);
+    let x = i / count;
+    let edge = 1. - smoothstep(.72, 1.15, abs(x));
+    let offset = p.x - i * 5.;
+    // A quiet dotted line signals that the next utterance needs a tap.
+    // No animated levels or ticking clock while waiting.
+    if u.voice == 4. {
+        let halfLabel = (.5 * u.pixels.x - u.textOrigin.x - u.caret) / u.scale;
+        let fade = edge * smoothstep(7., 15., abs(i * 5.) - halfLabel);
+        let d = length(vec2f(offset, p.y)) - 1.13;
+        let ink = coat(base, vec3f(.14, .22, .6), .32 * fade * bell(d / 1.25));
+        return coat(ink, vec3f(.86, .97, 1.), .76 * fade * inside(d));
+    }
+    let wave = .5 + .5 * sin(i * .47 + 5.3 * t + .96 * sin(i * .69 - 3.1 * t));
+    let grain = .5 + .5 * sin(i * 1.88 - 8.2 * t);
+    let level = (.18 + .82 * wave) * (.54 + .46 * grain);
+    let h = .55 + select(12.8, 8.6, u.voice == 3.) * edge * level;
+    let d = length(vec2f(offset, max(0., abs(p.y) - h))) - 1.38;
+    let tint = mix(vec3f(.29, .95, 1.), vec3f(.84, .64, 1.), smoothstep(-.85, .91, x));
+    // Fade each halo within its own pitch. Adjacent bars can have very
+    // different heights and would otherwise leave a vertical seam.
+    let halo = 1. - smoothstep(1.5, 2.5, abs(offset));
+    var layer = coat(base, vec3f(.07, .16, .55), .60 * halo * bell((d - .22) / 1.48));
+    layer = coat(layer, tint, .21 * edge * halo * bell(d / 3.6));
+    let shine = .44 - .025 * p.y + .2 * bell((offset + .5) / .55);
+    return coat(layer, mix(tint, vec3f(1.), shine), inside(d));
 }
 
 // Tile and inline glyphs use the same 40-unit drawing grid. The small
@@ -501,8 +528,12 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         body = button(control, body, t);
     } else if u.voice > 0. && abs(control.x + u.speechOffset) < 16. {
         body = speech(control + vec2f(u.speechOffset, 0.), body);
-    } else if u.voice >= 2. && maskSize.x - u.textWidth > (u.speechOffset + 1.) * u.scale && abs(control.x + 99.) < 36. {
-        body = waveform(control + vec2f(99., 0.), body, t);
+    } else if label.x >= u.wave.x * u.scale && label.x < u.wave.y * u.scale &&
+               (u.voice != 4. || min(label.x, maskSize.x - label.x) < u.caret - 7. * u.scale) {
+        // At rest leave the center clear for the tap prompt. Its left
+        // edge is the inactive caret, mirrored about the lens center.
+        let waveX = label.x / u.scale - (u.wave.x + u.wave.y) * .5;
+        body = waveform(vec2f(waveX, p.y + u.rise), body, t);
     } else if all(label >= vec2f(0.)) && label.x < u.textWidth && label.y < maskSize.y {
         // Read the defocused field along the text midline. A local ink
         // choice leaves unused space completely clear, even across a split

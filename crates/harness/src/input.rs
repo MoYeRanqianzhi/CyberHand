@@ -11,7 +11,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
     FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
-use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
+use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 // A control byte has a grapheme boundary on both sides, even next to
@@ -102,25 +102,38 @@ pub enum Voice {
     Dictation,
 }
 
-/// The secondary button is present when the task already owns the main
-/// action. During speech it switches back to typing or cancels dictation.
+/// A native voice turn can end without leaving the voice interface.
+/// Ready holds no start time, so restoring a window or completing a
+/// request cannot begin a new utterance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Text,
+    Dictating,
+    Ready,
+    Speaking(Instant),
+}
+
+/// The shader uses the same discriminants to draw the secondary button
+/// and the meter. Only Speaking and Ready replace the text editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
-pub enum VoiceIcon {
+pub enum VoiceUi {
     #[default]
     None = 0,
     Wave = 1,
-    Keyboard = 2,
-    Cancel = 3,
+    Speaking = 2,
+    Dictating = 3,
+    Ready = 4,
 }
 
-impl VoiceIcon {
+impl VoiceUi {
     pub fn reserved(self, available: f32) -> f32 {
         // On a narrow display keep the editing area and both buttons.
         // The decorative meter is the first thing to give up space.
         match self {
             Self::None => 0.,
-            Self::Keyboard | Self::Cancel if available >= 260. => SPEECH_OFFSET + 76.,
+            Self::Dictating => SPEECH_OFFSET + (available - 150.).clamp(36., 76.),
             _ => SPEECH_OFFSET,
         }
     }
@@ -139,7 +152,7 @@ struct Snapshot {
 pub struct Input {
     pub task: Task,
     voice: Voice,
-    speaking: bool,
+    mode: Mode,
     voice_selection: Option<u64>,
     text: String,
     cursor: usize,
@@ -291,7 +304,7 @@ impl Input {
     /// Only a leading slash in committed, attachment-free text addresses
     /// the local controls. A double slash leaves an ordinary draft alone.
     pub fn command(&self) -> Option<&str> {
-        if self.speaking
+        if self.mode != Mode::Text
             || !self.pending.is_empty()
             || !self.files.is_empty()
             || self.hovering_files
@@ -316,46 +329,82 @@ impl Input {
     pub fn set_voice(&mut self, voice: Voice) {
         self.voice = voice;
         self.cancel_voice();
+        if voice != Voice::Native {
+            self.mode = Mode::Text;
+        }
     }
 
     pub fn native(&self) -> bool {
-        self.speaking && self.voice == Voice::Native
+        matches!(self.mode, Mode::Ready | Mode::Speaking(_))
+    }
+
+    pub fn ready_to_speak(&self) -> bool {
+        self.mode == Mode::Ready && !self.overflow && !self.hovering_files
+    }
+
+    pub fn voice_seconds(&self) -> Option<u64> {
+        match self.mode {
+            Mode::Speaking(start) => Some(start.elapsed().as_secs()),
+            _ => None,
+        }
+    }
+
+    /// Only an explicit gesture in the waiting strip starts the next
+    /// segment. In particular, a file drop or Enter is never that gesture.
+    pub fn begin_segment(&mut self) -> bool {
+        if !self.ready_to_speak() {
+            return false;
+        }
+        self.mode = Mode::Speaking(Instant::now());
+        true
     }
 
     pub fn cancel_voice(&mut self) -> bool {
         self.voice_selection = None;
-        std::mem::take(&mut self.speaking)
+        self.mode = match self.mode {
+            Mode::Speaking(_) => Mode::Ready,
+            Mode::Dictating => Mode::Text,
+            _ => return false,
+        };
+        true
     }
 
     pub fn toggle_voice(&mut self) -> bool {
-        if self.speaking {
-            return self.cancel_voice();
+        if self.mode != Mode::Text {
+            self.voice_selection = None;
+            self.mode = Mode::Text;
+            return true;
         }
-        if self.voice == Voice::Unavailable
-            || self.command().is_some()
+        if self.command().is_some()
             || !self.pending.is_empty()
             || self.hovering_files
             || self.overflow
         {
             return false;
         }
-        self.speaking = true;
+        self.mode = match self.voice {
+            Voice::Unavailable => return false,
+            Voice::Native => Mode::Speaking(Instant::now()),
+            Voice::Dictation => Mode::Dictating,
+        };
         true
     }
 
-    pub fn voice_icon(&self) -> VoiceIcon {
-        if self.native() {
-            VoiceIcon::Keyboard
-        } else if self.speaking {
-            VoiceIcon::Cancel
+    pub fn voice_ui(&self) -> VoiceUi {
+        if self.mode == Mode::Ready {
+            VoiceUi::Ready
+        } else if self.native() {
+            VoiceUi::Speaking
+        } else if self.mode == Mode::Dictating {
+            VoiceUi::Dictating
         } else if self.voice == Voice::Unavailable
             || self.action() == Action::Voice
             || self.command().is_some()
             || self.overflow
         {
-            VoiceIcon::None
+            VoiceUi::None
         } else {
-            VoiceIcon::Wave
+            VoiceUi::Wave
         }
     }
 
@@ -364,10 +413,12 @@ impl Input {
     }
 
     pub fn action(&self) -> Action {
-        if self.speaking && self.voice == Voice::Dictation {
-            return Action::Transcribe;
-        }
-        let draft = self.native() || self.has_draft() || !self.pending.is_empty();
+        let draft = match self.mode {
+            Mode::Dictating => return Action::Transcribe,
+            Mode::Speaking(_) => true,
+            Mode::Ready => false,
+            Mode::Text => self.has_draft() || !self.pending.is_empty(),
+        };
         match (self.task, draft) {
             (Task::Idle, false) if self.voice == Voice::Unavailable => Action::Disabled,
             (Task::Idle, false) => Action::Voice,
@@ -385,9 +436,20 @@ impl Input {
         if self.hovering_files
             || self.overflow
             || !self.pending.is_empty()
-            || (enter && !self.speaking && !self.has_draft())
+            || (enter
+                && (self.mode == Mode::Ready || (self.mode == Mode::Text && !self.has_draft())))
         {
             return None;
+        }
+        if self.mode == Mode::Ready {
+            // Stopping or resuming the task is independent of the next
+            // voice turn. Keep its files and the parked editor intact.
+            match self.task {
+                Task::Running => self.task = Task::Stopped,
+                Task::Stopped => self.task = Task::Running,
+                Task::Idle => return self.begin_segment().then_some(action),
+            }
+            return Some(action);
         }
         let task = match action {
             Action::Disabled => return None,
@@ -422,6 +484,11 @@ impl Input {
         *self = Self {
             task,
             voice: self.voice,
+            mode: if self.native() {
+                Mode::Ready
+            } else {
+                Mode::Text
+            },
             cursor,
             anchor,
             text,
@@ -437,14 +504,6 @@ impl Input {
                 "松开以添加附件"
             } else {
                 "Drop to attach"
-            };
-        }
-        if self.speaking {
-            return match (self.native(), chinese) {
-                (true, true) => "语音预览",
-                (true, false) => "Voice preview",
-                (false, true) => "转写预览",
-                (false, false) => "Dictation preview",
             };
         }
         match (self.task, chinese) {
@@ -619,11 +678,16 @@ impl Line {
     pub fn resize(&mut self, width: u32, scale: f32) {
         // Rasterize glyphs at the new native resolution without scanning
         // system fonts again or retaining bitmaps from previous monitors.
+        let old_height = self.height;
         (self.width, self.height) = Self::dimensions(width, scale);
         self.mask.resize((self.width * self.height) as usize, 0);
         self.scroll = 0;
         self.labels.clear();
-        self.cache = SwashCache::new();
+        // Switching modes changes the width only. Retain the rasterized
+        // glyphs for the parked draft at the same display scale.
+        if old_height != self.height {
+            self.cache = SwashCache::new();
+        }
         self.buffer.set_metrics(
             &mut self.fonts,
             Metrics::new(FONT_SIZE * scale, LINE_HEIGHT * scale),
@@ -917,22 +981,84 @@ impl Line {
         }
     }
 
+    // Voice has no text caret, inline placeholders or hidden selection.
+    // Its short timer occupies the space opposite the keyboard button so
+    // the wave stays on the window center even as the digits change.
+    pub fn voice_label(&mut self, input: &Input, frame: &mut Frame) {
+        let scale = frame.scale;
+        let width = self.width as f32 / scale;
+        frame.voice_seconds = input.voice_seconds();
+        let label = if input.overflow {
+            if self.chinese {
+                "最多 64 个附件"
+            } else {
+                "64 file limit"
+            }
+            .into()
+        } else if input.hovering_files {
+            input.hint(self.chinese).into()
+        } else if let Some(seconds) = frame.voice_seconds {
+            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        } else if self.chinese {
+            "点击说话".into()
+        } else {
+            "Click to speak".into()
+        };
+        let timing = frame.voice_seconds.is_some() && !input.hovering_files && !input.overflow;
+        let size = if timing { 13. } else { 14. };
+        self.buffer.set_metrics(
+            &mut self.fonts,
+            Metrics::new(size * scale, LINE_HEIGHT * scale),
+        );
+        self.shape(&label, &[], scale);
+        let measured = self.buffer.layout_runs().next().map_or(0., |r| r.line_w);
+        let start = if timing {
+            2. * scale
+        } else {
+            (self.width as f32 - measured) * 0.5
+        };
+        let inset = if timing { 50. } else { 43. };
+        frame.wave = if input.overflow || input.hovering_files {
+            [0.; 2]
+        } else {
+            [inset, width - inset]
+        };
+        frame.caret = start.round();
+        frame.anchor = frame.caret;
+        frame.text_width = self.width as f32;
+        self.mask.fill(0);
+        self.paint(
+            None,
+            start.round() as i32,
+            (frame.rise * scale).round() as i32,
+            0..self.width as i32,
+        );
+    }
+
     pub fn layout(&mut self, input: &Input, frame: &mut Frame) {
         let scale = frame.scale;
+        frame.voice = input.voice_ui();
+        frame.action = input.action();
+        frame.chips.clear();
+        if input.native() {
+            frame.composition = [0.; 2];
+            frame.filled = true;
+            frame.rise = if input.files.is_empty() {
+                0.
+            } else {
+                TEXT_RISE
+            };
+            self.voice_label(input, frame);
+            let files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
+            self.cards(input, frame, &files, &[], 0);
+            return;
+        }
+        frame.voice_seconds = None;
         self.mask.fill(0);
-        let native = input.native() && !input.overflow;
-        let mut line = if native {
-            format!(
-                "{}  {}",
-                input.hint(self.chinese),
-                OBJECT.repeat(input.files.len())
-            )
-        } else {
-            input.text.clone()
-        };
-        let mut index = if native { line.len() } else { input.cursor };
+        let mut line = input.text.clone();
+        let mut index = input.cursor;
         let mut files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
-        let preedit = !native && !input.pending.is_empty() && !input.overflow;
+        let preedit = !input.pending.is_empty() && !input.overflow;
         if input.overflow {
             line = if self.chinese {
                 "最多 64 个附件，点击此处关闭提示"
@@ -942,7 +1068,7 @@ impl Line {
             .into();
             files.clear();
             index = 0;
-        } else if !native && input.empty() {
+        } else if input.empty() && input.mode != Mode::Dictating {
             line.push_str(input.hint(self.chinese));
         } else if preedit {
             files.drain(input.file_range(&input.range()));
@@ -951,6 +1077,10 @@ impl Line {
             index = input.range().start
                 + pending.floor_char_boundary(input.pending_cursor.min(pending.len()));
         }
+        self.buffer.set_metrics(
+            &mut self.fonts,
+            Metrics::new(FONT_SIZE * scale, LINE_HEIGHT * scale),
+        );
         self.shape(&line, &files, scale);
         let width = self
             .buffer
@@ -964,7 +1094,6 @@ impl Line {
         };
         let cursor = pos(index);
         let margin = (4. * scale).round() as i32;
-        frame.voice = input.voice_icon();
         let reserved = frame.voice.reserved(self.width as f32 / scale);
         let visible_width = (self.width as i32 - (reserved * scale).round() as i32).max(1);
         frame.text_width = visible_width as f32;
@@ -974,12 +1103,19 @@ impl Line {
             .scroll
             .clamp(cursor - max, cursor - margin)
             .clamp(-margin, (width - max).max(-margin));
-        frame.filled = native || !input.empty();
-        frame.action = input.action();
+        frame.filled = !input.empty();
         let origin = -self.scroll;
         let visible = |x: i32| (x + origin).clamp(0, visible_width) as f32;
         frame.caret = visible(cursor);
-        frame.anchor = if !native && input.selected() && !input.overflow {
+        // Dictation never replaces the draft or overlays the caret. On a
+        // narrow display the meter shrinks before the editable line does.
+        let end = self.width as f32 / scale - SPEECH_OFFSET;
+        frame.wave = if frame.voice == VoiceUi::Dictating {
+            [visible_width as f32 / scale + 12., end]
+        } else {
+            [0.; 2]
+        };
+        frame.anchor = if input.selected() && !input.overflow {
             visible(pos(input.anchor))
         } else {
             frame.caret
@@ -1001,7 +1137,6 @@ impl Line {
             rise,
             0..visible_width,
         );
-        frame.chips.clear();
         // Derive the icon, name, and glass rect from the actual glyph,
         // including any fractional spacing chosen by the desktop font.
         let mut names = Vec::new();
@@ -1031,17 +1166,32 @@ impl Line {
         for (i, start, end) in names {
             self.paint(Some(i), start, rise, start..end.min(visible_width));
         }
+        let offsets: Vec<_> = line.match_indices(OBJECT).map(|(i, _)| i).collect();
+        self.cards(input, frame, &files, &offsets, index);
+    }
+
+    fn cards(
+        &mut self,
+        input: &Input,
+        frame: &mut Frame,
+        files: &[&Attachment],
+        offsets: &[usize],
+        index: usize,
+    ) {
         // Small screens show a moving slice of the file sequence. The
         // card nearest the caret remains reachable by keyboard at either
         // end of a long draft, independently of text scrolling.
-        let count =
-            (((visible_width as f32 / scale - CARD_SIDE - 4.) / CARD_STEP).floor() as usize + 1)
-                .min(MAX_CARDS);
-        let offsets: Vec<_> = line.match_indices(OBJECT).map(|(i, _)| i).collect();
+        let width = frame.text_width / frame.scale;
+        let count = (((width - CARD_SIDE - 4.) / CARD_STEP).floor() as usize + 1)
+            .min(MAX_CARDS)
+            .min(files.len());
         let focus = files
             .iter()
             .position(|f| Some(f.id) == frame.hovered.or(input.voice_selection))
             .unwrap_or_else(|| {
+                if input.native() {
+                    return files.len().saturating_sub(1);
+                }
                 let before = offsets.partition_point(|&i| i < index);
                 if input.selected()
                     && input.cursor < input.anchor
@@ -1059,12 +1209,19 @@ impl Line {
             .min(files.len().saturating_sub(count));
         let old = std::mem::take(&mut frame.cards);
         for (i, file) in files.iter().enumerate().skip(self.first_card).take(count) {
-            let selected = if native {
+            let selected = if input.native() {
                 input.voice_selection == Some(file.id)
             } else {
                 input.selected() && input.range().contains(&offsets[i])
             };
             let mut card = Card::new(i, i - self.first_card, file.id, file.kind, selected);
+            // Cards are the only attachment representation in the voice
+            // strip. Center the group independently of the parked caret.
+            if input.native() {
+                card.x = TEXT_INSET
+                    + width * 0.5
+                    + (i as f32 - self.first_card as f32 - (count - 1) as f32 * 0.5) * CARD_STEP;
+            }
             if let Some(previous) = old.iter().find(|c| c.id == file.id) {
                 card.lift = previous.lift;
             }
@@ -1101,6 +1258,8 @@ mod tests {
         input.set_voice(Voice::Native);
         assert_eq!(input.activate(false), Some(Action::Voice));
         assert!(input.cancel_voice());
+        assert!(input.ready_to_speak());
+        assert!(input.toggle_voice());
         input.replace("画一幅画");
         assert_eq!(input.activate(true), Some(Action::Send));
         assert_eq!(input.action(), Action::Stop);
@@ -1135,9 +1294,9 @@ mod tests {
             input.attach("湖畔.jpg".into());
             input.place("把".len(), false);
             input.step(true, true);
-            assert_eq!(input.voice_icon(), VoiceIcon::Wave);
+            assert_eq!(input.voice_ui(), VoiceUi::Wave);
             assert!(input.toggle_voice());
-            assert_eq!(input.voice_icon(), VoiceIcon::Cancel);
+            assert_eq!(input.voice_ui(), VoiceUi::Dictating);
             assert!(!input.native());
             assert_eq!(input.activate(false), Some(Action::Transcribe));
             input.replace("这张图");
@@ -1171,7 +1330,7 @@ mod tests {
         input.step(false, true);
         assert!(input.toggle_voice());
         assert!(input.native());
-        assert_eq!(input.voice_icon(), VoiceIcon::Keyboard);
+        assert_eq!(input.voice_ui(), VoiceUi::Speaking);
         assert!(input.attach("notes.txt".into()));
         assert!(input.attach("image.jpg".into()));
         input.select_file(input.files[1].id);
@@ -1187,14 +1346,48 @@ mod tests {
         assert!(input.files.is_empty());
         assert_eq!(input.text, "我的草稿");
         assert_eq!(&input.text[input.range()], "稿");
+        assert!(input.ready_to_speak());
+        assert_eq!(input.activate(true), None);
+        assert!(input.toggle_voice());
         assert_eq!(input.activate(true), Some(Action::Steer));
         assert_eq!(input.action(), Action::Stop);
         assert!(input.toggle_voice());
         assert_eq!(input.activate(false), Some(Action::Steer));
         assert_eq!(input.activate(false), Some(Action::Stop));
-        assert!(input.toggle_voice());
+        assert!(input.begin_segment());
         assert_eq!(input.activate(true), Some(Action::Start));
         assert_eq!(input.task, Task::Running);
+    }
+
+    #[test]
+    fn only_a_tap_starts_the_next_spoken_turn() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        assert!(!input.begin_segment());
+        assert!(input.toggle_voice());
+        assert_eq!(input.activate(false), Some(Action::Send));
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
+        assert_eq!(input.voice_seconds(), None);
+        assert_eq!(input.activate(true), None);
+        input.hovering_files = true;
+        assert!(!input.begin_segment());
+        assert!(input.attach("next.jpg".into()));
+        assert_eq!(input.activate(false), Some(Action::Stop));
+        assert_eq!(input.activate(false), Some(Action::Start));
+        assert!(input.ready_to_speak());
+        assert_eq!(input.files.len(), 1);
+        assert!(input.begin_segment());
+        assert!(!input.begin_segment());
+        assert!(input.voice_seconds().is_some());
+        assert!(input.cancel_voice());
+        assert!(!input.cancel_voice());
+        input.set_voice(Voice::Native);
+        assert!(input.ready_to_speak());
+        assert_eq!(input.files.len(), 1);
+        assert!(input.begin_segment());
+        assert_eq!(input.activate(true), Some(Action::Steer));
+        assert!(input.ready_to_speak());
+        assert!(input.files.is_empty());
     }
 
     #[test]
@@ -1208,7 +1401,7 @@ mod tests {
         assert!(input.attach("sample.WAV".into()));
         input.set_voice(Voice::Dictation);
         assert!(!input.native());
-        assert_eq!(input.voice_icon(), VoiceIcon::Wave);
+        assert_eq!(input.voice_ui(), VoiceUi::Wave);
         assert!(input.unsupported_audio());
         for task in [Task::Idle, Task::Running, Task::Stopped] {
             input.task = task;
@@ -1218,7 +1411,7 @@ mod tests {
         }
         assert!(input.toggle_voice());
         input.set_voice(Voice::Unavailable);
-        assert_eq!(input.voice_icon(), VoiceIcon::None);
+        assert_eq!(input.voice_ui(), VoiceUi::None);
         assert_eq!(input.activate(true), None);
         assert_eq!(input.text, "听一下\u{1a}");
         assert_eq!(input.files.len(), 1);
@@ -1227,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_controls_leave_the_caret_and_files_inside_the_editor() {
+    fn speech_controls_keep_text_and_files_out_of_the_meter() {
         let mut line = Line::new(360, 1.);
         let mut input = Input::default();
         input.replace(&"草稿".repeat(100));
@@ -1242,17 +1435,59 @@ mod tests {
                 input.set_voice(voice);
                 assert!(input.toggle_voice());
                 line.layout(&input, &mut frame);
-                assert_eq!(frame.chips.len(), 1);
+                assert_eq!(frame.cards.len(), 1);
                 assert!(frame.caret <= frame.text_width);
-                assert!(frame.text_width / scale >= 135.);
-                for row in line.mask.chunks_exact(line.width as usize) {
-                    assert!(row[frame.text_width as usize..].iter().all(|&a| a == 0));
+                let [left, right] = frame.wave;
+                assert!(right - left >= 23.);
+                if voice == Voice::Native {
+                    assert!(frame.chips.is_empty());
+                    assert!((left + right - line.width as f32 / scale).abs() < 0.01);
+                    assert!((frame.cards[0].x - width as f32 / scale * 0.5).abs() < 1.);
+                    assert_eq!(frame.caret, frame.anchor);
+                    assert!(frame.voice_seconds.is_some());
+                } else {
+                    assert_eq!(frame.chips.len(), 1);
+                    assert!(frame.text_width / scale >= 99.);
+                    assert!(frame.text_width < left * scale);
+                    assert!(line.buffer.lines[0].text().starts_with("草稿"));
+                    assert_eq!(line.hit(frame.caret), input.cursor);
                 }
-                assert!(input.cancel_voice());
+                for row in line.mask.chunks_exact(line.width as usize) {
+                    assert!(
+                        row[(left * scale).ceil() as usize..]
+                            .iter()
+                            .all(|&a| a == 0)
+                    );
+                }
+                assert!(input.toggle_voice());
                 line.layout(&input, &mut frame);
                 assert_eq!(line.hit(frame.caret), input.cursor);
             }
         }
+    }
+
+    #[test]
+    fn dictation_always_displays_the_editor_including_an_empty_line() {
+        let mut line = Line::new(624, 1.);
+        let mut input = Input::default();
+        let mut frame = Frame {
+            scale: 1.,
+            ..Default::default()
+        };
+        input.set_voice(Voice::Dictation);
+        assert!(input.toggle_voice());
+        line.layout(&input, &mut frame);
+        assert!(line.mask.iter().all(|&a| a == 0));
+        input.replace("前后");
+        input.step(false, false);
+        line.layout(&input, &mut frame);
+        assert_eq!(line.buffer.lines[0].text(), "前后");
+        assert_eq!(line.hit(frame.caret), "前".len());
+        assert!(frame.wave[0] > line.width as f32 * 0.7);
+        assert_eq!(input.activate(true), Some(Action::Transcribe));
+        input.replace("中");
+        assert_eq!(input.text, "前中后");
+        assert_eq!(input.task, Task::Idle);
     }
 
     #[test]
