@@ -1,0 +1,146 @@
+//! Remember the active application before presenting an editor or question.
+//! Only hand focus back while the same surface still owns it. A user switch,
+//! a closed window or a stale handle always takes priority over restoration.
+use winit::window::Window;
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub struct Previous {
+    handle: isize,
+    process: u32,
+    thread: u32,
+}
+
+#[cfg(windows)]
+impl Previous {
+    pub fn capture() -> Option<Self> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: These queries borrow no memory from the foreign window.
+        unsafe {
+            let handle = GetForegroundWindow();
+            let mut process = 0;
+            let thread = GetWindowThreadProcessId(handle, &mut process);
+            (thread != 0 && process != std::process::id()).then_some(Self {
+                handle: handle as isize,
+                process,
+                thread,
+            })
+        }
+    }
+
+    pub fn restore(self, owner: &Window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = owner.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return;
+        };
+        let target = self.handle as _;
+        // SAFETY: HWNDs are opaque system handles. The thread and process
+        // recheck guards against reuse. Never force activation via input.
+        unsafe {
+            let mut process = 0;
+            if GetWindowThreadProcessId(target, &mut process) == self.thread
+                && process == self.process
+                && IsWindowVisible(target) != 0
+                && IsIconic(target) == 0
+                && GetForegroundWindow() == h.hwnd.get() as _
+            {
+                SetForegroundWindow(target);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct Previous {
+    target: u32,
+    root: u32,
+    managed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Previous {
+    pub fn capture() -> Option<Self> {
+        use x11rb::{
+            connection::Connection,
+            protocol::xproto::{AtomEnum, ConnectionExt, EventMask},
+        };
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen].root;
+        let mode = conn.get_window_attributes(root).ok()?;
+        let active = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?;
+        let focus = conn.get_input_focus().ok()?;
+        let managed = mode
+            .reply()
+            .ok()?
+            .all_event_masks
+            .contains(EventMask::SUBSTRUCTURE_REDIRECT);
+        let target = if managed {
+            let key = active.reply().ok()?.atom;
+            conn.get_property(false, root, key, AtomEnum::WINDOW, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?
+                .value32()?
+                .next()?
+        } else {
+            focus.reply().ok()?.focus
+        };
+        (target > 1 && target != root).then_some(Self {
+            target,
+            root,
+            managed,
+        })
+    }
+
+    pub fn restore(self, owner: &Window) {
+        // A closing application commonly disappears between the focus
+        // snapshot and the restore. BadWindow means there is nothing to do.
+        let _ = self.try_restore(owner);
+    }
+
+    fn try_restore(self, owner: &Window) -> anyhow::Result<()> {
+        use x11rb::{
+            CURRENT_TIME,
+            connection::Connection,
+            protocol::xproto::{
+                ClientMessageEvent, ConnectionExt, EventMask, InputFocus, MapState,
+            },
+        };
+        let owner = crate::placement::x11_id(owner)?;
+        let (conn, screen) = x11rb::connect(None)?;
+        if conn.setup().roots[screen].root != self.root || self.target == owner {
+            return Ok(());
+        }
+        let attrs = conn.get_window_attributes(self.target)?;
+        let active = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW")?;
+        let focus = conn.get_input_focus()?;
+        if attrs.reply()?.map_state != MapState::VIEWABLE || focus.reply()?.focus != owner {
+            return Ok(());
+        }
+        if self.managed {
+            // Respect the window manager's workspace and activation policy.
+            let event = ClientMessageEvent::new(
+                32,
+                self.target,
+                active.reply()?.atom,
+                [1, CURRENT_TIME, owner, 0, 0],
+            );
+            conn.send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                event,
+            )?
+            .check()?;
+        } else {
+            conn.set_input_focus(InputFocus::POINTER_ROOT, self.target, CURRENT_TIME)?
+                .check()?;
+        }
+        Ok(())
+    }
+}

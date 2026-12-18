@@ -6,6 +6,7 @@ mod audio;
 mod clipboard;
 mod controls;
 mod delivery;
+mod focus;
 mod glass;
 mod input;
 mod palette;
@@ -45,6 +46,7 @@ use winit::{
 };
 
 struct Preview {
+    previous: Option<focus::Previous>,
     window: Arc<Window>,
     canvas: Canvas,
     lens: Lens,
@@ -169,6 +171,7 @@ impl Preview {
         ))?;
         let now = Instant::now();
         let mut preview = Self {
+            previous: focus::Previous::capture(),
             window,
             canvas,
             lens,
@@ -963,6 +966,11 @@ impl App {
             {
                 v.update();
             }
+            if !v.window.has_focus()
+                && let Some(previous) = focus::Previous::capture()
+            {
+                v.previous = Some(previous);
+            }
             v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
@@ -1096,6 +1104,9 @@ impl App {
                 if let Some(mut v) = self.preview.take() {
                     // Keep the editor and undo history, never a GPU surface,
                     // in-flight composition or a stale hover target.
+                    if let Some(previous) = v.previous.take() {
+                        previous.restore(&v.window);
+                    }
                     v.window.set_visible(false);
                     v.lens.suspend();
                     v.recorder.discard();
@@ -1139,6 +1150,11 @@ impl App {
                 )?;
             }
             Hide | Quit | ConfirmExit => {
+                if let Some(v) = &mut self.preview
+                    && let Some(previous) = v.previous.take()
+                {
+                    previous.restore(&v.window);
+                }
                 self.engine.stop();
                 self.delivery = None;
                 events.exit();

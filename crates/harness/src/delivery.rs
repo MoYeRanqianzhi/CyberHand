@@ -243,6 +243,7 @@ enum Decision {
 }
 
 pub struct Window {
+    previous: Option<crate::focus::Previous>,
     window: Arc<winit::window::Window>,
     frame: Frame,
     line: Line,
@@ -264,6 +265,12 @@ pub struct Window {
 }
 
 impl Window {
+    fn restore_focus(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            previous.restore(&self.window);
+        }
+    }
+
     pub fn can_paste(&self) -> bool {
         self.modifiers.control_key()
             && !self.recording
@@ -337,6 +344,7 @@ impl Window {
         let last_row = page.first + (page.rows.saturating_sub(1) as f32) * ROW_STEP;
         editor.origin[1] = ((last_row - 13.) * scale).round() as u32;
         let mut view = Self {
+            previous: wait.then(crate::focus::Previous::capture).flatten(),
             window,
             frame,
             line,
@@ -606,6 +614,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.restore_focus();
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Ok(Answer::Cancelled));
         }
@@ -692,6 +701,7 @@ impl App {
                     view.layout();
                     return Ok(());
                 }
+                view.restore_focus();
                 if let Some(reply) = view.reply.take() {
                     std::thread::Builder::new()
                         .name("spoken-answer".into())
@@ -713,6 +723,9 @@ impl App {
                 } else {
                     Answer::Choice(view.selected)
                 };
+                // Restore before unblocking the model. Its next action can
+                // immediately depend on the application's keyboard focus.
+                view.restore_focus();
                 if let Some(reply) = view.reply.take() {
                     let _ = reply.send(Ok(answer));
                 }
