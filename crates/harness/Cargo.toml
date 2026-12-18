@@ -24,6 +24,8 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "
 
 # Keep platform graphics drivers out of the other targets and the CLI.
 [target.'cfg(windows)'.dependencies]
+# Use the same UI locale source as cosmic-text with our small font database.
+sys-locale = "0.3"
 wgpu = { version = "29", default-features = false, features = ["std", "dx12", "wgsl"] }
 windows = { version = "0.62", features = [
     "Graphics_Effects", "System", "UI_Composition_Desktop", "Win32_Foundation", "Win32_Security",

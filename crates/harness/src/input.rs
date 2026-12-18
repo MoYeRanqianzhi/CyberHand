@@ -11,7 +11,13 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
     FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
-use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc, time::Instant};
+use std::{
+    collections::VecDeque,
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 // A control byte has a grapheme boundary on both sides, even next to
@@ -112,10 +118,21 @@ enum Mode {
     Dictating,
     Ready,
     Speaking(Instant),
+    Paused(Duration),
+}
+
+/// Each gesture names its intended transition. A release after the
+/// controls have changed must never discard an existing take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segment {
+    Begin,
+    Pause,
+    Resume,
+    Retake,
 }
 
 /// The shader uses the same discriminants to draw the secondary button
-/// and the meter. Only Speaking and Ready replace the text editor.
+/// and the meter. Native voice states replace the text editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum VoiceUi {
@@ -125,6 +142,7 @@ pub enum VoiceUi {
     Speaking = 2,
     Dictating = 3,
     Ready = 4,
+    Paused = 5,
 }
 
 impl VoiceUi {
@@ -335,34 +353,40 @@ impl Input {
     }
 
     pub fn native(&self) -> bool {
-        matches!(self.mode, Mode::Ready | Mode::Speaking(_))
-    }
-
-    pub fn ready_to_speak(&self) -> bool {
-        self.mode == Mode::Ready && !self.overflow && !self.hovering_files
+        matches!(self.mode, Mode::Ready | Mode::Speaking(_) | Mode::Paused(_))
     }
 
     pub fn voice_seconds(&self) -> Option<u64> {
         match self.mode {
             Mode::Speaking(start) => Some(start.elapsed().as_secs()),
+            Mode::Paused(elapsed) => Some(elapsed.as_secs()),
             _ => None,
         }
     }
 
-    /// Only an explicit gesture in the waiting strip starts the next
-    /// segment. In particular, a file drop or Enter is never that gesture.
-    pub fn begin_segment(&mut self) -> bool {
-        if !self.ready_to_speak() {
+    /// Freeze the full duration between taps, including fractional seconds.
+    /// Only a retake resets it. Neither operation edits the parked draft,
+    /// shared attachments or the separate running task.
+    pub fn segment(&mut self, action: Segment) -> bool {
+        if self.hovering_files || self.overflow {
             return false;
         }
-        self.mode = Mode::Speaking(Instant::now());
+        let now = Instant::now();
+        self.mode = match (self.mode, action) {
+            (Mode::Ready, Segment::Begin) | (Mode::Paused(_), Segment::Retake) => {
+                Mode::Speaking(now)
+            }
+            (Mode::Speaking(start), Segment::Pause) => Mode::Paused(now.duration_since(start)),
+            (Mode::Paused(elapsed), Segment::Resume) => Mode::Speaking(now - elapsed),
+            _ => return false,
+        };
         true
     }
 
     pub fn cancel_voice(&mut self) -> bool {
         self.voice_selection = None;
         self.mode = match self.mode {
-            Mode::Speaking(_) => Mode::Ready,
+            Mode::Speaking(_) | Mode::Paused(_) => Mode::Ready,
             Mode::Dictating => Mode::Text,
             _ => return false,
         };
@@ -391,20 +415,20 @@ impl Input {
     }
 
     pub fn voice_ui(&self) -> VoiceUi {
-        if self.mode == Mode::Ready {
-            VoiceUi::Ready
-        } else if self.native() {
-            VoiceUi::Speaking
-        } else if self.mode == Mode::Dictating {
-            VoiceUi::Dictating
-        } else if self.voice == Voice::Unavailable
-            || self.action() == Action::Voice
-            || self.command().is_some()
-            || self.overflow
-        {
-            VoiceUi::None
-        } else {
-            VoiceUi::Wave
+        match self.mode {
+            Mode::Ready => VoiceUi::Ready,
+            Mode::Speaking(_) => VoiceUi::Speaking,
+            Mode::Paused(_) => VoiceUi::Paused,
+            Mode::Dictating => VoiceUi::Dictating,
+            Mode::Text
+                if self.voice == Voice::Unavailable
+                    || self.action() == Action::Voice
+                    || self.command().is_some()
+                    || self.overflow =>
+            {
+                VoiceUi::None
+            }
+            Mode::Text => VoiceUi::Wave,
         }
     }
 
@@ -415,7 +439,7 @@ impl Input {
     pub fn action(&self) -> Action {
         let draft = match self.mode {
             Mode::Dictating => return Action::Transcribe,
-            Mode::Speaking(_) => true,
+            Mode::Speaking(_) | Mode::Paused(_) => true,
             Mode::Ready => false,
             Mode::Text => self.has_draft() || !self.pending.is_empty(),
         };
@@ -447,7 +471,7 @@ impl Input {
             match self.task {
                 Task::Running => self.task = Task::Stopped,
                 Task::Stopped => self.task = Task::Running,
-                Task::Idle => return self.begin_segment().then_some(action),
+                Task::Idle => return self.segment(Segment::Begin).then_some(action),
             }
             return Some(action);
         }
@@ -634,10 +658,20 @@ fn fonts() -> FontSystem {
         }
         if !db.is_empty() {
             db.set_sans_serif_family("Segoe UI");
-            return FontSystem::new_with_locale_and_db("zh-CN".into(), db);
+            let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+            return FontSystem::new_with_locale_and_db(locale, db);
         }
     }
     FontSystem::new()
+}
+
+// Accept both language tags and POSIX locales. A CJK font alone says
+// nothing about the language the user selected for the desktop.
+fn prefers_chinese(locale: &str) -> bool {
+    locale
+        .split(['-', '_', '.', '@'])
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("zh"))
 }
 
 impl Line {
@@ -650,11 +684,12 @@ impl Line {
 
     pub fn new(width: u32, scale: f32) -> Self {
         let mut fonts = fonts();
-        let chinese = fonts.db().faces().any(|f| {
-            f.families.iter().any(|(name, _)| {
-                name.contains("YaHei") || name.contains("CJK") || name.contains("Sans SC")
-            })
-        });
+        let chinese = prefers_chinese(fonts.locale())
+            && fonts.db().faces().any(|f| {
+                f.families.iter().any(|(name, _)| {
+                    name.contains("YaHei") || name.contains("CJK") || name.contains("Sans SC")
+                })
+            });
         let mut buffer = Buffer::new(
             &mut fonts,
             Metrics::new(FONT_SIZE * scale, LINE_HEIGHT * scale),
@@ -981,6 +1016,23 @@ impl Line {
         }
     }
 
+    // A narrow screen or a wide fallback typeface can require a smaller
+    // font. Measure the shaped glyphs before fitting them to the slot.
+    fn shape_spoken(&mut self, text: &str, size: f32, scale: f32, limit: f32) -> f32 {
+        let mut measure = |size| {
+            self.buffer
+                .set_metrics(&mut self.fonts, Metrics::new(size, LINE_HEIGHT * scale));
+            self.shape(text, &[], scale);
+            self.buffer.layout_runs().next().map_or(0., |r| r.line_w)
+        };
+        let width = measure(size * scale);
+        if width > limit {
+            measure(size * scale * limit / width)
+        } else {
+            width
+        }
+    }
+
     // Voice has no text caret, inline placeholders or hidden selection.
     // Its short timer occupies the space opposite the keyboard button so
     // the wave stays on the window center even as the digits change.
@@ -1005,16 +1057,15 @@ impl Line {
             "Click to speak".into()
         };
         let timing = frame.voice_seconds.is_some() && !input.hovering_files && !input.overflow;
-        let size = if timing { 13. } else { 14. };
-        self.buffer.set_metrics(
-            &mut self.fonts,
-            Metrics::new(size * scale, LINE_HEIGHT * scale),
-        );
-        self.shape(&label, &[], scale);
-        let measured = self.buffer.layout_runs().next().map_or(0., |r| r.line_w);
-        // The clock's typesetting area stays fixed as digits change.
-        // The invitation can be wider in other languages, so fit its
-        // lens to the shaped text and leave room for dots on both sides.
+        // Keep a full tap target on each side of the midpoint even
+        // when the number of minutes grows beyond two digits.
+        let measured = if timing {
+            self.shape_spoken(&label, 13., scale, (width * 0.5 - 48.).max(40.) * scale)
+        } else {
+            self.shape_spoken(&label, 14., scale, (width - SPEECH_OFFSET) * scale)
+        };
+        // Keep the timer stable as digits change. Reserve the actual
+        // width of the invitation before placing the dots on either side.
         let half = if timing {
             (20. * scale).max(measured * 0.5)
         } else {
@@ -1027,7 +1078,14 @@ impl Line {
         };
         // Leave the same clearance on both sides of the wave, even
         // when the minutes gain a third digit in a wide typeface.
-        let inset = if timing { 2. * half / scale + 10. } else { 36. };
+        let paused = timing && frame.voice == VoiceUi::Paused;
+        let inset = if paused {
+            2. * half / scale + 2.
+        } else if timing {
+            2. * half / scale + 10.
+        } else {
+            36.
+        };
         frame.wave = if input.overflow || input.hovering_files {
             [0.; 2]
         } else {
@@ -1039,12 +1097,38 @@ impl Line {
         frame.anchor = frame.caret;
         frame.text_width = self.width as f32;
         self.mask.fill(0);
+        let rise = (frame.rise * scale).round() as i32;
         self.paint(
             None,
             (center - measured * 0.5).round() as i32,
-            (frame.rise * scale).round() as i32,
+            rise,
             0..self.width as i32,
         );
+        if paused {
+            self.pause_controls(frame.wave, scale, rise);
+        }
+    }
+
+    // Both controls use the same two halves as pointer hit testing.
+    // Fit the shaped width, since English labels and fallback fonts
+    // can require more space than a pair of Chinese characters.
+    fn pause_controls(&mut self, [left, right]: [f32; 2], scale: f32, rise: i32) {
+        let slot = (right - left) * 0.5;
+        let labels = if self.chinese {
+            ["继续", "重录"]
+        } else if slot < 62. {
+            ["Resume", "Retake"]
+        } else {
+            ["Resume", "Re-record"]
+        };
+        let available = (slot - 9.) * scale;
+        let size = if self.chinese { 14. } else { 13. };
+        for (index, label) in labels.into_iter().enumerate() {
+            let measured = self.shape_spoken(label, size, scale, available);
+            let center = (left + (index as f32 + 0.5) * slot) * scale;
+            let start = (center - measured * 0.5).round() as i32;
+            self.paint(None, start, rise, 0..self.width as i32);
+        }
     }
 
     pub fn layout(&mut self, input: &Input, frame: &mut Frame) {
@@ -1247,6 +1331,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_language_is_independent_of_installed_fonts() {
+        for locale in ["zh", "zh-Hans-CN", "zh_CN.UTF-8", "ZH-TW"] {
+            assert!(prefers_chinese(locale));
+        }
+        for locale in ["en-US", "en_CN.UTF-8", "ja-JP", "C", ""] {
+            assert!(!prefers_chinese(locale));
+        }
+    }
+
+    #[test]
     fn selection_and_composition_respect_graphemes() {
         let mut input = Input::default();
         input.replace("画一个🧑‍💻");
@@ -1270,7 +1364,7 @@ mod tests {
         input.set_voice(Voice::Native);
         assert_eq!(input.activate(false), Some(Action::Voice));
         assert!(input.cancel_voice());
-        assert!(input.ready_to_speak());
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert!(input.toggle_voice());
         input.replace("画一幅画");
         assert_eq!(input.activate(true), Some(Action::Send));
@@ -1358,7 +1452,7 @@ mod tests {
         assert!(input.files.is_empty());
         assert_eq!(input.text, "我的草稿");
         assert_eq!(&input.text[input.range()], "稿");
-        assert!(input.ready_to_speak());
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert_eq!(input.activate(true), None);
         assert!(input.toggle_voice());
         assert_eq!(input.activate(true), Some(Action::Steer));
@@ -1366,7 +1460,7 @@ mod tests {
         assert!(input.toggle_voice());
         assert_eq!(input.activate(false), Some(Action::Steer));
         assert_eq!(input.activate(false), Some(Action::Stop));
-        assert!(input.begin_segment());
+        assert!(input.segment(Segment::Begin));
         assert_eq!(input.activate(true), Some(Action::Start));
         assert_eq!(input.task, Task::Running);
     }
@@ -1375,31 +1469,104 @@ mod tests {
     fn only_a_tap_starts_the_next_spoken_turn() {
         let mut input = Input::default();
         input.set_voice(Voice::Native);
-        assert!(!input.begin_segment());
+        assert!(!input.segment(Segment::Begin));
         assert!(input.toggle_voice());
         assert_eq!(input.activate(false), Some(Action::Send));
         assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert_eq!(input.voice_seconds(), None);
         assert_eq!(input.activate(true), None);
         input.hovering_files = true;
-        assert!(!input.begin_segment());
+        assert!(!input.segment(Segment::Begin));
         assert!(input.attach("next.jpg".into()));
         assert_eq!(input.activate(false), Some(Action::Stop));
         assert_eq!(input.activate(false), Some(Action::Start));
-        assert!(input.ready_to_speak());
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert_eq!(input.files.len(), 1);
-        assert!(input.begin_segment());
-        assert!(!input.begin_segment());
+        assert!(input.segment(Segment::Begin));
+        assert!(!input.segment(Segment::Begin));
         assert!(input.voice_seconds().is_some());
         assert!(input.cancel_voice());
         assert!(!input.cancel_voice());
         input.set_voice(Voice::Native);
-        assert!(input.ready_to_speak());
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert_eq!(input.files.len(), 1);
-        assert!(input.begin_segment());
+        assert!(input.segment(Segment::Begin));
         assert_eq!(input.activate(true), Some(Action::Steer));
-        assert!(input.ready_to_speak());
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert!(input.files.is_empty());
+    }
+
+    #[test]
+    fn pausing_preserves_duration_and_retake_only_resets_the_audio() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.replace("parked draft");
+        input.step(false, true);
+        assert!(input.toggle_voice());
+        let start = Instant::now() - Duration::from_millis(5780);
+        input.mode = Mode::Speaking(start);
+        assert!(!input.segment(Segment::Retake));
+        assert!(input.segment(Segment::Pause));
+        let Mode::Paused(duration) = input.mode else {
+            unreachable!()
+        };
+        assert!(duration >= Duration::from_millis(5780));
+        assert_eq!(input.voice_seconds(), Some(duration.as_secs()));
+        assert!(input.attach("recording.mp3".into()));
+        assert!(!input.segment(Segment::Begin));
+        input.hovering_files = true;
+        assert!(!input.segment(Segment::Retake));
+        input.hovering_files = false;
+        input.overflow = true;
+        assert!(!input.segment(Segment::Resume));
+        assert_eq!(input.activate(true), None);
+        input.overflow = false;
+        assert_eq!(input.mode, Mode::Paused(duration));
+        assert!(input.segment(Segment::Resume));
+        assert!(input.segment(Segment::Pause));
+        assert!(matches!(input.mode, Mode::Paused(elapsed) if elapsed >= duration));
+        let restart = Instant::now();
+        assert!(input.segment(Segment::Retake));
+        assert!(matches!(input.mode, Mode::Speaking(t) if t >= restart));
+        assert_eq!(input.files.len(), 1);
+        assert_eq!(&input.text[input.range()], "t");
+        assert!(input.segment(Segment::Pause));
+        assert_eq!(input.activate(false), Some(Action::Send));
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
+        assert_eq!(input.voice_seconds(), None);
+        assert!(input.files.is_empty());
+        assert_eq!(input.text, "parked draft");
+        assert_eq!(&input.text[input.range()], "t");
+    }
+
+    #[test]
+    fn paused_takes_send_or_cancel_without_starting_another_recording() {
+        for task in [Task::Idle, Task::Running, Task::Stopped] {
+            let mut input = Input {
+                task,
+                ..Input::default()
+            };
+            input.set_voice(Voice::Native);
+            assert!(input.toggle_voice());
+            let action = input.action();
+            assert!(input.segment(Segment::Pause));
+            assert_eq!(input.task, task);
+            assert_eq!(input.voice_ui(), VoiceUi::Paused);
+            assert_eq!(input.activate(true), Some(action));
+            assert_eq!(input.task, Task::Running);
+            assert_eq!(input.activate(true), None);
+            assert!(input.segment(Segment::Begin));
+            assert!(input.segment(Segment::Pause));
+            assert!(input.cancel_voice());
+            assert_eq!(input.voice_ui(), VoiceUi::Ready);
+            assert!(!input.segment(Segment::Resume));
+            assert!(input.segment(Segment::Begin));
+            assert!(input.segment(Segment::Pause));
+            input.set_voice(Voice::Dictation);
+            assert!(input.toggle_voice());
+            assert!(!input.segment(Segment::Pause));
+            assert_eq!(input.action(), Action::Transcribe);
+        }
     }
 
     #[test]
@@ -1429,6 +1596,42 @@ mod tests {
         assert_eq!(input.files.len(), 1);
         input.set_voice(Voice::Native);
         assert_eq!(input.activate(true), Some(Action::Start));
+    }
+
+    #[test]
+    fn paused_english_labels_fit_their_tap_targets_with_a_long_timer() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.mode = Mode::Paused(Duration::from_secs(123 * 60 + 45));
+        let mut line = Line::new(360, 1.);
+        line.chinese = false;
+        for scale in [1., 1.25, 1.5, 2.] {
+            for width in [360., 416.] {
+                line.resize((width * scale) as u32, scale);
+                let mut frame = Frame {
+                    scale,
+                    ..Default::default()
+                };
+                line.layout(&input, &mut frame);
+                let [left, right] = frame.wave.map(|x| (x * scale).round() as usize);
+                let mid = line.width as usize / 2;
+                let gap = (4. * scale).round() as usize;
+                let ink = |span: Range<usize>| {
+                    line.mask
+                        .chunks_exact(line.width as usize)
+                        .any(|row| row[span.clone()].iter().any(|&alpha| alpha > 32))
+                };
+                assert!(ink(0..left) && ink(left..mid - gap) && ink(mid + gap..right));
+                assert!(!ink(left..left + 1));
+                assert!(!ink(mid - gap..mid + gap));
+                assert!(!ink(right..line.width as usize));
+                input.hovering_files = true;
+                line.layout(&input, &mut frame);
+                assert_eq!(frame.wave, [0.; 2]);
+                assert_eq!(line.buffer.lines[0].text(), "Drop to attach");
+                input.hovering_files = false;
+            }
+        }
     }
 
     #[test]

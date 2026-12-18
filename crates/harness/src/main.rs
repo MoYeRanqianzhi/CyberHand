@@ -273,6 +273,7 @@ impl Preview {
             &self.frame.cards,
             self.frame.hovered,
             self.input.voice_ui(),
+            self.frame.wave,
         )
     }
 
@@ -564,7 +565,7 @@ impl Preview {
                             Target::Remove(_)
                                 | Target::Card(_)
                                 | Target::Speech
-                                | Target::BeginSegment
+                                | Target::Segment(_)
                         )
                     {
                         CursorIcon::Pointer
@@ -597,8 +598,7 @@ impl Preview {
                         self.window.drag_window()?;
                         return Ok(());
                     }
-                    if self.input.overflow && matches!(target, Target::Text | Target::BeginSegment)
-                    {
+                    if self.input.overflow && target == Target::Text {
                         self.input.overflow = false;
                         self.update();
                         return Ok(());
@@ -631,9 +631,9 @@ impl Preview {
                                     self.update();
                                 }
                             }
-                            Target::BeginSegment
+                            Target::Segment(action)
                                 if (!self.panel.active() || self.panel.expires.is_some())
-                                    && self.input.begin_segment() =>
+                                    && self.input.segment(action) =>
                             {
                                 self.update();
                             }

@@ -1,6 +1,6 @@
 //! Position the visible glass in the monitor's working area. The transparent
 //! margins around the lens are space for the shadow, not part of the gap.
-use crate::input::{Kind, VoiceUi};
+use crate::input::{Kind, Segment, VoiceUi};
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event_loop::ActiveEventLoop,
@@ -85,7 +85,7 @@ pub enum Target {
     Handle,
     Button,
     Speech,
-    BeginSegment,
+    Segment(Segment),
     Card(u64),
     Remove(u64),
     Text,
@@ -98,6 +98,7 @@ pub fn hit(
     cards: &[Card],
     hovered: Option<u64>,
     voice: VoiceUi,
+    wave: [f32; 2],
 ) -> Target {
     let x = mouse[0] / scale;
     let y = (mouse[1] - center_y(size.height, scale)) / scale;
@@ -120,15 +121,30 @@ pub fn hit(
         Target::Speech
     } else if (x - button).hypot(y) <= 22. {
         Target::Button
-    } else if voice == VoiceUi::Ready
-        && (TEXT_INSET..button - SPEECH_OFFSET - 18.).contains(&x)
-        && y.abs() <= 20.
-    {
-        // The whole quiet strip is tappable. Cards, controls and the
-        // window's transparent margins can never start an utterance.
-        Target::BeginSegment
     } else {
-        Target::Text
+        // Follow the visible waveform as the timer, DPI and attachments
+        // change. A notice clears the range and suspends all four actions.
+        let [left, right] = wave;
+        let local = (mouse[0] - (TEXT_INSET * scale).round()) / scale;
+        let rise = if cards.is_empty() { 0. } else { TEXT_RISE };
+        if left >= right || (y + rise).abs() > 20. {
+            return Target::Text;
+        }
+        let mid = (left + right) * 0.5;
+        match voice {
+            VoiceUi::Ready if (TEXT_INSET..button - SPEECH_OFFSET - 18.).contains(&x) => {
+                Target::Segment(Segment::Begin)
+            }
+            VoiceUi::Speaking if (left..right).contains(&local) => Target::Segment(Segment::Pause),
+            // A second tap on the center divider must never discard a take.
+            VoiceUi::Paused if local >= left && local < mid - 4. => {
+                Target::Segment(Segment::Resume)
+            }
+            VoiceUi::Paused if local > mid + 4. && local < right => {
+                Target::Segment(Segment::Retake)
+            }
+            _ => Target::Text,
+        }
     }
 }
 
@@ -329,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn native_strip_stays_centered_and_only_the_idle_middle_accepts_a_tap() {
+    fn native_strip_routes_the_meter_and_paused_controls_at_each_scale() {
         let bounds = [-1920, 0, 0, 1080];
         for dpi in [1., 1.25, 1.5, 2.] {
             let mut full = Placement::within(bounds, dpi);
@@ -340,10 +356,38 @@ mod tests {
             assert_eq!(strip.position.y, full.position.y);
             let card = [Card::new(0, 0, 7, Kind::Photo, false)];
             let tap = |x: f32, y: f32, voice| {
-                hit([x * dpi, y * dpi], strip.size, dpi, &card, None, voice)
+                hit(
+                    [x * dpi, y * dpi],
+                    strip.size,
+                    dpi,
+                    &card,
+                    None,
+                    voice,
+                    [50., 182.],
+                )
             };
-            assert_eq!(tap(208., 60., VoiceUi::Ready), Target::BeginSegment);
-            assert_eq!(tap(208., 60., VoiceUi::Speaking), Target::Text);
+            assert_eq!(
+                tap(208., 60., VoiceUi::Ready),
+                Target::Segment(Segment::Begin)
+            );
+            assert_eq!(
+                tap(208., 60., VoiceUi::Speaking),
+                Target::Segment(Segment::Pause)
+            );
+            assert_eq!(tap(112., 60., VoiceUi::Speaking), Target::Text);
+            assert_eq!(tap(208., 60., VoiceUi::Paused), Target::Text);
+            assert_eq!(
+                tap(171., 60., VoiceUi::Paused),
+                Target::Segment(Segment::Resume)
+            );
+            assert_eq!(
+                tap(245., 60., VoiceUi::Paused),
+                Target::Segment(Segment::Retake)
+            );
+            assert_eq!(tap(245., 78., VoiceUi::Paused), Target::Text);
+            assert_eq!(tap(311., 60., VoiceUi::Paused), Target::Speech);
+            assert_eq!(tap(351., 60., VoiceUi::Paused), Target::Button);
+            assert_eq!(tap(208., 60., VoiceUi::Dictating), Target::Text);
             assert_eq!(tap(208., 18., VoiceUi::Ready), Target::Text);
             assert_eq!(tap(114., 78., VoiceUi::Ready), Target::Card(7));
             assert_eq!(tap(311., 60., VoiceUi::Ready), Target::Speech);
@@ -365,6 +409,7 @@ mod tests {
                     &[],
                     None,
                     VoiceUi::None,
+                    [0.; 2],
                 )
             };
             assert_eq!(target(65., 33.), Target::Handle);
@@ -379,7 +424,8 @@ mod tests {
                     scale,
                     &[],
                     None,
-                    VoiceUi::Wave
+                    VoiceUi::Wave,
+                    [0.; 2],
                 ),
                 Target::Speech
             );
@@ -397,6 +443,7 @@ mod tests {
                     &cards,
                     h,
                     VoiceUi::None,
+                    [0.; 2],
                 )
             };
             assert_eq!(on_stack(114., 92., None), Target::Card(7));
