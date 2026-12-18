@@ -395,12 +395,6 @@ impl Monitor {
             && self.display.size() == [i32::from(m.width), i32::from(m.height)]
     }
 
-    // SetMonitor can change an origin without a root resize or a RandR
-    // event. One live query checks the binding even on such X servers.
-    fn current(&self, conn: &RustConnection, root: Window) -> Result<bool> {
-        self.query(conn, root)?.matches(self)
-    }
-
     fn query<'a>(&self, conn: &'a RustConnection, root: Window) -> Result<CaptureLayout<'a>> {
         Ok(if self.atom.is_some() {
             CaptureLayout::Monitors(conn.randr_get_monitors(root, true)?)
@@ -1149,17 +1143,24 @@ impl Native {
             child
         })
     }
-    pub(super) fn verify_window(&self, source: Window) -> Result<()> {
-        let attrs = self
-            .conn
-            .get_window_attributes(source)?
-            .reply()
-            .context("drag source window closed")?;
-        ensure!(
-            attrs.map_state == MapState::VIEWABLE,
-            "drag source window hidden"
-        );
-        Ok(())
+    pub(super) fn stroke_state(&self, display: &Display, source: Option<Window>) -> Result<State> {
+        // Queue the output and optional window checks before the pointer
+        // and key queries. One round trip covers all four snapshots. A
+        // motion request must wait for every reply to be validated.
+        self.with_verified_display(display, || {
+            let window = source
+                .map(|id| self.conn.get_window_attributes(id))
+                .transpose()?;
+            let state = self.state()?;
+            if let Some(window) = window {
+                let attrs = window.reply().context("drag source window closed")?;
+                ensure!(
+                    attrs.map_state == MapState::VIEWABLE,
+                    "drag source window hidden"
+                );
+            }
+            Ok(state)
+        })
     }
 
     // XTEST can activate a virtual keyboard on the first keystroke. XKB
@@ -1327,16 +1328,27 @@ impl Native {
         Ok((state, target))
     }
     pub fn verify(&self, display: &Display) -> Result<()> {
+        self.with_verified_display(display, || Ok(()))
+    }
+    fn with_verified_display<T>(
+        &self,
+        display: &Display,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let monitor = self
             .monitors
             .iter()
             .find(|m| m.display == *display)
             .context("display changed. Run list-displays again")?;
+        // SetMonitor can change an origin without a root resize or a RandR
+        // event. One live query checks the binding even on such X servers.
+        let layout = monitor.query(&self.conn, self.root)?;
+        let result = read();
         ensure!(
-            monitor.current(&self.conn, self.root)?,
+            layout.matches(monitor)?,
             "display changed. Run list-displays again"
         );
-        Ok(())
+        result
     }
     pub fn contains(&self, at: Point) -> bool {
         self.monitors.iter().any(|m| m.display.contains(at))

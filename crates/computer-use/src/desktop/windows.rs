@@ -435,13 +435,22 @@ impl Native {
         );
         Ok((root as usize, pid))
     }
-    pub(super) fn verify_window(&self, (root, owner): (usize, u32)) -> Result<()> {
-        let mut pid = 0;
-        ensure!(
-            unsafe { GetWindowThreadProcessId(root as HWND, &mut pid) } != 0 && pid == owner,
-            "drag source window closed"
-        );
-        Ok(())
+    pub(super) fn stroke_state(
+        &self,
+        display: &Display,
+        source: Option<(usize, u32)>,
+    ) -> Result<State> {
+        // Keep the held-key snapshot as close as possible to injection.
+        // An HWND can be reused after the drag source exits.
+        self.verify(display)?;
+        if let Some((root, owner)) = source {
+            let mut pid = 0;
+            ensure!(
+                unsafe { GetWindowThreadProcessId(root as HWND, &mut pid) } != 0 && pid == owner,
+                "drag source window closed"
+            );
+        }
+        self.state()
     }
     pub(super) fn keyboard_target(&self) -> Result<KeyboardTarget> {
         // Query the foreground input queue without attaching to it. Focus

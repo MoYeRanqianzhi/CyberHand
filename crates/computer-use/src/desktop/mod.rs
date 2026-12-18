@@ -659,12 +659,13 @@ impl Desktop {
         self.native.releases.report(info);
     }
 
-    async fn move_to(&self, at: Point) -> Result<()> {
+    // Move only after checking the input state. A stroke can use the
+    // snapshot taken together with its output and source checks.
+    fn move_ready(&self, at: Point) -> Result<()> {
         let at = match &self.selected {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
-        self.ready().await?;
         self.native.move_to(at)?;
         self.expected.set(State {
             at,
@@ -676,8 +677,11 @@ impl Desktop {
     // especially between the halves of a double click. Never click wherever
     // the pointer happens to be. Reacquire only this explicit target.
     async fn target(&self) -> Result<()> {
+        self.reacquire_target(self.ready().await?)
+    }
+    fn reacquire_target(&self, current: Point) -> Result<()> {
         let at = self.expected.get().at;
-        if self.ready().await? != at {
+        if current != at {
             if let Some(display) = &self.selected {
                 self.native.verify(display)?;
             }
@@ -738,19 +742,27 @@ impl Desktop {
                     .find(|d| d.contains(point))
                     .context("stroke left the desktop")?
             };
-            // A monitor can move or disappear while a long stroke is asleep.
-            // Check its original identity and geometry before the next move.
-            self.native.verify(output)?;
-            // Dragging into another window is intentional. Only the
-            // disappearance of the original source invalidates the gesture.
-            if offset >= next_window_check {
-                self.native.verify_window(source)?;
+            // Dragging across windows is intentional. Check the original
+            // source periodically, and check the current output and held
+            // inputs at every sample, including a pause on the same pixel.
+            let window = (offset >= next_window_check).then_some(source);
+            if window.is_some() {
                 next_window_check = offset + 100;
             }
+            let mut state = self.native.stroke_state(output, window)?;
+            if !state.matches(&self.expected.get()) {
+                self.wait_for_input(state, self.native.keyboard_target()?)
+                    .await?;
+                // A long wait may outlive the source or a secondary output.
+                // Revalidate both before moving again, and don't restart the
+                // bounded wait if the user immediately takes control again.
+                state = self.native.stroke_state(output, Some(source))?;
+                ensure!(state.matches(&self.expected.get()), "desktop input is busy");
+            }
             if point == previous {
-                self.target().await?;
+                self.reacquire_target(state.at)?;
             } else {
-                self.move_to(point).await?;
+                self.move_ready(point)?;
                 previous = point;
                 #[cfg(target_os = "linux")]
                 {
@@ -842,7 +854,8 @@ impl Desktop {
         // last modifier leaves both the pointer and keyboard untouched.
         let keys = self.gesture_keys(a, modifiers)?;
         if let Some(p) = a.at() {
-            self.move_to(p).await?
+            self.ready().await?;
+            self.move_ready(p)?;
         }
         if !keys.is_empty() {
             self.ready().await?;

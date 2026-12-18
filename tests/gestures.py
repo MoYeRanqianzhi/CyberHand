@@ -424,6 +424,46 @@ def exercise(binary, env):
         assert not keyboard.held() and not keyboard.buttons()
         print(action, "released after target closed", flush=True)
 
+    def hide_drag_source(send):
+        # Keep keyboard focus independent of the drag source. With F12
+        # held, hide the source before the next scheduled window check.
+        source = tk.Toplevel(window)
+        source.geometry("280x108+300+710")
+        editor = tk.Toplevel(window)
+        editor.geometry("130x70+40+700")
+        window.update()
+        run(send, "move", 320, 760)
+        editor.focus_force()
+        window.update()
+        focus = keyboard.focus()
+        key = keyboard.code(keyboard.display, 0xffc9)
+        assert focus > 1 and key and window.winfo_containing(320, 760) == source
+        pending = worker.submit(send, "stroke", "--duration-ms", "500",
+                                "320", "760", "820", "760")
+        pump(lambda: keyboard.buttons() == 1 or pending.done())
+        assert not pending.done() and keyboard.focus() == focus
+        keyboard.user_key(key, True)
+        try:
+            time.sleep(.045)
+            at = window.winfo_pointerxy()
+            source.withdraw()
+            window.update()
+            # Tk can move focus to PointerRoot when withdrawing a window.
+            keyboard.activate(focus)
+            assert keyboard.buttons() == 1
+        finally:
+            keyboard.user_key(key, False)
+        pump(pending.done)
+        response = pending.result()
+        assert response["status"] == "error" and "drag source window" in response["error"], response
+        assert not keyboard.buttons() and not keyboard.held()
+        assert window.winfo_pointerxy() == at, (at, window.winfo_pointerxy())
+        source.destroy()
+        editor.destroy()
+        canvas.focus_force()
+        window.update()
+        print("hidden source rejected before motion resumed", flush=True)
+
     def interrupt_keys(how):
         # A user-held Right Shift must survive release of synthetic Left
         # Shift. Ordinary key presses alone must not stop the operation.
@@ -596,6 +636,7 @@ def exercise(binary, env):
                 assert window.winfo_pointerxy() == end
             check_chords(send)
             check_text(send)
+            hide_drag_source(send)
             for action in ("press", "click", "text"):
                 close_target(send, action)
             # These interruptions use separate clients. The bridge probes
