@@ -6,6 +6,7 @@ use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -71,6 +72,27 @@ async fn body(mut res: Response) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Extract text without executing scripts or loading subresources. Compile
+/// the pattern once, and only if a local fetch actually returns HTML.
+fn html_text(data: &str) -> String {
+    static MARKUP: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?is)<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->|<[^>]*>",
+        )
+        .expect("valid HTML markup pattern")
+    });
+    MARKUP
+        .replace_all(data, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
 /// Resolve and pin on every hop. This also covers IP literals and URLs
 /// supplied by a page, without making the local model relay a fetch target.
 async fn get(mut target: Url) -> Result<(String, String)> {
@@ -122,22 +144,9 @@ async fn get(mut target: Url) -> Result<(String, String)> {
             "expected a text page"
         );
         let data = String::from_utf8(body(res).await?)?;
+        // Keep the URL separate so a page cannot replace its provenance.
         let text = if mime.contains("html") {
-            // No script execution or loading of subresources. Keep the URL
-            // separately so a page cannot replace its own provenance.
-            let strip = regex::Regex::new(
-                r"(?is)<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->|<[^>]*>",
-            )?;
-            strip
-                .replace_all(&data, " ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .replace("&nbsp;", " ")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&amp;", "&")
+            html_text(&data)
         } else {
             data
         };
@@ -215,6 +224,15 @@ pub(super) async fn fetch(service: Option<&Service>, args: &Value) -> Result<Out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_retrieval_keeps_visible_text_and_skips_script_bodies() {
+        let page = "<style>b { color:red }</style> A &amp; B <!-- hidden --> \
+                    <SCRIPT type='module'>\nalert('skip');\n</SCRIPT> <b>订单</b>";
+        assert_eq!(html_text(page), "A & B 订单");
+        assert_eq!(html_text("<p>Project &lt;3</p>"), "Project <3");
+    }
+
     #[test]
     fn reject_non_public_and_non_http() {
         for ip in [
