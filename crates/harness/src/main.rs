@@ -143,8 +143,16 @@ impl Preview {
         preview.window.set_ime_allowed(!preview.input.native());
         preview.draw()?;
         preview.window.set_visible(true);
-        preview.window.focus_window();
+        preview.focus();
         Ok(preview)
+    }
+
+    fn focus(&self) {
+        self.window.focus_window();
+        #[cfg(target_os = "linux")]
+        if let Err(error) = placement::activate_unmanaged(&self.window) {
+            eprintln!("Cannot focus the X11 editor: {error}");
+        }
     }
 
     fn ime_location(&self) {
@@ -721,7 +729,7 @@ impl App {
 
     fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
         if let Some(v) = &self.preview {
-            v.window.focus_window();
+            v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
             let v = Preview::open(events, std::mem::take(&mut self.parked))?;
