@@ -1,0 +1,120 @@
+//! Streaming speech synthesis. The transport returns little-endian 16-bit
+//! mono samples without owning a speaker or retaining the user's message.
+use super::destination;
+use anyhow::{Result, ensure};
+use cyberhand_config::{Api, Modality, Model};
+use reqwest::{Client, Response, redirect::Policy};
+use std::time::Duration;
+
+/// OpenAI-compatible audio/speech transport. Each block ends on a whole
+/// sample even when a network packet splits the two bytes of that sample.
+pub struct Speech {
+    response: Response,
+    total: usize,
+    partial: Option<u8>,
+}
+
+impl Speech {
+    pub const RATE: u32 = 24_000;
+    const LIMIT: usize = Self::RATE as usize * 2 * 600;
+
+    pub fn validate(model: &Model, voice: &str) -> Result<()> {
+        ensure!(
+            model.kind == "tts"
+                && model.api != Api::Anthropic
+                && model.input.contains(&Modality::Text)
+                && model.output.contains(&Modality::Audio),
+            "speech requires a text-to-audio tts model"
+        );
+        ensure!(
+            !voice.trim().is_empty() && voice.len() <= 256 && !voice.contains(char::is_control),
+            "invalid speech voice"
+        );
+        destination(&model.base_url, Some("audio/speech"), false)?;
+        Ok(())
+    }
+
+    pub async fn start(model: &Model, key: Option<&str>, voice: &str, text: &str) -> Result<Self> {
+        Self::validate(model, voice)?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 8192,
+            "invalid speech text"
+        );
+        let (url, local) = destination(&model.base_url, Some("audio/speech"), false)?;
+        let mut http = Client::builder()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(630));
+        if local {
+            http = http.no_proxy();
+        }
+        let mut request = http.build()?.post(url).json(&serde_json::json!({
+            "model":model.id, "voice":voice, "input":text, "response_format":"pcm",
+        }));
+        if let Some(token) = key {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "speech HTTP {}",
+            response.status()
+        );
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        ensure!(
+            mime.eq_ignore_ascii_case("audio/pcm")
+                || mime.eq_ignore_ascii_case("application/octet-stream"),
+            "expected raw speech PCM"
+        );
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|n| n <= Self::LIMIT as u64),
+            "speech too long"
+        );
+        Ok(Self {
+            response,
+            total: 0,
+            partial: None,
+        })
+    }
+
+    /// Dropping the stream immediately cancels the remaining response.
+    pub async fn next_pcm(&mut self) -> Result<Option<Vec<u8>>> {
+        while let Some(chunk) = self
+            .response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            self.total += chunk.len();
+            ensure!(self.total <= Self::LIMIT, "speech too long");
+            let mut block = Vec::with_capacity(chunk.len() + 1);
+            if let Some(byte) = self.partial.take() {
+                block.push(byte);
+            }
+            block.extend_from_slice(&chunk);
+            if !block.len().is_multiple_of(2) {
+                self.partial = block.pop();
+            }
+            if !block.is_empty() {
+                return Ok(Some(block));
+            }
+        }
+        ensure!(
+            self.total > 0 && self.partial.is_none(),
+            "empty or incomplete speech PCM"
+        );
+        Ok(None)
+    }
+}

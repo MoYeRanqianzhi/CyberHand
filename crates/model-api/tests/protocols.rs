@@ -260,3 +260,44 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn speech_only_sends_explicit_text_and_preserves_split_samples() -> Result<()> {
+    use cyberhand_config::Modality;
+    use cyberhand_model_api::Speech;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = config("chat", &format!("http://{}/v1/", server.local_addr()?))?;
+    let model = cfg.models.get_mut("test/flash").unwrap();
+    assert!(Speech::validate(model, "test-voice").is_err());
+    model.kind = "tts".into();
+    model.output = vec![Modality::Audio];
+    let serve = async {
+        for body in ["1\r\na\r\n3\r\nbcd\r\n", "1\r\na\r\n", ""] {
+            let (mut socket, headers, req) = receive(&server).await?;
+            assert!(headers.starts_with("post /v1/audio/speech "));
+            assert!(headers.contains("authorization: bearer local"));
+            assert_eq!(
+                req,
+                json!({"input":"Hello","voice":"test-voice","model":"flash","response_format":"pcm"})
+            );
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n{body}0\r\n\r\n").as_bytes()).await?;
+        }
+        anyhow::Ok(())
+    };
+    let request = async {
+        let mut stream = Speech::start(model, Some("local"), "test-voice", "Hello").await?;
+        let mut pcm = vec![];
+        while let Some(samples) = stream.next_pcm().await? {
+            assert!(samples.len().is_multiple_of(2));
+            pcm.extend(samples);
+        }
+        assert_eq!(pcm, b"abcd");
+        for _ in 0..2 {
+            let mut stream = Speech::start(model, Some("local"), "test-voice", "Hello").await?;
+            assert!(stream.next_pcm().await.is_err());
+        }
+        anyhow::Ok(())
+    };
+    tokio::try_join!(serve, request)?;
+    Ok(())
+}

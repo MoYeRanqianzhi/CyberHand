@@ -4,6 +4,7 @@
 mod content;
 mod decode;
 mod request;
+mod speech;
 mod stream;
 
 use anyhow::{Context, Result, ensure};
@@ -18,6 +19,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::Value;
+pub use speech::Speech;
 use std::{collections::VecDeque, net::IpAddr, time::Duration};
 pub use stream::Stream;
 
@@ -210,6 +212,10 @@ fn endpoint(model: &Model, route: Route) -> Result<(Url, bool)> {
             &model.base_url
         }
     };
+    destination(raw, suffix, route == Route::LiveJpeg)
+}
+
+fn destination(raw: &str, suffix: Option<&str>, websocket: bool) -> Result<(Url, bool)> {
     let mut url = Url::parse(raw).context("missing or invalid endpoint for the selected mode")?;
     let host = url.host_str().context("endpoint needs a host")?;
     ensure!(
@@ -224,11 +230,7 @@ fn endpoint(model: &Model, route: Route) -> Result<(Url, bool)> {
             .trim_matches(['[', ']'])
             .parse::<IpAddr>()
             .is_ok_and(|a| a.is_loopback());
-    let scheme = if route == Route::LiveJpeg {
-        "ws"
-    } else {
-        "http"
-    };
+    let scheme = if websocket { "ws" } else { "http" };
     ensure!(
         url.scheme() == format!("{scheme}s") || (local && url.scheme() == scheme),
         "model endpoint requires {scheme}s outside loopback"
