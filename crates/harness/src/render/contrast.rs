@@ -7,7 +7,10 @@ use windows::{
     Graphics::Effects::{
         IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
     },
-    UI::Composition::{CompositionEffectBrush, CompositionEffectSourceParameter, Compositor},
+    UI::Composition::{
+        CompositionBackdropBrush, CompositionEffectBrush, CompositionEffectSourceParameter,
+        Compositor,
+    },
     Win32::{
         Foundation::{E_INVALIDARG, E_NOTIMPL},
         Graphics::Direct2D::CLSID_D2D1ColorMatrix,
@@ -19,12 +22,17 @@ use windows::{
     core::{GUID, HSTRING, Interface, PCWSTR, Result, implement},
 };
 
-pub(super) fn ink(compositor: &Compositor) -> Result<CompositionEffectBrush> {
+pub(super) fn ink(
+    compositor: &Compositor,
+    desktop_blur: &CompositionBackdropBrush,
+) -> Result<CompositionEffectBrush> {
     let name = HSTRING::from("Glass");
     let source = CompositionEffectSourceParameter::Create(&name)?;
     let effect: IGraphicsEffect = Contrast(source.cast()?).into();
     let brush = compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
-    brush.SetSourceParameter(&name, &compositor.CreateBackdropBrush()?)?;
+    // Use the host blur before the window's own decorations. A selection
+    // highlight or a caret crossing a letter must never invert its ink.
+    brush.SetSourceParameter(&name, desktop_blur)?;
     Ok(brush)
 }
 

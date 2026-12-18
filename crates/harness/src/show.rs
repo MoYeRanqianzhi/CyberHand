@@ -18,15 +18,15 @@ use winit::{
 };
 
 pub const WIDTH: f32 = 456.;
-pub const FIRST_ROW: f32 = 256.;
+pub const FIRST_ROW: f32 = 266.;
 pub const ROW_STEP: f32 = 42.;
 pub const REPLY_Y: f32 = FIRST_ROW + ROW_STEP * 2.;
-pub const REPLY_X: f32 = 58.;
+pub const REPLY_X: f32 = 56.;
 // The footer shares the rows' right inset. The entire capsule is one
 // target, including the label and the return symbol.
 pub const SUBMIT_X: f32 = WIDTH - 70.;
-pub const SUBMIT_Y: f32 = REPLY_Y + 46.;
-pub const HEIGHT: f32 = SUBMIT_Y + 37.;
+pub const SUBMIT_Y: f32 = REPLY_Y + 51.;
+pub const HEIGHT: f32 = SUBMIT_Y + 39.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -66,7 +66,7 @@ fn hit([x, y]: [f32; 2], can_send: bool) -> Hit {
         return Hit::Close;
     }
     // Match the rounded image and button silhouettes in the material.
-    if (x - x.clamp(34., 422.)).hypot(y - y.clamp(34., 162.)) <= 14. {
+    if (x - x.clamp(38., 418.)).hypot(y - y.clamp(38., 158.)) <= 18. {
         return Hit::Photo;
     }
     let dx = x - SUBMIT_X;
@@ -78,7 +78,7 @@ fn hit([x, y]: [f32; 2], can_send: bool) -> Hit {
         .enumerate()
     {
         let dy = y - FIRST_ROW - index as f32 * ROW_STEP;
-        if (x - x.clamp(32., WIDTH - 32.)).hypot(dy - dy.clamp(-6., 6.)) <= 12. {
+        if (x - x.clamp(35., WIDTH - 35.)).hypot(dy - dy.clamp(-4., 4.)) <= 15. {
             return choice;
         }
     }
@@ -103,6 +103,9 @@ pub struct Showcase {
     selected: Hit,
     reply: Reply,
     changed: Instant,
+    // Crossfade from the displayed color, including when the user
+    // reverses direction before the previous transition has finished.
+    palette: Option<(Instant, f32, f32)>,
     modifiers: ModifiersState,
     clicked: Option<Instant>,
 }
@@ -138,6 +141,7 @@ impl Showcase {
         let mut frame = Frame {
             scale,
             info: contents.info,
+            exhibit: [Hit::Sunset as u8 as f32, 0., 0., 0.],
             ..Frame::default()
         };
         let canvas = parent.canvas.detail(
@@ -156,6 +160,7 @@ impl Showcase {
             selected: Hit::Sunset,
             reply: Reply::new(&mut parent.line, scale),
             changed: Instant::now(),
+            palette: None,
             modifiers: ModifiersState::empty(),
             clicked: None,
         };
@@ -180,13 +185,16 @@ impl Showcase {
     }
 
     fn select(&mut self, hit: Hit) {
+        self.changed = Instant::now();
+        // Selection and submission take effect immediately. Only the
+        // image blends, and typing leaves its last chosen palette intact.
+        if self.selected != hit && hit != Hit::Other {
+            let from = self.frame.exhibit[0];
+            let to = hit as u8 as f32;
+            self.palette = (from != to).then_some((self.changed, from, to));
+        }
         self.selected = hit;
         self.frame.hover = hit as u8 as f32;
-        // Keep the last previewed palette visible while editing a custom
-        // answer. Keyboard navigation never erases that answer either.
-        if hit != Hit::Other {
-            self.frame.exhibit[0] = self.frame.hover;
-        }
         // A key can change the answer or enable the button under a
         // stationary pointer. Never release a press onto a new answer.
         if self.pressed == Hit::Submit {
@@ -198,13 +206,20 @@ impl Showcase {
             Action::Send
         };
         self.point([self.frame.exhibit[2], self.frame.exhibit[3]]);
-        self.changed = Instant::now();
         self.window.request_redraw();
     }
 
     // The editor already has an animation clock. Redraw the second
-    // surface only for pointer effects or a change in caret visibility.
+    // surface only while its appearance changes.
     pub fn animate(&mut self, now: Instant, seconds: f32) {
+        if let Some((start, from, to)) = self.palette {
+            let t = (now.saturating_duration_since(start).as_secs_f32() / 0.18).min(1.);
+            self.frame.exhibit[0] = from + (to - from) * (t * t * (3. - 2. * t));
+            if t >= 1. {
+                self.palette = None;
+            }
+            self.window.request_redraw();
+        }
         let caret = self.selected == Hit::Other
             && self.window.has_focus()
             && !self.reply.input.selected()
@@ -374,7 +389,7 @@ impl Preview {
         };
         if let Some(text) = text {
             let title = if zh { "你的回答" } else { "Your answer" };
-            self.panel = crate::palette::Panel::notice(format!("{title}  ·  {text}"));
+            self.panel = crate::palette::Panel::notice(format!("{title}    {text}"));
             self.refresh = false;
         }
         self.showcase = None;
