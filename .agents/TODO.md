@@ -2,7 +2,9 @@
 
 ## 当前主线
 
-- [ ] [开发 CyberHand Harness](plan/product-architecture.md#cyberhand-harness)。支持半透明浮动输入框、粘贴图片、无窗口语音输入、可选唤醒和语音转文字退避。主模型通过专用工具选择语音播报或浮窗来交付结果和提问。
+- [ ] [开发 CyberHand Harness](plan/product-architecture.md#cyberhand-harness)。独立打包，支持半透明浮动输入框、图片和文件、无窗口语音输入与可选唤醒。验证焦点恢复和空闲开销。
+- [ ] [接入主模型的展示与提问工具](plan/product-architecture.md#展示与提问)。用 `speak` 和 `show` 交付成果或提问，验证预设选项、“其他”自由输入、语音回答、会话隔离和停止。
+- [ ] [在外壳实现语音转写退避](plan/product-architecture.md#语音输入与音频附件)。覆盖指令和回答。确认不支持的音频附件直接报错，CLI 和 Agent 内核不调用识别服务。
 
 ## CyberHand Harness 可用后的 Agent 长期实测
 
