@@ -1,5 +1,5 @@
 //! The capture thread owns the native surface. Encoders borrow its pixels
-//! only until the next read, without a second desktop-sized input buffer.
+//! during compression and keep bounded references only for quiet bands.
 use super::{Desktop, Display, Point, Region, ScreenCapture};
 use anyhow::{Context, Result};
 use encode::Encoder;
@@ -30,7 +30,7 @@ type Request = oneshot::Sender<Result<Encoding>>;
 // Desktop duplication needs fresh presentations to beat a direct GDI read.
 // Two successive changes in JPEG length are a cheap hint of sustained motion.
 // A single caret blink shouldn't load a graphics driver into a long-lived
-// host. Equal lengths only defer acceleration, never a read or an encode.
+// host. Equal lengths can defer acceleration but never skip a native read.
 #[cfg(windows)]
 #[derive(Default)]
 struct Activity {

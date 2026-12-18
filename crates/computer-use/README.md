@@ -169,14 +169,17 @@ cargo test --release -p cyberhand-computer-use --test capture compare_jpeg_codec
 
 多核机器上的大图截图按 16 行像素的整数倍分段，最多使用 4 个线程（含采集线程）。各段在同一帧上并行编码，按 JPEG 重启标记拼成一张图。辅助线程在编码结束前退出。小图和单核环境沿用单线程路径。两种路径的质量和色度采样相同，解码像素一致，压缩字节可能不同。单独调用 `desktop::jpeg` 仍为单线程编码。
 
-Windows 的连续 JPEG 截图先用 GDI。若同一采集器的 JPEG 字节数连续两次变化，下一次请求会按 `prepare_stream()` 的面积条件尝试启用 DXGI。这样能减少静止桌面和短序列加载显卡驱动的开销。不同画面也可能编码为相同长度，此时会推迟加速。每次请求仍会重新采集和编码，不会复用上一次的图片。
+每次请求都会重新校验显示器、读取当前画面。一段连续三次编码长度相同时，采集器会保留该段最后一次的原始像素。后续只有新像素逐字节完全一致才复用这段 JPEG，任一字节变化都会释放该段参考像素并重新编码。每段最多保留 4 MiB 参考像素，每个采集器合计最多 16 MiB，随空闲采集线程一起释放。
+
+Windows 的连续 JPEG 截图先用 GDI。若同一采集器的 JPEG 字节数连续两次变化，下一次请求会按 `prepare_stream()` 的面积条件尝试启用 DXGI。这样能减少静止桌面和短序列加载显卡驱动的开销。不同画面也可能编码为相同长度，此时会推迟加速。
 
 默认的 `Computer` 和自行托管的 `Server` 都在进程内采集，不会重新启动宿主程序。Windows 可能在释放 GDI 对象后仍保留部分共享桌面映射。独立 CLI 的常驻服务将大图采集放在同一二进制的短时子进程中，子进程退出时释放这些映射。
 
-用下列命令分别测量编码器复用、原生采集、进程内整屏截图和局部截图。后三项需要交互式桌面。编码器测试对同一输入交错测量两条路径，并逐帧核对 JPEG 字节。局部截图测试在相邻区域比较固定位置和交替移动位置的开销，单独报告每轮首次请求的耗时。
+用下列命令分别测量编码器复用、分段编码、原生采集、进程内整屏截图和局部截图。后三项需要交互式桌面。复用测试交错测量两条路径并逐帧核对 JPEG 字节。分段测试分别测量整帧变化、顶部或底部 32 行变化和静止画面，预热 4 帧后各取 40 帧。局部截图测试在相邻区域比较固定位置和交替移动位置的开销，单独报告每轮首次请求的耗时。
 
 ```sh
 cargo test --release -p cyberhand-computer-use --lib measure_jpeg_reuse -- --ignored --nocapture --test-threads=1
+cargo test --release -p cyberhand-computer-use --lib measure_jpeg_bands -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_capture_stages -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_screenshots -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_moving_regions -- --ignored --nocapture --test-threads=1
