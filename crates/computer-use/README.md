@@ -16,6 +16,18 @@ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "crates/computer-use/msv
 
 把两处 `crates/computer-use` 改为相对于宿主工作区根目录的源码路径。切换工具链后，已有的 CMake 缓存可能仍沿用原来的参数。可用 `cargo build --release --target-dir target/msvc-release` 在新目录中构建，检查 libjpeg-turbo 的 `CMakeCache.txt` 中 `CMAKE_C_FLAGS_RELEASE` 是否包含 `/O2`。
 
+在 Windows x64 上也可以用 MinGW-w64 GCC 编译核心库的原生 JPEG 代码。Rust 部分仍由 `rustc` 编译。安装 `stable-x86_64-pc-windows-gnu` 工具链，将 GCC、CMake、Ninja 和 NASM 加入 `PATH` 后，可在仓库根目录用 PowerShell 测试核心库。
+
+```powershell
+$env:CC_x86_64_pc_windows_gnu = "gcc"
+$env:CMAKE_GENERATOR_x86_64_pc_windows_gnu = "Ninja"
+$env:X86_64_PC_WINDOWS_GNU_TURBOJPEG_SOURCE = "vendor"
+$env:X86_64_PC_WINDOWS_GNU_TURBOJPEG_STATIC = "1"
+cargo +stable-x86_64-pc-windows-gnu test --release --locked --target-dir target/gcc-use -p cyberhand-computer-use --lib
+```
+
+可在新目录的 libjpeg-turbo `CMakeCache.txt` 中核对 `CMAKE_C_COMPILER` 指向 `gcc.exe`、`WITH_SIMD` 为 `ON`。上述命令只构建并测试核心库。Windows 单文件 CLI 的发布目标仍为 MSVC。
+
 Windows 需要交互式桌面，Linux 需要 X11、XTEST，停止快捷键使用 XInput 2.1，绘制光标还需要 SHAPE 和 XFixes 4。
 
 ```toml
