@@ -1,7 +1,8 @@
-//! Keep the native surface and JPEG encoder on the same thread. A frame can
-//! then go directly from GDI or MIT-SHM to the codec without a BGRA copy.
-use super::{Desktop, Display, JpegEncoder, Point, Region, ScreenCapture, bgra};
+//! The capture thread owns the native surface. Encoders borrow its pixels
+//! only until the next read, without a second desktop-sized input buffer.
+use super::{Desktop, Display, Point, Region, ScreenCapture};
 use anyhow::{Context, Result};
+use encode::Encoder;
 use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
     thread,
@@ -9,6 +10,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, oneshot};
 
+mod encode;
 #[cfg(windows)]
 mod process;
 #[cfg(windows)]
@@ -92,7 +94,7 @@ impl Desktop {
                     return process::serve(output, region, request, receive);
                 }
                 let setup = ScreenCapture::for_region(&output, region)
-                    .and_then(|screen| Ok((screen, JpegEncoder::new()?)));
+                    .and_then(|screen| Ok((screen, Encoder::new(region.size)?)));
                 let (mut screen, mut encoder) = match setup {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -118,7 +120,11 @@ impl Desktop {
                     if request.send(Ok(result)).is_err() || image.is_closed() {
                         break;
                     }
-                    let encoded = bgra(pixels, region.size).and_then(|frame| encoder.encode(frame));
+                    let encoded = encoder.compress(pixels).map(|jpeg| jpeg.into_owned());
+                    #[cfg(windows)]
+                    let moving = encoded
+                        .as_ref()
+                        .is_ok_and(|jpeg| activity.moving(jpeg.len()));
                     // A failed codec need not be reusable. Retire it along
                     // with the surface after delivering the error.
                     let failed = encoded.is_err();
@@ -134,9 +140,8 @@ impl Desktop {
                         break;
                     };
                     // Wait for another live request before starting the device.
-                    // The encoder still owns the last successful JPEG here.
                     #[cfg(windows)]
-                    if !next.is_closed() && activity.moving(encoder.output.len()) {
+                    if !next.is_closed() && moving {
                         screen.prepare_stream();
                     }
                     at = crop.at;
@@ -178,7 +183,7 @@ mod tests {
     #[test]
     #[ignore = "compares JPEG allocation strategies on synthetic frames"]
     fn measure_jpeg_reuse() -> Result<()> {
-        use crate::desktop::jpeg;
+        use crate::desktop::{JpegEncoder, bgra, jpeg};
         use std::{hint::black_box, time::Instant};
 
         for size @ [w, h] in [[320, 200], [1280, 800], [2560, 1600]] {

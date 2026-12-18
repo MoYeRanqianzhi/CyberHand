@@ -961,6 +961,11 @@ struct JpegEncoder {
     output: turbojpeg::OutputBuf<'static>,
 }
 
+// SAFETY: Compressor is Send. Its output is always an exclusively owned
+// TurboJPEG heap allocation, with no thread-affine state or borrowed slice.
+// Moving the pair transfers both together. It is never shared concurrently.
+unsafe impl Send for JpegEncoder {}
+
 impl JpegEncoder {
     fn new() -> Result<Self> {
         let mut codec = turbojpeg::Compressor::new()?;

@@ -2,7 +2,7 @@
 //! bitmap and DC is gone. Scope large daemon reads to a short-lived copy of
 //! the CLI. The parent retains the input lease, cursor and session. Only a
 //! checked display, a crop and binary image bytes cross the anonymous pipes.
-use super::{Activity, Display, IDLE, JpegEncoder, Region, Request, SLOTS, ScreenCapture, bgra};
+use super::{Activity, Display, Encoder, IDLE, Region, Request, SLOTS, ScreenCapture};
 use crate::ipc::MAX_JPEG;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -124,8 +124,9 @@ pub fn capture_helper() -> Result<()> {
         "expected capture pipes"
     );
     let mut line = Vec::new();
-    let mut current: Option<(Display, ScreenCapture, Activity)> = None;
-    let mut encoder = JpegEncoder::new()?;
+    let mut current: Option<(Display, ScreenCapture, Encoder)> = None;
+    let mut activity = Activity::default();
+    let mut moving = false;
     loop {
         line.clear();
         if input
@@ -140,17 +141,22 @@ pub fn capture_helper() -> Result<()> {
         let (display, region): (Display, Region) = serde_json::from_slice(&line)?;
         // Moving a crop can reuse the staging texture and DIB. The native
         // read checks the new origin against the original output every time.
-        let screen = match &mut current {
-            Some((d, screen, activity)) if *d == display && screen.size() == region.size => {
-                // Only compare encodes from the same surface. A size change
-                // affects the JPEG length even on a completely static screen.
-                if activity.moving(encoder.output.len()) {
+        let (screen, encoder) = match &mut current {
+            Some((d, screen, encoder)) if *d == display && screen.size() == region.size => {
+                if moving {
                     screen.prepare_stream();
                 }
-                screen
+                (screen, encoder)
             }
             slot => match ScreenCapture::for_region(&display, region) {
-                Ok(screen) => &mut slot.insert((display, screen, Activity::default())).1,
+                Ok(screen) => {
+                    // Only compare encodes from the same surface. A size change
+                    // affects the JPEG length even on a completely static screen.
+                    activity = Activity::default();
+                    let (_, screen, encoder) =
+                        slot.insert((display, screen, Encoder::new(region.size)?));
+                    (screen, encoder)
+                }
                 Err(e) => return report(&mut output, e),
             },
         };
@@ -160,9 +166,10 @@ pub fn capture_helper() -> Result<()> {
         };
         output.write_all(&[READY])?;
         output.flush()?;
-        let bytes = encoder.compress(bgra(pixels, region.size)?)?;
+        let bytes = encoder.compress(pixels)?;
         ensure!(bytes.len() <= MAX_JPEG, "image exceeds transport limit");
-        write_bytes(&mut output, bytes)?;
+        moving = activity.moving(bytes.len());
+        write_bytes(&mut output, &bytes)?;
     }
 }
 
