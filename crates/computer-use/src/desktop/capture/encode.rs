@@ -7,15 +7,17 @@ use anyhow::{Context, Result, ensure};
 use std::{borrow::Cow, thread};
 
 const MCU: usize = 16;
-// Use the capture thread for one band. Cap the other threads even when the
-// host exposes many cores, and keep small crops on the single-codec path.
-const MAX_BANDS: usize = 4;
-const MIN_PIXELS: usize = 240 * 1024;
-const MAX_REFERENCE: usize = (16 << 20) / MAX_BANDS;
+// One group runs on the capture thread. More bands per group can narrow
+// a re-encode to the changing rows without creating more threads.
+const MAX_THREADS: usize = 4;
+const BAND_PIXELS: usize = 240 * 1024;
+const MAX_REFERENCE: usize = 4 << 20;
+const CACHE_BYTES: usize = MAX_THREADS * MAX_REFERENCE;
 
 pub(super) struct Encoder {
     size: Point,
     rows: usize,
+    group: usize,
     bands: Vec<Band>,
 }
 
@@ -28,13 +30,15 @@ struct Band {
     encoder: JpegEncoder,
     reference: Option<Box<[u8]>>,
     repeats: u8,
+    cacheable: bool,
 }
 
 impl Band {
-    fn new() -> Result<Self> {
+    fn new(cacheable: bool) -> Result<Self> {
         Ok(Self {
             encoder: JpegEncoder::new()?,
             reference: None,
+            cacheable,
             repeats: 0,
         })
     }
@@ -44,7 +48,7 @@ impl Band {
         let before = self.encoder.output.len();
         let changed = self.reference.take().is_some();
         self.encoder.compress(image)?;
-        if !changed && before == self.encoder.output.len() && pixels.len() <= MAX_REFERENCE {
+        if self.cacheable && !changed && before == self.encoder.output.len() {
             self.repeats += 1;
             if self.repeats == 2 {
                 self.reference = Some(pixels.into());
@@ -59,17 +63,29 @@ impl Band {
 impl Encoder {
     pub(super) fn new(size: Point) -> Result<Self> {
         let [w, h] = size.map(|n| n as usize);
-        let limit = (w * h / MIN_PIXELS).clamp(1, MAX_BANDS);
-        let count = if limit == 1 {
+        let limit = (w * h / BAND_PIXELS).clamp(1, MAX_THREADS);
+        let threads = if limit == 1 {
             1
         } else {
             thread::available_parallelism().map_or(1, |n| n.get().min(limit))
         };
-        Self::with_bands(size, count)
+        Self::with_bands(size, threads)
     }
 
-    fn with_bands(size: Point, count: usize) -> Result<Self> {
+    fn with_bands(size: Point, threads: usize) -> Result<Self> {
         let [w, h] = size.map(|n| n as usize);
+        // Within the full-frame budget, aim for one strip per 240 Ki
+        // pixels and distribute whole strips evenly. Above it, split
+        // each worker's share in two and allow only alternate strips
+        // to retain up to 4 MiB each.
+        let fits = w * h <= CACHE_BYTES / 4;
+        let count = if threads == 1 {
+            1
+        } else if fits {
+            threads * (w * h).div_ceil(threads * BAND_PIXELS).max(2)
+        } else {
+            threads * 2
+        };
         let rows = h.div_ceil(count * MCU) * MCU;
         // DRI stores the number of MCUs between restarts in two bytes.
         // Very wide outputs can still use the ordinary one-pass encoder.
@@ -78,10 +94,19 @@ impl Encoder {
         } else {
             rows
         };
-        let bands = (0..h.div_ceil(rows))
-            .map(|_| Band::new())
+        let count = h.div_ceil(rows);
+        let bands = (0..count)
+            .map(|i| {
+                let height = rows.min(h - i * rows);
+                Band::new((fits || i % 2 == 0) && w * height <= MAX_REFERENCE / 4)
+            })
             .collect::<Result<_>>()?;
-        Ok(Self { size, rows, bands })
+        Ok(Self {
+            size,
+            rows,
+            group: count.div_ceil(threads),
+            bands,
+        })
     }
 
     pub(super) fn compress(&mut self, pixels: &[u8]) -> Result<Cow<'_, [u8]>> {
@@ -100,30 +125,46 @@ impl Encoder {
             // Start known encodes before comparing quiet bands. On a
             // partially changing desktop the comparisons and JPEG work
             // can then overlap regardless of which edge has moved.
+            let stride = self.rows * pitch;
             let mut parts: Vec<_> = self
                 .bands
-                .iter_mut()
-                .zip(pixels.chunks(self.rows * pitch))
+                .chunks_mut(self.group)
+                .zip(pixels.chunks(self.group * stride))
+                .map(|(bands, data)| {
+                    let quiet = bands.iter().all(|b| b.reference.is_some());
+                    (quiet, bands, data)
+                })
                 .collect();
-            parts.sort_unstable_by_key(|(band, _)| band.reference.is_some());
+            parts.sort_unstable_by_key(|(quiet, ..)| *quiet);
             let last = parts.len() - 1;
             let mut jobs = Vec::new();
-            for (index, (band, chunk)) in parts.into_iter().enumerate() {
-                if band.reference.as_deref() == Some(chunk) {
+            for (index, (quiet, bands, data)) in parts.into_iter().enumerate() {
+                // Peeking skips identical strips once, without spawning a
+                // thread for an unchanged group. The first differing strip
+                // stays in the iterator for the encoder.
+                let mut pending = bands
+                    .iter_mut()
+                    .zip(data.chunks(stride))
+                    .filter(|(band, chunk)| band.reference.as_deref() != Some(*chunk))
+                    .peekable();
+                if quiet && pending.peek().is_none() {
                     continue;
                 }
-                let strip = turbojpeg::Image {
-                    pixels: chunk,
-                    height: chunk.len() / pitch,
-                    ..image
+                let encode = move || -> Result<()> {
+                    for (band, chunk) in pending {
+                        band.compress(turbojpeg::Image {
+                            pixels: chunk,
+                            height: chunk.len() / pitch,
+                            ..image
+                        })?;
+                    }
+                    Ok(())
                 };
                 if index == last {
-                    band.compress(strip)?;
+                    encode()?;
                     break;
                 }
-                let Ok(job) =
-                    thread::Builder::new().spawn_scoped(scope, move || band.compress(strip))
-                else {
+                let Ok(job) = thread::Builder::new().spawn_scoped(scope, encode) else {
                     // A host may impose a strict thread quota. The scope
                     // joins any bands already started before the retry.
                     return Ok(false);
@@ -188,7 +229,7 @@ fn join(bands: &[Band], height: u16, interval: u16) -> Result<Vec<u8>> {
             "incompatible JPEG bands"
         );
         if index > 0 {
-            result.extend_from_slice(&[0xff, 0xd0 + (index - 1) as u8]);
+            result.extend_from_slice(&[0xff, 0xd0 + ((index - 1) % 8) as u8]);
         }
         result.extend_from_slice(&bytes[start..bytes.len() - 2]);
     }
@@ -275,10 +316,18 @@ mod tests {
     #[test]
     fn restart_boundaries_match_one_pass_pixels() -> Result<()> {
         // Include exact MCU multiples, a single bottom row, an odd right
-        // edge, and fewer actual bands than the requested thread count.
-        for (w, h) in [(48, 64), (67, 65), (223, 193), (113, 49), (1, 33)] {
+        // edge, wrapped RST markers and a short final group. The larger
+        // frame needs more than eight strips to cover its full height.
+        for (w, h) in [
+            (48, 64),
+            (67, 65),
+            (223, 193),
+            (113, 49),
+            (1, 33),
+            (1920, 1080),
+        ] {
             let size = [w, h];
-            let mut encoder = Encoder::with_bands(size, MAX_BANDS)?;
+            let mut encoder = Encoder::with_bands(size, MAX_THREADS)?;
             let mut pixels = vec![0; (w * h * 4) as usize];
             for seed in [0, 7, 1, 0] {
                 for (i, byte) in pixels.iter_mut().enumerate() {
@@ -327,26 +376,26 @@ mod tests {
     #[test]
     fn one_pixel_invalidates_only_its_band() -> Result<()> {
         let size = [67, 99];
-        let mut encoder = Encoder::with_bands(size, MAX_BANDS)?;
+        let mut encoder = Encoder::with_bands(size, MAX_THREADS)?;
         let mut pixels = vec![0; 67 * 99 * 4];
         for _ in 0..4 {
             encoder.compress(&pixels)?;
         }
-        assert_eq!(encoder.bands.len(), MAX_BANDS);
+        assert!(encoder.bands.len() > MAX_THREADS);
         assert!(encoder.bands.iter().all(|b| b.reference.is_some()));
         // Touch nonadjacent bands, including the partial final row.
         // Mix previously compressed and unchanged data in the same scan.
-        let mut quiet = [2; MAX_BANDS];
+        let mut quiet = vec![2; encoder.bands.len()];
         for y in [98, 0, 64, 32, 98] {
             let offset = (y * 67 + 66) * 4;
             pixels[offset] ^= 255;
-            quiet = quiet.map(|n| n + 1);
+            quiet.iter_mut().for_each(|n| *n += 1);
             quiet[y / encoder.rows] = 0;
             let actual = encoder.compress(&pixels)?;
             let expected = jpeg(&pixels, size)?;
             let rgb = |bytes: &[u8]| turbojpeg::decompress(bytes, turbojpeg::PixelFormat::RGB);
             assert_eq!(rgb(&actual)?.pixels, rgb(&expected)?.pixels);
-            for (band, frames) in encoder.bands.iter().zip(quiet) {
+            for (band, &frames) in encoder.bands.iter().zip(&quiet) {
                 assert_eq!(band.reference.is_some(), frames >= 2);
             }
         }
@@ -370,13 +419,37 @@ mod tests {
     }
 
     #[test]
+    fn groups_bound_parallelism_and_retained_pixels() -> Result<()> {
+        for size @ [w, h] in [[2560, 1600], [3840, 2160], [4096, 2161], [5120, 2880]] {
+            for threads in 1..=MAX_THREADS {
+                let encoder = Encoder::with_bands(size, threads)?;
+                assert!(encoder.bands.len().div_ceil(encoder.group) <= threads);
+                let bytes: usize = encoder
+                    .bands
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, band)| band.cacheable)
+                    .map(|(i, _)| {
+                        (h as usize - i * encoder.rows).min(encoder.rows) * w as usize * 4
+                    })
+                    .sum();
+                assert!(bytes <= CACHE_BYTES);
+                if threads == MAX_THREADS && w <= 3840 {
+                    assert!(bytes > 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn thumbnails_and_oversized_restart_intervals_use_one_pass() -> Result<()> {
         let size = [320, 200];
         let mut encoder = Encoder::new(size)?;
         let pixels = vec![50; 320 * 200 * 4];
         assert_eq!(encoder.compress(&pixels)?.as_ref(), jpeg(&pixels, size)?);
         assert!(encoder.compress(&pixels[1..]).is_err());
-        let wide = Encoder::with_bands([16384, 4096], MAX_BANDS)?;
+        let wide = Encoder::with_bands([32768, 4096], MAX_THREADS)?;
         assert_eq!(wide.bands.len(), 1);
         Ok(())
     }
