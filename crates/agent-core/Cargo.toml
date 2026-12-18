@@ -9,9 +9,10 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 cyberhand-model-api = { path = "../model-api", version = "0.1.0" }
+futures-util = "0.3"
 serde_json = "1"
 
 [dev-dependencies]
 cyberhand-config = { path = "../config", version = "0.1.0" }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time", "sync"] }

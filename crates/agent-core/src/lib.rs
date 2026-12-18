@@ -2,6 +2,9 @@
 //! The host owns tools, observation policy and cancellation. Dropping the run
 //! future cancels inference, including a summary in progress.
 mod compact;
+mod schedule;
+
+pub use schedule::schedule;
 
 use anyhow::{Context as _, Result, ensure};
 use compact::{Budget, Transcript};
@@ -68,12 +71,12 @@ impl View {
     }
 }
 
-/// A result stays paired with the native call that produced it. One-shot
-/// results are for tools whose actual payload is the next observation.
+/// Return one result per call in model order, or a single feedback string
+/// for a line protocol. Only an entirely ephemeral batch may be one-shot.
 pub enum Step<T> {
     Finish(T),
     Continue {
-        output: String,
+        outputs: Vec<String>,
         record: Record,
         one_shot: bool,
     },
@@ -90,8 +93,9 @@ pub struct Checkpoint<'a> {
     pub usage: Usage,
 }
 
-/// A host may run on a single-threaded UI executor. No background task is
-/// spawned and no callback can execute concurrently with another one.
+/// The loop never overlaps host callbacks. A host can use [schedule] in
+/// respond to run independent tools on the same executor, without spawning
+/// detached tasks that could survive cancellation.
 #[allow(async_fn_in_trait)]
 pub trait Runtime {
     type Output;
@@ -121,7 +125,7 @@ pub trait Runtime {
     async fn respond(
         &mut self,
         text: &str,
-        call: Option<&ToolCall>,
+        calls: &[ToolCall],
         usage: Usage,
     ) -> Result<Step<Self::Output>>;
 
@@ -182,9 +186,15 @@ pub async fn complete_text(
                 );
                 text.push_str(&delta);
             }
-            Event::Done { call, usage: total } => {
+            Event::Done {
+                batch,
+                usage: total,
+            } => {
                 usage.add(total);
-                ensure!(call.is_none(), "unexpected tool in text-only response");
+                ensure!(
+                    batch.calls.is_empty(),
+                    "unexpected tool in text-only response"
+                );
                 ensure!(!text.trim().is_empty(), "empty text-only response");
                 return Ok(text);
             }
@@ -267,15 +277,15 @@ pub async fn run<R: Runtime>(
                             text.push_str(&delta);
                         }
                     }
-                    Event::Done { call, usage } => {
-                        return Ok::<_, anyhow::Error>((text, call, usage));
+                    Event::Done { batch, usage } => {
+                        return Ok::<_, anyhow::Error>((text, batch, usage));
                     }
                 }
             }
         }
         .await;
         drop(view);
-        let (text, mut call, usage) = match response {
+        let (text, batch, usage) = match response {
             Ok(response) => response,
             Err(error) => {
                 let truncated = error.downcast_ref::<OutputLimit>().is_some_and(|e| {
@@ -301,18 +311,16 @@ pub async fn run<R: Runtime>(
         recovering = false;
         stats.usage.add(usage);
         runtime.check()?;
-        let step = runtime.respond(&text, call.as_ref(), usage).await?;
+        let step = runtime.respond(&text, &batch.calls, usage).await?;
         match step {
             Step::Finish(result) => return Ok(result),
             Step::Continue {
-                output,
+                outputs,
                 record,
                 one_shot,
             } => {
-                if let Some(call) = &mut call {
-                    call.text = text;
-                }
-                transcript.push(Exchange { call, output }, record, usage, one_shot);
+                let exchange = Exchange::new(batch, text, outputs)?;
+                transcript.push(exchange, record, usage, one_shot);
             }
         }
     }

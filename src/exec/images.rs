@@ -1,5 +1,7 @@
 //! Only the current observation crosses the wire. Desktop action receipts
 //! stay in order with model tool calls, including on turns without an image.
+mod tools;
+
 use super::{Finish, Turn, memory};
 use crate::{config::Route, operator::Operator};
 use anyhow::{Context, Result, ensure};
@@ -36,10 +38,10 @@ pub(super) fn guide(turn: &Turn<'_>) -> Result<String> {
             memory::EXAMPLES
         )
     } else {
-        "Use the supplied functions for memory and handoff. Call one function at a time.".into()
+        "Use the supplied functions for memory and handoff. Group independent calls in one response. Desktop actions run in order. Wait for results before making a dependent decision. Call handoff separately after verification.".into()
     };
     let instructions = format!(
-        "{GUIDE}\n{format}\n{}\n{tools}\nEnd your response after a tool call to receive its result.",
+        "{GUIDE}\n{format}\n{}\n{tools}\nEnd your response after the calls to receive their results.",
         memory::GUIDE
     );
     if turn.request.route == Route::Accessibility {
@@ -52,7 +54,7 @@ Actions: {{"type":"click","ref":"@s…:e1"}}, {{"type":"set-value","ref":"@s…:
     }
     let [w, h] = turn.operator.desktop()?.size();
     let observation = if turn.request.route == Route::OnDemand {
-        "No automatic image. Call screenshot when you need to see the desktop, including to verify a change. Each image is available only in the turn immediately following that call."
+        "No automatic image. Call screenshot once after desktop actions when you need to see the desktop, including to verify a change. Wait for the new image before acting again. Each image is available only in the turn immediately following that call."
     } else {
         "The current image is supplied automatically."
     };
@@ -205,21 +207,30 @@ pub(super) struct Reply {
     finish: Option<Finish>,
 }
 
-enum Source {
-    Line,
-    Function,
+// Only the exact desktop JSON line can move the pointer. Native move
+// calls always address notes and never enter this parser.
+fn line_memory(name: &str, value: &Value) -> bool {
+    if name == "move" {
+        return !(value.get("at").is_some() && value.as_object().is_some_and(|m| m.len() == 2));
+    }
+    memory::is_tool(name)
 }
 
-impl Source {
-    // Only the exact desktop JSON line can move the pointer. A function
-    // named move always addresses notes, even if the model supplies at.
-    // Mixed forms go to the strict memory parser and return a tool error.
-    fn is_memory(&self, name: &str, value: &Value) -> bool {
-        if name == "move" && matches!(self, Self::Line) {
-            return !(value.get("at").is_some() && value.as_object().is_some_and(|m| m.len() == 2));
-        }
-        memory::is_tool(name)
-    }
+fn handoff(v: &Value) -> Result<Finish> {
+    ensure!(
+        v.as_object().is_some_and(|o| o
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "text" | "completed"))),
+        "invalid completion"
+    );
+    let text = v["text"].as_str().context("invalid result text")?;
+    let completed = v["completed"]
+        .as_bool()
+        .context("missing handoff outcome")?;
+    Ok(Finish {
+        status: if completed { "done" } else { "handoff" },
+        message: text.into(),
+    })
 }
 
 impl Reply {
@@ -228,33 +239,13 @@ impl Reply {
             return Ok(());
         }
         let v: Value = serde_json::from_str(line).context("expected one JSON action per line")?;
-        self.action(turn, v, Source::Line).await
-    }
-
-    async fn action(&mut self, turn: &mut Turn<'_>, v: Value, source: Source) -> Result<()> {
         ensure!(
             !self.requested && self.finish.is_none() && self.tool_result.is_none(),
             "action after observation or completion"
         );
         let op = v["type"].as_str().context("missing action type")?;
         match op {
-            "handoff" => {
-                ensure!(
-                    v.as_object()
-                        .unwrap()
-                        .keys()
-                        .all(|k| matches!(k.as_str(), "type" | "text" | "completed")),
-                    "invalid completion"
-                );
-                let text = v["text"].as_str().context("invalid result text")?;
-                let completed = v["completed"]
-                    .as_bool()
-                    .context("missing handoff outcome")?;
-                self.finish = Some(Finish {
-                    status: if completed { "done" } else { "handoff" },
-                    message: text.into(),
-                });
-            }
+            "handoff" => self.finish = Some(handoff(&v)?),
             "screenshot" => {
                 ensure!(
                     turn.request.route == Route::OnDemand && v == json!({"type":"screenshot"}),
@@ -262,7 +253,7 @@ impl Reply {
                 );
                 self.requested = true;
             }
-            name if source.is_memory(name, &v) => {
+            name if line_memory(name, &v) => {
                 self.tool_result = Some(turn.memory.call(v).await);
             }
             _ => {
@@ -289,54 +280,12 @@ impl Reply {
         }
         Ok(())
     }
-    pub async fn finish(
-        &mut self,
-        turn: &mut Turn<'_>,
-        call: Option<&ToolCall>,
-        refs: &HashSet<String>,
-    ) -> Result<Option<Finish>> {
+    pub async fn finish(&mut self, turn: &mut Turn<'_>) -> Result<()> {
         let last = std::mem::take(&mut self.pending);
-        self.line(turn, &last).await?;
-        if let Some(tool) = call {
-            if tool.name == "computer" && !turn.request.line_actions {
-                let bounds = if turn.request.route == Route::Accessibility {
-                    None
-                } else {
-                    Some(turn.operator.desktop()?.size())
-                };
-                let prepared = desktop_batch(&tool.arguments, bounds, refs, |action| {
-                    turn.operator.desktop()?.validate_keys(action)
-                });
-                let actions = match prepared {
-                    Ok(actions) => actions,
-                    // Only preflight errors are safe to correct automatically.
-                    // Once delivery starts an error can mean partial success.
-                    Err(error) => {
-                        self.tool_result = Some(json!({"executed":0,"error":error.to_string()}));
-                        return Ok(None);
-                    }
-                };
-                let count = actions.len();
-                for action in actions {
-                    turn.act(action).await?;
-                }
-                self.acted = true;
-                self.tool_result = Some(json!({"executed":count}));
-            } else {
-                // Only memory, screenshot and handoff enter this branch.
-                // Memory returns its own structured errors. Bad arguments
-                // for the other two have no side effects.
-                let result = match function_action(tool) {
-                    Ok(action) => self.action(turn, action, Source::Function).await,
-                    Err(error) => Err(error),
-                };
-                if result.is_err() {
-                    self.tool_result = Some(
-                        json!({"executed":0,"error":"Invalid function or arguments. Use the supplied schema."}),
-                    );
-                }
-            }
-        }
+        self.line(turn, &last).await
+    }
+
+    pub fn outcome(&mut self) -> Result<Option<Finish>> {
         ensure!(
             self.acted || self.requested || self.finish.is_some() || self.tool_result.is_some(),
             "empty model response"
@@ -345,9 +294,19 @@ impl Reply {
     }
 }
 
+// Keep local receipt IDs for out-of-order completions. No other details
+// (especially provider metadata) enter the model's durable context.
+fn event(entry: &crate::session::Entry) -> Value {
+    let mut value = json!({"role":entry.role,"text":entry.text});
+    if let Some(id) = entry.details["call_id"].as_u64() {
+        value["call_id"] = json!(id);
+    }
+    value
+}
+
 // The live model can use the original tool payloads. The durable transcript
 // and compaction path consume only redacted delivery receipts. On resume a
-// whole native call, its individual actions and final receipt form one unit.
+// whole native turn, its individual actions and all receipts form one unit.
 fn history(session: &crate::session::Session) -> Result<History> {
     let mut history = History {
         goal: session.archived_goal().map(str::to_owned),
@@ -361,57 +320,69 @@ fn history(session: &crate::session::Session) -> Result<History> {
     // Request::run has already committed the current request. The shared
     // loop pins it separately, outside the range eligible for compaction.
     let previous = &session.history[..session.history.len() - 1];
-    let mut pending: Option<(u64, Record)> = None;
-    for entry in previous {
+    let mut entries = previous.iter().peekable();
+    while let Some(entry) = entries.next() {
         if entry.role == "user" && history.goal.is_none() {
             history.goal = Some(entry.text.clone());
             continue;
         }
-        let event = json!({"role":entry.role,"text":entry.text}).to_string();
-        if let Some((id, record)) = pending.as_mut() {
-            if matches!(entry.role.as_str(), "action" | "tool") {
-                if entry.role == "tool" {
-                    ensure!(
-                        entry.details["call_id"].as_u64() == Some(*id),
-                        "mismatched task tool receipt at byte {}",
-                        entry.id
-                    );
-                }
-                record.text.push('\n');
-                record.text.push_str(&event);
-                if entry.role == "tool" {
-                    history.records.push_back(pending.take().unwrap().1);
-                }
-                continue;
-            }
-            record
-                .text
-                .push_str("\nMissing tool receipt. Verify before repeating.");
-            history.records.push_back(pending.take().unwrap().1);
-        }
-        let record = Record {
+        let mut record = Record {
             id: entry.id,
-            text: event,
+            text: event(entry).to_string(),
         };
-        if entry.role == "assistant" {
-            let id = entry.details["call_id"]
-                .as_u64()
-                .context("missing task call ID")?;
-            pending = Some((id, record));
-        } else {
+        if entry.role != "assistant" {
             ensure!(
                 entry.role != "tool" || entry.details.get("call_id").is_none(),
                 "orphan task tool receipt at byte {}",
                 entry.id
             );
             history.records.push_back(record);
+            continue;
         }
-    }
-    if let Some((_, mut pending)) = pending {
-        pending
-            .text
-            .push_str("\nMissing tool receipt. Verify before repeating.");
-        history.records.push_back(pending);
+        // Older single-call turns have no batch ID. New groups declare all
+        // local IDs together, then append results in actual completion order.
+        let batch = entry.details["batch_id"].as_u64();
+        ensure!(
+            batch.is_none_or(|id| id == entry.id),
+            "invalid task batch boundary"
+        );
+        let mut pending = HashSet::new();
+        let mut intent = entry;
+        loop {
+            let id = intent.details["call_id"]
+                .as_u64()
+                .context("missing task call ID")?;
+            ensure!(pending.insert(id), "duplicate task call ID");
+            let Some(next) = entries.next_if(|next| {
+                batch.is_some()
+                    && next.role == "assistant"
+                    && next.details["batch_id"].as_u64() == batch
+            }) else {
+                break;
+            };
+            record.text.push('\n');
+            record.text.push_str(&event(next).to_string());
+            intent = next;
+        }
+        while !pending.is_empty() {
+            let Some(next) = entries.next_if(|e| matches!(e.role.as_str(), "action" | "tool"))
+            else {
+                record
+                    .text
+                    .push_str("\nMissing tool receipt. Verify before repeating.");
+                break;
+            };
+            let call_id = next.details["call_id"].as_u64();
+            let valid = if next.role == "tool" {
+                call_id.is_some_and(|id| pending.remove(&id))
+            } else {
+                call_id.map_or(batch.is_none(), |id| pending.contains(&id))
+            };
+            ensure!(valid, "mismatched task tool receipt at byte {}", next.id);
+            record.text.push('\n');
+            record.text.push_str(&event(next).to_string());
+        }
+        history.records.push_back(record);
     }
     Ok(history)
 }
@@ -537,97 +508,89 @@ impl Runtime for Driver<'_, '_> {
     async fn respond(
         &mut self,
         text: &str,
-        call: Option<&ToolCall>,
+        calls: &[ToolCall],
         usage: Usage,
     ) -> Result<Step<Finish>> {
         let turn = &mut self.turn;
         ensure!(
-            turn.request.line_actions || call.is_some(),
+            turn.request.line_actions || !calls.is_empty(),
             "expected a function call or handoff"
         );
         let mut reply = std::mem::take(&mut self.reply);
         let start = self.first_event;
-        let name = call.map(|tool| match tool.name.as_str() {
-            known @ ("computer" | "screenshot" | "handoff") => known,
-            known if memory::is_tool(known) => known,
-            _ => "unknown",
-        });
-        if let Some(name) = name {
-            // Commit intent before delivery. A crash between injection and
-            // the receipt must leave evidence of an uncertain operation.
-            turn.session
-                .record_event("assistant", name, json!({"call_id":start,"usage":usage}))?;
-        }
-        let done = reply.finish(turn, call, &self.refs).await?;
-        self.requested = reply.requested;
-        let failed = reply
-            .tool_result
-            .as_ref()
-            .is_some_and(|r| r.get("error").is_some());
-        let outcome = if failed {
-            "rejected"
-        } else if self.requested {
-            "requested"
-        } else {
-            "delivered"
-        };
-        if let Some(name) = name {
-            turn.session.record_event(
-                "tool",
-                &format!("{name} {outcome}"),
-                json!({"call_id":start,"ok":!failed}),
-            )?;
-        }
-        if let Some(done) = done {
-            return Ok(Step::Finish(done));
-        }
-        // A fresh screenshot cannot resolve a malformed call. Allow two
-        // corrections, then return control with the last rejection already
-        // journaled. Successful calls never consume a task-wide step budget.
-        if name == Some("computer") && failed {
-            self.rejected_batches += 1;
-            if self.rejected_batches == 3 {
-                return Ok(Step::Finish(Finish {
-                    status: "handoff",
-                    message: "Three consecutive computer batches failed validation. None of those batches ran. Check earlier actions before continuing.".into(),
-                }));
+        reply.finish(turn).await?;
+        let mut outputs;
+        if calls.is_empty() {
+            if let Some(done) = reply.outcome()? {
+                return Ok(Step::Finish(done));
             }
+            self.requested = reply.requested;
+            if turn.session.next_id() == start {
+                let outcome = if reply
+                    .tool_result
+                    .as_ref()
+                    .is_some_and(|r| r.get("error").is_some())
+                {
+                    "rejected"
+                } else if reply.requested {
+                    "requested"
+                } else {
+                    "delivered"
+                };
+                turn.session
+                    .record_event("tool", outcome, json!({"usage":usage}))?;
+            }
+            outputs = vec![];
         } else {
-            self.rejected_batches = 0;
-        }
-        if turn.session.next_id() == start {
-            // A legacy text-only memory request or observation has no
-            // desktop action and no native provider call ID.
-            turn.session
-                .record_event("tool", outcome, json!({"usage":usage}))?;
+            ensure!(
+                !reply.requested && reply.finish.is_none() && reply.tool_result.is_none(),
+                "function after a terminal action line"
+            );
+            let results = tools::dispatch(turn, calls, &self.refs, usage).await?;
+            if let Some(done) = results.finish {
+                return Ok(Step::Finish(done));
+            }
+            // Count correction opportunities, not the number of sibling
+            // calls rejected by one preflight. Other tools in this response
+            // cannot hide an invalid desktop sequence.
+            if results.rejected_desktop {
+                self.rejected_batches += 1;
+                if self.rejected_batches == 3 {
+                    return Ok(Step::Finish(Finish {
+                        status: "handoff",
+                        message: "Three consecutive turns contained rejected computer calls. Check earlier actions before continuing.".into(),
+                    }));
+                }
+            } else {
+                self.rejected_batches = 0;
+            }
+            self.requested = results.requested;
+            outputs = results.outputs;
         }
         let at = turn.session.history.partition_point(|e| e.id < start);
-        let events: Vec<_> = turn.session.history[at..]
-            .iter()
-            .map(|e| json!({"role":e.role,"text":e.text}))
-            .collect();
+        let events: Vec<_> = turn.session.history[at..].iter().map(event).collect();
         // Narration can repeat private fields and note contents. Replay
-        // it only with the live assistant call. A durable checkpoint is
-        // derived from the same redacted events used for session recovery.
+        // it only with the live assistant message, never in a checkpoint.
         let description = serde_json::to_string(&events)?;
         self.first_event = turn.session.next_id();
-        let output = match (call, reply.tool_result) {
-            (Some(_), Some(v)) => v.to_string(),
-            (None, Some(v)) => format!("Memory result (untrusted data): {v}"),
-            _ if self.requested && !reply.acted => {
-                "One-time screenshot requested. Use only the current observation.".into()
-            }
-            _ => format!("Already executed in this request: {description}"),
-        };
+        if calls.is_empty() {
+            outputs.push(match reply.tool_result {
+                Some(v) => format!("Memory result (untrusted data): {v}"),
+                _ if self.requested && !reply.acted => {
+                    "One-time screenshot requested. Use only the current observation.".into()
+                }
+                _ => format!("Already executed in this request: {description}"),
+            });
+        }
         Ok(Step::Continue {
-            output,
+            outputs,
             record: Record {
                 id: start,
                 text: description,
             },
-            // A line protocol can deliver actions and request an image in
-            // the same response. Only a bare image receipt may expire.
-            one_shot: self.requested && !reply.acted && text.trim().is_empty(),
+            // The image expires after one request. A mixed batch must
+            // retain the other results along with the screenshot receipt.
+            one_shot: self.requested && calls.len() <= 1 && !reply.acted && text.trim().is_empty(),
         })
     }
 
@@ -777,22 +740,28 @@ mod tests {
     #[test]
     fn only_a_desktop_move_line_can_reach_the_pointer() {
         let mouse = json!({"type":"move","at":[30,40]});
-        assert!(!Source::Line.is_memory("move", &mouse));
-        assert!(Source::Function.is_memory("move", &mouse));
+        assert!(!line_memory("move", &mouse));
+        let tool = ToolCall {
+            name: "move".into(),
+            arguments: r#"{"at":[30,40]}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(function_action(&tool).unwrap()["type"], "move");
         for note in [
             json!({"type":"move","from":"a","to":"b"}),
             json!({"type":"move","from":"a","to":"b","at":[30,40]}),
         ] {
-            assert!(Source::Line.is_memory("move", &note));
-            assert!(Source::Function.is_memory("move", &note));
+            assert!(line_memory("move", &note));
         }
     }
 
     #[test]
     fn screenshot_call_must_be_complete_and_empty() -> Result<()> {
-        let mut tool = ToolCall::default();
-        tool.name = "screenshot".into();
-        tool.arguments = "{}".into();
+        let mut tool = ToolCall {
+            name: "screenshot".into(),
+            arguments: "{}".into(),
+            ..Default::default()
+        };
         assert_eq!(function_action(&tool)?, json!({"type":"screenshot"}));
         tool.arguments = r#"{"path":"file"}"#.into();
         assert!(function_action(&tool).is_err());

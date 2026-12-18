@@ -152,9 +152,10 @@ impl Transcript {
             self.exchanges.pop_back();
         }
         self.one_shot = one_shot;
-        let tokens = (exchange.byte_len() as u64).div_ceil(4) + 24;
+        let count = exchange.output_count() as u64;
+        let tokens = (exchange.byte_len() as u64).div_ceil(4) + 24 * count;
         self.live += tokens;
-        let result = estimate(&exchange.output) + 8;
+        let result = (exchange.output_bytes() as u64).div_ceil(4) + 8 * count;
         self.measured = if usage.input_tokens != 0 {
             usage
                 .input_tokens

@@ -1,10 +1,14 @@
-//! Validate stop reasons and reassemble one native function call per turn.
+//! Validate stop reasons and reassemble complete native tool batches.
 //! Only ordinary assistant text may become desktop action lines. Thinking,
 //! signatures and reasoning summaries must never enter the action parser.
-use super::{Api, ContextOverflow, Event, MAX_RESPONSE, OutputLimit, ToolCall, Usage};
+use super::{Api, ContextOverflow, Event, MAX_RESPONSE, OutputLimit, ToolBatch, ToolCall, Usage};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+/// A small response can contain thousands of empty calls or a maliciously
+/// large stream index. Bound both the decoder and downstream fan-out.
+pub const MAX_CALLS: usize = u64::BITS as usize;
 
 /// Inspect the error envelope only. A successful completion may itself
 /// quote a provider error, and a rate limit must never start compaction.
@@ -51,13 +55,12 @@ pub(super) struct Decoder {
     usage: Usage,
     uncached: u64,
     cache_written: u64,
-    call: ToolCall,
-    has_call: bool,
+    batch: ToolBatch,
     text_bytes: usize,
-    // Chat sends one call in fragments, Responses repeats complete output
+    // Chat interleaves indexed fragments, Responses repeats complete output
     // items at termination, Messages nests deltas in numbered blocks.
-    chat_function: bool,
-    items: Vec<Value>,
+    chat_types: Vec<bool>,
+    items: Vec<(u64, Value)>,
     block: Option<Value>,
     block_index: u64,
     partial: String,
@@ -82,10 +85,9 @@ impl Decoder {
             usage: Usage::default(),
             uncached: 0,
             cache_written: 0,
-            call: ToolCall::default(),
-            has_call: false,
+            batch: ToolBatch::default(),
             text_bytes: 0,
-            chat_function: false,
+            chat_types: Vec::new(),
             items: vec![],
             block: None,
             block_index: 0,
@@ -104,35 +106,37 @@ impl Decoder {
         Ok(())
     }
 
-    fn begin_call(&mut self, id: &Value, name: &Value) -> Result<()> {
-        ensure!(!self.has_call, "only one tool call is allowed");
-        self.has_call = true;
-        append(&mut self.call.id, id, 512)?;
-        append(&mut self.call.name, name, 128)
+    fn begin_call(&mut self, id: &Value, name: &Value) -> Result<&mut ToolCall> {
+        ensure!(self.batch.calls.len() < MAX_CALLS, "too many tool calls");
+        let mut call = ToolCall::default();
+        append(&mut call.id, id, 512)?;
+        append(&mut call.name, name, 128)?;
+        Ok(self.batch.calls.push_mut(call))
     }
 
     fn finish(&mut self) -> Result<()> {
-        let call = if self.has_call {
+        // Do not deliver a valid prefix of a malformed or truncated batch.
+        // A duplicate ID would make a later result ambiguous on replay.
+        let mut ids = HashSet::with_capacity(self.batch.calls.len());
+        for call in &self.batch.calls {
             ensure!(
-                !self.call.id.is_empty() && !self.call.name.is_empty(),
+                !call.id.is_empty() && !call.name.is_empty(),
                 "incomplete tool identity"
             );
+            ensure!(ids.insert(&call.id), "duplicate tool call ID");
             ensure!(
-                self.call.arguments.len() <= 256 << 10,
+                call.arguments.len() <= 256 << 10,
                 "oversized tool arguments"
             );
             let args: Value =
-                serde_json::from_str(&self.call.arguments).context("invalid function arguments")?;
+                serde_json::from_str(&call.arguments).context("invalid function arguments")?;
             ensure!(
                 args.is_object(),
                 "expected an object for function arguments"
             );
-            Some(std::mem::take(&mut self.call))
-        } else {
-            None
-        };
+        }
         self.queue.push_back(Event::Done {
-            call,
+            batch: std::mem::take(&mut self.batch),
             usage: self.usage,
         });
         self.finished = true;
@@ -170,11 +174,13 @@ impl Decoder {
             return Err(OutputLimit(self.usage).into());
         }
         ensure!(
-            !self.has_call || (self.chat_function && self.stop.as_deref() == Some("tool_calls")),
+            self.batch.calls.is_empty()
+                || (self.chat_types.iter().all(|seen| *seen)
+                    && self.stop.as_deref() == Some("tool_calls")),
             "invalid tool call"
         );
         ensure!(
-            self.stop.as_deref() != Some("tool_calls") || self.has_call,
+            self.stop.as_deref() != Some("tool_calls") || !self.batch.calls.is_empty(),
             "missing tool call"
         );
         self.finish()
@@ -219,33 +225,39 @@ impl Decoder {
             self.text(&msg["content"])?;
         }
         append(
-            &mut self.call.reasoning_text,
+            &mut self.batch.reasoning_text,
             &msg["reasoning_content"],
             MAX_RESPONSE,
         )?;
         if !msg["tool_calls"].is_null() {
             let calls = msg["tool_calls"].as_array().context("invalid tool calls")?;
-            ensure!(calls.len() <= 1, "only one tool call is allowed");
-            if let Some(c) = calls.first() {
+            for (position, c) in calls.iter().enumerate() {
+                // Non-streaming calls are ordered by array position. In SSE,
+                // index is local to the entire turn, not to this delta.
+                let index = match c.get("index") {
+                    Some(value) => usize::try_from(value.as_u64().context("invalid tool index")?)?,
+                    None if !stream => position,
+                    None if calls.len() == 1 && self.batch.calls.len() <= 1 => 0,
+                    None => bail!("ambiguous streaming tool index"),
+                };
                 ensure!(
-                    c.get("index").is_none_or(|i| i == 0),
-                    "only one tool call is allowed"
+                    index < MAX_CALLS && (stream || index == position),
+                    "invalid tool index"
                 );
-                self.has_call = true;
-                append(&mut self.call.id, &c["id"], 512)?;
-                // The type is a discriminator, not a text delta. Some
-                // providers repeat it on each argument fragment. Validate
-                // every occurrence and require at least one before dispatch.
+                if self.batch.calls.len() <= index {
+                    self.batch.calls.resize_with(index + 1, ToolCall::default);
+                    self.chat_types.resize(index + 1, false);
+                }
+                let call = &mut self.batch.calls[index];
+                append(&mut call.id, &c["id"], 512)?;
+                // Repeated discriminators are valid, but a missing type on
+                // one call cannot be supplied by a different call.
                 if !c["type"].is_null() {
                     ensure!(c["type"] == "function", "invalid tool call type");
-                    self.chat_function = true;
+                    self.chat_types[index] = true;
                 }
-                append(&mut self.call.name, &c["function"]["name"], 128)?;
-                append(
-                    &mut self.call.arguments,
-                    &c["function"]["arguments"],
-                    256 << 10,
-                )?;
+                append(&mut call.name, &c["function"]["name"], 128)?;
+                append(&mut call.arguments, &c["function"]["arguments"], 256 << 10)?;
             }
         }
         if !stream {
@@ -259,7 +271,11 @@ impl Decoder {
             match v["type"].as_str() {
                 Some("response.output_text.delta") => return self.text(&v["delta"]),
                 Some("response.output_item.done") => {
-                    self.items.push(v["item"].take());
+                    let index = match v.get("output_index") {
+                        Some(index) => index.as_u64().context("invalid output index")?,
+                        None => self.items.len() as u64,
+                    };
+                    self.items.push((index, v["item"].take()));
                     return Ok(());
                 }
                 Some("response.completed") => {
@@ -296,21 +312,34 @@ impl Decoder {
             v["status"] == "completed" && v["error"].is_null(),
             "model response interrupted"
         );
-        if let Some(output) = v["output"].as_array_mut()
+        let items = if let Some(output) = v["output"].as_array_mut()
             && !output.is_empty()
         {
-            self.items = std::mem::take(output);
-        }
+            std::mem::take(output)
+        } else {
+            // Some endpoints send only item completions and a terminal
+            // status. Never let completion order reorder desktop input.
+            self.items.sort_unstable_by_key(|(index, _)| *index);
+            let mut items = Vec::with_capacity(self.items.len());
+            for (index, item) in self.items.drain(..) {
+                ensure!(
+                    index == items.len() as u64,
+                    "missing or duplicate response item"
+                );
+                items.push(item);
+            }
+            items
+        };
         let need_text = self.text_bytes == 0;
-        for mut item in std::mem::take(&mut self.items) {
+        for mut item in items {
             match item["type"].as_str() {
                 Some("function_call") => {
                     ensure!(
                         item["status"].is_null() || item["status"] == "completed",
                         "incomplete tool call"
                     );
-                    self.begin_call(&item["call_id"], &item["name"])?;
-                    append(&mut self.call.arguments, &item["arguments"], 256 << 10)?;
+                    let call = self.begin_call(&item["call_id"], &item["name"])?;
+                    append(&mut call.arguments, &item["arguments"], 256 << 10)?;
                 }
                 Some("message") if need_text => {
                     for part in item["content"]
@@ -325,7 +354,7 @@ impl Decoder {
                 Some("reasoning") if item["encrypted_content"].is_string() => {
                     // store=false means this response's remote ID cannot be
                     // dereferenced on a later call. Replay only the payload.
-                    self.call
+                    self.batch
                         .reasoning
                         .push(json!({"type":"reasoning","summary":[],
                         "encrypted_content":item["encrypted_content"].take()}));
@@ -360,16 +389,16 @@ impl Decoder {
     fn message_block(&mut self, block: Value) -> Result<()> {
         match block["type"].as_str() {
             Some("tool_use") => {
-                self.begin_call(&block["id"], &block["name"])?;
-                self.call.arguments = if self.partial.is_empty() {
+                let arguments = if self.partial.is_empty() {
                     block["input"].to_string()
                 } else {
                     std::mem::take(&mut self.partial)
                 };
+                self.begin_call(&block["id"], &block["name"])?.arguments = arguments;
             }
             // Signed thinking and opaque redacted blocks must be returned
             // intact with tool results when extended thinking is enabled.
-            Some("thinking" | "redacted_thinking") => self.call.reasoning.push(block),
+            Some("thinking" | "redacted_thinking") => self.batch.reasoning.push(block),
             _ => {}
         }
         Ok(())
@@ -457,7 +486,7 @@ impl Decoder {
         }
         ensure!(
             matches!(
-                (self.stop.as_deref(), self.has_call),
+                (self.stop.as_deref(), !self.batch.calls.is_empty()),
                 (Some("tool_use"), true) | (Some("end_turn" | "stop_sequence"), false)
             ),
             "model response interrupted"
@@ -557,18 +586,67 @@ mod tests {
             true,
         )?;
         decoder.chat_done()?;
-        let Some(Event::Done {
-            call: Some(call),
-            usage,
-        }) = decoder.queue.pop_front()
-        else {
+        let Some(Event::Done { batch, usage }) = decoder.queue.pop_front() else {
             panic!("missing call")
+        };
+        let [call] = batch.calls.as_slice() else {
+            panic!("expected one call")
         };
         assert_eq!(
             (call.name.as_str(), call.arguments.as_str()),
             ("screenshot", "{}")
         );
         assert_eq!(usage.input_tokens, 24);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_reassembles_interleaved_calls_by_index_and_rejects_ambiguous_batches() -> Result<()> {
+        let mut decoder = Decoder::new(Api::Chat);
+        for delta in [
+            json!({"tool_calls":[
+                {"index":1,"type":"function","id":"b","function":{"name":"write","arguments":"{"}},
+                {"index":0,"type":"function","id":"a","function":{"name":"r","arguments":"{"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"name":"ead","arguments":r#""path":"p"}"#}}]}),
+            json!({"tool_calls":[{"index":1,"type":"function","function":{"arguments":r#""path":"q"}"#}}]}),
+        ] {
+            decoder.consume(json!({"choices":[{"delta":delta}]}), true)?;
+            assert!(decoder.queue.is_empty());
+        }
+        decoder.consume(
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            true,
+        )?;
+        decoder.chat_done()?;
+        let Some(Event::Done { batch, .. }) = decoder.queue.pop_front() else {
+            panic!("no batch")
+        };
+        assert_eq!(batch.calls.len(), 2);
+        for (call, (id, name, path)) in batch
+            .calls
+            .iter()
+            .zip([("a", "read", "p"), ("b", "write", "q")])
+        {
+            assert_eq!(call.id, id);
+            assert_eq!(call.name, name);
+            assert_eq!(
+                serde_json::from_str::<Value>(&call.arguments)?["path"],
+                path
+            );
+        }
+        for second in [
+            json!({"index":2,"id":"b","type":"function","function":{"name":"read","arguments":"{}"}}),
+            json!({"index":1,"id":"b","function":{"name":"read","arguments":"{}"}}),
+            json!({"index":1,"id":"b","type":"function","function":{"name":"read","arguments":"{"}}),
+            json!({"index":1,"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}),
+        ] {
+            let mut decoder = Decoder::new(Api::Chat);
+            decoder.consume(json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[
+                {"index":0,"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},second
+            ]}}]}), true)?;
+            assert!(decoder.chat_done().is_err());
+            assert!(decoder.queue.is_empty());
+        }
         Ok(())
     }
 
@@ -595,11 +673,11 @@ mod tests {
                 continue;
             }
             result?;
-            let Some(Event::Done {
-                call: Some(call), ..
-            }) = decoder.queue.pop_front()
-            else {
+            let Some(Event::Done { batch, .. }) = decoder.queue.pop_front() else {
                 panic!("expected a single function call")
+            };
+            let [call] = batch.calls.as_slice() else {
+                panic!("expected one call")
             };
             assert_eq!(call.id, "c1");
             assert_eq!(call.name, "computer");
@@ -627,9 +705,36 @@ mod tests {
             true,
         )?;
         assert!(
-            matches!(decoder.queue.pop_front(),Some(Event::Done{call:Some(c),..}) if c.id=="a")
+            matches!(decoder.queue.pop_front(),Some(Event::Done{batch,..}) if batch.calls.len()==1 && batch.calls[0].id=="a")
         );
         assert!(decoder.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn responses_fallback_orders_completed_items_and_rejects_gaps() -> Result<()> {
+        for indices in [[1, 0], [0, 0], [0, 2]] {
+            let mut decoder = Decoder::new(Api::Openai);
+            for index in indices {
+                decoder.consume(json!({"type":"response.output_item.done","output_index":index,
+                    "item":{"type":"function_call","call_id":format!("call-{index}"),"name":"read","arguments":"{}"}}), true)?;
+                assert!(decoder.queue.is_empty());
+            }
+            let result = decoder.consume(
+                json!({"type":"response.completed","response":{"status":"completed"}}),
+                true,
+            );
+            if indices != [1, 0] {
+                assert!(result.is_err() && decoder.queue.is_empty());
+                continue;
+            }
+            result?;
+            let Some(Event::Done { batch, .. }) = decoder.queue.pop_front() else {
+                panic!("missing batch")
+            };
+            assert_eq!(batch.calls[0].id, "call-0");
+            assert_eq!(batch.calls[1].id, "call-1");
+        }
         Ok(())
     }
 
@@ -646,36 +751,38 @@ mod tests {
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}),
             json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"c","name":"glob","input":{}}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":r#"{"pattern":"*"}"#}}),
+            json!({"type":"content_block_stop","index":2}),
             json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
         ] {
             d.consume(v, true)?;
             assert!(d.queue.is_empty());
         }
         d.consume(json!({"type":"message_stop"}), true)?;
-        let Some(Event::Done {
-            call: Some(call), ..
-        }) = d.queue.pop_front()
-        else {
+        let Some(Event::Done { batch, .. }) = d.queue.pop_front() else {
             panic!("missing result")
         };
-        assert_eq!(call.arguments, r#"{"path":"a"}"#);
-        assert_eq!(call.reasoning[0]["signature"], "signature");
+        assert_eq!(batch.calls[0].arguments, r#"{"path":"a"}"#);
+        assert_eq!(batch.calls.len(), 2);
+        assert_eq!(batch.calls[1].arguments, r#"{"pattern":"*"}"#);
+        assert_eq!(batch.reasoning[0]["signature"], "signature");
         Ok(())
     }
 
     #[test]
-    fn interruptions_and_parallel_calls_cannot_complete() {
+    fn interruptions_invalid_indices_and_duplicate_ids_cannot_complete() {
         for (api, event) in [
             (
                 Api::Chat,
-                json!({"choices":[{"delta":{"tool_calls":[{"index":1}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615u64}]}}]}),
             ),
             (Api::Openai, json!({"type":"response.incomplete"})),
             (
                 Api::Openai,
                 json!({"type":"response.completed","response":{"status":"completed","output":[
                 {"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
-                {"type":"function_call","call_id":"b","name":"read","arguments":"{}"}]}}),
+                {"type":"function_call","call_id":"a","name":"read","arguments":"{}"}]}}),
             ),
             (Api::Anthropic, json!({"type":"message_stop"})),
             (

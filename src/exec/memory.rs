@@ -14,7 +14,7 @@ use std::{
     sync::Weak,
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{RwLock, oneshot};
 
 const MAX_TEXT: usize = 256 << 10;
 const MAX_PATH: usize = 512;
@@ -161,12 +161,72 @@ pub(super) fn is_tool(name: &str) -> bool {
     )
 }
 
+/// Resolve the same typed paths for scheduling and execution. A failed
+/// parse has no effects and can return its own diagnostic independently.
+pub(super) struct Operation {
+    name: String,
+    call: Option<Call>,
+}
+
+impl Operation {
+    pub fn parse(input: Value) -> Self {
+        Self {
+            name: input["type"].as_str().unwrap_or_default().to_owned(),
+            call: serde_json::from_value(input).ok(),
+        }
+    }
+
+    pub fn conflicts(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.call, &other.call) else {
+            return false;
+        };
+        if a.read_only() && b.read_only() {
+            return false;
+        }
+        // Directory listings, subtree moves and searches must see all
+        // preceding writes in their scope. A slash separates siblings
+        // such as "work" and "worker", even for a destination path.
+        a.paths().into_iter().flatten().any(|left| {
+            b.paths().into_iter().flatten().any(|right| {
+                let left = entry(left).0;
+                let right = entry(right).0;
+                left == "."
+                    || right == "."
+                    || left == right
+                    || left.strip_prefix(right).is_some_and(|s| s.starts_with('/'))
+                    || right.strip_prefix(left).is_some_and(|s| s.starts_with('/'))
+            })
+        })
+    }
+}
+
+impl Call {
+    fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Read { .. } | Self::Glob { .. } | Self::Grep { .. }
+        )
+    }
+
+    fn paths(&self) -> [Option<&str>; 2] {
+        match self {
+            Self::Move { from, to } => [Some(from), Some(to)],
+            Self::Read { path, .. }
+            | Self::Write { path, .. }
+            | Self::Edit { path, .. }
+            | Self::Delete { path, .. } => [Some(path), None],
+            Self::Glob { .. } | Self::Grep { .. } => [Some("."), None],
+        }
+    }
+}
+
 /// A keyboard or mouse task does not need a SQLite connection. Lazily open
 /// one on first use and move it to a blocking worker for each operation so
 /// file access and regex searches cannot stall video or takeover detection.
 pub(super) struct Memory {
     path: PathBuf,
-    connection: Option<Connection>,
+    connection: std::cell::Cell<Option<Connection>>,
+    initialized: RwLock<bool>,
     stop: StopToken,
     writer: Option<Weak<session::SessionWriter>>,
 }
@@ -175,15 +235,33 @@ impl Memory {
     pub fn for_session(session: &session::Session, stop: StopToken) -> Self {
         Self {
             path: session.log_path().with_extension("sqlite"),
-            connection: None,
+            connection: Default::default(),
+            initialized: RwLock::new(false),
             stop,
             writer: Some(session.writer_lease()),
         }
     }
 
-    async fn run(&mut self, call: Call) -> Result<Value> {
+    async fn run(&self, call: Call) -> Result<Value> {
         self.stop.check()?;
+        // The rollback journal admits concurrent readers and one exclusive
+        // commit. Wait asynchronously here instead of making SQLite workers
+        // spin on SQLITE_BUSY. Only the first visitor creates the schema.
+        let read = if call.read_only() {
+            Some(self.initialized.read().await).filter(|ready| **ready)
+        } else {
+            None
+        };
+        let mut write = if read.is_none() {
+            Some(self.initialized.write().await)
+        } else {
+            None
+        };
+        self.stop.check()?;
+        // Keep just the warm connection. Concurrent readers borrow a
+        // separate handle for the duration of their query.
         let existing = self.connection.take();
+        let retain = existing.is_some() || write.is_some();
         let path = self.path.clone();
         let stop = self.stop.clone();
         let writer = self.writer.clone();
@@ -201,12 +279,18 @@ impl Memory {
                 None => open(&path).context("cannot open task memory")?,
             };
             let result = transact(&mut db, call, &stop, permit);
-            Ok((db, result))
+            // Close temporary reader handles on the blocking worker too.
+            Ok((retain.then_some(db), result))
         })
         .await
         .context("memory worker stopped")??;
         drop(waiting);
-        self.connection = Some(db);
+        if let Some(ready) = &mut write {
+            **ready = true;
+        }
+        if let Some(db) = db {
+            self.connection.set(Some(db));
+        }
         result
     }
 
@@ -225,11 +309,15 @@ impl Memory {
         Ok(Some(result))
     }
 
-    pub async fn call(&mut self, input: Value) -> Value {
-        let name = input["type"].as_str().unwrap_or_default().to_owned();
-        let result = match serde_json::from_value::<Call>(input) {
-            Ok(call) => self.run(call).await,
-            Err(_) => Err(anyhow::anyhow!("invalid memory arguments")),
+    pub async fn call(&self, input: Value) -> Value {
+        self.apply(Operation::parse(input)).await
+    }
+
+    pub async fn apply(&self, operation: Operation) -> Value {
+        let Operation { name, call } = operation;
+        let result = match call {
+            Some(call) => self.run(call).await,
+            None => Err(anyhow::anyhow!("invalid memory arguments")),
         };
         // Neither malformed model inputs nor database diagnostics belong in
         // the task log. Only controlled errors are useful for self-correction.
@@ -339,10 +427,7 @@ fn transact(
 ) -> Result<Value> {
     stop.check()?;
     ensure!(!permit.is_closed(), "memory operation cancelled");
-    if matches!(
-        call,
-        Call::Read { .. } | Call::Glob { .. } | Call::Grep { .. }
-    ) {
+    if call.read_only() {
         return execute(db, call);
     }
     let tx = db.transaction()?;
@@ -623,11 +708,53 @@ mod tests {
         fn new(log: &Path) -> Self {
             Self {
                 path: log.with_extension("sqlite"),
-                connection: None,
+                connection: Default::default(),
+                initialized: RwLock::new(false),
                 stop: StopToken::default(),
                 writer: None,
             }
         }
+    }
+
+    #[test]
+    fn conflicts_follow_directories_and_both_ends_of_a_move() {
+        let rename =
+            Operation::parse(json!({"type":"move","from":"draft/","to":"archive/reports"}));
+        for path in [".", "draft", "draft/item", "archive/", "archive/reports/a"] {
+            let read = Operation::parse(json!({"type":"read","path":path}));
+            assert!(rename.conflicts(&read) && read.conflicts(&rename));
+        }
+        for path in ["drafts", "archive/reports2", "archive/other"] {
+            let write = Operation::parse(json!({"type":"write","path":path,"content":"x"}));
+            assert!(!rename.conflicts(&write) && !write.conflicts(&rename));
+        }
+        let read = Operation::parse(json!({"type":"read","path":"draft/item"}));
+        let search = Operation::parse(json!({"type":"grep","pattern":"report"}));
+        assert!(search.conflicts(&rename));
+        assert!(!search.conflicts(&read));
+    }
+
+    #[tokio::test]
+    async fn concurrent_readers_use_distinct_handles_and_release_the_database() -> Result<()> {
+        let dir = tempdir()?;
+        let memory = Memory::new(&dir.path().join("parallel.jsonl"));
+        let write = json!({"type":"write","path":"one","content":"value"});
+        assert_eq!(memory.call(write.clone()).await["result"]["written"], true);
+        let read = json!({"type":"read","path":"one"});
+        let mut a = Box::pin(memory.call(read.clone()));
+        let mut b = Box::pin(memory.call(read));
+        // Both reads can enter even when the first worker is still pending.
+        // A queued writer must leave the executor free to poll both reads.
+        let held = memory.initialized.read().await;
+        let mut waiting = Box::pin(memory.call(write));
+        let (first, second) = tokio::join!(&mut a, &mut b);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(held);
+        for result in [first, second] {
+            assert_eq!(result["result"]["content"], "value", "{result}");
+        }
+        assert_eq!(waiting.await["result"]["written"], true);
+        Ok(())
     }
 
     #[test]
@@ -637,7 +764,7 @@ mod tests {
             .build()?;
         runtime.block_on(async {
             let dir = tempdir()?;
-            let mut memory = Memory::new(&dir.path().join("queue.jsonl"));
+            let memory = Memory::new(&dir.path().join("queue.jsonl"));
             let (release, blocked) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || blocked.recv());
             {

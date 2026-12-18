@@ -87,6 +87,8 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
         api == Api::Anthropic
     );
     assert_eq!(request["model"], "flash");
+    assert_ne!(request["parallel_tool_calls"], false);
+    assert_ne!(request["tool_choice"]["disable_parallel_tool_use"], true);
     let m = &request["messages"];
     let i = &request["input"];
     let tool = &request["tools"][0];
@@ -101,6 +103,9 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
                 assert_eq!(m[2]["reasoning_content"], "internal");
                 assert_eq!(m[3]["tool_call_id"], "call-1");
                 assert_eq!(m[3]["content"], "42");
+                assert_eq!(m[2]["tool_calls"].as_array().unwrap().len(), 2);
+                assert_eq!(m[4]["tool_call_id"], "call-2");
+                assert_eq!(m[4]["content"], "43");
             } else {
                 assert_eq!(
                     m[2]["content"][0]["image_url"]["url"],
@@ -108,7 +113,8 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
                 );
             }
             json!({"choices":[{"finish_reason":"tool_calls","message":{"reasoning_content":"internal",
-                "tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":args}}]}}],
+                "tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":args}},
+                {"id":"call-2","type":"function","function":{"name":"read","arguments":"{}"}}]}}],
                 "usage":{"prompt_tokens":11,"completion_tokens":2}})
         }
         Api::Openai => {
@@ -120,9 +126,12 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
             if second {
                 assert_eq!(i[1]["encrypted_content"], "opaque");
                 assert_eq!(i[2]["call_id"], "call-1");
-                assert_eq!(i[3]["type"], "function_call_output");
-                assert_eq!(i[3]["call_id"], "call-1");
-                assert_eq!(i[3]["output"], "42");
+                assert_eq!(i[3]["call_id"], "call-2");
+                assert_eq!(i[4]["type"], "function_call_output");
+                assert_eq!(i[4]["call_id"], "call-1");
+                assert_eq!(i[4]["output"], "42");
+                assert_eq!(i[5]["call_id"], "call-2");
+                assert_eq!(i[5]["output"], "43");
             } else {
                 assert_eq!(
                     i[1]["content"][0]["image_url"],
@@ -130,7 +139,8 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
                 );
             }
             json!({"status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque"},
-                {"type":"function_call","id":"item-id","call_id":"call-1","name":"read","arguments":args}],
+                {"type":"function_call","id":"item-id","call_id":"call-1","name":"read","arguments":args},
+                {"type":"function_call","call_id":"call-2","name":"read","arguments":"{}"}],
                 "usage":{"input_tokens":11,"output_tokens":2}})
         }
         Api::Anthropic => {
@@ -144,11 +154,15 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
                 assert_eq!(m[1]["content"][1]["input"]["path"], "receipt");
                 assert_eq!(m[2]["content"][0]["tool_use_id"], "call-1");
                 assert_eq!(m[2]["content"][0]["content"], "42");
+                assert_eq!(m[1]["content"][2]["id"], "call-2");
+                assert_eq!(m[2]["content"][1]["tool_use_id"], "call-2");
+                assert_eq!(m[2]["content"][1]["content"], "43");
             } else {
                 assert_eq!(m[1]["content"][0]["source"]["data"], "AQID");
             }
             json!({"stop_reason":"tool_use","content":[{"type":"thinking","thinking":"internal","signature":"signed"},
-                {"type":"tool_use","id":"call-1","name":"read","input":{"path":"receipt"}}],
+                {"type":"tool_use","id":"call-1","name":"read","input":{"path":"receipt"}},
+                {"type":"tool_use","id":"call-2","name":"read","input":{}}],
                 "usage":{"input_tokens":8,"cache_read_input_tokens":3,"output_tokens":2}})
         }
     };
@@ -204,7 +218,7 @@ async fn redirects_and_incomplete_streams_never_deliver_a_call() -> Result<()> {
 }
 
 #[tokio::test]
-async fn send_one_image_then_replay_only_the_call_and_result() -> Result<()> {
+async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> Result<()> {
     for api in ["chat", "openai", "anthropic"] {
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let cfg = config(api, &format!("http://{}/v1/", server.local_addr()?))?;
@@ -228,21 +242,20 @@ async fn send_one_image_then_replay_only_the_call_and_result() -> Result<()> {
                 client.stream("task-id", &prompt),
                 peer(&server, model.api, second)
             )?;
-            let Event::Done {
-                call: Some(call),
-                usage,
-            } = stream.next().await?
-            else {
+            let Event::Done { batch, usage } = stream.next().await? else {
                 panic!("missing tool call")
             };
             assert_eq!(usage.input_tokens, 11);
             assert_eq!(usage.output_tokens, 2);
-            assert_eq!(call.name, "read");
-            assert_eq!(call.id, "call-1");
-            exchanges.push_back(Exchange {
-                call: Some(call),
-                output: "42".into(),
-            });
+            assert_eq!(batch.calls.len(), 2);
+            assert_eq!(batch.calls[0].name, "read");
+            assert_eq!(batch.calls[0].id, "call-1");
+            assert_eq!(batch.calls[1].id, "call-2");
+            exchanges.push_back(Exchange::new(
+                batch,
+                String::new(),
+                vec!["42".into(), "43".into()],
+            )?);
         }
     }
     Ok(())

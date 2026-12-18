@@ -41,19 +41,14 @@ impl Runtime for Host {
         Ok(self.streamed)
     }
 
-    async fn respond(
-        &mut self,
-        text: &str,
-        call: Option<&ToolCall>,
-        _: Usage,
-    ) -> Result<Step<String>> {
-        let Some(call) = call else {
+    async fn respond(&mut self, text: &str, calls: &[ToolCall], _: Usage) -> Result<Step<String>> {
+        if calls.is_empty() {
             return Ok(Step::Finish(text.into()));
         };
-        ensure!(call.name == "lookup");
-        self.calls += 1;
+        ensure!(calls.iter().all(|c| c.name == "lookup"));
+        self.calls += calls.len();
         Ok(Step::Continue {
-            output: "private answer".into(),
+            outputs: vec!["private answer".into(); calls.len()],
             record: Record {
                 id: self.calls as u64,
                 text: format!("{text} lookup {} verified", self.calls),

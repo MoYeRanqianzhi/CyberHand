@@ -154,7 +154,7 @@ mod tests {
         assert!(matches!(d.queue.pop_front(),Some(Event::Text(t)) if t=="收到"));
         assert!(matches!(
             d.queue.pop_front(),
-            Some(Event::Done { call: None, .. })
+            Some(Event::Done { batch, .. }) if batch.calls.is_empty()
         ));
         Ok(())
     }

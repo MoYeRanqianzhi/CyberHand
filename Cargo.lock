@@ -650,6 +650,7 @@ dependencies = [
  "anyhow",
  "cyberhand-config",
  "cyberhand-model-api",
+ "futures-util",
  "serde_json",
  "tempfile",
  "tokio",

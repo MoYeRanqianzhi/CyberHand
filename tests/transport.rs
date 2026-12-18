@@ -313,16 +313,24 @@ async fn rejected_batches_loopback() -> Result<()> {
 // Send equivalent provider-native results. The checkpoint itself has only
 // a text response, even when the preceding turn used a native function.
 fn model_turn(api: &str, text: &str, call: Option<(&str, &str, Value)>, input: u64) -> Value {
+    model_batch(api, text, call.as_slice(), input)
+}
+
+fn model_batch(api: &str, text: &str, calls: &[(&str, &str, Value)], input: u64) -> Value {
     let mut chat = json!({"content":text,"reasoning_content":"private-thinking"});
     let mut output = vec![json!({"type":"message","content":[{"type":"output_text","text":text}]})];
     let mut content = vec![json!({"type":"text","text":text})];
-    let tool = call.is_some();
-    if let Some((id, name, args)) = call {
-        chat["tool_calls"] = json!([{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]);
+    let tool = !calls.is_empty();
+    let mut functions = Vec::new();
+    for (id, name, args) in calls {
+        functions.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}));
         output.push(
             json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
         );
         content.push(json!({"type":"tool_use","id":id,"name":name,"input":args}));
+    }
+    if tool {
+        chat["tool_calls"] = Value::Array(functions);
     }
     let usage = json!({"input_tokens":input,"output_tokens":10});
     match api {
@@ -394,6 +402,12 @@ async fn compact_loopback() -> Result<()> {
                     }));
                     ensure!(data.contains("checkpoint-A") == (i == 3));
                     ensure!(data.contains("checkpoint-B") == (i == 5));
+                    if i == 5 {
+                        ensure!(
+                            data.matches("private-read").count() == 2
+                                && data.contains("private-note")
+                        );
+                    }
                 }
                 let call = match i {
                     0 => (
@@ -420,7 +434,19 @@ async fn compact_loopback() -> Result<()> {
                 let tokens = if i == 1 || i == 3 { 6300 } else { 100 };
                 respond(
                     &mut socket,
-                    model_turn(api, "private-narration", Some(call), tokens),
+                    if i == 3 {
+                        model_batch(
+                            api,
+                            "private-narration",
+                            &[
+                                call,
+                                ("private-read", "read", json!({"path":"private-path.md"})),
+                            ],
+                            tokens,
+                        )
+                    } else {
+                        model_turn(api, "private-narration", Some(call), tokens)
+                    },
                 )
                 .await?;
             }
@@ -451,6 +477,7 @@ async fn compact_loopback() -> Result<()> {
                     "verified-1",
                     "checkpoint-B",
                     "computer delivered",
+                    "read delivered",
                     "next-2",
                 ] {
                     ensure!(
@@ -496,7 +523,7 @@ async fn compact_loopback() -> Result<()> {
         );
         let mut offset = 0;
         let mut receipts = 0;
-        let mut last_call = None;
+        let mut pending = std::collections::HashSet::new();
         for line in log.split_inclusive('\n') {
             let entry: Value = serde_json::from_str(line)?;
             if offset == 0 {
@@ -505,14 +532,14 @@ async fn compact_loopback() -> Result<()> {
                 ensure!(entry["id"] == offset && entry["timestamp_ms"].is_u64());
                 match entry["role"].as_str().unwrap() {
                     "assistant" => {
-                        ensure!(last_call.replace(offset).is_none());
+                        ensure!(entry["details"]["call_id"] == offset && pending.insert(offset));
                     }
                     "tool" => {
-                        ensure!(last_call.take() == entry["details"]["call_id"].as_u64());
+                        ensure!(pending.remove(&entry["details"]["call_id"].as_u64().unwrap()));
                     }
                     "action" => receipts += 1,
                     "compaction" => {
-                        ensure!(last_call.is_none());
+                        ensure!(pending.is_empty());
                         let first = entry["details"]["first_kept_id"].as_u64().unwrap() as usize;
                         let retained: Value =
                             serde_json::from_str(log[first..].lines().next().unwrap())?;
@@ -524,10 +551,157 @@ async fn compact_loopback() -> Result<()> {
             offset += line.len() as u64;
         }
         ensure!(
-            receipts == 2 && last_call.is_none(),
+            receipts == 2 && pending.is_empty(),
             "actions replayed or receipts missing"
         );
     }
+    Ok(())
+}
+
+// A real desktop wait and real SQLite mutations make concurrency visible
+// in the journal without relying on a wall-clock speedup threshold.
+#[tokio::test]
+#[ignore = "runs the CLI without images or physical input on an idle desktop"]
+async fn parallel_tools_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let models = json!({"providers":{"lab":{"api":"chat","base_url":format!("http://{}/v1",server.local_addr()?),
+        "models":[{"id":"test","input":["text","image"]}]}}});
+    fs::write(home.path().join("models.json"), models.to_string())?;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
+    )?;
+    let calls = [
+        (
+            "slow",
+            "computer",
+            json!({"actions":[{"type":"wait","ms":400}]}),
+        ),
+        (
+            "insert",
+            "write",
+            json!({"path":"a/b","content":"private-start"}),
+        ),
+        (
+            "other",
+            "write",
+            json!({"path":"c","content":"private-other"}),
+        ),
+        (
+            "update",
+            "edit",
+            json!({"path":"a/b","old_text":"start","new_text":"end"}),
+        ),
+        ("rename", "move", json!({"from":"a/","to":"saved"})),
+        ("verify", "read", json!({"path":"saved/b"})),
+        ("find", "grep", json!({"pattern":"private"})),
+        (
+            "last",
+            "computer",
+            json!({"actions":[{"type":"wait","ms":3}]}),
+        ),
+    ];
+    let peer = async {
+        let (mut socket, body) = request(&server).await?;
+        ensure!(!body.to_string().contains("data:image") && body["parallel_tool_calls"] != false);
+        respond(&mut socket, model_batch("chat", "private-text", &calls, 31)).await?;
+        let (mut socket, body) = request(&server).await?;
+        let messages = body["messages"].as_array().unwrap();
+        ensure!(messages.len() == calls.len() + 3);
+        ensure!(messages[2]["tool_calls"].as_array().unwrap().len() == calls.len());
+        let mut outputs = vec![];
+        for ((id, _, _), result) in calls.iter().zip(&messages[3..]) {
+            ensure!(result["role"] == "tool" && result["tool_call_id"] == *id);
+            let data: Value = serde_json::from_str(result["content"].as_str().unwrap())?;
+            ensure!(data.get("error").is_none(), "tool rejected: {data}");
+            outputs.push(data);
+        }
+        ensure!(outputs[0]["executed"] == 1 && outputs[7]["executed"] == 1);
+        ensure!(outputs[5]["result"]["content"] == "private-end");
+        ensure!(outputs[6]["result"]["items"].as_array().unwrap().len() == 2);
+        // A bad sibling must block the whole desktop sequence, while
+        // independent notes still return results. Handoff must not turn a
+        // rejection into success or allow a tail mutation.
+        let invalid = [
+            ("a", "computer", json!({"actions":[{"type":"wait","ms":1}]})),
+            (
+                "b",
+                "computer",
+                json!({"actions":[{"type":"move","at":[-1,-1]}]}),
+            ),
+            ("c", "read", json!({"path":"c"})),
+            ("d", "handoff", json!({"completed":true,"text":"too early"})),
+            ("e", "delete", json!({"path":"c"})),
+        ];
+        respond(&mut socket, model_batch("chat", "", &invalid, 32)).await?;
+        let (mut socket, body) = request(&server).await?;
+        let messages = body["messages"].as_array().unwrap();
+        for ((id, _, _), result) in invalid
+            .iter()
+            .zip(&messages[messages.len() - invalid.len()..])
+        {
+            ensure!(result["tool_call_id"] == *id);
+            let data: Value = serde_json::from_str(result["content"].as_str().unwrap())?;
+            if *id == "c" {
+                ensure!(data["result"]["content"] == "private-other");
+            } else {
+                ensure!(data["error"].is_string() && data["executed"] == 0);
+            }
+        }
+        respond(
+            &mut socket,
+            model_turn(
+                "chat",
+                "",
+                Some(("finish", "handoff", json!({"completed":true,"text":"ok"}))),
+                33,
+            ),
+        )
+        .await
+    };
+    let (receipt, ()) = timeout(Duration::from_secs(12), async {
+        tokio::try_join!(execute(home.path(), &[]), peer)
+    })
+    .await??;
+    ensure!(receipt["status"] == "done" && receipt["actions"] == 2 && receipt["frames"] == 0);
+    ensure!(receipt["usage"]["input_tokens"] == 96);
+    let id = receipt["session"].as_str().unwrap();
+    let path = home.path().join(format!("sessions/{id}.jsonl"));
+    let log = fs::read_to_string(&path)?;
+    ensure!(!log.contains("private-"));
+    let events: Vec<Value> = log
+        .lines()
+        .skip(1)
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let first = events[1]["id"].as_u64().unwrap();
+    ensure!(
+        events[1..=calls.len()]
+            .iter()
+            .all(|e| e["details"]["batch_id"] == first)
+    );
+    ensure!(
+        events
+            .iter()
+            .filter(|e| e["details"]["usage"].is_object())
+            .count()
+            == 3
+    );
+    let at = |text| events.iter().position(|e| e["text"] == text).unwrap();
+    ensure!(
+        at("write delivered") < at("computer delivered"),
+        "independent work waited for the desktop"
+    );
+    let actions: Vec<_> = events.iter().filter(|e| e["role"] == "action").collect();
+    ensure!(actions[0]["details"]["call_id"] == first);
+    ensure!(actions[1]["details"]["call_id"] == events[calls.len()]["id"]);
+    let db = rusqlite::Connection::open(path.with_extension("sqlite"))?;
+    let remaining: String = db.query_row("SELECT body FROM notes WHERE path='c'", [], |row| {
+        row.get(0)
+    })?;
+    ensure!(remaining == "private-other");
     Ok(())
 }
 
@@ -574,6 +748,76 @@ async fn mixed_screenshot_loopback() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "captures one local JPEG on an idle desktop"]
+async fn native_observation_barrier_loopback() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let model = json!({"model":"test","base_url":format!("http://{}/v1",server.local_addr()?)});
+    let peer = async {
+        let (mut socket, _) = request(&server).await?;
+        let batch = [
+            (
+                "before",
+                "computer",
+                json!({"actions":[{"type":"wait","ms":1}]}),
+            ),
+            ("shot", "screenshot", json!({})),
+            (
+                "after",
+                "computer",
+                json!({"actions":[{"type":"wait","ms":2}]}),
+            ),
+            ("note", "write", json!({"path":"test","content":"value"})),
+        ];
+        respond(&mut socket, model_batch("chat", "", &batch, 100)).await?;
+        let (mut socket, body) = request(&server).await?;
+        let m = &body["messages"];
+        ensure!(m[7]["content"][0]["type"] == "image_url");
+        ensure!(m[4]["tool_call_id"] == "shot" && m[5]["tool_call_id"] == "after");
+        ensure!(
+            m[5]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Wait for the requested observation")
+        );
+        respond(
+            &mut socket,
+            model_turn(
+                "chat",
+                "",
+                Some(("read", "read", json!({"path":"test"}))),
+                100,
+            ),
+        )
+        .await?;
+        let (mut socket, body) = request(&server).await?;
+        ensure!(!body.to_string().contains("data:image"));
+        let m = &body["messages"];
+        ensure!(
+            m[2]["tool_calls"].as_array().unwrap().len() == 4 && m[6]["tool_call_id"] == "note"
+        );
+        ensure!(m[8]["content"].as_str().unwrap().contains("value"));
+        respond(
+            &mut socket,
+            model_turn(
+                "chat",
+                "",
+                Some(("end", "handoff", json!({"completed":true,"text":"ok"}))),
+                100,
+            ),
+        )
+        .await
+    };
+    let (result, ()) = timeout(Duration::from_secs(15), async {
+        tokio::try_join!(launch(home.path(), model, &["--vision", "on-demand"]), peer)
+    })
+    .await??;
+    ensure!(result["actions"] == 1 && result["frames"] == 1);
+    Ok(())
+}
+
 async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
     let mut steps = if resume {
         vec![
@@ -608,7 +852,7 @@ async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
             available(name)
                 && !available("search")
                 && available("screenshot")
-                && body["parallel_tool_calls"] == false,
+                && body["parallel_tool_calls"] != false,
             "wrong tool set"
         );
         ensure!(
@@ -1526,8 +1770,26 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
                 {"type":"hold","key":"f8","duration_ms":10000},
                 {"type":"wait","ms":10000}
             ]});
-            let call = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"hold","type":"function",
-                "function":{"name":"computer","arguments":arguments.to_string()}}]}}]});
+            // The notebook can finish while F8 is down. The next desktop
+            // call must not outlive the shortcut.
+            let call = model_batch(
+                "chat",
+                "",
+                &[
+                    ("hold", "computer", arguments),
+                    (
+                        "note",
+                        "write",
+                        json!({"path":"progress","content":"private-progress"}),
+                    ),
+                    (
+                        "queued",
+                        "computer",
+                        json!({"actions":[{"type":"wait","ms":2}]}),
+                    ),
+                ],
+                100,
+            );
             respond(&mut socket, call.clone()).await?;
             while !held()? {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1562,6 +1824,36 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
                 && receipt["actions"] == 2
                 && !held()?,
             "bad HTTP stop: {receipt}"
+        );
+        let id = receipt["session"].as_str().unwrap();
+        let log = fs::read_to_string(home.path().join(format!("sessions/{id}.jsonl")))?;
+        ensure!(!log.contains("private-progress") && !log.contains("computer delivered"));
+        ensure!(log.matches("batch_id").count() == 3);
+        // A partially completed group must survive resume as a unit. The
+        // host must ask for verification without replaying queued input.
+        let resumed_peer = async {
+            let (mut socket, request) = request(&server).await?;
+            let prompt = request["messages"][1]["content"].as_str().unwrap();
+            ensure!(prompt.matches("Missing tool receipt").count() == 1);
+            ensure!(!prompt.contains("private-progress"));
+            respond(
+                &mut socket,
+                model_turn(
+                    "chat",
+                    "",
+                    Some(("end", "handoff", json!({"completed":false,"text":"verify"}))),
+                    10,
+                ),
+            )
+            .await
+        };
+        let (resumed, ()) = timeout(Duration::from_secs(6), async {
+            let args = ["--session", id, "--vision", "on-demand"];
+            tokio::try_join!(execute(home.path(), &args), resumed_peer)
+        })
+        .await??;
+        ensure!(
+            resumed["session"] == id && resumed["actions"] == 0 && resumed["message"] == "verify"
         );
         if illegal_tool {
             ensure!(receipt["report_error"] == "unavailable" && receipt.get("report").is_none());

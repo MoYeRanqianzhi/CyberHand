@@ -7,6 +7,7 @@ mod stream;
 
 use anyhow::{Context, Result, ensure};
 use cyberhand_config::{Api, Model, Route};
+pub use decode::MAX_CALLS;
 pub use request::image_url;
 use reqwest::{
     Url,
@@ -54,39 +55,71 @@ pub struct Tool {
     pub parameters: Value,
 }
 
-/// The original ID and arguments must accompany the tool result. Provider
-/// continuation data is deliberately neither serializable nor printable.
+/// IDs are opaque provider values. Their order in the assistant turn,
+/// independent of completion order on the host, determines result pairing.
 #[derive(Default)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// Visible assistant prose addressing this call. This has no authority
-    /// to invoke a tool and is separate from private continuation data.
-    pub text: String,
+}
+
+/// A complete assistant turn owns its continuation once, even if it
+/// requested many tools. Never print or persist opaque reasoning blocks.
+#[derive(Default)]
+pub struct ToolBatch {
+    pub calls: Vec<ToolCall>,
     reasoning: Vec<Value>,
     reasoning_text: String,
 }
 
+/// One native assistant message and all its results, or one observation
+/// receipt from a line protocol. Only complete groups can enter history.
 pub struct Exchange {
-    pub call: Option<ToolCall>,
-    pub output: String,
+    batch: ToolBatch,
+    text: String,
+    outputs: Vec<String>,
 }
 
 impl Exchange {
-    /// Bound whole exchanges, including reasoning that some APIs require
-    /// alongside a call. Never evict half of a call/result pair.
+    pub fn new(batch: ToolBatch, text: String, outputs: Vec<String>) -> Result<Self> {
+        ensure!(
+            outputs.len() == batch.calls.len().max(1),
+            "tool result count mismatch"
+        );
+        Ok(Self {
+            batch,
+            text,
+            outputs,
+        })
+    }
+
+    pub fn output_bytes(&self) -> usize {
+        self.outputs.iter().map(String::len).sum()
+    }
+
+    pub fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// Include IDs and private continuation data in the budget. The
+    /// caller separately accounts for protocol overhead per call.
     pub fn byte_len(&self) -> usize {
-        self.output.len()
-            + self.call.as_ref().map_or(0, |c| {
-                c.arguments.len()
-                    + c.text.len()
-                    + c.reasoning_text.len()
-                    + c.reasoning
-                        .iter()
-                        .map(|v| v.to_string().len())
-                        .sum::<usize>()
-            })
+        self.output_bytes()
+            + self.text.len()
+            + self.batch.reasoning_text.len()
+            + self
+                .batch
+                .reasoning
+                .iter()
+                .map(|v| v.to_string().len())
+                .sum::<usize>()
+            + self
+                .batch
+                .calls
+                .iter()
+                .map(|c| c.id.len() + c.name.len() + c.arguments.len())
+                .sum::<usize>()
     }
 }
 
@@ -122,10 +155,7 @@ impl Usage {
 
 pub enum Event {
     Text(String),
-    Done {
-        call: Option<ToolCall>,
-        usage: Usage,
-    },
+    Done { batch: ToolBatch, usage: Usage },
 }
 
 /// One immutable destination per execution. A failed video negotiation

@@ -263,12 +263,17 @@ impl<'a> Request<'a> {
     }
 }
 
+// A provider can deliver a whole batch in one socket read. Give the
+// biased stop listener a turn before every individual operation.
+async fn deliver(operator: &Operator, value: Value) -> Result<String> {
+    tokio::task::yield_now().await;
+    operator.stop_token().check()?;
+    Ok(operator.act(value).await?.0)
+}
+
 impl Turn<'_> {
     async fn act(&mut self, value: Value) -> Result<()> {
-        // A provider can deliver a whole batch in one socket read. Give the
-        // biased stop listener a turn before every individual operation.
-        tokio::task::yield_now().await;
-        let (summary, _) = self.operator.act(value).await?;
+        let summary = deliver(self.operator, value).await?;
         self.actions += 1;
         self.session.record("action", &summary)
     }

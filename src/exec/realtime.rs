@@ -278,7 +278,8 @@ pub(super) async fn run(
                         after.get().is_none() && event["response"]["status"] == "completed",
                         "invalid or interrupted JPEG response"
                     );
-                    if let Some(done) = reply.finish(turn, None, &Default::default()).await? {
+                    reply.finish(turn).await?;
+                    if let Some(done) = reply.outcome()? {
                         return Ok(done);
                     }
                     pending_result.set(reply.tool_result.take());
