@@ -162,6 +162,62 @@ async fn measure_screenshots() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires an interactive desktop, run in release mode with --nocapture"]
+async fn measure_moving_regions() -> Result<()> {
+    // Change only the origin. The same two crops occur equally often in
+    // both workloads, so differences in image detail don't favor either.
+    let desktop = Desktop::open()?;
+    let display = desktop.capture_display();
+    for size in [[32, 32], [320, 200]] {
+        let [w, h] = size;
+        if display.width < 2 * w || display.height < h {
+            continue;
+        }
+        for moving in [false, true] {
+            let mut times = Vec::new();
+            let mut first = Vec::new();
+            for side in [0, 1] {
+                let home = tempfile::tempdir()?;
+                let computer = Computer::new(home.path().to_owned())?;
+                let mut session = None;
+                for i in 0..=40 {
+                    let right = if moving { (side + i) % 2 } else { side };
+                    let at = display.desktop_point([right * w, 0])?;
+                    let start = Instant::now();
+                    let mut request = Request::new(
+                        Action::ScreenshotRegion(Region { at, size }),
+                        Options {
+                            no_cursor: true,
+                            session: session.clone(),
+                            ..Options::default()
+                        },
+                    )?;
+                    if i == 0 {
+                        request.options.session = None;
+                    }
+                    let frame = computer.execute(request).await.into_result()?;
+                    let elapsed = start.elapsed();
+                    assert_eq!(frame.info["origin"], serde_json::json!(at));
+                    let header = turbojpeg::read_header(frame.jpeg.as_ref().unwrap())?;
+                    assert_eq!([header.width as i32, header.height as i32], size);
+                    if i == 0 {
+                        session = Some(frame.info["session"].as_str().unwrap().to_owned());
+                        first.push(elapsed.as_secs_f64() * 1000.);
+                    } else {
+                        times.push(elapsed);
+                    }
+                }
+            }
+            report(
+                &format!("{w}x{h} moving={moving} first_ms={first:.3?}"),
+                times,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an interactive desktop, run in release mode with --nocapture"]
 fn measure_capture_stages() -> Result<()> {

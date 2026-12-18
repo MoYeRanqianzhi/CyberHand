@@ -3,25 +3,44 @@ description: Build the bundled codecs for the native x86-64 runner
 runs:
   using: composite
   steps:
-    - name: Install Linux build tools
+    - name: Select Clang and NASM for the GNU target
       if: runner.os == 'Linux'
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends cmake nasm
+        sudo apt-get install -y --no-install-recommends clang cmake nasm
+        # Keep the GNU target and the static libstdc++ link. Only the native
+        # C and C++ compiler drivers change.
+        clang --version
+        clang++ --version
+        echo "CC=clang" >> "$GITHUB_ENV"
+        echo "CXX=clang++" >> "$GITHUB_ENV"
+        echo "CLANG_HASH=$(sha256sum "$(command -v clang)" | cut -d' ' -f1)" >> "$GITHUB_ENV"
         cmake --version
         nasm -v
-    - name: Select MSVC tools and a verified x64 assembler
+    - name: Select clang-cl, Ninja and a verified x64 assembler
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        # A different CMake earlier on PATH may lack the generator for
-        # this Visual Studio release. Use the matching installation.
+        # Keep the MSVC ABI and Windows SDK. Ninja lets CMake use clang-cl
+        # directly instead of selecting Visual Studio's default C compiler.
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         $cmake = & $vswhere -latest -products '*' -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
         if (-not $cmake) { throw 'Visual Studio CMake tools are required' }
         & $cmake --version
+        ninja --version
+        clang-cl --version
         "CMAKE=$cmake" >> $env:GITHUB_ENV
+        # cc-rs reads target-specific variables. With a toolchain file,
+        # cmake-rs leaves compiler discovery to CMake, which reads CC/CXX
+        # only when it creates its cache.
+        'CC=clang-cl' >> $env:GITHUB_ENV
+        'CXX=clang-cl' >> $env:GITHUB_ENV
+        'CC_x86_64_pc_windows_msvc=clang-cl' >> $env:GITHUB_ENV
+        'CXX_x86_64_pc_windows_msvc=clang-cl' >> $env:GITHUB_ENV
+        'CMAKE_GENERATOR_x86_64_pc_windows_msvc=Ninja' >> $env:GITHUB_ENV
+        $clang = (Get-Command clang-cl.exe).Source
+        "CLANG_HASH=$((Get-FileHash -LiteralPath $clang -Algorithm SHA256).Hash)" >> $env:GITHUB_ENV
         $archive = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03-win64.zip'
         Invoke-WebRequest 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $archive
         $expected = '3EE4782247BCB874378D02F7EAB4E294A84D3D15F3F6EE2DE2F47A46AA7226E6'
@@ -31,4 +50,6 @@ runs:
         Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
         $bin = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03'
         & (Join-Path $bin 'nasm.exe') -v
+        # CMake can search beside clang-cl before consulting PATH.
+        "ASM_NASM=$(Join-Path $bin 'nasm.exe')" >> $env:GITHUB_ENV
         $bin >> $env:GITHUB_PATH

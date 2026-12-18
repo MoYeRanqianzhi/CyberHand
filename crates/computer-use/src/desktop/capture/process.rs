@@ -2,7 +2,7 @@
 //! bitmap and DC is gone. Scope large daemon reads to a short-lived copy of
 //! the CLI. The parent retains the input lease, cursor and session. Only a
 //! checked display, a crop and binary image bytes cross the anonymous pipes.
-use super::{Display, IDLE, JpegEncoder, Region, Request, SLOTS, ScreenCapture, bgra};
+use super::{Activity, Display, IDLE, JpegEncoder, Region, Request, SLOTS, ScreenCapture, bgra};
 use crate::ipc::MAX_JPEG;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -124,7 +124,7 @@ pub fn capture_helper() -> Result<()> {
         "expected capture pipes"
     );
     let mut line = Vec::new();
-    let mut current = None;
+    let mut current: Option<(Display, ScreenCapture, Activity)> = None;
     let mut encoder = JpegEncoder::new()?;
     loop {
         line.clear();
@@ -138,20 +138,23 @@ pub fn capture_helper() -> Result<()> {
         }
         ensure!(line.last() == Some(&b'\n'), "invalid capture request");
         let (display, region): (Display, Region) = serde_json::from_slice(&line)?;
-        // Opening validates the actual output and the complete crop before
-        // allocating. Every later frame independently rechecks the binding.
-        if !matches!(&current, Some((d, r, _)) if d == &display && r == &region) {
-            let screen = ScreenCapture::for_region(&display, region);
-            match screen {
-                Ok(screen) => current = Some((display, region, screen)),
-                Err(e) => return report(&mut output, e),
+        // Moving a crop can reuse the staging texture and DIB. The native
+        // read checks the new origin against the original output every time.
+        let screen = match &mut current {
+            Some((d, screen, activity)) if *d == display && screen.size() == region.size => {
+                // Only compare encodes from the same surface. A size change
+                // affects the JPEG length even on a completely static screen.
+                if activity.moving(encoder.output.len()) {
+                    screen.prepare_stream();
+                }
+                screen
             }
-        } else if let Some((_, _, screen)) = &mut current {
-            // Only a second read proves this is a burst. An isolated
-            // screenshot should never pay the driver initialization cost.
-            screen.prepare_stream();
-        }
-        let pixels = match current.as_mut().unwrap().2.frame() {
+            slot => match ScreenCapture::for_region(&display, region) {
+                Ok(screen) => &mut slot.insert((display, screen, Activity::default())).1,
+                Err(e) => return report(&mut output, e),
+            },
+        };
+        let pixels = match screen.frame_at(region.at) {
             Ok(pixels) => pixels,
             Err(e) => return report(&mut output, e),
         };

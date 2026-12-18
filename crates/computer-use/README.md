@@ -16,6 +16,27 @@ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "crates/computer-use/msv
 
 把两处 `crates/computer-use` 改为相对于宿主工作区根目录的源码路径。切换工具链后，已有的 CMake 缓存可能仍沿用原来的参数。可用 `cargo build --release --target-dir target/msvc-release` 在新目录中构建，检查 libjpeg-turbo 的 `CMakeCache.txt` 中 `CMAKE_C_FLAGS_RELEASE` 是否包含 `/O2`。
 
+保留 Windows x64 的 MSVC 目标并改用 Clang 编译原生代码时，可在装有 Ninja 和 `clang-cl` 的 x64 开发者 PowerShell 中从仓库根目录构建 CLI。CMake 首次配置 JPEG 时会读取 `CC`。只设置带目标后缀的变量，仍可能选中 `cl.exe`。请在新的构建目录中核对 `CMAKE_C_COMPILER` 指向 `clang-cl.exe`。
+
+```powershell
+$env:CC = $env:CC_x86_64_pc_windows_msvc = "clang-cl"
+$env:CXX = $env:CXX_x86_64_pc_windows_msvc = "clang-cl"
+$env:CMAKE_GENERATOR_x86_64_pc_windows_msvc = "Ninja"
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --target-dir target/clang-release --bin cyberhand
+```
+
+在 Windows x64 上也可以用 MinGW-w64 GCC 编译核心库的原生 JPEG 代码。Rust 部分仍由 `rustc` 编译。安装 `stable-x86_64-pc-windows-gnu` 工具链，将 GCC、CMake、Ninja 和 NASM 加入 `PATH` 后，可在仓库根目录用 PowerShell 测试核心库。
+
+```powershell
+$env:CC_x86_64_pc_windows_gnu = "gcc"
+$env:CMAKE_GENERATOR_x86_64_pc_windows_gnu = "Ninja"
+$env:X86_64_PC_WINDOWS_GNU_TURBOJPEG_SOURCE = "vendor"
+$env:X86_64_PC_WINDOWS_GNU_TURBOJPEG_STATIC = "1"
+cargo +stable-x86_64-pc-windows-gnu test --release --locked --target-dir target/gcc-use -p cyberhand-computer-use --lib
+```
+
+可在新目录的 libjpeg-turbo `CMakeCache.txt` 中核对 `CMAKE_C_COMPILER` 指向 `gcc.exe`、`WITH_SIMD` 为 `ON`。上述命令只构建并测试核心库。Windows 单文件 CLI 的发布目标仍为 MSVC。
+
 Windows 需要交互式桌面，Linux 需要 X11、XTEST，停止快捷键使用 XInput 2.1，绘制光标还需要 SHAPE 和 XFixes 4。
 
 ```toml
@@ -144,16 +165,19 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 cargo test --release -p cyberhand-computer-use --test capture compare_jpeg_codecs -- --ignored --nocapture --test-threads=1
 ```
 
-连续向同一个 `Computer` 请求相同显示器、相同区域的截图时，采集线程可以复用原生画面缓冲区、JPEG 编码器和编码输出缓冲区。空闲 500 毫秒后线程退出。每个进程最多有两个这样的线程，包括请求取消后仍在完成编码的线程。返回的压缩数据由 Rust 独立持有，编码器可以立即处理下一帧。
+在同一个 `Computer` 上连续截取同一显示器的等大区域时，可以移动截图原点。采集线程每次校验新位置，复用原生画面缓冲区、JPEG 编码器和编码输出缓冲区。空闲 500 毫秒后线程退出。每个进程最多有两个这样的线程，包括请求取消后仍在完成编码的线程。返回的压缩数据由 Rust 独立持有，编码器可以立即处理下一帧。
+
+Windows 的连续 JPEG 截图先用 GDI。若同一采集器的 JPEG 字节数连续两次变化，下一次请求会按 `prepare_stream()` 的面积条件尝试启用 DXGI。这样能减少静止桌面和短序列加载显卡驱动的开销。不同画面也可能编码为相同长度，此时会推迟加速。每次请求仍会重新采集和编码，不会复用上一次的图片。
 
 默认的 `Computer` 和自行托管的 `Server` 都在进程内采集，不会重新启动宿主程序。Windows 可能在释放 GDI 对象后仍保留部分共享桌面映射。独立 CLI 的常驻服务将大图采集放在同一二进制的短时子进程中，子进程退出时释放这些映射。
 
-用下列命令分别测量编码器复用、原生采集和进程内截图。后两项需要交互式桌面。编码器测试对同一输入交错测量两条路径，并逐帧核对 JPEG 字节。
+用下列命令分别测量编码器复用、原生采集、进程内整屏截图和局部截图。后三项需要交互式桌面。编码器测试对同一输入交错测量两条路径，并逐帧核对 JPEG 字节。局部截图测试在相邻区域比较固定位置和交替移动位置的开销，单独报告每轮首次请求的耗时。
 
 ```sh
 cargo test --release -p cyberhand-computer-use --lib measure_jpeg_reuse -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_capture_stages -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_screenshots -- --ignored --nocapture --test-threads=1
+cargo test --release -p cyberhand-computer-use --test capture measure_moving_regions -- --ignored --nocapture --test-threads=1
 ```
 
 ## 跨进程调用

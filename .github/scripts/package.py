@@ -1,4 +1,4 @@
-"""Check the executable in isolation, both in CI and after extraction."""
+"""Verify the native build and check the executable in isolation."""
 import os
 from pathlib import Path
 import re
@@ -6,6 +6,43 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+
+def check_jpeg(profile):
+    # Cargo can build several copies for different feature sets. Check every
+    # codec in this profile so a stale cache cannot mask a compiler fallback.
+    caches = list((profile / "build").glob("turbojpeg-sys*/**/out/build/CMakeCache.txt"))
+    if not caches:
+        raise SystemExit(f"No bundled libjpeg-turbo build under {profile}")
+    windows = sys.platform == "win32"
+    driver = "clang-cl" if windows else "clang"
+    expected = shutil.which(driver)
+    if not expected:
+        raise SystemExit(f"Missing native compiler: {driver}")
+    required = {"CMAKE_BUILD_TYPE": "Release", "WITH_SIMD_INT": "1",
+                "ENABLE_STATIC": "1", "ENABLE_SHARED": "0"}
+    if windows:
+        required.update(CMAKE_GENERATOR="Ninja", WITH_CRT_DLL="OFF")
+    optimization = "/O2" if windows else "-O3"
+    for cache in caches:
+        settings = dict(re.findall(r"^(\w+):\w+=(.*)$", cache.read_text(encoding="utf-8"), re.M))
+        compiler = settings.get("CMAKE_C_COMPILER", "")
+        flags = settings.get("CMAKE_C_FLAGS", "").split()
+        flags.extend(settings.get("CMAKE_C_FLAGS_RELEASE", "").split())
+        # The codec uses Release even in a debug CLI. Verify the selected
+        # tools and effective SIMD support, beyond the requested options.
+        if not os.path.isfile(compiler) or not os.path.samefile(compiler, expected):
+            raise SystemExit(f"{cache}: expected {expected}, found {compiler or 'no CMAKE_C_COMPILER'}")
+        # clang-cl accepts /O2 and /clang:-O3 together. The forwarded flag
+        # changes code generation even though /O2 is still in the cache.
+        levels = {flag for flag in flags
+                  if re.fullmatch(r"(?:/clang:)?[-/]O(?:[0-3dgsxz]|fast)?", flag)}
+        if levels != {optimization}:
+            raise SystemExit(f"{cache}: expected {optimization}, found {flags}")
+        for key, value in required.items():
+            if settings.get(key) != value:
+                raise SystemExit(f"{cache}: expected {key}={value}, found {settings.get(key)}")
+        print(cache, compiler, *flags, "SIMD enabled, static JPEG")
 
 
 def check_imports(binary):
@@ -101,5 +138,7 @@ def package(tag):
 if __name__ == "__main__":
     if sys.argv[1] == "--check-cli":
         check_cli(Path(sys.argv[2]))
+    elif sys.argv[1] == "--check-jpeg":
+        check_jpeg(Path(sys.argv[2]))
     else:
         package(sys.argv[1])

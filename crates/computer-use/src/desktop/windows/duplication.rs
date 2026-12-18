@@ -1,7 +1,7 @@
 //! Opportunistic desktop duplication for sustained large reads. Every
 //! request still obtains a new picture. Timeouts, pointer-only notifications,
 //! unsupported outputs and device loss all leave the GDI read available.
-use super::{Bitmap, Display, PhysicalPixels, Region, monitor_at, verify_display};
+use super::{Bitmap, Display, PhysicalPixels, Point, Region, monitor_at, verify_display};
 use anyhow::{Context, Result, ensure};
 use std::{ffi::c_void, ptr, thread};
 use windows::{
@@ -50,19 +50,19 @@ impl Drop for Startup {
 }
 
 impl Stream {
-    pub(super) fn start(&mut self, display: &Display, region: Region) {
+    pub(super) fn start(&mut self, display: &Display, size: Point) {
         if matches!(self, Self::Cold) {
             let display = display.clone();
             *self = thread::Builder::new()
                 .name("cyberhand-duplication".into())
-                .spawn(move || Device::open(display, region))
+                .spawn(move || Device::open(display, size))
                 .map_or(Self::Unavailable, |task| {
                     Self::Starting(Startup(Some(task)))
                 });
         }
     }
 
-    pub(super) fn read(&mut self) -> Option<&[u8]> {
+    pub(super) fn read(&mut self, at: Point) -> Option<&[u8]> {
         if let Self::Starting(Startup(task)) = self
             && task.as_ref()?.is_finished()
         {
@@ -74,7 +74,7 @@ impl Stream {
         let Self::Active(device) = self else {
             return None;
         };
-        let mapped = match device.read() {
+        let mapped = match device.read(at) {
             Ok(Some(frame)) => {
                 device.misses = 0;
                 frame
@@ -138,8 +138,8 @@ pub(super) struct Device {
     duplication: IDXGIOutputDuplication,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
-    area: D3D11_BOX,
-    region: Region,
+    origin: Point,
+    size: Point,
     separate_pointer: bool,
     cursor: CursorCheck,
     misses: u8,
@@ -151,7 +151,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    fn open(display: Display, region: Region) -> Result<Self> {
+    fn open(display: Display, size: Point) -> Result<Self> {
         let _dpi = PhysicalPixels::enter()?;
         let dxgi = Module::open(w!("dxgi.dll"))?;
         let d3d = Module::open(w!("d3d11.dll"))?;
@@ -215,16 +215,7 @@ impl Device {
                     && desc.ModeDesc.Height == display.height as u32,
                 "non-native duplication surface"
             );
-            let [x, y] = display.local_point(region.at)?;
-            let [w, h] = region.size;
-            let area = D3D11_BOX {
-                left: x as u32,
-                top: y as u32,
-                right: (x + w) as u32,
-                bottom: (y + h) as u32,
-                front: 0,
-                back: 1,
-            };
+            let [w, h] = size;
             let mut staging = None;
             device.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
@@ -249,8 +240,8 @@ impl Device {
                 duplication,
                 context,
                 staging: staging.context("missing staging texture")?,
-                area,
-                region,
+                origin: display.origin,
+                size,
                 separate_pointer: false,
                 cursor: CursorCheck::default(),
                 misses: 0,
@@ -270,7 +261,7 @@ impl Device {
         }
     }
 
-    fn read(&mut self) -> Result<Option<D3D11_MAPPED_SUBRESOURCE>> {
+    fn read(&mut self, at: Point) -> Result<Option<D3D11_MAPPED_SUBRESOURCE>> {
         self.unmap();
         // SAFETY: the exclusive stream holds at most one acquired frame.
         // Every successful acquire is paired with a release, including on
@@ -301,7 +292,7 @@ impl Device {
                     self.duplication.ReleaseFrame()?;
                     continue;
                 }
-                let result = self.copy(resource);
+                let result = self.copy(resource, at);
                 self.duplication.ReleaseFrame()?;
                 result?;
                 copied = true;
@@ -317,14 +308,18 @@ impl Device {
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut data))?;
             self.mapped = true;
             let pitch = data.RowPitch as usize;
-            let height = (self.area.bottom - self.area.top) as usize;
+            let [w, h] = self.size;
             ensure!(
                 !data.pData.is_null()
-                    && pitch >= (self.area.right - self.area.left) as usize * 4
-                    && pitch <= isize::MAX as usize / height,
+                    && pitch >= w as usize * 4
+                    && pitch <= isize::MAX as usize / h as usize,
                 "invalid mapped desktop texture"
             );
-            if !self.separate_pointer && !self.cursor.matches(cursor, self.region, data)? {
+            let region = Region {
+                at,
+                size: self.size,
+            };
+            if !self.separate_pointer && !self.cursor.matches(cursor, region, data)? {
                 self.unmap();
                 return Ok(None);
             }
@@ -332,29 +327,33 @@ impl Device {
         }
     }
 
-    fn copy(&mut self, resource: Option<IDXGIResource>) -> Result<()> {
+    fn copy(&mut self, resource: Option<IDXGIResource>, at: Point) -> Result<()> {
         let source = resource
             .context("missing desktop texture")?
             .cast::<ID3D11Texture2D>()?;
-        // SAFETY: region and format were checked against the selected output.
+        // The texture is output-local, while cursor verification and GDI
+        // use absolute coordinates. A crop can move while the device opens.
+        let [x, y] = [at[0] - self.origin[0], at[1] - self.origin[1]];
+        let area = D3D11_BOX {
+            left: x as u32,
+            top: y as u32,
+            right: (x + self.size[0]) as u32,
+            bottom: (y + self.size[1]) as u32,
+            front: 0,
+            back: 1,
+        };
+        // SAFETY: the complete crop was checked against this output before
+        // acquisition. Its dimensions match the immutable staging texture.
         unsafe {
-            self.context.CopySubresourceRegion(
-                &self.staging,
-                0,
-                0,
-                0,
-                0,
-                &source,
-                0,
-                Some(&self.area),
-            );
+            self.context
+                .CopySubresourceRegion(&self.staging, 0, 0, 0, 0, &source, 0, Some(&area));
         }
         Ok(())
     }
 
     fn pixels(&mut self, data: D3D11_MAPPED_SUBRESOURCE) -> &[u8] {
-        let width = (self.area.right - self.area.left) as usize * 4;
-        let height = (self.area.bottom - self.area.top) as usize;
+        let width = self.size[0] as usize * 4;
+        let height = self.size[1] as usize;
         let pitch = data.RowPitch as usize;
         let src = data.pData.cast::<u8>();
         // SAFETY: read checked the extent and pitch of the live mapping.

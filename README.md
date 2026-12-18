@@ -38,8 +38,8 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
 
-- Windows MSVC 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将环境变量 `CMAKE` 指向配套的 `cmake.exe`。仓库为 MSVC 启用静态 C 运行库。嵌入其他项目时请核对[宿主的链接设置](crates/computer-use/README.md)。
-- Linux x86-64 GNU 构建需要提供静态 `libstdc++.a` 的 C++ 工具链。在 Ubuntu 上可安装 `build-essential cmake nasm`。X11 协议和 D-Bus 客户端随程序编译。
+- Windows 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。CI 和发布包保留 `x86_64-pc-windows-msvc` 目标和静态 C 运行库，原生 C/C++ 代码用 `clang-cl` 编译，JPEG 使用 Ninja 和 NASM。参见[复现 Clang 构建和宿主链接设置](crates/computer-use/README.md)。本机也可使用 MSVC 的 `cl.exe`，若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将 `CMAKE` 指向配套的 `cmake.exe`。
+- Linux x86-64 GNU 构建需要提供静态 `libstdc++.a` 的 C++ 工具链。CI 和发布包用 Clang 编译原生代码。在 Ubuntu 上可安装 `build-essential clang cmake nasm`，再用 `CC=clang CXX=clang++ cargo build --release --locked --target-dir target/clang-release --bin cyberhand` 复现。X11 协议和 D-Bus 客户端随程序编译。
 
 平台后端和链接选项按编译目标选择。x86-64 的视频颜色转换在运行时检测 AVX2，缺少该指令集时使用标量路径。发布构建无需指定 `target-cpu=native`。
 
@@ -140,7 +140,7 @@ with subprocess.Popen(
 
 在 Windows 上，服务首次读取小区域时直接在进程内采集。大图由同一个 CLI 可执行文件启动短时采集进程，连续请求复用该进程。空闲 500 毫秒后关闭管道并退出，让系统回收桌面映射和显卡驱动资源。首次大图因此包含进程启动开销。单次 CLI 和默认的 Rust 宿主都在进程内完成截图。
 
-连续读取同一大区域时，采集进程会尝试 DXGI 桌面复制。Skydive 视频流也可使用该路径。只接受本次读取开始后提交的画面。没有新画面、只有指针变化、无法排除光标、输出不支持或设备失效时，通过 GDI 重新读屏。连续四次回退后，该采集器停止尝试 DXGI。显示器身份或布局改变会报错，需要重新选屏。
+在同一显示器上连续截取相同尺寸的大图时，Windows 采集进程和 Rust 宿主先用 GDI。JPEG 字节数连续两次变化后，下一次请求会尝试 DXGI 桌面复制。移动截图区域时会重新校验坐标，复用已有缓冲区。Skydive 视频流也可使用 DXGI。只接受本次读取开始后提交的画面。没有新画面、只有指针变化、无法排除光标、输出不支持或设备失效时，通过 GDI 重新读屏。连续四次回退后，该采集器停止尝试 DXGI。显示器身份或布局改变会报错，需要重新选屏。
 
 | 调用 | 保存方式 |
 | --- | --- |
@@ -713,7 +713,23 @@ Windows 在相同的 500 次压测和空闲观察流程下，主服务工作集�
 
 另用 1280×800 混合图单测 JPEG 编码。每组 40 帧，每种配置交错运行 4 组，取各组 P50 的中位数。用同一可执行文件设置 `JSIMD_FORCENONE=1` 关闭 libjpeg-turbo 内置 SIMD 后，Windows 和 Linux 分别为 9.645 和 13.630 毫秒。启用内置 SIMD 后分别为 2.824 和 3.148 毫秒。三个尺寸、两种图案的 JPEG 逐字节一致。[核心库文档](crates/computer-use/README.md)提供编码、采集和进程内截图的独立测试命令。
 
-Windows 和 Linux 的单文件 CLI 分别为 17.88 和 15.29 MiB，包含桌面核心、模型传输、TLS、WebRTC、视频编解码和 SQLite。使用宿主默认发布配置编译的独立截图示例分别为 2.41 和 4.02 MiB。示例只链接所用功能，其他宿主的开销取决于调用范围。
+在 Windows x64 的 Core i7-13650HX 上，用 Rust 1.100.0 发布配置交错测试原生 JPEG 编译器。下表取 `compare_jpeg_codecs` 中 1280×800 混合图每组 40 帧的 P50、P95，再分别取各组中位数。均开启 SIMD，质量 85，色度采样 4:2:0，输出均为 453175 字节，RGB 平均绝对误差均为 6.6186。
+
+| 原生编译器 | 组数 | P50（毫秒） | P95（毫秒） |
+| --- | ---: | ---: | ---: |
+| clang-cl 18.1.8（`/O2`） | 4 | 2.930 | 3.2635 |
+| MSVC 19.51.36248.0（`/O2`） | 4 | 2.968 | 3.2665 |
+| MinGW-w64 GCC 14.1.0（`-O3`） | 5 | 3.528 | 3.9790 |
+
+这组测试里 Clang 的 P50 最低，比 MSVC 低约 1.3%，两者 P95 接近。GCC 组同时换用了 Windows GNU 目标。Clang 组为避开旧的 CMake 缓存，将 `turbojpeg-sys` 的 Cargo 优化级别单独设为 2，原生 C 代码使用表中的 `/O2`。
+
+用全新目录和仓库默认发布配置重新构建 Clang 版本，固定到同一个逻辑处理器与 MSVC 交错复测各 6 组，混合图 P50 分别为 3.0985 和 3.119 毫秒。不同画面的排序会变，色块图 P50 分别为 1.500 和 1.4985 毫秒。
+
+单独比较 Windows 上的 Clang 优化级别时，保持相同的 Rust 发布配置和 NASM 2.16.03，固定到同一逻辑处理器，交错运行各 8 组。混合图使用 `/O2` 的 P50 / P95 为 2.9405 / 3.320 毫秒，追加 `/clang:-O3` 后为 2.985 / 3.338 毫秒。Windows 发布构建使用 `/O2`。
+
+在同机 WSL 2 的 Debian 12 中，使用 Rust 1.98.1 和相同的 Linux GNU 目标，Clang 14.0.6 和 GCC 12.2.0 均使用 `-O3` 和 SIMD。混合图交错运行各 6 组，不绑定处理器，Clang 的 P50 / P95 为 2.666 / 3.0095 毫秒，GCC 为 2.7525 / 3.0675 毫秒。两者输出大小和 RGB 误差与上表一致。以上比较只计 JPEG 编码，不能据此推算整次截图或其他机器的加速幅度。
+
+在上述 Windows 和 Linux 环境中用 Clang 编译原生代码，单文件 CLI 分别为 18.97 和 16.49 MiB，包含桌面核心、模型传输、TLS、WebRTC、视频编解码和 SQLite。使用宿主默认发布配置编译的独立截图示例分别为 2.76 和 4.48 MiB。示例只链接所用功能，其他宿主的开销取决于调用范围。
 
 可用以下命令在自己的机器上复测。Windows 资源采样需要 Python 的 `psutil`。仅在隔离桌面上加 `--move`，该参数会实际移动指针。
 

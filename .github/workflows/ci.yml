@@ -42,7 +42,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target/debug
-          key: ci-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          # A restored CMake cache can keep a previous compiler even after CC changes.
+          key: ci-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ env.CLANG_HASH }}-${{ hashFiles('Cargo.lock', '.github/actions/native-tools/action.yml', '.cargo/config.toml', 'crates/computer-use/msvc-jpeg.cmake') }}
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
@@ -54,6 +55,8 @@ jobs:
         run: |
           cargo build --locked --bin cyberhand
           python .github/scripts/package.py --check-cli target/debug/cyberhand
+      - name: Verify the optimized JPEG build
+        run: python .github/scripts/package.py --check-jpeg target/debug
       - name: Link the documented Rust host outside the workspace
         if: runner.os == 'Windows'
         run: python -B .github/scripts/embedding.py

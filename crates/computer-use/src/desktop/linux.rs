@@ -654,6 +654,16 @@ impl ScreenCapture {
     /// The slice is valid until the next frame. Check the selected output
     /// on both sides of the read before handing its pixels to the encoder.
     pub fn frame(&mut self) -> Result<&[u8]> {
+        self.frame_at(self.region.at)
+    }
+
+    // A pan only changes the source coordinates of GetImage. The server
+    // writes the same number of bytes into the existing shared segment.
+    pub(super) fn frame_at(&mut self, origin: Point) -> Result<&[u8]> {
+        self.selected.display.check_region(Region {
+            at: origin,
+            size: self.region.size,
+        })?;
         // MappingNotify is broadcast even to a read-only connection. A
         // long-lived video stream must not accumulate keyboard map events.
         while self.conn.poll_for_event()?.is_some() {}
@@ -669,7 +679,6 @@ impl ScreenCapture {
             );
             Ok(())
         };
-        let origin = self.region.at;
         if let Some(frame) = &self.shared {
             let [w, h] = self.region.size;
             let image = self.conn.shm_get_image(
