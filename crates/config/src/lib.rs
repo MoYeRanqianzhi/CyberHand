@@ -9,7 +9,11 @@ use clap::ValueEnum;
 pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
 pub use models::{Api, Cost, Modality, Model};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, env, path::Path};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -50,9 +54,55 @@ pub struct Exec {
     pub vision: Vision,
 }
 
+/// An explicit key source is required even for a compatible mirror. A custom
+/// destination never inherits a model's bearer token or provider credentials.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub base_url: String,
+    pub api_key_env: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// No implicit choice of main model. In particular, a desktop-only profile
+/// need not have permission to receive the main conversation.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Agent {
+    pub model: String,
+    pub effort: Option<String>,
+    pub shell: bool,
+    pub search: Option<Service>,
+    pub fetch: Option<Service>,
+    pub mcp: BTreeMap<String, McpServer>,
+    pub skills: Vec<PathBuf>,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            effort: None,
+            shell: true,
+            search: None,
+            fetch: None,
+            mcp: BTreeMap::new(),
+            skills: Vec::new(),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    agent: Agent,
     exec: Exec,
     cursor: Cursor,
     stop: Stop,
@@ -63,6 +113,7 @@ struct Settings {
 }
 
 pub struct Config {
+    pub agent: Agent,
     pub exec: Exec,
     pub cursor: Cursor,
     pub stop: Stop,
@@ -72,6 +123,7 @@ pub struct Config {
 impl Config {
     pub fn read(home: &Path) -> Result<Self> {
         let Settings {
+            mut agent,
             mut exec,
             cursor,
             stop,
@@ -79,11 +131,32 @@ impl Config {
             models,
         } = jsonc::read(home, "config")?;
         stop.validate()?;
+        for root in &mut agent.skills {
+            ensure!(!root.as_os_str().is_empty(), "empty skill directory");
+            if root.is_relative() {
+                *root = home.join(&*root);
+            }
+        }
+        for (name, server) in &agent.mcp {
+            ensure!(
+                !name.trim().is_empty() && !server.command.trim().is_empty(),
+                "invalid MCP server name or command"
+            );
+        }
+        for service in agent.search.iter().chain(agent.fetch.iter()) {
+            ensure!(
+                !service.base_url.is_empty()
+                    && !service.api_key_env.is_empty()
+                    && !service.api_key_env.contains(['=', '\0']),
+                "invalid agent web service"
+            );
+        }
         if !default.is_empty() {
             ensure!(exec.model.is_empty(), "choose either exec.model or default");
             exec.model = default;
         }
         Ok(Self {
+            agent,
             exec,
             cursor,
             stop,

@@ -57,6 +57,9 @@ pub struct Model {
     pub input: Vec<Modality>,
     pub output: Vec<Modality>,
     pub tools: bool,
+    /// Native search depends on the deployment as well as the API family.
+    #[serde(default)]
+    pub web_search: bool,
     #[serde(default)]
     pub efforts: Vec<String>,
     #[serde(default)]

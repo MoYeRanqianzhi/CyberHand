@@ -4,6 +4,48 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    let config = home.join("config.json");
+    assert!(Config::read(home)?.agent.shell);
+    fs::write(
+        &config,
+        r#"{"exec":{"model":"lab/fast"},"agent":{"skills":["skills"]}}"#,
+    )?;
+    let settings = Config::read(home)?;
+    assert!(settings.agent.shell && settings.agent.model.is_empty());
+    assert_eq!(settings.agent.skills, [home.join("skills")]);
+    fs::write(
+        &config,
+        r#"{"agent":{"model":"lab/main","shell":false,
+        "search":{"base_url":"https://example.org/v1/tools","api_key_env":"KEY"},
+        "mcp":{"docs":{"command":"docs"}}}}"#,
+    )?;
+    fs::write(
+        home.join("models.json"),
+        r#"{"providers":{"lab":{"models":[
+        {"id":"main","web_search":true},{"id":"fast"}]}}}"#,
+    )?;
+    let settings = Config::read(home)?;
+    assert!(!settings.agent.shell && settings.exec.model.is_empty());
+    assert!(settings.models[&settings.agent.model].web_search);
+    assert!(!settings.models["lab/fast"].web_search);
+    assert!(settings.agent.mcp["docs"].args.is_empty());
+    assert_eq!(settings.agent.search.unwrap().api_key_env, "KEY");
+    for invalid in [
+        r#"{"mcp":{"x":{"command":" "}}}"#,
+        r#"{"fetch":{"base_url":"x"}}"#,
+        r#"{"shell":"true"}"#,
+        r#"{"skills": [""]}"#,
+    ] {
+        fs::write(&config, format!(r#"{{"agent":{invalid}}}"#))?;
+        assert!(Config::read(home).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_and_model_tasks_read_the_same_stop_policy() -> Result<()> {
     use cyberhand_config::{DesktopSettings, Stop};
     let dir = tempdir()?;
