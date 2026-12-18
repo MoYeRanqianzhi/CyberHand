@@ -15,6 +15,7 @@ struct Frame {
     ripple: f32, cardSide: f32, info: vec2f,
     textWidth: f32, speechOffset: f32, wave: vec2f,
     exhibit: vec4f, gesture: vec4f,
+    bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
@@ -280,11 +281,11 @@ fn speechLabel(base: vec4f, y: f32, label: vec2f, size: vec2f) -> vec4f {
     return coat(layer, pearl, coverage);
 }
 
-// The preview animates synthetic levels without sampling a microphone.
-// Evaluate only the closest bar, even when the wave spans the editor.
-fn waveform(p: vec2f, base: vec4f, t: f32) -> vec4f {
+// The newest sample is at the right edge. Both widths have the same
+// time scale, independent of refresh rate and animation phase.
+fn waveform(p: vec2f, base: vec4f) -> vec4f {
     let radius = (u.wave.y - u.wave.x) * .5;
-    let count = floor((radius - 2.) / 5.);
+    let count = clamp(floor((radius - 2.) / 5.), 1., 15.);
     let i = clamp(round(p.x / 5.), -count, count);
     let x = i / count;
     let edge = 1. - smoothstep(.72, 1.15, abs(x));
@@ -298,9 +299,8 @@ fn waveform(p: vec2f, base: vec4f, t: f32) -> vec4f {
         let ink = coat(base, vec3f(.14, .22, .6), .32 * fade * bell(d / 1.25));
         return coat(ink, vec3f(.86, .97, 1.), .76 * fade * inside(d));
     }
-    let wave = .5 + .5 * sin(i * .47 + 5.3 * t + .96 * sin(i * .69 - 3.1 * t));
-    let grain = .5 + .5 * sin(i * 1.88 - 8.2 * t);
-    let level = (.18 + .82 * wave) * (.54 + .46 * grain);
+    let slot = 31u - u32(count - i);
+    let level = u.bars[slot / 4u][slot % 4u];
     let h = .55 + select(12.8, 8.6, u.voice == 3.) * edge * level;
     let d = length(vec2f(offset, max(0., abs(p.y) - h))) - 1.38;
     let tint = mix(vec3f(.29, .95, 1.), vec3f(.84, .64, 1.), smoothstep(-.85, .91, x));
@@ -666,7 +666,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         }
     } else if label.x >= u.wave.x * u.scale && label.x < u.wave.y * u.scale {
         let waveX = label.x / u.scale - (u.wave.x + u.wave.y) * .5;
-        body = waveform(vec2f(waveX, p.y + u.rise), body, t);
+        body = waveform(vec2f(waveX, p.y + u.rise), body);
     } else if !spoken && all(label >= vec2f(0.)) && label.x < u.textWidth && label.y < maskSize.y {
         // Read the defocused field along the text midline. A local ink
         // choice leaves unused space completely clear, even across a split

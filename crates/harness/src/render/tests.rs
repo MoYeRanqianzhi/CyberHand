@@ -159,6 +159,21 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             renderer.update_text(&line);
             frame.seconds = seconds;
             frame.live = true;
+            if matches!(frame.voice, VoiceUi::Speaking | VoiceUi::Dictating) {
+                frame.bars.fill(0.);
+                let silence = live.draw(&renderer, &frame)?;
+                let [left, right] = frame.wave.map(|x| ((92. + x) * 2.).round() as u32);
+                let mid = 120 - (frame.rise * 2.) as u32;
+                // The halo extends past a silent dot. Only microphone
+                // energy should produce an opaque stroke above that glow.
+                let glow = (left..right)
+                    .map(|x| silence[pixel(x, mid - 9) + 3])
+                    .max()
+                    .unwrap();
+                assert!(glow < 85, "unexpected silent bar in {state}: {glow}");
+                assert!((left..right).all(|x| silence[pixel(x, mid - 16) + 3] < 20));
+                frame.bars = crate::audio::test_bars();
+            }
             let layer = live.draw(&renderer, &frame)?;
             // Measure the lens by coverage. Its color and highlights
             // change with time and should never define the hit geometry.
