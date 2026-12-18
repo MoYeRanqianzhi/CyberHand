@@ -115,6 +115,27 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             if i == "split" {
                 assert!(pixels[4 * (w * h / 2 + w * 3 / 4) as usize] > 190);
             }
+            // Only the emblem settles when paused. Restrict the sample
+            // to its interior so the animated outer rim cannot mask a
+            // frozen running pointer or introduce a false positive.
+            if i == "night" && matches!(action, Action::Stop | Action::Start) {
+                let patch = |rgba: &[u8]| {
+                    (100..140)
+                        .flat_map(|y| &rgba[pixel(112, y)..pixel(150, y)])
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                frame.live = true;
+                frame.seconds = 0.74;
+                let after = patch(live.draw(&renderer, &frame)?);
+                frame.seconds = seconds;
+                let baseline = patch(live.draw(&renderer, &frame)?);
+                frame.live = false;
+                // Subpixel contributions from the glass can differ
+                // by one quantization step on different backends.
+                let changed = baseline.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 3);
+                assert_eq!(changed, action == Action::Stop);
+            }
             let Some(dir) = &dir else { continue };
             // Composite premultiplied pixels over the unblurred desktop.
             for (p, bg) in pixels

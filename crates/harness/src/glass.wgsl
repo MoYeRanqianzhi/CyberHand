@@ -46,56 +46,59 @@ fn coat(base: vec4f, color: vec3f, opacity: f32) -> vec4f {
     return mix(base, vec4f(color, 1.), opacity);
 }
 
-// Use one continuous silhouette for the hand. The four rounded fingers
-// overlap the palm, with a separate diagonal stroke for the thumb.
-fn hand(p: vec2f) -> f32 {
-    let tips = vec4f(-10., -3.9, -2.55, -.35);
-    let dx = p.x - vec4f(-4.65, .25, 4.76, 8.87);
-    let dy = p.y - clamp(vec4f(p.y), tips, vec4f(5.2));
-    let fingers = sqrt(dx * dx + dy * dy) - vec4f(2.55, 2.41, 2.2, 2.02);
-    let palm = box(p - vec2f(1.84, 7.5), vec2f(9.04, 7.45), 7.35);
-    let tip = p - vec2f(-11.15, -.9);
-    let axis = vec2f(.62, .785);
-    let thumb = length(tip - axis * clamp(dot(tip, axis), 0., 14.)) - 2.67;
-    return min(min(thumb, palm), min(min(fingers.x, fingers.y), min(fingers.z, fingers.w)));
+// Fold the pointer around its shaft. The short return below the wing
+// leaves a clear notch even at the smallest desktop scale.
+fn segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let ab = b - a;
+    return length(p - a - ab * clamp(dot(p - a, ab) / dot(ab, ab), 0., 1.));
 }
 
-// The touch point anchors the movement. A quiet pulse becomes a quicker
-// tap while the task runs and settles to a still pointer when paused.
+fn pointer(p: vec2f) -> f32 {
+    let q = vec2f(abs(p.x), p.y);
+    let tip = vec2f(0., -12.);
+    let wing = vec2f(8.2, 5.5);
+    let notch = vec2f(1.9, 3.25);
+    let tail = vec2f(1.9, 11.2);
+    let edge = min(segment(q, tip, wing), segment(q, wing, notch));
+    let stem = min(segment(q, notch, tail), segment(q, tail, vec2f(0., tail.y)));
+    let head = (q.y - tip.y) * wing.x >= q.x * (wing.y - tip.y)
+        && (q.y - notch.y) * (wing.x - notch.x) <= max(0., q.x - notch.x) * (wing.y - notch.y);
+    let shaft = q.x <= tail.x && q.y >= notch.y && q.y <= tail.y;
+    return select(1., -1., head || shaft) * min(edge, stem) - 1.35;
+}
+
+// Anchor the contact to the desktop while the lens moves into it. A
+// running task taps once per cycle. Pausing freezes the light as well.
 fn emblem(point: vec2f, t: f32) -> vec4f {
     let running = u.action == 2. || u.action == 3.;
-    let paused = u.action == 4.;
-    let cycle = fract(t * select(.32, .73, running));
-    let tap = max(select(bell((cycle - .24) / .09), 0., paused), u.ripple * u.ripple);
-    let angle = .47 - tap * .05;
-    let basis = vec2f(cos(angle), sin(angle));
-    let local = vec2f(dot(point, vec2f(basis.x, -basis.y)), dot(point, basis.yx));
-    let contact = vec2f(-4.65, -12.55);
-    let p = local - vec2f(0., 1.2 - tap * 1.9);
-    let d = hand(p);
-    let r = length(local - contact);
-    let pulse = clamp((cycle - .24) / .76, 0., 1.);
-    let arc = smoothstep(-1., 2., -local.y - 10.);
-    let wave = (1. - pulse) * smoothstep(0., .13, pulse) * select(1., 0., paused);
-    let halo = inside(abs(r - (4.7 + 7. * pulse)) - .66) * wave * arc;
-    let spark = .34 * bell(r / 5.) * (tap + wave);
-    let mint = vec3f(.18, .94, 1.);
-    let blue = vec3f(.14, .48, 1.);
-    let violet = vec3f(.72, .36, 1.);
-    var layer = vec4f(mix(blue, mint, .7), 1.) * min(halo + spark, .95);
-    let arcLight = mix(blue, vec3f(.61, 1., 1.), smoothstep(-6., 4., p.x + 4.65));
-    let glint = inside(abs(r - (5.7 - tap)) - .73) * arc;
-    layer = coat(layer, arcLight, glint * (.76 - .4 * wave));
-    // A narrow key light and the color at the edge of the palm make
-    // the gesture legible on both dark wallpaper and white documents.
-    let grad = smoothstep(-9., 11., p.y + .57 * p.x);
-    let light = mix(mint, violet, grad);
-    let enamel = mix(blue, light, .40 + .39 * cos(.23 * p.x + .12 * p.y - t));
-    let line = bell((d + .61) / .72);
-    let gleam = bell((p.y + .42 * p.x + 2. - 8. * tap) / 3.);
-    let face = mix(enamel, mix(light, vec3f(1.), .79), .82 * line + .17 * gleam);
-    layer = coat(layer, vec3f(.10, .12, .39), .25 * bell(d / 1.25));
-    return coat(layer, face, inside(d) * (.75 + .24 * line));
+    let time = select(t, 0., u.action == 4.);
+    let phase = fract(time * .68);
+    let tap = max(select(0., bell((phase - .18) / .095), running), u.ripple * u.ripple);
+    let pulse = select(0., max(phase - .18, 0.) / .82, running);
+    let axis = vec2f(.839, .544);
+    let origin = point - vec2f(1.6, 1.4);
+    let local = vec2f(dot(origin, vec2f(axis.x, -axis.y)), dot(origin, axis.yx));
+    let r = length(local + vec2f(0., 16.));
+    let p = local + vec2f(0., 2.7 * tap);
+    let d = pointer(p);
+    let cyan = vec3f(.12, .91, 1.);
+    let blue = vec3f(.13, .36, .97);
+    let violet = vec3f(.73, .39, 1.);
+    let pearl = vec3f(.95, 1., 1.);
+    let wave = (1. - pulse) * smoothstep(0., .09, pulse);
+    let ring = inside(abs(r - 4. - 8. * pulse) - .72) * wave;
+    let glow = bell(r / 4.4) * (.39 + .36 * tap + .12 * sin(time * 2.1));
+    var layer = vec4f(cyan, 1.) * max(glow, ring);
+    layer = coat(layer, blue, .72 * inside(r - 2.2));
+    layer = coat(layer, pearl, inside(r - 1.36));
+    layer = coat(layer, vec3f(.075, .08, .34), .28 * bell(pointer(p - vec2f(.4, 1.1)) / 1.9));
+    let spectrum = smoothstep(-7., 9., p.y + p.x * .85 + 2.2 * sin(time));
+    let tint = mix(cyan, violet, spectrum);
+    let glint = bell((p.y + .63 * p.x - 10. * sin(time * 1.1)) / 3.8);
+    let rim = bell((d + .65) / .82);
+    let face = mix(blue, tint, .36 + .42 * bell((d + 2.) / 1.9));
+    let light = mix(face, pearl, .82 * rim + .16 * glint);
+    return coat(layer, light, inside(d) * (.87 + .13 * rim));
 }
 
 // The five symbol paths share a 40-unit grid. A bent arrow signals a
