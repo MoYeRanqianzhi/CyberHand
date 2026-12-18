@@ -14,6 +14,7 @@ struct Frame {
     inset: f32, buttonRadius: f32, rise: f32, fileHover: f32,
     ripple: f32, cardSide: f32, info: vec2f,
     textWidth: f32, speechOffset: f32, wave: vec2f,
+    exhibit: vec4f, gesture: vec4f,
     items: array<Item, 76>,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
@@ -418,6 +419,92 @@ fn attachment(frag: vec2f, item: Item) -> vec4f {
     return layer;
 }
 
+// A fixed tip and an independent ripple. Flow changes the optical
+// thickness of the bevel, never the silhouette or click location.
+fn glassCursor(q: vec2f, base: vec4f) -> vec4f {
+    var layer = base;
+    let cyan = vec3f(.08, .93, 1.);
+    let pearl = vec3f(.96, 1., 1.);
+    let lilac = vec3f(.80, .56, 1.);
+    let remaining = u.gesture.z;
+    if remaining > 0. {
+        let r = length(q - u.gesture.xy);
+        let d = r - (2. + 23. * (1. - remaining * remaining));
+        let ring = mix(cyan, lilac, .5 + .5 * sin(.18 * r));
+        layer = coat(layer, vec3f(.04, .13, .36), .27 * remaining * bell((d - .9) / 1.6));
+        layer = coat(layer, ring, remaining * (.43 * bell(d / 3.6) + .35 * inside(abs(d) - 1.)));
+        layer = coat(layer, pearl, remaining * .91 * inside(abs(d + .35) - .56));
+    }
+    let v = q - u.exhibit.zw;
+    if u.gesture.w == 0. || any(abs(v) > vec2f(32.)) { return layer; }
+    let axis = vec2f(.8660254, .5);
+    let p = vec2f(dot(v, vec2f(axis.x, -axis.y)), dot(v, axis.yx) - 13.35);
+    let d = pointer(p);
+    let shade = max(0., pointer(p - vec2f(-.45, 1.45)));
+    layer = coat(layer, vec3f(.025, .04, .19), .33 * bell(shade / 1.95));
+    layer = coat(layer, vec3f(.025, .08, .33), .72 * inside(d - .85));
+    let wave = .5 + .5 * sin(.24 * p.y + .19 * p.x - 2.4 * u.time);
+    let color = mix(cyan, lilac, wave);
+    let edge = bell((d + 1.9) / 1.4);
+    let facet = smoothstep(-.8, .6, p.x + .13 * p.y);
+    let transmitted = mix(base.rgb, vec3f(.14, .31, .83), .22 + .32 * facet);
+    let face = mix(transmitted, color, .22 + .49 * edge);
+    let glint = bell((p.y + .61 * p.x - 14. * sin(1.65 * u.time)) / 2.6);
+    let ridge = bell((p.x + .13 * p.y + .54) / .68);
+    let light = .32 * ridge + .36 * glint + .84 * bell((d + .54) / .72);
+    layer = coat(layer, mix(face, pearl, min(1., light)), inside(d));
+    return coat(layer, pearl, .99 * inside(length(v) - .96));
+}
+
+// The result image uses a 416 × 156 viewport. The swatches change the
+// preview locally, preserving the original texture and its aspect ratio.
+fn showcase(q: vec2f, base: vec4f) -> vec4f {
+    let panel = vec2f(228., 98.);
+    let size = vec2f(416., 156.);
+    let dist = box(q - panel, size * .5, 14.);
+    var layer = base;
+    if dist < 1. {
+        let uv = (q - panel) / size + .5;
+        var photo = textureSampleLevel(photos, linear, uv, 0.).rgb;
+        if u.exhibit.x == 2. {
+            let light = luminance(photo);
+            let sky = mix(vec3f(.015, .06, .19), vec3f(.29, .47, .95), light);
+            photo = mix(sky, vec3f(.88, 1., 1.), smoothstep(.45, 1., light) * .89) + .25 * (photo - light);
+        }
+        layer = coat(layer, photo, inside(dist));
+        layer = coat(layer, vec3f(.92, .98, 1.), .46 * bell((dist + .54) / .66));
+        let delta = q - vec2f(410., 46.);
+        let close = length(delta) - 13.;
+        layer = coat(layer, vec3f(.10, .13, .29), inside(close) * select(.32, .58, u.exhibit.y == 4.));
+        layer = coat(layer, vec3f(1.), .56 * bell((close + .35) / .65));
+        let cross = segment(abs(delta), vec2f(0.), vec2f(4., 4.)) - .9;
+        layer = coat(layer, vec3f(1.), inside(cross));
+    }
+    if abs(q.y - u.info.x) < 20. {
+        let i = clamp(round((q.x - 90.) / 138.), 0., 2.);
+        let local = q - vec2f(90. + i * 138., u.info.x);
+        let d = box(local, vec2f(63., 18.), 18.);
+        let selected = u.exhibit.x == i + 1.;
+        let lit = u.exhibit.y == i + 1.;
+        let mixX = clamp(.5 + local.x / 126., 0., 1.);
+        let accent = mix(vec3f(.21, .83, 1.), vec3f(.79, .58, 1.), mixX);
+        layer = coat(layer, vec3f(.08, .15, .36), .16 * bell((d - 1.) / 1.45));
+        layer = coat(layer, mix(vec3f(.90, .95, 1.), accent, select(.21, .85, selected)),
+                     inside(d) * (.11 + select(0., .25, selected) + select(0., .14, lit)));
+        let rim = mix(accent, vec3f(1.), .56 - .33 * local.y / 18.);
+        layer = coat(layer, rim, select(.42, .93, selected || lit) * bell((d + .75) / .82));
+        if i < 2. {
+            let spot = local + vec2f(42., 0.);
+            let tone = smoothstep(-5., 5., spot.y + .35 * spot.x);
+            let warm = mix(vec3f(1., .82, .55), vec3f(.97, .38, .57), tone);
+            let cool = mix(vec3f(.53, .97, 1.), vec3f(.31, .38, 1.), tone);
+            layer = coat(layer, vec3f(.92, 1., 1.), .82 * inside(length(spot) - 6.6));
+            layer = coat(layer, select(warm, cool, i == 1.), inside(length(spot) - 5.5));
+        }
+    }
+    return glassCursor(q, layer);
+}
+
 // A separate, non-activating window uses the same pipeline. The fitted
 // image is never sampled from the square card, even for panoramas.
 fn details(frag: vec2f) -> vec4f {
@@ -446,7 +533,9 @@ fn details(frag: vec2f) -> vec4f {
     let bright=mix(tint,vec3f(1.), .5+.4*tilt);
     layer=coat(layer,bright,(.61+.3*abs(tilt))*bell((d+.65)/.72));
     layer=mix(vec4f(.035,.06,.15,1.)*shade,layer,inside(d));
-    if u.info.y > 0. {
+    if u.exhibit.x > 0. {
+        layer = showcase(q, layer);
+    } else if u.info.y > 0. {
         let dims = vec2f(textureDimensions(photos));
         let size = dims * min(228. / dims.x, u.info.y / dims.y);
         let pt = q - vec2f(.5 * extent.x, 18. + .5 * u.info.y);

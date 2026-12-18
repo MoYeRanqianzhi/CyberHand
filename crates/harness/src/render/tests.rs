@@ -6,6 +6,11 @@ use crate::{
     placement::{HEIGHT, VOICE_WIDTH, WIDTH},
 };
 
+// The X11 preview keeps one EGL instance for the UI thread. A context
+// cannot be current on two test threads, including during adapter drop.
+#[cfg(target_os = "linux")]
+static EGL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Thin ridges and curved bands make it easy to see where light is bent
 // at the lip, where the desktop is defocused, and where it is untouched.
 fn wallpaper(x: f32, y: f32) -> [u8; 4] {
@@ -26,6 +31,8 @@ fn wallpaper(x: f32, y: f32) -> [u8; 4] {
 #[test]
 #[ignore = "requires a GPU adapter"]
 fn preview_glass_on_contrasting_desktops() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::var_os("CYBERHAND_HARNESS_PREVIEW").map(std::path::PathBuf::from);
     if let Some(path) = &dir {
         std::fs::create_dir_all(path)?;
@@ -334,5 +341,124 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             encoder.write_header()?.write_image_data(pixels)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::show;
+    let instance = instance();
+    let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
+    let photo = show::landscape()?;
+    let scale = 2.;
+    let mut line = Line::new((show::WIDTH * scale) as u32, scale);
+    let labels = line.show_text(scale);
+    let (w, h) = (labels.width, labels.height);
+    let bg = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![30, 41, 74, 255],
+    };
+    let format = TextureFormat::Rgba8Unorm;
+    let renderer = pollster::block_on(Renderer::new(gpu, format, &line, &bg))?.detail(
+        PhysicalSize::new(w, h),
+        &labels.mask,
+        Some(&photo),
+        None,
+    );
+    let mut target = offscreen::Offscreen::new(&renderer.device, w, h, format);
+    let mut frame = Frame {
+        scale,
+        info: labels.info,
+        exhibit: [1., 5., 186., 92.],
+        ..Frame::default()
+    };
+    let base = target.draw(&renderer, &frame)?.to_vec();
+    frame.gesture = [186., 92., 0., 1.];
+    let tip = target.draw(&renderer, &frame)?.to_vec();
+    let at = |x: usize, y: usize| (y * w as usize + x) * 4;
+    let hotspot = at(372, 184);
+    assert!(tip[hotspot] > 215 && tip[hotspot + 2] > 215);
+    assert_eq!(tip[at(365, 175)], base[at(365, 175)]);
+    frame.seconds = 0.95;
+    let glint = target.draw(&renderer, &frame)?;
+    assert!(
+        glint
+            .iter()
+            .zip(&tip)
+            .filter(|(a, b)| a.abs_diff(**b) > 10)
+            .count()
+            > 100
+    );
+    // Move the pointer sixty DIPs away before rendering the press.
+    // At half life the ring radius should be 19.25 DIPs.
+    frame.exhibit[2] += 60.;
+    frame.gesture[2] = 0.5;
+    let ripple = target.draw(&renderer, &frame)?;
+    assert_ne!(
+        ripple[at(410, 184)..at(411, 184)],
+        base[at(410, 184)..at(411, 184)]
+    );
+    assert_eq!(ripple[hotspot..hotspot + 4], base[hotspot..hotspot + 4]);
+    frame.gesture = [0.; 4];
+    assert_eq!(target.draw(&renderer, &frame)?, base);
+    frame.exhibit[0] = 2.;
+    let cool = target.draw(&renderer, &frame)?;
+    assert_ne!(cool[hotspot..hotspot + 4], base[hotspot..hotspot + 4]);
+
+    let Some(dir) = std::env::var_os("CYBERHAND_HARNESS_PREVIEW") else {
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let write = |name: &str, pixels: &[u8]| -> Result<()> {
+        let mut encoder = png::Encoder::new(std::fs::File::create_new(dir.join(name))?, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(pixels)?;
+        Ok(())
+    };
+    write("show-cool.png", cool)?;
+    frame.exhibit = [1., 5., 186., 92.];
+    frame.gesture = [186., 92., 0.73, 1.];
+    write("show.png", target.draw(&renderer, &frame)?)?;
+
+    // Export just the area of moving light. The animation is produced by
+    // the same shader and premultiplied blend as the interactive window.
+    let mut encoder = png::Encoder::new(
+        std::fs::File::create_new(dir.join("pointer.png"))?,
+        384,
+        240,
+    );
+    encoder.set_animated(60, 0)?;
+    encoder.set_frame_delay(1, 30)?;
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    for i in 0..60 {
+        let t = i as f32 / 30.;
+        let arc = (t * std::f32::consts::PI).cos();
+        frame.seconds = t;
+        frame.exhibit[2..].copy_from_slice(&[222. - 36. * arc, 90. + 11. * arc]);
+        frame.gesture = [
+            258.,
+            79.,
+            if i < 30 {
+                0.
+            } else {
+                (1. - (t - 1.) / 0.55).max(0.)
+            },
+            1.,
+        ];
+        let pixels = target.draw(&renderer, &frame)?;
+        let region: Vec<u8> = (60..300)
+            .flat_map(|y| pixels[at(252, y)..at(636, y)].iter().copied())
+            .collect();
+        writer.write_image_data(&region)?;
+    }
+    writer.finish()?;
     Ok(())
 }

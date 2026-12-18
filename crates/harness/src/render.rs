@@ -303,6 +303,10 @@ pub struct Frame {
     pub live: bool,
     pub backdrop_fraction: f32,
     pub info: [f32; 2],
+    // The preview uses logical pixels relative to its own window. A
+    // separate press origin keeps an expanding ring fixed during motion.
+    pub exhibit: [f32; 4], // selected option, hovered target, tip x/y
+    pub gesture: [f32; 4], // press x/y, remaining life, pointer visible
 }
 
 pub struct Renderer {
@@ -316,8 +320,8 @@ pub struct Renderer {
     photos: Texture,
 }
 
-// Eight aligned rows precede the per-attachment array in the shader.
-const FRAME_FLOATS: usize = 32;
+// Ten aligned rows precede the per-attachment array in the shader.
+const FRAME_FLOATS: usize = 40;
 
 impl Renderer {
     async fn new(
@@ -688,6 +692,14 @@ impl Renderer {
             SPEECH_OFFSET,
             f.wave[0],
             f.wave[1],
+            f.exhibit[0],
+            f.exhibit[1],
+            f.exhibit[2],
+            f.exhibit[3],
+            f.gesture[0],
+            f.gesture[1],
+            f.gesture[2],
+            f.gesture[3],
         ];
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));

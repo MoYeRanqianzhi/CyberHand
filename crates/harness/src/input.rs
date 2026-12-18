@@ -907,6 +907,67 @@ impl Line {
         )
     }
 
+    // Keep the artwork, metadata, question and choices on a shared
+    // logical grid. The same glyph mask works over live and sampled glass.
+    pub fn show_text(&mut self, scale: f32) -> crate::tooltip::Contents {
+        use crate::show::{BUTTON_Y, CENTERS, HEIGHT, WIDTH};
+        let (title, labels) = if self.chinese {
+            ("你更喜欢哪种色调？", ["暖霞", "蓝调", "其他…"])
+        } else {
+            (
+                "Which palette do you prefer?",
+                ["Sunset", "Blue hour", "Other…"],
+            )
+        };
+        let mut lines = Vec::new();
+        let mut add = |text: &str, x: f32, y: f32, size: f32, width: f32, align: Align| {
+            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size * scale, 26. * scale));
+            buffer.set_wrap(&mut self.fonts, Wrap::None);
+            buffer.set_size(&mut self.fonts, Some(width * scale), None);
+            let mut attrs = Attrs::new().family(Family::SansSerif);
+            if size > 16. {
+                attrs = attrs.weight(cosmic_text::Weight::SEMIBOLD);
+            }
+            buffer.set_text(
+                &mut self.fonts,
+                text,
+                &attrs,
+                Shaping::Advanced,
+                Some(align),
+            );
+            buffer.shape_until_scroll(&mut self.fonts, true);
+            lines.push((buffer, x, y - 13.));
+        };
+        add(
+            "afterglow.webp   ·   1200 × 450",
+            28.,
+            194.,
+            12.,
+            300.,
+            Align::Left,
+        );
+        add(
+            if self.chinese { "预览" } else { "Preview" },
+            WIDTH - 128.,
+            194.,
+            12.,
+            100.,
+            Align::Right,
+        );
+        add(title, 27., 219., 17., WIDTH - 54., Align::Left);
+        for (i, (label, x)) in labels.into_iter().zip(CENTERS).enumerate() {
+            let dot = if i < 2 { 8. } else { 0. };
+            add(label, x - 51. + dot, BUTTON_Y, 14., 102., Align::Center);
+        }
+        self.popup_text(
+            (WIDTH * scale).round() as u32,
+            (HEIGHT * scale).round() as u32,
+            scale,
+            [BUTTON_Y, 0.],
+            lines,
+        )
+    }
+
     pub fn command_list(
         &mut self,
         scale: f32,
