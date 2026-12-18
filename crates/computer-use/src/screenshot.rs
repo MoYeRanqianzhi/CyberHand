@@ -82,18 +82,26 @@ fn temporary_path(root: &Path, session_id: &str) -> Result<PathBuf> {
 }
 
 fn private_directory(dir: &Path) -> Result<()> {
-    let builder = &mut fs::DirBuilder::new();
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    if let Err(e) = builder.create(dir)
-        && e.kind() != ErrorKind::AlreadyExists
-    {
-        return Err(e.into());
-    }
-    let meta = fs::symlink_metadata(dir)?;
+    // A burst normally finds all three directories in place. Inspect
+    // each current entry without following links, and only issue a create
+    // on a miss. After a race, validate whoever won before descending.
+    let meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let builder = &mut fs::DirBuilder::new();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(e) = builder.create(dir)
+                && e.kind() != ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+            fs::symlink_metadata(dir)?
+        }
+        result => result?,
+    };
     ensure!(meta.is_dir(), "expected a directory without symlinks");
     #[cfg(target_os = "linux")]
     {
@@ -143,6 +151,19 @@ mod tests {
         for invalid in ["", ".", "..", "../outside", "C:\\temp", "/tmp/other"] {
             assert!(temporary_path(root.path(), invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_file_is_not_a_screenshot_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Uuid::new_v4().to_string();
+        let path = temporary_path(root.path(), &id)?;
+        let other = Uuid::new_v4().to_string();
+        let blocked = path.parent().unwrap().with_file_name(&other);
+        fs::write(&blocked, b"occupied")?;
+        assert!(temporary_path(root.path(), &other).is_err());
+        assert_eq!(fs::read(blocked)?, b"occupied");
         Ok(())
     }
 
