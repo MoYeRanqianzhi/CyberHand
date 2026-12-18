@@ -224,7 +224,7 @@ impl Preview {
     fn microphone_notice(&mut self) {
         self.notice(
             "麦克风不可用，请检查设备和权限",
-            "Check microphone access and device",
+            "Check mic and permissions",
         );
     }
 
@@ -396,7 +396,7 @@ impl Preview {
     fn limit_notice(&mut self) {
         self.notice(
             "本段已满 10 分钟，请发送或重录",
-            "10-minute limit. Send or retake",
+            "10 min limit. Send or retake",
         );
     }
 
@@ -418,7 +418,7 @@ impl Preview {
         if self.input.native() && self.input.recording() != audio::State::Off {
             let snapshot = self.recorder.snapshot();
             if snapshot.failed || !snapshot.ready {
-                self.notice("尚未收到录音，请稍候或重录", "No audio yet. Wait or retake");
+                self.notice("尚未收到录音，请稍候或重录", "No audio yet. Wait or retry");
                 return;
             }
         }
