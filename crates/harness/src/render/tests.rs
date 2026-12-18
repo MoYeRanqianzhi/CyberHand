@@ -2,7 +2,7 @@
 //! user's desktop. Only this test binary can export frames to PNG.
 use super::*;
 use crate::{
-    input::{Input, Voice},
+    input::{Input, Segment, Voice},
     placement::{HEIGHT, VOICE_WIDTH, WIDTH},
 };
 
@@ -85,6 +85,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             ("attached", Action::Send, 0.7),
             ("long", Action::Send, 0.7),
             ("native", Action::Send, 1.2),
+            ("paused", Action::Send, 1.2),
             ("waiting", Action::Stop, 1.2),
             ("dictation", Action::Transcribe, 1.2),
             ("unavailable", Action::Disabled, 1.2),
@@ -103,6 +104,9 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                     input.set_voice(Voice::Native);
                     assert!(input.toggle_voice());
                     input.attach("photo.jpg".into());
+                }
+                Action::Send if state == "paused" => {
+                    assert!(input.segment(Segment::Pause));
                 }
                 Action::Send if state == "attached" => {
                     input = Input::default();
@@ -166,7 +170,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 assert!((w - 240..w - 180).any(|x| alpha(x, 120) > 190));
                 let [left, right] = frame.wave.map(|x| ((92. + x) * 2.).round() as u32);
                 let mid = 120 - (frame.rise * 2.) as u32;
-                if input.ready_to_speak() {
+                if input.voice_ui() == VoiceUi::Ready {
                     assert_eq!(frame.voice, VoiceUi::Ready);
                     assert_eq!(frame.voice_seconds, None);
                     // Outside the invitation both flanks should have
@@ -175,6 +179,18 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                     for dots in [left..end, w - end..right] {
                         assert!(dots.clone().all(|x| alpha(x, mid - 9) < 20));
                         assert!(dots.clone().any(|x| alpha(x, mid) > 100), "{dots:?}");
+                    }
+                } else if state == "paused" {
+                    assert_eq!(frame.voice, VoiceUi::Paused);
+                    assert!(frame.voice_seconds.is_some());
+                    // Both controls have visible type on their own side
+                    // of the gap, with the meter completely replaced.
+                    for span in [left..w / 2 - 8, w / 2 + 8..right] {
+                        let strokes = (mid - 13..mid + 13)
+                            .flat_map(|y| span.clone().map(move |x| (x, y)))
+                            .filter(|&(x, y)| alpha(x, y) > 200)
+                            .count();
+                        assert!(strokes > 60);
                     }
                 } else {
                     assert!((left..right).filter(|&x| alpha(x, mid) > 190).count() > 30);
@@ -186,14 +202,15 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                     // in the live contrast mask would paint over them.
                     assert!(layer[pixel(0, h)..].iter().all(|&a| a == 0));
                     let [x0, y0] = text_origin(h, frame.scale, line.height);
-                    // Sample the narrow highlight above the glyphs,
-                    // including the upward shift when a photo is present.
-                    let (center, top) = if input.ready_to_speak() {
-                        (w / 2, mid - 28)
+                    // No capsule, rim or fill above or below the glyphs.
+                    let center = if frame.voice == VoiceUi::Ready {
+                        w / 2
                     } else {
-                        ((x0 + frame.caret).round() as u32, mid - 24)
+                        (x0 + frame.caret).round() as u32
                     };
-                    assert!(alpha(center, top + 1) > 180 && alpha(center, top - 10) < 20);
+                    for dy in 19..31 {
+                        assert!(alpha(center, mid - dy) < 13 && alpha(center, mid + dy) < 13);
+                    }
                     let mut strokes = 0;
                     for (j, &a) in line.mask.iter().enumerate() {
                         if a < 240 {
@@ -246,7 +263,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             }
             // A spoken turn centers its photo on the bottom lip. Check
             // the card there and measure the glass beside it.
-            let column = if state == "native" {
+            let column = if matches!(state, "native" | "paused") {
                 assert!(inside(w / 2, 216) && !inside(w / 2, 237));
                 w / 2 + 80
             } else {
@@ -284,7 +301,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 let changed = baseline.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 3);
                 assert_eq!(changed, action == Action::Stop);
             }
-            if input.native() && i == "split" {
+            if matches!(state, "native" | "waiting") && i == "split" {
                 // Drop and limit messages temporarily replace the meter
                 // and must reach the live desktop's regular text brush.
                 input.hovering_files = state == "native";

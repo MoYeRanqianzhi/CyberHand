@@ -936,6 +936,7 @@ dependencies = [
  "pollster",
  "rustix 1.1.6",
  "serde",
+ "sys-locale",
  "tempfile",
  "unicode-segmentation",
  "wgpu",

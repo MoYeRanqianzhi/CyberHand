@@ -222,12 +222,8 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     return mix(under, lens, inside(d) * strength);
 }
 
-// The switch and spoken labels share a clear blue lens. Only the signed
-// distance changes between a circular button and a longer capsule.
-fn speechLens(base: vec4f, d: f32, y: f32) -> vec4f {
-    var layer = coat(base, vec3f(.21, .32, .8), .12 * inside(d));
-    layer = coat(layer, vec3f(.63, .89, 1.), .36 * bell((d + 1.4) / 1.5));
-    return coat(layer, vec3f(1.), (.56 - .018 * y) * bell((d + .5) / .65));
+fn nativeVoice() -> bool {
+    return u.voice == 2. || u.voice == 4. || u.voice == 5.;
 }
 
 // A compact switch sits to the left of the primary action. Its glyph
@@ -235,7 +231,7 @@ fn speechLens(base: vec4f, d: f32, y: f32) -> vec4f {
 fn speech(p: vec2f, base: vec4f) -> vec4f {
     let d = length(p) - 14.;
     var mark = 20.;
-    if u.voice == 2. || u.voice == 4. {
+    if nativeVoice() {
         let edge = abs(box(p, vec2f(7.7, 5.5), 1.9)) - .65;
         let dotX = p.x - 3.3 * clamp(round(p.x / 3.3), -1., 1.);
         let keys = length(vec2f(dotX, p.y + 1.7)) - .83;
@@ -249,7 +245,9 @@ fn speech(p: vec2f, base: vec4f) -> vec4f {
         let h = 1.5 + 4.6 * bell(i + .65) + 2.9 * bell(1.5 * (i - 1.));
         mark = length(vec2f(p.x - i * 3., max(0., abs(p.y) - h))) - .91;
     }
-    var layer = speechLens(base, d, p.y);
+    var layer = coat(base, vec3f(.21, .32, .8), .12 * inside(d));
+    layer = coat(layer, vec3f(.63, .89, 1.), .36 * bell((d + 1.4) / 1.5));
+    layer = coat(layer, vec3f(1.), (.56 - .018 * p.y) * bell((d + .5) / .65));
     layer = coat(layer, vec3f(.05, .11, .38), .7 * bell((mark - .24) / 1.26));
     return coat(layer, vec3f(.95, 1., 1.), inside(mark));
 }
@@ -271,16 +269,13 @@ fn inkEdge(label: vec2f, size: vec2f) -> vec2f {
 // A cool edge behind the pearly strokes keeps small type visible even
 // when the live desktop underneath the lens is white. Sample the same
 // rasterized mask as the editor, only within the bounds of the label.
-fn speechLabel(base: vec4f, p: vec2f, halfSize: vec2f, label: vec2f, size: vec2f) -> vec4f {
-    let d = box(p, halfSize, halfSize.y);
-    let shade = .16 * bell((d - .65) / 2.1);
-    var layer = speechLens(coat(base, vec3f(.06, .12, .39), shade), d, p.y);
-    if d > -2. || any(label < vec2f(0.)) || any(label >= size) { return layer; }
+fn speechLabel(base: vec4f, y: f32, label: vec2f, size: vec2f) -> vec4f {
+    if any(label < vec2f(0.)) || any(label >= size) { return base; }
     let edge = inkEdge(label, size);
     let coverage = textureLoad(ink, vec2i(label), 0).r;
     let outline = min(.76, .35 * max(edge.x, coverage) + .83 * edge.y);
-    layer = coat(layer, vec3f(.05, .11, .38), outline);
-    let pearl = mix(vec3f(.72, .93, 1.), vec3f(1.), smoothstep(-7., 3., -p.y));
+    let layer = coat(base, vec3f(.05, .11, .38), outline);
+    let pearl = mix(vec3f(.72, .93, 1.), vec3f(1.), smoothstep(-7., 3., -y));
     return coat(layer, pearl, coverage);
 }
 
@@ -297,8 +292,7 @@ fn waveform(p: vec2f, base: vec4f, t: f32) -> vec4f {
     // No animated levels or ticking clock while waiting.
     if u.voice == 4. {
         let side = abs(i * 5.);
-        let fade = smoothstep(18., 23., side - u.caret / u.scale)
-                 * (1. - smoothstep(radius - 10., radius, side));
+        let fade = edge * smoothstep(7., 15., side - u.caret / u.scale);
         let d = length(vec2f(offset, p.y)) - 1.13;
         let ink = coat(base, vec3f(.14, .22, .6), .32 * fade * bell(d / 1.25));
         return coat(ink, vec3f(.86, .97, 1.), .76 * fade * inside(d));
@@ -483,8 +477,8 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let origin = u.textOrigin;
     let maskSize = vec2f(textureDimensions(ink));
     // File hover and overflow replace the entire meter with a normal
-    // message. Only the prompt and clock belong to the glass layer.
-    let spoken = (u.voice == 2. || u.voice == 4.) && u.wave.y > u.wave.x;
+    // message. Spoken controls paint the glyphs on the glass itself.
+    let spoken = nativeVoice() && u.wave.y > u.wave.x;
     if frag.y >= u.pixels.y {
         // The compositor uses this strip as a mask over its live contrast
         // brush. Keep it in the same swap chain as the animated glass.
@@ -561,17 +555,6 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let emblemPoint = p + offset;
     let control = p - offset;
     let label = frag.xy - origin;
-    if spoken {
-        // Keep the clock's rim stationary across ticks. The centered
-        // invitation follows the shaped width of the localized text.
-        let ready = u.voice == 4.;
-        let halfLabel = u.caret / u.scale;
-        let half = select(vec2f(halfLabel + 5., 12.), vec2f(halfLabel + 11., 14.), ready);
-        let q = vec2f(select(label.x / u.scale - halfLabel, p.x, ready), p.y + u.rise);
-        if all(abs(q) < half + 5.) {
-            return mix(outer, speechLabel(body, q, half, label, maskSize), cover);
-        }
-    }
     if abs(emblemPoint.x) < 27. {
         let logo = emblem(emblemPoint, t);
         body = body * (1. - logo.a) + logo;
@@ -579,6 +562,19 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         body = button(control, body, t);
     } else if u.voice > 0. && abs(control.x + u.speechOffset) < 16. {
         body = speech(control + vec2f(u.speechOffset, 0.), body);
+    } else if spoken && (u.voice == 5. || (u.voice == 4. && abs(p.x) < u.caret / u.scale + 5.)
+                           || (u.voice == 2. && label.x < u.wave.x * u.scale)) {
+        let y = p.y + u.rise;
+        // The two paused actions share the meter's horizontal bounds.
+        // A short luminous separator occupies their inactive gap.
+        if u.voice == 5. {
+            let d = length(vec2f(p.x, max(abs(y) - 6., 0.))) - .55;
+            body = coat(body, vec3f(.06,.16,.48), .40 * bell(d / 1.25));
+            body = coat(body, vec3f(.86,.97,1.), .86 * inside(d));
+        }
+        if abs(y) < 12. {
+            body = speechLabel(body, y, label, maskSize);
+        }
     } else if label.x >= u.wave.x * u.scale && label.x < u.wave.y * u.scale {
         let waveX = label.x / u.scale - (u.wave.x + u.wave.y) * .5;
         body = waveform(vec2f(waveX, p.y + u.rise), body, t);
