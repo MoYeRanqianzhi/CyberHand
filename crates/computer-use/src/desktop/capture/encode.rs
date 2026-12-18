@@ -4,7 +4,7 @@
 //! stay the same as in a single pass, including the bottom partial row.
 use crate::desktop::{JpegEncoder, Point, bgra};
 use anyhow::{Context, Result, ensure};
-use std::{borrow::Cow, thread};
+use std::{borrow::Cow, ops::Range, thread};
 
 const MCU: usize = 16;
 // One group runs on the capture thread. More bands per group can narrow
@@ -18,8 +18,97 @@ pub(super) struct Encoder {
     size: Point,
     rows: usize,
     group: usize,
-    references: usize,
+    group_bytes: usize,
     bands: Vec<Band>,
+}
+
+// Adjacent scanlines often repeat in toolbars and document margins.
+// Store only the first line of each run, plus the half-open range of
+// duplicate rows. JPEG dimensions already fit u16. An empty table is
+// the ordinary contiguous reference, including on detailed desktops.
+struct Reference {
+    data: Box<[u8]>,
+    repeats: Box<[Range<u16>]>,
+}
+
+impl Reference {
+    fn new(pixels: &[u8], pitch: usize, limit: usize) -> Option<Self> {
+        if pitch > limit {
+            return None;
+        }
+        // Keep thumbnails and narrow columns on the single memcmp path.
+        // For larger strips, stop scanning once the distinct lines alone
+        // exceed the remaining budget. No pixel allocation precedes this
+        // decision, including when only part of a 4K frame fits.
+        if pixels.len() >= 256 << 10 && pitch >= 256 {
+            let mut repeats: Vec<Range<u16>> = Vec::new();
+            let mut size = pitch;
+            let rows = pixels.chunks_exact(pitch);
+            for (i, (a, b)) in rows.clone().zip(rows.skip(1)).enumerate() {
+                if a != b {
+                    size += pitch;
+                    if size > limit {
+                        return None;
+                    }
+                    continue;
+                }
+                let row = (i + 1) as u16;
+                if let Some(run) = repeats.last_mut()
+                    && run.end == row
+                {
+                    run.end += 1;
+                } else {
+                    repeats.push(row..row + 1);
+                }
+            }
+            // Short isolated matches aren't worth fragmenting every
+            // future comparison. Charge the run table to the same limit.
+            let bytes = size + std::mem::size_of_val(repeats.as_slice());
+            if bytes <= limit && bytes <= pixels.len() / 4 * 3 {
+                let mut data = Vec::with_capacity(size);
+                let mut start = 0;
+                for run in &repeats {
+                    data.extend_from_slice(&pixels[start..usize::from(run.start) * pitch]);
+                    start = usize::from(run.end) * pitch;
+                }
+                data.extend_from_slice(&pixels[start..]);
+                return Some(Self {
+                    data: data.into(),
+                    repeats: repeats.into(),
+                });
+            }
+        }
+        (pixels.len() <= limit).then(|| Self {
+            data: pixels.into(),
+            repeats: Box::default(),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len() + std::mem::size_of_val(&*self.repeats)
+    }
+
+    fn matches(&self, pixels: &[u8], pitch: usize) -> bool {
+        // Each literal interval includes the first row of the next run.
+        // Compare the following rows with their immediate predecessors
+        // in the fresh frame. This checks every byte without expanding
+        // the reference or trusting a hash of the captured pixels.
+        let mut start = 0;
+        let mut saved = &self.data[..];
+        for run in &self.repeats {
+            let first = usize::from(run.start) * pitch;
+            let end = usize::from(run.end) * pitch;
+            let (literal, tail) = saved.split_at(first - start);
+            if literal != &pixels[start..first]
+                || pixels[first..end] != pixels[first - pitch..end - pitch]
+            {
+                return false;
+            }
+            saved = tail;
+            start = end;
+        }
+        saved == &pixels[start..]
+    }
 }
 
 // The output buffer always belongs to the last successful encode. Record
@@ -29,7 +118,7 @@ pub(super) struct Encoder {
 // worker, drop a changed band immediately, and never copy on a cold read.
 struct Band {
     encoder: JpegEncoder,
-    reference: Option<Box<[u8]>>,
+    reference: Option<Reference>,
     repeats: u8,
 }
 
@@ -42,19 +131,35 @@ impl Band {
         })
     }
 
+    fn retained(&self) -> usize {
+        self.reference.as_ref().map_or(0, Reference::bytes)
+    }
+
+    fn matches(&self, pixels: &[u8], pitch: usize) -> bool {
+        self.reference
+            .as_ref()
+            .is_some_and(|saved| saved.matches(pixels, pitch))
+    }
+
     fn compress(&mut self, image: turbojpeg::Image<&[u8]>, free: &mut usize) -> Result<()> {
         let pixels = image.pixels;
+        let pitch = image.pitch;
         let before = self.encoder.output.len();
-        let changed = self.reference.take().is_some();
+        let released = self.retained();
+        self.reference = None;
         // A changing strip gives up its place to another quiet strip in
         // the same group. No other thread can claim this group's space.
-        *free += usize::from(changed);
+        *free += released;
         self.encoder.compress(image)?;
-        if *free > 0 && !changed && before == self.encoder.output.len() {
-            self.repeats += 1;
-            if self.repeats == 2 {
-                self.reference = Some(pixels.into());
-                *free -= 1;
+        if released == 0 && before == self.encoder.output.len() {
+            self.repeats = self.repeats.saturating_add(1);
+            // Try a compact reference once on a quiet strip. If it
+            // didn't fit, retry only when space for the full strip is
+            // available or the encoded length changes and settles again.
+            let limit = (*free).min(MAX_REFERENCE);
+            if self.repeats == 2 || self.repeats > 2 && pixels.len() <= limit {
+                self.reference = Reference::new(pixels, pitch, limit);
+                *free -= self.retained();
             }
         } else {
             self.repeats = 0;
@@ -108,20 +213,19 @@ impl Encoder {
         };
         let count = h.div_ceil(rows);
         let group = count.div_ceil(threads);
-        // Charge the final partial strip as a whole one. Smaller frames
-        // can keep every strip, subject to the single-reference limit.
-        let bytes = w * rows.min(h) * 4;
-        let references = if fits && bytes <= MAX_REFERENCE {
-            group
+        // Each group can keep at most its own input. Larger frames
+        // share the total budget equally, without cross-thread locking.
+        let group_bytes = if fits {
+            w * (rows * group).min(h) * 4
         } else {
-            MAX_REFERENCE / bytes
+            MAX_REFERENCE
         };
         let bands = (0..count).map(|_| Band::new()).collect::<Result<_>>()?;
         Ok(Self {
             size,
             rows,
             group,
-            references,
+            group_bytes,
             bands,
         })
     }
@@ -131,8 +235,8 @@ impl Encoder {
         let (width, height, pitch) = (image.width, image.height, image.pitch);
         if self.bands.len() == 1 {
             let band = &mut self.bands[0];
-            if band.reference.as_deref() != Some(pixels) {
-                let mut free = self.references - usize::from(band.reference.is_some());
+            if !band.matches(pixels, pitch) {
+                let mut free = self.group_bytes - band.retained();
                 band.compress(image, &mut free)?;
             }
             return Ok(Cow::Borrowed(&band.encoder.output));
@@ -149,8 +253,9 @@ impl Encoder {
                 .chunks_mut(self.group)
                 .zip(pixels.chunks(self.group * stride))
                 .map(|(bands, data)| {
-                    let used = bands.iter().filter(|b| b.reference.is_some()).count();
-                    (used == bands.len(), self.references - used, bands, data)
+                    let used: usize = bands.iter().map(Band::retained).sum();
+                    let quiet = bands.iter().all(|b| b.reference.is_some());
+                    (quiet, self.group_bytes - used, bands, data)
                 })
                 .collect();
             parts.sort_unstable_by_key(|(quiet, ..)| *quiet);
@@ -163,7 +268,7 @@ impl Encoder {
                 let mut pending = bands
                     .iter_mut()
                     .zip(data.chunks(stride))
-                    .filter(|(band, chunk)| band.reference.as_deref() != Some(*chunk))
+                    .filter(|(band, chunk)| !band.matches(chunk, pitch))
                     .peekable();
                 if quiet && pending.peek().is_none() {
                     continue;
@@ -273,18 +378,22 @@ mod tests {
         use std::{hint::black_box, time::Instant};
 
         for size @ [w, h] in [[1280, 800], [2560, 1600], [3840, 2160], [4096, 2160]] {
-            let mut pixels = vec![245; (w * h * 4) as usize];
-            for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (x, y) = (i % w as usize, i / w as usize);
-                if x < w as usize / 2 && x % 11 < 4 && y % 19 < 10 {
-                    p[..3].fill(32);
-                } else if x >= w as usize * 3 / 4 {
-                    p[0] = (i.wrapping_mul(2_654_435_761) >> 24) as u8;
-                    p[1] = (x / 16) as u8;
-                }
-            }
             let mut single = JpegEncoder::new()?;
-            for change in ["all", "top", "bottom", "none"] {
+            for change in ["all", "top", "bottom", "none", "document", "edit"] {
+                // The right quarter has fine detail in the mixed frame.
+                // A document has margins and identical rows instead, so
+                // a partial edit can leave compact strips on either side.
+                let document = matches!(change, "document" | "edit");
+                let mut pixels = vec![245; (w * h * 4) as usize];
+                for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = (i % w as usize, i / w as usize);
+                    if x < w as usize / 2 && x % 11 < 4 && y % 19 < 10 {
+                        p[..3].fill(32);
+                    } else if !document && x >= w as usize * 3 / 4 {
+                        p[0] = (i.wrapping_mul(2_654_435_761) >> 24) as u8;
+                        p[1] = (x / 16) as u8;
+                    }
+                }
                 let mut bands = Encoder::new(size)?;
                 let mut alternate = pixels.clone();
                 // Fill complete rows to exercise the right edge and the
@@ -293,12 +402,13 @@ mod tests {
                 let last = alternate.len() - strip;
                 match change {
                     "all" => {
-                        for pixel in alternate.chunks_exact_mut(4) {
+                        for pixel in alternate.as_chunks_mut::<4>().0 {
                             pixel[0] = 255 - pixel[0];
                         }
                     }
                     "top" => alternate[..strip].fill(50),
                     "bottom" => alternate[last..].fill(50),
+                    "edit" => alternate[strip..2 * strip].fill(50),
                     _ => {}
                 }
                 let mut times = [Vec::new(), Vec::new()];
@@ -323,8 +433,14 @@ mod tests {
                 for (path, mut samples) in ["single", "bands"].into_iter().zip(times) {
                     samples.sort_unstable();
                     let ms = |i: usize| samples[i].as_secs_f64() * 1000.;
+                    let retained = if path == "bands" {
+                        bands.bands.iter().map(Band::retained).sum::<usize>()
+                    } else {
+                        0
+                    };
+                    assert!(retained <= CACHE_BYTES);
                     println!(
-                        "{w}x{h} change={change} {path} n=40 p50_ms={:.3} p95_ms={:.3}",
+                        "{w}x{h} change={change} {path} n=40 p50_ms={:.3} p95_ms={:.3} retained_bytes={retained}",
                         ms(19),
                         ms(37)
                     );
@@ -387,7 +503,7 @@ mod tests {
             assert!(encoder.bands[0].reference.is_none());
         }
         assert_eq!(encoder.compress(&a)?.as_ref(), dark);
-        assert_eq!(encoder.bands[0].reference.as_deref(), Some(a.as_slice()));
+        assert!(encoder.bands[0].matches(&a, 32 * 4));
         assert_eq!(encoder.compress(&a)?.as_ref(), dark);
         assert_eq!(encoder.compress(&b)?.as_ref(), light);
         assert!(encoder.bands[0].reference.is_none());
@@ -424,17 +540,109 @@ mod tests {
     }
 
     #[test]
+    fn compact_references_compare_every_row_and_charge_the_run_table() {
+        let pitch = 1025 * 4;
+        let mut pixels = vec![0; 65 * pitch];
+        for (i, row) in pixels.chunks_exact_mut(pitch).enumerate() {
+            // Three repeated intervals with distinct rows in between.
+            row[0] = match i {
+                0..=15 => 0,
+                24..=39 => 24,
+                48.. => 48,
+                _ => i as u8,
+            };
+        }
+        let bytes = 19 * pitch + 3 * size_of::<Range<u16>>();
+        assert!(Reference::new(&pixels, pitch, bytes - 1).is_none());
+        let saved = Reference::new(&pixels, pitch, bytes).unwrap();
+        assert_eq!(saved.bytes(), bytes);
+        assert_eq!(&*saved.repeats, &[1..16, 25..40, 49..65]);
+        for i in 0..65 {
+            for offset in [i * pitch, (i + 1) * pitch - 1] {
+                pixels[offset] ^= 1;
+                assert!(!saved.matches(&pixels, pitch));
+                pixels[offset] ^= 1;
+            }
+        }
+        assert!(saved.matches(&pixels, pitch));
+
+        // The exclusive end of a run must also fit the tallest frame.
+        let tall = vec![0; usize::from(u16::MAX) * 256];
+        let saved = Reference::new(&tall, 256, MAX_REFERENCE).unwrap();
+        assert_eq!(saved.repeats[0], 1..u16::MAX);
+        assert!(saved.matches(&tall, 256));
+        assert!(Reference::new(&tall[..tall.len() / 2], 128, MAX_REFERENCE).is_none());
+    }
+
+    #[test]
+    fn compact_and_plain_strips_decode_like_one_pass() -> Result<()> {
+        let size = [1025, 515];
+        let pitch = 1025 * 4;
+        for threads in [1, MAX_THREADS] {
+            let mut encoder = Encoder::with_bands(size, threads)?;
+            let mut pixels = vec![214; pitch * 515];
+            for (i, row) in pixels
+                .chunks_exact_mut(pitch)
+                .enumerate()
+                .take(160)
+                .skip(80)
+            {
+                row[..pitch / 2].fill(i as u8);
+            }
+            for _ in 0..3 {
+                encoder.compress(&pixels)?;
+            }
+            assert!((1..pitch * encoder.rows).contains(&encoder.bands[0].retained()));
+            if threads > 1 {
+                assert_eq!(encoder.bands[1].retained(), pitch * encoder.rows);
+            }
+            for y in [0, 79, 80, 160, 514] {
+                let offset = (y + 1) * pitch - 4;
+                pixels[offset..offset + 3].fill(0);
+                let actual = encoder.compress(&pixels)?;
+                let expected = jpeg(&pixels, size)?;
+                let rgb = |data: &[u8]| turbojpeg::decompress(data, turbojpeg::PixelFormat::RGB);
+                assert_eq!(rgb(&actual)?.pixels, rgb(&expected)?.pixels);
+                // Rebuild a reference before changing another row of
+                // the same band, even if every JPEG has the same length.
+                assert!(encoder.bands[y / encoder.rows].reference.is_none());
+                for _ in 0..2 {
+                    encoder.compress(&pixels)?;
+                }
+                assert!(encoder.bands[y / encoder.rows].reference.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_bands_never_keep_an_unbounded_second_frame() -> Result<()> {
         for height in [1024, 1025] {
             let mut encoder = Encoder::with_bands([1024, height], 1)?;
-            let pixels = vec![31; 4096 * height as usize];
+            let mut pixels = vec![31; 4096 * height as usize];
+            for (i, row) in pixels.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+                row[0] = i as u8;
+            }
             for _ in 0..4 {
                 encoder.compress(&pixels)?;
             }
             assert_eq!(
-                encoder.bands[0].reference.is_some(),
-                pixels.len() <= MAX_REFERENCE
+                encoder.bands[0].retained(),
+                if pixels.len() <= MAX_REFERENCE {
+                    pixels.len()
+                } else {
+                    0
+                }
             );
+            // Even an oversized band fits when its rows are identical.
+            pixels.fill(31);
+            for _ in 0..4 {
+                encoder.compress(&pixels)?;
+            }
+            assert_eq!(encoder.bands[0].retained(), 4096 + size_of::<Range<u16>>());
+            *pixels.last_mut().unwrap() ^= 1;
+            encoder.compress(&pixels)?;
+            assert_eq!(encoder.bands[0].retained(), 0);
         }
         Ok(())
     }
@@ -454,15 +662,21 @@ mod tests {
             for threads in 1..=MAX_THREADS {
                 let encoder = Encoder::with_bands(size, threads)?;
                 assert!(encoder.bands.len().div_ceil(encoder.group) <= threads);
-                let bytes: usize = encoder
-                    .bands
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % encoder.group < encoder.references)
-                    .map(|(i, _)| {
-                        (h as usize - i * encoder.rows).min(encoder.rows) * w as usize * 4
-                    })
-                    .sum();
+                // Count the bytes that would fit with no duplicate rows.
+                // The final, partial strip consumes only its actual size.
+                let mut bytes = 0;
+                let mut free = 0;
+                for i in 0..encoder.bands.len() {
+                    if i % encoder.group == 0 {
+                        free = encoder.group_bytes;
+                    }
+                    let rows = (h as usize - i * encoder.rows).min(encoder.rows);
+                    let size = rows * w as usize * 4;
+                    if size <= free.min(MAX_REFERENCE) {
+                        free -= size;
+                        bytes += size;
+                    }
+                }
                 assert!(bytes <= CACHE_BYTES);
                 if threads == MAX_THREADS && w <= 5120 {
                     // A split too coarse to fit a single strip would
@@ -481,7 +695,7 @@ mod tests {
         let size = [67, 193];
         let mut encoder = Encoder::with_bands(size, 2)?;
         assert_eq!(encoder.group, 2);
-        encoder.references = 1;
+        encoder.group_bytes = encoder.rows * 67 * 4;
         let mut pixels = vec![0; 67 * 193 * 4];
         for _ in 0..3 {
             encoder.compress(&pixels)?;
@@ -495,11 +709,26 @@ mod tests {
                 let rgb = |data: &[u8]| turbojpeg::decompress(data, turbojpeg::PixelFormat::RGB);
                 assert_eq!(rgb(&encoded)?.pixels, rgb(&expected)?.pixels);
                 for group in encoder.bands.chunks(encoder.group) {
-                    assert!(group.iter().filter(|b| b.reference.is_some()).count() <= 1);
+                    assert!(group.iter().map(Band::retained).sum::<usize>() <= encoder.group_bytes);
                 }
             }
             assert!(encoder.bands[1 - moving].reference.is_some());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_quiet_band_can_wait_for_space_without_overflowing() -> Result<()> {
+        let mut encoder = Encoder::new([32, 32])?;
+        encoder.group_bytes = 0;
+        let pixels = [128; 32 * 32 * 4];
+        for _ in 0..300 {
+            encoder.compress(&pixels)?;
+        }
+        assert_eq!(encoder.bands[0].retained(), 0);
+        encoder.group_bytes = pixels.len();
+        encoder.compress(&pixels)?;
+        assert!(encoder.bands[0].matches(&pixels, 32 * 4));
         Ok(())
     }
 
@@ -509,6 +738,9 @@ mod tests {
         let mut encoder = Encoder::new(size)?;
         let pixels = vec![50; 320 * 200 * 4];
         assert_eq!(encoder.compress(&pixels)?.as_ref(), jpeg(&pixels, size)?);
+        encoder.compress(&pixels)?;
+        encoder.compress(&pixels)?;
+        assert_eq!(encoder.bands[0].retained(), pixels.len());
         assert!(encoder.compress(&pixels[1..]).is_err());
         let wide = Encoder::with_bands([32768, 4096], MAX_THREADS)?;
         assert_eq!(wide.bands.len(), 1);
