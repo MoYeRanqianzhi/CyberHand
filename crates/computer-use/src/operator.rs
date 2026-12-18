@@ -84,7 +84,10 @@ impl Operator {
 
     /// A passive listener owns no input device. It can span a change of
     /// task, display or backend without losing a partially matched sequence.
-    pub(crate) async fn listen(stop: &crate::config::Stop, token: StopToken) -> Result<()> {
+    /// Use a fresh [StopToken] per listener. A matched sequence sets the
+    /// token and returns [crate::desktop::Takeover] as an error. Dropping
+    /// the future removes the listener without acquiring a desktop lease.
+    pub async fn listen(stop: &crate::config::Stop, token: StopToken) -> Result<()> {
         #[cfg(windows)]
         {
             crate::desktop::windows::Keyboard::default()

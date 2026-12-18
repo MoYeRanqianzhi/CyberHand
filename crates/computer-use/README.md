@@ -67,6 +67,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 自建多步循环时，用 `let result = task.operator.run_until_stopped(&stop, work).await;` 监听整个循环。移除监听器后还会检查一次停止信号，覆盖动作和停止同时完成的情况。用户停止时，返回的错误可用 `error.is::<desktop::Takeover>()` 识别。监听器初始化失败和普通操作错误应按错误处理。
 
+同一批操作需要连续控制时，先用 `Computer::begin` 取得任务，再调用 `task.perform_batch(actions, &stop, &mut info).await`。坐标操作要用 `Options.display` 选屏，或给 `begin` 传入目标以选中主屏。一次最多 32 个同类输入动作，可在末尾追加截图或控件树观察。指针位置与显示器列表需要单独查询。批次会先检查动作格式、坐标和按键，再在同一把输入锁下依次操作。此方法会结束任务并释放控制权，返回可选的 JPEG 字节。即使报错也要检查 `info["executed"]`，它包括已完成的观察。停止时检查 `info["reason"]`，不要重放整批操作。
+
+一个宿主需要跨任务或在两次桌面调用之间监听时，可以将 `operator::Operator::listen(&stop, token.clone())` 和宿主工作一起轮询。每个监听器使用独立的 `desktop::StopToken::default()`。它无需占用桌面或维持光标。命中快捷键时令牌失效并返回 `desktop::Takeover`，宿主应取消相关任务。释放监听器后再检查一次 `token.check()`，以免漏掉与工作同时结束的停止事件。
+
 若 `work` 的输出是 `anyhow::Result<()>`，调用 `task.finish(result, &mut info).await?`。若输出带有返回值，先保存需要的值，再传入 `result.map(|_| ())`。`finish` 将用户停止写入 `info` 并返回 `Ok(())`，因此还要检查 `info["reason"]`。若停止后需要保留会话写收尾说明，可在识别出 `desktop::Takeover` 后改用 `let session = task.interrupt(&mut info);` 释放桌面并保留会话。
 
 阻塞工作线程可以持有 `task.operator.stop_token()`，在执行写入等操作前调用 `check()`。已经进入系统或应用的调用可能无法撤回。

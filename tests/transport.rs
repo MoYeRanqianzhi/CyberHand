@@ -1227,6 +1227,115 @@ fn xvfb_stop() -> Result<()> {
     xvfb_escape(2)
 }
 
+/// An unanswered inference must be cancelled even when the last desktop
+/// tool has released its lease. A worker may also be operating the desktop
+/// while its parent is waiting on a completely different inference.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    for mode in ["delegate", "child", "between"] {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"agent":{"model":"lab/lead","shell":false},
+            "cursor":{"enabled":false},"exec":{"model":"lab/fast","vision":"on-demand"}}"#,
+        )?;
+        fs::write(
+            home.path().join("models.json"),
+            json!({"providers":{"lab":{
+            "base_url":format!("http://{}/v1",server.local_addr()?),
+            "models":[{"id":"lead","web_search":true},{"id":"fast","input":["text","image"]}]}}})
+            .to_string(),
+        )?;
+        let exe = env::var_os("CYBERHAND_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
+        let mut cmd = Command::new(exe);
+        cmd.env_remove("CYBERHAND_SESSION")
+            .env("CYBERHAND_HOME", home.path())
+            .env("PATH", "")
+            .current_dir(home.path())
+            .args(["agent", "stop test"])
+            .kill_on_drop(true);
+        let peer = async {
+            let (mut parent, lead) = request(&server).await?;
+            ensure!(lead["model"] == "lead");
+            let (tool, args) = match mode {
+                "child" => (
+                    "subagent",
+                    json!({"action":"start","model":"lab/fast","task":"test"}),
+                ),
+                "delegate" => ("computer_exec", json!({"task":"inspect"})),
+                _ => ("computer_use", json!({"actions":[{"type":"wait","ms":5}]})),
+            };
+            respond(
+                &mut parent,
+                model_turn("chat", "", Some(("start", tool, args)), 10),
+            )
+            .await?;
+            let mut pending = vec![];
+            if mode == "child" {
+                for _ in 0..2 {
+                    let (mut socket, value) = request(&server).await?;
+                    if value["model"] == "fast" {
+                        respond(
+                            &mut socket,
+                            model_turn(
+                                "chat",
+                                "",
+                                Some(("desk", "computer_exec", json!({"task":"inspect"}))),
+                                10,
+                            ),
+                        )
+                        .await?;
+                    } else {
+                        pending.push(socket);
+                    }
+                }
+                ensure!(pending.len() == 1);
+            }
+            let (socket, inference) = request(&server).await?;
+            ensure!(inference["model"] == if mode == "between" { "lead" } else { "fast" });
+            if mode == "between" {
+                ensure!(inference.to_string().contains("executed"));
+            }
+            pending.push(socket);
+            xvfb_stop()?;
+            let (mut closing, report) = request(&server).await?;
+            ensure!(
+                report["model"] == "lead"
+                    && report["tools"].is_null()
+                    && report["web_search_options"].is_null()
+            );
+            ensure!(report.to_string().contains("User stopped desktop control"));
+            respond(
+                &mut closing,
+                model_turn("chat", "Stopped safely.", None, 10),
+            )
+            .await?;
+            drop(pending);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (out, ()) = timeout(Duration::from_secs(8), async {
+            tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
+        })
+        .await
+        .with_context(|| format!("missing stop in {mode}"))??;
+        let receipt: Value = serde_json::from_slice(&out.stdout)?;
+        ensure!(
+            out.status.success()
+                && receipt["reason"] == "user_stop"
+                && receipt["completed"] == false
+                && receipt["message"] == "Stopped safely.",
+            "{mode}: {receipt}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn xvfb_key(symbol: u32) -> Result<(x11rb::rust_connection::RustConnection, u32, u8)> {
     use x11rb::{connection::Connection, protocol::xproto::ConnectionExt as _};

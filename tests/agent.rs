@@ -377,9 +377,13 @@ async fn compact_checkpoints_keep_goals_and_do_not_repeat_effects() -> Result<()
     }
     let last = p.request().await?;
     assert_eq!(last.body.to_string().matches("final-checkpoint").count(), 1);
+    last.calls(&[("compact", json!({"summary":"updated-final-checkpoint"}))])
+        .await?;
+    let last = p.request().await?;
+    assert!(last.body.to_string().contains("updated-final-checkpoint"));
     last.handoff("saved").await?;
     let result = end(proc, true).await?;
-    assert_eq!(result["compactions"], 3);
+    assert_eq!(result["compactions"], 4);
     let log = p.history(&result)?;
     assert!(!log.contains("file-body"));
     for action in ["--continue", "--session"] {

@@ -147,6 +147,7 @@ impl Host {
                 &mut info,
             )
             .await?;
+        env.desktop_started.notify_one();
         let result = if let Some(req) = delegation {
             // Keep the native capture and live transport state out of every
             // main-agent and child future when no delegation is in progress.
