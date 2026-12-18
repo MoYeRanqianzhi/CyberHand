@@ -92,7 +92,13 @@ impl Composition {
         backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
         // Retain a little of the real desktop detail under the system
         // blur. Keep the lettering on its own fully opaque visual.
-        backdrop.SetOpacity(0.93)?;
+        // The narrow bar exposes more of the original desktop than a
+        // menu, where several lines must remain readable over patterns.
+        backdrop.SetOpacity(if ink_height == window.inner_size().height {
+            0.88
+        } else {
+            0.74
+        })?;
         root.Children()?.InsertAtBottom(&backdrop)?;
 
         // Both brushes read the same presentation. Align the material to
@@ -139,6 +145,16 @@ impl Composition {
         self.overlay.SetSize(extent)?;
         // Inset the clip one logical pixel under the opaque glint. The
         // outside shadow must not blur a rectangular patch of desktop.
+        if ink_height == size.height {
+            let inset = 8. * scale;
+            let radius = 19. * scale;
+            self.shape
+                .SetSize(Vector2::new(extent.X - 2. * inset, extent.Y - 2. * inset))?;
+            self.shape.SetOffset(Vector2::new(inset, inset))?;
+            self.shape.SetCornerRadius(Vector2::new(radius, radius))?;
+            self.ink.SetSize(extent)?;
+            return Ok(());
+        }
         let x = (SHADOW + 1.) * scale;
         let h = (GLASS_HEIGHT - 2.) * scale;
         let radius = (CORNER - 1.) * scale;

@@ -27,7 +27,7 @@ use tray::{Event, Tray};
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, Ime, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window, WindowId, WindowLevel},
@@ -54,7 +54,6 @@ struct Preview {
     tooltip: tooltip::Tooltip,
     occluded: bool,
     panel: Panel,
-    pointed: Option<usize>,
     refresh: bool,
     request: Option<Command>,
 }
@@ -64,18 +63,7 @@ impl Preview {
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
         let pointer = cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0);
-        let monitor = events
-            .available_monitors()
-            .find(|m| {
-                let origin = m.position();
-                let size = m.size();
-                pointer.is_some_and(|[x, y]| {
-                    (0..size.width as i32).contains(&(x - origin.x))
-                        && (0..size.height as i32).contains(&(y - origin.y))
-                })
-            })
-            .or_else(|| events.primary_monitor())
-            .context("no desktop display")?;
+        let monitor = placement::monitor_at(events, pointer).context("no desktop display")?;
         let Placement {
             position,
             size,
@@ -143,7 +131,6 @@ impl Preview {
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
-            pointed: None,
             refresh: true,
             request: None,
         };
@@ -287,42 +274,14 @@ impl Preview {
         }
         match event {
             WindowEvent::RedrawRequested => self.panel.popup.as_mut().unwrap().redraw()?,
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointed = self.panel.hit(position.y as f32 / self.frame.scale);
-                if let Some(i) = self.pointed {
-                    self.panel.select(i);
-                }
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.pointed = None;
-                self.panel.pressed = None;
-            }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if state.is_pressed() {
-                    self.panel.pressed = self.pointed;
-                } else if let Some(i) = self.panel.pressed.take()
-                    && self.pointed == Some(i)
-                {
-                    self.panel.select(i);
+            event => {
+                if self.panel.pointer(event, self.frame.scale) {
                     self.choose();
                     self.window.focus_window();
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
-                };
-                if dy != 0. {
-                    self.panel.step(dy < 0.);
+                } else if self.panel.dirty {
                     self.window.request_redraw();
                 }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -364,6 +323,7 @@ impl Preview {
                     .is_some_and(|until| Instant::now() >= until)
                 {
                     self.panel = Panel::default();
+                    self.refresh = true;
                 }
                 if self.panel.active() {
                     self.show_panel(events)?;
@@ -405,7 +365,9 @@ impl Preview {
                 self.modifiers = ModifiersState::empty();
                 self.window.request_redraw();
             }
-            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+            WindowEvent::Ime(Ime::Preedit(text, cursor))
+                if !text.is_empty() || !self.input.pending.is_empty() =>
+            {
                 self.input.pending_cursor = cursor.map_or(text.len(), |c| c.0);
                 self.input.pending = text;
                 self.update();
@@ -414,7 +376,7 @@ impl Preview {
                 self.input.replace(&text);
                 self.update();
             }
-            WindowEvent::Ime(Ime::Disabled) => {
+            WindowEvent::Ime(Ime::Disabled) if !self.input.pending.is_empty() => {
                 self.input.pending.clear();
                 self.update();
             }
@@ -598,6 +560,7 @@ struct App {
     parked: Input,
     controls: Controls,
     tray: Option<Tray>,
+    menu: Option<tray::TrayMenu>,
     error: Option<anyhow::Error>,
     started: bool,
 }
@@ -646,6 +609,7 @@ impl App {
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
         use Command::*;
+        self.menu = None;
         let task = self.input().task;
         let c = &self.controls;
         match cmd {
@@ -732,6 +696,19 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if let Some(menu) = &mut self.menu
+            && menu.id() == id
+        {
+            match menu.handle(events, event) {
+                Ok(Some(cmd)) => self.execute(events, cmd)?,
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("Cannot update tray menu: {error}");
+                    self.menu = None;
+                }
+            }
+            return Ok(());
+        }
         let Some(v) = &mut self.preview else {
             return Ok(());
         };
@@ -741,20 +718,20 @@ impl App {
         } else {
             v.popup_event(id, event)?;
         }
-        if let Some(cmd) = v.request.take() {
-            return self.execute(events, cmd);
-        }
+        let command = v.request.take();
         if std::mem::take(&mut v.refresh) {
             let query = v.input.command();
             if query != v.panel.source.as_deref() || query.is_none() {
                 v.panel = query
                     .map(|s| Panel::query(&self.controls, v.input.task, s))
                     .unwrap_or_default();
-                v.pointed = None;
             }
         }
         if task != v.input.task {
             self.sync_tray();
+        }
+        if let Some(cmd) = command {
+            self.execute(events, cmd)?;
         }
         Ok(())
     }
@@ -789,16 +766,28 @@ impl ApplicationHandler<Event> for App {
                 }
                 (!ok && self.preview.is_none()).then_some(Command::Show)
             }
-            #[cfg(windows)]
-            Event::Popup(x, y) => self.tray.as_ref().and_then(|tray| {
-                tray.popup(
-                    &self
-                        .controls
-                        .menu(self.input().task, self.preview.is_some()),
-                    x,
-                    y,
-                )
-            }),
+            Event::Popup(x, y) => {
+                self.menu = None;
+                let menu = self
+                    .controls
+                    .menu(self.input().task, self.preview.is_some());
+                match tray::TrayMenu::open(
+                    events,
+                    menu,
+                    [x, y],
+                    &self.controls,
+                    self.preview.as_ref().map(|v| &v.canvas),
+                ) {
+                    Ok(menu) => {
+                        self.menu = Some(menu);
+                        None
+                    }
+                    Err(error) => {
+                        eprintln!("Cannot open tray menu: {error}");
+                        Some(Command::Help)
+                    }
+                }
+            }
             #[cfg(windows)]
             Event::Reinstall => {
                 self.sync_tray();

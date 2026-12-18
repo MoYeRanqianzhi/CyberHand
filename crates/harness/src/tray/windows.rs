@@ -1,7 +1,7 @@
 //! Explorer sends TaskbarCreated to top-level windows, including hidden
 //! ones. Keep this tiny owner alive independently of the GPU input window.
 use super::{Event, SIDE, pixels};
-use crate::controls::{Command, Item, Menu};
+use crate::controls::{Command, Menu};
 use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
@@ -37,7 +37,13 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let event = match msg {
                 NOTIFY => match l as u32 & 0xffff {
                     NIN_SELECT | KEY_SELECT => Some(Event::Invoke(Command::Show)),
-                    WM_CONTEXTMENU => Some(Event::Popup(w as i16 as i32, (w >> 16) as i16 as i32)),
+                    WM_CONTEXTMENU => {
+                        // Explorer transfers foreground permission while
+                        // dispatching the click. Claim it before posting
+                        // the menu to the application event loop.
+                        SetForegroundWindow(hwnd);
+                        Some(Event::Popup(w as i16 as i32, (w >> 16) as i16 as i32))
+                    }
                     _ => None,
                 },
                 RECALL => Some(Event::Invoke(Command::Show)),
@@ -218,28 +224,6 @@ impl Tray {
             let _ = self.callback.proxy.send_event(Event::Available(installed));
         }
     }
-
-    pub fn popup(&self, menu: &Menu, x: i32, y: i32) -> Option<Command> {
-        let mut commands = Vec::new();
-        let root = NativeMenu::build(&menu.items, &mut commands)?;
-        // SAFETY: TrackPopupMenu runs synchronously. The menu and its
-        // command table are one snapshot even in a nested message loop.
-        let id = unsafe {
-            SetForegroundWindow(self.hwnd);
-            let id = TrackPopupMenu(
-                root.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_RIGHTALIGN,
-                x,
-                y,
-                0,
-                self.hwnd,
-                null(),
-            );
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            id
-        };
-        commands.get((id as usize).checked_sub(1)?).cloned()
-    }
 }
 
 impl Drop for Tray {
@@ -251,58 +235,6 @@ impl Drop for Tray {
             }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             DestroyWindow(self.hwnd);
-        }
-    }
-}
-
-struct NativeMenu(HMENU);
-
-impl NativeMenu {
-    fn build(items: &[Item], commands: &mut Vec<Command>) -> Option<Self> {
-        // SAFETY: Successful MF_POPUP insertion transfers ownership of a
-        // submenu to its parent. On any error each unlinked menu drops.
-        unsafe {
-            let handle = CreatePopupMenu();
-            if handle.is_null() {
-                return None;
-            }
-            let menu = Self(handle);
-            for item in items {
-                let mut flags = MF_STRING;
-                let mut child = None;
-                let id = if !item.children.is_empty() {
-                    flags |= MF_POPUP;
-                    let sub = Self::build(&item.children, commands)?;
-                    let id = sub.0 as usize;
-                    child = Some(sub);
-                    id
-                } else if let Some(command) = &item.command {
-                    commands.push(command.clone());
-                    commands.len()
-                } else {
-                    flags |= MF_GRAYED;
-                    0
-                };
-                if item.checked == Some(true) {
-                    flags |= MF_CHECKED;
-                }
-                let label = wide(&item.label.replace('&', "&&"));
-                if AppendMenuW(handle, flags, id, label.as_ptr()) == 0 {
-                    return None;
-                }
-                if let Some(sub) = child {
-                    std::mem::forget(sub);
-                }
-            }
-            Some(menu)
-        }
-    }
-}
-impl Drop for NativeMenu {
-    fn drop(&mut self) {
-        // SAFETY: This object owns the entire attached menu tree.
-        unsafe {
-            DestroyMenu(self.0);
         }
     }
 }

@@ -2,7 +2,7 @@
 //! presentation surface. It is discarded on edit, leave or focus change.
 use crate::{
     Preview,
-    placement::{TEXT_INSET, work_area},
+    placement::{TEXT_INSET, usable},
     render::{Canvas, Frame},
 };
 use anyhow::{Context, Result};
@@ -27,7 +27,7 @@ pub struct Contents {
 
 pub struct Popup {
     pub window: Arc<Window>,
-    canvas: Canvas,
+    pub canvas: Canvas,
     frame: Frame,
 }
 
@@ -122,14 +122,7 @@ impl Popup {
         let size = PhysicalSize::new(contents.width, contents.height);
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
-        let m = monitor.position();
-        let extent = monitor.size();
-        let [left, top, right, bottom] = work_area(&monitor).unwrap_or([
-            m.x,
-            m.y,
-            m.x + extent.width as i32,
-            m.y + extent.height as i32,
-        ]);
+        let [left, top, right, bottom] = usable(&monitor);
         let x = origin.x
             + (TEXT_INSET * scale).round() as i32
             + center.map_or(-(15. * scale).round() as i32, |x| {
@@ -142,13 +135,26 @@ impl Popup {
             x.clamp(left, (right - size.width as i32).max(left)),
             y.clamp(top, (bottom - size.height as i32).max(top)),
         );
+        let window = Self::window(events, at, size, false, center.is_some())?;
+        Self::present(window, Some(canvas), scale, contents, photo, None)
+    }
+
+    pub fn window(
+        events: &ActiveEventLoop,
+        at: PhysicalPosition<i32>,
+        size: PhysicalSize<u32>,
+        active: bool,
+        attachment: bool,
+    ) -> Result<Arc<Window>> {
         let attrs = Window::default_attributes()
-            .with_title(if center.is_some() {
+            .with_title(if active {
+                "CyberHand menu"
+            } else if attachment {
                 "CyberHand attachment"
             } else {
                 "CyberHand commands"
             })
-            .with_active(false)
+            .with_active(active)
             .with_visible(false)
             .with_position(at)
             .with_inner_size(size)
@@ -169,12 +175,16 @@ impl Popup {
         let attrs = {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs
-                .with_x11_window_type(vec![WindowType::Tooltip])
+                .with_x11_window_type(vec![if active {
+                    WindowType::PopupMenu
+                } else {
+                    WindowType::Tooltip
+                }])
                 .with_override_redirect(true)
         };
         let window = Arc::new(events.create_window(attrs)?);
         #[cfg(windows)]
-        if center.is_none() {
+        if !active {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() {
@@ -192,11 +202,33 @@ impl Popup {
             window.set_outer_position(at);
         }
         anyhow::ensure!(window.inner_size() == size, "popup resized during creation");
-        let mut canvas = canvas.detail(window.clone(), &contents.mask, photo)?;
-        let frame = Frame {
+        Ok(window)
+    }
+
+    pub fn present(
+        window: Arc<Window>,
+        parent: Option<&Canvas>,
+        scale: f32,
+        contents: Contents,
+        photo: Option<&image::RgbaImage>,
+        line: Option<&mut crate::input::Line>,
+    ) -> Result<Self> {
+        let mut frame = Frame {
             scale,
             info: contents.info,
             ..Default::default()
+        };
+        let mut canvas = if let Some(parent) = parent {
+            parent.detail(window.clone(), &contents.mask, photo, &mut frame)?
+        } else {
+            // A tray menu can be the only mapped window. Allocate a device
+            // on demand and release it along with this temporary surface.
+            let bg = crate::glass::Backdrop::behind(&window, scale)?;
+            let line = line.context("missing menu text")?;
+            line.width = contents.width;
+            line.height = contents.height;
+            line.mask = contents.mask;
+            pollster::block_on(Canvas::new(window.clone(), line, &bg, &mut frame))?
         };
         canvas.draw(&frame)?;
         window.set_visible(true);

@@ -2,6 +2,9 @@
 //! own the editable draft or change task state from a window callback.
 use crate::{controls::Command, input::Task};
 
+mod popup;
+pub use popup::TrayMenu;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -14,7 +17,6 @@ pub use linux::Tray;
 pub enum Event {
     Invoke(Command),
     Available(bool),
-    #[cfg(windows)]
     Popup(i32, i32),
     #[cfg(windows)]
     Reinstall,

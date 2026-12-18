@@ -330,7 +330,12 @@ fn reply(m: &Message, current: Option<&Layout>, proxy: &EventLoopProxy<Event>) -
     if &*path == ITEM && &*iface == SNI {
         match &*method {
             "Activate" | "SecondaryActivate" => invoke(Command::Show),
-            "ContextMenu" => invoke(Command::Help),
+            "ContextMenu" => {
+                // Some panels request a client-rendered menu instead of
+                // consuming the DBusMenu tree themselves.
+                let (x, y) = m.read2::<i32, i32>().ok()?;
+                let _ = proxy.send_event(Event::Popup(x, y));
+            }
             _ => return None,
         }
         return Some(m.method_return());

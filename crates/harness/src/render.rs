@@ -64,6 +64,14 @@ enum Presentation {
     X11(Box<x11::ArgbWindow>),
 }
 
+// Some EGL drivers cannot be unloaded and initialized again on the
+// same thread (duplicate LLVM option registration). Keep only their
+// loader across hides, never the rendering device or window surfaces.
+#[cfg(target_os = "linux")]
+thread_local! {
+    static EGL: std::cell::OnceCell<Instance> = const { std::cell::OnceCell::new() };
+}
+
 impl Canvas {
     pub async fn new(
         window: Arc<Window>,
@@ -71,7 +79,10 @@ impl Canvas {
         bg: &Backdrop,
         frame: &mut Frame,
     ) -> Result<Self> {
+        #[cfg(windows)]
         let instance = instance();
+        #[cfg(target_os = "linux")]
+        let instance = EGL.with(|cache| cache.get().cloned().unwrap_or_else(instance));
         let size = window.inner_size();
         #[cfg(windows)]
         let composition =
@@ -96,8 +107,26 @@ impl Canvas {
             // present only to 24-bit windows. EGL surfaces can also be
             // opaque-only. Preserve the same shader and let X11 composite
             // its pixels on these devices. Hardware Vulkan stays zero-copy.
-            let gpu = adapter(&instance, None).await?;
+            let mut gpu = adapter(&instance, None).await?;
+            // Prefer a stable EGL renderer over software Vulkan. On
+            // Mesa 22 lavapipe a small animated surface retained several
+            // MiB per frame even with a single submission in flight.
+            if gpu.get_info().device_type == DeviceType::Cpu
+                && gpu.get_info().backend == Backend::Vulkan
+                && let Some(gl) = instance
+                    .enumerate_adapters(Backends::GL)
+                    .await
+                    .into_iter()
+                    .next()
+            {
+                gpu = gl;
+            }
             let info = gpu.get_info();
+            if info.backend == Backend::Gl {
+                EGL.with(|cache| {
+                    let _ = cache.set(instance.clone());
+                });
+            }
             if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl {
                 let renderer = Renderer::new(gpu, TextureFormat::Bgra8Unorm, line, bg).await?;
                 let screen = x11::ArgbWindow::new(&window, &renderer)?;
@@ -151,21 +180,48 @@ impl Canvas {
         window: Arc<Window>,
         mask: &[u8],
         photo: Option<&image::RgbaImage>,
+        frame: &mut Frame,
     ) -> Result<Self> {
         let size = window.inner_size();
-        let renderer = self.renderer.detail(size, mask, photo);
+        #[cfg(windows)]
+        let composition =
+            composition::Composition::attach(window.clone(), frame.scale, size.height).ok();
+        #[cfg(windows)]
+        {
+            frame.live = composition.is_some();
+        }
+        // A popup samples its own desktop region, never the pixels behind
+        // the input bar. Native blur needs no second screen capture.
+        let bg = if frame.live {
+            None
+        } else {
+            Some(Backdrop::behind(&window, frame.scale)?)
+        };
+        let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
         let presentation = match &self.presentation {
             Presentation::Native { config, .. } => {
+                #[cfg(windows)]
+                let surface = if let Some(layers) = &composition {
+                    // SAFETY: The popup keeps the composition handle alive
+                    // until its presentation surface has been dropped.
+                    unsafe {
+                        self.instance
+                            .create_surface_unsafe(layers.surface_target())?
+                    }
+                } else {
+                    self.instance.create_surface(window)?
+                };
+                #[cfg(target_os = "linux")]
                 let surface = self.instance.create_surface(window)?;
                 let mut config = config.clone();
                 config.width = size.width;
-                config.height = size.height;
+                config.height = size.height * if frame.live { 2 } else { 1 };
                 surface.configure(&renderer.device, &config);
                 Presentation::Native {
                     surface,
                     config,
                     #[cfg(windows)]
-                    composition: None,
+                    composition,
                 }
             }
             #[cfg(target_os = "linux")]
@@ -274,7 +330,9 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 memory_hints: MemoryHints::MemoryUsage,
-                required_limits: Limits::downlevel_defaults(),
+                // The glass pass has no compute or storage bindings.
+                // EGL devices may expose only the GLES 3.0 render limits.
+                required_limits: Limits::downlevel_webgl2_defaults(),
                 ..Default::default()
             })
             .await?;
@@ -310,22 +368,7 @@ impl Renderer {
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
-        let backdrop = Self::texture(
-            &device,
-            "Defocused backdrop",
-            bg.width,
-            bg.height,
-            TextureFormat::Rgba8Unorm,
-        );
-        queue.write_texture(
-            backdrop.as_image_copy(),
-            &bg.rgba,
-            TexelCopyBufferLayout {
-                bytes_per_row: Some(4 * bg.width),
-                ..Default::default()
-            },
-            backdrop.size(),
-        );
+        let backdrop = Self::background(&device, &queue, bg);
         let photos = Self::texture(
             &device,
             "Visible thumbnails",
@@ -360,8 +403,9 @@ impl Renderer {
         size: PhysicalSize<u32>,
         mask: &[u8],
         photo: Option<&image::RgbaImage>,
+        bg: Option<&Backdrop>,
     ) -> Self {
-        let backdrop = if let Some(photo) = photo {
+        let photos = if let Some(photo) = photo {
             let target = Self::texture(
                 &self.device,
                 "Uncropped picture",
@@ -380,8 +424,12 @@ impl Renderer {
             );
             target
         } else {
-            self.backdrop.clone()
+            self.photos.clone()
         };
+        let backdrop = bg.map_or_else(
+            || self.backdrop.clone(),
+            |bg| Self::background(&self.device, &self.queue, bg),
+        );
         // Both windows submit on the same queue. An encode always writes
         // its own frame constants immediately before submitting the draw.
         let (text, bindings) = Self::inputs(
@@ -389,7 +437,7 @@ impl Renderer {
             &self.pipeline,
             &self.uniforms,
             &backdrop,
-            &self.photos,
+            &photos,
             [size.width, size.height],
         );
         self.queue.write_texture(
@@ -406,11 +454,31 @@ impl Renderer {
             queue: self.queue.clone(),
             pipeline: self.pipeline.clone(),
             uniforms: self.uniforms.clone(),
-            photos: self.photos.clone(),
+            photos,
             backdrop,
             text,
             bindings,
         }
+    }
+
+    fn background(device: &Device, queue: &Queue, bg: &Backdrop) -> Texture {
+        let target = Self::texture(
+            device,
+            "Defocused backdrop",
+            bg.width,
+            bg.height,
+            TextureFormat::Rgba8Unorm,
+        );
+        queue.write_texture(
+            target.as_image_copy(),
+            &bg.rgba,
+            TexelCopyBufferLayout {
+                bytes_per_row: Some(4 * bg.width),
+                ..Default::default()
+            },
+            target.size(),
+        );
+        target
     }
 
     fn texture(

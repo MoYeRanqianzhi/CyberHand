@@ -114,14 +114,19 @@ fn emblem(point: vec2f, t: f32) -> vec4f {
     var layer = vec4f(cyan, 1.) * max(glow, ring);
     layer = coat(layer, blue, .72 * inside(r - 2.2));
     layer = coat(layer, pearl, inside(r - 1.36));
-    layer = coat(layer, vec3f(.075, .08, .34), .28 * bell(pointer(p - vec2f(.4, 1.1)) / 1.9));
+    layer = coat(layer, vec3f(.075, .08, .34), .24 * bell(pointer(p - vec2f(.4, 1.1)) / 1.35));
     let spectrum = smoothstep(-7., 9., p.y + p.x * .85 + 2.2 * sin(time));
     let tint = mix(cyan, violet, spectrum);
     let glint = bell((p.y + .63 * p.x - 10. * sin(time * 1.1)) / 3.8);
     let rim = bell((d + .65) / .82);
-    let face = mix(blue, tint, .36 + .42 * bell((d + 2.) / 1.9));
-    let light = mix(face, pearl, .82 * rim + .16 * glint);
-    return coat(layer, light, inside(d) * (.87 + .13 * rim));
+    // Leave the core open. A second narrow strip of color just under the
+    // bright bevel gives the arrow thickness on pale and dark backgrounds.
+    let edge = bell((d + 1.5) / 1.15);
+    let face = mix(blue, tint, .34 + .42 * edge);
+    layer = coat(layer, face, inside(d) * (.16 + .41 * edge));
+    let facet = bell((p.x + .24 * p.y + 1.6) / 1.1);
+    let light = .89 * rim + .28 * glint + .23 * facet;
+    return coat(layer, pearl, inside(d) * min(1., light));
 }
 
 // The five symbol paths share a 40-unit grid. A bent arrow signals a
@@ -173,7 +178,7 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     let radius = u.buttonRadius + max(u.hover, 1.5 * u.fileHover);
     let d = length(point) - radius;
     let shadow = bell((length(point - vec2f(0., 2.)) - radius + .7) / 3.1);
-    let under = coat(base, vec3f(.08, .12, .39), .19 * shadow);
+    let under = coat(base, vec3f(.08, .12, .39), .15 * shadow);
     if d > 1. { return under; }
     let p = point / radius;
     let top = clamp(.5 - .5 * dot(p, vec2f(.48, .87)), 0., 1.);
@@ -183,20 +188,26 @@ fn button(point: vec2f, base: vec4f, t: f32) -> vec4f {
     let blue = vec3f(.13, .33, .92);
     let hue = smoothstep(-.55, .95, p.x - .48 * p.y + .28 * sin(t * 1.4));
     let tint = mix(mix(blue, violet, hue), vec3f(.06, .54, .84), u.fileHover);
-    var lens = coat(base, tint, .60 + .1 * u.hover - .27 * edge);
+    var lens = coat(base, tint, .105 + .09 * u.hover + .16 * edge);
+    let reflection = bell((p.y + .36 + .24 * p.x - .24 * p.x * p.x) / .20);
+    lens = coat(lens,vec3f(.94,.99,1.),.18*reflection);
     let pool = bell((d + 2.2) / 2.45) * (1. - top);
-    lens = coat(lens, mix(cyan, vec3f(.91, .65, 1.), hue), .85 * pool);
+    lens = coat(lens, mix(cyan, vec3f(.91, .65, 1.), hue), .61 * pool);
     let specular = bell((d + .75) / .75) * (.34 + .64 * top);
     let crown = bell((p.y + .78 - .55 * p.x * p.x) / .18);
-    lens = coat(lens, vec3f(1.), min(specular + .38 * top * crown, 1.));
+    lens = coat(lens, vec3f(1.), min(specular + .51 * top * crown, 1.));
     // Bring the two crossed strokes into view in place of the action
     // glyph. The control itself stays anchored during a native drag.
     let q = abs(point);
     let plus = length(vec2f(max(max(q.x, q.y) - 6.6, 0.), min(q.x, q.y))) - 1.15;
     let mark = mix(symbol(p * 20., t) * radius / 20., plus, u.fileHover);
-    lens = coat(lens, vec3f(.1, .14, .57), .42 * bell(mark / 1.55));
+    let outline = .62 * bell((mark - .4) / 1.32);
+    lens = coat(lens, vec3f(.10,.18,.49), outline);
     let pearl = mix(vec3f(.73, .93, 1.), vec3f(1.), smoothstep(-.45, .25, -p.y));
-    lens = coat(lens, pearl, inside(mark - .12));
+    // The wide stop and resume shapes transmit the desktop through
+    // their center. The narrower arrow and waveform keep a clear stroke.
+    let fill = select(.9,.34,u.action>=3. && u.fileHover<.5);
+    lens = coat(lens, pearl, inside(mark - .12) * mix(fill,1.,bell((mark+.5)/.93)));
     return mix(under, lens, inside(d));
 }
 
@@ -312,18 +323,34 @@ fn details(frag: vec2f) -> vec4f {
     let extent = u.pixels / u.scale;
     let q = frag / u.scale;
     let p = q - extent * .5;
-    let d = box(p, extent * .5 - 7., 17.);
-    let shade = .26 * bell(max(0., box(p - vec2f(0., 2.), extent * .5 - 7., 17.)) / 4.);
-    var layer = vec4f(.045,.075,.22,1.) * shade;
-    let tint = mix(vec3f(.83,.95,1.),vec3f(.95,.91,1.),q.x / extent.x);
-    let face = mix(tint, vec3f(1.), .53 + .37 * bell((d + 1.) / 1.3));
-    layer = coat(layer, face, .93 * inside(d));
+    // Popup text occupies a second full-height mask on live desktops.
+    // The contrast brush follows changes underneath without a readback.
+    if frag.y >= u.pixels.y {
+        let xy = vec2i(frag - vec2f(0., u.pixels.y));
+        return vec4f(textureLoad(ink,xy,0).r);
+    }
+    let halfSize=extent*.5-7.;
+    let d=box(p,halfSize,20.);
+    let shade=.22*bell(max(0.,box(p-vec2f(0.,2.),halfSize,20.))/4.);
+    if d>1. {return vec4f(.035,.06,.15,1.)*shade;}
+    let normal=p-clamp(p,20.-halfSize,halfSize-20.);
+    let n=normal/max(.001,length(normal));
+    let tilt = dot(n,vec2f(-.45,-.89));
+    let uv=frag/u.pixels;
+    let split=behind(uv-n*bell(d/5.)*11./extent);
+    var layer=vec4f(split,1.)*(1.-u.live)*.91;
+    let tint=mix(vec3f(.62,.93,1.),vec3f(.81,.71,1.),uv.x);
+    layer=coat(layer,tint,.095 + .18*bell((d+3.)/2.3));
+    layer=coat(layer,vec3f(.11,.16,.32),.11*bell((d+1.8)/1.1));
+    let bright=mix(tint,vec3f(1.), .5+.4*tilt);
+    layer=coat(layer,bright,(.61+.3*abs(tilt))*bell((d+.65)/.72));
+    layer=mix(vec4f(.035,.06,.15,1.)*shade,layer,inside(d));
     if u.info.y > 0. {
-        let dims = vec2f(textureDimensions(field));
+        let dims = vec2f(textureDimensions(photos));
         let size = dims * min(228. / dims.x, u.info.y / dims.y);
         let pt = q - vec2f(.5 * extent.x, 18. + .5 * u.info.y);
         let distance = box(pt, size * .5, min(10., min(size.x, size.y) * .5));
-        let image = textureSampleLevel(field, linear, pt / size + .5, 0.);
+        let image = textureSampleLevel(photos, linear, pt / size + .5, 0.);
         layer = coat(layer, image.rgb, image.a * inside(distance));
     }
     // The command picker uses a negative second coordinate for the
@@ -331,11 +358,12 @@ fn details(frag: vec2f) -> vec4f {
     if u.info.y < 0. {
         let row = box(vec2f(p.x,q.y + u.info.y),vec2f(extent.x*.5-14.,15.5),10.);
         let accent = mix(vec3f(.59,.82,1.),vec3f(.77,.72,1.),q.x/extent.x);
-        layer = coat(layer,accent,.57*inside(row));
+        layer=coat(layer,accent,.43*inside(row));
+        layer=coat(layer,vec3f(.95,.98,1.),.59*bell((row+.5)/.72));
     }
-    let inkColor = select(vec3f(.085,.11,.21),vec3f(.28,.32,.46),
-        select(q.y >= u.info.x,q.y < u.info.x,u.info.y < 0.));
-    return coat(layer, inkColor, textureLoad(ink, vec2i(frag), 0).r);
+    if u.live>.5 {return layer;}
+    let inkColor=select(vec3f(.99,.99,1.),vec3f(.04,.065,.14),luminance(layer.rgb)>.44);
+    return coat(layer,inkColor,textureLoad(ink,vec2i(frag),0).r);
 }
 
 @fragment
@@ -370,7 +398,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
 
     // A small contact shadow lifts the glass. Only the curved lip splits
     // light into colors, leaving the center almost completely untinted.
-    let shadow = .125 * bell(max(0., box(p - vec2f(0., 6.), halfSize - 2., radius - 2.)) / 11.);
+    let shadow = .096 * bell(max(0., box(p - vec2f(0., 6.), halfSize - 2., radius - 2.)) / 11.);
     let contact = .06 * bell(d / 3.5);
     let outer = vec4f(vec3f(.05, .07, .15) * shadow, shadow + contact);
     if cover <= 0. {
@@ -387,9 +415,9 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
                      behind(sampleAt - 1.8 * bend * ray).b);
     // The native compositor supplies the moving background. Elsewhere
     // blend a little real desktop detail back into the defocused field.
-    let captured = mix(.93 + .07 * bend, .22 * bend, u.live);
+    let captured = mix(.77 + .23 * bend, .15 * bend, u.live);
     var body = vec4f(back, 1.) * captured;
-    body = coat(body, vec3f(.95, .98, 1.), .024 - .014 * y);
+    body = coat(body, vec3f(.95, .98, 1.), .011 - .008 * y);
     let phase = 3.3 * x + .95 * y + .48 * t + .44 * sin(4. * x - .53 * t);
     let cool = mix(vec3f(.17, .61, 1.), vec3f(.47, 1., .94), .5 + .5 * cos(phase * 1.5));
     let warm = mix(vec3f(.68, .50, 1.), vec3f(1., .65, .81), .5 + .5 * sin(phase));
@@ -400,7 +428,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let foot = max(-bevel, 0.);
     let shade = bell((d + 2.25) / 1.55) * (.095 + .14 * foot);
     body = coat(body, vec3f(.025, .04, .11), shade);
-    let flare = (.07 + .28 * streak) * bell((d + 3.1) / 2.9);
+    let flare = (.045 + .24 * streak) * bell((d + 3.1) / 2.9);
     body = coat(body, spectrum, flare);
     let caustic = (.14 * foot + .18 * streak) * bell((d + 4.5) / 1.8);
     body = coat(body, mix(spectrum, vec3f(1.), .65), caustic);

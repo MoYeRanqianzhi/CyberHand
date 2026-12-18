@@ -4,16 +4,21 @@
 use crate::{
     Preview,
     controls::{Command, Controls, Item},
-    input::Task,
-    tooltip::Popup,
+    input::{Line, Task},
+    tooltip::{Contents, Popup},
 };
 use anyhow::Result;
 use std::time::{Duration, Instant};
-use winit::{event_loop::ActiveEventLoop, window::CursorIcon};
+use winit::{
+    event::{MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::ActiveEventLoop,
+    window::CursorIcon,
+};
 
 pub const ROW: f32 = 34.;
 pub const TOP: f32 = 44.;
-const PAGE: usize = 7;
+// Keep the entire root menu visible, including Quit during a task.
+const PAGE: usize = 9;
 
 #[derive(Default)]
 pub struct Panel {
@@ -25,7 +30,9 @@ pub struct Panel {
     pub source: Option<String>,
     pub popup: Option<Popup>,
     pub expires: Option<Instant>,
-    pub pressed: Option<usize>,
+    pointed: Option<usize>,
+    pressed: Option<usize>,
+    pub dirty: bool,
 }
 
 impl Panel {
@@ -136,29 +143,84 @@ impl Panel {
     pub fn step(&mut self, down: bool) {
         let n = self.rows.len();
         if n != 0 {
-            self.select(if down {
-                (self.selected + 1) % n
-            } else {
-                (self.selected + n - 1) % n
-            });
+            self.select(
+                if down {
+                    (self.selected + 1) % n
+                } else {
+                    (self.selected + n - 1) % n
+                },
+                true,
+            );
         }
     }
 
-    pub fn select(&mut self, index: usize) {
-        self.navigated = true;
+    fn select(&mut self, index: usize, explicit: bool) {
+        // A popup can appear under a stationary mouse. Only a deliberate
+        // click or key press authorizes a partially typed command.
+        self.navigated = explicit;
         self.selected = index;
         let offset = index / PAGE * PAGE;
         if self.offset != offset {
             self.offset = offset;
-            self.popup = None;
+            self.dirty = true;
+            self.pointed = None;
             self.pressed = None;
+            return;
         }
         if let Some(p) = &mut self.popup {
             p.highlight(TOP + (index - offset) as f32 * ROW + ROW * 0.5);
         }
     }
 
-    pub fn hit(&self, y: f32) -> Option<usize> {
+    pub fn selected_item(&self) -> Option<&Item> {
+        self.rows.get(self.selected)
+    }
+
+    // Keyboard focus can stay on the editor while its non-activating
+    // picker receives mouse events. The tray uses the same hit regions.
+    pub fn pointer(&mut self, event: WindowEvent, scale: f32) -> bool {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointed = self.hit(position.y as f32 / scale);
+                if let Some(i) = self.pointed
+                    && self.selected != i
+                {
+                    self.select(i, false);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointed = None;
+                self.pressed = None;
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if state.is_pressed() {
+                    self.pressed = self.pointed;
+                } else if let Some(i) = self.pressed.take()
+                    && self.pointed == Some(i)
+                {
+                    self.select(i, true);
+                    return true;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                if dy != 0. {
+                    self.step(dy < 0.);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn hit(&self, y: f32) -> Option<usize> {
         let index = ((y - TOP) / ROW).floor();
         let i = self.offset + index as usize;
         (index >= 0. && index < PAGE as f32 && i < self.rows.len()).then_some(i)
@@ -186,7 +248,7 @@ impl Panel {
     }
 
     pub fn accept(&self) -> Option<Command> {
-        let command = self.rows.get(self.selected)?.command.clone()?;
+        let command = self.selected_item()?.command.clone()?;
         if let Some(s) = &self.source
             && !self.navigated
         {
@@ -209,14 +271,11 @@ impl Panel {
         }
         Some(command)
     }
-}
-
-impl Preview {
-    pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        let p = &mut self.panel;
-        if !p.active() || p.popup.is_some() {
-            return Ok(());
-        }
+    pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
+        self.dirty = false;
+        self.pointed = None;
+        self.pressed = None;
+        let p = self;
         let end = (p.offset + PAGE).min(p.rows.len());
         let title = if p.rows.len() > PAGE {
             format!(
@@ -229,12 +288,25 @@ impl Preview {
         } else {
             p.title.clone()
         };
-        let contents = self.line.command_list(
-            self.frame.scale,
+        line.command_list(
+            scale,
+            width,
             &title,
             &p.rows[p.offset..end],
             (!p.rows.is_empty()).then_some(p.selected - p.offset),
-        );
+        )
+    }
+}
+
+impl Preview {
+    pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let p = &mut self.panel;
+        if !p.active() || (p.popup.is_some() && !p.dirty) {
+            return Ok(());
+        }
+        p.popup = None;
+        let width = (self.line.width as f32 / self.frame.scale + 30.).min(470.);
+        let contents = p.contents(&mut self.line, self.frame.scale, width);
         let popup = Popup::open(
             events,
             &self.window,
@@ -263,6 +335,11 @@ mod tests {
         let p = |s| Panel::query(&c, Task::Running, s);
         assert_eq!(p("q").completion().as_deref(), Some("/quit"));
         assert_eq!(p("q").accept(), None);
+        let mut hovered = p("q");
+        hovered.select(0, false);
+        assert_eq!(hovered.accept(), None);
+        hovered.select(0, true);
+        assert_eq!(hovered.accept(), Some(Command::Quit));
         assert_eq!(p("quit").accept(), Some(Command::Quit));
         assert_eq!(p("stop now").accept(), None);
         assert_eq!(p("stop").accept(), Some(Command::Stop));
@@ -283,6 +360,8 @@ mod tests {
         input.set_command("");
         assert_eq!(input.files.len(), 1);
         input.undo();
+        input.set_command("/model x\u{1a}y");
+        assert_eq!(input.command(), Some("quit"));
         input.set_command("//home");
         assert!(input.command().is_none());
     }
