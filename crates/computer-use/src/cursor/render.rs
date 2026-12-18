@@ -86,17 +86,25 @@ impl Placement {
 }
 
 // A connected pointer with action summaries alternates between the
-// action and the waiting caption. Retain only those two small rasters.
-// The placement of the uploaded one stays with the native surface so
-// moving an unchanged pointer never requires another pixel upload.
-#[derive(Default)]
-pub(super) struct Captions {
-    uploaded: Option<Pixmap>,
-    previous: Option<(Pixmap, Placement)>,
+// action and the waiting caption. Keep only those two native images.
+// The placement of the uploaded one stays with the window so moving
+// an unchanged pointer never requires another pixel upload.
+pub(super) struct Captions<T> {
+    uploaded: Option<T>,
+    previous: Option<(T, Placement)>,
 }
 
-impl Captions {
-    pub fn take(&mut self, view: &View, at: Point) -> Option<(Pixmap, Placement)> {
+impl<T> Default for Captions<T> {
+    fn default() -> Self {
+        Self {
+            uploaded: None,
+            previous: None,
+        }
+    }
+}
+
+impl<T> Captions<T> {
+    pub fn take(&mut self, view: &View, at: Point) -> Option<(T, Placement)> {
         // The same appearance and edge checks apply in either position.
         // A miss also evicts the older entry before any new allocation.
         self.previous
@@ -104,15 +112,11 @@ impl Captions {
             .filter(|(_, placement)| placement.reuse(view, at).is_some())
     }
 
-    pub fn record(&mut self, view: &View, pix: Pixmap, old: Option<Placement>) {
+    pub fn record(&mut self, view: &View, image: T, bytes: usize, old: Option<Placement>) {
         // Keep the cap independent of font dimensions and monitor DPI.
         // Other views use only the bitmap already held by the window.
-        if view.connected
-            && view.follow
-            && !view.summary.is_empty()
-            && pix.data().len() <= 256 << 10
-        {
-            self.previous = self.uploaded.replace(pix).zip(old);
+        if view.connected && view.follow && !view.summary.is_empty() && bytes <= 256 << 10 {
+            self.previous = self.uploaded.replace(image).zip(old);
         } else {
             *self = Self::default();
         }
@@ -391,8 +395,10 @@ impl Renderer {
     }
 }
 
-pub fn bgra(pix: &Pixmap) -> Vec<u8> {
-    let mut bytes = pix.data().to_vec();
+// Both native surfaces expect premultiplied BGRA. Once rasterization is
+// complete, swap channels in the original allocation before uploading it.
+pub fn bgra(pix: Pixmap) -> Vec<u8> {
+    let mut bytes = pix.take();
     for p in bytes.as_chunks_mut::<4>().0 {
         p.swap(0, 2)
     }
@@ -449,7 +455,7 @@ mod tests {
         };
         let renderer = Renderer::new(1.25, &active);
         let screen = [1280, 800];
-        let mut captions = Captions::default();
+        let mut captions = Captions::<Pixmap>::default();
         let mut placed = None;
         for (i, view) in [&active, &waiting, &active, &waiting]
             .into_iter()
@@ -467,7 +473,8 @@ mod tests {
                 }
                 None => expected,
             };
-            captions.record(view, pix, placed.replace(placement));
+            let bytes = pix.data().len();
+            captions.record(view, pix, bytes, placed.replace(placement));
         }
 
         // The previous caption is the action. A new title, summary,
@@ -499,10 +506,12 @@ mod tests {
         active.name.push('!');
         assert!(captions.take(&active, [200, 300]).is_none());
         assert!(captions.previous.is_none());
-        captions.record(&active, Pixmap::new(257, 256).unwrap(), placed);
+        let big = Pixmap::new(257, 256).unwrap();
+        let bytes = big.data().len();
+        captions.record(&active, big, bytes, placed);
         assert!(captions.uploaded.is_none());
         active.connected = false;
-        captions.record(&active, Pixmap::new(20, 20).unwrap(), None);
+        captions.record(&active, Pixmap::new(20, 20).unwrap(), 20 * 20 * 4, None);
         assert!(captions.uploaded.is_none());
         Ok(())
     }

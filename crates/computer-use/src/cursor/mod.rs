@@ -4,7 +4,7 @@ mod render;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{Wake, Window};
+use windows::{Image, Wake, Window};
 #[cfg(target_os = "linux")]
 mod linux;
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "linux")]
-use linux::{Wake, Window};
+use linux::{Image, Wake, Window};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -469,7 +469,7 @@ struct Surface {
     window: Window,
     renderers: [Option<render::Renderer>; 3],
     placement: Option<render::Placement>,
-    captions: render::Captions,
+    captions: render::Captions<Image>,
     last: Option<Point>,
 }
 
@@ -504,22 +504,32 @@ impl Surface {
         }
         if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
             if resume || self.last != Some(at) {
-                self.window
-                    .reposition(origin, view.follow, self.last.is_none())?;
+                self.window.reposition(origin)?;
             }
         } else {
-            let (pix, placement) = match self.captions.take(view, at) {
-                Some(pair) => pair,
+            let (image, placement) = match self.captions.take(view, at) {
+                Some((image, placement)) => {
+                    self.window.paint(&image, placement.origin(at))?;
+                    (image, placement)
+                }
                 None => {
                     let renderer = self.renderers[render::Renderer::slot(view)]
                         .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
                     renderer.scale = self.window.scale;
-                    renderer.render(view, at, self.window.edge())?
+                    let (pix, placement) = renderer.render(view, at, self.window.edge())?;
+                    let image = self.window.upload(pix, placement.origin(at))?;
+                    (image, placement)
                 }
             };
-            self.window.show(&pix, placement.origin(at), view.follow)?;
+            let bytes = image.bytes();
             self.captions
-                .record(view, pix, self.placement.replace(placement));
+                .record(view, image, bytes, self.placement.replace(placement));
+        }
+        // Painting and moving both preserve the native mapping. Only a
+        // first presentation, a capture or a park can require a new map.
+        // Always finish drawing before replacing the system pointer.
+        if self.last.is_none() {
+            self.window.reveal(view.follow)?;
         }
         self.last = Some(at);
         Ok(())

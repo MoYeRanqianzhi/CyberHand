@@ -328,6 +328,10 @@ def benchmark(binary, samples, stress, idle, move):
             cases.append(["screenshot", "--region", *map(str, first["origin"]), "320", "200"])
         if move:
             cases.append(["move", "100", "100"])
+        # A connected summary flips between action and waiting captions.
+        # Keep each action identical so that repeated drawing can be
+        # compared separately from the changing styles in the stress test.
+        cases.append(["--cursor-detail", "summary", "wait", "0"])
 
         def measure(mode, send, pid=None):
             for case in cases:
@@ -349,6 +353,8 @@ def benchmark(binary, samples, stress, idle, move):
                     result = send("--session", sid, *case)
                     elapsed = (time.perf_counter_ns() - begin) / 1e6
                     assert result["status"] == "ok", (case, result.get("error", result["status"]))
+                    if case[0] == "--cursor-detail":
+                        assert result["cursor"], result
                     if case[0] == "pointer":
                         assert "session" not in result and len(result["data"]["at"]) == 2
                     else:

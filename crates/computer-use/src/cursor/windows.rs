@@ -142,6 +142,19 @@ impl Drop for Pointer {
     }
 }
 
+// UpdateLayeredWindow copies the selected DIB. Retain that DIB on this
+// UI thread only when its caption can be presented again during a burst.
+pub(super) struct Image {
+    bitmap: Bitmap,
+    size: SIZE,
+}
+
+impl Image {
+    pub fn bytes(&self) -> usize {
+        self.size.cx as usize * self.size.cy as usize * 4
+    }
+}
+
 pub struct Window {
     hwnd: HWND,
     motion: HHOOK,
@@ -293,7 +306,7 @@ impl Window {
         }
     }
 
-    pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {
+    pub fn reposition(&self, at: Point) -> Result<()> {
         // SAFETY: the layered window retains its surface across moves and
         // short hidden intervals. Never activate or resize it on this path.
         unsafe {
@@ -310,18 +323,20 @@ impl Window {
                 "cannot move cursor"
             );
         }
-        if remap {
-            self.reveal(follow)?;
-        }
         Ok(())
     }
-    pub fn show(&mut self, pix: &Pixmap, at: Point, follow: bool) -> Result<()> {
+    pub fn upload(&self, pix: Pixmap, at: Point) -> Result<Image> {
         let size = SIZE {
             cx: pix.width() as i32,
             cy: pix.height() as i32,
         };
         let mut bitmap = Bitmap::new([size.cx, size.cy])?;
         bitmap.upload(&bgra(pix));
+        let image = Image { bitmap, size };
+        self.paint(&image, at)?;
+        Ok(image)
+    }
+    pub fn paint(&self, image: &Image, at: Point) -> Result<()> {
         let dest = POINT { x: at[0], y: at[1] };
         let blend = BLENDFUNCTION {
             SourceConstantAlpha: 255,
@@ -336,8 +351,8 @@ impl Window {
                     self.hwnd,
                     null_mut(),
                     &dest,
-                    &size,
-                    bitmap.dc,
+                    &image.size,
+                    image.bitmap.dc,
                     &POINT::default(),
                     0,
                     &blend,
@@ -346,7 +361,7 @@ impl Window {
                 "cannot display cursor"
             );
         }
-        self.reveal(follow)
+        Ok(())
     }
     fn set_cloak(&self, hidden: bool) -> bool {
         let value = i32::from(hidden);
@@ -369,7 +384,7 @@ impl Window {
         }
         Ok(())
     }
-    fn reveal(&mut self, follow: bool) -> Result<()> {
+    pub fn reveal(&mut self, follow: bool) -> Result<()> {
         if self.cloaked {
             // Position and paint while still hidden. Only replace the
             // physical pointer once the compositor confirms presentation.
@@ -458,7 +473,9 @@ fn parked_cursor_reveals_the_underlying_pixels() -> Result<()> {
     }
     let mut patch = Pixmap::new(20, 20).unwrap();
     patch.fill(tiny_skia::Color::WHITE);
-    backdrop.show(&patch, at, false)?;
+    let white = backdrop.upload(patch, at)?;
+    backdrop.reveal(false)?;
+    let mut patch = Pixmap::new(20, 20).unwrap();
     patch.fill(tiny_skia::Color::BLACK);
     let sample = Bitmap::new([1, 1])?;
     let check = |white: bool| -> Result<()> {
@@ -494,13 +511,19 @@ fn parked_cursor_reveals_the_underlying_pixels() -> Result<()> {
         Ok(())
     };
     check(true)?;
-    overlay.show(&patch, at, false)?;
+    let black = overlay.upload(patch, at)?;
+    overlay.reveal(false)?;
     for _ in 0..3 {
         check(false)?;
         overlay.park()?;
         check(true)?;
         ensure!(overlay.current()?);
-        overlay.reposition(at, false, true)?;
+        overlay.reposition(at)?;
+        overlay.reveal(false)?;
+        check(false)?;
+        overlay.paint(&white, at)?;
+        check(true)?;
+        overlay.paint(&black, at)?;
     }
     check(false)?;
     overlay.hide(true)?;

@@ -5,7 +5,7 @@ use crate::desktop::{
 };
 use anyhow::{Result, ensure};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
-use std::{os::fd::OwnedFd, time::Instant};
+use std::{os::fd::OwnedFd, rc::Rc, time::Instant};
 use tiny_skia::Pixmap;
 use x11rb::{
     connection::{Connection, RequestConnection},
@@ -37,8 +37,24 @@ impl Wake {
     }
 }
 
+// Each retained pixmap belongs to one window's connection. The wrapper
+// sends FreePixmap on eviction, while X keeps its own reference to the
+// current background for Expose events on a non-composited desktop.
+pub(super) struct Image {
+    bitmap: PixmapWrapper<Rc<RustConnection>>,
+    spans: Box<[Rectangle]>,
+    size: [u16; 2],
+}
+
+impl Image {
+    pub fn bytes(&self) -> usize {
+        let [w, h] = self.size;
+        w as usize * h as usize * 4 + std::mem::size_of_val(&*self.spans)
+    }
+}
+
 pub struct Window {
-    conn: RustConnection,
+    conn: Rc<RustConnection>,
     root: u32,
     id: u32,
     gc: u32,
@@ -100,7 +116,7 @@ impl Window {
         input.check()?;
         graphics.check()?;
         Ok(Self {
-            conn,
+            conn: Rc::new(conn),
             root,
             id,
             gc,
@@ -231,7 +247,7 @@ impl Window {
             });
         Ok(self.edge != previous)
     }
-    pub fn reposition(&mut self, at: Point, follow: bool, remap: bool) -> Result<()> {
+    pub fn reposition(&self, at: Point) -> Result<()> {
         // The window keeps its background pixmap and input/bounding shapes.
         self.conn
             .configure_window(
@@ -242,9 +258,6 @@ impl Window {
                     .stack_mode(StackMode::ABOVE),
             )?
             .check()?;
-        if remap {
-            self.reveal(follow)?;
-        }
         Ok(())
     }
     pub fn pump(&self) {}
@@ -302,30 +315,11 @@ impl Window {
         self.conn.unmap_window(self.id)?.check()?;
         Ok(())
     }
-    pub fn show(&mut self, pix: &Pixmap, at: Point, follow: bool) -> Result<()> {
+    pub fn upload(&self, pix: Pixmap, at: Point) -> Result<Image> {
         let c = &self.conn;
         let (w, h) = (pix.width() as u16, pix.height() as u16);
-        let bitmap = c.generate_id()?;
-        // A backing pixmap lets X11 repaint exposed areas on a non-composited
-        // desktop or Xvfb. Run-length shapes preserve the transparent gaps.
-        let create = c.create_pixmap(self.depth, bitmap, self.id, w, h)?;
-        let upload = c.put_image(
-            ImageFormat::Z_PIXMAP,
-            bitmap,
-            self.gc,
-            w,
-            h,
-            0,
-            0,
-            0,
-            self.depth,
-            &bgra(pix),
-        )?;
-        let attach = c.change_window_attributes(
-            self.id,
-            &ChangeWindowAttributesAux::new().background_pixmap(bitmap),
-        )?;
-        let free = c.free_pixmap(bitmap)?;
+        // The X shape depends on the alpha mask alone. Compute it once
+        // before consuming the RGBA buffer, keeping transparent gaps intact.
         let mut spans = Vec::new();
         for (y, row) in pix.pixels().chunks_exact(w as usize).enumerate() {
             let mut start = None;
@@ -342,6 +336,40 @@ impl Window {
                 }
             }
         }
+        let bitmap = c.generate_id()?;
+        let create = c.create_pixmap(self.depth, bitmap, self.id, w, h)?;
+        let image = Image {
+            bitmap: PixmapWrapper::for_pixmap(c.clone(), bitmap),
+            spans: spans.into(),
+            size: [w, h],
+        };
+        let upload = c.put_image(
+            ImageFormat::Z_PIXMAP,
+            bitmap,
+            self.gc,
+            w,
+            h,
+            0,
+            0,
+            0,
+            self.depth,
+            &bgra(pix),
+        )?;
+        // Queue the paint before waiting. Its replies cover the preceding
+        // upload as well. Check both operations before revealing a window.
+        let painted = self.paint(&image, at);
+        create.check()?;
+        upload.check()?;
+        painted?;
+        Ok(image)
+    }
+    pub fn paint(&self, image: &Image, at: Point) -> Result<()> {
+        let c = &self.conn;
+        let [w, h] = image.size;
+        let attach = c.change_window_attributes(
+            self.id,
+            &ChangeWindowAttributesAux::new().background_pixmap(image.bitmap.pixmap()),
+        )?;
         let position = c.configure_window(
             self.id,
             &ConfigureWindowAux::new()
@@ -358,17 +386,16 @@ impl Window {
             self.id,
             0,
             0,
-            &spans,
+            &image.spans,
         )?;
         let paint = c.clear_area(false, self.id, 0, 0, w, h)?;
-        // Even the release of the backing pixmap is queued before waiting.
         // A protocol error still aborts presentation of the new surface.
-        for request in [create, upload, attach, free, position, shape, paint] {
+        for request in [attach, position, shape, paint] {
             request.check()?;
         }
-        self.reveal(follow)
+        Ok(())
     }
-    fn reveal(&mut self, follow: bool) -> Result<()> {
+    pub fn reveal(&mut self, follow: bool) -> Result<()> {
         let c = &self.conn;
         if follow && !self.xfixes_ready {
             let version = c.xfixes_query_version(4, 0)?.reply()?;

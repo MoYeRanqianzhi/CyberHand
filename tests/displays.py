@@ -160,6 +160,27 @@ def xvfb(warm_cursor=None):
             assert result["status"] == "ok", result
             assert sides == (0, 0xffffff), ("label did not turn inward", sides)
 
+        # An existing pointer alternates between a one-line label and
+        # an action summary. Check both rows after repaint, and after
+        # capture has temporarily removed the pointer from the root.
+        for detail, action, rows in [
+            ("summary", ("wait", "0"), (0, 0)),
+            ("summary", ("wait", "0"), (0, 0)),
+            ("pointer", ("wait", "0"), (0xffffff, 0xffffff)),
+            ("name", ("wait", "0"), (0, 0xffffff)),
+            ("summary", ("screenshot", "--region", "800", "242", "64", "64"), (0, 0)),
+            ("name", ("screenshot", "--region", "800", "242", "64", "64"), (0, 0xffffff)),
+        ]:
+            reply = warm_cursor("--session", result["session"], "--cursor-detail", detail, *action)
+            assert reply["status"] == "ok" and reply["cursor"], reply
+            frame = read(display, root, 855, 263, 1, 18, 0xffffff, 2)
+            assert frame
+            try:
+                actual = (pixel(frame, 0, 0), pixel(frame, 0, 17))
+                assert actual == rows, (detail, action, actual, rows)
+            finally:
+                release(frame)
+
     return bounds, marker, point, lambda: None
 
 
