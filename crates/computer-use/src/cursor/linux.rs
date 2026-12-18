@@ -117,11 +117,18 @@ impl Window {
             backed: x11rb::NONE,
         })
     }
-    pub fn point(&mut self, connected: bool) -> Result<Point> {
+    pub fn point(&mut self, connected: bool, refresh: bool) -> Result<Point> {
         if self.tracking {
             self.events()?;
         }
-        let p = self.conn.query_pointer(self.root)?.reply()?;
+        // SetMonitor can change the edges without a RandR event or a
+        // root resize. On resume, request the pointer and the layout on
+        // the same connection before waiting for either reply.
+        let pending = self.conn.query_pointer(self.root)?;
+        if refresh && self.replaced {
+            Self::refresh(&self.conn, self.root, &mut self.outputs, &mut self.size)?;
+        }
+        let p = pending.reply()?;
         if connected && p.child != self.id && p.child != self.backed {
             self.back_window(p.child)?;
         }
@@ -168,11 +175,20 @@ impl Window {
     pub fn current(&mut self) -> Result<bool> {
         // The X window survives a layout change. Refresh its monitor edges
         // before presenting the cached bitmap, even without a RandR event.
-        if refresh_monitors(&self.conn, self.root, &mut self.outputs)? {
-            let geometry = self.conn.get_geometry(self.root)?.reply()?;
-            self.size = [geometry.width.into(), geometry.height.into()];
-        }
+        Self::refresh(&self.conn, self.root, &mut self.outputs, &mut self.size)?;
         Ok(true)
+    }
+    fn refresh(
+        conn: &RustConnection,
+        root: u32,
+        outputs: &mut Vec<Monitor>,
+        size: &mut Point,
+    ) -> Result<()> {
+        if refresh_monitors(conn, root, outputs)? {
+            let geometry = conn.get_geometry(root)?.reply()?;
+            *size = [geometry.width.into(), geometry.height.into()];
+        }
+        Ok(())
     }
     pub fn edge(&self) -> Point {
         self.edge
@@ -197,14 +213,11 @@ impl Window {
         }
         Ok(received)
     }
-    pub fn layout(&mut self, at: Point, refresh: bool) -> Result<bool> {
+    pub fn layout(&mut self, at: Point, _refresh: bool) -> Result<bool> {
         // A label beside a seam or a shorter display must turn inward even
         // when the root still has room. With motion tracking, the queue
         // has already been drained before the pointer query.
-        if refresh && self.replaced {
-            // SetMonitor can change edges without an event or root resize.
-            self.current()?;
-        } else if !self.tracking {
+        if !self.tracking {
             self.events()?;
         }
         let previous = self.edge;

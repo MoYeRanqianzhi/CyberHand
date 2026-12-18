@@ -488,12 +488,13 @@ impl Surface {
             }
             return Ok(());
         }
+        let refresh = self.last.is_none() || resume;
         let at = if view.follow {
-            self.window.point(view.connected)?
+            self.window.point(view.connected, refresh)?
         } else {
             view.at.expect("visible semantic cursors have a target")
         };
-        if self.window.layout(at, self.last.is_none() || resume)? {
+        if self.window.layout(at, refresh)? {
             // Keep the loaded fonts across monitors. Only the rasterized
             // surface and its rounded hotspot depend on scale and edges.
             self.placement = None;

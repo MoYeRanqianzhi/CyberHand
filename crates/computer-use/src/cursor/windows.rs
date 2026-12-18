@@ -192,7 +192,7 @@ impl Window {
             })
         }
     }
-    pub fn point(&self, _connected: bool) -> Result<Point> {
+    pub fn point(&self, _connected: bool, _refresh: bool) -> Result<Point> {
         MOTION.take().map_or_else(point, Ok)
     }
 
