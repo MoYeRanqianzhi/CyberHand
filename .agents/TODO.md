@@ -2,18 +2,27 @@
 
 ## 当前主线
 
+- [ ] [开发独立产品外壳](plan/product-architecture.md#产品外壳)。先让用户能从浮窗提交任务、查看进度、停止或恢复任务并取回成果。支持粘贴图片、录音、语音转文字退避、可选语音唤醒和外壳专用的 TTS 等工具。
+
+## 外壳可用后的 Agent 长期实测
+
+- [ ] [用日常任务做综合验收](plan/product-architecture.md#长期使用验收)。覆盖联网调研、文件处理、跨应用操作、多模态分析和多子代理协作，按实际失败补回归测试并修复。
+- [ ] [验证长任务可靠性](plan/product-architecture.md#完成与上下文压缩)。多次自动压缩后恢复会话，检查任务目标、进度和压缩期间送达的子代理报告。
+- [ ] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。核对工具分页、取消和服务端失败。
+- [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索、外部搜索和 WebFetch 的来源、失败、请求次数及计费。
+- [ ] [验证异常中断与恢复](plan/product-architecture.md#异常中断与恢复)。覆盖断网、模型请求失败、进程退出和操作已执行但回执丢失，检查恢复后有无重复操作。
+- [ ] [核对工具权限与不可信内容](plan/product-architecture.md#工具权限与不可信内容)。检查 Shell、MCP 和子代理权限，复测普通音频附件中的指令被误执行的情况。
+- [ ] [验证重叠人声](plan/product-architecture.md#多模态输入)。检查模型能否区分发话人和同时出现的背景声音。
+
+## 桌面操作实机验收
+
 - [ ] [验收实体键盘慢按 Esc](plan/computer-use.md#实体键盘停止快捷键)。在实际操作中核对超过 400 毫秒的两次按下不会触发停止。
 - [ ] [验收 Windows 混合 DPI 和负原点](plan/computer-use.md#windows-混合-dpi-和负原点)。在无遮挡双屏上核对副屏输入、跨屏窗口、光标热点和实际像素。
 
-## 后续集成和产品
+## 后续集成和分发
 
 - [ ] [核对 CLI 命令风格与跨进程读图方式](plan/agent-integration.md#通用-cli)。保留任何 Agent 都能使用的通用接口。
 - [ ] [先用少量 Agent 验证可选的会话传图](plan/agent-integration.md#首批验证)。建议从 Codex、Pi 开始，分别验证会话识别、恢复和当前轮读图。
 - [ ] [逐步覆盖主流 Agent](plan/agent-integration.md#后续适配)。包括 Claude Code、dsh、OpenCode、Gemini CLI 等，按实测能力补齐支持。
 - [ ] [通过 C 接口嵌入桌面核心](plan/product-architecture.md#通过-c-接口嵌入桌面核心)。独立分发 C 头文件和库，用 C、Python 验证进程内操作、内存取图、资源释放和用户接管。
-- [ ] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。核对工具分页、取消和服务端失败。
-- [ ] [验证长会话中的子代理报告](plan/product-architecture.md#完成与上下文压缩)。核对自动压缩期间才送达的子任务结果与会话恢复。
-- [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索和外部服务的来源、失败及请求次数。
-- [ ] [验证重叠人声](plan/product-architecture.md#多模态输入)。检查模型能否区分发话人和同时出现的背景声音。
-- [ ] [开发独立产品外壳](plan/product-architecture.md#产品外壳)。支持浮窗输入、粘贴图片、录音、语音转文字退避、可选语音唤醒和外壳专用的 TTS 等工具。
 - [ ] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。保持 CLI 单文件独立可用，确认嵌入方无需引入外壳依赖。
