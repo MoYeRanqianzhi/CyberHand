@@ -377,9 +377,9 @@ impl Native {
     pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
         self.keyboard.monitor(stop, self.interrupt.token()).await
     }
-    pub fn refresh(&mut self) -> Result<()> {
+    pub fn refresh(&mut self) -> Result<Point> {
         self.primary = primary_display()?;
-        Ok(())
+        point()
     }
     pub fn primary(&self) -> &Display {
         &self.primary

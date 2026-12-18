@@ -35,6 +35,7 @@ pub(crate) struct Native {
     root: Window,
     monitors: Vec<Monitor>,
     xkb: bool,
+    xi_ready: Cell<bool>,
     mapping: RefCell<Vec<u32>>,
     map_changed: Cell<bool>,
     press_marker: Cell<Atom>,
@@ -836,6 +837,7 @@ impl Native {
             conn,
             monitors,
             xkb,
+            xi_ready: Cell::new(false),
             mapping: RefCell::default(),
             map_changed: Cell::new(false),
             press_marker: Cell::new(x11rb::NONE),
@@ -972,16 +974,22 @@ impl Native {
     async fn watch(&self, stop: &Stop, peers: Option<PeerKeys>) -> Result<()> {
         use tokio::io::{Interest, unix::AsyncFd};
         use xinput::XIEventMask as Mask;
-        let version = self
-            .conn
-            .xinput_xi_query_version(2, 1)?
-            .reply()
-            .context("stop keys require XInput 2.1")?;
-        ensure!(
-            (version.major_version, version.minor_version) >= (2, 1),
-            "stop keys require XInput 2.1"
-        );
-        let layout = self.layout()?;
+        // XI2 negotiates a protocol version for the connection. The
+        // subscription, held keys and layout still belong to this run.
+        if !self.xi_ready.get() {
+            let version = self
+                .conn
+                .xinput_xi_query_version(2, 1)?
+                .reply()
+                .context("stop keys require XInput 2.1")?;
+            ensure!(
+                (version.major_version, version.minor_version) >= (2, 1),
+                "stop keys require XInput 2.1"
+            );
+            self.xi_ready.set(true);
+        }
+        self.drain(&[])?;
+        self.map_changed.set(false);
         // SAFETY: RustConnection keeps this stream open and never replaces
         // its descriptor. The registration borrows it for this task only.
         let fd = unsafe {
@@ -1017,6 +1025,11 @@ impl Native {
         // between the two. Earlier transitions are already in the bitmap.
         let held = self.conn.query_keymap()?;
         armed.since = held.sequence_number();
+        // Flush the subscription and snapshot with the map and group.
+        // Leave queued transitions untouched until the matcher can see
+        // them, including any that arrived while reading the layout.
+        let (layout, symbols) = self.read_layout()?;
+        *self.mapping.borrow_mut() = symbols;
         let mut held = State {
             keys: held.reply()?.keys,
             ..Default::default()
@@ -1031,6 +1044,8 @@ impl Native {
             policy: stop.clone(),
             changed: false,
         }));
+        self.drain_keys(&[], armed.peers.as_mut(), armed.since)?;
+        self.validate_mapping(None)?;
         // Synchronous X11 replies may have already buffered keyboard events
         // in x11rb. Drain on *every* poll, even without a fresh socket edge.
         let mut expiry = None;
@@ -1059,12 +1074,16 @@ impl Native {
         .await
     }
 
-    pub fn refresh(&mut self) -> Result<()> {
+    pub fn refresh(&mut self) -> Result<Point> {
+        // As with a read-only observation, a warm activation needs both
+        // snapshots but neither request depends on the other's response.
+        let pointer = self.conn.query_pointer(self.root)?;
         refresh_monitors(&self.conn, self.root, &mut self.monitors)?;
+        let p = pointer.reply()?;
         // The next gesture resolves its keys from the live layout. Previous
         // notifications need not invalidate an otherwise reusable socket.
         while self.conn.poll_for_event()?.is_some() {}
-        Ok(())
+        Ok([p.root_x.into(), p.root_y.into()])
     }
     pub(super) fn pointer_window(&self) -> Result<Window> {
         let child = self.conn.query_pointer(self.root)?.reply()?.child;
@@ -1092,6 +1111,9 @@ impl Native {
     // the server's actual map and allow only our own temporary row to differ.
     fn check_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
         self.drain(&[])?;
+        self.validate_mapping(own)
+    }
+    fn validate_mapping(&self, own: Option<(u8, u32)>) -> Result<()> {
         if !self.map_changed.replace(false) && own.is_none() {
             return Ok(());
         }

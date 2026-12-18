@@ -585,12 +585,12 @@ impl Desktop {
     }
     // Reuse only the physical connection, never a previous gesture's state.
     pub(crate) fn refresh(&mut self) -> Result<()> {
-        self.native.refresh()?;
+        let at = self.native.refresh()?;
         self.native.interrupt = StopSource::default();
         self.native.releases = ReleaseErrors::default();
         self.selected = None;
         self.expected.set(State {
-            at: self.native.point()?,
+            at,
             ..State::default()
         });
         Ok(())
