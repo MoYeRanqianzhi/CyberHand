@@ -34,6 +34,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
     let h = (HEIGHT * 2.) as u32;
     let instance = instance();
     let mut line = Line::new(w, 2.);
+    let chinese = line.chinese;
     for (i, color) in [
         ("pearl", [235, 229, 224, 255]),
         ("night", [53, 34, 26, 255]),
@@ -56,6 +57,8 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             }
         }
         let bg = Backdrop::blur(&desktop, w, h, 2.);
+        // Exercise the wider English invitation even on CJK desktops.
+        line.chinese = chinese && i != "silk";
         line.resize(w, 2.);
         let mut frame = Frame {
             scale: 2.,
@@ -166,16 +169,45 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 if input.ready_to_speak() {
                     assert_eq!(frame.voice, VoiceUi::Ready);
                     assert_eq!(frame.voice_seconds, None);
-                    assert!((left..right).all(|x| alpha(x, mid - 9) < 20));
-                    assert!((left..right).any(|x| alpha(x, mid) > 100));
+                    // Outside the invitation both flanks should have
+                    // quiet dots, with no bars left over from speaking.
+                    let end = w / 2 - (frame.caret + 16. * frame.scale).ceil() as u32;
+                    for dots in [left..end, w - end..right] {
+                        assert!(dots.clone().all(|x| alpha(x, mid - 9) < 20));
+                        assert!(dots.clone().any(|x| alpha(x, mid) > 100), "{dots:?}");
+                    }
                 } else {
                     assert!((left..right).filter(|&x| alpha(x, mid) > 190).count() > 30);
                     assert!((left..right).any(|x| alpha(x, mid - 9) > 180));
                 }
                 if input.native() {
                     assert_eq!(left + right, w);
+                    // The glass layer owns these glyphs. A second copy
+                    // in the live contrast mask would paint over them.
+                    assert!(layer[pixel(0, h)..].iter().all(|&a| a == 0));
+                    let [x0, y0] = text_origin(h, frame.scale, line.height);
+                    // Sample the narrow highlight above the glyphs,
+                    // including the upward shift when a photo is present.
+                    let (center, top) = if input.ready_to_speak() {
+                        (w / 2, mid - 28)
+                    } else {
+                        ((x0 + frame.caret).round() as u32, mid - 24)
+                    };
+                    assert!(alpha(center, top + 1) > 180 && alpha(center, top - 10) < 20);
+                    let mut strokes = 0;
+                    for (j, &a) in line.mask.iter().enumerate() {
+                        if a < 240 {
+                            continue;
+                        }
+                        let x = x0 as u32 + j as u32 % line.width;
+                        let y = y0 as u32 + j as u32 / line.width;
+                        assert!(layer[pixel(x, y) + 2] > 225);
+                        strokes += 1;
+                    }
+                    assert!(strokes > 30);
                 } else {
                     assert!(left > w * 2 / 3);
+                    assert!(layer[pixel(0, h)..].iter().any(|&a| a > 190));
                 }
             }
             let clear = if input.native() {
@@ -251,6 +283,19 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 // by one quantization step on different backends.
                 let changed = baseline.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 3);
                 assert_eq!(changed, action == Action::Stop);
+            }
+            if input.native() && i == "split" {
+                // Drop and limit messages temporarily replace the meter
+                // and must reach the live desktop's regular text brush.
+                input.hovering_files = state == "native";
+                input.overflow = state == "waiting";
+                line.layout(&input, &mut frame);
+                renderer.update_text(&line);
+                frame.live = true;
+                let notice = live.draw(&renderer, &frame)?;
+                assert!(notice[pixel(0, h)..].iter().any(|&a| a > 190));
+                input.hovering_files = false;
+                input.overflow = false;
             }
             let Some(dir) = &dir else { continue };
             // Composite premultiplied pixels over the unblurred desktop.
