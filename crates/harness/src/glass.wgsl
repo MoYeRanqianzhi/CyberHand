@@ -480,33 +480,76 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
         let cross = segment(abs(delta), vec2f(0.), vec2f(4., 4.)) - .9;
         layer = coat(layer, vec3f(1.), inside(cross));
     }
-    if abs(q.y - u.info.x) < 20. {
-        let i = clamp(round((q.x - 90.) / 138.), 0., 2.);
-        let local = q - vec2f(90. + i * 138., u.info.x);
-        let d = box(local, vec2f(63., 18.), 18.);
-        let selected = u.exhibit.x == i + 1.;
-        let lit = u.exhibit.y == i + 1.;
-        let mixX = clamp(.5 + local.x / 126., 0., 1.);
-        let accent = mix(vec3f(.21, .83, 1.), vec3f(.79, .58, 1.), mixX);
-        layer = coat(layer, vec3f(.08, .15, .36), .16 * bell((d - 1.) / 1.45));
-        layer = coat(layer, mix(vec3f(.90, .95, 1.), accent, select(.21, .85, selected)),
-                     inside(d) * (.11 + select(0., .25, selected) + select(0., .14, lit)));
-        let rim = mix(accent, vec3f(1.), .56 - .33 * local.y / 18.);
-        layer = coat(layer, rim, select(.42, .93, selected || lit) * bell((d + .75) / .82));
-        if i < 2. {
-            let spot = local + vec2f(42., 0.);
-            let tone = smoothstep(-5., 5., spot.y + .35 * spot.x);
-            let warm = mix(vec3f(1., .82, .55), vec3f(.97, .38, .57), tone);
-            let cool = mix(vec3f(.53, .97, 1.), vec3f(.31, .38, 1.), tone);
-            layer = coat(layer, vec3f(.92, 1., 1.), .82 * inside(length(spot) - 6.6));
-            layer = coat(layer, select(warm, cool, i == 1.), inside(length(spot) - 5.5));
+    // The active row is independent of the image palette. Typing into
+    // the final row must not change the picture under discussion.
+    let row = clamp(round((q.y - u.info.x) / u.info.y), 0., 2.);
+    let local = q - vec2f(228., u.info.x + row * u.info.y);
+    if abs(local.y) < 21. {
+        let d = box(local, vec2f(208., 18.), 12.);
+        let selected = u.hover == row + 1.;
+        let lit = u.exhibit.y == row + 1. || (row == 2. && u.exhibit.y == 6.);
+        let mixX = clamp(.5 + local.x / 416., 0., 1.);
+        let accent = mix(vec3f(.20, .79, 1.), vec3f(.72, .59, 1.), mixX);
+        let pearl = vec3f(.97, .99, 1.);
+        let shadow = vec3f(.06, .14, .35);
+        let fill = select(.055, .24, selected) + select(0., .10, lit);
+        layer = coat(layer, shadow, .13 * bell((d - .75) / 1.45));
+        layer = coat(layer, mix(pearl, accent, select(.25, .86, selected)), fill * inside(d));
+        let rim = mix(accent, pearl, .49 - .39 * local.y / 18.);
+        layer = coat(layer, rim, select(.28, .86, selected || lit) * bell((d + .68) / .74));
+        let spot = local + vec2f(186., 0.);
+        let end = local - vec2f(186., 0.);
+        if row < 2. {
+            let tone = smoothstep(-6., 6., spot.y + .35 * spot.x);
+            let warm = mix(vec3f(1., .86, .52), vec3f(.96, .31, .52), tone);
+            let cool = mix(vec3f(.46, .94, 1.), vec3f(.31, .38, 1.), tone);
+            let disc = length(spot) - 6.6;
+            layer = coat(layer, shadow, .45 * bell((disc - .8) / 1.45));
+            layer = coat(layer, select(warm, cool, row == 1.), inside(disc));
+            layer = coat(layer, pearl, .81 * bell(disc / .72) + .16 * inside(disc + 3.));
+            if selected {
+                let a = segment(end, vec2f(-5., .1), vec2f(-1.3, 3.7));
+                let b = segment(end, vec2f(-1.3, 3.7), vec2f(5.4, -3.7));
+                let check = min(a, b) - 1.14;
+                layer = coat(layer, shadow, .72 * bell(check / 1.36));
+                layer = coat(layer, pearl, inside(check));
+            }
+        } else {
+            // The pencil and submit arrow sit outside the editable strip.
+            let pen = vec2f(spot.x - spot.y, spot.x + spot.y) * .7071;
+            let tip = max(abs(pen.y) - (pen.x + 8.) * .66, -pen.x - 8.);
+            let pencil = max(box(pen, vec2f(7.8, 2.), .7), max(tip, .63 - abs(pen.x - 4.1)));
+            layer = coat(layer, shadow, .53 * bell(pencil / 1.25));
+            layer = coat(layer, mix(pearl, accent, .29), inside(pencil));
+            if u.action == 1. {
+                let radius = length(end) - 11.5;
+                layer = coat(layer, shadow, .38 * bell(radius / 1.6));
+                layer = coat(layer, mix(accent, vec3f(.15, .35, .9), .52),
+                             select(.64, .91, u.exhibit.y == 6.) * inside(radius));
+                layer = coat(layer, pearl, .74 * bell((radius + .53) / .74));
+                let stem = segment(end, vec2f(0., -4.6), vec2f(0., 4.8));
+                let head = segment(vec2f(abs(end.x), end.y), vec2f(0., -4.6), vec2f(4.3, -.3));
+                layer = coat(layer, pearl, inside(min(stem, head) - .95));
+            }
+            if selected && abs(local.y) < 10. {
+                let x = q.x * u.scale;
+                if x >= min(u.anchor, u.caret) && x < max(u.anchor, u.caret) {
+                    layer = coat(layer, vec3f(.16, .50, 1.), .38);
+                }
+                if x >= u.composition.x && x < u.composition.y && local.y > 8.4 {
+                    layer = coat(layer, vec3f(.22, .54, 1.), .91);
+                }
+                let cursor = abs(x - u.caret) - .74 * u.scale;
+                layer = coat(layer, shadow, .64 * u.blink * bell(cursor / 1.4));
+                layer = coat(layer, vec3f(.71, .96, 1.), u.blink * inside(cursor / u.scale));
+            }
         }
     }
     return glassCursor(q, layer);
 }
 
-// A separate, non-activating window uses the same pipeline. The fitted
-// image is never sampled from the square card, even for panoramas.
+// Popup surfaces share the pipeline. The fitted image is never sampled
+// from the square card, even for panoramas.
 fn details(frag: vec2f) -> vec4f {
     let extent = u.pixels / u.scale;
     let q = frag / u.scale;

@@ -34,7 +34,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Ime, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window, WindowId, WindowLevel},
@@ -224,7 +224,7 @@ impl Preview {
     fn microphone_notice(&mut self) {
         self.notice(
             "麦克风不可用，请检查设备和权限",
-            "Check microphone access and device",
+            "Check mic and permissions",
         );
     }
 
@@ -396,7 +396,7 @@ impl Preview {
     fn limit_notice(&mut self) {
         self.notice(
             "本段已满 10 分钟，请发送或重录",
-            "10-minute limit. Send or retake",
+            "10 min limit. Send or retake",
         );
     }
 
@@ -418,7 +418,7 @@ impl Preview {
         if self.input.native() && self.input.recording() != audio::State::Off {
             let snapshot = self.recorder.snapshot();
             if snapshot.failed || !snapshot.ready {
-                self.notice("尚未收到录音，请稍候或重录", "No audio yet. Wait or retake");
+                self.notice("尚未收到录音，请稍候或重录", "No audio yet. Wait or retry");
                 return;
             }
         }
@@ -471,6 +471,18 @@ impl Preview {
     }
 
     fn handle(&mut self, event: WindowEvent, events: &ActiveEventLoop) -> Result<()> {
+        // Some window managers deliver a key to the original owner while
+        // the popup is taking focus. An answer must never edit the task.
+        if self.showcase.is_some()
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::ModifiersChanged(_)
+            )
+        {
+            return self.show_event(event);
+        }
         match event {
             WindowEvent::CloseRequested => self.request = Some(Command::Hide),
             WindowEvent::ScaleFactorChanged {
@@ -577,9 +589,6 @@ impl Preview {
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if self.panel.settings => {}
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
-                if let Some(card) = &mut self.showcase {
-                    card.leave();
-                }
                 self.tooltip.aim(None);
                 self.dragging = false;
                 self.pressed = None;
@@ -588,28 +597,16 @@ impl Preview {
             }
             // Disabling the IME does not retract events already queued
             // for the old editor. The voice strip has its own byte offsets.
-            WindowEvent::Ime(_) if self.input.native() => {}
-            WindowEvent::Ime(Ime::Preedit(text, cursor))
-                if !text.is_empty() || !self.input.pending.is_empty() =>
-            {
-                self.input.pending_cursor = cursor.map_or(text.len(), |c| c.0);
-                self.input.pending = text;
-                self.update();
-            }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                self.input.replace(&text);
-                self.update();
-            }
-            WindowEvent::Ime(Ime::Disabled) if !self.input.pending.is_empty() => {
-                self.input.pending.clear();
-                self.update();
+            WindowEvent::Ime(event) if !self.input.native() => {
+                if self.input.ime(event) {
+                    self.update();
+                }
             }
             WindowEvent::KeyboardInput {
                 event: key,
                 is_synthetic: false,
                 ..
             } if key.state.is_pressed() && self.input.pending.is_empty() => {
-                let shift = self.modifiers.shift_key();
                 match key.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => {
                         if key.repeat {
@@ -626,8 +623,6 @@ impl Preview {
                             }
                             self.panel = Panel::default();
                             self.update();
-                        } else if self.showcase.take().is_some() {
-                            self.window.request_redraw();
                         } else if self.input.cancel_voice() {
                             self.update();
                         } else {
@@ -663,22 +658,7 @@ impl Preview {
                         self.input.delete_voice_file();
                     }
                     _ if self.input.native() => return Ok(()),
-                    Key::Character("z" | "Z") if self.modifiers.control_key() => self.input.undo(),
-                    Key::Named(NamedKey::ArrowLeft) => self.input.step(false, shift),
-                    Key::Named(NamedKey::ArrowRight) => self.input.step(true, shift),
-                    Key::Named(NamedKey::Home) => self.input.place(0, shift),
-                    Key::Named(NamedKey::End) => self.input.place(usize::MAX, shift),
-                    Key::Named(NamedKey::Backspace) => self.input.delete(false),
-                    Key::Named(NamedKey::Delete) => self.input.delete(true),
-                    Key::Character("a" | "A") if self.modifiers.control_key() => {
-                        self.input.place(0, false);
-                        self.input.place(usize::MAX, true);
-                    }
-                    _ if !self.modifiers.control_key() && !self.modifiers.super_key() => {
-                        if let Some(s) = key.text {
-                            self.input.replace(&s);
-                        }
-                    }
+                    _ if self.input.edit_key(&key, self.modifiers) => {}
                     _ => return Ok(()),
                 }
                 self.update();
@@ -764,6 +744,10 @@ impl Preview {
                 ..
             } => {
                 if state == ElementState::Pressed {
+                    if self.showcase.take().is_some() {
+                        self.focus();
+                        self.ime_location();
+                    }
                     self.tooltip.aim(None);
                     let target = self.target();
                     if target == Target::Handle {
@@ -864,8 +848,10 @@ impl App {
 
     fn reveal(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
         if let Some(v) = &mut self.preview {
+            if let Some(card) = &v.showcase {
+                return tooltip::Popup::focus(&card.window);
+            }
             if shortcut
-                && v.showcase.is_none()
                 && (!v.panel.active() || v.panel.expires.is_some())
                 && v.input.segment(Segment::Begin)
             {
@@ -907,7 +893,9 @@ impl App {
         self.show(events)?;
         let v = self.preview.as_mut().unwrap();
         v.tooltip.aim(None);
-        v.showcase = None;
+        if v.showcase.take().is_some() {
+            v.focus();
+        }
         v.window
             .set_ime_allowed(!panel.settings && !v.input.native());
         v.panel = panel;
@@ -1027,6 +1015,7 @@ impl App {
                     v,
                     self.controls.app.glass_cursor,
                 )?);
+                v.refresh = false;
             }
             Settings => self.panel(events, c.settings())?,
             Capture => self.panel(events, c.shortcuts(None))?,

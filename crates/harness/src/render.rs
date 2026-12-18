@@ -614,14 +614,24 @@ impl Renderer {
     }
 
     pub fn update_text(&self, line: &Line) {
+        self.update_ink([0, 0], line.width, line.height, &line.mask);
+    }
+
+    pub fn update_ink(&self, [x, y]: [u32; 2], width: u32, height: u32, mask: &[u8]) {
+        let mut destination = self.text.as_image_copy();
+        destination.origin = Origin3d { x, y, z: 0 };
         self.gpu.queue.write_texture(
-            self.text.as_image_copy(),
-            &line.mask,
+            destination,
+            mask,
             TexelCopyBufferLayout {
-                bytes_per_row: Some(line.width),
+                bytes_per_row: Some(width),
                 ..Default::default()
             },
-            self.text.size(),
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
     }
 

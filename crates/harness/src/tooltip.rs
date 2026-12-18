@@ -114,6 +114,22 @@ impl Preview {
 }
 
 impl Popup {
+    /// Menus and questions need a keyboard target. An X11 override-redirect
+    /// surface has no window manager to handle an activation request.
+    pub fn focus(window: &Window) -> Result<()> {
+        #[cfg(windows)]
+        window.focus_window();
+        #[cfg(target_os = "linux")]
+        {
+            use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+            let id = crate::placement::x11_id(window)?;
+            let (conn, _) = x11rb::connect(None)?;
+            conn.set_input_focus(InputFocus::POINTER_ROOT, id, x11rb::CURRENT_TIME)?
+                .check()?;
+        }
+        Ok(())
+    }
+
     pub fn redraw(&mut self) -> Result<()> {
         self.canvas.draw(&self.frame)
     }

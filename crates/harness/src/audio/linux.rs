@@ -131,13 +131,19 @@ fn server() -> Result<CString> {
     local_socket(&format!("{runtime}/native"))
 }
 
+// The server may group multiple 20 ms periods into a single fragment.
+// Bound the initial fragment by the same half-second queue we request.
+const MAX_FRAGMENT: usize = RATE / 2;
+const WINDOW: usize = 4 * BLOCK;
+
 // Some desktop bridges replay buffered device packets at many times the
 // sample rate when a source is reopened. Such packets can predate the
 // gesture, including speech during a pause. Do not publish the initial
 // samples until the source follows its clock. Keep normal onsets intact.
 struct Startup {
-    first: Option<Instant>,
-    prefix: Zeroizing<[i16; 4 * BLOCK]>,
+    opened: Instant,
+    first: Option<(Instant, usize)>,
+    prefix: Zeroizing<[i16; MAX_FRAGMENT + WINDOW]>,
     len: usize,
     draining: bool,
     live: bool,
@@ -146,8 +152,9 @@ struct Startup {
 impl Startup {
     fn new() -> Self {
         Self {
+            opened: Instant::now(),
             first: None,
-            prefix: Zeroizing::new([0; 4 * BLOCK]),
+            prefix: Zeroizing::new([0; MAX_FRAGMENT + WINDOW]),
             len: 0,
             draining: false,
             live: false,
@@ -155,40 +162,44 @@ impl Startup {
     }
 
     fn push(&mut self, now: Instant, take: &mut Take, pcm: Option<&[i16]>, frames: usize) {
-        if !self.live {
-            let start = *self.first.get_or_insert(now);
-            // Check a 40 ms span with one 10 ms period of scheduling
-            // tolerance. During a burst, count packets without copying
-            // any more bytes. Only resume on a paced packet.
-            let elapsed = now.duration_since(start);
-            if self.len + frames > self.prefix.len() {
-                let minimum = self.len.saturating_sub(BLOCK).max(BLOCK);
-                if elapsed.as_micros() * (RATE as u128) < minimum as u128 * 1_000_000 {
-                    if !self.draining {
-                        self.prefix.as_mut_slice().zeroize();
-                    }
-                    self.draining = true;
-                    self.first = Some(now);
-                    self.len = 0;
-                } else {
-                    if !self.draining {
-                        take.append(Some(&self.prefix[..self.len]), self.len);
-                        self.prefix.as_mut_slice().zeroize();
-                    }
-                    self.live = true;
-                }
-            }
-            if !self.live {
-                if !self.draining
-                    && let Some(data) = pcm
-                {
-                    self.prefix[self.len..self.len + frames].copy_from_slice(data);
-                }
-                self.len += frames;
-                return;
-            }
+        if self.live {
+            take.append(pcm, frames);
+            return;
         }
-        take.append(pcm, frames);
+        // The first fragment was already complete at the first timestamp.
+        // Only the following samples measure elapsed time. Allow one 10 ms
+        // period of jitter and reject data older than the device opening.
+        let (first, initial) = *self.first.get_or_insert((now, frames));
+        let following = self.len + frames - initial;
+        let ahead = |since, count: usize| {
+            now.duration_since(since).as_micros() * (RATE as u128)
+                < count.saturating_sub(BLOCK) as u128 * 1_000_000
+        };
+        if (self.len == 0 && (frames > MAX_FRAGMENT || ahead(self.opened, frames)))
+            || (following >= WINDOW && ahead(first, following))
+        {
+            // During a burst count packets without copying their contents.
+            if !self.draining {
+                self.prefix[..self.len].zeroize();
+            }
+            self.draining = true;
+            self.first = Some((now, frames));
+            self.len = frames;
+        } else if following < WINDOW {
+            if !self.draining
+                && let Some(data) = pcm
+            {
+                self.prefix[self.len..self.len + frames].copy_from_slice(data);
+            }
+            self.len += frames;
+        } else {
+            if !self.draining {
+                take.append(Some(&self.prefix[..self.len]), self.len);
+                self.prefix[..self.len].zeroize();
+            }
+            self.live = true;
+            take.append(pcm, frames);
+        }
     }
 }
 
@@ -247,7 +258,7 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
                     channels: 1,
                 };
                 let attr = BufferAttr {
-                    maxlength: RATE as u32,
+                    maxlength: (MAX_FRAGMENT * 2) as u32,
                     tlength: u32::MAX,
                     prebuf: u32::MAX,
                     minreq: u32::MAX,
@@ -335,7 +346,7 @@ mod tests {
     fn ordinary_input_preserves_its_first_samples_and_silence() -> Result<()> {
         let mut take = Take::new(Default::default())?;
         let mut start = Startup::new();
-        let mut now = Instant::now();
+        let mut now = start.opened + Duration::from_millis(20);
         for index in 0..5 {
             let data = [index; BLOCK * 2];
             start.push(
@@ -350,6 +361,47 @@ mod tests {
         assert_eq!(take.pcm[0], 0);
         assert_eq!(take.pcm[BLOCK * 2], 1);
         assert_eq!(take.pcm.last(), Some(&4));
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_first_fragment_does_not_clip_the_start_of_a_word() -> Result<()> {
+        // A delayed first callback can combine several periods. Later
+        // packets still arrive at the real sample rate.
+        let mut take = Take::new(Default::default())?;
+        let mut start = Startup::new();
+        let now = start.opened + Duration::from_millis(60);
+        let onset = [17; 6 * BLOCK];
+        start.push(now, &mut take, Some(&onset), onset.len());
+        for delay in [20, 40, 60, 80] {
+            start.push(
+                now + Duration::from_millis(delay),
+                &mut take,
+                None,
+                2 * BLOCK,
+            );
+        }
+        assert_eq!(take.pcm.len(), BLOCK * 14);
+        assert_eq!(&take.pcm[..onset.len()], &onset);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fragment_older_than_the_recording_is_discarded_even_if_the_rest_is_live() -> Result<()> {
+        let mut take = Take::new(Default::default())?;
+        let mut start = Startup::new();
+        let now = start.opened + Duration::from_millis(5);
+        let stale = [1; 6 * BLOCK];
+        start.push(now, &mut take, Some(&stale), stale.len());
+        for delay in [20, 40, 60, 80] {
+            start.push(
+                now + Duration::from_millis(delay),
+                &mut take,
+                Some(&[2; BLOCK * 2]),
+                BLOCK * 2,
+            );
+        }
+        assert!(!take.pcm.is_empty() && take.pcm.iter().all(|&s| s == 2));
         Ok(())
     }
 
