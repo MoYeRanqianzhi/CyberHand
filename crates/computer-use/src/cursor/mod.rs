@@ -463,12 +463,13 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
     })
 }
 
-// The OS retains the composited bitmap. Keep at most one surface and two
-// fonts during a burst, independent of the number of tasks or captions.
+// Keep at most one native surface and two fonts during a burst,
+// independent of the number of tasks or captions.
 struct Surface {
     window: Window,
     renderers: [Option<render::Renderer>; 3],
     placement: Option<render::Placement>,
+    captions: render::Captions,
     last: Option<Point>,
 }
 
@@ -478,6 +479,7 @@ impl Surface {
             window: Window::new()?,
             renderers: Default::default(),
             placement: None,
+            captions: render::Captions::default(),
             last: None,
         })
     }
@@ -498,6 +500,7 @@ impl Surface {
             // Keep the loaded fonts across monitors. Only the rasterized
             // surface and its rounded hotspot depend on scale and edges.
             self.placement = None;
+            self.captions = render::Captions::default();
         }
         if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
             if resume || self.last != Some(at) {
@@ -505,12 +508,18 @@ impl Surface {
                     .reposition(origin, view.follow, self.last.is_none())?;
             }
         } else {
-            let renderer = self.renderers[render::Renderer::slot(view)]
-                .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
-            renderer.scale = self.window.scale;
-            let (pix, placement) = renderer.render(view, at, self.window.edge())?;
+            let (pix, placement) = match self.captions.take(view, at) {
+                Some(pair) => pair,
+                None => {
+                    let renderer = self.renderers[render::Renderer::slot(view)]
+                        .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
+                    renderer.scale = self.window.scale;
+                    renderer.render(view, at, self.window.edge())?
+                }
+            };
             self.window.show(&pix, placement.origin(at), view.follow)?;
-            self.placement = Some(placement);
+            self.captions
+                .record(view, pix, self.placement.replace(placement));
         }
         self.last = Some(at);
         Ok(())
@@ -578,6 +587,7 @@ fn render_loop(
             Ok(None) => {
                 if let Some(s) = &mut surface {
                     s.window.park()?;
+                    s.captions = render::Captions::default();
                     s.last = None;
                 }
                 v = View::default();

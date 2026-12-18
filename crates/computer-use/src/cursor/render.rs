@@ -85,6 +85,40 @@ impl Placement {
     }
 }
 
+// A connected pointer with action summaries alternates between the
+// action and the waiting caption. Retain only those two small rasters.
+// The placement of the uploaded one stays with the native surface so
+// moving an unchanged pointer never requires another pixel upload.
+#[derive(Default)]
+pub(super) struct Captions {
+    uploaded: Option<Pixmap>,
+    previous: Option<(Pixmap, Placement)>,
+}
+
+impl Captions {
+    pub fn take(&mut self, view: &View, at: Point) -> Option<(Pixmap, Placement)> {
+        // The same appearance and edge checks apply in either position.
+        // A miss also evicts the older entry before any new allocation.
+        self.previous
+            .take()
+            .filter(|(_, placement)| placement.reuse(view, at).is_some())
+    }
+
+    pub fn record(&mut self, view: &View, pix: Pixmap, old: Option<Placement>) {
+        // Keep the cap independent of font dimensions and monitor DPI.
+        // Other views use only the bitmap already held by the window.
+        if view.connected
+            && view.follow
+            && !view.summary.is_empty()
+            && pix.data().len() <= 256 << 10
+        {
+            self.previous = self.uploaded.replace(pix).zip(old);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 fn font(chinese: bool) -> Option<FontFile> {
     #[cfg(windows)]
     let fonts = {
@@ -281,7 +315,11 @@ impl Renderer {
             (8., 8., 25., 25.)
         };
         let placement = Placement {
-            view: v.clone(),
+            // A raster does not need the connection's wake handle.
+            view: View {
+                idle: None,
+                ..v.clone()
+            },
             offset: [(s * ox).round() as i32, (s * oy).round() as i32],
             limit,
             flipped,
@@ -394,6 +432,81 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn alternating_captions_reuse_only_exact_pixels_within_budget() -> Result<()> {
+        let mut active = View {
+            name: "CyberHand".into(),
+            title: "Action".into(),
+            summary: "Working".into(),
+            connected: true,
+            follow: true,
+            color: 0x2563eb,
+            ..Default::default()
+        };
+        let waiting = View {
+            summary: "Waiting".into(),
+            ..active.clone()
+        };
+        let renderer = Renderer::new(1.25, &active);
+        let screen = [1280, 800];
+        let mut captions = Captions::default();
+        let mut placed = None;
+        for (i, view) in [&active, &waiting, &active, &waiting]
+            .into_iter()
+            .enumerate()
+        {
+            let at = [200 + i as i32, 300];
+            let expected = renderer.render(view, at, screen)?;
+            let cached = captions.take(view, at);
+            assert_eq!(cached.is_some(), i >= 2);
+            let (pix, placement) = match cached {
+                Some(pair) => {
+                    assert_eq!(pair.0.data(), expected.0.data());
+                    assert_eq!(pair.1.origin(at), expected.1.origin(at));
+                    pair
+                }
+                None => expected,
+            };
+            captions.record(view, pix, placed.replace(placement));
+        }
+
+        // The previous caption is the action. A new title, summary,
+        // highlight or monitor edge can change the pixels at the tip.
+        let previous = &captions.previous.as_ref().unwrap().1;
+        for changed in [
+            View {
+                title: "Other".into(),
+                ..active.clone()
+            },
+            View {
+                summary: "Changed".into(),
+                ..active.clone()
+            },
+            View {
+                pulse: true,
+                ..active.clone()
+            },
+            View {
+                color: 0,
+                ..active.clone()
+            },
+        ] {
+            assert!(previous.reuse(&changed, [200, 300]).is_none());
+        }
+        if renderer.font.is_some() {
+            assert!(previous.reuse(&active, [1279, 799]).is_none());
+        }
+        active.name.push('!');
+        assert!(captions.take(&active, [200, 300]).is_none());
+        assert!(captions.previous.is_none());
+        captions.record(&active, Pixmap::new(257, 256).unwrap(), placed);
+        assert!(captions.uploaded.is_none());
+        active.connected = false;
+        captions.record(&active, Pixmap::new(20, 20).unwrap(), None);
+        assert!(captions.uploaded.is_none());
+        Ok(())
+    }
+
     #[test]
     fn single_line_badge_fits_between_neighboring_labels() -> Result<()> {
         let view = View {
