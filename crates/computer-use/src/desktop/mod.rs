@@ -713,8 +713,16 @@ impl Desktop {
         let start = Instant::now();
         let mut next_window_check = 100;
         let mut previous = points[0];
+        #[cfg(target_os = "linux")]
+        let mut next_motion = start;
         for (point, offset) in stroke_path(points, duration_ms) {
             let deadline = start + Duration::from_millis(offset);
+            // After a stalled X server or a held user key, overdue moves
+            // can all arrive in the same millisecond. X11 clients such as
+            // Tk merge queued motion and lose corners. Catch up between
+            // the original deadlines without sending a burst of moves.
+            #[cfg(target_os = "linux")]
+            let deadline = deadline.max(next_motion);
             if deadline > Instant::now() {
                 sleep_until(deadline).await;
             } else {
@@ -744,6 +752,13 @@ impl Desktop {
             } else {
                 self.move_to(point).await?;
                 previous = point;
+                #[cfg(target_os = "linux")]
+                {
+                    // Start at the acknowledged move, including any wait
+                    // for input. Half the minimum segment time leaves room
+                    // to regain the original schedule after a short stall.
+                    next_motion = Instant::now() + Duration::from_millis(2);
+                }
             }
         }
         hold.release()

@@ -458,10 +458,23 @@ def exercise(binary, env):
         assert not keyboard.held()
         print(how, "interrupted a held chord", flush=True)
 
-    def draw(send, points, duration, mode):
+    def draw(send, points, duration, mode, *, pause=False):
         events.clear()
         args = ["stroke", "--duration-ms", str(duration), *(str(n) for p in points for n in p)]
         result = worker.submit(send, *args)
+        if pause:
+            # Block input for nine 8 ms segments. Draining the backlog
+            # immediately after release lets Tk fold several corners
+            # into a single motion event even on a responsive desktop.
+            pump(lambda: len(events) >= 9 or result.done())
+            assert not result.done()
+            key = keyboard.code(keyboard.display, 0xffc9)  # F12
+            assert key
+            keyboard.user_key(key, True)
+            try:
+                time.sleep(.072)
+            finally:
+                keyboard.user_key(key, False)
         pump(result.done)
         response = result.result()
         execution = "once" if mode == "once" else "daemon"
@@ -473,6 +486,11 @@ def exercise(binary, env):
         actual = iter(e[1] for e in events if e[0] == "move")
         for a, b in zip(points, points[1:]):
             assert a == b or b in actual, (b, events)
+        if pause:
+            # Server timestamps expose a burst even if this particular
+            # run happened to dispatch every move before the next one.
+            times = [t for kind, _, t, _ in events if kind == "move"]
+            assert all(a != b for a, b in zip(times, times[1:])), times
         elapsed = (events[-1][2] - events[0][2]) % 2**32
         assert duration - 10 <= elapsed <= duration + 500, (duration, elapsed)
         print(mode, len(points), "vertices", len(events)-2, "moves", elapsed, "ms", flush=True)
@@ -552,6 +570,8 @@ def exercise(binary, env):
             if "--output" in sys.argv:
                 with Path(sys.argv[sys.argv.index("--output")+1]).open("xb") as f:
                     f.write(raw)
+            corners = [(130 + i * 13, 325 + i % 2 * 24) for i in range(61)]
+            draw(send, corners, 480, "connect", pause=True)
             events.clear()
             previous = window.winfo_pointerxy()
             bad = send("stroke", "--duration-ms", "80", "100", "780", "500", "780", "1600", "800")
