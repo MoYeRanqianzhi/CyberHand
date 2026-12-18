@@ -616,7 +616,6 @@ impl Preview {
                 match logical.as_ref() {
                     Key::Named(NamedKey::Escape) => {
                         self.panel = Panel::default();
-                        self.window.set_ime_allowed(!self.input.native());
                         self.update();
                     }
                     Key::Named(n @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
@@ -829,7 +828,6 @@ impl Preview {
                     if self.panel.settings {
                         self.pressed = None;
                         self.panel = Panel::default();
-                        self.window.set_ime_allowed(!self.input.native());
                         self.window.request_redraw();
                         return Ok(());
                     }
@@ -1135,7 +1133,6 @@ impl App {
                     v.recorder.select(self.controls.microphone.as_deref());
                     v.update();
                     v.notice("仅本次运行生效", "Applied for this session");
-                    v.window.set_ime_allowed(!v.input.native());
                 }
             }
             Capture => self.panel(events, c.shortcuts(None))?,
@@ -1257,6 +1254,7 @@ impl App {
             }
         }
         let task = v.input.task;
+        let picking = v.panel.settings;
         if v.window.id() == id {
             v.handle(event, events)?;
         } else {
@@ -1279,6 +1277,16 @@ impl App {
         }
         if let Some(cmd) = command {
             self.execute(events, cmd)?;
+        }
+        // A disconnect or a dropped file can dismiss the device list
+        // without a click or Esc. Restore composition only after the
+        // final panel is known, never between two settings pickers.
+        if picking
+            && let Some(v) = &self.preview
+            && !v.panel.settings
+            && !v.input.native()
+        {
+            v.window.set_ime_allowed(true);
         }
         Ok(())
     }
