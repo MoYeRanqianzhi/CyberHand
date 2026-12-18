@@ -311,6 +311,55 @@ async fn voice_scope_ends_at_handoff_even_when_the_conversation_continues() -> R
 }
 
 #[tokio::test]
+async fn ambiguous_targets_are_rejected_before_opening_the_desktop() -> Result<()> {
+    let peer = Peer::new().await?;
+    let proc = peer.start(&["inspect a window"], None).await?;
+    let first = peer.request().await?;
+    first
+        .calls(&[
+            (
+                "computer_exec",
+                json!({"task":"inspect","input":"accessibility","window_id":"w-1","app":"title"}),
+            ),
+            (
+                "computer_use",
+                json!({"observe":"snapshot","window_id":"w-1","app":""}),
+            ),
+            (
+                "computer_use",
+                json!({"observe":"snapshot","display":"other"}),
+            ),
+            (
+                "computer_exec",
+                json!({"task":"inspect","input":"coordinate","window_id":"w-1"}),
+            ),
+        ])
+        .await?;
+    let next = peer.request().await?;
+    let errors: Vec<_> = next.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(errors.len(), 4);
+    assert!(errors.iter().all(|error| error.contains("No actions ran")));
+    assert!(
+        errors[..2]
+            .iter()
+            .all(|error| error.contains("keep window_id and omit app"))
+    );
+    assert!(errors[2].contains("Omit display"));
+    assert!(errors[3].contains("Only accessibility"));
+    next.handoff("rejected").await?;
+    let result = end(proc, true).await?;
+    assert!(result.get("desktop_session").is_none());
+    assert!(!peer.root.path().join("sessions").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn hosted_search_uses_only_the_selected_protocol() -> Result<()> {
     let p = Peer::new().await?;
     p.configure(json!({"model":"local/main","search":{"base_url":p.url(),"api_key_env":"TEST_RETRIEVAL_KEY"}}))?;

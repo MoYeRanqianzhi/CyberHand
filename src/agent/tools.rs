@@ -20,7 +20,22 @@ impl Host {
     pub(super) fn tools(&self) -> Vec<Tool> {
         let s = json!({"type":"string"});
         let offset = json!({"type":"integer","minimum":0});
-        let target = json!({"display":s,"app":s,"window_id":s});
+        // A selector is exclusive. Explain the fields on both tools so a
+        // model can reuse an exact window without also guessing its title.
+        let target = json!({
+            "display":{
+                "type":"string","minLength":1,
+                "description":"Coordinate input only. Use an ID from list-displays. Omit for the primary screen."
+            },
+            "app":{
+                "type":"string","minLength":1,
+                "description":"Accessibility only. Name filter for finding a window. Omit when using window_id."
+            },
+            "window_id":{
+                "type":"string","minLength":1,
+                "description":"Accessibility only. Use the exact window ID. Omit app and display entirely."
+            }
+        });
         let mut direct = target.clone();
         direct["observe"] = json!({"type":"string","enum":["screenshot","snapshot","list-displays","list-windows","pointer"]});
         direct["region"] = json!({"type":"object","description":"Optional screenshot crop {at:[x,y],size:[width,height]} in display pixels."});
@@ -80,7 +95,10 @@ impl Host {
         if !env.config.exec.model.is_empty() {
             let mut delegate = target;
             delegate["task"] = s.clone();
-            delegate["input"] = json!({"type":"string","enum":["coordinate","accessibility"]});
+            delegate["input"] = json!({
+                "type":"string","enum":["coordinate","accessibility"],
+                "description":"Defaults to coordinate. Set accessibility when targeting a window."
+            });
             tools.push(tool(
                 "computer_exec",
                 "Delegate a desktop task to the configured execution model. Shares the current desktop task with computer_use. Inspect the returned status before continuing.",

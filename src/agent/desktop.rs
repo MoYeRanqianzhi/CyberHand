@@ -94,6 +94,24 @@ impl Host {
             options.app = direct.app;
             options.window_id = direct.window_id;
         }
+        // Give model-facing field names and a concrete correction before
+        // starting a desktop journal or contacting an execution model. Never
+        // pick one of two conflicting targets on the model's behalf.
+        if options.input == Input::Accessibility {
+            ensure!(
+                options.app.is_none() || options.window_id.is_none(),
+                "Conflicting window selectors. For an exact window, keep window_id and omit app entirely. No actions ran."
+            );
+            ensure!(
+                options.display.is_none(),
+                "Omit display for accessibility. No actions ran."
+            );
+        } else {
+            ensure!(
+                options.app.is_none() && options.window_id.is_none(),
+                "Only accessibility accepts app or window_id. Use accessibility for a window or omit both for coordinates. No actions ran."
+            );
+        }
         let env = &self.env;
         if self.desktop.computer.is_none() {
             self.desktop.computer = Some(Computer::new(env.home.clone())?);
