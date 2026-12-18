@@ -18,7 +18,10 @@ use std::{
     env,
     hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixListener, UnixStream},
+    },
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -34,23 +37,27 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub struct Tray {
     latest: Arc<Mutex<Option<Menu>>>,
-    wake: UnixStream,
+    wake: Option<UnixStream>,
 }
 
 impl Tray {
     pub fn start(proxy: EventLoopProxy<Event>) -> Result<Option<Self>> {
-        // Without a session bus the window stays independent. In particular
-        // libdbus must never autolaunch a companion process for this UI.
-        ensure!(
-            env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|v| v.starts_with("unix:")),
-            "no local session bus"
-        );
-        let mut channel = Channel::get_private(BusType::Session)?;
-        channel.set_watch_enabled(true);
-        let conn = Connection::from(channel);
+        // A bare X11 session can recall a parked draft without a panel or
+        // even a session bus. Never let libdbus launch a helper program.
         let mut hash = DefaultHasher::new();
         env::var_os("DISPLAY").hash(&mut hash);
         let service = format!("org.cyberhand.Harness.x{:x}", hash.finish());
+        let address = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+        let Some(mut channel) = address
+            .split(';')
+            .all(|s| s.starts_with("unix:"))
+            .then(|| Channel::get_private(BusType::Session).ok())
+            .flatten()
+        else {
+            return Self::without_bus(&service, proxy);
+        };
+        channel.set_watch_enabled(true);
+        let conn = Connection::from(channel);
         if conn.request_name(service.as_str(), false, false, true)?
             != RequestNameReply::PrimaryOwner
         {
@@ -69,14 +76,60 @@ impl Tray {
                 let _ = proxy.send_event(Event::Available(false));
             }
         })?;
-        Ok(Some(Self { latest, wake }))
+        // Activation is available whether or not a panel owns the watcher.
+        Ok(Some(Self {
+            latest,
+            wake: Some(wake),
+        }))
+    }
+
+    // A Linux abstract socket is automatically released at process exit.
+    // Both ends check kernel-supplied credentials. Connecting can only show
+    // the window, it never transports a path, a command or a draft.
+    fn without_bus(name: &str, proxy: EventLoopProxy<Event>) -> Result<Option<Self>> {
+        use rustix::{net::sockopt::socket_peercred, process::geteuid};
+        let uid = geteuid();
+        let address =
+            SocketAddr::from_abstract_name(format!("{name}.{}", uid.as_raw()).as_bytes())?;
+        let listener = match UnixListener::bind_addr(&address) {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                let socket = UnixStream::connect_addr(&address)?;
+                ensure!(
+                    socket_peercred(&socket)?.uid == uid,
+                    "different desktop owner"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        thread::Builder::new()
+            .name("recall".into())
+            .spawn(move || {
+                for client in listener.incoming() {
+                    let Ok(client) = client else { break };
+                    if socket_peercred(&client).is_ok_and(|peer| peer.uid == uid)
+                        && proxy.send_event(Event::Invoke(Command::Show)).is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = proxy.send_event(Event::Available(false));
+            })?;
+        Ok(Some(Self {
+            latest: Arc::default(),
+            wake: None,
+        }))
     }
 
     pub fn update(&mut self, menu: &Menu) {
+        let Some(wake) = &mut self.wake else {
+            return;
+        };
         // At most one pending menu. A slow panel cannot accumulate a
         // queue of old model catalogs or block the input event loop.
         *self.latest.lock().unwrap() = Some(menu.clone());
-        let _ = self.wake.write(&[1]);
+        let _ = wake.write(&[1]);
     }
 }
 
@@ -88,7 +141,6 @@ fn serve(
 ) -> Result<()> {
     let bus = conn.channel();
     let mut current = None;
-    let mut registration = None;
     let mut revision = 0;
     let mut next_id = 1;
     let register = || {
@@ -101,7 +153,7 @@ fn serve(
         .unwrap()
         .append1(ITEM);
         msg.set_auto_start(false);
-        bus.send(msg).ok()
+        let _ = bus.send(msg);
     };
     loop {
         while let Some(m) = bus.pop_message() {
@@ -110,16 +162,9 @@ fn serve(
                 && m.member().as_deref() == Some("NameOwnerChanged")
                 && let Ok((WATCHER, _, new)) = m.read3::<&str, &str, &str>()
             {
-                registration = None;
-                if new.is_empty() {
-                    let _ = proxy.send_event(Event::Available(false));
-                } else if current.is_some() {
-                    registration = register();
+                if !new.is_empty() && current.is_some() {
+                    register();
                 }
-            } else if registration.is_some() && m.get_reply_serial() == registration {
-                registration = None;
-                let _ =
-                    proxy.send_event(Event::Available(m.msg_type() == MessageType::MethodReturn));
             } else if m.msg_type() == MessageType::MethodCall {
                 let result = reply(&m, current.as_ref(), proxy).or_else(|| default_reply(&m));
                 if let Some(r) = result
@@ -148,11 +193,12 @@ fn serve(
             if read.read(&mut [0; 256])? == 0 {
                 return Ok(());
             }
-            if let Some(menu) = latest.lock().unwrap().take() {
+            let menu = latest.lock().unwrap().take();
+            if let Some(menu) = menu {
                 revision += 1;
                 current = Some(Layout::new(menu, revision, &mut next_id));
                 if revision == 1 {
-                    registration = register();
+                    register();
                 } else {
                     for signal in ["NewIcon", "NewToolTip", "NewTitle"] {
                         let _ = bus.send(Message::new_signal(ITEM, SNI, signal).unwrap());
@@ -227,7 +273,12 @@ impl Layout {
             );
             p.insert(
                 "ToolTip".into(),
-                value((String::new(), empty, "CyberHand".to_string(), self.title.clone())),
+                value((
+                    String::new(),
+                    empty,
+                    "CyberHand".to_string(),
+                    self.title.clone(),
+                )),
             );
             p.insert("Menu".into(), value(Path::from(PATH)));
             p.insert("ItemIsMenu".into(), value(false));

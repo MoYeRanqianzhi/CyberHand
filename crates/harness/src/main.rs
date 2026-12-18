@@ -657,7 +657,14 @@ impl App {
                     v.window.set_visible(false);
                     v.input.pending.clear();
                     v.input.hovering_files = false;
-                    self.parked = v.input;
+                    self.parked = std::mem::take(&mut v.input);
+                    drop(v);
+                    // Software Vulkan can leave large, now unused arenas
+                    // in glibc after destroying its compiler and surfaces.
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
                 }
                 self.sync_tray();
             }
@@ -837,6 +844,11 @@ fn main() -> Result<()> {
         tray,
         ..Default::default()
     };
+    // On X11 the second-launch channel exists independently of the tray.
+    #[cfg(target_os = "linux")]
+    {
+        app.controls.available = app.tray.is_some();
+    }
     let _ = app.controls.reload();
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
