@@ -47,6 +47,29 @@ def log(**fields):
     print(json.dumps(fields), flush=True)
 
 
+def observe_idle(pid, seconds, *, connected):
+    # A live cursor follows pointer events and listens for stop keys.
+    # Distinguish an idle bridge from an idle Windows input session. Read
+    # only the event timestamp at the two endpoints, never the keys.
+    def last_input():
+        import ctypes as c
+        info = (c.c_uint32 * 2)(8, 0)
+        if not c.windll.user32.GetLastInputInfo(c.byref(info)):
+            raise c.WinError()
+        return info[1]
+
+    fields = {"connected_idle_seconds" if connected else "idle_seconds": seconds}
+    if os.name == "nt":
+        last = last_input()
+    before = resources(pid)
+    time.sleep(seconds)
+    after = resources(pid)
+    if os.name == "nt":
+        fields["input_changed"] = last_input() != last
+    log(**fields, idle_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+        idle_start=before, idle_end=after)
+
+
 class ResumePeer(BaseHTTPRequestHandler):
     """Stop the clock when the first prompt arrives, before any inference."""
 
@@ -416,19 +439,11 @@ def benchmark(binary, samples, stress, idle, move):
                 # A live cursor waits on input events. Measure this separately
                 # from the service after the owning connection has closed.
                 time.sleep(1)
-                before = resources(pid)
-                time.sleep(idle)
-                after = resources(pid)
-                log(connected_idle_seconds=idle, idle_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
-                    idle_start=before, idle_end=after)
+                observe_idle(pid, idle, connected=True)
             # Let short-lived UI/encoder resources expire before observing the
             # event-driven steady state. Read counters only at the two ends.
             time.sleep(3)
-            before = resources(pid)
-            time.sleep(idle)
-            after = resources(pid)
-            log(idle_seconds=idle, idle_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
-                idle_start=before, idle_end=after)
+            observe_idle(pid, idle, connected=False)
 
 
 if __name__ == "__main__":
