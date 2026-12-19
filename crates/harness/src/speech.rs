@@ -2,7 +2,7 @@
 //! separate from the model thread and stop it on cancellation, microphone
 //! use, or an early answer to the corresponding question.
 use crate::{
-    App,
+    Activation, App,
     audio::Speaker,
     controls::Speech,
     runtime::{Engine, runtime},
@@ -125,7 +125,7 @@ impl App {
     /// A spoken question remains audio-only until the user explicitly
     /// invokes the editor. The main draft is never used as its answer.
     pub fn wake_editor(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
-        self.listener = None;
+        self.cancel_spoken_turn();
         if let Some(view) = &mut self.delivery
             && view.waiting()
         {
@@ -156,7 +156,14 @@ impl App {
             }
             return Ok(());
         }
-        self.reveal(events, shortcut)
+        self.reveal(
+            events,
+            if shortcut {
+                Activation::Shortcut
+            } else {
+                Activation::Focus
+            },
+        )
     }
 
     pub fn spoken(&mut self, events: &ActiveEventLoop, id: u64, result: Result<()>) {

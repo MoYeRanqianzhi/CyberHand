@@ -113,7 +113,7 @@ Linux 需要 X11 和可用的 Vulkan 或 OpenGL ES 驱动。安装所用语言�
 | `/stop`、`/continue` | 停止整组任务，或在原会话中继续已经停止的任务 |
 | `/settings`、`/mic` | 调整流光主光标、快捷键、麦克风和已配置的语音唤醒。`/mic` 直接打开设备列表 |
 | `/show` | 本地试用展示浮窗、选项、自由输入和图上的指针效果。样例回答不会提交给模型 |
-| `/status`、`/reload` | 查看任务、模型和固定会话，或重读设置并清除临时选择 |
+| `/status`、`/reload` | 查看任务、模型、固定会话和语音唤醒状态，或重读设置并清除临时选择 |
 | `/help`、`/hide`、`/quit` | 查看指令、收起输入框、退出程序。有草稿或任务时退出需确认 |
 
 任务结束或停止后才能切换模型、会话或重读配置。手动编辑 `pinned_session` 后用 `/reload` 切换。文件中的 ID 已改变时，程序会提示重读，避免把请求交给错误的会话。CLI 的 `--continue` 仍按调用方会话或目录查找，独立于 Harness 的固定项。
@@ -188,32 +188,47 @@ Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `f
 
 ### 语音播报和语音唤醒
 
-这两项可以独立配置，默认都关闭。下面的可选设置与上面的字段合并到同一个 `app.json` 中。
+两项默认都关闭。把需要的字段合并到同一个 `app.json` 中。远端转写、语音合成和唤醒服务须使用 HTTPS 或 WSS，本机回环地址可用 HTTP 或 WS。
+
+**语音播报**让主模型可以调用 `speak`。Harness 只提交需要朗读的文字，边接收边播放。可以要求“请用语音回答”。语音提问无法播放时会显示文字问题。
+
+```json
+{ "speech": { "model": "deepseek/tts", "voice": "stella" } }
+```
+
+- 内置 `deepseek/tts` 调用 [DeepSeek 语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。设置 `DEEPSEEK_API_KEY` 或在本机 `auth.json` 中添加 `"deepseek":{"api_key":"在本机填写"}`。音色可选 `stella`（海星，女声）或 `tide`（暗潮，男声）。无需修改主模型或 `models.json`。
+- 使用 OpenAI 兼容服务时，在 `models.json` 对应的 `chat` 或 `openai` 服务商下添加 `{"id":"narrate","type":"tts","input":["text"],"output":["audio"]}`，再将 `speech.model` 设为对应的 `服务商/narrate`，填写服务支持的 `speech.voice`。接口为 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。返回值应为 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM。
+
+**语音唤醒会持续把待命期间的麦克风音频发送到指定的唤醒 API。** 请只在信任该服务时开启。连续待命一小时约发送 115 MB 原始音频，另有网络协议开销。使用同机回环地址时，音频在本机传输。
+
+唤醒 API 由用户自行准备。Harness 不附带、下载或启动语音模型。把示例中的地址和唤醒词换成你的服务实际支持的值。
 
 ```json
 {
-  "speech": { "model": "deepseek/tts", "voice": "stella" },
   "voice_wake": {
     "enabled": false,
     "url": "ws://127.0.0.1:8765/v1/wake",
-    "turn_url": "http://127.0.0.1:8765/v1/turn",
     "keywords": ["你好赛博"]
   }
 }
 ```
 
-**语音播报**让主模型可以调用 `speak`。Harness 只提交需要朗读的文字，边接收边播放。可以要求“请用语音回答”。语音提问无法播放时会显示文字问题。
+配置后用 `/reload` 重读，在 `/settings` 里开启，或将 `enabled` 设为 `true`。唤醒使用 `/mic` 选择的设备。只要 Harness 常驻，输入框打开、收起或关闭、任务执行期间都可以监听。用 `/status` 查看状态。关闭开关或用 `/quit` 退出可停止常驻监听。
 
-- 内置 `deepseek/tts` 调用 [DeepSeek 语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。设置 `DEEPSEEK_API_KEY` 或在本机 `auth.json` 中添加 `"deepseek":{"api_key":"在本机填写"}`。音色可选 `stella`（海星，女声）或 `tide`（暗潮，男声）。无需修改主模型或 `models.json`。
-- 使用 OpenAI 兼容服务时，在 `models.json` 对应的 `chat` 或 `openai` 服务商下添加 `{"id":"narrate","type":"tts","input":["text"],"output":["audio"]}`，再将 `speech.model` 设为对应的 `服务商/narrate`，填写服务支持的 `speech.voice`。接口为 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。返回值应为 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM。
+| 已准备的服务 | 说出唤醒词后 |
+| --- | --- |
+| 仅唤醒 API | 打开输入框或正在等待回答的问题，开始录音，由你手动发送。主模型不支持原声且未配置转写时，只打开文字输入 |
+| 唤醒 API 和话轮 API | 在 `voice_wake` 中加上 `"turn_url": "http://127.0.0.1:8765/v1/turn"`。由服务判断是否说完。原声模式自动提交独立录音，不附加草稿和附件。正在执行任务时作为引导，等待回答时作为回答 |
 
-**语音唤醒会持续发送待命期间的麦克风音频。** 请只在信任检测服务时开启。配置接口后可用 `/settings` 或 `enabled: true` 启用。需要已选主模型，且能使用原声或转写。待命时可隐藏运行。打开手动编辑器、播报或执行普通任务会暂停监听。等待语音回答时也能使用唤醒词。
+转写模式始终只把识别结果插入光标处，需手动发送。手动录音或唤醒后的指令录音接管麦克风，这段音频不会再发给唤醒服务。结束后自动回到待命。播报期间不接受唤醒触发的指令。手动选择答案、已暂停的录音不会被唤醒覆盖。双击 Esc 可取消自动录制的指令，任务执行期间沿用任务的停止规则。
 
-1. `url` 为 WebSocket 接口。连接后先发 `{"keywords":["你好赛博"]}`，再每 40 毫秒发送 16 kHz 单声道有符号 16 位小端 PCM 二进制帧。指定 1 至 16 个唤醒词，没有默认词。服务命中时返回 `{"event":"wake","keyword":"你好赛博"}`。
-2. 命中后开始独立录音。语音停顿时向 `turn_url` 以 `audio/wav` POST 本段录音。服务返回 HTTP 200 和 JSON 布尔值。`false` 继续听，`true` 结束本轮。若等待期间又说话，过时的判断会作废。连续静音 8 秒或本段超过 30 秒会丢弃本段。
-3. 原声指令直接提交，隐藏的草稿和附件不会随之发送。转写模式只将文字放进编辑器。双击 Esc 可取消命中后的当段指令。检测服务失败后暂停监听，检查设备或服务后用 `/reload` 重试。
+**自备 API 的协议**
 
-唤醒和话轮接口可共用 `voice_wake.api_key_env` 指定的 Bearer 密钥，此时主机名必须一致。转写、语音合成和唤醒服务的远端接口须使用 HTTPS 或 WSS。本机回环地址允许 HTTP 或 WS。关键词检测和话轮结束判断无法验证说话人的身份，也不能保证排除电视或旁人的声音。
+1. `url` 是 WebSocket 地址。每次连接先发送 JSON 文本 `{"keywords":["你好赛博"]}`，再按顺序发送 40 毫秒一帧的 16 kHz 单声道有符号 16 位小端 PCM 二进制消息，每帧 1,280 字节，不含 WAV 头。客户端必须提供 1 至 16 个不同的词，每个 1 至 64 个字符，无默认词。服务仅在命中时发送 `{"event":"wake","keyword":"你好赛博"}`，词必须与配置原文一致。
+2. 配置了 `turn_url` 时，停顿后以 HTTP POST 提交本轮录音，格式为 `audio/wav`，采样规格同上。只接受 HTTP 200 和 JSON 布尔值 `true`（结束）或 `false`（继续）。说话恢复后作废旧判断。连续静音 8 秒、录音超过 30 秒或服务出错时丢弃本段，绝不自动提交。
+3. 可在 `voice_wake.api_key_env` 中填写存放 Bearer 密钥的环境变量名。共用密钥时，两个接口必须同主机名。待命连接中断后按 1、2、4 秒逐步延长间隔，最长 30 秒，恢复时只发送新音频。凭据或关键词被拒绝时暂停，请检查配置后用 `/reload` 重试。
+
+唤醒词和话轮判断无法验证说话人身份。旁人或媒体声音也可能触发唤醒。需要在发送前确认内容时，请省略 `turn_url`。
 
 ## 单次操作与常驻服务
 

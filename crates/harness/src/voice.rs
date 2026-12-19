@@ -1,6 +1,6 @@
-//! Optional hands-free input. The detector receives a bounded live stream
-//! only while the user has enabled it. A wake event starts a separate take.
-//! Only a successful turn decision may submit that take to the main model.
+//! Optional hands-free input. The resident app owns the detector, independently
+//! of any editor window or agent job. Only a matched keyword can start a take.
+//! Without a turn service the user finishes the recording in the editor.
 use crate::{
     App,
     audio::{self, PACKET, Packet, RATE},
@@ -20,10 +20,27 @@ use tokio::{
 };
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        protocol::{WebSocketConfig, frame::coding::CloseCode},
+    },
 };
 use winit::{event_loop::ActiveEventLoop, window::WindowId};
 use zeroize::Zeroizing;
+
+// Do not repeatedly offer a rejected credential or keyword list. A
+// temporary outage, a rate limit or an ordinary close can recover.
+fn rejected(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<WsError>() {
+        Some(WsError::Http(response)) => {
+            matches!(response.status().as_u16(), 400 | 401 | 403 | 404)
+        }
+        _ => error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +50,7 @@ pub struct Service {
     #[serde(default)]
     pub enabled: bool,
     pub url: String,
-    pub turn_url: String,
+    pub turn_url: Option<String>,
     pub keywords: Vec<String>,
     pub api_key_env: Option<String>,
 }
@@ -66,12 +83,18 @@ pub fn endpoint(raw: &str, websocket: bool) -> Result<(reqwest::Url, bool)> {
 impl Service {
     pub fn validate(&self) -> Result<()> {
         let (wake, _) = endpoint(&self.url, true)?;
-        let (turn, _) = endpoint(&self.turn_url, false)?;
+        let turn = self
+            .turn_url
+            .as_deref()
+            .map(|s| endpoint(s, false))
+            .transpose()?;
         if let Some(name) = &self.api_key_env {
             ensure!(
                 !name.trim().is_empty()
                     && !name.contains(['=', '\0'])
-                    && wake.host_str() == turn.host_str(),
+                    && turn
+                        .as_ref()
+                        .is_none_or(|(url, _)| wake.host_str() == url.host_str()),
                 "invalid shared voice credential"
             );
         }
@@ -79,13 +102,24 @@ impl Service {
             (1..=16).contains(&self.keywords.len()),
             "supply 1 to 16 wake words"
         );
-        for (i, word) in self.keywords.iter().enumerate() {
+        // The detector treats case and repeated word separators as
+        // insignificant. Keep the original spelling on the wire so the
+        // response must still identify a word we actually supplied.
+        let mut unique = std::collections::HashSet::new();
+        for word in &self.keywords {
             ensure!(
                 !word.is_empty()
                     && word == word.trim()
                     && word.chars().count() <= 64
-                    && !word.contains(char::is_control)
-                    && !self.keywords[..i].iter().any(|s| s.trim() == word.trim()),
+                    && !word
+                        .chars()
+                        .any(|c| c.is_control() || c != ' ' && c.is_whitespace())
+                    && unique.insert(
+                        word.split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_lowercase()
+                    ),
                 "invalid or repeated wake word"
             );
         }
@@ -120,24 +154,62 @@ impl Service {
         Ok(socket)
     }
 
+    /// A device or server can disappear while the window is closed. Retry
+    /// only the standby connection. Each attempt has a fresh device stream,
+    /// never a queue of old audio to replay when connectivity returns.
+    async fn standby(
+        &self,
+        microphone: Option<String>,
+        key: Option<&str>,
+        notify: &impl Fn(Signal) -> Result<()>,
+    ) -> Result<audio::Stream> {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let start = tokio::time::Instant::now();
+            let attempt = async {
+                let socket = timeout(Duration::from_secs(10), self.connect(key)).await??;
+                let mut stream = audio::Stream::start(microphone.clone())?;
+                notify(Signal::Status(Status::Listening))?;
+                self.detect(socket, &mut stream.packets).await?;
+                anyhow::Ok(stream)
+            }
+            .await;
+            match attempt {
+                Ok(stream) => return Ok(stream),
+                Err(error) if rejected(&error) => return Err(error),
+                Err(_) => {}
+            }
+            notify(Signal::Status(Status::Retrying))?;
+            if start.elapsed() >= Duration::from_secs(30) {
+                delay = Duration::from_secs(1);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    }
+
     async fn listen(
         &self,
         microphone: Option<String>,
-        stop: Option<cyberhand_config::Stop>,
-        triggered: impl FnOnce() -> Result<()>,
+        notify: impl Fn(Signal) -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
         let key = self.credential()?.map(Zeroizing::new);
         let key = key.as_ref().map(|s| s.as_str());
-        // Wait for the connection before acquiring the microphone.
-        // Hand the same capture stream to the turn detector
-        // without closing the device between the keyword and the command.
-        let socket = timeout(Duration::from_secs(10), self.connect(key)).await??;
-        let mut stream = audio::Stream::start(microphone)?;
-        self.detect(socket, &mut stream.packets).await?;
-        triggered()?;
+        let mut stream = self.standby(microphone, key, &notify).await?;
+        // Ask the UI to bind the utterance at the instant of the hit. A
+        // request, question or editor can change while the socket stays open.
+        // Closing the channel declines automatic capture, including when
+        // the user must explicitly send the take from the manual editor.
+        let (tx, rx) = oneshot::channel();
+        if self.turn_url.is_none() {
+            drop(stream);
+            notify(Signal::Triggered(tx))?;
+            return Ok(None);
+        }
+        notify(Signal::Triggered(tx))?;
+        let Ok(stop) = rx.await else { return Ok(None) };
         let Some(stop) = stop else {
-            // The running request already owns the stop gesture for its
-            // pending question. A second listener could consume it first.
+            // A running request already owns the global stop gesture.
             return self.record(key, &mut stream.packets).await;
         };
         let token = cyberhand::desktop::StopToken::default();
@@ -169,6 +241,9 @@ impl Service {
                         return Ok(());
                     }
                     Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Close(Some(frame)) if frame.code == CloseCode::Policy => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+                    }
                     _ => bail!("unexpected wake response"),
                 },
                 chunk = packet(audio) => {
@@ -191,7 +266,11 @@ impl Service {
             .no_proxy()
             .build()?;
         let mut request = client
-            .post(&self.turn_url)
+            .post(
+                self.turn_url
+                    .as_deref()
+                    .context("turn service unavailable")?,
+            )
             .header("Content-Type", "audio/wav");
         if let Some(key) = key {
             request = request.bearer_auth(key);
@@ -305,21 +384,32 @@ impl Turn {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
-    Instruction,
+    // While idle there is no run ID. Its generation still changes across
+    // a request that starts and finishes before a pending decision arrives.
+    Instruction(u64),
+    Guidance(u64),
     Spoken(u64),
     Card(WindowId),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Listening,
+    Retrying,
+}
+
 pub enum Signal {
-    Triggered,
+    Status(Status),
+    Triggered(oneshot::Sender<Option<cyberhand_config::Stop>>),
     End(Result<Option<Zeroizing<Vec<u8>>>>),
 }
 
 pub struct Listener {
     id: u64,
-    target: Target,
+    target: Option<Target>,
     cancel: Option<oneshot::Sender<()>>,
-    pub triggered: bool,
+    status: Status,
 }
 
 impl Drop for Listener {
@@ -331,21 +421,74 @@ impl Drop for Listener {
 }
 
 impl App {
-    pub fn listen_target_available(&self) -> bool {
-        self.listen_target().is_some()
+    pub fn set_voice_wake(&mut self, enabled: bool) {
+        if let Some(service) = &mut self.controls.app.voice_wake {
+            service.enabled = enabled;
+            self.listener = None;
+            self.voice_failed = false;
+            self.sync_tray();
+        }
     }
 
-    /// A manual editor always takes priority. Never stream the speaker's
-    /// own output to the detector. Only an unanswered, untouched question
-    /// can accept a hands-free answer while a request is running.
+    /// The status command is also available on desktops with no tray host.
+    pub fn voice_status(&self) -> Option<&'static str> {
+        let c = &self.controls;
+        if self.voice_failed {
+            return Some(c.tr("语音唤醒已暂停", "Voice wake paused"));
+        }
+        let job = self.listener.as_ref()?;
+        if job.target.is_some() {
+            return Some(c.tr("正在听取语音", "Listening for speech"));
+        }
+        Some(match job.status {
+            Status::Connecting => c.tr("正在连接唤醒服务", "Connecting to wake service"),
+            Status::Listening => c.tr("正在监听唤醒词", "Listening for wake word"),
+            Status::Retrying => c.tr("正在重连唤醒服务", "Reconnecting to wake service"),
+        })
+    }
+
+    /// The microphone belongs to the resident app. Keep a single standby
+    /// stream across window and task changes, but never send a recording
+    /// made in a manual editor to the wake service as well.
+    pub fn wake_enabled(&self) -> bool {
+        !self.controls.failed
+            && self
+                .controls
+                .app
+                .voice_wake
+                .as_ref()
+                .is_some_and(|s| s.enabled)
+    }
+
+    fn monitor_microphone(&self) -> bool {
+        self.wake_enabled()
+            && !self.voice_failed
+            && self.input().recording() != audio::State::Listening
+            && !self.delivery.as_ref().is_some_and(|view| view.has_take())
+    }
+
+    /// Opening the editor by hand cancels an automatic take. It must not
+    /// restart a detector that might be midway through recognizing a word.
+    pub fn cancel_spoken_turn(&mut self) {
+        if self
+            .listener
+            .as_ref()
+            .is_some_and(|job| job.target.is_some())
+        {
+            self.listener = None;
+            self.sync_tray();
+        }
+    }
+
+    /// Bind a hit to the current destination, then check the same identity
+    /// until delivery. A late answer must never become a new instruction,
+    /// and an agent's own narration must not authorize another submission.
     fn listen_target(&self) -> Option<Target> {
-        let controls = &self.controls;
-        if self.voice_failed
-            || !controls.app.voice_wake.as_ref()?.enabled
-            || controls.failed
-            || controls.selected.is_empty()
-            || controls.voice() == Voice::Unavailable
-            || self.preview.is_some()
+        if !self.monitor_microphone()
+            || self.input().recording() != audio::State::Off
+            || self.input().hovering_files
+            || !self.input().pending.is_empty()
+            || self.pasting.is_some()
             || self.selecting
             || self.engine.preparing
             || self.engine.dictation.is_some()
@@ -353,36 +496,37 @@ impl App {
             return None;
         }
         if let Some(run) = &self.engine.run {
-            if run.stopping {
+            if run.stopping || !run.admitted {
                 return None;
             }
             if let Some(job) = &self.engine.playback {
                 return (job.finished && job.question.is_some()).then_some(Target::Spoken(job.id));
             }
-            return self
-                .delivery
-                .as_ref()
-                .filter(|view| view.accepts_voice())
-                .map(|v| Target::Card(v.id()));
+            if let Some(view) = self.delivery.as_ref().filter(|view| view.waiting()) {
+                return view.accepts_voice().then(|| Target::Card(view.id()));
+            }
+            return Some(Target::Guidance(run.id));
         }
-        Some(Target::Instruction)
+        Some(Target::Instruction(self.engine.sequence))
     }
 
     pub fn sync_listener(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        let target = self.listen_target();
-        if self.listener.as_ref().map(|l| (l.id, l.target))
-            == target.map(|t| (self.engine.sequence, t))
+        if !self.monitor_microphone() {
+            if self.listener.take().is_some() {
+                self.sync_tray();
+            }
+            return Ok(());
+        }
+        if let Some(job) = &self.listener
+            && job
+                .target
+                .is_none_or(|target| self.listen_target() == Some(target))
         {
             return Ok(());
         }
         self.listener = None;
-        let Some(target) = target else {
-            self.sync_tray();
-            return Ok(());
-        };
         let service = self.controls.app.voice_wake.as_ref().unwrap().clone();
         let microphone = self.controls.app.microphone.clone();
-        let stop = (target == Target::Instruction).then(|| self.controls.stop.clone());
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
         self.engine.sequence += 1;
         let id = self.engine.sequence;
@@ -390,9 +534,9 @@ impl App {
         let worker = std::thread::Builder::new()
             .name("voice-wake".into())
             .spawn(move || {
-                let triggered = || {
+                let notify = |signal| {
                     proxy
-                        .send_event(Event::Voice(id, Signal::Triggered))
+                        .send_event(Event::Voice(id, signal))
                         .map_err(|_| anyhow::anyhow!("desktop closed"))
                 };
                 let result = runtime().and_then(|rt| {
@@ -400,7 +544,7 @@ impl App {
                         tokio::select! {
                             biased;
                             _ = rx => Ok(None),
-                            result = service.listen(microphone, stop, triggered) => result,
+                            result = service.listen(microphone, notify) => result,
                         }
                     })
                 });
@@ -412,9 +556,9 @@ impl App {
         }
         self.listener = Some(Listener {
             id,
-            target,
+            target: None,
             cancel: Some(cancel),
-            triggered: false,
+            status: Status::Connecting,
         });
         self.sync_tray();
         Ok(())
@@ -443,30 +587,82 @@ impl App {
         let Some(job) = self.listener.as_ref().filter(|job| job.id == id) else {
             return Ok(());
         };
-        let target = job.target;
-        // Worker IDs are shared with model runs, dictation and playback.
-        // A late completion must not cross an intervening job, even when
-        // the editor has already returned to exactly the same state.
-        if self.engine.sequence != id || self.listen_target() != Some(target) {
-            self.listener = None;
-            return Ok(());
-        }
-        let Signal::End(result) = signal else {
-            self.listener.as_mut().unwrap().triggered = true;
-            self.sync_tray();
-            return Ok(());
-        };
-        self.listener = None;
-        self.sync_tray();
-        match result {
-            Ok(Some(mut wav)) => {
-                if let Err(error) = self.deliver_voice(events, target, std::mem::take(&mut *wav)) {
-                    self.request_problem(events, error)?;
+        match signal {
+            Signal::Status(status) => self.listener.as_mut().unwrap().status = status,
+            Signal::Triggered(accept) => {
+                let Some(target) = self.listen_target() else {
+                    return Ok(());
+                };
+                let automatic = self
+                    .controls
+                    .app
+                    .voice_wake
+                    .as_ref()
+                    .is_some_and(|s| s.turn_url.is_some())
+                    && !self.controls.selected.is_empty()
+                    && self.controls.voice() != Voice::Unavailable;
+                if !automatic {
+                    // Drop permission before opening any surface. Even a
+                    // delayed reply from the old worker cannot auto-send.
+                    self.listener = None;
+                    drop(accept);
+                    match target {
+                        Target::Instruction(_) | Target::Guidance(_) => {
+                            self.reveal(events, crate::Activation::Keyword)?
+                        }
+                        Target::Card(_) | Target::Spoken(_) => {
+                            self.wake_editor(events, false)?;
+                            if self.controls.voice() != Voice::Unavailable
+                                && let Some(view) = &mut self.delivery
+                            {
+                                view.start_recording(self.controls.app.microphone.as_deref());
+                            }
+                        }
+                    }
+                } else {
+                    let stop = matches!(target, Target::Instruction(_))
+                        .then(|| self.controls.stop.clone());
+                    if accept.send(stop).is_ok() {
+                        self.listener.as_mut().unwrap().target = Some(target);
+                    }
                 }
             }
-            Ok(None) => {}
-            Err(_) => return self.listener_failed(events),
+            Signal::End(result) => {
+                let target = job.target;
+                self.listener = None;
+                if target.is_some() && self.listen_target() != target {
+                    self.sync_tray();
+                    return Ok(());
+                }
+                match (target, result) {
+                    (Some(target), Ok(Some(mut wav))) => {
+                        if let Err(error) =
+                            self.deliver_voice(events, target, std::mem::take(&mut *wav))
+                        {
+                            self.request_problem(events, error)?;
+                        }
+                    }
+                    (None, Err(_)) => return self.listener_failed(events),
+                    (Some(_), Err(_)) => {
+                        // Never treat failure as a completed sentence or
+                        // retry an old take. Return to keyword detection.
+                        self.wake_editor(events, false)?;
+                        if let Some(view) = &mut self.delivery
+                            && view.waiting()
+                        {
+                            view.wake_paused();
+                        } else if let Some(view) = &mut self.preview {
+                            view.notice(
+                                "未能完成录音，请重试",
+                                "Recording failed. Please try again",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
+        self.sync_tray();
         Ok(())
     }
 
@@ -494,7 +690,7 @@ impl App {
             let id = self
                 .engine
                 .transcribe(service, recording(wav), self.controls.stop.clone())?;
-            if target == Target::Instruction {
+            if matches!(target, Target::Instruction(_) | Target::Guidance(_)) {
                 if let Some(view) = &mut self.preview {
                     view.notice("正在转写…", "Transcribing…");
                 }
@@ -504,16 +700,17 @@ impl App {
             return Ok(());
         }
         match target {
-            Target::Instruction => {
-                // Hidden drafts and their attachments are never part of
-                // an independent hands-free instruction.
+            Target::Instruction(_) | Target::Guidance(_) => {
+                // The speech is independent of any open or parked draft.
+                // An admitted request takes it as guidance, never as a
+                // second competing worker in the pinned conversation.
                 self.engine.submit(
                     &self.controls,
                     Draft {
                         parts: vec![],
                         recording: Some(recording(wav)),
                     },
-                    false,
+                    matches!(target, Target::Guidance(_)),
                 )?;
                 self.engine.preserve_draft = true;
             }
@@ -550,7 +747,7 @@ mod tests {
         Service {
             enabled: true,
             url: "ws://127.0.0.1:9/v1/wake".to_owned(),
-            turn_url: "http://127.0.0.1:9/v1/turn".to_owned(),
+            turn_url: Some("http://127.0.0.1:9/v1/turn".to_owned()),
             api_key_env: None,
             keywords: vec!["Example".to_owned()],
         }
@@ -565,7 +762,9 @@ mod tests {
             vec!["  "],
             vec![" Hello "],
             vec!["A", " A "],
+            vec!["Hey Computer", "HEY  computer"],
             vec!["A\nB"],
+            vec!["A\u{a0}B"],
             vec!["a"; 17],
         ] {
             service.keywords = words.into_iter().map(str::to_owned).collect();
@@ -583,8 +782,113 @@ mod tests {
         service.url = "wss://voice.example/wake".into();
         service.api_key_env = Some("VOICE_KEY".into());
         assert!(service.validate().is_err());
-        service.turn_url = "https://voice.example/turn".into();
+        service.turn_url = Some("https://voice.example/turn".into());
         assert!(service.validate().is_ok());
+        service.turn_url = None;
+        assert!(service.validate().is_ok());
+    }
+
+    #[test]
+    fn standby_is_opt_in_and_does_not_replace_a_manual_take() -> Result<()> {
+        use crate::Activation;
+        use audio::State;
+        let mut app = App::default();
+        assert!(!app.monitor_microphone());
+        let service: Service = serde_json::from_str(
+            r#"{
+            "url":"ws://127.0.0.1:8765/v1/wake", "keywords":["你好赛博"]
+        }"#,
+        )?;
+        service.validate()?;
+        assert!(service.turn_url.is_none());
+        app.controls.app.voice_wake = Some(service);
+        assert!(!app.monitor_microphone());
+        app.set_voice_wake(true);
+        assert!(app.monitor_microphone());
+        let first = app.listen_target();
+        app.engine.sequence += 1;
+        assert!(first.is_some() && first != app.listen_target());
+        assert!(!Activation::Keyword.begin(&mut app.parked));
+        app.parked.set_voice(Voice::Native);
+        assert!(!Activation::Shortcut.begin(&mut app.parked));
+        assert!(Activation::Keyword.begin(&mut app.parked));
+        assert_eq!(app.parked.recording(), State::Listening);
+        assert!(!app.monitor_microphone());
+        app.parked.pause_recording();
+        assert!(app.monitor_microphone());
+        assert!(app.listen_target().is_none());
+        assert!(!Activation::Keyword.begin(&mut app.parked));
+        assert_eq!(app.parked.recording(), State::Paused);
+        app.parked.set_voice(Voice::Dictation);
+        assert!(Activation::Keyword.begin(&mut app.parked));
+        assert_eq!(app.parked.recording(), State::Listening);
+        app.parked.cancel_voice();
+        assert!(app.monitor_microphone());
+        app.set_voice_wake(false);
+        assert!(!app.monitor_microphone());
+        app.set_voice_wake(true);
+        app.controls.failed = true;
+        assert!(!app.monitor_microphone());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_focus_cancels_only_an_accepted_utterance() {
+        let mut app = App::default();
+        let (tx, mut cancelled) = oneshot::channel();
+        app.listener = Some(Listener {
+            id: 1,
+            target: None,
+            cancel: Some(tx),
+            status: Status::Listening,
+        });
+        app.cancel_spoken_turn();
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        app.listener.as_mut().unwrap().target = Some(Target::Guidance(8));
+        app.cancel_spoken_turn();
+        assert!(app.listener.is_none());
+        assert_eq!(cancelled.try_recv(), Ok(()));
+    }
+
+    // Neither handshake is successful. This exercises the actual reconnect
+    // loop and authentication headers without opening any audio device.
+    #[tokio::test]
+    async fn retry_a_temporary_outage_but_stop_on_denied_credentials() -> Result<()> {
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let mut service = example();
+        service.url = format!("ws://{}/wake", server.local_addr()?);
+        let peer = async {
+            for status in ["503 Unavailable", "401 Unauthorized"] {
+                let (mut stream, _) = server.accept().await?;
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await?);
+                }
+                let header = String::from_utf8(header)?.to_ascii_lowercase();
+                assert!(header.starts_with("get /wake "));
+                assert!(header.contains("authorization: bearer test-voice\r\n"));
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(reply.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        };
+        let retries = std::cell::Cell::new(0);
+        let notify = |signal| {
+            assert!(matches!(signal, Signal::Status(Status::Retrying)));
+            retries.set(retries.get() + 1);
+            Ok(())
+        };
+        let (result, checked) = timeout(Duration::from_secs(5), async {
+            tokio::join!(service.standby(None, Some("test-voice"), &notify), peer)
+        })
+        .await?;
+        checked?;
+        assert!(result.as_ref().is_err_and(rejected));
+        assert_eq!(retries.get(), 1);
+        Ok(())
     }
 
     #[test]
@@ -668,7 +972,7 @@ mod tests {
     async fn thinking_and_speech_during_a_pending_decision_preserve_the_turn() -> Result<()> {
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let mut service = example();
-        service.turn_url = format!("http://{}/turn", server.local_addr()?);
+        service.turn_url = Some(format!("http://{}/turn", server.local_addr()?));
         let (tx, mut rx) = mpsc::channel(20);
         let phrase = || async {
             for i in 0..14 {

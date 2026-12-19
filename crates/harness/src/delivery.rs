@@ -392,8 +392,21 @@ impl Window {
         self.reply.is_some()
     }
 
-    fn has_take(&self) -> bool {
+    pub fn has_take(&self) -> bool {
         self.recording != audio::State::Off
+    }
+
+    /// A keyword without a turn service and an explicit microphone click
+    /// both leave the final submit gesture to the person answering.
+    pub fn start_recording(&mut self, device: Option<&str>) {
+        self.manual_reply();
+        self.recorder.select(device);
+        if self.recorder.set(audio::State::Listening).is_ok() {
+            self.recording = audio::State::Listening;
+            self.hint(Hint::Listening);
+        } else {
+            self.hint(Hint::Microphone);
+        }
     }
 
     pub fn accepts_voice(&self) -> bool {
@@ -965,14 +978,7 @@ impl App {
             Decision::Microphone if !view.has_take() => {
                 if self.engine.dictation.is_none() {
                     self.engine.playback = None;
-                    view.recorder
-                        .select(self.controls.app.microphone.as_deref());
-                    if view.recorder.set(audio::State::Listening).is_ok() {
-                        view.recording = audio::State::Listening;
-                        view.hint(Hint::Listening);
-                    } else {
-                        view.hint(Hint::Microphone);
-                    }
+                    view.start_recording(self.controls.app.microphone.as_deref());
                 }
                 return Ok(());
             }

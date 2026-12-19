@@ -1,4 +1,4 @@
-"""Exercise the floating editor, interactive replies and pinned sessions.
+"""Exercise the floating editor, replies, pinned sessions and background wake.
 
 The CLI sends every gesture. The observer never sets focus.
 Use a private Xvfb or an idle Windows desktop with no other
@@ -158,6 +158,15 @@ class Question(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        # Reject every upgrade before the microphone can open. The next
+        # handshake proves the resident listener survived a closed editor.
+        assert self.path == "/v1/wake" and self.headers["Upgrade"].lower() == "websocket"
+        self.server.wake_attempts.append(time.monotonic())
+        self.send_response(503)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.path == "/v1/chat/completions" and payload["model"] == "test"
@@ -201,7 +210,10 @@ class Question(BaseHTTPRequestHandler):
 def exercise(app, env, server, desk, send, samples, idle, cleanup):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
-    settings.write_text('{\n  // keep this comment\n  "attach": null\n}\n')
+    # No enabled flag means no connections, even across a restart.
+    detector = dict(url=f"ws://127.0.0.1:{server.server_port}/v1/wake", keywords=["Example"])
+    profile = dict(attach=None, microphone=f"missing-{uuid.uuid4()}", voice_wake=detector)
+    settings.write_text("// keep this comment\n" + json.dumps(profile, indent=2))
     (root / "models.json").write_text(json.dumps({"providers": {"local": {
         "base_url": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": "test"}]}}}))
     (root / "config.json").write_text('{"agent":{"model":"local/test","shell":false}}')
@@ -363,6 +375,21 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     assert server.requests == ["show", "show", "handoff", "handoff"]
     log(recall="ok", questions="ok", resume="ok", pin="ok")
 
+    assert not server.wake_attempts, "configured detector contacted without opt-in"
+    detector["enabled"] = True
+    settings.write_text(json.dumps(profile))
+    proc = launch()
+    until(lambda: server.wake_attempts, "background detector did not connect")
+    assert restored() and not focused(), "standby opened an editor"
+    wake()
+    hide()
+    previous = len(server.wake_attempts)
+    until(lambda: len(server.wake_attempts) > previous, "no retry while hidden")
+    assert restored() and not focused(), "retry interrupted the desktop"
+    wake()
+    close()
+    log(voice_wake="opt-in and retry while hidden")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -385,6 +412,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cyberhand-harness-") as home, \
             ThreadingHTTPServer(("127.0.0.1", 0), Question) as server:
         server.requests = []
+        server.wake_attempts = []
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         if os.name == "nt":

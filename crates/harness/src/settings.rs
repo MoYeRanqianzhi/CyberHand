@@ -144,7 +144,7 @@ impl Controls {
                 tr("开启语音唤醒", "Turn on voice wake")
             };
             rows.push(Item {
-                hint: tr("持续发送麦克风音频", "Streams microphone audio").into(),
+                hint: tr("持续发送麦克风音频", "Streams mic audio").into(),
                 ..Item::new(
                     label,
                     Command::Apply(Setting::VoiceWake(!service.enabled), true),

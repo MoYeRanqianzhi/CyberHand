@@ -45,7 +45,7 @@ For OpenAI-compatible speech, add a TTS entry to the `chat` or `openai` provider
 {"id":"narrate","type":"tts","input":["text"],"output":["audio"]}
 ```
 
-**Voice wake** continuously sends standby microphone audio to the detector when enabled. Configure the detector, turn service and keywords, then enable listening in `/settings` with the user's consent.
+**Voice wake** needs a user-provided streaming API and an explicit keyword list. Harness ships no wake model. Replace the example endpoint and phrase, then use `/reload`. Enable listening in `/settings` only with the user's consent. Standby microphone audio streams to the detector even while the editor is closed or a task is running. Use `/status` to check the connection. Turn off voice wake or quit Harness to stop listening.
 
 ```json
 {
@@ -53,9 +53,13 @@ For OpenAI-compatible speech, add a TTS entry to the `chat` or `openai` provider
     "enabled": false,
     "url": "ws://127.0.0.1:8765/v1/wake",
     "turn_url": "http://127.0.0.1:8765/v1/turn",
-    "keywords": ["Hello CyberHand"]
+    "keywords": ["Hey Computer"]
   }
 }
 ```
 
-For services sharing a hostname, `voice_wake.api_key_env` can supply a shared key. A wake phrase starts a separate take. Native speech submits automatically without the hidden draft or attachments. Dictation inserts text for the user to send.
+Omit `turn_url` for manual submission. A matching phrase opens the recorder or the pending reply. Without a supported speech input it opens the text editor.
+
+With `turn_url`, a completed native take goes to the current question, running task or new request. It never includes a text draft or attachments. Dictation always inserts editable text for the user to send.
+
+The detector accepts a JSON text message containing `keywords`, then 40 ms binary frames of mono 16 kHz PCM16LE. It signals a hit with `{"event":"wake","keyword":"Hey Computer"}`. The optional turn API accepts a WAV by POST and returns HTTP 200 with a JSON boolean. Only `true` ends a take. Use `voice_wake.api_key_env` for a Bearer key. Endpoints sharing the key must share a hostname.

@@ -74,7 +74,8 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 
 pub struct Tray {
     hwnd: HWND,
-    callback: Box<Callback>,
+    // GWLP_USERDATA borrows the allocation until Drop clears the pointer.
+    _callback: Box<Callback>,
     installed: bool,
     hotkeys: Vec<Chord>,
 }
@@ -165,7 +166,7 @@ impl Tray {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *callback) as isize);
             Ok(Some(Self {
                 hwnd,
-                callback,
+                _callback: callback,
                 installed: false,
                 hotkeys: Vec::new(),
             }))
@@ -235,7 +236,9 @@ impl Tray {
             .collect();
         // SAFETY: The 32-bit icon has a complete AND mask and color
         // plane. Explorer copies the icon, so no HICON survives this call.
-        let installed = unsafe {
+        // Explorer owns only the icon. The hidden HWND still accepts
+        // RECALL and hotkeys during a shell restart or on a bare desktop.
+        self.installed = unsafe {
             let icon = CreateIcon(
                 GetModuleHandleW(null()),
                 SIDE as i32,
@@ -270,10 +273,6 @@ impl Tray {
             }
             ok
         };
-        if self.installed != installed || !installed {
-            self.installed = installed;
-            let _ = self.callback.proxy.send_event(Event::Available(installed));
-        }
     }
 }
 

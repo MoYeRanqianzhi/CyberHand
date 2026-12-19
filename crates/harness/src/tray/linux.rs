@@ -78,7 +78,7 @@ impl Tray {
         thread::Builder::new().name("panel".into()).spawn(move || {
             if let Err(e) = serve(conn, read, inbox, &proxy) {
                 eprintln!("Desktop panel disconnected: {e}");
-                let _ = proxy.send_event(Event::Available(false));
+                let _ = proxy.send_event(Event::RecallLost);
             }
         })?;
         // Activation is available whether or not a panel owns the watcher.
@@ -122,7 +122,7 @@ impl Tray {
                         return;
                     }
                 }
-                let _ = proxy.send_event(Event::Available(false));
+                let _ = proxy.send_event(Event::RecallLost);
             })?;
         Ok(Some(Self {
             proxy: events,

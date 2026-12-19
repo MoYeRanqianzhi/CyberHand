@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! Desktop application. The tray owns the process lifetime. Hiding the editor
-//! releases its surfaces, attachment previews and microphone stream.
+//! Desktop application. Hiding the editor releases its surfaces, previews
+//! and manual recording. Optional keyword detection belongs to the process.
 mod audio;
 mod clipboard;
 mod controls;
@@ -934,6 +934,27 @@ enum SettingsError {
     Save(anyhow::Error),
 }
 
+/// A shortcut respects the last editor mode. A keyword is an explicit
+/// request for speech input, even if the last request was typed.
+#[derive(Clone, Copy)]
+enum Activation {
+    Focus,
+    Shortcut,
+    Keyword,
+}
+
+impl Activation {
+    fn begin(self, input: &mut Input) -> bool {
+        match self {
+            Self::Focus => false,
+            Self::Shortcut => input.segment(Segment::Begin),
+            Self::Keyword if input.recording() != audio::State::Off => false,
+            Self::Keyword if input.native() => input.segment(Segment::Begin),
+            Self::Keyword => input.toggle_voice(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
@@ -987,17 +1008,11 @@ impl App {
             );
             menu.items[0].label = self.controls.tr("回答问题", "Answer question").into();
         }
-        if let Some(listener) = &self.listener {
-            let status = if listener.triggered {
-                self.controls.tr("正在听取指令", "Listening for speech")
-            } else {
-                self.controls
-                    .tr("语音唤醒已开启", "Listening for wake word")
-            };
-            menu.title = format!(
-                "CyberHand    {status}    {}",
-                controls::clean(&self.controls.selected)
-            );
+        if let Some(status) = self.voice_status() {
+            // The detector can stay connected while a request is running.
+            // Keep both states visible, including a pending question.
+            menu.title.push_str("    ");
+            menu.title.push_str(status);
         }
         menu
     }
@@ -1010,22 +1025,23 @@ impl App {
     }
 
     fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        self.reveal(events, false)
+        self.reveal(events, Activation::Focus)
     }
 
-    fn reveal(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
-        self.listener = None;
+    fn reveal(&mut self, events: &ActiveEventLoop, activation: Activation) -> Result<()> {
+        self.cancel_spoken_turn();
         // A hotkey can arrive during attachment I/O. It may refocus
         // the editor, but cannot start a second take before admission.
-        let shortcut = shortcut && !self.engine.preparing;
+        let activation = if self.engine.preparing {
+            Activation::Focus
+        } else {
+            activation
+        };
         if let Some(v) = &mut self.preview {
             if let Some(card) = &v.showcase {
                 return tooltip::Popup::focus(&card.window);
             }
-            if shortcut
-                && (!v.panel.active() || v.panel.expires.is_some())
-                && v.input.segment(Segment::Begin)
-            {
+            if (!v.panel.active() || v.panel.expires.is_some()) && activation.begin(&mut v.input) {
                 v.update();
             }
             if !v.window.has_focus()
@@ -1036,9 +1052,7 @@ impl App {
             v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
-            if shortcut {
-                self.parked.segment(Segment::Begin);
-            }
+            activation.begin(&mut self.parked);
             let first_editor = self.resources.is_none();
             let v = Preview::open(
                 events,
@@ -1102,6 +1116,11 @@ impl App {
     }
 
     fn apply(&mut self, setting: Setting, save: bool) -> Result<(), SettingsError> {
+        // Withdrawing microphone consent takes effect before any disk I/O.
+        // A failed write must never keep the current listener running.
+        if setting == Setting::VoiceWake(false) {
+            self.set_voice_wake(false);
+        }
         let app = &self.controls.app;
         let mut requested = None;
         if let Setting::Shortcut(kind, next) = &setting {
@@ -1135,13 +1154,8 @@ impl App {
         match setting {
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
-            Setting::VoiceWake(enabled) => {
-                if let Some(service) = &mut self.controls.app.voice_wake {
-                    service.enabled = enabled;
-                    self.listener = None;
-                    self.voice_failed = false;
-                }
-            }
+            Setting::VoiceWake(true) => self.set_voice_wake(true),
+            Setting::VoiceWake(false) => {}
             Setting::Shortcut(Shortcut::Wake, wake) => self.controls.app.wake = wake,
             Setting::Shortcut(Shortcut::Attach, attach) => self.controls.app.attach = attach,
             Setting::Microphone(device) => {
@@ -1165,7 +1179,12 @@ impl App {
         // Tray commands bypass the editor's input filter. Mutating a
         // paused take or parking its editor here could discard a failed
         // upload or start a new recording under the old request.
-        if self.engine.preparing && !matches!(cmd, Show | Stop | ConfirmExit) {
+        if self.engine.preparing
+            && !matches!(
+                cmd,
+                Show | Stop | ConfirmExit | Apply(Setting::VoiceWake(false), _)
+            )
+        {
             if let Some(v) = &mut self.preview {
                 v.notice("正在准备输入，请稍候", "Preparing input, please wait");
             }
@@ -1285,6 +1304,7 @@ impl App {
             }
             Capture(which, candidate) => self.panel(events, c.shortcuts(which, candidate))?,
             Apply(setting, save) => {
+                let disabling_voice = setting == Setting::VoiceWake(false);
                 let result = self.apply(setting, save);
                 let c = &self.controls;
                 let message = match result {
@@ -1292,10 +1312,17 @@ impl App {
                     Ok(()) => c.tr("仅本次运行生效", "Applied for this session"),
                     Err(SettingsError::Save(e)) => {
                         eprintln!("Cannot save settings: {e:#}");
-                        c.tr(
-                            "保存失败，请检查 app.json 和写入权限",
-                            "Cannot save. Check app.json and permissions",
-                        )
+                        if disabling_voice {
+                            c.tr(
+                                "本次已关闭语音唤醒，保存失败，请检查配置",
+                                "Voice wake off for now. Could not save settings",
+                            )
+                        } else {
+                            c.tr(
+                                "保存失败，请检查 app.json 和写入权限",
+                                "Cannot save. Check app.json and permissions",
+                            )
+                        }
                     }
                     Err(SettingsError::Register(e)) => {
                         eprintln!("Shortcut registration failed: {e:#}");
@@ -1308,7 +1335,13 @@ impl App {
                 self.panel(events, Panel::notice(message))?;
             }
             Help => self.panel(events, Panel::help(c, task))?,
-            Status => self.panel(events, Panel::notice(c.status(task)))?,
+            Status => {
+                let mut status = c.status(task);
+                if let Some(wake) = self.voice_status() {
+                    status = format!("{wake}    {status}");
+                }
+                self.panel(events, Panel::notice(status))?;
+            }
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
             Model(_) | Effort(_, _) | New | Sessions | Pin(_) | Reload
@@ -1580,10 +1613,10 @@ impl ApplicationHandler<Event> for App {
             self.started = true;
             // Background and hands-free launches do not need a surface,
             // fonts or a graphics device until something must be shown.
-            if self.tray.is_some()
+            if self.controls.available
                 && !self.controls.failed
                 && !self.controls.wake_failed
-                && (self.background || self.listen_target_available())
+                && (self.background || self.wake_enabled())
             {
                 self.sync_tray();
                 return;
@@ -1689,15 +1722,16 @@ impl ApplicationHandler<Event> for App {
                 self.controls.app.attach = None;
                 Some(Command::Show)
             }
-            Event::Available(ok) => {
-                self.controls.available = ok;
+            #[cfg(target_os = "linux")]
+            Event::RecallLost => {
+                self.controls.available = false;
                 if let Some(v) = &mut self.preview
                     && let Some(query) = v.input.command()
                 {
                     v.panel = Panel::query(&self.controls, v.input.task, query);
                     v.window.request_redraw();
                 }
-                (!ok && self.preview.is_none()).then_some(Command::Show)
+                self.preview.is_none().then_some(Command::Show)
             }
             Event::Popup(x, y) => {
                 self.menu = None;
@@ -1805,11 +1839,9 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     app.engine.proxy = Some(events.create_proxy());
-    // On X11 the second-launch channel exists independently of the tray.
-    #[cfg(target_os = "linux")]
-    {
-        app.controls.available = app.tray.is_some();
-    }
+    // A second launch can recall the editor via the Windows owner HWND
+    // or the X11 session channel even when no shell hosts tray icons.
+    app.controls.available = app.tray.is_some();
     // Until the first successful registration no shortcut is active.
     app.controls.app.wake = None;
     app.controls.app.attach = None;

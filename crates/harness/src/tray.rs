@@ -32,7 +32,8 @@ pub enum Event {
     Shortcut(crate::wake::Chord, u32),
     #[cfg(target_os = "linux")]
     WakeLost,
-    Available(bool),
+    #[cfg(target_os = "linux")]
+    RecallLost,
     Popup(i32, i32),
     #[cfg(windows)]
     Reinstall,
