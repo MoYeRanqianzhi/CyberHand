@@ -20,7 +20,7 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 ## 给其他 Agent 使用的 Skill
 
-仓库提供三份独立的英文 Skill，均以 MIT 许可开源。将需要的整个目录复制到调用方的 Skill 搜索路径，保留 `SKILL.md`、`references/`、`agents/` 和 `LICENSE`。调用方先读取名称与描述，匹配任务后才加载正文，再按需读取具体用法和配置示例。
+仓库提供三份独立的英文 Skill，均以 MIT 许可开源。安装指南只需一个 [`SKILL.md`](.agents/skills/cyberhand-install/SKILL.md)，手动安装时将它保存到 `~/.agents/skills/cyberhand-install/SKILL.md`。CLI 和 Harness 的使用指南另有参考资料，请复制各自的完整目录。
 
 | Skill | 适用场景 |
 | --- | --- |
@@ -28,7 +28,7 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 | [`cyberhand-cli`](.agents/skills/cyberhand-cli/SKILL.md) | 通过命令行操作桌面、接入常驻服务、委托任务、调用内置 Agent，配置模型和控制策略 |
 | [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 使用浮窗、固定会话、添加附件、回答提问，设置快捷键、麦克风和语音服务 |
 
-还没安装 CyberHand 时，可以在仓库根目录运行以下命令，单独将安装指南装入 `~/.agents/skills`。随后可对 Agent 说「`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`」。
+也可以在仓库根目录用 npm 单独安装指南，然后对 Agent 说「`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`」。
 
 ```sh
 npx skills add ./.agents/skills --skill cyberhand-install -g -a universal

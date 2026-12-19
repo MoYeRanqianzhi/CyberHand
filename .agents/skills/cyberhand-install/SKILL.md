@@ -1,57 +1,56 @@
 ---
 name: cyberhand-install
-description: Install or upgrade CyberHand CLI, Harness or their agent skills. Diagnose missing CyberHand commands, PATH issues and ch or chh alias conflicts.
+description: Install or update CyberHand CLI, Harness or their agent skills. Fix missing ch and chh aliases.
 license: MIT
 ---
 
 # Install CyberHand
 
-Match the requested component and scope. For skills alone, skip the program setup and go straight to [Agent skills](#agent-skills).
+Download [install.ps1 for Windows x64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) or [install.sh for Linux x86-64 glibc](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh). Inspect the script and run one command. For guides alone, skip to [Skills](#skills).
 
-| Selection | Purpose | Cargo and npm package | Command | Alias |
+| Install | PowerShell | Linux | npm / Cargo package | Commands |
 | --- | --- | --- | --- | --- |
-| `cli` | Terminal and agent tools | `cyberhand-cli` | `cyberhand` | `ch` |
-| `harness` | Floating desktop app | `cyberhand-harness` | `cyberhand-harness` | `chh` |
+| CLI | `.\install.ps1 cli` | `sh install.sh cli` | `cyberhand-cli` | `cyberhand`, `ch` |
+| Harness | `.\install.ps1 harness` | `sh install.sh harness` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
+| Both | `.\install.ps1 both` | `sh install.sh both` | Both packages | All four |
 
-Use `both` for the full installation. The package name `cyberhand` is reserved. Version `0.0.0-alpha.0` contains documentation only.
+The scripts verify SHA-256 and install into `%LOCALAPPDATA%\CyberHand\bin` or `~/.local/bin`. Check PATH and preserve unrelated commands. Verify matching `--version` output for each program and alias.
 
-## Programs
+## Downloads
 
-1. Check the OS, CPU and, on Linux, libc. Prebuilt programs support Windows x64 and Linux x86-64 with glibc. Linux desktop operations need X11. Check for a supported target before proposing a source build on another platform.
-2. Resolve each requested name with `Get-Command -All` in PowerShell or `type -a` in Bash. Check its target before running it. Repair a missing alias or PATH entry without reinstalling a working program. Preserve unrelated commands, including shell aliases.
-3. Honor the requested method, version and destination. Keep offline installs offline. Upgrade through the original installer or package manager. For a fresh install, prefer a matching stable [GitHub release](https://github.com/MoYeRanqianzhi/CyberHand/releases). Verify the assets or executable package metadata first.
+For a [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases) including `v`, append `-Version TAG` or `--version TAG`. Each asset is at `https://github.com/MoYeRanqianzhi/CyberHand/releases/download/TAG/FILENAME`.
 
-If no executable release exists, use verified local assets or a trusted checkout when the user allows a development build. The [pre-release source snapshot](https://github.com/MoYeRanqianzhi/CyberHand/tree/28b2b13969247bcc201f97e13a49dd1cc8524412) includes both programs, aliases and bundled guides. Report the revision for source builds. A workspace version alone does not establish that a release exists.
+Offline, put the selected files and [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS) from the same release together. Supply the tag and `-From DIR` or `--from DIR`. Set the destination with `-Dir` or `--dir`.
 
-| Method | Instructions |
-| --- | --- |
-| Release download or offline archives | [Windows and Linux installers](references/installers.md) |
-| npm, Cargo or a source checkout | [Package and build commands](references/packages.md) |
+## Other sources
 
-For Cargo or manually extracted programs, run `cyberhand install-aliases` from the intended installation, or `cyberhand-harness install-aliases` for Harness alone. It detects both programs in that directory. The release scripts and npm already create aliases. Keep one native executable per component. Linux uses links and Windows uses small forwarding files.
+Replace `PACKAGE` with each selected package. `cyberhand` is reserved and `0.0.0-alpha.0` contains only documentation.
 
-## Agent skills
+- npm — `npm i -g --allow-scripts=PACKAGE PACKAGE`
+- Cargo — `cargo install --locked PACKAGE`. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
+- Before the first release, build from [source](https://github.com/MoYeRanqianzhi/CyberHand/archive/28b2b13969247bcc201f97e13a49dd1cc8524412.zip) with `cargo install --locked --path . --target-dir target` for CLI or `cargo install --locked --path crates/harness --target-dir target` for Harness.
 
-Install the requested guides separately from the programs. Either program can write both bundled guides offline. Run one command using a verified executable, substituting its full name or path if needed.
+After Cargo, run `cyberhand install-aliases` or `cyberhand-harness install-aliases` for Harness alone. Scripts and npm already create aliases.
 
-| Requested guides | Command |
-| --- | --- |
-| CLI | `ch skill install cli` |
-| Harness | `chh skill install harness` |
-| Both | `ch skill install both` |
+## Skills
 
-The default parent is `~/.agents/skills`. Append `--dir ./my-skills` for a custom parent. Check existing guides before writing and preserve local edits. The bundled `both` selection covers the two usage guides only.
+Run `ch skill install cli`, `chh skill install harness` or `ch skill install both`. Either program installs guides offline into `~/.agents/skills`. Use `--dir DIR` to change the parent. Preserve local edits.
 
-Without a program, use the following command from a trusted CyberHand checkout. Keep only the requested names after `--skill`. To install this setup guide itself, select `cyberhand-install` from a revision that contains it.
+Without CyberHand, keep only the requested guide names.
 
 ```sh
-npx skills add ./.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
+npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/28b2b13969247bcc201f97e13a49dd1cc8524412/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
 ```
 
-For a remote source, replace `./.agents/skills` with `https://github.com/MoYeRanqianzhi/CyberHand/tree/REVISION/.agents/skills`, substituting a verified tag or full commit ID. For a project-only install, run from the target project with `-p` in place of `-g` and supply a separate source. For an offline copy, preserve the entire selected skill directory, including its references and license.
+<details>
+<summary>MIT License</summary>
 
-## Verify
+Copyright (c) 2026 CyberHand contributors
 
-- Resolve the selected names again in the user's shell. Run `--version` through each long and short name. Both must report the same intended program and version. Pipe native Harness output to `Out-Host` in PowerShell to wait for the GUI executable. Avoid launching the app or capturing the desktop for a version check.
-- If only absolute paths work, check for a missing PATH entry or a shadowing command. To test a bin directory in the current shell, use `$env:PATH = "$bin;$env:PATH"` or `export PATH="$bin:$PATH"`. Report any remaining setup for a new shell.
-- Check each requested skill's `SKILL.md`, `agents/openai.yaml` and linked references under the actual destination. Report the installed paths, versions and any unresolved collisions or skipped checks.
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+</details>
