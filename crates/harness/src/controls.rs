@@ -348,6 +348,7 @@ impl Controls {
         match task {
             Task::Idle => self.tr("空闲", "Idle"),
             Task::Running => self.tr("执行中", "Running"),
+            Task::Stopping => self.tr("正在停止", "Stopping"),
             Task::Stopped => self.tr("已停止", "Stopped"),
         }
     }
@@ -457,9 +458,9 @@ impl Controls {
                 self.tr("继续当前任务", "Continue task"),
                 Continue,
             )),
-            Task::Idle => {}
+            Task::Idle | Task::Stopping => {}
         }
-        if task != Task::Running {
+        if !task.active() {
             items.extend([
                 ("new", self.tr("新建并固定会话", "New conversation"), New),
                 (
@@ -510,7 +511,7 @@ impl Controls {
                 ..Item::default()
             },
         ];
-        if task != Task::Running {
+        if !task.active() {
             items.push(Item {
                 label: self.tr("会话", "Conversations").into(),
                 children: vec![
@@ -530,7 +531,7 @@ impl Controls {
                 @ (Status | Settings | Microphones | Reload | Help | Stop | Continue | Quit),
             ) = item.command
             {
-                if command == Status && task != Task::Running {
+                if command == Status && !task.active() {
                     continue;
                 }
                 let label = if command == Settings {

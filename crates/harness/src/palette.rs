@@ -95,7 +95,18 @@ impl Panel {
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
         // Do not enumerate journals on every key stroke. The bare command
         // opens the picker. A typed UUID must be complete, never a prefix.
-        if task != Task::Running && matches!(name, "resume" | "pin") && !arg.is_empty() {
+        if task == Task::Stopping && matches!(name, "new" | "resume" | "pin" | "continue") {
+            let mut panel = Self::choices(
+                c.tr(
+                    "正在收尾，选项出现后按 Enter 确认",
+                    "Stopping… Press Enter when the option appears",
+                ),
+                vec![],
+            );
+            panel.source = Some(query.into());
+            return panel;
+        }
+        if !task.active() && matches!(name, "resume" | "pin") && !arg.is_empty() {
             let rows = if cyberhand_computer_use::session::valid(arg) {
                 vec![Item::new(format!("/{query}"), Command::Pin(arg.into()))]
             } else {
@@ -418,6 +429,13 @@ mod tests {
             Some(Command::New)
         );
         assert_eq!(Panel::query(&c, Task::Running, "new").accept(), None);
+        for command in ["new", "stop", "continue", "resume", "pin"] {
+            assert_eq!(Panel::query(&c, Task::Stopping, command).accept(), None);
+        }
+        assert_eq!(
+            Panel::query(&c, Task::Stopping, &format!("pin {id}")).accept(),
+            None
+        );
     }
 
     #[test]

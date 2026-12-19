@@ -87,7 +87,16 @@ pub enum Task {
     #[default]
     Idle,
     Running,
+    // The input leases are closing and the main model can only report
+    // progress. The journal is still locked until the worker returns.
+    Stopping,
     Stopped,
+}
+
+impl Task {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Stopping)
+    }
 }
 
 /// These discriminants also select the button artwork in glass.wgsl.
@@ -646,6 +655,7 @@ impl Input {
             (Task::Idle, true) => Action::Send,
             (Task::Running, false) => Action::Stop,
             (Task::Running, true) => Action::Steer,
+            (Task::Stopping, _) => Action::Disabled,
             (Task::Stopped, _) => Action::Start,
         }
     }
@@ -697,6 +707,7 @@ impl Input {
             // voice turn. Keep its files and the parked editor intact.
             match self.task {
                 Task::Running => self.task = Task::Stopped,
+                Task::Stopping => return None,
                 Task::Stopped => self.task = Task::Running,
                 Task::Idle => return self.segment(Segment::Begin).then_some(action),
             }
@@ -762,6 +773,8 @@ impl Input {
             (Task::Idle, false) => "What can I help you with?",
             (Task::Running, true) => "正在执行，可补充指令…",
             (Task::Running, false) => "Working… Add guidance",
+            (Task::Stopping, true) => "正在停止，等待任务收尾…",
+            (Task::Stopping, false) => "Stopping… Waiting for the final report",
             (Task::Stopped, true) => "已停止，可继续执行",
             (Task::Stopped, false) => "Stopped. Ready to resume",
         }
@@ -1821,8 +1834,30 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_request_preserves_follow_up_edits_and_disables_resumption() {
+        let mut input = Input {
+            task: Task::Stopping,
+            ..Input::default()
+        };
+        assert_eq!(input.activate(false), None);
+        input.replace("Follow up");
+        input.attach("first.jpg".into());
+        assert_eq!(input.activate(true), None);
+        input.set_voice(Voice::Native);
+        assert!(input.toggle_voice());
+        assert_eq!(input.activate(false), None);
+        assert!(input.cancel_voice());
+        assert_eq!(input.activate(false), None);
+        assert!(input.toggle_voice());
+        assert_eq!(input.files.len(), 1);
+        assert!(input.text.starts_with("Follow up"));
+        input.task = Task::Stopped;
+        assert_eq!(input.activate(true), Some(Action::Start));
+    }
+
+    #[test]
     fn dictation_is_one_edit_and_never_advances_the_task() {
-        for task in [Task::Idle, Task::Running, Task::Stopped] {
+        for task in [Task::Idle, Task::Running, Task::Stopping, Task::Stopped] {
             let mut input = Input {
                 task,
                 ..Input::default()
@@ -1852,6 +1887,11 @@ mod tests {
             let expected = match task {
                 Task::Idle => Action::Send,
                 Task::Running => Action::Steer,
+                Task::Stopping => {
+                    assert_eq!(input.activate(true), None);
+                    assert!(!input.empty());
+                    continue;
+                }
                 Task::Stopped => Action::Start,
             };
             assert_eq!(input.activate(true), Some(expected));

@@ -415,11 +415,18 @@ impl App {
     }
 
     pub fn stop_request(&mut self) {
+        if self.engine.run.as_ref().is_some_and(|r| r.stopping) {
+            return;
+        }
         self.listener = None;
         self.engine.stop();
         self.delivery = None;
         if let Some(view) = &mut self.preview {
             view.input.cancel_voice();
+        }
+        if self.engine.run.as_ref().is_some_and(|r| r.admitted) {
+            self.set_task(Task::Stopping);
+        } else if let Some(view) = &mut self.preview {
             view.update();
         }
     }
@@ -428,6 +435,11 @@ impl App {
         if let Some(v) = self.preview.as_mut() {
             v.input.task = task;
             v.update();
+            // A command typed while the worker was closing can become
+            // available now. Refresh its menu without submitting it.
+            if let Some(text) = v.input.command() {
+                v.panel = Panel::query(&self.controls, task, text);
+            }
         } else {
             self.parked.task = task;
         }
@@ -565,7 +577,6 @@ impl App {
                     return Ok(());
                 }
                 self.stop_request();
-                self.set_task(Task::Stopped);
             }
             Signal::Guidance(message) => {
                 self.engine.preparing = false;
