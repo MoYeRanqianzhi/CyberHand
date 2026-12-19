@@ -60,6 +60,11 @@ def check_imports(binary):
             "combase.dll", "dwmapi.dll", "gdi32.dll", "iphlpapi.dll", "ole32.dll", "oleaut32.dll",
             "propsys.dll", "shell32.dll", "user32.dll", "uxtheme.dll", "ws2_32.dll",
         }
+        if binary.stem == "cyberhand-harness":
+            # Window composition, text input and device discovery are part
+            # of the Windows desktop. Keep the CLI's import check narrower.
+            system.update({"coremessaging.dll", "dcomp.dll", "imm32.dll",
+                           "magnification.dll", "setupapi.dll"})
         unexpected = {s for s in imports - system if not s.startswith("api-ms-win-core-")}
     else:
         report = subprocess.check_output(["readelf", "-h", "-dW", binary], text=True,
@@ -74,7 +79,7 @@ def check_imports(binary):
     return imports
 
 
-def check_cli(binary):
+def check_executable(binary):
     if sys.platform == "win32":
         binary = binary.with_suffix(".exe")
     imports = check_imports(binary)
@@ -91,9 +96,14 @@ def check_cli(binary):
             return subprocess.check_output([cli, *args], encoding="utf-8", stderr=subprocess.STDOUT,
                                            env=env, cwd=tmp, timeout=15).strip()
         version = run("--version")
-        run("use", "--help")
-        run("use", "daemon", "status")
-        print(version, "system imports:", ", ".join(sorted(imports)))
+        if binary.stem == "cyberhand-harness":
+            # These two arguments exit before initializing the tray or GPU.
+            if "--background" not in run("--help"):
+                raise SystemExit(f"Unexpected Harness help from {binary}")
+        else:
+            run("use", "--help")
+            run("use", "daemon", "status")
+        print(binary.name, version, "system imports:", ", ".join(sorted(imports)))
         return version
 
 
@@ -102,19 +112,26 @@ def package(tag):
     # An unexpected runner architecture must never get an x86-64 filename.
     compiler = subprocess.check_output(["rustc", "-vV"], text=True)
     host = next(line.split()[1] for line in compiler.splitlines() if line.startswith("host:"))
-    binary, archive_format = {
-        "x86_64-pc-windows-msvc": ("cyberhand.exe", "zip"),
-        "x86_64-unknown-linux-gnu": ("cyberhand", "gztar"),
-    }[host]
-    name = f"cyberhand-{tag}-{host}"
     output = Path("target/dist").resolve()
     output.mkdir(parents=True, exist_ok=True)
 
+    # Keep the GUI and its graphics dependencies out of the CLI download.
+    for program in ("cyberhand", "cyberhand-harness"):
+        package_program(output, host, tag, program)
+
+
+def package_program(output, host, tag, program):
+    suffix, archive_format = {
+        "x86_64-pc-windows-msvc": (".exe", "zip"),
+        "x86_64-unknown-linux-gnu": ("", "gztar"),
+    }[host]
+    name = f"{program}-{tag}-{host}"
     # Stage an explicit file list in a fresh directory. In particular, never
     # include Cargo intermediates or arbitrary files from a local checkout.
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) / name
         root.mkdir()
+        binary = program + suffix
         shutil.copy2(Path("target/release") / binary, root / binary)
         for path in ("README.md", "LICENSE", "docs/cursors.png", "docs/native-notices.txt",
                      "crates/computer-use/README.md", "crates/computer-use/LICENSE"):
@@ -126,18 +143,17 @@ def package(tag):
         # or a missing runtime dependency on the build platform.
         extracted = Path(temp) / "extracted"
         shutil.unpack_archive(archive, extracted)
-        cli = extracted / name / binary
         # Loader warnings can accompany a successful exit and pollute every
         # invocation. Surface them alongside the version in a failed check.
-        version = check_cli(cli)
-        if version != f"cyberhand {tag.removeprefix('v')}":
+        version = check_executable(extracted / name / binary)
+        if version != f"{program} {tag.removeprefix('v')}":
             raise SystemExit(f"Unexpected binary version for {tag}: {version}")
         print(archive)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--check-cli":
-        check_cli(Path(sys.argv[2]))
+        check_executable(Path(sys.argv[2]))
     elif sys.argv[1] == "--check-jpeg":
         check_jpeg(Path(sys.argv[2]))
     else:
