@@ -3,15 +3,31 @@ members = ["crates/agent-core", "crates/computer-use", "crates/config", "crates/
 default-members = [".", "crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
 resolver = "3"
 
+# One release tag covers the CLI, Harness and all four libraries. Exact
+# requirements also keep a prerelease on its own set of sibling crates.
+[workspace.package]
+version = "0.1.0"
+repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+
+[workspace.dependencies]
+cyberhand = { path = ".", version = "=0.1.0" }
+cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0" }
+cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0" }
+cyberhand-config = { path = "crates/config", version = "=0.1.0" }
+cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0" }
+
 [package]
 name = "cyberhand"
 default-run = "cyberhand"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
-repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+repository.workspace = true
 license = "MIT"
+# The repository also contains maintainer notes and CI configuration.
+# Only ship the Rust sources, tests and distribution notices in this crate.
+include = ["/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt"]
 
 # Both names must keep working when copied away from the installation.
 # Test the common implementation once, then exercise both installed binaries.
@@ -22,10 +38,10 @@ test = false
 bench = false
 
 [dependencies]
-cyberhand-agent-core = { path = "crates/agent-core", version = "0.1.0" }
-cyberhand-computer-use = { path = "crates/computer-use", version = "0.1.0" }
-cyberhand-config = { path = "crates/config", version = "0.1.0" }
-cyberhand-model-api = { path = "crates/model-api", version = "0.1.0" }
+cyberhand-agent-core.workspace = true
+cyberhand-computer-use.workspace = true
+cyberhand-config.workspace = true
+cyberhand-model-api.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"

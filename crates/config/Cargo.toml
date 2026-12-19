@@ -1,6 +1,7 @@
 [package]
 name = "cyberhand-config"
-version = "0.1.0"
+version.workspace = true
+repository.workspace = true
 edition = "2024"
 rust-version = "1.95"
 description = "CyberHand settings, model catalog and credential resolution"

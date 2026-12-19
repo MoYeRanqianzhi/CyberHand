@@ -1,14 +1,14 @@
 [package]
 name = "cyberhand-computer-use"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
 description = "Embeddable desktop control, screen capture and agent cursors for Rust applications"
-repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+repository.workspace = true
 license = "MIT"
 
 [dependencies]
-cyberhand-config = { path = "../config", version = "0.1.0" }
+cyberhand-config.workspace = true
 ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.22"

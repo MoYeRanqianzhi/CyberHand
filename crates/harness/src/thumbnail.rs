@@ -293,7 +293,8 @@ mod tests {
     #[test]
     fn an_old_result_cannot_populate_a_new_draft_with_the_same_path() {
         let mut input = Input::default();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/paint-demo.png");
+        // Use the bundled image so this test also runs from a crates.io archive.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/afterglow.webp");
         let mut cache = Thumbnails::default();
         assert!(input.attach(path.clone()));
         let first = input.files[0].id;
