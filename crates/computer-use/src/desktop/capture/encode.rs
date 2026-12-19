@@ -30,53 +30,55 @@ pub(super) struct Encoder {
 // Windows x64, reduce four AVX2 comparisons to a single branch. The
 // position of a differing byte is irrelevant to reference validity.
 // Keep the platform comparison for short slices and other targets.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+fn equal_avx2(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (left, tail) = a.as_chunks::<128>();
+    let (right, end) = b.as_chunks::<128>();
+    for (x, y) in left.iter().zip(right) {
+        let mask: i32;
+        // SAFETY: Each operand spans a full 128-byte block.
+        // Unaligned loads also handle overlapping rows. Reuse
+        // the four volatile registers for the equality masks.
+        unsafe {
+            std::arch::asm!(
+                "vmovdqu ymm0, [{x}]",
+                "vmovdqu ymm1, [{x} + 32]",
+                "vmovdqu ymm2, [{x} + 64]",
+                "vmovdqu ymm3, [{x} + 96]",
+                "vpcmpeqd ymm0, ymm0, [{y}]",
+                "vpcmpeqd ymm1, ymm1, [{y} + 32]",
+                "vpcmpeqd ymm2, ymm2, [{y} + 64]",
+                "vpcmpeqd ymm3, ymm3, [{y} + 96]",
+                "vpand ymm0, ymm0, ymm1",
+                "vpand ymm2, ymm2, ymm3",
+                "vpand ymm0, ymm0, ymm2",
+                "vpmovmskb {mask:e}, ymm0",
+                x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
+                mask = lateout(reg) mask,
+                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        if mask != -1 {
+            return false;
+        }
+    }
+    // Column references end on 64-byte boundaries. Compare the
+    // possible final half-block without calling memcmp for it.
+    let (a, tail) = tail.as_chunks::<64>();
+    let (b, end) = end.as_chunks::<64>();
+    (a.is_empty() || a[0] == b[0]) && (tail.is_empty() || tail == end)
+}
+
 fn equal(a: &[u8], b: &[u8]) -> bool {
     #[cfg(all(windows, target_arch = "x86_64"))]
     if a.len() >= 64 && std::is_x86_feature_detected!("avx2") {
-        #[target_feature(enable = "avx2")]
-        fn blocks(a: &[u8], b: &[u8]) -> bool {
-            if a.len() != b.len() {
-                return false;
-            }
-            let (left, tail) = a.as_chunks::<128>();
-            let (right, end) = b.as_chunks::<128>();
-            for (x, y) in left.iter().zip(right) {
-                let mask: i32;
-                // SAFETY: Each operand spans a full 128-byte block.
-                // Unaligned loads also handle overlapping rows. Reuse
-                // the four volatile registers for the equality masks.
-                unsafe {
-                    std::arch::asm!(
-                        "vmovdqu ymm0, [{x}]",
-                        "vmovdqu ymm1, [{x} + 32]",
-                        "vmovdqu ymm2, [{x} + 64]",
-                        "vmovdqu ymm3, [{x} + 96]",
-                        "vpcmpeqd ymm0, ymm0, [{y}]",
-                        "vpcmpeqd ymm1, ymm1, [{y} + 32]",
-                        "vpcmpeqd ymm2, ymm2, [{y} + 64]",
-                        "vpcmpeqd ymm3, ymm3, [{y} + 96]",
-                        "vpand ymm0, ymm0, ymm1",
-                        "vpand ymm2, ymm2, ymm3",
-                        "vpand ymm0, ymm0, ymm2",
-                        "vpmovmskb {mask:e}, ymm0",
-                        x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
-                        mask = lateout(reg) mask,
-                        out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                        options(pure, readonly, nostack, preserves_flags),
-                    );
-                }
-                if mask != -1 {
-                    return false;
-                }
-            }
-            // Column references end on 64-byte boundaries. Compare the
-            // possible final half-block without calling memcmp for it.
-            let (a, tail) = tail.as_chunks::<64>();
-            let (b, end) = end.as_chunks::<64>();
-            (a.is_empty() || a[0] == b[0]) && (tail.is_empty() || tail == end)
-        }
         // SAFETY: AVX2 support is checked before entering this function.
-        return unsafe { blocks(a, b) };
+        return unsafe { equal_avx2(a, b) };
     }
     a == b
 }
@@ -269,18 +271,45 @@ impl Reference {
         self.data.len() + std::mem::size_of_val(&*self.repeats)
     }
 
-    fn repeated(&self, pixels: &[u8], first: usize, end: usize) -> bool {
-        let run = &pixels[first..end];
-        let previous = &pixels[first - self.distance..end - self.distance];
-        #[cfg(target_arch = "x86_64")]
-        if self.distance == 4 && std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 is available and flat runs contain whole units.
-            return unsafe { solid(previous.first_chunk().unwrap(), run) };
+    fn matches(&self, pixels: &[u8]) -> bool {
+        // A grid can alternate between one literal column and one
+        // repeated column thousands of times. Dispatch once for the
+        // band and keep each single column at a known width. Longer
+        // intervals and the final partial column still need all bytes.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.unit == COLUMN && std::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn columns(reference: &Reference, pixels: &[u8]) -> bool {
+                let same = |a: &[u8], b: &[u8]| {
+                    if a.len() == COLUMN && b.len() == COLUMN {
+                        a.first_chunk::<COLUMN>() == b.first_chunk::<COLUMN>()
+                    } else {
+                        equal_avx2(a, b)
+                    }
+                };
+                reference.matches_with(pixels, same, same)
+            }
+            // SAFETY: The processor supports AVX2 for the entire scan.
+            return unsafe { columns(self, pixels) };
         }
-        equal(run, previous)
+
+        self.matches_with(pixels, equal, |previous, run| {
+            #[cfg(target_arch = "x86_64")]
+            if self.distance == 4 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is available and flat runs contain whole units.
+                return unsafe { solid(previous.first_chunk().unwrap(), run) };
+            }
+            equal(run, previous)
+        })
     }
 
-    fn matches(&self, pixels: &[u8]) -> bool {
+    #[inline(always)]
+    fn matches_with(
+        &self,
+        pixels: &[u8],
+        literal_matches: impl Fn(&[u8], &[u8]) -> bool,
+        run_matches: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> bool {
         // Every predecessor is earlier in this band. After checking
         // the literals, compare each run to its predecessors in the
         // new frame, including any overlap within the run itself.
@@ -291,13 +320,18 @@ impl Reference {
             let first = usize::from(run.start) * self.unit;
             let end = usize::from(run.end) * self.unit;
             let (literal, tail) = saved.split_at(first - start);
-            if !equal(literal, &pixels[start..first]) || !self.repeated(pixels, first, end) {
+            if !literal_matches(literal, &pixels[start..first])
+                || !run_matches(
+                    &pixels[first - self.distance..end - self.distance],
+                    &pixels[first..end],
+                )
+            {
                 return false;
             }
             saved = tail;
             start = end;
         }
-        equal(saved, &pixels[start..])
+        literal_matches(saved, &pixels[start..])
     }
 }
 
@@ -867,6 +901,33 @@ mod tests {
         }
         *pixels.last_mut().unwrap() ^= 1;
         assert!(!saved.matches(&pixels));
+    }
+
+    #[test]
+    fn alternating_columns_check_literals_repeats_and_the_tail() {
+        // Even columns change on every row. Odd columns repeat exactly
+        // one unit at a time. An incomplete final unit stays literal.
+        let pitch = 64 * COLUMN;
+        let mut pixels = vec![0; 65 * pitch + 12];
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i * 4 % pitch;
+            let y = i * 4 / pitch;
+            let value = if (x / COLUMN).is_multiple_of(2) {
+                y as u8
+            } else {
+                0
+            };
+            *pixel = [x as u8, 19, value, 255];
+        }
+        let saved = Reference::new(&pixels, pitch, pixels.len()).unwrap();
+        assert_eq!(saved.unit, COLUMN);
+        assert!(saved.repeats.iter().all(|run| run.len() == 1));
+        assert!(saved.matches(&pixels));
+        for byte in (pitch + COLUMN..pitch + 3 * COLUMN).chain(pixels.len() - 12..pixels.len()) {
+            pixels[byte] ^= 1;
+            assert!(!saved.matches(&pixels), "byte={byte}");
+            pixels[byte] ^= 1;
+        }
     }
 
     #[test]
