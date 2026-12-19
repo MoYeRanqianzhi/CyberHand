@@ -6,32 +6,37 @@ license: MIT
 
 # Install CyberHand
 
-For a new install, download and inspect the script for your platform. For updates, keep the installed components and installation method. For guides alone, skip to [Skills](#skills).
+For updates, keep the existing method and components. For guides alone, skip to [Skills](#skills). For a new install, download and inspect the matching script.
 
-| Platform | Installer | Default directory | CLI | Harness |
-| --- | --- | --- | --- | --- |
-| Windows x64 | [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) | `%LOCALAPPDATA%\CyberHand\bin` | [CLI](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-windows-x64.exe) | [Harness](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-windows-x64.exe) |
-| Linux x86-64 glibc | [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh) | `~/.local/bin` | [CLI](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64) | [Harness](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64) |
+- Windows x64 — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) installs to `%LOCALAPPDATA%\CyberHand\bin`.
+- Linux x64 glibc — [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh) installs to `~/.local/bin`.
 
-| Install | PowerShell | Linux | npm / Cargo package | Commands |
+| Install | PowerShell | Linux | npm / Cargo | Commands |
 | --- | --- | --- | --- | --- |
 | CLI | `.\install.ps1 cli` | `sh install.sh cli` | `cyberhand-cli` | `cyberhand`, `ch` |
 | Harness | `.\install.ps1 harness` | `sh install.sh harness` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
-| Both | `.\install.ps1 both` | `sh install.sh both` | Both packages | All four |
+| Both (default) | `.\install.ps1 both` | `sh install.sh both` | Both packages | All four |
 
-The scripts default to both components, verify SHA-256 and leave PATH unchanged. Set the directory with `-Dir DIR` or `--dir DIR`. Use `-Force` or `--force` only to replace a known CyberHand installation. Verify matching `--version` output for each program and alias on PATH.
+Scripts verify SHA-256, select the highest supported x86-64 level and leave PATH unchanged. Use `-Dir DIR` or `--dir DIR` for a custom directory. Use `-Force` or `--force` only for a known CyberHand upgrade. Check PATH for conflicts and verify matching `--version` output for each program and alias.
 
 ## Downloads
 
-For a [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases) including `v`, append `-Version TAG` or `--version TAG`. Replace `latest/download` in the links with `download/TAG` for that version.
+For a [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases) including `v`, use `-Version TAG` or `--version TAG` and replace `latest/download` with `download/TAG`. Pin a lower level with `-Cpu v1` or `--cpu v1` if needed.
 
-Offline, put the selected binaries and [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS) from the same release together. Supply the tag and `-From DIR` or `--from DIR`. For manual installs, verify hashes, remove `-windows-x64` or `-linux-x64` from filenames, set execute permission on Linux and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/LICENSE.txt)
+| Binary | Baseline | SSE4.2+ | AVX2+ | AVX-512+ |
+| --- | --- | --- | --- | --- |
+| Windows CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-windows-x64.exe) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-windows-x64-v2.exe) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-windows-x64-v3.exe) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-windows-x64-v4.exe) |
+| Windows Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-windows-x64.exe) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-windows-x64-v2.exe) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-windows-x64-v3.exe) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-windows-x64-v4.exe) |
+| Linux CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64-v4) |
+| Linux Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64-v4) |
+
+Offline, put [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS), the selected binaries and the [Windows](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-cpu-windows-x64.exe) or [Linux](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-cpu-linux-x64) CPU detector from one release together. Supply the tag and `-From DIR` or `--from DIR`. Without a detector, use v1. For manual installs, verify hashes before running anything, use the detector's reported level, restore the command names (keep `.exe` on Windows), set execute permission on Linux and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/LICENSE.txt)
 
 ## Other sources
 
-Replace `PACKAGE` with each selected package. `cyberhand` is reserved and `0.0.0-alpha.0` contains only documentation.
+Use each selected package in place of `PACKAGE`. `cyberhand` is reserved. Version `0.0.0-alpha.0` contains only documentation.
 
-- npm — `npm i -g --allow-scripts=PACKAGE PACKAGE`
+- npm — `npm i -g --include=optional --allow-scripts=PACKAGE PACKAGE` selects the CPU level automatically.
 - Cargo — `cargo install --locked PACKAGE`. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
 - Before the first release, build from [source](https://github.com/MoYeRanqianzhi/CyberHand/archive/28b2b13969247bcc201f97e13a49dd1cc8524412.zip) with `cargo install --locked --path . --target-dir target` for CLI or `cargo install --locked --path crates/harness --target-dir target` for Harness.
 
