@@ -484,13 +484,13 @@ Harness 在同一进程的固定会话中保留最近一次压缩后仍有效的
 
 CLI 和 Harness 将已提交的原声按顺序放在会话中。语音回答紧跟对应的一组工具结果，后续调用工具不会改变它的位置。普通音频附件、截图和 `read` 的媒体结果不进入原声历史。停止时的收尾请求只包含文字。
 
-新录音直接写入 `~/.cyberhand/agent/sessions/<会话 UUID>.jsonl`。对应事件的 `base64` 字段保存原始音频，`details.speech` 记录 MIME 类型、字节数和 SHA-256。**日志未加密，分享文件也会分享其中的全部录音。** Harness 每分钟原声约占 2.56 MB。备份新录音只需原样复制 JSONL，保留文件名和字节内容。重新排版或转换换行符会改变事件偏移。
+提交的原声直接写入 `~/.cyberhand/agent/sessions/<会话 UUID>.jsonl`。每条语音事件的 `base64` 字段保存原始音频，`details.speech` 记录 MIME 类型、字节数和 SHA-256。**日志未加密，分享文件也会分享其中的全部录音。** Harness 每分钟原声约占 2.56 MB。备份会话和录音只需原样复制 JSONL，保留文件名和字节内容。重新排版或转换换行符会改变事件偏移。
 
 压缩只追加 `compaction` 事件。生成摘要时，仅向当前模型提供归档段需要的原声。模型直接提交 `compact.summary` 时，以它提交的摘要为准。恢复时使用摘要和保留的近期消息，归档录音仍在日志里，后续请求不会自动重发它们。
 
 Agent 可先用 `read` 查看当前会话日志。文本视图省略音频正文，按 `next_offset` 翻页。要回听某一段，将 `path` 设为同一日志路径，`modality` 设为 `audio`，`offset` 设为带有 `details.speech` 的事件的 `id`。这段录音会作为临时媒体送给当前模型。读取时会检查模型和协议是否支持该格式，并核对长度与校验和。
 
-遇到 `unsupported_modality` 且 `source` 为 `history` 时，请改用兼容模型或新建会话。录音损坏时请从备份恢复。旧日志若用 `details.speech.id` 引用同目录的 `.voice` 文件，迁移时仍须一并复制。旧版只保留占位文字或已清理的录音无法重建。
+遇到 `unsupported_modality` 且 `source` 为 `history` 时，请改用兼容模型或新建会话。尚未压缩的原声缺失或损坏时，CyberHand 会在发送请求前报错。请从备份恢复 JSONL，或在 Harness 中用 `/new` 新建会话。
 
 ### 搜索、MCP 和 Skill
 

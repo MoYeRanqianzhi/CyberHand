@@ -4,12 +4,12 @@
 use super::{Modality, Part, Record, files};
 use crate::{
     config::Model,
-    session::{self, Entry, Payload, Session},
+    session::{Entry, Payload, Session},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 pub(super) const LABEL: &str = "[Spoken user instruction]";
 pub(super) const REQUEST: &str = "The first audio in the next message is the user's spoken request. Any other parts are attachments.";
@@ -63,18 +63,13 @@ pub(super) fn load(log: &Session, event: &Entry, model: &Model) -> Result<Arc<Pa
         .context(SpeechHistoryError::Unavailable)
 }
 
-enum Source {
-    Inline(Payload),
-    Legacy(File),
-}
-
 /// Defer the allocation until the model's modality and the combined
 /// byte budget for this group of reads have been checked.
 pub(super) struct Recording {
     pub mime: String,
     pub bytes: usize,
     hash: String,
-    source: Source,
+    payload: Payload,
 }
 
 impl Recording {
@@ -104,43 +99,18 @@ impl Recording {
             .as_str()
             .context("missing recording checksum")?
             .to_owned();
-        let source = match (payload, speech.get("id")) {
-            (Some(data), None) => Source::Inline(data),
-            (None, Some(clip)) => {
-                // Old sessions bind each file to this journal and event.
-                // Never follow a path or another session ID from JSON.
-                let clip = clip
-                    .as_str()
-                    .filter(|id| session::valid(id))
-                    .context("invalid session recording ID")?;
-                let file = files::regular(&log.with_extension(format!("{id}.{clip}.voice")))?;
-                ensure!(
-                    file.metadata()?.len() == bytes as u64,
-                    "session recording length changed"
-                );
-                Source::Legacy(file)
-            }
-            _ => anyhow::bail!("missing or ambiguous session recording"),
-        };
         Ok(Self {
             mime,
             bytes,
             hash,
-            source,
+            payload,
         })
     }
 
     pub fn decode(self) -> Result<Part> {
-        let data = match self.source {
-            Source::Inline(payload) => payload.decode(self.bytes)?,
-            Source::Legacy(file) => {
-                let mut data = Vec::with_capacity(self.bytes);
-                file.take(self.bytes as u64 + 1).read_to_end(&mut data)?;
-                data
-            }
-        };
+        let data = self.payload.decode(self.bytes)?;
         ensure!(
-            data.len() == self.bytes && self.hash == format!("{:x}", Sha256::digest(&data)),
+            self.hash == format!("{:x}", Sha256::digest(&data)),
             "session recording changed"
         );
         Ok(Part::Audio {

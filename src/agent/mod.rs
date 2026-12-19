@@ -300,11 +300,9 @@ impl Host {
         };
         let mut events = self.log.history.iter().peekable();
         while let Some(event) = events.next() {
-            // A damaged metadata key must not turn submitted speech into
-            // plain placeholder text. Older text-only journals explicitly
-            // described audio as unavailable and never used this label.
-            let spoken = event.details.get("speech").is_some()
-                || (event.details["voice"] == true && event.text.starts_with(voice::LABEL));
+            // Either marker requires a verified recording. The display
+            // label must never stand in for a missing spoken instruction.
+            let spoken = event.details["voice"] == true || event.details.get("speech").is_some();
             if event.role == "user" && first_user {
                 first_user = false;
                 // Text goals stay pinned. Speech is a budgeted record so

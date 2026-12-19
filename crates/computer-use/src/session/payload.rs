@@ -142,9 +142,9 @@ pub struct Payload {
 }
 
 impl Payload {
-    /// Resolve a byte ID in an already verified journal. Never accept a
-    /// payload pointer supplied by another event or a path from a receipt.
-    pub fn at(mut file: File, id: u64) -> Result<(Entry, Option<Self>)> {
+    /// Resolve a byte ID in an already verified journal. The payload must
+    /// be part of that exact event, alongside its metadata.
+    pub fn at(mut file: File, id: u64) -> Result<(Entry, Self)> {
         ensure!(id > 0, "expected a journal event ID");
         file.seek(SeekFrom::Start(id - 1))?;
         let mut reader = BufReader::with_capacity(BLOCK, file);
@@ -152,12 +152,10 @@ impl Payload {
         reader.read_exact(&mut preceding)?;
         ensure!(preceding[0] == b'\n', "offset is not a journal event ID");
         let mut line = Vec::new();
-        let Some((at, entry)) = read_head(&mut reader, &mut line)? else {
-            return Ok((Entry::parse(&line, id, 2)?, None));
-        };
+        let (at, entry) = read_head(&mut reader, &mut line)?.context("missing inline payload")?;
         Entry::validate_position(entry.id, id, 2)?;
         reader.seek_relative(-((line.len() - at - FIELD.len()) as i64))?;
-        Ok((entry, Some(Self { reader })))
+        Ok((entry, Self { reader }))
     }
 
     /// Decode only the declared byte count. Check both the exact decoded
@@ -224,8 +222,9 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&line)?["id"], end);
         let (event, body) = Payload::at(File::open(&path)?, first)?;
         assert_eq!(event.id, first);
-        assert_eq!(body.unwrap().decode(data.len())?, data);
+        assert_eq!(body.decode(data.len())?, data);
         assert!(Payload::at(File::open(&path)?, first + 1).is_err());
+        assert!(Payload::at(File::open(&path)?, end).is_err());
         Ok(())
     }
 
@@ -260,7 +259,7 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(partial)?, damaged[next as usize..]);
         let (_, body) = Payload::at(File::open(&path)?, first)?;
-        assert_eq!(body.unwrap().decode(3)?, [1, 2, 3]);
+        assert_eq!(body.decode(3)?, [1, 2, 3]);
         assert_eq!(open(Some(id))?.history[2].text, "recovered");
         Ok(())
     }
@@ -297,7 +296,7 @@ mod tests {
             );
             let (event, payload) = Payload::at(file, 1)?;
             assert_eq!(event.text, entry.text);
-            assert_eq!(payload.unwrap().decode(4)?, [1, 2, 3, 4]);
+            assert_eq!(payload.decode(4)?, [1, 2, 3, 4]);
         }
         Ok(())
     }

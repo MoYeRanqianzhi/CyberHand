@@ -25,7 +25,7 @@ Read `status`, `message`, `sources`, `workspace` and `files`. `--output` exports
 
 Use `text`, `image`, `audio` or `video`. Local media paths are encoded automatically. For inline media replace `path` with `mime` and Base64 `data`. Set top-level `"voice":true` with one audio part for a spoken instruction. The model and API must accept the input. The CLI never transcribes.
 
-The session JSONL contains submitted speech, including recordings behind a checkpoint. Protect the unencrypted journal and copy it byte for byte. Keep any older `.voice` files that the journal still references. Resuming sends active speech to the selected model. For `unsupported_modality` with `source=history`, choose a compatible model or start a new session.
+The session JSONL contains submitted speech, including recordings behind a checkpoint. Protect the unencrypted journal. To back up speech, copy the JSONL byte for byte and keep its filename. Resuming sends active speech to the selected model. For `unsupported_modality` with `source=history`, choose a compatible model or start a new session.
 
 ## Tools available to the model
 

@@ -1312,66 +1312,28 @@ async fn copying_only_the_journal_restores_large_spoken_requests() -> Result<()>
 }
 
 #[tokio::test]
-async fn old_recordings_remain_readable_and_are_never_removed_by_compaction() -> Result<()> {
+async fn a_voice_flag_without_audio_cannot_become_a_text_instruction() -> Result<()> {
     use cyberhand::session::Session;
 
     let peer = Peer::new().await?;
-    let mut session = Session::open(
-        &peer.root.path().join("agent"),
-        None,
-        false,
-        String::new(),
-        String::new(),
-    )?;
-    let id = session.id.clone();
-    let clip = uuid::Uuid::new_v4().to_string();
-    let path = session
-        .log_path()
-        .with_extension(format!("{}.{clip}.voice", session.next_id()));
-    session.record_event(
-        "user",
-        "[Spoken user instruction]",
-        json!({
-            "voice":true, "speech":{"id":clip, "bytes":3, "mime":"audio/wav",
-            "sha256":"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"}
-        }),
-    )?;
-    session.record("done", "accepted")?;
-    let original = fs::read(session.log_path())?;
-    drop(session);
-    let args = ["--session", &id, "continue"];
-    // Missing, replaced and multiply linked legacy files cannot become
-    // active speech or silently cause an instruction to disappear.
-    let missing = end(peer.start(&args, None).await?, false).await?;
-    assert!(missing["error"].as_str().unwrap().contains("session audio"));
-    assert!(!path.exists());
-    fs::write(&path, [4, 5, 6])?;
-    let changed = end(peer.start(&args, None).await?, false).await?;
-    assert!(
-        changed["error"]
-            .as_str()
-            .unwrap()
-            .contains("recording changed")
-    );
-    fs::write(&path, [1, 2, 3])?;
-    let linked = path.with_extension("linked");
-    fs::hard_link(&path, &linked)?;
-    let rejected = end(peer.start(&args, None).await?, false).await?;
-    assert!(rejected["error"].as_str().unwrap().contains("link"));
-    fs::remove_file(linked)?;
-    let proc = peer.start(&args, None).await?;
-    let resumed = peer.request().await?;
-    assert_eq!(resumed.audio(), ["AQID"]);
-    resumed.calls(&[("compact", json!({}))]).await?;
-    let summary = peer.request().await?;
-    assert_eq!(summary.audio(), ["AQID"]);
-    summary.say("First task done").await?;
-    let next = peer.request().await?;
-    assert!(next.audio().is_empty());
-    next.handoff("ready").await?;
-    let result = end(proc, true).await?;
-    assert_eq!(fs::read(path)?, [1, 2, 3]);
-    assert!(peer.history(&result)?.as_bytes().starts_with(&original));
+    let root = peer.root.path().join("agent");
+    for role in ["user", "guidance"] {
+        let mut session = Session::open(&root, None, false, String::new(), String::new())?;
+        let id = session.id.clone();
+        let path = session.log_path().to_owned();
+        // Display text is not an instruction when the event declares speech.
+        session.record_event(role, "Audio unavailable", json!({"voice":true}))?;
+        session.record("done", "accepted")?;
+        let original = fs::read(&path)?;
+        drop(session);
+        let proc = peer.start(&["--session", &id, "continue"], None).await?;
+        let report = tokio::select! {
+            result = end(proc, false) => result?,
+            _ = peer.server.accept() => anyhow::bail!("sent {role} without its audio"),
+        };
+        assert!(report["error"].as_str().unwrap().contains("session audio"));
+        assert_eq!(fs::read(&path)?, original);
+    }
     Ok(())
 }
 
