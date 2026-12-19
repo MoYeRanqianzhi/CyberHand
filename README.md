@@ -18,6 +18,17 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。`Runtime::respond` 接收一轮的全部调用。宿主可以用 `schedule` 指定并发上限和两个操作之间的冲突条件，按模型发出调用的顺序取回结果。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。`agent` 和 HTTP 模式下的 `exec` 复用同一套循环，各自定义工具和上下文。
 
+## 给其他 Agent 使用的 Skill
+
+仓库提供两份独立的英文 Skill，均以 MIT 许可开源。将需要的整个目录复制到调用方的 Skill 搜索路径，保留 `SKILL.md`、`references/`、`agents/` 和 `LICENSE`。调用方先读取名称与描述，匹配任务后才加载正文，再按需读取具体用法和配置示例。
+
+| Skill | 适用场景 |
+| --- | --- |
+| [`cyberhand-cli`](.agents/skills/cyberhand-cli/SKILL.md) | 通过命令行操作桌面、接入常驻服务、委托任务、调用内置 Agent，配置模型和控制策略 |
+| [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 使用浮窗、固定会话、添加附件、回答提问，设置快捷键、麦克风和语音服务 |
+
+两份 Skill 可以分别安装。请使用与程序版本对应的源码目录。运行 CLI 和 Harness 均无需安装 Skill。要在 CyberHand 内置 Agent 中加载自选 Skill，请参阅[搜索、MCP 和 Skill](#搜索mcp-和-skill)。
+
 ## 实机示例
 
 ![湖畔落日，雪山和松林环绕湖面，一艘帆船驶过夕阳的倒影](docs/paint-demo.png)

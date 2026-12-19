@@ -1,0 +1,4 @@
+interface:
+  display_name: "CyberHand CLI"
+  short_description: "Control a desktop or configure the CyberHand CLI"
+  default_prompt: "Use $cyberhand-cli to inspect the available displays and explain how to target one safely."

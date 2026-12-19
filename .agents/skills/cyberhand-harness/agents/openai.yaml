@@ -1,0 +1,4 @@
+interface:
+  display_name: "CyberHand Harness"
+  short_description: "Use or configure the CyberHand desktop app"
+  default_prompt: "Use $cyberhand-harness to explain how to resume a pinned conversation and configure its wake shortcut."
