@@ -3,7 +3,6 @@ of the photographed image, including textures read back for the video encoder.
 """
 from pathlib import Path
 import argparse
-import functools
 import subprocess
 import time
 
@@ -22,9 +21,11 @@ FPS=60
 DURATION=60
 VERTEX = """#version 430
 out vec2 uv;
+uniform vec2 jitter;
 void main(){
     uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
     gl_Position=vec4(uv*2.-1.,0.,1.);
+    uv+=jitter;
 }
 """
 
@@ -48,7 +49,7 @@ def label(words, size=170, spacing=0, face="serif", weight=500):
 
 
 class Set:
-    def __init__(self,w,h):
+    def __init__(self,w,h,master=False,samples=1):
         self.w,self.h=w,h
         self.ctx=gl.create_standalone_context(require=430)
         print("OpenGL", self.ctx.info["GL_RENDERER"],w,h,flush=True)
@@ -57,7 +58,10 @@ class Set:
         self.textures={}
         self.native={}
         self.base=(HERE/"gl/common.glsl").read_text("utf-8")
-        self.target("frame",dtype="f1")
+        self.depth="f2" if master else "f1"
+        self.target("frame",dtype=self.depth)
+        self.samples=samples
+        self.jitter=(0.,0.)
         self.target("raw")
         self.target("glow",scale=2)
         self.noise=self.texture("noise",np.random.default_rng(891).integers(
@@ -112,7 +116,8 @@ class Set:
         program,vao=self.programs[shader]
         fb=self.targets[dest]
         fb.use()
-        inputs={"time":self.t,"res":fb.size,"noiseMap":self.noise,**values}
+        inputs={"time":self.t,"res":fb.size,"noiseMap":self.noise,
+                "jitter":self.jitter if dest=="raw" else (0.,0.),**values}
         unit=0
         for name,value in inputs.items():
             if name not in program:
@@ -146,14 +151,29 @@ class Set:
 
     def render(self,i):
         t=i/FPS
-        strength=self.scene(t)
         src=self.target("raw")
+        if self.samples==1:
+            strength=self.scene(t)
+        else:
+            # A short virtual shutter keeps the wordmark tack sharp and
+            # resolves moving bevels, rigging and threads between pixels.
+            src=self.target("exposed")
+            self.targets["exposed"].clear()
+            points={2:[(-.23,.21),(.23,-.21)],
+                    4:[(-.39,-.13),(.13,-.39),(-.13,.39),(.39,.13)]}
+            strength=0
+            for j,(x,y) in enumerate(points[self.samples]):
+                self.jitter=(x/self.w,y/self.h)
+                strength+=self.scene(t+.48*(j+.5)/(self.samples*FPS))/self.samples
+                with self.ctx.scope(framebuffer=self.targets["exposed"],enable_only=gl.BLEND):
+                    self.ctx.blend_func=gl.ONE,gl.ONE
+                    self.draw("exposed","sample",src=self.target("raw"),weight=1/self.samples)
         src.build_mipmaps(max_level=5)
         bloom=self.draw("glow","halo",scene=src)
         bloom.build_mipmaps()
         cut=min(1,.11+t*4.6,max(0,(DURATION-t-.1)*1.85))
         self.draw("frame","resolve",scene=src,bloom=bloom,phase=float(i%512),glow=strength,cut=cut)
-        return self.targets["frame"].read(components=3,alignment=1)
+        return self.targets["frame"].read(components=3,alignment=1,dtype=self.depth)
 
     def close(self):
         for plate in self.native.values():
@@ -169,16 +189,49 @@ class Set:
         self.ctx.release()
 
 
+def movie(render,path,start,stop):
+    # Encode one edit at a time. All masters share a 60 Hz timebase and
+    # identical 10-bit 4:4:4 settings, allowing a straight packet join.
+    master=render.depth=="f2"
+    codec=(["-c:v","prores_ks","-profile:v","4","-pix_fmt","yuv444p10le",
+            "-bsf:v","prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709"]
+           if master else ["-c:v","libx264","-preset","veryfast","-crf","15","-pix_fmt","yuv420p"])
+    cmd=["ffmpeg","-loglevel","error","-n","-f","rawvideo",
+         "-pixel_format","rgbf16le" if master else "rgb24",
+         "-video_size",f"{render.w}x{render.h}","-framerate",str(FPS),"-i","-",
+         "-an","-filter_threads","3","-vf","scale=out_color_matrix=bt709:out_range=tv",
+         "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709",
+         *codec,"-threads","8",str(path)]
+    clock=time.monotonic()
+    with subprocess.Popen(cmd,stdin=subprocess.PIPE) as output:
+        a,b=round(start*FPS),round(stop*FPS)
+        for i in range(a,b):
+            output.stdin.write(render.render(i))
+            if (i+1-a)%60==0 or i+1==b:
+                rate=(i+1-a)/(time.monotonic()-clock)
+                print(f"{i+1-a} / {b-a}   {rate:.2f} fps",flush=True)
+        output.stdin.close()
+        if output.wait():
+            raise RuntimeError("Encoder failed")
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("-w","--width",type=int,default=1280)
-    p.add_argument("--stills",nargs="+",type=float)
+    mode=p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--stills",nargs="+",type=float)
+    mode.add_argument("--movie",type=Path)
+    p.add_argument("--range",nargs=2,type=float,default=(0,DURATION))
+    p.add_argument("--samples",type=int,default=1,choices=[1,2,4])
     args=p.parse_args()
     w=args.width
     assert w%16==0
     h=w*9//16
-    render=Set(w,h)
+    render=Set(w,h,args.movie and args.movie.suffix==".mov",args.samples)
     try:
+        if args.movie:
+            movie(render,args.movie,*args.range)
+            return
         for t in args.stills:
             frame=round(t*FPS)
             img=render.render(frame)

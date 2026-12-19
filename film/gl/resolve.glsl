@@ -45,5 +45,5 @@ void main(){
     c*=1.-.11*pow(dot(p,p),1.62);
     float grain=textureLod(noiseMap,(gl_FragCoord.xy+vec2(12,67)*phase)/512.,0.).r-.5;
     c+=grain*.009;
-    outColor=vec4(c*cut,1.);
+    outColor=vec4(clamp(c*cut,0.,1.),1.);
 }
