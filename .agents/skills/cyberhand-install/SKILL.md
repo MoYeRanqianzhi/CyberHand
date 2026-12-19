@@ -6,7 +6,12 @@ license: MIT
 
 # Install CyberHand
 
-Download [install.ps1 for Windows x64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) or [install.sh for Linux x86-64 glibc](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh). Inspect the script and run one command. For guides alone, skip to [Skills](#skills).
+For a new install, download and inspect the script for your platform. For updates, keep the installed components and installation method. For guides alone, skip to [Skills](#skills).
+
+| Platform | Installer | Default directory | CLI | Harness |
+| --- | --- | --- | --- | --- |
+| Windows x64 | [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) | `%LOCALAPPDATA%\CyberHand\bin` | [CLI](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-windows-x64.exe) | [Harness](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-windows-x64.exe) |
+| Linux x86-64 glibc | [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh) | `~/.local/bin` | [CLI](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64) | [Harness](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64) |
 
 | Install | PowerShell | Linux | npm / Cargo package | Commands |
 | --- | --- | --- | --- | --- |
@@ -14,13 +19,13 @@ Download [install.ps1 for Windows x64](https://github.com/MoYeRanqianzhi/CyberHa
 | Harness | `.\install.ps1 harness` | `sh install.sh harness` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
 | Both | `.\install.ps1 both` | `sh install.sh both` | Both packages | All four |
 
-The scripts verify SHA-256 and install into `%LOCALAPPDATA%\CyberHand\bin` or `~/.local/bin`. Check PATH and preserve unrelated commands. Verify matching `--version` output for each program and alias.
+The scripts default to both components, verify SHA-256 and leave PATH unchanged. Set the directory with `-Dir DIR` or `--dir DIR`. Use `-Force` or `--force` only to replace a known CyberHand installation. Verify matching `--version` output for each program and alias on PATH.
 
 ## Downloads
 
-For a [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases) including `v`, append `-Version TAG` or `--version TAG`. Each asset is at `https://github.com/MoYeRanqianzhi/CyberHand/releases/download/TAG/FILENAME`.
+For a [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases) including `v`, append `-Version TAG` or `--version TAG`. Replace `latest/download` in the links with `download/TAG` for that version.
 
-Offline, put the selected files and [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS) from the same release together. Supply the tag and `-From DIR` or `--from DIR`. Set the destination with `-Dir` or `--dir`.
+Offline, put the selected binaries and [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS) from the same release together. Supply the tag and `-From DIR` or `--from DIR`. For manual installs, verify hashes, remove `-windows-x64` or `-linux-x64` from filenames, set execute permission on Linux and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/LICENSE.txt)
 
 ## Other sources
 

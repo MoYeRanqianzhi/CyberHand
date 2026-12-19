@@ -4,6 +4,8 @@ param([string] $Tag, [string] $Registry)
 $ErrorActionPreference = 'Stop'
 $version = $Tag.Substring(1)
 $dist = (Resolve-Path 'target/dist').Path
+$extension = if ($IsWindows) { '.exe' } else { '' }
+$assetSuffix = if ($IsWindows) { '-windows-x64.exe' } else { '-linux-x64' }
 $root = [IO.Directory]::CreateTempSubdirectory('cyberhand installs ').FullName
 $programs = @{
     cli = @('cyberhand', 'ch')
@@ -24,6 +26,7 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
                 continue
             }
             if (Test-Path -LiteralPath "$Bin/$short.exe") { throw "Duplicate $short.exe" }
+            $installed = "$Bin/$program$extension"
             if ($NpmRoot) {
                 $package = "$NpmRoot/node_modules/cyberhand-$component"
                 $files = @(Get-ChildItem -LiteralPath "$package/bin" -File)
@@ -31,7 +34,13 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
                 # exit. All other files must be the one platform binary.
                 $native = @($files | Where-Object Length -GT 1024)
                 if ($native.Count -ne 1 -or $files.Name -contains "$program.linux") { throw "Unexpected files in $package/bin" }
+                $installed = $native[0].FullName
                 if (-not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) { throw "Missing npm skill for $component" }
+            }
+            # Both installers must deliver exactly the bytes verified for
+            # this platform, even when npm renames the Linux executable.
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$dist/$program$assetSuffix").Hash) {
+                throw "Installed program differs from the release asset at $installed"
             }
             foreach ($command in $program, $short) {
                 $reported = (& $command --version | Out-String).Trim()
@@ -58,6 +67,25 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
         }
     }
 }
+
+# A damaged second download must leave even the valid first command uninstalled.
+$broken = (New-Item -ItemType Directory -Path "$root/broken").FullName
+$rejected = "$root/rejected"
+Copy-Item -LiteralPath "$dist/SHA256SUMS", "$dist/cyberhand$assetSuffix" -Destination $broken
+Set-Content -LiteralPath "$broken/cyberhand-harness$assetSuffix" -Value 'truncated'
+$expected = "SHA256 mismatch for cyberhand-harness$assetSuffix"
+if ($IsWindows) {
+    try {
+        & "$dist/install.ps1" -From $broken -Version $Tag -Dir $rejected
+        throw 'Accepted damaged program'
+    } catch {
+        if ($_.Exception.Message -cne $expected) { throw }
+    }
+} else {
+    $message = sh "$dist/install.sh" --from $broken --version $Tag --dir $rejected 2>&1
+    if ($LASTEXITCODE -eq 0 -or "$message" -cne $expected) { throw "Expected $expected, got $message" }
+}
+if (Get-ChildItem -LiteralPath $rejected -Force) { throw 'Partial installation after checksum failure' }
 
 foreach ($selection in 'cli', 'harness', 'both') {
     $components = if ($selection -eq 'both') { 'cli', 'harness' } else { $selection }

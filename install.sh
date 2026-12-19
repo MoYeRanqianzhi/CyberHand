@@ -1,6 +1,5 @@
 #!/bin/sh
-# Install just the selected programs. Never source a downloaded file or
-# expand archive paths into the user's bin directory.
+# Install only the selected programs into a per-user bin directory.
 set -eu
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -35,7 +34,7 @@ case "$selection" in
     both) programs='cyberhand cyberhand-harness' ;;
     *) fail "$usage" ;;
 esac
-[ "$(uname -sm)" = 'Linux x86_64' ] || fail 'The prebuilt archive requires x86-64 Linux with glibc.'
+[ "$(uname -sm)" = 'Linux x86_64' ] || fail 'The prebuilt programs require x86-64 Linux with glibc.'
 case "$dir" in /*) ;; *) dir=$PWD/$dir ;; esac
 case "$from" in ''|/*) ;; *) from=$PWD/$from ;; esac
 mkdir -p -- "$dir"
@@ -44,7 +43,7 @@ trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # Resolve the stable version once, then pin every download to that tag.
-# A local directory with SHA256SUMS and the selected archives works offline.
+# A local directory with SHA256SUMS and the selected programs works offline.
 releases=https://github.com/MoYeRanqianzhi/CyberHand/releases
 download() {
     curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"
@@ -66,17 +65,16 @@ fetch() {
     fi
 }
 
-# Check every requested archive before changing any installed command.
-# Only extract the named member to stdout, ignoring links and other paths.
+# Downloads can lose their executable bit. Check the file against its
+# exact release name before making it executable or running it.
 fetch SHA256SUMS
 for program in $programs; do
-    base=$program-$tag-x86_64-unknown-linux-gnu
-    file=$base.tar.gz
-    fetch "$file"
-    expected=$(awk -v name="$file" '$2 == name { print $1 }' "$stage/SHA256SUMS")
-    actual=$(sha256sum < "$stage/$file")
-    [ "$expected" = "${actual%% *}" ] || fail "SHA256 mismatch for $file"
-    tar -xOzf "$stage/$file" "$base/$program" > "$stage/$program"
+    asset=$program-linux-x64
+    fetch "$asset"
+    expected=$(awk -v name="$asset" '$2 == name { print $1 }' "$stage/SHA256SUMS")
+    actual=$(sha256sum < "$stage/$asset")
+    [ "$expected" = "${actual%% *}" ] || fail "SHA256 mismatch for $asset"
+    mv -- "$stage/$asset" "$stage/$program"
     chmod 755 "$stage/$program"
     [ "$("$stage/$program" --version)" = "$program ${tag#v}" ] || fail "Unexpected version for $program"
 done

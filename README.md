@@ -66,6 +66,16 @@ npx skills sync -a universal -y
 
 ## 安装与试用
 
+### 通过 Agent 安装
+
+把下面这句话粘贴给任意 Agent，即可安装或更新 CyberHand。
+
+```text
+Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
+```
+
+### 手动安装
+
 **首次软件发布前请[从源码构建](#从源码构建)**。crates.io 和 npm 的 `0.0.0-alpha.0` 只有文档，不能运行。下列注册表和 GitHub Releases 安装命令适用于包含程序的版本。两边的 `cyberhand` 包名均留作备用。
 
 | 组件 | Cargo 和 npm 包名 | 命令 | 短命令 |
@@ -84,7 +94,12 @@ npx skills sync -a universal -y
 
 ### 直接安装
 
-从 [GitHub Releases](https://github.com/MoYeRanqianzhi/CyberHand/releases) 下载对应脚本并查看内容，再运行上表中的命令。脚本默认选最新稳定版和两个组件。Linux 需要 glibc、curl、GNU tar 和 sha256sum，默认安装到 `~/.local/bin`。Windows 使用 PowerShell，默认安装到 `%LOCALAPPDATA%\CyberHand\bin`。脚本会在安装前核对 SHA-256 和程序版本，不会修改 shell 配置或系统 PATH。
+从 [GitHub Releases](https://github.com/MoYeRanqianzhi/CyberHand/releases) 下载对应脚本并查看内容。脚本默认安装最新稳定版的两个组件，选择 `cli` 或 `harness` 时只下载对应程序。脚本核对 SHA-256 和版本后，将程序和短命令放在同一目录。它不会修改 `PATH` 或自动安装 Skill。
+
+| 平台 | 默认安装目录 | 自定义目录 | CLI 文件 | Harness 文件 |
+| --- | --- | --- | --- | --- |
+| Windows x64 | `%LOCALAPPDATA%\CyberHand\bin` | `-Dir "$HOME\bin"` | `cyberhand-windows-x64.exe` | `cyberhand-harness-windows-x64.exe` |
+| Linux x86-64（glibc） | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-linux-x64` | `cyberhand-harness-linux-x64` |
 
 ```sh
 curl -fsSL https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh -o install.sh
@@ -96,16 +111,11 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/do
 .\install.ps1 both
 ```
 
-可用 `sh install.sh cli --version v0.1.0 --dir "$HOME/bin"` 或 `.\install.ps1 cli -Version v0.1.0 -Dir "$HOME\bin"` 指定已发布的版本和目录。离线安装时将同一版本的 `SHA256SUMS` 和所选压缩包放在一个目录，指定版本并加 `--from 目录` 或 `-From 目录`。升级已有程序时加 `--force` 或 `-Force`，同名的其他短命令仍会保留。
+指定版本用 `--version v0.1.0` 或 `-Version v0.1.0`，将示例版本换成已发布的标签。离线安装时将同一版本的 `SHA256SUMS` 和所选程序放在一个目录，指定版本并加 `--from 目录` 或 `-From 目录`。升级已有程序时加 `--force` 或 `-Force`，遇到其他同名短命令仍会停止。
 
-也可以手动下载以 `cyberhand-v` 或 `cyberhand-harness-v` 开头的压缩包和同一版本的 `SHA256SUMS`。校验后将选中的程序解压到同一目录，用下文的 `install-aliases` 建立短命令。
+也可以直接下载表中的可执行文件和同一版本的 `SHA256SUMS`。Windows 用 `Get-FileHash .\cyberhand*-windows-x64.exe -Algorithm SHA256` 与清单逐项比对。Linux 用 `sha256sum --check --ignore-missing SHA256SUMS` 确认所选文件均显示 `OK`，再用 `chmod +x` 给它们执行权限。校验后去掉文件名中的 `-windows-x64` 或 `-linux-x64`，保留 Windows 的 `.exe` 扩展名。将程序放到 `PATH` 中的同一目录，运行下文的 `install-aliases` 建立短命令。
 
-| 平台 | 文件名后缀 | 校验方法 |
-| --- | --- | --- |
-| Windows | `x86_64-pc-windows-msvc.zip` | 用 PowerShell 运行 `Get-FileHash .\cyberhand-*.zip -Algorithm SHA256`，与清单中同名文件的摘要比对 |
-| Linux X11 | `x86_64-unknown-linux-gnu.tar.gz` | 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认下载的文件显示 `OK` |
-
-每个压缩包包含一个可独立运行的程序、说明和许可证。只复制可执行文件即可使用，无需安装桌面自动化工具、FFmpeg 或额外的编解码库。Linux 预编译包在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
+每个程序都可独立运行，无需安装桌面自动化工具、FFmpeg 或额外的编解码库。Linux 预编译程序在 Ubuntu 22.04 上构建，旧系统若缺少对应的 glibc 版本，可以从源码构建。
 
 ### npm 和 Cargo
 
@@ -1160,7 +1170,7 @@ git tag -a v0.1.0 -m "CyberHand v0.1.0"
 git push origin refs/tags/v0.1.0
 ```
 
-标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。仅推送匹配的标签且检查通过后，工作流才按依赖顺序发布 crate，并将验证过的两个 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。两个注册表都成功后，GitHub Release 会附带四个原生压缩包、两份安装脚本和 `SHA256SUMS`。部分发布后重试时，已存在版本必须与预演的校验值匹配。
+标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。仅推送匹配的标签且检查通过后，工作流才按依赖顺序发布 crate，并将验证过的两个 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。两个注册表都成功后，GitHub Release 会提供 Windows 和 Linux 各自的 CLI 和 Harness 可执行文件、两份安装脚本、`LICENSE.txt` 和 `SHA256SUMS`。部分发布后重试时，已存在版本必须与预演的校验值匹配。
 
 ## 许可
 

@@ -89,9 +89,9 @@ def check_executable(binary):
     imports = check_imports(binary)
 
     with tempfile.TemporaryDirectory() as tmp:
-        # Copy just the executable, without the archive's documentation or
-        # any build outputs. Both argument parsing and local IPC discovery
-        # must work without a companion executable or installed service.
+        # Run the executable away from the build tree and other downloads.
+        # Argument parsing and local IPC discovery must work without a
+        # companion executable or installed service.
         cli = Path(tmp) / binary.name
         shutil.copy2(binary, cli)
         env = dict(os.environ, PATH="", CYBERHAND_HOME=str(Path(tmp) / "profile"))
@@ -112,47 +112,29 @@ def check_executable(binary):
 
 
 def package(tag, source=Path("target/release")):
-    # Derive the platform from the compiler that built the native binary.
-    # An unexpected runner architecture must never get an x86-64 filename.
+    # Each stable download name corresponds to one supported target.
+    # Reject any other host before staging files under those names.
     compiler = subprocess.check_output(["rustc", "-vV"], text=True)
     host = next(line.split()[1] for line in compiler.splitlines() if line.startswith("host:"))
+    platform, extension = {
+        "x86_64-pc-windows-msvc": ("windows-x64", ".exe"),
+        "x86_64-unknown-linux-gnu": ("linux-x64", ""),
+    }[host]
     output = Path("target/dist").resolve()
     output.mkdir(parents=True, exist_ok=True)
 
-    # Keep the GUI and its graphics dependencies out of the CLI download.
+    # Check the installed name used by the command and its aliases. The
+    # release URL carries the version and the filename identifies the CPU.
     for program in ("cyberhand", "cyberhand-harness"):
-        package_program(output, host, tag, source, program)
-
-
-def package_program(output, host, tag, source, program):
-    suffix, archive_format = {
-        "x86_64-pc-windows-msvc": (".exe", "zip"),
-        "x86_64-unknown-linux-gnu": ("", "gztar"),
-    }[host]
-    name = f"{program}-{tag}-{host}"
-    # Stage an explicit file list in a fresh directory. In particular, never
-    # include Cargo intermediates or arbitrary files from a local checkout.
-    with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp) / name
-        root.mkdir()
-        binary = program + suffix
-        shutil.copy2(source / binary, root / binary)
-        for path in ("README.md", "LICENSE", "docs/cursors.png", "docs/native-notices.txt",
-                     "crates/computer-use/README.md", "crates/computer-use/LICENSE"):
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, root / path)
-        archive = shutil.make_archive(str(output / name), archive_format, temp, name)
-
-        # Running the extracted file also catches a lost Unix executable bit
-        # or a missing runtime dependency on the build platform.
-        extracted = Path(temp) / "extracted"
-        shutil.unpack_archive(archive, extracted)
+        binary = source / (program + extension)
         # Loader warnings can accompany a successful exit and pollute every
         # invocation. Surface them alongside the version in a failed check.
-        version = check_executable(extracted / name / binary)
+        version = check_executable(binary)
         if version != f"{program} {tag.removeprefix('v')}":
             raise SystemExit(f"Unexpected binary version for {tag}: {version}")
-        print(archive)
+        asset = output / f"{program}-{platform}{extension}"
+        shutil.copy2(binary, asset)
+        print(asset)
 
 
 if __name__ == "__main__":

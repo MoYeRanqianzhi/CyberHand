@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
-    throw 'The prebuilt archive requires x86-64 Windows.'
+    throw 'The prebuilt programs require x86-64 Windows.'
 }
 $programs = switch ($Component) {
     'cli' { 'cyberhand' }
@@ -44,25 +44,17 @@ $Dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 [void][IO.Directory]::CreateDirectory($Dir)
 $stage = (New-Item -ItemType Directory -Path (Join-Path $Dir ".cyberhand.$([IO.Path]::GetRandomFileName())")).FullName
 try {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Verify the platform-specific release name before giving the download
+    # the stable command name expected by the aliases.
     $checksums = Get-Content -LiteralPath (Get-CyberHandAsset 'SHA256SUMS')
     foreach ($program in $programs) {
-        $base = "$program-$tag-x86_64-pc-windows-msvc"
-        $name = "$base.zip"
-        $archive = Get-CyberHandAsset $name
-        $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        $name = "$program-windows-x64.exe"
+        $download = Get-CyberHandAsset $name
+        $digest = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
         if ($checksums -notcontains "$digest  $name") { throw "SHA256 mismatch for $name" }
-
-        # Never let paths inside the zip select a destination on this machine.
         $exe = Join-Path $stage "$program.exe"
-        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
-        try {
-            $entry = $zip.GetEntry("$base/$program.exe")
-            if (-not $entry) { throw "Missing $program.exe in $name" }
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $exe)
-        } finally {
-            $zip.Dispose()
-        }
+        Move-Item -LiteralPath $download -Destination $exe
+
         # Capture stdout so PowerShell also waits for the GUI executable.
         $reported = (& $exe --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or $reported -cne "$program $Version") { throw "Unexpected version for $program" }
