@@ -17,6 +17,7 @@ pub use linux::Tray;
 pub enum Event {
     Agent(u64, crate::runtime::Signal),
     Transcript(u64, anyhow::Result<String>),
+    Spoken(u64, anyhow::Result<()>),
     Paste(
         winit::window::WindowId,
         anyhow::Result<crate::clipboard::Clip>,
@@ -37,7 +38,7 @@ pub enum Event {
 const SIDE: usize = 32;
 type Pixel = [u8; 4];
 
-fn pixels(task: Task) -> Vec<Pixel> {
+fn pixels(task: Task, waiting: bool) -> Vec<Pixel> {
     use std::sync::OnceLock;
     static ICON: OnceLock<[Pixel; SIDE * SIDE]> = OnceLock::new();
     let base = ICON.get_or_init(|| {
@@ -48,7 +49,9 @@ fn pixels(task: Task) -> Vec<Pixel> {
         return out;
     }
     // Separate the badge from the bright rim on either panel theme.
-    let badge = if task == Task::Running {
+    let badge = if waiting {
+        [107., 195., 255.]
+    } else if task == Task::Running {
         [28., 246., 169.]
     } else {
         [255., 181., 49.]
@@ -128,13 +131,15 @@ mod tests {
 
     #[test]
     fn tray_keeps_clear_corners_and_badges_off_the_pointer() -> anyhow::Result<()> {
-        let icons = [Task::Idle, Task::Running, Task::Stopped].map(pixels);
+        let icons = [Task::Idle, Task::Running, Task::Stopped].map(|task| pixels(task, false));
         for icon in &icons {
             assert_eq!(icon[0][3], 0);
             assert_eq!(icon[16 * SIDE + 16], icons[0][16 * SIDE + 16]);
             assert!(icon[16 * SIDE + 16][1] > 200);
         }
         let center = 25 * SIDE + 25;
+        let waiting = pixels(Task::Running, true);
+        assert!(waiting[center][2] > waiting[center][1]);
         assert!(icons[1][center][1] > icons[1][center][0]);
         assert!(icons[2][center][0] > icons[2][center][1]);
         let Some(dir) = std::env::var_os("CYBERHAND_HARNESS_PREVIEW") else {

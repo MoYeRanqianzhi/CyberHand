@@ -1,0 +1,178 @@
+//! Only a model's explicit speak payload enters synthesis. Keep playback
+//! separate from the model thread and stop it on cancellation, microphone
+//! use, or an early answer to the corresponding question.
+use crate::{
+    App,
+    audio::Speaker,
+    controls::Speech,
+    runtime::{Engine, runtime},
+    tray::Event,
+};
+use anyhow::{Context, Result, anyhow};
+use cyberhand::agent::interaction::{Answer, Card, Presentation};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{mpsc, oneshot};
+use winit::event_loop::ActiveEventLoop;
+
+type Reply = oneshot::Sender<Result<Answer>>;
+
+pub struct Playback {
+    id: u64,
+    stop: Option<oneshot::Sender<()>>,
+    cancelled: Arc<AtomicBool>,
+    // When a visible question owns the reply, finishing its narration must
+    // neither answer it nor create a second prompt.
+    pub receipt: Option<Reply>,
+    pub question: Option<(String, Reply)>,
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(signal) = self.stop.take() {
+            let _ = signal.send(());
+        }
+    }
+}
+
+impl Engine {
+    pub fn speak(&mut self, speech: &Speech, text: String) -> Result<()> {
+        let proxy = self.proxy.clone().context("missing event loop")?;
+        let config = speech.clone();
+        let cancelled = Arc::<AtomicBool>::default();
+        let flag = cancelled.clone();
+        let (stop, rx) = oneshot::channel();
+        self.sequence += 1;
+        let id = self.sequence;
+        std::thread::Builder::new()
+            .name("speech".into())
+            .spawn(move || {
+                let result = runtime().and_then(|rt| {
+                    rt.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = rx => Err(anyhow!("speech cancelled")),
+                            result = synthesize(&config, &text, flag) => result,
+                        }
+                    })
+                });
+                let _ = proxy.send_event(Event::Spoken(id, result));
+            })?;
+        self.playback = Some(Playback {
+            id,
+            cancelled,
+            stop: Some(stop),
+            receipt: None,
+            question: None,
+        });
+        Ok(())
+    }
+}
+
+async fn synthesize(speech: &Speech, text: &str, cancelled: Arc<AtomicBool>) -> Result<()> {
+    let home = cyberhand_config::home()?;
+    let config = cyberhand_config::Config::read(&home)?;
+    let model = config
+        .models
+        .get(&speech.model)
+        .context("speech profile unavailable")?;
+    let mut stream = cyberhand::model_api::Speech::start(
+        model,
+        model.key(&home)?.as_deref(),
+        &speech.voice,
+        text,
+    )
+    .await?;
+    // Backpressure the HTTP reader at 320 ms of queued speech. The player
+    // consumes 40 ms blocks independently of HTTP chunk boundaries.
+    let (tx, rx) = mpsc::channel(8);
+    let speaker = Speaker::new(rx, cancelled.clone());
+    let play = tokio::task::spawn_blocking(move || speaker.play());
+    let pump = async {
+        let mut packet = Vec::with_capacity(1920);
+        while let Some(bytes) = stream.next_pcm().await? {
+            let mut input = bytes.as_slice();
+            while !input.is_empty() {
+                let count = input.len().min(1920 - packet.len());
+                packet.extend_from_slice(&input[..count]);
+                input = &input[count..];
+                if packet.len() == 1920 {
+                    tx.send(std::mem::replace(&mut packet, Vec::with_capacity(1920)))
+                        .await?;
+                }
+            }
+        }
+        if !packet.is_empty() {
+            tx.send(packet).await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if pump.is_err() {
+        cancelled.store(true, Ordering::Release);
+    }
+    drop(tx);
+    play.await??;
+    pump
+}
+
+impl App {
+    /// A spoken question remains audio-only until the user explicitly
+    /// invokes the editor. The main draft is never used as its answer.
+    pub fn wake_editor(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
+        if let Some(view) = &self.delivery
+            && view.waiting()
+        {
+            return view.focus();
+        }
+        if let Some((text, reply)) = self
+            .engine
+            .playback
+            .as_mut()
+            .and_then(|p| p.question.take())
+        {
+            self.engine.playback = None;
+            return self.present(
+                events,
+                Presentation {
+                    card: Some(Card {
+                        text,
+                        ..Default::default()
+                    }),
+                    speech: None,
+                    wait_for_reply: true,
+                    reply,
+                },
+            );
+        }
+        self.reveal(events, shortcut)
+    }
+
+    pub fn spoken(&mut self, events: &ActiveEventLoop, id: u64, result: Result<()>) {
+        let Some(job) = self.engine.playback.as_mut().filter(|job| job.id == id) else {
+            return;
+        };
+        let failed = result.is_err();
+        if let Some(reply) = job.receipt.take() {
+            // Avoid forwarding an HTTP error body, local device details or
+            // provider configuration to an unrelated main model.
+            let _ = reply.send(
+                result
+                    .map(|()| Answer::Delivered)
+                    .map_err(|_| anyhow!("speech playback failed")),
+            );
+        }
+        if job.question.is_some() {
+            if failed || !self.controls.available {
+                // If the user cannot hear a question or has no way to
+                // reopen the app, expose the same reply in a text window.
+                let _ = self.wake_editor(events, false);
+            }
+            return;
+        }
+        self.engine.playback = None;
+    }
+}

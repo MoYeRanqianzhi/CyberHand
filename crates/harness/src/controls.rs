@@ -24,6 +24,7 @@ pub struct AppSettings {
     // recording interval. Never freeze today's default into the file.
     pub microphone: Option<String>,
     pub transcription: Option<Transcription>,
+    pub speech: Option<Speech>,
 }
 
 impl Default for AppSettings {
@@ -34,6 +35,7 @@ impl Default for AppSettings {
             pinned_session: None,
             microphone: None,
             transcription: None,
+            speech: None,
         }
     }
 }
@@ -43,6 +45,13 @@ impl Default for AppSettings {
 pub struct Transcription {
     pub url: String,
     pub api_key_env: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Speech {
+    pub model: String,
+    pub voice: String,
 }
 
 impl AppSettings {
@@ -141,6 +150,7 @@ pub struct Menu {
     pub title: String,
     pub items: Vec<Item>,
     pub task: Task,
+    pub waiting: bool,
 }
 
 struct Profile {
@@ -190,6 +200,13 @@ impl Controls {
         let config = Config::read(home)?;
         let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
         app.validate()?;
+        if let Some(speech) = &app.speech {
+            let model = config
+                .models
+                .get(&speech.model)
+                .ok_or_else(|| anyhow::anyhow!("unknown speech model"))?;
+            cyberhand::model_api::Speech::validate(model, &speech.voice)?;
+        }
         let profiles = config
             .models
             .into_iter()
@@ -488,7 +505,12 @@ impl Controls {
                 items.push(Item::new(label, command));
             }
         }
-        Menu { title, items, task }
+        Menu {
+            title,
+            items,
+            task,
+            waiting: false,
+        }
     }
 }
 
@@ -541,6 +563,29 @@ mod tests {
         fs::write(path, r#"{"wake":null}"#)?;
         c.load(home.path())?;
         assert!(!c.wake_failed && c.app.wake.is_none() && c.app.glass_cursor);
+        Ok(())
+    }
+
+    #[test]
+    fn speech_requires_an_explicit_synthesis_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"local":{"base_url":"http://127.0.0.1:9/v1",
+            "models":[{"id":"chat"},{"id":"tts","type":"tts","output":["audio"]}]}}}"#,
+        )?;
+        let mut controls = Controls::default();
+        controls.load(root)?;
+        assert!(controls.app.speech.is_none());
+        for (model, valid) in [("chat", false), ("absent", false), ("tts", true)] {
+            let app =
+                serde_json::json!({"speech":{"model":format!("local/{model}"),"voice":"test"}});
+            fs::write(root.join("app.json"), app.to_string())?;
+            assert_eq!(controls.load(root).is_ok(), valid);
+        }
+        assert!(controls.app.speech.is_some());
+        assert!(!controls.profiles.contains_key("local/tts"));
         Ok(())
     }
 

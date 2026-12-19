@@ -108,6 +108,10 @@ pulse! {
     pa_operation_unref(Handle);
     pa_stream_new(Handle, *const c_char, *const SampleSpec, *const c_void) -> Handle;
     pa_stream_connect_record(Handle, *const c_char, *const BufferAttr, u32) -> c_int;
+    pa_stream_connect_playback(Handle, *const c_char, *const BufferAttr, u32, *const c_void, Handle) -> c_int;
+    pa_stream_writable_size(Handle) -> usize;
+    pa_stream_write(Handle, *const c_void, usize, Option<unsafe extern "C" fn(Handle)>, i64, c_int) -> c_int;
+    pa_stream_drain(Handle, unsafe extern "C" fn(Handle, c_int, Handle), Handle) -> Handle;
     pa_stream_get_state(Handle) -> c_int;
     pa_stream_get_device_name(Handle) -> *const c_char;
     pa_stream_peek(Handle, *mut *const c_void, *mut usize) -> c_int;
@@ -489,6 +493,105 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
                 if startup.live {
                     progress = now;
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn drained(_: Handle, success: c_int, data: Handle) {
+    // SAFETY: Dispatch runs on the speaker thread. The completion slot
+    // stays alive until the drain operation is cancelled and released.
+    unsafe { *data.cast::<i32>() = if success == 0 { -1 } else { 1 } };
+}
+
+/// The Pulse server receives little-endian speech in small blocks. A stop
+/// disconnects immediately. Only an ordinary end waits for audible drain.
+pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
+    let mut session = Session::connect()?;
+    let mut progress = Instant::now();
+    while !session.poll(progress)? {
+        if audio.stopped() {
+            return Ok(());
+        }
+    }
+    let rate = cyberhand::model_api::Speech::RATE;
+    let spec = SampleSpec {
+        format: 3,
+        rate,
+        channels: 1,
+    };
+    let attr = BufferAttr {
+        maxlength: rate / 4,
+        tlength: rate / 5,
+        minreq: rate / 25,
+        // Preserve the first syllable after opening or an HTTP gap.
+        // With prebuf=0 the server advances its read index over silence
+        // even before any samples arrive. Start with one complete sample.
+        prebuf: 2,
+        fragsize: u32::MAX,
+    };
+    // SAFETY: Null device selects the local default output. The server
+    // copies each input buffer synchronously when free_cb is null. Stream
+    // state and callbacks remain on this session's dispatch thread.
+    unsafe {
+        let p = &session.pulse;
+        let stream = (p.pa_stream_new)(session.context, c"Speech".as_ptr(), &spec, null());
+        ensure!(!stream.is_null(), "cannot create playback stream");
+        session.stream = stream;
+        ensure!(
+            (p.pa_stream_connect_playback)(
+                stream,
+                null(),
+                &attr,
+                PA_STREAM_ADJUST_LATENCY,
+                null(),
+                null_mut()
+            ) >= 0,
+            "cannot open speaker"
+        );
+        while !audio.stopped() {
+            if !session.poll(progress)? {
+                continue;
+            }
+            match (p.pa_stream_get_state)(stream) {
+                1 => continue,
+                PA_STREAM_READY => {}
+                _ => bail!("speaker disconnected"),
+            }
+            let mut free = (p.pa_stream_writable_size)(stream);
+            ensure!(free != usize::MAX, "speaker buffer unavailable");
+            while free >= 2 && !audio.stopped() {
+                let block = audio.available();
+                let bytes = block.len().min(free & !1);
+                progress = Instant::now();
+                if bytes == 0 {
+                    break;
+                }
+                ensure!(
+                    (p.pa_stream_write)(stream, block.as_ptr().cast(), bytes, None, 0, 0) >= 0,
+                    "speaker write failed"
+                );
+                free -= bytes;
+                audio.offset += bytes;
+            }
+            if audio.ended {
+                let mut done = 0i32;
+                let op = (p.pa_stream_drain)(stream, drained, (&raw mut done).cast());
+                ensure!(!op.is_null(), "cannot drain speaker");
+                let result = loop {
+                    if done != 0 || audio.stopped() {
+                        break Ok(());
+                    }
+                    if let Err(error) = session.poll(progress) {
+                        break Err(error);
+                    }
+                };
+                (p.pa_operation_cancel)(op);
+                (p.pa_operation_unref)(op);
+                result?;
+                ensure!(done > 0 || audio.stopped(), "speaker failed");
+                break;
             }
         }
     }

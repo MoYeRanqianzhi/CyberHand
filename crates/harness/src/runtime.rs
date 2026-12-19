@@ -126,10 +126,11 @@ pub struct Engine {
     pub preparing: bool,
     resume: bool,
     pub dictation: Option<Dictation>,
-    sequence: u64,
+    pub playback: Option<crate::speech::Playback>,
+    pub(crate) sequence: u64,
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
@@ -162,7 +163,7 @@ impl Engine {
             self.sequence += 1;
             let id = self.sequence;
             let ui_proxy = proxy.clone();
-            let (control, ui) = Interaction::new(false, move |message| {
+            let (control, ui) = Interaction::new(controls.app.speech.is_some(), move |message| {
                 ui_proxy
                     .send_event(Event::Agent(id, Signal::Interaction(message)))
                     .map_err(|_| anyhow!("desktop event loop closed"))
@@ -207,11 +208,15 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
-        self.dictation = None;
+        // Publish cancellation before dropping any presentation sender.
+        // A closed receipt alone wakes the model as an ordinary tool error
+        // and can let it start another turn before the stop is observed.
         if let Some(run) = &mut self.run {
             run.stopping = true;
             run.control.stop();
         }
+        self.playback = None;
+        self.dictation = None;
     }
 
     pub fn transcribe(
@@ -555,6 +560,7 @@ impl App {
             Signal::Finished(result) => {
                 let admitted = run.admitted;
                 self.engine.run = None;
+                self.engine.playback = None;
                 self.engine.preparing = false;
                 if admitted {
                     let stopped = !matches!(result, Ok(false));

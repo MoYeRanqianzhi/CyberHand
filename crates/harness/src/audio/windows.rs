@@ -198,3 +198,82 @@ fn drain(
     }
     Ok(())
 }
+
+/// An event-driven shared-mode renderer lets WASAPI resample mono speech
+/// to the default device. At most one endpoint buffer has left our queue.
+pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        Media::Audio::{IAudioRenderClient, eRender},
+        System::Threading::WaitForSingleObject,
+    };
+    let rate = cyberhand::model_api::Speech::RATE;
+    let format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: 1,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * 2,
+        nBlockAlign: 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    // SAFETY: One apartment owns the interfaces for this utterance. The
+    // event handle outlives the client. Copy only whole frames reserved by
+    // GetBuffer, releasing the exact number of frames before the next call.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _apartment = Apartment;
+        let ready = Event::new()?;
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            0,
+            0,
+            &format,
+            None,
+        )?;
+        client.SetEventHandle(ready.raw())?;
+        let sink: IAudioRenderClient = client.GetService()?;
+        let capacity = client.GetBufferSize()?;
+        client.Start()?;
+        let mut progress = Instant::now();
+        while !audio.stopped() {
+            let padding = client.GetCurrentPadding()?;
+            let mut free = capacity.saturating_sub(padding);
+            while free > 0 && !audio.stopped() {
+                let slice = audio.available();
+                let frames = free.min((slice.len() / 2) as u32);
+                if frames == 0 {
+                    break;
+                }
+                let buffer = sink.GetBuffer(frames)?;
+                let bytes = frames as usize * 2;
+                std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, bytes);
+                sink.ReleaseBuffer(frames, 0)?;
+                free -= frames;
+                audio.offset += bytes;
+            }
+            if audio.ended && free == capacity {
+                break;
+            }
+            let state = WaitForSingleObject(ready.raw(), 30);
+            if state == WAIT_OBJECT_0 {
+                progress = Instant::now();
+            } else {
+                ensure!(
+                    state == WAIT_TIMEOUT && progress.elapsed() < Duration::from_secs(3),
+                    "speaker stopped responding"
+                );
+            }
+        }
+        client.Stop()?;
+        client.Reset()?;
+    }
+    Ok(())
+}

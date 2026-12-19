@@ -260,7 +260,7 @@ impl Layout {
     fn new(menu: Menu, revision: u32, next: &mut i32) -> Self {
         // Never reuse an id for a different action. A click from a stale
         // desktop panel must not activate a newly inserted menu item.
-        let icon = pixels(menu.task)
+        let icon = pixels(menu.task, menu.waiting)
             .into_iter()
             .flat_map(|[r, g, b, a]| [a, r, g, b])
             .collect();

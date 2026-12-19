@@ -10,7 +10,7 @@ use crate::{
     thumbnail,
     tooltip::Popup,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow};
 use cosmic_text::{
     Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, Metrics, Shaping, Wrap,
 };
@@ -265,6 +265,14 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn waiting(&self) -> bool {
+        self.reply.is_some()
+    }
+
+    pub fn focus(&self) -> Result<()> {
+        Popup::focus(&self.window)
+    }
+
     fn restore_focus(&mut self) {
         if let Some(previous) = self.previous.take() {
             previous.restore(&self.window);
@@ -639,13 +647,49 @@ impl Window {
 impl App {
     pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
         let Presentation {
-            card,
+            mut card,
             speech,
             wait_for_reply,
             reply,
         } = presentation;
-        ensure!(speech.is_none(), "speech service not configured");
-        let Some(card) = card else { return Ok(()) };
+        self.engine.playback = None;
+        if let Some(text) = speech {
+            let started = self
+                .controls
+                .app
+                .speech
+                .as_ref()
+                .context("speech service unavailable")
+                .and_then(|config| self.engine.speak(config, text.clone()));
+            if card.is_none() {
+                if let Some(job) = &mut self.engine.playback {
+                    if wait_for_reply {
+                        job.question = Some((text, reply));
+                    } else {
+                        job.receipt = Some(reply);
+                    }
+                    self.sync_tray();
+                    return Ok(());
+                }
+                if !wait_for_reply {
+                    let _ = reply.send(Err(anyhow!("cannot start speech")));
+                    return Ok(());
+                }
+                // A failed device or thread startup must leave the user
+                // with the same question and the original reply channel.
+                card = Some(Card {
+                    text,
+                    ..Default::default()
+                });
+            }
+            if started.is_err() {
+                eprintln!("Narration unavailable, displaying the card");
+            }
+        }
+        let Some(card) = card else {
+            let _ = reply.send(Err(anyhow!("empty presentation")));
+            return Ok(());
+        };
         self.delivery = None;
         let gpu = self
             .resources
@@ -656,13 +700,18 @@ impl App {
             Ok(mut view) => {
                 if wait_for_reply {
                     view.reply = Some(reply);
+                } else if let Some(job) = &mut self.engine.playback {
+                    job.receipt = Some(reply);
                 } else {
                     let _ = reply.send(Ok(Answer::Delivered));
                 }
                 self.delivery = Some(view);
+                self.sync_tray();
             }
             Err(error) => {
+                self.engine.playback = None;
                 let _ = reply.send(Err(error));
+                self.sync_tray();
             }
         }
         Ok(())
@@ -673,12 +722,16 @@ impl App {
         match view.event(event)? {
             Decision::Stay => return Ok(()),
             Decision::Close => {
+                if view.waiting() {
+                    self.engine.playback = None;
+                }
                 if view.transcription.is_some() {
                     self.engine.dictation = None;
                 }
             }
             Decision::Microphone if !view.recording => {
                 if self.engine.dictation.is_none() {
+                    self.engine.playback = None;
                     view.recorder
                         .select(self.controls.app.microphone.as_deref());
                     view.recording = view.recorder.set(audio::State::Listening).is_ok();
@@ -715,6 +768,7 @@ impl App {
                 }
             }
             Decision::Submit => {
+                self.engine.playback = None;
                 let answer = if view.other() {
                     let Some(text) = view.editor.answer() else {
                         return Ok(());
@@ -733,6 +787,7 @@ impl App {
             Decision::Microphone => return Ok(()),
         }
         self.delivery = None;
+        self.sync_tray();
         Ok(())
     }
 }

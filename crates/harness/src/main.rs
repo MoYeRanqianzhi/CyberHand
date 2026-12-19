@@ -15,6 +15,7 @@ mod render;
 mod runtime;
 mod settings;
 mod show;
+mod speech;
 mod thumbnail;
 mod tooltip;
 mod tray;
@@ -941,10 +942,37 @@ impl App {
         self.preview.as_ref().map_or(&self.parked, |v| &v.input)
     }
 
+    fn tray_menu(&self) -> controls::Menu {
+        let mut menu = self
+            .controls
+            .menu(self.input().task, self.preview.is_some());
+        // A pending question is still a running task. It shares the same
+        // stop command and already has one designated answer destination.
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(delivery::Window::waiting)
+            || self
+                .engine
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.question.is_some())
+        {
+            menu.waiting = true;
+            menu.title = format!(
+                "CyberHand    {}    {}",
+                self.controls.tr("等待回答", "Awaiting reply"),
+                controls::clean(&self.controls.selected)
+            );
+            menu.items[0].label = self.controls.tr("回答问题", "Answer question").into();
+        }
+        menu
+    }
+
     fn sync_tray(&mut self) {
-        let task = self.input().task;
+        let menu = self.tray_menu();
         if let Some(tray) = &mut self.tray {
-            tray.update(&self.controls.menu(task, self.preview.is_some()));
+            tray.update(&menu);
         }
     }
 
@@ -1092,7 +1120,7 @@ impl App {
         let c = &self.controls;
         match cmd {
             Submit(action) => self.submit(events, Some(action))?,
-            Show => self.show(events)?,
+            Show => self.wake_editor(events, false)?,
             Hide if c.available => {
                 if !self
                     .delivery
@@ -1488,6 +1516,10 @@ impl ApplicationHandler<Event> for App {
                 self.check(events, result);
                 None
             }
+            Event::Spoken(id, result) => {
+                self.spoken(events, id, result);
+                None
+            }
             Event::Transcript(id, result) => {
                 self.transcript(id, result);
                 None
@@ -1542,7 +1574,7 @@ impl ApplicationHandler<Event> for App {
                     .is_some_and(|w| self.sequence.press(w, key, time))
                 {
                     self.menu = None;
-                    let result = self.reveal(events, true);
+                    let result = self.wake_editor(events, true);
                     self.check(events, result);
                     None
                 } else {
@@ -1567,9 +1599,7 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Popup(x, y) => {
                 self.menu = None;
-                let menu = self
-                    .controls
-                    .menu(self.input().task, self.preview.is_some());
+                let menu = self.tray_menu();
                 match tray::TrayMenu::open(
                     events,
                     menu,

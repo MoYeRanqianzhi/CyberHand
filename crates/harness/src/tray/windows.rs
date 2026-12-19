@@ -226,7 +226,7 @@ impl Tray {
         if (0xd800..=0xdbff).contains(&tip[126]) {
             tip[126] = 0;
         }
-        let bgra: Vec<u8> = pixels(menu.task)
+        let bgra: Vec<u8> = pixels(menu.task, menu.waiting)
             .into_iter()
             .flat_map(|[r, g, b, a]| {
                 let pre = |v| (u16::from(v) * u16::from(a) / 255) as u8;

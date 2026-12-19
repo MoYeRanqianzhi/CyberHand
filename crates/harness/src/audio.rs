@@ -33,6 +33,60 @@ pub struct Device {
 
 pub use platform::inputs;
 
+/// The audio worker pulls bounded PCM blocks from the network thread.
+/// Empty means a temporary underrun until the sender closes. A stop drops
+/// buffered data immediately instead of playing the rest of the queue.
+pub struct Speaker {
+    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    block: Vec<u8>,
+    offset: usize,
+    ended: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Speaker {
+    pub fn new(receiver: tokio::sync::mpsc::Receiver<Vec<u8>>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            receiver,
+            cancel,
+            block: Vec::new(),
+            offset: 0,
+            ended: false,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn available(&mut self) -> &[u8] {
+        use tokio::sync::mpsc::error::TryRecvError;
+        if self.offset == self.block.len() && !self.ended {
+            match self.receiver.try_recv() {
+                Ok(block) => {
+                    self.block = block;
+                    self.offset = 0;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.ended = true,
+            }
+        }
+        &self.block[self.offset..]
+    }
+
+    pub fn play(mut self) -> Result<()> {
+        // Device activation is deferred until synthesis has produced
+        // playable data. Aborting a pending HTTP request drops the sender.
+        if let Some(first) = self.receiver.blocking_recv()
+            && !self.stopped()
+        {
+            self.block = first;
+            platform::play(&mut self)?;
+        }
+        Ok(())
+    }
+}
+
 // The system audio engine converts the selected capture endpoint into one
 // signed 16-bit voice channel. Limit a take to ten minutes (19.2 MB). The
 // vector reserves once on the worker and touches pages only as they fill.
@@ -442,6 +496,24 @@ pub fn test_bars() -> [f32; BARS] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_queue_distinguishes_a_network_gap_from_end_of_stream() {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sound = Speaker::new(rx, cancel.clone());
+        assert!(sound.available().is_empty() && !sound.ended);
+        tx.try_send(vec![1, 2, 3, 4]).unwrap();
+        assert_eq!(sound.available(), [1, 2, 3, 4]);
+        sound.offset = 2;
+        drop(tx);
+        assert_eq!(sound.available(), [3, 4]);
+        assert!(!sound.ended);
+        sound.offset = 4;
+        assert!(sound.available().is_empty() && sound.ended);
+        cancel.store(true, Ordering::Release);
+        assert!(sound.stopped());
+    }
 
     #[test]
     fn silence_and_gaps_have_no_peaks_and_a_pulse_moves_left() -> Result<()> {
