@@ -36,7 +36,7 @@ pub struct Panel {
     pressed: Option<usize>,
     pub dirty: bool,
     pub settings: bool,
-    pub capture: bool,
+    pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
 }
 
@@ -428,11 +428,15 @@ mod tests {
         panel.point(at, 1.);
         assert_eq!(panel.pointed, Some(1));
         assert_eq!(panel.selected, 0);
-        panel.step(false);
+        panel.step(true);
+        panel.step(true);
         panel.point(at, 1.);
         assert_eq!(panel.accept(), Some(Command::Microphones));
         panel.point([at[0] + 1, at[1]], 1.);
-        assert_eq!(panel.accept(), Some(Command::Capture));
+        assert_eq!(
+            panel.accept(),
+            Some(Command::Capture(crate::wake::Shortcut::Wake, None))
+        );
     }
 
     #[test]
@@ -452,7 +456,7 @@ mod tests {
                 .collect(),
         };
         let mut panel = c.microphones(Ok(catalog()));
-        assert!(panel.settings && !panel.capture);
+        assert!(panel.settings && panel.capture.is_none());
         assert_eq!(panel.accept(), saved(None));
         assert_eq!(panel.selected_item().unwrap().hint, "3   USB Mic");
         panel.step(true);
@@ -499,6 +503,11 @@ mod tests {
                     .any(|item| item.command == Some(Command::Microphones))
             );
             let mut settings = c.settings();
+            settings.step(false);
+            assert_eq!(
+                settings.accept(),
+                Some(Command::Capture(crate::wake::Shortcut::Attach, None))
+            );
             settings.step(false);
             assert_eq!(settings.accept(), Some(Command::Microphones));
         }

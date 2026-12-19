@@ -4,7 +4,7 @@ use crate::{
     audio::Inputs,
     controls::{AppSettings, Command, Controls, Item, clean},
     palette::Panel,
-    wake::{Chord, Wake},
+    wake::{Chord, Shortcut, Wake},
 };
 use anyhow::{Context, Result, ensure};
 use serde::de::IgnoredAny;
@@ -14,7 +14,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
     Glass(bool),
-    Wake(Option<Wake>),
+    Shortcut(Shortcut, Option<Wake>),
     Microphone(Option<String>),
     Session {
         previous: Option<String>,
@@ -93,7 +93,10 @@ impl Controls {
                         .wake
                         .as_ref()
                         .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
-                    ..Item::new(tr("修改唤醒键", "Change wake shortcut"), Command::Capture)
+                    ..Item::new(
+                        tr("修改唤醒键", "Change wake shortcut"),
+                        Command::Capture(Shortcut::Wake, None),
+                    )
                 },
                 Item {
                     hint: if self.app.microphone.is_none() {
@@ -103,6 +106,17 @@ impl Controls {
                     }
                     .into(),
                     ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
+                },
+                Item {
+                    hint: self
+                        .app
+                        .attach
+                        .as_ref()
+                        .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
+                    ..Item::new(
+                        tr("附加所选文件", "Attach selected files"),
+                        Command::Capture(Shortcut::Attach, None),
+                    )
                 },
             ],
         );
@@ -180,10 +194,14 @@ impl Controls {
         panel
     }
 
-    pub fn shortcuts(&self, candidate: Option<Chord>) -> Panel {
+    pub fn shortcuts(&self, shortcut: Shortcut, candidate: Option<Chord>) -> Panel {
         let mut rows = Vec::new();
-        let apply = |wake| Command::Apply(Setting::Wake(wake), true);
-        let interval = self.app.wake.as_ref().map_or(400, |w| w.interval_ms);
+        let apply = |wake| Command::Apply(Setting::Shortcut(shortcut, wake), true);
+        let current = match shortcut {
+            Shortcut::Wake => &self.app.wake,
+            Shortcut::Attach => &self.app.attach,
+        };
+        let interval = current.as_ref().map_or(400, |w| w.interval_ms);
         if let Some(chord) = candidate {
             for count in 1..=2 {
                 let w = Wake {
@@ -194,8 +212,12 @@ impl Controls {
             }
         }
         rows.push(Item::new(
-            self.tr("恢复 Alt+X", "Restore Alt+X"),
-            apply(Some(Wake::default())),
+            format!(
+                "{} {}",
+                self.tr("恢复", "Restore"),
+                shortcut.preset().label()
+            ),
+            apply(Some(shortcut.preset())),
         ));
         rows.push(Item::new(
             self.tr("关闭快捷键", "Disable shortcut"),
@@ -209,7 +231,7 @@ impl Controls {
             rows,
         );
         panel.settings = true;
-        panel.capture = true;
+        panel.capture = Some(shortcut);
         panel
     }
 }
@@ -263,15 +285,15 @@ impl Setting {
             }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
             Self::Microphone(id) => ("microphone", serde_json::to_string(id)?),
-            Self::Wake(None) => ("wake", "null".into()),
-            Self::Wake(Some(w)) => {
+            Self::Shortcut(shortcut, None) => (shortcut.field(), "null".into()),
+            Self::Shortcut(shortcut, Some(w)) => {
                 let keys = w
                     .keys
                     .iter()
                     .map(|key| key.to_string().to_ascii_lowercase())
                     .collect::<Vec<_>>();
                 (
-                    "wake",
+                    shortcut.field(),
                     format!(
                         r#"{{"keys":{},"interval_ms":{}}}"#,
                         serde_json::to_string(&keys)?,
@@ -481,7 +503,7 @@ mod tests {
         let original = "\u{feff}{ // wake\r\n  \"transcription\":{\"url\":\"https://example.org/a//b\",\"api_key_env\":\"KEY\"},\r\n  \"wa\\u006be\": {\"keys\": [/* one */\"alt+q\"], // timing\r\n \"interval_ms\":275,},\r\n}\r\n";
         fs::write(&path, original)?;
         Setting::Glass(false).save(home.path())?;
-        Setting::Wake(None).save(home.path())?;
+        Setting::Shortcut(Shortcut::Wake, None).save(home.path())?;
         let result = fs::read_to_string(&path)?;
         assert!(result.starts_with('\u{feff}'));
         for kept in [
@@ -496,11 +518,33 @@ mod tests {
         assert!(!home.path().join("app.json").exists());
         let app: AppSettings = cyberhand_config::read_jsonc(home.path(), "app")?;
         assert!(!app.glass_cursor && app.wake.is_none());
-        Setting::Wake(Some(Wake::default())).save(home.path())?;
+        Setting::Shortcut(Shortcut::Wake, Some(Wake::default())).save(home.path())?;
         assert_eq!(
             parse(&fs::read_to_string(path)?)?.1.wake,
             Some(Wake::default())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_binding_preserves_wake_and_rejects_collisions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        fs::write(&path, r#"{/* keep */"wake":{"keys":["ctrl+f4"]}}"#)?;
+        let save = |binding| Setting::Shortcut(Shortcut::Attach, binding).save(home.path());
+        let mut bind = Shortcut::Attach.preset();
+        bind.keys.push(bind.keys[0]);
+        save(Some(bind.clone()))?;
+        let before = fs::read_to_string(&path)?;
+        let (_, app) = parse(&before)?;
+        assert_eq!(app.attach, Some(bind));
+        assert!(before.contains("/* keep */"));
+        assert!(save(app.wake).is_err());
+        assert_eq!(fs::read_to_string(&path)?, before);
+        save(None)?;
+        let (_, changed) = parse(&fs::read_to_string(&path)?)?;
+        assert!(changed.attach.is_none());
+        assert_eq!(changed.wake.unwrap().label(), "Ctrl+F4");
         Ok(())
     }
 

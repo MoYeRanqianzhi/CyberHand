@@ -11,6 +11,29 @@ pub const CTRL: u8 = 2;
 pub const SHIFT: u8 = 4;
 pub const SUPER: u8 = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Wake,
+    Attach,
+}
+
+impl Shortcut {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Attach => "attach",
+        }
+    }
+
+    pub fn preset(self) -> Wake {
+        let mut wake = Wake::default();
+        if self == Self::Attach {
+            wake.keys[0].modifiers |= SHIFT;
+        }
+        wake
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chord {
     pub modifiers: u8,
@@ -104,6 +127,25 @@ impl Default for Wake {
 }
 
 impl Wake {
+    // A press belongs to just one gesture. Ambiguous prefixes could
+    // expose a file selection while the user meant only to open the app.
+    pub fn bindings(wake: Option<&Self>, attach: Option<&Self>) -> Result<Vec<Chord>> {
+        let mut keys = Vec::new();
+        if let Some(wake) = wake {
+            wake.validate()?;
+            keys.extend_from_slice(&wake.keys);
+        }
+        if let Some(attach) = attach {
+            attach.validate()?;
+            ensure!(
+                !attach.keys.iter().any(|k| keys.contains(k)),
+                "wake and attach must use distinct shortcuts"
+            );
+            keys.extend_from_slice(&attach.keys);
+        }
+        Ok(keys)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=32).contains(&self.keys.len()),
@@ -153,6 +195,17 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_is_independent_from_every_part_of_the_wake_sequence() {
+        let wake = Wake::default();
+        let mut attach = Shortcut::Attach.preset();
+        assert_eq!(attach.label(), "Alt+Shift+X");
+        assert_eq!(Wake::bindings(Some(&wake), Some(&attach)).unwrap().len(), 2);
+        attach.keys.push(wake.keys[0]);
+        assert!(Wake::bindings(Some(&wake), Some(&attach)).is_err());
+        assert!(Wake::bindings(None, Some(&attach)).is_ok());
+    }
 
     #[test]
     fn wake_chords_preserve_typing_and_have_unambiguous_labels() {

@@ -18,6 +18,11 @@ pub enum Event {
     Agent(u64, crate::runtime::Signal),
     Transcript(u64, anyhow::Result<String>),
     Spoken(u64, anyhow::Result<()>),
+    Selection(
+        crate::focus::Previous,
+        std::time::Instant,
+        anyhow::Result<Vec<std::path::PathBuf>>,
+    ),
     Paste(
         winit::window::WindowId,
         anyhow::Result<crate::clipboard::Clip>,

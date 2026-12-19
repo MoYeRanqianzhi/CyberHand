@@ -4,7 +4,7 @@
 use crate::{
     input::{Action, Task, Voice},
     settings::Setting,
-    wake::Wake,
+    wake::{Chord, Shortcut, Wake},
 };
 use anyhow::{Result, ensure};
 use cyberhand_config::{Config, Modality};
@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, path::Path};
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
     pub wake: Option<Wake>,
+    pub attach: Option<Wake>,
     pub glass_cursor: bool,
     // An explicit main journal is independent of the CLI's caller and directory.
     pub pinned_session: Option<String>,
@@ -31,6 +32,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             wake: Some(Wake::default()),
+            attach: Some(Shortcut::Attach.preset()),
             glass_cursor: true,
             pinned_session: None,
             microphone: None,
@@ -55,10 +57,12 @@ pub struct Speech {
 }
 
 impl AppSettings {
+    pub fn bindings(&self) -> Result<Vec<Chord>> {
+        Wake::bindings(self.wake.as_ref(), self.attach.as_ref())
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if let Some(wake) = &self.wake {
-            wake.validate()?;
-        }
+        self.bindings()?;
         if let Some(id) = &self.pinned_session {
             ensure!(
                 cyberhand_computer_use::session::valid(id),
@@ -99,8 +103,7 @@ pub enum Command {
     Settings,
     Microphones,
     Showcase,
-    Capture,
-    Candidate(crate::wake::Chord),
+    Capture(Shortcut, Option<Chord>),
     Apply(Setting, bool),
     Status,
     Models,
@@ -181,7 +184,7 @@ impl Controls {
 
     // Resolve everything before committing a reload. An invalid edit on
     // disk must not partially replace a valid model/effort pair in memory.
-    pub fn reload(&mut self, bind: impl FnOnce(Option<&Wake>) -> Result<()>) -> Result<()> {
+    pub fn reload(&mut self, bind: impl FnMut(&[Chord]) -> Result<()>) -> Result<()> {
         let result = cyberhand_config::home().and_then(|home| self.load_with(&home, bind));
         self.failed = result.is_err();
         result
@@ -195,7 +198,7 @@ impl Controls {
     fn load_with(
         &mut self,
         home: &Path,
-        bind: impl FnOnce(Option<&Wake>) -> Result<()>,
+        mut bind: impl FnMut(&[Chord]) -> Result<()>,
     ) -> Result<()> {
         let config = Config::read(home)?;
         let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
@@ -239,9 +242,19 @@ impl Controls {
         // A busy shortcut should not prevent loading the rest of the
         // catalog on first launch. Keep the actual active shortcut visible.
         let mut app = app;
-        self.wake_failed = bind(app.wake.as_ref()).is_err();
+        self.wake_failed = bind(&app.bindings()?).is_err();
         if self.wake_failed {
-            app.wake = self.app.wake.take();
+            // On first launch a busy secondary shortcut must not prevent
+            // the primary one from working. Reload keeps the previous pair.
+            if self.app.wake.is_none()
+                && self.app.attach.is_none()
+                && bind(&Wake::bindings(app.wake.as_ref(), None)?).is_ok()
+            {
+                app.attach = None;
+            } else {
+                app.wake = self.app.wake.take();
+                app.attach = self.app.attach.take();
+            }
         }
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
@@ -543,7 +556,7 @@ mod tests {
         let mut c = Controls::default();
         fs::write(&path, r#"{"wake":{"keys":["alt+q"]},"glass_cursor":false}"#)?;
         c.load_with(home.path(), |wake| {
-            assert_eq!(wake.unwrap().label(), "Alt+Q");
+            assert_eq!(wake[0].to_string(), "Alt+Q");
             anyhow::bail!("busy")
         })?;
         assert!(c.wake_failed && !c.app.glass_cursor);
@@ -563,6 +576,24 @@ mod tests {
         fs::write(path, r#"{"wake":null}"#)?;
         c.load(home.path())?;
         assert!(!c.wake_failed && c.app.wake.is_none() && c.app.glass_cursor);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_attach_on_first_launch_does_not_disable_wake() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut c = Controls::default();
+        c.app.wake = None;
+        c.app.attach = None;
+        let mut registrations = Vec::new();
+        c.load_with(home.path(), |keys| {
+            registrations.push(keys.len());
+            ensure!(keys.len() < 2, "busy");
+            Ok(())
+        })?;
+        assert_eq!(registrations, [2, 1]);
+        assert_eq!(c.app.wake, Some(Wake::default()));
+        assert!(c.app.attach.is_none() && c.wake_failed);
         Ok(())
     }
 

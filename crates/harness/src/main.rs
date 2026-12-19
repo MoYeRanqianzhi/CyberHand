@@ -13,6 +13,7 @@ mod palette;
 mod placement;
 mod render;
 mod runtime;
+mod selection;
 mod settings;
 mod show;
 mod speech;
@@ -35,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tray::{Event, Tray};
-use wake::Chord;
+use wake::{Chord, Shortcut, Wake};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::{
     application::ApplicationHandler,
@@ -638,12 +639,13 @@ impl Preview {
                             *save = false;
                         }
                     }
-                    _ if self.panel.capture => {
-                        if let Some(k) = settings::capture(&logical, self.modifiers) {
-                            self.request = Some(Command::Candidate(k));
+                    _ => {
+                        if let Some(kind) = self.panel.capture
+                            && let Some(k) = settings::capture(&logical, self.modifiers)
+                        {
+                            self.request = Some(Command::Capture(kind, Some(k)));
                         }
                     }
-                    _ => {}
                 }
             }
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if self.panel.settings => {}
@@ -934,6 +936,8 @@ struct App {
     pasting: Option<(WindowId, Instant)>,
     delivery: Option<delivery::Window>,
     sequence: wake::Sequence,
+    attach_sequence: wake::Sequence,
+    selecting: bool,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
 }
 
@@ -1015,7 +1019,7 @@ impl App {
             let mut v = v;
             if self.controls.wake_failed {
                 v.panel = Panel::notice(self.controls.tr(
-                    "唤醒键不可用，请用 /settings 更改",
+                    "快捷键不可用，请用 /settings 更改",
                     "Shortcut unavailable. Change it in /settings",
                 ));
                 v.refresh = false;
@@ -1056,41 +1060,44 @@ impl App {
 
     fn reload(&mut self) -> Result<()> {
         self.sequence = wake::Sequence::default();
+        self.attach_sequence = wake::Sequence::default();
         self.controls
-            .reload(|wake| Self::bind(&mut self.tray, wake.map_or(&[], |w| w.keys.as_slice())))
+            .reload(|keys| Self::bind(&mut self.tray, keys))
     }
 
     fn apply(&mut self, setting: Setting, save: bool) -> Result<(), SettingsError> {
-        let previous = self
-            .controls
-            .app
-            .wake
-            .as_ref()
-            .map_or(&[][..], |w| &w.keys[..]);
+        let app = &self.controls.app;
         let mut requested = None;
-        if let Setting::Wake(wake) = &setting {
-            let keys = wake.as_ref().map_or(&[][..], |w| &w.keys[..]);
+        if let Setting::Shortcut(kind, next) = &setting {
+            let previous = app.bindings().map_err(SettingsError::Register)?;
+            let keys = match kind {
+                Shortcut::Wake => Wake::bindings(next.as_ref(), app.attach.as_ref()),
+                Shortcut::Attach => Wake::bindings(app.wake.as_ref(), next.as_ref()),
+            }
+            .map_err(SettingsError::Register)?;
             // Reserve both bindings until the write commits. A busy key
             // or a read-only file must leave the old shortcut usable.
-            Self::bind(&mut self.tray, &[previous, keys].concat())
+            Self::bind(&mut self.tray, &[previous.as_slice(), &keys].concat())
                 .map_err(SettingsError::Register)?;
-            requested = Some(keys);
+            requested = Some((previous, keys));
         }
         if save && let Err(error) = cyberhand_config::home().and_then(|home| setting.save(&home)) {
-            if requested.is_some() {
+            if let Some((previous, _)) = requested.as_ref() {
                 Self::bind(&mut self.tray, previous).map_err(SettingsError::Register)?;
             }
             return Err(SettingsError::Save(error));
         }
-        if let Some(keys) = requested {
-            Self::bind(&mut self.tray, keys).map_err(SettingsError::Register)?;
+        if let Some((_, keys)) = requested {
+            Self::bind(&mut self.tray, &keys).map_err(SettingsError::Register)?;
             self.sequence = wake::Sequence::default();
+            self.attach_sequence = wake::Sequence::default();
             self.controls.wake_failed = false;
         }
         match setting {
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
-            Setting::Wake(wake) => self.controls.app.wake = wake,
+            Setting::Shortcut(Shortcut::Wake, wake) => self.controls.app.wake = wake,
+            Setting::Shortcut(Shortcut::Attach, attach) => self.controls.app.attach = attach,
             Setting::Microphone(device) => {
                 // Change the active interval only after a requested save
                 // succeeds. A write error leaves the current mic live.
@@ -1220,8 +1227,7 @@ impl App {
                 panel.settings = true;
                 self.panel(events, panel)?;
             }
-            Capture => self.panel(events, c.shortcuts(None))?,
-            Candidate(key) => self.panel(events, c.shortcuts(Some(key)))?,
+            Capture(which, candidate) => self.panel(events, c.shortcuts(which, candidate))?,
             Apply(setting, save) => {
                 let result = self.apply(setting, save);
                 let c = &self.controls;
@@ -1238,7 +1244,7 @@ impl App {
                     Err(SettingsError::Register(e)) => {
                         eprintln!("Shortcut registration failed: {e:#}");
                         c.tr(
-                            "唤醒键不可用，原设置已保留",
+                            "快捷键不可用，原设置已保留",
                             "Shortcut unavailable. Previous setting kept",
                         )
                     }
@@ -1520,6 +1526,11 @@ impl ApplicationHandler<Event> for App {
                 self.spoken(events, id, result);
                 None
             }
+            Event::Selection(source, start, files) => {
+                let result = self.finish_selection(events, source, start, files);
+                self.check(events, result);
+                None
+            }
             Event::Transcript(id, result) => {
                 self.transcript(id, result);
                 None
@@ -1541,13 +1552,7 @@ impl ApplicationHandler<Event> for App {
                         let pasted = match result {
                             Ok(clipboard::Clip::Text(text)) => v.input.insert_plain(&text),
                             Ok(clipboard::Clip::Image(bytes)) => v.input.paste_image(bytes),
-                            Ok(clipboard::Clip::Files(paths)) => {
-                                let mut added = false;
-                                for path in paths {
-                                    added |= v.input.attach(path);
-                                }
-                                added
-                            }
+                            Ok(clipboard::Clip::Files(paths)) => v.input.attach_files(paths),
                             Err(_) => false,
                         };
                         v.update();
@@ -1560,12 +1565,13 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Invoke(cmd) => Some(cmd),
             Event::Shortcut(key, time) => {
-                if self
+                if let Some(kind) = self
                     .preview
                     .as_ref()
-                    .is_some_and(|v| v.window.has_focus() && v.panel.capture)
+                    .filter(|v| v.window.has_focus())
+                    .and_then(|v| v.panel.capture)
                 {
-                    Some(Command::Candidate(key))
+                    Some(Command::Capture(kind, Some(key)))
                 } else if self
                     .controls
                     .app
@@ -1573,9 +1579,21 @@ impl ApplicationHandler<Event> for App {
                     .as_ref()
                     .is_some_and(|w| self.sequence.press(w, key, time))
                 {
+                    self.attach_sequence = wake::Sequence::default();
                     self.menu = None;
                     let result = self.wake_editor(events, true);
                     self.check(events, result);
+                    None
+                } else if self
+                    .controls
+                    .app
+                    .attach
+                    .as_ref()
+                    .is_some_and(|w| self.attach_sequence.press(w, key, time))
+                {
+                    if let Err(error) = self.select_files() {
+                        eprintln!("Cannot start file selection: {error}");
+                    }
                     None
                 } else {
                     None
@@ -1585,6 +1603,7 @@ impl ApplicationHandler<Event> for App {
             Event::WakeLost => {
                 self.controls.wake_failed = true;
                 self.controls.app.wake = None;
+                self.controls.app.attach = None;
                 Some(Command::Show)
             }
             Event::Available(ok) => {
@@ -1677,6 +1696,7 @@ fn main() -> Result<()> {
     }
     // Until the first successful registration no shortcut is active.
     app.controls.app.wake = None;
+    app.controls.app.attach = None;
     let _ = app.reload();
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)

@@ -197,11 +197,40 @@ impl Input {
     }
 
     pub fn attach(&mut self, path: PathBuf) -> bool {
+        self.attach_files(vec![path])
+    }
+
+    /// One native selection or paste is one undoable edit. Check capacity
+    /// before replacing the selected text, even when paths repeat.
+    pub fn attach_files(&mut self, paths: Vec<PathBuf>) -> bool {
         self.hovering_files = false;
-        let Some(file) = Attachment::new(self.next_id, path) else {
+        let insert = self.attachment_range();
+        let replaced = self.file_range(&insert);
+        let mut additions: Vec<Rc<Attachment>> = Vec::new();
+        for path in paths {
+            if self
+                .files
+                .iter()
+                .enumerate()
+                .any(|(i, f)| !replaced.contains(&i) && f.png.is_none() && f.path == path)
+                || additions.iter().any(|file| file.path == path)
+            {
+                continue;
+            }
+            let Some(file) = Attachment::new(self.next_id + additions.len() as u64, path) else {
+                return false;
+            };
+            additions.push(Rc::new(file));
+        }
+        if self.files.len() - replaced.len() + additions.len() > MAX_FILES {
+            self.overflow = true;
             return false;
-        };
-        self.insert_file(file)
+        }
+        if additions.is_empty() {
+            return false;
+        }
+        self.insert_files(insert, additions);
+        true
     }
 
     pub fn paste_image(&mut self, png: std::sync::Arc<[u8]>) -> bool {
@@ -234,35 +263,28 @@ impl Input {
                 .iter()
                 .all(|f| f.png.is_none() || self.files.iter().any(|current| current.id == f.id))
         });
-        self.insert_file(file)
+        self.insert_files(self.attachment_range(), vec![Rc::new(file)]);
+        true
     }
 
-    fn insert_file(&mut self, file: Attachment) -> bool {
+    fn attachment_range(&self) -> Range<usize> {
         // The native voice strip shows files independently of the parked
         // text selection. A drop there must never replace hidden text.
-        let insert = if self.native() {
+        if self.native() {
             self.text.len()..self.text.len()
         } else {
             self.range()
-        };
-        let range = self.file_range(&insert);
-        if self.files.iter().enumerate().any(|(i, f)| {
-            !range.contains(&i) && f.png.is_none() && file.png.is_none() && f.path == file.path
-        }) {
-            return false;
         }
-        if self.files.len() - range.len() >= MAX_FILES {
-            self.overflow = true;
-            return false;
-        }
-        self.next_id += 1;
+    }
+
+    fn insert_files(&mut self, insert: Range<usize>, files: Vec<Rc<Attachment>>) {
+        self.next_id += files.len() as u64;
         let parked = self.native().then_some((self.cursor, self.anchor));
-        self.edit_range(insert, OBJECT, Some(Rc::new(file)));
+        self.edit_range(insert, &OBJECT.repeat(files.len()), files);
         if let Some(selection) = parked {
             (self.cursor, self.anchor) = selection;
             self.voice_selection = None;
         }
-        true
     }
 
     // A card identifies the same one-byte object as a Shift+Arrow selection.
@@ -332,7 +354,12 @@ impl Input {
         }
     }
 
-    fn edit_range(&mut self, range: Range<usize>, replacement: &str, file: Option<Rc<Attachment>>) {
+    fn edit_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        file: impl IntoIterator<Item = Rc<Attachment>>,
+    ) {
         self.pending.clear();
         if range.is_empty() && replacement.is_empty() {
             return;
@@ -2133,6 +2160,29 @@ mod tests {
         input.replace("中");
         assert_eq!(input.text, "前中后");
         assert_eq!(input.task, Task::Idle);
+    }
+
+    #[test]
+    fn file_selection_preserves_order_deduplicates_and_undoes_atomically() {
+        let mut input = Input::default();
+        input.replace("leftABCright");
+        input.place(4, false);
+        input.place(7, true);
+        let paths = ["a/b 1.png", "b/中.jpg", "a/b 1.png", "b/b 1.png"].map(PathBuf::from);
+        assert!(input.attach_files(paths.to_vec()));
+        assert_eq!(
+            input.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            [&paths[0], &paths[1], &paths[3]]
+        );
+        assert_eq!(input.text, format!("left{}right", OBJECT.repeat(3)));
+        assert!(!input.attach_files(paths.to_vec()));
+        input.undo();
+        assert_eq!(input.text, "leftABCright");
+        assert_eq!(input.range(), 4..7);
+        assert!(input.files.is_empty());
+        assert!(!input.attach_files((0..=MAX_FILES).map(|i| format!("{i}.png").into()).collect()));
+        assert!(input.overflow && input.files.is_empty());
+        assert_eq!(input.text, "leftABCright");
     }
 
     #[test]

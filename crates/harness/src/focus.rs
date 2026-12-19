@@ -4,9 +4,9 @@
 use winit::window::Window;
 
 #[cfg(windows)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Previous {
-    handle: isize,
+    pub(crate) handle: isize,
     process: u32,
     thread: u32,
 }
@@ -55,9 +55,9 @@ impl Previous {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Previous {
-    target: u32,
+    pub(crate) target: u32,
     root: u32,
     managed: bool,
 }

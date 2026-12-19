@@ -1,6 +1,6 @@
-//! Explicit paste only. Clipboard owners can be other processes, so all
-//! conversions run off the window thread. Never synthesize Copy or borrow
-//! the clipboard to transfer keyboard input.
+//! Explicit paste and file selection. Owners can be other processes, so
+//! conversions run off the window thread. Never synthesize Copy or use
+//! the clipboard as a transport for keyboard input.
 #[cfg(target_os = "linux")]
 use anyhow::{Context, bail};
 use anyhow::{Result, ensure};
@@ -181,6 +181,22 @@ pub fn local_files(text: &str) -> Result<Vec<PathBuf>> {
 
 #[cfg(target_os = "linux")]
 pub fn read(text_only: bool) -> Result<Clip> {
+    selection(text_only, None)
+}
+
+/// X11's PRIMARY selection is independent of CLIPBOARD. Only an explicit
+/// URI list belonging to the active view is eligible for attachment. Never
+/// interpret selected text (even text that looks like a path) as a file.
+#[cfg(target_os = "linux")]
+pub fn selected_files(window: u32) -> Result<Vec<PathBuf>> {
+    match selection(false, Some(window))? {
+        Clip::Files(files) => Ok(files),
+        _ => bail!("expected a file selection"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
     use rustix::event::{PollFd, PollFlags, poll};
     use std::time::{Duration, Instant};
     use x11rb::{
@@ -206,12 +222,33 @@ pub fn read(text_only: bool) -> Result<Clip> {
     .check()?;
     let atom =
         |s: &str| -> Result<u32> { Ok(conn.intern_atom(false, s.as_bytes())?.reply()?.atom) };
-    let clipboard = atom("CLIPBOARD")?;
+    let clipboard = if source.is_some() {
+        AtomEnum::PRIMARY.into()
+    } else {
+        atom("CLIPBOARD")?
+    };
     let prop = atom("_CYBERHAND_PASTE")?;
     let incr = atom("INCR")?;
     let owner = conn.get_selection_owner(clipboard)?.reply()?.owner;
     ensure!(owner != NONE, "empty clipboard");
-    let end = Instant::now() + Duration::from_secs(4);
+    if let Some(window) = source {
+        // An unrelated program can still own PRIMARY after a focus change.
+        // Accept only the active window or one of its own child widgets.
+        let mut ancestor = owner;
+        for _ in 0..32 {
+            if ancestor == window || ancestor == conn.setup().roots[screen].root {
+                break;
+            }
+            ancestor = conn.query_tree(ancestor)?.reply()?.parent;
+        }
+        ensure!(ancestor == window, "selection belongs to another window");
+    }
+    let end = Instant::now()
+        + if source.is_some() {
+            Duration::from_millis(650)
+        } else {
+            Duration::from_secs(4)
+        };
     let next = || -> Result<Event> {
         loop {
             let timeout = end
@@ -234,7 +271,9 @@ pub fn read(text_only: bool) -> Result<Clip> {
         "text/plain;charset=utf-8",
         "text/plain",
     ] {
-        if text_only && matches!(name, "text/uri-list" | "image/png") {
+        if (source.is_some() && name != "text/uri-list")
+            || (text_only && matches!(name, "text/uri-list" | "image/png"))
+        {
             continue;
         }
         let target = atom(name)?;
@@ -290,6 +329,12 @@ pub fn read(text_only: bool) -> Result<Clip> {
             ensure!(first.format == 8, "invalid clipboard format");
             first.value
         };
+        if source.is_some() {
+            ensure!(
+                conn.get_selection_owner(clipboard)?.reply()?.owner == owner,
+                "selection changed"
+            );
+        }
         return match name {
             "image/png" => png(data),
             "text/uri-list" => Ok(Clip::Files(local_files(std::str::from_utf8(&data)?)?)),
