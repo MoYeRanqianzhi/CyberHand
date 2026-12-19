@@ -2,6 +2,7 @@
 
 ## CyberHand Harness 实机验收
 
+- [ ] [高优先级：补齐 Harness 命令行控制与 skill](plan/product-architecture.md#常驻进程的命令行控制)。让外部 Agent 能直接重载配置、查询生效状态，不必展开输入框或点击托盘。
 - [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对中文输入法、跨屏缩放及大图收起后的资源释放。
 - [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘宿主重启、睡眠恢复和键盘布局变化。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。
