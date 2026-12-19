@@ -1,5 +1,3 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 //! Desktop application. The tray owns the process lifetime. Hiding the editor
 //! releases its surfaces, attachment previews and microphone stream.
 mod audio;
@@ -1766,14 +1764,20 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-fn main() -> Result<()> {
+/// Start the desktop application on the process main thread. Handle metadata
+/// queries before connecting to the display or touching a running instance.
+pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let background = match args.next() {
         None => false,
         Some(arg) if arg == "--background" && args.next().is_none() => true,
+        Some(arg) if arg == "--version" || arg == "-V" => {
+            println!("cyberhand-harness {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some(arg) if arg == "--help" || arg == "-h" => {
             println!(
-                "cyberhand-harness [--background]\n  --background    Start with the input hidden"
+                "cyberhand-harness (chh) [--background]\n  --background    Start with the input hidden\n  -V, --version   Print the version"
             );
             return Ok(());
         }

@@ -5,12 +5,21 @@ resolver = "3"
 
 [package]
 name = "cyberhand"
+default-run = "cyberhand"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 license = "MIT"
+
+# Both names must keep working when copied away from the installation.
+# Test the common implementation once, then exercise both installed binaries.
+[[bin]]
+name = "ch"
+path = "src/ch.rs"
+test = false
+bench = false
 
 [dependencies]
 cyberhand-agent-core = { path = "crates/agent-core", version = "0.1.0" }

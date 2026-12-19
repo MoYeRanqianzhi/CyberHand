@@ -267,7 +267,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     }
 }
 
-fn main() {
+pub(crate) fn main() {
     let mut args = env::args().skip(1);
     let entry = args.next();
     #[cfg(windows)]
