@@ -2,8 +2,8 @@
 
 ## CyberHand Harness 实机验收
 
-- [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对拖动重排、中文输入法、跨屏缩放和收起后的资源释放。
-- [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘重启、睡眠恢复、键盘布局变化、冷热唤回与长时间驻留开销。
+- [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对中文输入法、跨屏缩放及大图收起后的资源释放。
+- [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘宿主重启、睡眠恢复和键盘布局变化。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。
 - [ ] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。核对不同文件管理器、云端占位文件和访问受限文件，完善选区截图与文字引用的交互设计。
 - [ ] [语音转写服务](plan/product-architecture.md#语音输入与音频附件)。与真实服务商验证整段识别。流式返回由服务能力决定，先确认新增配置，再实现增量插入、修正和撤销。
@@ -31,3 +31,7 @@
 - [ ] [逐步覆盖主流 Agent](plan/agent-integration.md#后续适配)。包括 Claude Code、dsh、OpenCode、Gemini CLI 等，按实测能力补齐支持。
 - [ ] [通过 C 接口嵌入桌面核心](plan/product-architecture.md#通过-c-接口嵌入桌面核心)。独立分发 C 头文件和库，用 C、Python 验证进程内操作、内存取图、资源释放和用户接管。
 - [ ] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。保持 CLI 单文件独立可用，确认嵌入方无需引入外壳依赖。
+
+## 后续性能调优
+
+- [ ] [长期驻留开销](plan/product-architecture.md#托盘常驻与唤回)。日常使用稳定后，再根据长时间观测决定是否回收字体和图形设备，兼顾唤回延迟。

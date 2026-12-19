@@ -88,7 +88,9 @@ cargo build --release --locked -p cyberhand-harness
 cargo run --release --locked -p cyberhand-harness
 ```
 
-要在登录后保持隐藏，用 `cyberhand-harness --background` 启动。后台待命不创建绘图设备。按 **Alt+X**、单击托盘图标或再次启动程序即可唤出。Linux 需要 X11 和可用的 Vulkan 或 OpenGL ES 驱动。安装所用语言的字体，中文界面需要中文字体。Linux 通过 StatusNotifierItem 注册托盘，桌面面板可用 DBusMenu 自行绘制菜单。没有托盘也能用快捷键和指令。
+要在登录后保持隐藏，用 `cyberhand-harness --background` 启动。后台待命不创建绘图设备。按 **Alt+X**、单击托盘图标或再次启动程序即可唤出。Windows 从后台进程启动时，系统可能保留原应用的键盘焦点。此时点击输入框或按唤醒键即可输入。
+
+Linux 需要 X11 和可用的 Vulkan 或 OpenGL ES 驱动。安装所用语言的字体，中文界面需要中文字体。Linux 通过 StatusNotifierItem 注册托盘，桌面面板可用 DBusMenu 自行绘制菜单。没有托盘也能用快捷键和指令。
 
 ### 第一个任务
 
@@ -785,6 +787,18 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 `cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api chat`，环境变量与 `exec_live.py` 相同，可换用 `openai` 或 `anthropic`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。
 
 用 `cargo test --locked -p cyberhand-harness -- --include-ignored` 验证编辑、会话、设备与协议，以及有图形设备时的离屏渲染。另在隔离桌面检查实际透明度、焦点、全局唤回和音频输入。渲染测试无需发送模型请求。
+
+用 [`tests/harness.py`](tests/harness.py) 验证实际窗口。先分别构建发布版 CLI 和 Harness。脚本使用临时配置，由本地 HTTP 服务模拟模型回复，无需密钥。脚本通过 CLI 输入草稿、收起唤回，连续回答一道选择题和一道自由输入题，随后重启并检查固定会话、`/new`、`/resume` 和 `/pin`。Windows 需要 Python 的 `psutil`，请在没有其他 Harness 实例的空闲测试桌面上运行，期间会切换焦点和发送按键。Linux 使用独立 Xvfb。
+
+```powershell
+python -B tests/harness.py target/release/cyberhand.exe target/release/cyberhand-harness.exe --interactive
+```
+
+```sh
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb
+```
+
+`--samples` 控制重复唤回次数，`--idle` 设置两段空闲观察的秒数。首次启动在 Windows 计时到窗口可见，在 Xvfb 计时到窗口获得焦点。快捷键唤回从长连接发起输入前的检查计时到确认焦点，分别记录后台首次唤回、连续唤回和空闲后唤回。这些时间不包括显示器实际完成刷新的等待。
 
 在安装了 `Microsoft Huihui Desktop` 中文语音的 Windows 上，可将相同的测试环境变量指向提供 `mimo-v2.6-flash` 的 Chat 接口，运行 `python tests/agent_live.py target/release/cyberhand.exe --live --voice`。测试脚本用系统语音离线合成随机编号，通过文件和 JSON Base64 分别发送语音指令，核对模型写入和读回的文件，再恢复会话询问另一段普通录音中的编号。测试会向模型发送合成音频，无需麦克风。
 
