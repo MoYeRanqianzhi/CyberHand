@@ -15,7 +15,7 @@ For updates, keep the existing method and components. For guides alone, skip to 
 | --- | --- | --- | --- | --- |
 | CLI | `.\install.ps1 cli` | `sh install.sh cli` | `cyberhand-cli` | `cyberhand`, `ch` |
 | Harness | `.\install.ps1 harness` | `sh install.sh harness` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
-| Both (default) | `.\install.ps1 both` | `sh install.sh both` | Both packages | All four |
+| Both (default) | `.\install.ps1 both` | `sh install.sh both` | `cyberhand` | All four |
 
 Scripts verify SHA-256, select the highest supported x86-64 level and leave PATH unchanged. Use `-Dir DIR` or `--dir DIR` for a custom directory. Use `-Force` or `--force` only for a known CyberHand upgrade. Check PATH for conflicts and verify matching `--version` output for each program and alias.
 
@@ -34,11 +34,11 @@ Offline, put [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/l
 
 ## Other sources
 
-Use each selected package in place of `PACKAGE`. `cyberhand` is reserved. Version `0.0.0-alpha.0` contains only documentation.
+Replace `PACKAGE` with one name from the table. Use `cyberhand` for both programs. Version `0.0.0-alpha.0` contains only documentation.
 
 - npm — `npm i -g --include=optional --allow-scripts=PACKAGE PACKAGE` selects the CPU level automatically.
 - Cargo — `cargo install --locked PACKAGE`. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
-- Before the first release, build from [source](https://github.com/MoYeRanqianzhi/CyberHand/archive/28b2b13969247bcc201f97e13a49dd1cc8524412.zip) with `cargo install --locked --path . --target-dir target` for CLI or `cargo install --locked --path crates/harness --target-dir target` for Harness.
+- From source, run `cargo install --locked --path crates/bundle --target-dir target` for both. In the [earlier public snapshot](https://github.com/MoYeRanqianzhi/CyberHand/archive/28b2b13969247bcc201f97e13a49dd1cc8524412.zip), use `--path .` for CLI and `--path crates/harness` for Harness separately.
 
 After Cargo, run `cyberhand install-aliases` or `cyberhand-harness install-aliases` for Harness alone. Scripts and npm already create aliases.
 

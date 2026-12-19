@@ -76,10 +76,11 @@ Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/ski
 
 ### 手动安装
 
-**首次软件发布前请[从源码构建](#从源码构建)**。crates.io 和 npm 的 `0.0.0-alpha.0` 只有文档，不能运行。下列注册表和 GitHub Releases 安装命令适用于包含程序的版本。两边的 `cyberhand` 包名均留作备用。
+**首次软件发布前请[从源码构建](#从源码构建)**。crates.io 和 npm 的 `0.0.0-alpha.0` 只有文档，不能运行。下列注册表和 GitHub Releases 安装命令适用于包含程序的版本。
 
 | 组件 | Cargo 和 npm 包名 | 命令 | 短命令 |
 | --- | --- | --- | --- |
+| CLI + Harness | `cyberhand` | `cyberhand`、`cyberhand-harness` | `ch`、`chh` |
 | CLI | `cyberhand-cli` | `cyberhand` | `ch` |
 | Harness | `cyberhand-harness` | `cyberhand-harness` | `chh` |
 
@@ -89,8 +90,8 @@ Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/ski
 | --- | --- | --- | --- |
 | Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Windows x64 | `.\install.ps1 cli` | `.\install.ps1 harness` | `.\install.ps1 both` |
-| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional "--allow-scripts=cyberhand-cli,cyberhand-harness" cyberhand-cli cyberhand-harness` |
-| Cargo | `cargo install --locked cyberhand-cli` | `cargo install --locked cyberhand-harness` | `cargo install --locked cyberhand-cli cyberhand-harness` |
+| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
+| Cargo | `cargo install --locked cyberhand-cli` | `cargo install --locked cyberhand-harness` | `cargo install --locked cyberhand` |
 
 ### 直接安装
 
@@ -134,7 +135,9 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/do
 
 ### npm 和 Cargo
 
-使用 npm 时只需安装上表的入口包。`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。检测器没有公共命令，启动程序无需 Node.js。要试用预发布版，请在入口包名后加 `@next`。
+两个组件都需要时，安装 `cyberhand` 即可。合装包和独立包提供相同的命令，在同一目录中任选一种。更新时沿用原来的包名。
+
+使用 npm 时，`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公共命令，启动程序无需 Node.js。要试用预发布版，请在入口包名后加 `@next`。
 
 确认目标机器支持相应档位后，也可直接安装[对应的程序包](#持续集成与发布)，例如 `npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3`。这种方式不运行安装脚本，会跳过 CPU 检测。入口包和程序包提供相同的长短命令，每个组件任选一种安装。
 
@@ -164,13 +167,14 @@ Cargo 只安装正式命令。装好后运行一次 `cyberhand install-aliases`�
 
 平台后端和链接选项按编译目标选择。Cargo 保持同一套源码包。默认构建的 x86-64 视频颜色转换在运行时检测 AVX2，缺少该指令集时使用标量路径。预编译发行版对 Rust 和原生 C/C++ 代码使用同一档 CPU 目标，不依赖构建机的具体型号。
 
-在已检出的源码根目录，可以直接安装到 Cargo 的 bin 目录。按需运行前两条中的一条或两条，然后为已安装的程序创建别名。只装 Harness 时将最后一行的命令名换成 `cyberhand-harness`。
+在源码根目录运行以下命令，将两个程序安装到 Cargo 的 bin 目录并创建短命令。只装 CLI 时将 `crates/bundle` 换成 `.`。只装 Harness 时换成 `crates/harness`，再运行 `cyberhand-harness install-aliases`。
 
 ```sh
-cargo install --locked --path . --target-dir target
-cargo install --locked --path crates/harness --target-dir target
+cargo install --locked --path crates/bundle --target-dir target
 cyberhand install-aliases
 ```
+
+只构建两个程序时用 `cargo build --release --locked -p cyberhand`。合装包和独立包的二进制目标同名，构建工作区时用 `cargo build --workspace --exclude cyberhand`，避免输出文件冲突。
 
 仓库的 `release` 配置使用优化级别 3、完整 LTO 和单个代码生成单元，关闭增量编译并剥离符号。完整 LTO 会增加链接时间和构建时的内存占用。保留栈展开，让输入和光标的清理逻辑有机会在发生 panic 时运行。外部项目嵌入核心库时，发布配置由宿主工作区决定。
 
@@ -1178,13 +1182,13 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" taskset -c 0,2,4,6 python3 tests
 
 推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 和 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。两端还会在工作区外构建[核心库文档](crates/computer-use/README.md)中的 Rust 示例，核对依赖和动态链接。Linux 会在隔离桌面中运行该示例，检查同一任务连续两次截图只在内存中传递。CI 还会用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中验证单次操作、常驻服务、用户接管、GTK 无障碍、双屏坐标、视频解码和关闭共享内存后的采集。模型回环在本地运行，无需密钥。真实 Windows 桌面和 UI Automation 需按上面的测试说明单独验证。
 
-在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择要验证的分支并点击 `Run workflow`，或运行 `gh workflow run release.yml --ref 分支名` 预演。预演会运行 CI、检查六个 crate 的依赖和源码包，在 Windows 和 Linux 上测试 Cargo、npm 和直接安装的三种组件组合，验证长短命令、离线 Skill、空 `PATH` 启动和动态依赖。可在 Artifacts 下载 `release-assets` 和 `release-npm`。手动运行不会创建标签、发布软件或申请发布凭据。
+在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择要验证的分支并点击 `Run workflow`，或运行 `gh workflow run release.yml --ref 分支名` 预演。预演会运行 CI、检查七个 crate 的依赖和源码包，在 Windows 和 Linux 上测试 Cargo、npm 和直接安装的三种组件组合，验证长短命令、离线 Skill、空 `PATH` 启动和动态依赖。可在 Artifacts 下载 `release-assets` 和 `release-npm`。手动运行不会创建标签、发布软件或申请发布凭据。
 
-两个注册表都需要**逐包**配置可信发布。发布者使用 GitHub Actions 仓库 `MoYeRanqianzhi/CyberHand`、工作流文件名 `release.yml` 和环境 `release`。该环境只允许 `v*` 标签。CI 通过 OIDC 换取临时权限，无需保存注册表令牌。备用包 `cyberhand` 不参与版本发布。
+两个注册表都需要**逐包**配置可信发布，包括各自的 `cyberhand` 合装包。发布者使用 GitHub Actions 仓库 `MoYeRanqianzhi/CyberHand`、工作流文件名 `release.yml` 和环境 `release`。该环境只允许 `v*` 标签。CI 通过 OIDC 换取临时权限，无需保存注册表令牌。
 
-crates.io 发布 `cyberhand-config`、`cyberhand-computer-use`、`cyberhand-model-api`、`cyberhand-agent-core`、`cyberhand-cli` 和 `cyberhand-harness` 六个源码包。
+crates.io 按依赖顺序发布七个源码包。四个库为 `cyberhand-config`、`cyberhand-computer-use`、`cyberhand-model-api` 和 `cyberhand-agent-core`。两个独立包为 `cyberhand-cli` 和 `cyberhand-harness`，合装包 `cyberhand` 依赖它们的同一精确版本。
 
-同一版本在 npm 发布 20 个无作用域包。先发布两个检测包 `cyberhand-cpu-win32-x64`、`cyberhand-cpu-linux-x64-gnu` 和 16 个程序包，最后发布两个入口包。下表列出基线程序包名，在末尾加 `-v2`、`-v3` 或 `-v4` 即为其余三个[指令集档位](#x86-64-指令集)。
+同一版本在 npm 发布 21 个无作用域包。先发布两个检测包 `cyberhand-cpu-win32-x64`、`cyberhand-cpu-linux-x64-gnu` 和 16 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包。在基线包名末尾加 `-v2`、`-v3` 或 `-v4` 即为其余三个[指令集档位](#x86-64-指令集)。
 
 | npm 入口包 | Windows x64 基线 | Linux x64 基线（glibc） |
 | --- | --- | --- |
