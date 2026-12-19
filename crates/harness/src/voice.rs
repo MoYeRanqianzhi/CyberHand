@@ -5,7 +5,6 @@ use crate::{
     App,
     audio::{self, PACKET, Packet, RATE},
     input::Voice,
-    palette::Panel,
     runtime::{Draft, runtime},
     tray::Event,
 };
@@ -566,21 +565,34 @@ impl App {
 
     fn listener_failed(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.voice_failed = true;
+        self.voice_problem(events)
+    }
+
+    /// A failed take is never replayed. Keep the same question eligible
+    /// for a fresh wake unless the user actually takes over the reply.
+    fn voice_problem(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.sync_tray();
-        if self.delivery.as_ref().is_some_and(|v| v.waiting()) || self.engine.playback.is_some() {
-            self.wake_editor(events, false)?;
-            if let Some(view) = &mut self.delivery {
-                view.wake_paused();
-            }
+        self.reveal_spoken_question(events)?;
+        if let Some(view) = &mut self.delivery
+            && view.waiting()
+        {
+            view.wake_problem(self.voice_failed);
             return Ok(());
         }
-        self.panel(
-            events,
-            Panel::notice(self.controls.tr(
-                "语音唤醒已暂停，请检查设备和服务后用 /reload 重试",
-                "Voice wake paused. Check microphone and service, then /reload",
-            )),
-        )
+        // Start the notice timer after the first window and its graphics
+        // device exist. Cold initialization can outlast the notice itself.
+        self.show(events)?;
+        if let Some(view) = &mut self.preview {
+            if self.voice_failed {
+                view.notice(
+                    "语音唤醒已暂停，请检查配置后用 /reload 重试",
+                    "Voice wake paused. Check settings, then /reload",
+                );
+            } else {
+                view.notice("未能完成录音，请重试", "Recording failed. Please try again");
+            }
+        }
+        Ok(())
     }
 
     pub fn voice_event(&mut self, events: &ActiveEventLoop, id: u64, signal: Signal) -> Result<()> {
@@ -643,21 +655,7 @@ impl App {
                         }
                     }
                     (None, Err(_)) => return self.listener_failed(events),
-                    (Some(_), Err(_)) => {
-                        // Never treat failure as a completed sentence or
-                        // retry an old take. Return to keyword detection.
-                        self.wake_editor(events, false)?;
-                        if let Some(view) = &mut self.delivery
-                            && view.waiting()
-                        {
-                            view.wake_paused();
-                        } else if let Some(view) = &mut self.preview {
-                            view.notice(
-                                "未能完成录音，请重试",
-                                "Recording failed. Please try again",
-                            );
-                        }
-                    }
+                    (Some(_), Err(_)) => return self.voice_problem(events),
                     _ => {}
                 }
             }

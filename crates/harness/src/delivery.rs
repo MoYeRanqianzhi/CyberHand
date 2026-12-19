@@ -307,6 +307,7 @@ enum Hint {
     TranscriptionFailed,
     CannotInsert,
     WakePaused,
+    WakeRetry,
 }
 
 impl Hint {
@@ -336,6 +337,7 @@ impl Hint {
                 "语音唤醒已暂停，可手动回答",
                 "Voice wake paused. Reply here",
             ),
+            Self::WakeRetry => ("未能完成录音，请再说唤醒词", "Try the wake word again"),
         };
         let text = if line.chinese { zh } else { en };
         // Finishing dictation only inserts text at the caret. Reserve the
@@ -594,8 +596,12 @@ impl Window {
         self.repaint_body();
     }
 
-    pub fn wake_paused(&mut self) {
-        self.hint(Hint::WakePaused);
+    pub fn wake_problem(&mut self, paused: bool) {
+        self.hint(if paused {
+            Hint::WakePaused
+        } else {
+            Hint::WakeRetry
+        });
     }
 
     pub fn dictating(&mut self, id: u64) {

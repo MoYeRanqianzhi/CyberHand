@@ -122,23 +122,15 @@ async fn synthesize(speech: &Speech, text: &str, cancelled: Arc<AtomicBool>) -> 
 }
 
 impl App {
-    /// A spoken question remains audio-only until the user explicitly
-    /// invokes the editor. The main draft is never used as its answer.
-    pub fn wake_editor(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
-        self.cancel_spoken_turn();
-        if let Some(view) = &mut self.delivery
-            && view.waiting()
-        {
-            view.manual_reply();
-            return view.focus();
-        }
+    /// Give a spoken question a visible reply surface without changing who
+    /// may answer. An audio error alone is not a manual reply gesture.
+    pub fn reveal_spoken_question(&mut self, events: &ActiveEventLoop) -> Result<()> {
         if let Some((text, reply)) = self
             .engine
             .playback
             .as_mut()
             .and_then(|p| p.question.take())
         {
-            self.engine.playback = None;
             self.present(
                 events,
                 Presentation {
@@ -151,10 +143,20 @@ impl App {
                     reply,
                 },
             )?;
-            if let Some(view) = &mut self.delivery {
-                view.manual_reply();
-            }
-            return Ok(());
+        }
+        Ok(())
+    }
+
+    /// Explicit editor activation reserves the pending answer for the
+    /// user. The main draft is never used as the answer to a question.
+    pub fn wake_editor(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
+        self.cancel_spoken_turn();
+        self.reveal_spoken_question(events)?;
+        if let Some(view) = &mut self.delivery
+            && view.waiting()
+        {
+            view.manual_reply();
+            return view.focus();
         }
         self.reveal(
             events,
