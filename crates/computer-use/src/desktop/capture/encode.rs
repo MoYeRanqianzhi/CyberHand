@@ -13,6 +13,10 @@ const MAX_THREADS: usize = 4;
 const BAND_PIXELS: usize = 240 * 1024;
 const MAX_REFERENCE: usize = 4 << 20;
 const CACHE_BYTES: usize = MAX_THREADS * MAX_REFERENCE;
+// Flat runs compare against the preceding BGRA pixel. A 64-byte span
+// can also match the previous row between columns of glyphs.
+const FLAT: usize = 96 * 4;
+const COLUMN: usize = 16 * 4;
 
 pub(super) struct Encoder {
     size: Point,
@@ -39,6 +43,49 @@ fn equal(a: &[u8], b: &[u8]) -> bool {
         return unsafe { blocks(a, b) };
     }
     a == b
+}
+
+// A run with a four-byte stride is uniform by induction. Broadcasting
+// its predecessor avoids loading the same pixels a second time from a
+// slightly shifted address. All four bytes, including padding, count.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn solid(color: &[u8; 4], pixels: &[u8]) -> bool {
+    // Most textured areas can be rejected without a single vector load.
+    if pixels.last_chunk() != Some(color) {
+        return false;
+    }
+    let splat = std::arch::x86_64::_mm256_set1_epi32(i32::from_le_bytes(*color));
+    let (blocks, tail) = pixels.as_chunks::<128>();
+    for block in blocks {
+        let mask: i32;
+        // SAFETY: Each unaligned load stays inside this 128-byte block.
+        // Each equal pixel produces 32 set bits. AND combines the four
+        // comparisons without allowing differences in any lane to cancel.
+        unsafe {
+            std::arch::asm!(
+                "vpcmpeqd ymm0, {color}, [{p}]",
+                "vpcmpeqd ymm1, {color}, [{p} + 32]",
+                "vpcmpeqd ymm2, {color}, [{p} + 64]",
+                "vpcmpeqd ymm3, {color}, [{p} + 96]",
+                "vpand ymm0, ymm0, ymm1",
+                "vpand ymm2, ymm2, ymm3",
+                "vpand ymm0, ymm0, ymm2",
+                "vpmovmskb {mask:e}, ymm0",
+                color = in(ymm_reg) splat,
+                p = in(reg) block.as_ptr(),
+                mask = lateout(reg) mask,
+                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        if mask != -1 {
+            return false;
+        }
+    }
+    // Whole 384-byte runs end on a block boundary. Never accept an
+    // unchecked suffix if the unit changes.
+    tail.chunks(4).all(|pixel| pixel == color)
 }
 
 // Text and margins often repeat a full scanline. A panel can break
@@ -75,10 +122,6 @@ impl Reference {
         // single repeated BGRA value, then try spans in the row above.
         // Half of a 3840 by 2160 frame fits in the cache, so stop at
         // that ratio instead of scanning every quiet strip three times.
-        const FLAT: usize = 96 * 4;
-        // A 64-byte span often fits between columns of glyphs. Even
-        // when neighboring pixels differ, a vertical edge can repeat.
-        const COLUMN: usize = 16 * 4;
         let mut best = None;
         for (unit, distance) in [(pitch, pitch), (FLAT, 4), (COLUMN, pitch)] {
             if unit > pitch {
@@ -119,6 +162,40 @@ impl Reference {
         distance: usize,
         limit: usize,
     ) -> Option<(usize, Vec<Range<u16>>)> {
+        // Dispatch once per scan. A constant span size lets the compiler
+        // compare a column in two vectors without a memcmp per 16 pixels.
+        #[cfg(target_arch = "x86_64")]
+        if (unit == COLUMN || (unit == FLAT && distance == 4))
+            && std::is_x86_feature_detected!("avx2")
+        {
+            #[target_feature(enable = "avx2")]
+            fn spans(
+                pixels: &[u8],
+                unit: usize,
+                distance: usize,
+                limit: usize,
+            ) -> Option<(usize, Vec<Range<u16>>)> {
+                if unit == COLUMN {
+                    return Reference::scan(pixels, COLUMN, distance, limit, |a, b| a == b);
+                }
+                Reference::scan(pixels, FLAT, 4, limit, |a, b| {
+                    solid(a.first_chunk().unwrap(), b)
+                })
+            }
+            // SAFETY: Both fixed-width scans require the detected AVX2 support.
+            return unsafe { spans(pixels, unit, distance, limit) };
+        }
+        Self::scan(pixels, unit, distance, limit, |a, b| a == b)
+    }
+
+    #[inline(always)]
+    fn scan(
+        pixels: &[u8],
+        unit: usize,
+        distance: usize,
+        limit: usize,
+        same: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> Option<(usize, Vec<Range<u16>>)> {
         // Keep enough complete units for the first predecessor, rounding
         // up when a scanline is not a multiple of the span width. The
         // partial tail is always literal. Run ends must fit the index.
@@ -132,7 +209,7 @@ impl Reference {
         let mut repeats: Vec<Range<u16>> = Vec::new();
         let previous = pixels[prefix - distance..].chunks_exact(unit);
         for (i, (a, b)) in previous.zip(chunks.skip(lead)).enumerate() {
-            if a != b {
+            if !same(a, b) {
                 size += unit;
                 if size > limit {
                     return None;
@@ -156,6 +233,17 @@ impl Reference {
         self.data.len() + std::mem::size_of_val(&*self.repeats)
     }
 
+    fn repeated(&self, pixels: &[u8], first: usize, end: usize) -> bool {
+        let run = &pixels[first..end];
+        let previous = &pixels[first - self.distance..end - self.distance];
+        #[cfg(target_arch = "x86_64")]
+        if self.distance == 4 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is available and flat runs contain whole units.
+            return unsafe { solid(previous.first_chunk().unwrap(), run) };
+        }
+        equal(run, previous)
+    }
+
     fn matches(&self, pixels: &[u8]) -> bool {
         // Every predecessor is earlier in this band. After checking
         // the literals, compare each run to its predecessors in the
@@ -167,12 +255,7 @@ impl Reference {
             let first = usize::from(run.start) * self.unit;
             let end = usize::from(run.end) * self.unit;
             let (literal, tail) = saved.split_at(first - start);
-            if !equal(literal, &pixels[start..first])
-                || !equal(
-                    &pixels[first..end],
-                    &pixels[first - self.distance..end - self.distance],
-                )
-            {
+            if !equal(literal, &pixels[start..first]) || !self.repeated(pixels, first, end) {
                 return false;
             }
             saved = tail;
@@ -679,6 +762,39 @@ mod tests {
         // both image dimensions fit. Use small units to cross it here.
         let over = &tall[..(usize::from(u16::MAX) + 1) * 4];
         assert!(Reference::runs(over, 4, 4, MAX_REFERENCE).is_none());
+    }
+
+    #[test]
+    fn span_scans_agree_with_byte_comparisons() {
+        // An odd pitch makes each new row start in a different vector
+        // lane. Keep an incomplete unit at the end of each scan too.
+        let pitch = 257 * 4;
+        let mut data = vec![0; 5 * pitch + 31];
+        for offset in [0, 1, 15, 31] {
+            let pixels = &mut data[offset..offset + 5 * pitch];
+            for (unit, distance) in [(FLAT, 4), (COLUMN, pitch)] {
+                // Equal columns and flat runs exercise different scans.
+                // Change every byte in the middle, including BGRA padding.
+                for (i, v) in pixels.iter_mut().enumerate() {
+                    *v = if distance == 4 {
+                        [17, 0, 255, 91][i % 4]
+                    } else {
+                        (i % pitch) as u8
+                    };
+                }
+                for byte in 2 * pitch..3 * pitch {
+                    pixels[byte] ^= 1 << (byte % 8);
+                    let expected =
+                        Reference::scan(pixels, unit, distance, pixels.len(), |a, b| a == b);
+                    assert_eq!(
+                        Reference::runs(pixels, unit, distance, pixels.len()),
+                        expected,
+                        "offset={offset} unit={unit} byte={byte}"
+                    );
+                    pixels[byte] ^= 1 << (byte % 8);
+                }
+            }
+        }
     }
 
     #[test]
