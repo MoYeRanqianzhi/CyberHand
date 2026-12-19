@@ -10,14 +10,14 @@ version = "0.1.0"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 
 [workspace.dependencies]
-cyberhand = { path = ".", version = "=0.1.0" }
+cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0" }
 cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0" }
 cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0" }
 cyberhand-config = { path = "crates/config", version = "=0.1.0" }
 cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0" }
 
 [package]
-name = "cyberhand"
+name = "cyberhand-cli"
 version.workspace = true
 edition = "2024"
 rust-version = "1.95"
@@ -27,6 +27,15 @@ license = "MIT"
 # The repository also contains maintainer notes and CI configuration.
 # Only ship the Rust sources, tests and distribution notices in this crate.
 include = ["/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt"]
+
+# Keep the program name and the Rust import path independent of the
+# package name. The short command is an alias of this single executable.
+[lib]
+name = "cyberhand"
+
+[[bin]]
+name = "cyberhand"
+path = "src/main.rs"
 
 [dependencies]
 cyberhand-agent-core.workspace = true

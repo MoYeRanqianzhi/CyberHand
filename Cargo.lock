@@ -839,7 +839,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "cyberhand"
+name = "cyberhand-agent-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cyberhand-config",
+ "cyberhand-model-api",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cyberhand-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -866,19 +879,6 @@ dependencies = [
  "webrtc",
  "windows-sys 0.61.2",
  "x11rb",
-]
-
-[[package]]
-name = "cyberhand-agent-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cyberhand-config",
- "cyberhand-model-api",
- "futures-util",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -927,7 +927,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "cosmic-text",
- "cyberhand",
+ "cyberhand-cli",
  "cyberhand-computer-use",
  "cyberhand-config",
  "dbus",

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{env, io::Write, time::Duration};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "cyberhand", version, about)]
 enum Cli {
     /// Install ch and chh beside the CLI and Harness without copying executables.
     InstallAliases,

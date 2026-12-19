@@ -133,6 +133,6 @@ jobs:
       - uses: ./.github/actions/native-tools
       - name: Check the locked workspace on the declared compiler
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cyberhand") | .rust_version')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cyberhand-cli") | .rust_version')
           rustup toolchain install "$version" --profile minimal --no-self-update
           cargo "+$version" check --workspace --all-targets --locked
