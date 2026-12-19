@@ -1182,7 +1182,7 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" taskset -c 0,2,4,6 python3 tests
 
 推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 和 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。两端还会在工作区外构建[核心库文档](crates/computer-use/README.md)中的 Rust 示例，核对依赖和动态链接。Linux 会在隔离桌面中运行该示例，检查同一任务连续两次截图只在内存中传递。CI 还会用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中验证单次操作、常驻服务、用户接管、GTK 无障碍、双屏坐标、视频解码和关闭共享内存后的采集。模型回环在本地运行，无需密钥。真实 Windows 桌面和 UI Automation 需按上面的测试说明单独验证。
 
-在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择要验证的分支并点击 `Run workflow`，或运行 `gh workflow run release.yml --ref 分支名` 预演。预演会运行 CI、检查七个 crate 的依赖和源码包，在 Windows 和 Linux 上测试 Cargo、npm 和直接安装的三种组件组合，验证长短命令、离线 Skill、空 `PATH` 启动和动态依赖。可在 Artifacts 下载 `release-assets` 和 `release-npm`。手动运行不会创建标签、发布软件或申请发布凭据。
+在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择要验证的分支并点击 `Run workflow`，或运行 `gh workflow run release.yml --ref 分支名` 预演。手动预演只检查发布和安装流程。它会校验七个 crate 的依赖和源码包，在 Windows 和 Linux 上测试 Cargo、npm 和直接安装的三种组件组合，验证长短命令、离线 Skill、空 `PATH` 启动和动态依赖。可在 Artifacts 下载 `release-assets` 和 `release-npm`。手动运行不会创建标签、发布软件或申请发布凭据。推送版本标签时，发布还需通过该提交的完整 CI。
 
 两个注册表都需要**逐包**配置可信发布，包括各自的 `cyberhand` 合装包。发布者使用 GitHub Actions 仓库 `MoYeRanqianzhi/CyberHand`、工作流文件名 `release.yml` 和环境 `release`。该环境只允许 `v*` 标签。CI 通过 OIDC 换取临时权限，无需保存注册表令牌。
 

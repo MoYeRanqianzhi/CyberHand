@@ -101,8 +101,8 @@ def check_executable(binary):
 
     with tempfile.TemporaryDirectory() as tmp:
         # Run the executable away from the build tree and other downloads.
-        # Argument parsing and local IPC discovery must work without a
-        # companion executable or installed service.
+        # Version output verifies that the installed program can load on
+        # its own without a companion executable or installed service.
         cli = Path(tmp) / binary.name
         shutil.copy2(binary, cli)
         env = dict(os.environ, PATH="", CYBERHAND_HOME=str(Path(tmp) / "profile"))
@@ -111,14 +111,18 @@ def check_executable(binary):
             return subprocess.check_output([cli, *args], encoding="utf-8", stderr=subprocess.STDOUT,
                                            env=env, cwd=tmp, timeout=15).strip()
         version = run("--version")
+        print(binary.name, version, "system imports:", ", ".join(sorted(imports)))
+        # A manual release rehearsal checks installation only. Keep command
+        # parsing and IPC checks in CI and on the tag used for publication.
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            return version
         if binary.stem == "cyberhand-harness":
-            # These two arguments exit before initializing the tray or GPU.
+            # Help exits before initializing the tray or GPU.
             if "--background" not in run("--help"):
                 raise SystemExit(f"Unexpected Harness help from {binary}")
         else:
             run("use", "--help")
             run("use", "daemon", "status")
-        print(binary.name, version, "system imports:", ", ".join(sorted(imports)))
         return version
 
 

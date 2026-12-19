@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags: ['v*']
-  # A manual run exercises the same builds and checks without publishing.
+  # Manual runs rehearse packaging and installation without publishing.
   workflow_dispatch:
 
 permissions:
@@ -55,6 +55,9 @@ jobs:
           fi
 
   checks:
+    # Keep the full application suite on the exact commit being published.
+    # Manual rehearsals only need the distribution and installation jobs.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/ci.yml
 
@@ -192,7 +195,7 @@ jobs:
       - name: Verify the optimized JPEG build
         shell: bash
         run: python .github/scripts/package.py --check-jpeg "target/$HOST_TRIPLE/release"
-      - name: Stage and test both standalone executables
+      - name: Verify and stage both standalone executables
         env:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
