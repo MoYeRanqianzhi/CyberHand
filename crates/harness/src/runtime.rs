@@ -229,7 +229,7 @@ impl Engine {
         service: Transcription,
         take: Recording,
         stop: Stop,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         self.sequence += 1;
         let id = self.sequence;
         let proxy = self.proxy()?;
@@ -257,7 +257,7 @@ impl Engine {
             id,
             cancel: Some(cancel),
         });
-        Ok(())
+        Ok(id)
     }
 }
 

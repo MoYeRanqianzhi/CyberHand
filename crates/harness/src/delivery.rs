@@ -35,6 +35,7 @@ type Label = (Buffer, f32, f32);
 /// of the title, reply, options and footer.
 struct Document {
     fixed: Vec<Label>,
+    footer: Option<[Label; 2]>,
     body: Vec<Label>,
     // Each file owns one ellipsized label and one copy action. Never
     // attach an executable verb to a path supplied by a model.
@@ -132,24 +133,10 @@ impl Document {
                     first + ROW_STEP * i as f32 - 12.,
                 ));
             }
-            let (button, hint) = if line.chinese {
-                ("提交", "Esc  取消")
-            } else {
-                ("Submit", "Esc  Cancel")
-            };
-            fixed.push((
-                label(line, scale, button, 14., 70., false),
-                if line.chinese { 361. } else { 351. },
-                submit - 12.,
-            ));
-            fixed.push((
-                label(line, scale, hint, 12., 180., false),
-                32.,
-                submit - 12.,
-            ));
         }
         Self {
             fixed,
+            footer: wait.then(|| Hint::Ready.footer(line, scale, submit, false)),
             body,
             files: card.files.clone(),
             file_top,
@@ -176,7 +163,10 @@ impl Document {
                 height,
                 scale,
                 frame.info,
-                self.fixed.iter().map(|(b, x, y)| (b, *x, *y)),
+                self.fixed
+                    .iter()
+                    .chain(self.footer.iter().flatten())
+                    .map(|(b, x, y)| (b, *x, *y)),
             )
             .mask;
         if self.height > 0. {
@@ -240,6 +230,74 @@ enum Decision {
     Close,
     Submit,
     Microphone,
+    CancelVoice,
+}
+
+// Only the question owns these notices. Opening the main editor for an
+// audio error would move focus and give the user a different draft.
+enum Hint {
+    Ready,
+    Listening,
+    Full,
+    NoSamples,
+    Microphone,
+    Transcribing,
+    TranscriptionFailed,
+    CannotInsert,
+    WakePaused,
+}
+
+impl Hint {
+    fn footer(self, line: &mut Line, scale: f32, submit: f32, insert: bool) -> [Label; 2] {
+        let (zh, en) = match self {
+            Self::Ready => ("Esc  取消", "Esc  Cancel"),
+            Self::Listening => ("正在录音，Esc 取消录音", "Recording… Esc to cancel"),
+            Self::Full => (
+                "已达录音上限，Esc 取消录音",
+                "Recording full. Esc to cancel",
+            ),
+            Self::NoSamples => ("未收到声音，请重新录音", "No audio. Record again"),
+            Self::Microphone => (
+                "麦克风不可用，请检查设备和权限",
+                "Check microphone and permissions",
+            ),
+            Self::Transcribing => ("正在转写，Esc 取消转写", "Transcribing… Esc to cancel"),
+            Self::TranscriptionFailed => (
+                "转写失败，请重试或输入文字",
+                "Dictation failed. Retry or type",
+            ),
+            Self::CannotInsert => (
+                "无法插入转写，请检查光标和长度",
+                "Check selection and text length",
+            ),
+            Self::WakePaused => (
+                "语音唤醒已暂停，可手动回答",
+                "Voice wake paused. Reply here",
+            ),
+        };
+        let text = if line.chinese { zh } else { en };
+        // Finishing dictation only inserts text at the caret. Reserve the
+        // submit label for a gesture that actually sends an answer.
+        let button = match (line.chinese, insert) {
+            (true, true) => "转写",
+            (true, false) => "提交",
+            (false, true) => "Insert",
+            (false, false) => "Submit",
+        };
+        let x = match (line.chinese, insert) {
+            (true, _) => 361.,
+            (_, true) => 356.,
+            (_, false) => 351.,
+        };
+        [
+            (
+                label(line, scale, text, 12., 224., false),
+                32.,
+                submit - 12.,
+            ),
+            (label(line, scale, button, 14., 70., false), x, submit - 12.),
+        ]
+    }
 }
 
 pub struct Window {
@@ -258,7 +316,7 @@ pub struct Window {
     reply: Option<ReplyChannel>,
     voice: Voice,
     recorder: audio::Recorder,
-    recording: bool,
+    recording: audio::State,
     manual_reply: bool,
     pub transcription: Option<u64>,
     blink: Instant,
@@ -270,10 +328,14 @@ impl Window {
         self.reply.is_some()
     }
 
+    fn has_take(&self) -> bool {
+        self.recording != audio::State::Off
+    }
+
     pub fn accepts_voice(&self) -> bool {
         self.waiting()
             && !self.manual_reply
-            && !self.recording
+            && !self.has_take()
             && self.transcription.is_none()
             && self.editor.input.empty()
     }
@@ -303,13 +365,13 @@ impl Window {
 
     pub fn can_paste(&self) -> bool {
         self.modifiers.control_key()
-            && !self.recording
+            && !self.has_take()
             && self.editor.input.pending.is_empty()
             && self.page.rows > 0
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.page.rows > 0 && !self.recording && self.editor.input.insert_plain(text) {
+        if self.page.rows > 0 && !self.has_take() && self.editor.input.insert_plain(text) {
             self.selected = self.page.rows - 1;
             self.layout();
         }
@@ -389,7 +451,7 @@ impl Window {
             reply: None,
             voice,
             recorder: audio::Recorder::default(),
-            recording: false,
+            recording: audio::State::Off,
             manual_reply: false,
             transcription: None,
             blink: Instant::now(),
@@ -425,13 +487,13 @@ impl Window {
         );
         self.frame.hover = (self.selected + 1) as f32;
         self.frame.action = if self.transcription.is_none()
-            && (self.recording || !self.other() || self.editor.answer().is_some())
+            && (self.has_take() || !self.other() || self.editor.answer().is_some())
         {
             Action::Send
         } else {
             Action::Disabled
         };
-        self.frame.gesture[2] = if self.recording {
+        self.frame.gesture[2] = if self.has_take() || self.transcription.is_some() {
             2.
         } else {
             f32::from(self.voice != Voice::Unavailable)
@@ -439,6 +501,27 @@ impl Window {
         self.blink = Instant::now();
         self.frame.blink = f32::from(self.other());
         self.window.request_redraw();
+    }
+
+    fn hint(&mut self, hint: Hint) {
+        let insert = self.has_take() && self.voice == Voice::Dictation;
+        self.page.footer =
+            Some(hint.footer(&mut self.line, self.frame.scale, self.page.submit, insert));
+        self.repaint_body();
+    }
+
+    pub fn wake_paused(&mut self) {
+        self.hint(Hint::WakePaused);
+    }
+
+    pub fn dictating(&mut self, id: u64) {
+        self.transcription = Some(id);
+        self.hint(Hint::Transcribing);
+    }
+
+    fn end_recording(&mut self) {
+        self.recording = audio::State::Off;
+        self.recorder.discard();
     }
 
     // A hidden editor has no frame clock. Only a focused free-text answer
@@ -451,17 +534,18 @@ impl Window {
             self.copy_label(i, None);
         }
         let reset = self.copied.map(|(_, deadline)| deadline);
-        if self.recording {
+        if self.recording == audio::State::Listening {
             let status = self.recorder.snapshot();
             if status.failed {
-                self.recording = false;
-                self.recorder.discard();
-                self.layout();
+                self.end_recording();
+                self.hint(Hint::Microphone);
+            } else if status.full {
+                self.recording = audio::State::Paused;
+                self.recorder.set(self.recording).ok();
+                self.hint(Hint::Full);
+            } else {
+                return Some(now + Duration::from_millis(100));
             }
-            if status.full {
-                self.recorder.set(audio::State::Paused).ok();
-            }
-            return Some(now + Duration::from_millis(100));
         }
         if self.page.rows == 0 || !self.other() || !self.window.has_focus() {
             return reset;
@@ -577,7 +661,7 @@ impl Window {
                         self.manual_reply();
                     }
                     if let Hit::Row(i) = self.hovered
-                        && !self.recording
+                        && !self.has_take()
                     {
                         self.selected = i;
                         if self.other() {
@@ -600,13 +684,16 @@ impl Window {
                             self.copy_label(i, Some(ok));
                             self.copied = Some((i, Instant::now() + Duration::from_secs(2)));
                         }
+                        Hit::Mic if self.transcription.is_some() => {
+                            return Ok(Decision::CancelVoice);
+                        }
                         Hit::Mic => return Ok(Decision::Microphone),
                         Hit::Close => return Ok(Decision::Close),
                         _ => {}
                     }
                 }
             }
-            WindowEvent::Ime(event) if self.page.rows > 0 && !self.recording => {
+            WindowEvent::Ime(event) if self.page.rows > 0 && !self.has_take() => {
                 if self.editor.input.ime(event) {
                     self.manual_reply();
                     self.selected = self.page.rows - 1;
@@ -619,7 +706,13 @@ impl Window {
                 ..
             } if key.state.is_pressed() && self.editor.input.pending.is_empty() => {
                 match key.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) if !key.repeat => return Ok(Decision::Close),
+                    Key::Named(NamedKey::Escape) if !key.repeat => {
+                        return Ok(if self.has_take() || self.transcription.is_some() {
+                            Decision::CancelVoice
+                        } else {
+                            Decision::Close
+                        });
+                    }
                     Key::Named(NamedKey::PageDown) => self.scroll(self.page.height),
                     Key::Named(NamedKey::PageUp) => self.scroll(-self.page.height),
                     _ if self.page.rows == 0 => {}
@@ -629,7 +722,7 @@ impl Window {
                         return Ok(Decision::Submit);
                     }
                     Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
-                    _ if self.recording => {}
+                    _ if self.has_take() => {}
                     Key::Named(n @ (NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Tab)) => {
                         self.manual_reply();
                         let back = n == NamedKey::ArrowUp
@@ -667,11 +760,15 @@ impl Window {
             return false;
         }
         self.transcription = None;
-        if let Ok(text) = result {
-            self.selected = self.page.rows - 1;
-            self.editor.input.insert_plain(&text);
-        }
-        self.layout();
+        let hint = match result {
+            Ok(text) if self.editor.input.insert_plain(&text) => {
+                self.selected = self.page.rows - 1;
+                Hint::Ready
+            }
+            Ok(_) => Hint::CannotInsert,
+            Err(_) => Hint::TranscriptionFailed,
+        };
+        self.hint(hint);
         true
     }
 }
@@ -753,6 +850,14 @@ impl App {
         let view = self.delivery.as_mut().unwrap();
         match view.event(event)? {
             Decision::Stay => return Ok(()),
+            Decision::CancelVoice => {
+                if view.transcription.take().is_some() {
+                    self.engine.dictation = None;
+                }
+                view.end_recording();
+                view.hint(Hint::Ready);
+                return Ok(());
+            }
             Decision::Close => {
                 if view.waiting() {
                     self.engine.playback = None;
@@ -761,29 +866,37 @@ impl App {
                     self.engine.dictation = None;
                 }
             }
-            Decision::Microphone if !view.recording => {
+            Decision::Microphone if !view.has_take() => {
                 if self.engine.dictation.is_none() {
                     self.engine.playback = None;
                     view.recorder
                         .select(self.controls.app.microphone.as_deref());
-                    view.recording = view.recorder.set(audio::State::Listening).is_ok();
-                    view.layout();
+                    if view.recorder.set(audio::State::Listening).is_ok() {
+                        view.recording = audio::State::Listening;
+                        view.hint(Hint::Listening);
+                    } else {
+                        view.hint(Hint::Microphone);
+                    }
                 }
                 return Ok(());
             }
-            Decision::Microphone | Decision::Submit if view.recording => {
+            Decision::Microphone | Decision::Submit if view.has_take() => {
                 let Ok(take) = view.recorder.export() else {
+                    view.end_recording();
+                    view.hint(Hint::NoSamples);
                     return Ok(());
                 };
-                view.recording = false;
-                view.recorder.discard();
+                view.end_recording();
                 if view.voice == Voice::Dictation {
-                    if let Some(service) = self.controls.app.transcription.clone() {
-                        self.engine
-                            .transcribe(service, take, self.controls.stop.clone())?;
-                        view.transcription = self.engine.dictation.as_ref().map(|j| j.id);
+                    if let Some(service) = self.controls.app.transcription.clone()
+                        && let Ok(id) =
+                            self.engine
+                                .transcribe(service, take, self.controls.stop.clone())
+                    {
+                        view.dictating(id);
+                    } else {
+                        view.hint(Hint::TranscriptionFailed);
                     }
-                    view.layout();
                     return Ok(());
                 }
                 view.restore_focus();

@@ -415,7 +415,11 @@ impl App {
         self.voice_failed = true;
         self.sync_tray();
         if self.delivery.as_ref().is_some_and(|v| v.waiting()) || self.engine.playback.is_some() {
-            return self.wake_editor(events, false);
+            self.wake_editor(events, false)?;
+            if let Some(view) = &mut self.delivery {
+                view.wake_paused();
+            }
+            return Ok(());
         }
         self.panel(
             events,
@@ -478,14 +482,15 @@ impl App {
                 .transcription
                 .clone()
                 .context("missing transcription service")?;
-            self.engine
+            let id = self
+                .engine
                 .transcribe(service, recording(wav), self.controls.stop.clone())?;
             if target == Target::Instruction {
                 if let Some(view) = &mut self.preview {
                     view.notice("正在转写…", "Transcribing…");
                 }
             } else if let Some(view) = &mut self.delivery {
-                view.transcription = self.engine.dictation.as_ref().map(|job| job.id);
+                view.dictating(id);
             }
             return Ok(());
         }
