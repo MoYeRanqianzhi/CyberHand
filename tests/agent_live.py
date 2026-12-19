@@ -7,6 +7,7 @@ The separate voice test generates its own audio without a microphone.
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,10 +62,17 @@ def voice(binary, api, home, workspace):
         assert proc.returncode == 0, result
         journal = home / "agent" / "sessions" / (result["session"] + ".jsonl")
         raw = journal.read_text(encoding="utf-8")
-        assert encoded not in raw and sound.name not in raw
+        assert sound.name not in raw
         events = [json.loads(line) for line in raw.splitlines()[1:]]
         current = events[max(i for i, event in enumerate(events) if event["role"] == "user"):]
         assert current[0]["details"]["voice"] == (mode != "attachment")
+        if mode == "attachment":
+            assert encoded not in raw
+        else:
+            assert current[0]["base64"] == encoded and raw.count(encoded) == 1
+            assert current[0]["details"]["speech"] == dict(
+                mime="audio/wav", bytes=sound.stat().st_size,
+                sha256=hashlib.sha256(sound.read_bytes()).hexdigest())
         tools = [t["tool"] for e in current if e["role"] == "tools" for t in json.loads(e["text"]) if t["ok"]]
         print("Tools:", tools, flush=True)
         return result, tools

@@ -1,12 +1,12 @@
 //! Built-in file tools operate inside the chosen workspace. They never use
 //! the execution model's notebook or launch a shell to interpret a path.
-use super::{Output, Part};
-use crate::config::Modality;
+use super::{Output, Part, voice::Recording};
+use crate::{config::Modality, session};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -251,17 +251,22 @@ fn read_text(file: fs::File) -> Result<String> {
     Ok(content)
 }
 
-/// Read pages directly from disk so the append-only session log can be
-/// revisited past 4 MiB. A UTF-8 code point at the boundary stays intact.
-fn page(mut file: fs::File, args: &Value) -> Result<Output> {
-    let offset = args
+const PAGE: usize = 24 * 1024;
+
+fn offset(args: &Value) -> Result<u64> {
+    Ok(args
         .get("offset")
         .map(|v| v.as_u64().context("expected byte offset"))
         .transpose()?
-        .unwrap_or(0);
+        .unwrap_or(0))
+}
+
+/// Read text directly from disk, keeping a UTF-8 code point at a page
+/// boundary intact even when the file is too large for an edit.
+fn page(mut file: fs::File, args: &Value) -> Result<Output> {
+    let offset = offset(args)?;
     ensure!(offset <= file.metadata()?.len(), "offset past end of file");
     file.seek(SeekFrom::Start(offset))?;
-    const PAGE: usize = 24 * 1024;
     let mut bytes = Vec::new();
     file.take((PAGE + 1) as u64).read_to_end(&mut bytes)?;
     let more = bytes.len() > PAGE;
@@ -277,6 +282,53 @@ fn page(mut file: fs::File, args: &Value) -> Result<Output> {
     ))
 }
 
+/// A journal offset is a physical byte position, even after a large
+/// recording is hidden from the text view. Find its enclosing line first
+/// so an offset in the middle of a recording cannot expose encoded bytes.
+fn journal_page(mut file: fs::File, offset: u64) -> Result<Output> {
+    let len = file.metadata()?.len();
+    ensure!(offset <= len, "offset past end of file");
+    let mut start = offset;
+    let mut block = [0; 4096];
+    while start > 0 {
+        let n = start.min(block.len() as u64) as usize;
+        start -= n as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut block[..n])?;
+        if let Some(i) = block[..n].iter().rposition(|&b| b == b'\n') {
+            start += i as u64 + 1;
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file);
+    let mut text = String::new();
+    let mut line = Vec::new();
+    while start < len {
+        let n = session::read_metadata(&mut reader, &mut line)?;
+        ensure!(n > 0, "journal changed during read");
+        let skip = offset.saturating_sub(start) as usize;
+        let fragment = std::str::from_utf8(&line)?
+            .get(skip..)
+            .context("invalid journal offset, use next_offset")?;
+        if text.len() + fragment.len() > PAGE {
+            // Keep complete events together whenever possible. Split a
+            // single oversized text event only at a character boundary.
+            if text.is_empty() {
+                let take = fragment.floor_char_boundary(PAGE);
+                text.push_str(&fragment[..take]);
+                start = offset + take as u64;
+            }
+            break;
+        }
+        text.push_str(fragment);
+        start += n as u64;
+    }
+    Ok(Output::data(
+        json!({"text":text, "next_offset":(start<len).then_some(start)}),
+    ))
+}
+
 /// Opening files in parallel captures the correct version relative to an
 /// ordered write. Allocate their buffers in call order under one byte limit.
 pub(super) enum Media {
@@ -286,13 +338,15 @@ pub(super) enum Media {
         bytes: u64,
     },
     Screenshot(Vec<u8>),
+    Speech(Recording),
 }
 
 impl Media {
-    pub(super) fn format(&self) -> (Modality, &'static str) {
+    pub(super) fn format(&self) -> (Modality, &str) {
         let mime = match self {
             Self::File { mime, .. } => *mime,
             Self::Screenshot(_) => "image/jpeg",
+            Self::Speech(clip) => return (Modality::Audio, &clip.mime),
         };
         let kind = match mime.split_once('/').unwrap().0 {
             "image" => Modality::Image,
@@ -303,17 +357,19 @@ impl Media {
         (kind, mime)
     }
 
-    pub(super) async fn load(self, remaining: &mut usize) -> Result<Part> {
-        let (kind, mime) = self.format();
+    pub(super) async fn load(self, remaining: usize) -> Result<Part> {
         let bytes = match &self {
             Self::File { bytes, .. } => *bytes,
             Self::Screenshot(data) => data.len() as u64,
+            Self::Speech(clip) => clip.bytes as u64,
         };
         ensure!(bytes > 0, "empty media file");
         ensure!(
-            bytes <= *remaining as u64,
+            bytes <= remaining as u64,
             "media in this response exceeds 32 MiB"
         );
+        let (kind, mime) = self.format();
+        let mime = mime.into();
         let data = match self {
             Self::File { mut file, .. } => {
                 tokio::task::spawn_blocking(move || {
@@ -325,9 +381,10 @@ impl Media {
                 .await??
             }
             Self::Screenshot(data) => data,
+            Self::Speech(clip) => {
+                return tokio::task::spawn_blocking(move || clip.decode()).await?;
+            }
         };
-        *remaining -= data.len();
-        let mime = mime.into();
         Ok(match kind {
             Modality::Image => Part::Image { mime, data },
             Modality::Audio => Part::Audio { mime, data },
@@ -347,8 +404,19 @@ pub(super) fn read(
 ) -> Result<Output> {
     let input = string(args, "path")?;
     if Path::new(input) == log {
-        ensure!(log.symlink_metadata()?.is_file(), "invalid session log");
-        return page(regular(log)?, args);
+        let id = offset(args)?;
+        if args["modality"] == "audio" {
+            let clip = Recording::open(log, id, None)?;
+            return Ok(Output {
+                data: json!({"id":id, "mime":clip.mime, "bytes":clip.bytes}),
+                media: Some(Media::Speech(clip)),
+            });
+        }
+        ensure!(
+            args.get("modality").is_none(),
+            "use audio to read a spoken event"
+        );
+        return journal_page(regular(log)?, id);
     }
     let path = resolve(&workspace(root)?, skills, input, false)?;
     if path.is_dir() {

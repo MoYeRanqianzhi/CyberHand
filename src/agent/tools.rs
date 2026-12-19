@@ -63,8 +63,8 @@ impl Host {
             ),
             tool(
                 "read",
-                "Read text, images, audio or video, or list a directory. Supports workspace files, the current session log and listed skills. Media is returned in call order when supported by the model and protocol.",
-                json!({"path":s,"offset":{"type":"integer","minimum":0,"description":"UTF-8 byte offset for text. Continue with next_offset."},"modality":{"type":"string","enum":["audio","video"],"description":"For WebM only. Defaults to video."}}),
+                "Read text, images, audio or video, or list a directory. Supports workspace files, the current session log and listed skills. The log shows speech metadata. To hear one recording, read that log with modality audio and offset set to the event's id.",
+                json!({"path":s,"offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
                 &["path"],
             ),
             tool(
@@ -286,8 +286,8 @@ impl Host {
                 Part::Text { text } | Part::Document { text } => text.len(),
             })
             .sum();
-        let mut remaining = (32usize << 20).saturating_sub(used);
-        match media.load(&mut remaining).await {
+        let remaining = (32usize << 20).saturating_sub(used);
+        match media.load(remaining).await {
             Ok(part) => self.next_media.push(std::sync::Arc::new(part)),
             Err(error) => out.data["error"] = json!(error.to_string()),
         }

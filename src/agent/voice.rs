@@ -1,22 +1,17 @@
-//! Only submitted speech belongs to the conversation. Store the original
-//! encoding separately from JSONL, outside the model's file workspace.
-//! A journal entry never supplies a path or a different session's ID.
+//! Only submitted speech belongs to the conversation. Its original bytes
+//! travel with the JSONL event, outside the model's file workspace. Both
+//! automatic replay and explicit reads verify the same recording.
 use super::{Modality, Part, Record, files};
 use crate::{
     config::Model,
-    session::{self, Entry, Session},
+    session::{self, Entry, Payload, Session},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{Read, Write},
-    path::PathBuf,
-    sync::Arc,
-};
-use uuid::Uuid;
+use std::{fs::File, io::Read, path::Path, sync::Arc};
 
+pub(super) const LABEL: &str = "[Spoken user instruction]";
 pub(super) const REQUEST: &str = "The first audio in the next message is the user's spoken request. Any other parts are attachments.";
 pub(super) const GUIDANCE: &str = "The next audio is new spoken guidance from the user.";
 
@@ -32,22 +27,13 @@ impl std::fmt::Display for SpeechHistoryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Incompatible => "this conversation contains native speech. Select a compatible audio model or start a new conversation",
-            Self::Unavailable => "cannot restore session audio. Restore the recording or start a new conversation",
+            Self::Unavailable => "cannot restore session audio. Restore the session from a backup or start a new conversation",
         })
     }
 }
 
-// The same recording can occur twice. Give each event its own lifetime
-// and avoid colliding with an interrupted write at the same log offset.
-fn path(log: &Session, offset: u64, clip: &str) -> Result<PathBuf> {
-    ensure!(session::valid(clip), "invalid session recording ID");
-    Ok(log
-        .log_path()
-        .with_extension(format!("{offset}.{clip}.voice")))
-}
-
-/// Publish the reference only after the entire clip was written under the
-/// journal's exclusive writer lock. Never put audio in a tool receipt.
+/// Metadata and audio share one commit boundary. A tool receipt references
+/// the answer without adding another copy of the recording.
 pub(super) fn record(
     log: &mut Session,
     role: &str,
@@ -58,83 +44,110 @@ pub(super) fn record(
     let Part::Audio { mime, data } = part else {
         anyhow::bail!("expected a spoken message")
     };
-    let clip = Uuid::new_v4().to_string();
-    let file = path(log, log.next_id(), &clip)?;
-    let mut output = session::private_file(&file, true).context("cannot save session recording")?;
-    let result = (|| {
-        output.write_all(data)?;
-        details["speech"] = json!({
-            "id":clip, "mime":mime, "bytes":data.len(),
-            "sha256":format!("{:x}", Sha256::digest(data))
-        });
-        log.record_event(role, text, details)
-    })();
-    drop(output);
-    if result.is_err() {
-        let _ = fs::remove_file(file);
-    }
-    result
+    details["speech"] = json!({
+        "mime":mime, "bytes":data.len(), "sha256":format!("{:x}", Sha256::digest(data))
+    });
+    log.record_with_payload(role, text, details, data)
 }
 
-/// Old journals have no speech reference. An unavailable or damaged new
-/// recording must not silently change the meaning of a resumed request.
+/// A bad recording must never silently change a spoken constraint. Match
+/// the metadata against the exact projection used to validate the prefix.
 pub(super) fn load(log: &Session, event: &Entry, model: &Model) -> Result<Arc<Part>> {
-    let speech = &event.details["speech"];
-    let clip = speech["id"].as_str().context("missing recording ID")?;
-    let mime = speech["mime"]
-        .as_str()
-        .context("missing recording format")?;
-    let bytes = speech["bytes"]
-        .as_u64()
-        .context("missing recording length")?;
-    ensure!(
-        (1..=32 << 20).contains(&bytes),
-        "invalid session recording length"
-    );
-    Part::check_input(model, 0, Modality::Audio, mime).context(SpeechHistoryError::Incompatible)?;
-    let hash = speech["sha256"]
-        .as_str()
-        .context("missing recording checksum")?;
-    read(log, event.id, clip, mime, bytes, hash).context(SpeechHistoryError::Unavailable)
+    let recording = Recording::open(log.log_path(), event.id, Some(event))
+        .context(SpeechHistoryError::Unavailable)?;
+    Part::check_input(model, 0, Modality::Audio, &recording.mime)
+        .context(SpeechHistoryError::Incompatible)?;
+    recording
+        .decode()
+        .map(Arc::new)
+        .context(SpeechHistoryError::Unavailable)
 }
 
-fn read(
-    log: &Session,
-    event: u64,
-    clip: &str,
-    mime: &str,
-    bytes: u64,
-    hash: &str,
-) -> Result<Arc<Part>> {
-    let file = files::regular(&path(log, event, clip)?)?;
-    ensure!(
-        file.metadata()?.len() == bytes,
-        "session recording length changed"
-    );
-    let mut data = Vec::with_capacity(bytes as usize);
-    file.take(bytes + 1).read_to_end(&mut data)?;
-    ensure!(
-        data.len() as u64 == bytes && hash == format!("{:x}", Sha256::digest(&data)),
-        "session recording changed"
-    );
-    Ok(Arc::new(Part::Audio {
-        mime: mime.into(),
-        data,
-    }))
+enum Source {
+    Inline(Payload),
+    Legacy(File),
 }
 
-/// Hold cleanup until the checkpoint has committed. A failed or cancelled
-/// summary must leave all files needed by the previous projection intact.
-pub(super) fn archived(log: &Session, first: u64) -> Result<Vec<PathBuf>> {
-    log.history
-        .iter()
-        .take_while(|e| e.id < first)
-        .filter_map(|e| {
-            e.details["speech"]["id"]
-                .as_str()
-                .map(|id| path(log, e.id, id))
+/// Defer the allocation until the model's modality and the combined
+/// byte budget for this group of reads have been checked.
+pub(super) struct Recording {
+    pub mime: String,
+    pub bytes: usize,
+    hash: String,
+    source: Source,
+}
+
+impl Recording {
+    pub fn open(log: &Path, id: u64, expected: Option<&Entry>) -> Result<Self> {
+        let (event, payload) = Payload::at(files::regular(log)?, id)?;
+        let speech = &event.details["speech"];
+        ensure!(
+            matches!(event.role.as_str(), "user" | "guidance" | "voice_answer")
+                && speech.is_object(),
+            "expected a speech event ID"
+        );
+        if let Some(expected) = expected {
+            ensure!(
+                event.role == expected.role && speech == &expected.details["speech"],
+                "session recording metadata changed"
+            );
+        }
+        let mime = speech["mime"]
+            .as_str()
+            .context("missing recording format")?
+            .to_owned();
+        let bytes = speech["bytes"]
+            .as_u64()
+            .filter(|n| (1..=32 << 20).contains(n))
+            .context("invalid session recording length")? as usize;
+        let hash = speech["sha256"]
+            .as_str()
+            .context("missing recording checksum")?
+            .to_owned();
+        let source = match (payload, speech.get("id")) {
+            (Some(data), None) => Source::Inline(data),
+            (None, Some(clip)) => {
+                // Old sessions bind each file to this journal and event.
+                // Never follow a path or another session ID from JSON.
+                let clip = clip
+                    .as_str()
+                    .filter(|id| session::valid(id))
+                    .context("invalid session recording ID")?;
+                let file = files::regular(&log.with_extension(format!("{id}.{clip}.voice")))?;
+                ensure!(
+                    file.metadata()?.len() == bytes as u64,
+                    "session recording length changed"
+                );
+                Source::Legacy(file)
+            }
+            _ => anyhow::bail!("missing or ambiguous session recording"),
+        };
+        Ok(Self {
+            mime,
+            bytes,
+            hash,
+            source,
         })
-        .collect()
+    }
+
+    pub fn decode(self) -> Result<Part> {
+        let data = match self.source {
+            Source::Inline(payload) => payload.decode(self.bytes)?,
+            Source::Legacy(file) => {
+                let mut data = Vec::with_capacity(self.bytes);
+                file.take(self.bytes as u64 + 1).read_to_end(&mut data)?;
+                data
+            }
+        };
+        ensure!(
+            data.len() == self.bytes && self.hash == format!("{:x}", Sha256::digest(&data)),
+            "session recording changed"
+        );
+        Ok(Part::Audio {
+            mime: self.mime,
+            data,
+        })
+    }
 }
 
 pub(super) fn answer(input: &mut Vec<Arc<Part>>, label: &str, audio: Arc<Part>) {

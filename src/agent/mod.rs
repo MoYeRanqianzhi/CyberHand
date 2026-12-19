@@ -133,7 +133,7 @@ impl Message {
             .enumerate()
             .map(|(i, part)| match part {
                 Part::Text { text } => text.clone(),
-                Part::Audio { .. } if self.voice && i == 0 => "[Spoken user instruction]".into(),
+                Part::Audio { .. } if self.voice && i == 0 => voice::LABEL.into(),
                 _ => format!("[{:?} attachment]", part.modality()),
             })
             .collect::<Vec<_>>()
@@ -300,7 +300,11 @@ impl Host {
         };
         let mut events = self.log.history.iter().peekable();
         while let Some(event) = events.next() {
-            let spoken = event.details.get("speech").is_some();
+            // A damaged metadata key must not turn submitted speech into
+            // plain placeholder text. Older text-only journals explicitly
+            // described audio as unavailable and never used this label.
+            let spoken = event.details.get("speech").is_some()
+                || (event.details["voice"] == true && event.text.starts_with(voice::LABEL));
             if event.role == "user" && first_user {
                 first_user = false;
                 // Text goals stay pinned. Speech is a budgeted record so
@@ -822,7 +826,6 @@ impl Runtime for Host {
                 .unwrap_or(self.request_id)
                 .min(self.request_id)
         };
-        let archived = voice::archived(&self.log, first)?;
         let spoken_goal = self
             .log
             .compaction
@@ -845,12 +848,6 @@ impl Runtime for Host {
         )?;
         if let Some(prefix) = &mut self.prefix {
             prefix.compact(first);
-        }
-        for path in archived {
-            if std::fs::remove_file(path).is_err() {
-                self.notices
-                    .push("Could not remove an archived session recording.".into());
-            }
         }
         Ok(())
     }

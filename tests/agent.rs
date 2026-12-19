@@ -276,15 +276,30 @@ impl Peer {
                 .join(format!("{}.jsonl", result["session"].as_str().unwrap())),
         )?)
     }
-    fn recordings(&self) -> Result<Vec<PathBuf>> {
-        let mut files = vec![];
+    // The journal must be sufficient on its own. Only submitted speech
+    // belongs in it, including recordings behind a checkpoint.
+    fn recordings(&self) -> Result<Vec<String>> {
+        let mut clips = vec![];
         for entry in fs::read_dir(self.root.path().join("agent/sessions"))? {
             let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "voice") {
-                files.push(path);
+            assert!(!path.extension().is_some_and(|ext| ext == "voice"));
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                for line in fs::read_to_string(path)?.lines() {
+                    let event: Value = serde_json::from_str(line)?;
+                    if event["details"]["speech"].is_object() {
+                        clips.push(
+                            event["base64"]
+                                .as_str()
+                                .context("missing audio")?
+                                .to_owned(),
+                        );
+                    } else {
+                        assert!(event.get("base64").is_none());
+                    }
+                }
             }
         }
-        Ok(files)
+        Ok(clips)
     }
 }
 
@@ -408,7 +423,8 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
     assert_eq!(result["session"], session);
     let history = peer.history(&result)?;
     assert!(history.contains("last minute change"));
-    for private in ["AQID", "BAUG", "BwgJ", "obsolete"] {
+    assert_eq!(peer.recordings()?, ["AQID", "BwgJ"]);
+    for private in ["BAUG", "obsolete"] {
         assert!(!history.contains(private));
     }
     assert!(control.steer(message("too late")).is_err());
@@ -627,7 +643,8 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
         .await??;
         assert_eq!(result["reason"], "user_stop");
         let history = peer.history(&result)?;
-        for encoded in ["AQID", "BAUG", "BwgJ", "CgsM", "DQ4P", "EBES"] {
+        assert_eq!(peer.recordings()?, ["AQID", "BAUG", "BwgJ", "DQ4P", "FhcY"]);
+        for encoded in ["CgsM", "EBES"] {
             assert!(!history.contains(encoded));
         }
         assert_eq!(history.matches("\"speech\":").count(), 5);
@@ -1190,7 +1207,8 @@ async fn audio_is_an_attachment_unless_explicitly_spoken() -> Result<()> {
         }
         run.handoff("received").await?;
         let log = peer.history(&end(proc, true).await?)?;
-        assert!(!log.contains("AQID") && !log.contains("BAUG") && !log.contains("song clip.wav"));
+        assert_eq!(log.contains("AQID"), voice);
+        assert!(!log.contains("BAUG") && !log.contains("BwgJ") && !log.contains("song clip.wav"));
         assert!(log.contains(&format!("\"voice\":{voice}")));
     }
     Ok(())
@@ -1240,7 +1258,8 @@ async fn spoken_requests_survive_handoff_without_promoting_audio_attachments() -
         let resumed = end(proc, true).await?;
         assert_eq!(resumed["session"], result["session"]);
         let history = peer.history(&resumed)?;
-        assert!(!history.contains("AQID") && !history.contains("BAUG"));
+        assert_eq!(peer.recordings()?, ["AQID"]);
+        assert!(!history.contains("BAUG"));
         let proc = peer.start(&["--continue", "recap"], None).await?;
         let recap = peer.request().await?;
         recap.extends(&prefix);
@@ -1258,21 +1277,127 @@ async fn spoken_requests_survive_handoff_without_promoting_audio_attachments() -
 }
 
 #[tokio::test]
+async fn copying_only_the_journal_restores_large_spoken_requests() -> Result<()> {
+    let source = Peer::new().await?;
+    let replica = Peer::new().await?;
+    // Cross the picker limit and both journal scan buffers. A trailing
+    // short quantum exercises Base64 padding across the streaming decode.
+    let data = "AQID".repeat(40_000) + "BA==";
+    let voice = json!({"voice":true,"content":[{"type":"audio","mime":"audio/mpeg","data":data}]});
+    let proc = source.start(&["--json"], Some(voice)).await?;
+    let first = source.request().await?;
+    let original = first.journal();
+    assert_eq!(first.audio(), [data.as_str()]);
+    first.handoff("received").await?;
+    let result = end(proc, true).await?;
+    let id = result["session"].as_str().unwrap();
+    let dest = replica.root.path().join("agent/sessions");
+    fs::create_dir_all(&dest)?;
+    fs::copy(&original, dest.join(format!("{id}.jsonl")))?;
+    let initial = fs::read(&original)?;
+    assert_eq!(replica.recordings()?, [data.as_str()]);
+    let proc = replica.start(&["--session", id, "follow up"], None).await?;
+    let next = replica.request().await?;
+    assert_eq!(next.audio(), [data.as_str()]);
+    assert_eq!(
+        next.items()[3]["content"][0]["input_audio"]["format"],
+        "mp3"
+    );
+    next.handoff("restored").await?;
+    let resumed = end(proc, true).await?;
+    assert_eq!(resumed["session"], id);
+    assert!(replica.history(&resumed)?.as_bytes().starts_with(&initial));
+    assert_eq!(fs::read(original)?, initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_recordings_remain_readable_and_are_never_removed_by_compaction() -> Result<()> {
+    use cyberhand::session::Session;
+
+    let peer = Peer::new().await?;
+    let mut session = Session::open(
+        &peer.root.path().join("agent"),
+        None,
+        false,
+        String::new(),
+        String::new(),
+    )?;
+    let id = session.id.clone();
+    let clip = uuid::Uuid::new_v4().to_string();
+    let path = session
+        .log_path()
+        .with_extension(format!("{}.{clip}.voice", session.next_id()));
+    session.record_event(
+        "user",
+        "[Spoken user instruction]",
+        json!({
+            "voice":true, "speech":{"id":clip, "bytes":3, "mime":"audio/wav",
+            "sha256":"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"}
+        }),
+    )?;
+    session.record("done", "accepted")?;
+    let original = fs::read(session.log_path())?;
+    drop(session);
+    let args = ["--session", &id, "continue"];
+    // Missing, replaced and multiply linked legacy files cannot become
+    // active speech or silently cause an instruction to disappear.
+    let missing = end(peer.start(&args, None).await?, false).await?;
+    assert!(missing["error"].as_str().unwrap().contains("session audio"));
+    assert!(!path.exists());
+    fs::write(&path, [4, 5, 6])?;
+    let changed = end(peer.start(&args, None).await?, false).await?;
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap()
+            .contains("recording changed")
+    );
+    fs::write(&path, [1, 2, 3])?;
+    let linked = path.with_extension("linked");
+    fs::hard_link(&path, &linked)?;
+    let rejected = end(peer.start(&args, None).await?, false).await?;
+    assert!(rejected["error"].as_str().unwrap().contains("link"));
+    fs::remove_file(linked)?;
+    let proc = peer.start(&args, None).await?;
+    let resumed = peer.request().await?;
+    assert_eq!(resumed.audio(), ["AQID"]);
+    resumed.calls(&[("compact", json!({}))]).await?;
+    let summary = peer.request().await?;
+    assert_eq!(summary.audio(), ["AQID"]);
+    summary.say("First task done").await?;
+    let next = peer.request().await?;
+    assert!(next.audio().is_empty());
+    next.handoff("ready").await?;
+    let result = end(proc, true).await?;
+    assert_eq!(fs::read(path)?, [1, 2, 3]);
+    assert!(peer.history(&result)?.as_bytes().starts_with(&original));
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_checks_voice_integrity_and_capability_before_sending() -> Result<()> {
     let peer = Peer::new().await?;
     let voice = json!({"voice":true,"content":[{"type":"audio","mime":"audio/wav","data":"AQID"}]});
     let proc = peer.start(&["--json"], Some(voice)).await?;
-    peer.request().await?.handoff("received").await?;
+    let first = peer.request().await?;
+    let path = first.journal();
+    first.handoff("received").await?;
     let result = end(proc, true).await?;
     let log = peer.history(&result)?;
-    let files = peer.recordings()?;
-    assert_eq!(files.len(), 1);
-    let path = &files[0];
-    assert_eq!(fs::read(path)?, [1, 2, 3]);
+    assert_eq!(peer.recordings()?, ["AQID"]);
+    let event: Value = serde_json::from_str(log.lines().nth(1).unwrap())?;
+    assert_eq!(
+        event["details"]["speech"],
+        json!({
+            "mime":"audio/wav","bytes":3,
+            "sha256":"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"
+        })
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
     }
     for model in ["local/limited", "local/messages"] {
         let report = end(
@@ -1285,26 +1410,27 @@ async fn resume_checks_voice_integrity_and_capability_before_sending() -> Result
         assert_eq!(report["source"], "history");
         assert_eq!(report["modality"], "audio");
     }
-    // Neither a substituted file of the same length nor a missing one
-    // may silently turn a spoken constraint into an empty placeholder.
-    fs::write(path, [4, 5, 6])?;
-    let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
-    assert!(
-        report["error"]
-            .as_str()
-            .unwrap()
-            .contains("recording changed")
-    );
-    let saved = path.with_extension("saved");
-    fs::rename(path, &saved)?;
-    let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
-    assert!(report["error"].as_str().unwrap().contains("session audio"));
-    assert!(!path.exists());
-    fs::write(&saved, [1, 2, 3])?;
-    fs::hard_link(&saved, path)?;
-    let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
-    assert!(report["error"].as_str().unwrap().contains("link"));
     assert_eq!(peer.history(&result)?, log);
+    // Equal-length substitutions preserve every subsequent event ID.
+    // Check decoding and integrity independently of offset validation.
+    for (from, to) in [
+        ("AQID", "BAUG"),
+        ("AQID", "AQI="),
+        ("AQID", "A!ID"),
+        ("\"base64\"", "\"absent\""),
+        ("\"speech\"", "\"broken\""),
+        ("\"bytes\":3", "\"bytes\":4"),
+    ] {
+        let damaged = log.replacen(from, to, 1);
+        assert_ne!(damaged, log);
+        fs::write(&path, &damaged)?;
+        let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
+        assert!(
+            report["error"].as_str().unwrap().contains("session audio"),
+            "{report}"
+        );
+        assert_eq!(peer.history(&result)?, damaged);
+    }
     assert!(
         timeout(Duration::from_millis(50), peer.server.accept())
             .await
@@ -1314,7 +1440,7 @@ async fn resume_checks_voice_integrity_and_capability_before_sending() -> Result
 }
 
 #[tokio::test]
-async fn native_speech_is_retired_only_by_a_committed_checkpoint() -> Result<()> {
+async fn checkpoints_archive_speech_without_erasing_it() -> Result<()> {
     for profile in ["local/main", "local/response"] {
         let peer = Peer::new().await?;
         peer.configure(json!({"model":profile}))?;
@@ -1353,7 +1479,7 @@ async fn native_speech_is_retired_only_by_a_committed_checkpoint() -> Result<()>
                 .to_string()
                 .contains("Spoken constraint preserved")
         );
-        assert_eq!(peer.recordings()?.len(), 1);
+        assert_eq!(peer.recordings()?, ["AQID", "BAUG", "BwgJ"]);
         active.calls(&[("read", json!({"path":"."}))]).await?;
         peer.request()
             .await?
@@ -1368,7 +1494,7 @@ async fn native_speech_is_retired_only_by_a_committed_checkpoint() -> Result<()>
         assert_eq!(final_request.audio(), ["BwgJ"]);
         final_request.handoff("finished").await?;
         let result = end(proc, true).await?;
-        assert!(peer.recordings()?.is_empty());
+        assert_eq!(peer.recordings()?, ["AQID", "BAUG", "BwgJ"]);
         assert_eq!(result["compactions"], 2);
         let proc = peer
             .start(&["--continue", "--model", "local/limited", "next"], None)
@@ -1384,6 +1510,137 @@ async fn native_speech_is_retired_only_by_a_committed_checkpoint() -> Result<()>
 }
 
 #[tokio::test]
+async fn read_can_recall_one_archived_answer_without_exposing_base64_as_text() -> Result<()> {
+    use cyberhand::session::Session;
+    use sha2::{Digest, Sha256};
+
+    let peer = Peer::new().await?;
+    let root = peer.root.path().join("agent");
+    let mut session = Session::open(&root, None, false, String::new(), String::new())?;
+    let id = session.id.clone();
+    let log = session.log_path().to_owned();
+    // Neither a multi-page message nor a large sound may obscure later
+    // events. Include a small sound that fits wholly inside one page.
+    session.record("user", &"界".repeat(9_000))?;
+    let mut offsets = vec![];
+    let large = [1, 2, 3].repeat(30_000);
+    for data in [&large[..], &[4, 5, 6][..]] {
+        offsets.push(session.next_id());
+        let info = json!({"speech":{"mime":"audio/wav","bytes":data.len(),
+            "sha256":format!("{:x}",Sha256::digest(data))}});
+        session.record_with_payload("voice_answer", "Spoken answer", info, data)?;
+    }
+    session.record_event(
+        "compaction",
+        "Earlier answers",
+        json!({"first_kept_id":session.next_id()}),
+    )?;
+    session.record("done", "all answers received")?;
+    drop(session);
+
+    let proc = peer.start(&["--session", &id, "recall"], None).await?;
+    let first = peer.request().await?;
+    assert!(first.audio().is_empty());
+    first.calls(&[("read", json!({"path":log}))]).await?;
+    let mut request = peer.request().await?;
+    let mut listing = String::new();
+    loop {
+        let page = request.last()?;
+        let fragment = page["text"].as_str().context("expected a journal page")?;
+        assert!(fragment.len() <= 24 << 10);
+        listing.push_str(fragment);
+        let Some(offset) = page["next_offset"].as_u64() else {
+            break;
+        };
+        request
+            .calls(&[("read", json!({"path":log,"offset":offset}))])
+            .await?;
+        request = peer.request().await?;
+    }
+    assert!(!listing.contains("AQID") && !listing.contains("BAUG"));
+    assert!(listing.contains("all answers received"));
+    let events = listing
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(events[1]["text"], "界".repeat(9_000));
+    for (i, &offset) in offsets.iter().enumerate() {
+        assert_eq!(events[2 + i]["id"], offset);
+        assert_eq!(events[2 + i]["details"]["speech"]["mime"], "audio/wav");
+    }
+    let input = |id| json!({"path":log,"modality":"audio","offset":id});
+    request.calls(&[("read", input(offsets[1]))]).await?;
+    let replay = peer.request().await?;
+    assert_eq!(replay.audio(), ["BAUG"]);
+    assert_eq!(replay.last()?["bytes"], 3);
+    assert_eq!(replay.last()?["mime"], "audio/wav");
+    replay.calls(&[("read", input(offsets[0] + 1))]).await?;
+    let next = peer.request().await?;
+    assert!(next.audio().is_empty() && next.last()?["error"].is_string());
+    next.calls(&[("read", json!({"path":log,"offset":offsets[0]+6000}))])
+        .await?;
+    let middle = peer.request().await?;
+    assert!(!middle.last()?.to_string().contains("AQID"));
+    middle.handoff("answered").await?;
+    end(proc, true).await?;
+    assert_eq!(peer.recordings()?, ["AQID".repeat(30_000), "BAUG".into()]);
+
+    let proc = peer
+        .start(
+            &["--session", &id, "--model", "local/limited", "check"],
+            None,
+        )
+        .await?;
+    peer.request()
+        .await?
+        .calls(&[("read", input(offsets[0]))])
+        .await?;
+    let rejected = peer.request().await?;
+    assert!(rejected.audio().is_empty());
+    assert_eq!(rejected.last()?["error"], "unsupported_modality");
+    rejected.handoff("no audio").await?;
+    end(proc, true).await?;
+
+    // Damage inside the archive cannot change current instructions. Only
+    // an explicit read verifies this clip and must withhold the bad audio.
+    let original = fs::read_to_string(&log)?;
+    fs::write(&log, original.replacen("AQID", "BAUG", 1))?;
+    let proc = peer
+        .start(&["--session", &id, "check archive"], None)
+        .await?;
+    let active = peer.request().await?;
+    assert!(active.audio().is_empty());
+    active.calls(&[("read", input(offsets[0]))]).await?;
+    let damaged = peer.request().await?;
+    assert!(damaged.audio().is_empty());
+    assert!(
+        damaged.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("recording changed")
+    );
+    damaged.handoff("unavailable").await?;
+    end(proc, true).await?;
+
+    let proc = peer.start(&["independent"], None).await?;
+    peer.request()
+        .await?
+        .calls(&[("read", input(offsets[1]))])
+        .await?;
+    let other = peer.request().await?;
+    assert!(other.audio().is_empty());
+    assert!(
+        other.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside workspace")
+    );
+    other.handoff("isolated").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn automatic_voice_checkpoints_only_replace_the_archived_prefix() -> Result<()> {
     let peer = Peer::new().await?;
     peer.write(
@@ -1395,6 +1652,7 @@ async fn automatic_voice_checkpoints_only_replace_the_archived_prefix() -> Resul
     )?;
     let mut prefix = None;
     let mut active = Vec::<String>::new();
+    let mut submitted = Vec::<String>::new();
     let mut cuts = 0;
     // Use a new process for each message. Every third input is text so
     // switching modes cannot explain a change in the conversation prefix.
@@ -1411,17 +1669,15 @@ async fn automatic_voice_checkpoints_only_replace_the_archived_prefix() -> Resul
             &["--continue", "--json"][..]
         };
         let proc = peer.start(args, Some(message)).await?;
+        submitted.extend(clip.iter().cloned());
         let mut request = peer.request().await?;
         if !request.has("handoff") {
             // The summary may see only older, contiguous recordings.
-            // Until it succeeds, even those files must remain available.
+            // The original log must survive both attempts and commits.
             let archived = request.audio();
             assert!(!archived.is_empty() && archived.len() < active.len());
             assert_eq!(archived, active[..archived.len()]);
-            assert_eq!(
-                peer.recordings()?.len(),
-                active.len() + usize::from(clip.is_some())
-            );
+            assert_eq!(peer.recordings()?, submitted);
             active.drain(..archived.len());
             cuts += 1;
             request.say(&format!("voice checkpoint {cuts}")).await?;
@@ -1439,7 +1695,7 @@ async fn automatic_voice_checkpoints_only_replace_the_archived_prefix() -> Resul
         }
         active.extend(clip);
         assert_eq!(request.audio(), active);
-        assert_eq!(peer.recordings()?.len(), active.len());
+        assert_eq!(peer.recordings()?, submitted);
         prefix = Some(request.prefix());
         request.handoff("received").await?;
         end(proc, true).await?;

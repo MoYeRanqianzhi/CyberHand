@@ -118,7 +118,10 @@ fn finish_line(
             "invalid inline payload string"
         );
         if complete {
-            ensure!(line[start..].ends_with(END), "invalid inline payload ending");
+            ensure!(
+                line[start..].ends_with(END),
+                "invalid inline payload ending"
+            );
             line.truncate(at);
             line.extend_from_slice(b"}\n");
             return Ok(len);
