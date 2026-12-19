@@ -12,6 +12,7 @@ use x11rb::{
     protocol::{
         Event,
         composite::{ConnectionExt as _, Redirect},
+        render::{ConnectionExt as _, PictType},
         shape::{self, ConnectionExt as _, SK, SO},
         xfixes::ConnectionExt as _,
         xinput::{self, ConnectionExt as _},
@@ -59,6 +60,8 @@ pub struct Window {
     id: u32,
     gc: u32,
     depth: u8,
+    alpha: bool,
+    compositor_changed: bool,
     size: Point,
     outputs: Vec<Monitor>,
     edge: Point,
@@ -73,8 +76,56 @@ pub struct Window {
     backed: u32,
 }
 
+// A 32-bit pixmap alone does not imply transparent windows. Verify the
+// compositor selection and the exact direct color format used by XRender
+// before uploading premultiplied BGRA. A plain X server keeps SHAPE.
+fn alpha_visual(conn: &RustConnection, screen: usize) -> Result<Option<Visualid>> {
+    use x11rb::protocol::xfixes::SelectionEventMask as Mask;
+    let root = conn.setup().roots[screen].root;
+    let selection = format!("_NET_WM_CM_S{screen}");
+    let version = conn.xfixes_query_version(4, 0)?;
+    let atom = conn.intern_atom(false, selection.as_bytes())?.reply()?.atom;
+    ensure!(
+        version.reply()?.major_version >= 4,
+        "coordinate cursor requires XFixes 4"
+    );
+    let watch = conn.xfixes_select_selection_input(
+        root,
+        atom,
+        Mask::SET_SELECTION_OWNER | Mask::SELECTION_WINDOW_DESTROY | Mask::SELECTION_CLIENT_CLOSE,
+    )?;
+    let owner = conn.get_selection_owner(atom)?.reply()?.owner;
+    watch.check()?;
+    if owner == x11rb::NONE {
+        return Ok(None);
+    }
+    let Ok(query) = conn.render_query_pict_formats() else {
+        return Ok(None);
+    };
+    let Ok(formats) = query.reply() else {
+        return Ok(None);
+    };
+    let visual = formats
+        .screens
+        .get(screen)
+        .into_iter()
+        .flat_map(|s| &s.depths)
+        .filter(|depth| depth.depth == 32)
+        .flat_map(|depth| &depth.visuals)
+        .find(|visual| {
+            formats.formats.iter().any(|entry| {
+                let d = entry.direct;
+                entry.id == visual.format
+                    && entry.type_ == PictType::DIRECT
+                    && [d.red_shift, d.green_shift, d.blue_shift, d.alpha_shift] == [16, 8, 0, 24]
+                    && [d.red_mask, d.green_mask, d.blue_mask, d.alpha_mask] == [255; 4]
+            })
+        });
+    Ok(visual.map(|v| v.visual))
+}
+
 impl Window {
-    pub fn new() -> Result<Self> {
+    pub fn new(custom: bool) -> Result<Self> {
         let (conn, i) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[i];
         let root = screen.root;
@@ -92,6 +143,24 @@ impl Window {
         conn.prefetch_extension_information(shape::X11_EXTENSION_NAME)?;
         let outputs = open_monitors(&conn, root, size, true)?;
         let (id, gc) = (conn.generate_id()?, conn.generate_id()?);
+        let visual = if custom {
+            alpha_visual(&conn, i)?
+        } else {
+            None
+        };
+        let mut attributes = CreateWindowAux::new().override_redirect(1);
+        let depth = if let Some(visual) = visual {
+            // A child with a depth different from its parent cannot inherit
+            // the parent's border pixmap or colormap. All resources belong
+            // to this private connection and are released on disconnect.
+            let map = conn.generate_id()?;
+            conn.create_colormap(ColormapAlloc::NONE, map, root, visual)?
+                .check()?;
+            attributes = attributes.colormap(map).border_pixel(0).background_pixel(0);
+            32
+        } else {
+            depth
+        };
         let window = conn.create_window(
             depth,
             id,
@@ -102,8 +171,8 @@ impl Window {
             1,
             0,
             WindowClass::INPUT_OUTPUT,
-            screen.root_visual,
-            &CreateWindowAux::new().override_redirect(1),
+            visual.unwrap_or(screen.root_visual),
+            &attributes,
         )?;
         // A zero input region is independent of the visible bounding shape.
         // Neither a user's click nor the agent's can hit the cursor itself.
@@ -121,17 +190,26 @@ impl Window {
             id,
             gc,
             depth,
+            alpha: visual.is_some(),
+            compositor_changed: false,
             size,
             outputs,
             edge: size,
             scale: 1.,
-            xfixes_ready: false,
+            xfixes_ready: custom,
             replaced: false,
             tracking: false,
             screen_index: i,
-            needs_backing: None,
+            needs_backing: visual.map(|_| false),
             backed: x11rb::NONE,
         })
+    }
+    pub fn alpha(&self) -> bool {
+        self.alpha
+    }
+    pub fn compositor_changed(&mut self) -> Result<bool> {
+        self.events()?;
+        Ok(self.compositor_changed)
     }
     pub fn point(&mut self, connected: bool, refresh: bool) -> Result<Point> {
         if self.tracking {
@@ -219,6 +297,8 @@ impl Window {
                 break;
             };
             received = true;
+            // This connection subscribes to just the compositor selection.
+            self.compositor_changed |= matches!(event, Event::XfixesSelectionNotify(_));
             changed |= matches!(
                 event,
                 Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_)
@@ -321,18 +401,20 @@ impl Window {
         // The X shape depends on the alpha mask alone. Compute it once
         // before consuming the RGBA buffer, keeping transparent gaps intact.
         let mut spans = Vec::new();
-        for (y, row) in pix.pixels().chunks_exact(w as usize).enumerate() {
-            let mut start = None;
-            for x in 0..=w {
-                if x < w && row[x as usize].alpha() >= 128 {
-                    start.get_or_insert(x);
-                } else if let Some(a) = start.take() {
-                    spans.push(Rectangle {
-                        x: a as i16,
-                        y: y as i16,
-                        width: x - a,
-                        height: 1,
-                    });
+        if !self.alpha {
+            for (y, row) in pix.pixels().chunks_exact(w as usize).enumerate() {
+                let mut start = None;
+                for x in 0..=w {
+                    if x < w && row[x as usize].alpha() >= 128 {
+                        start.get_or_insert(x);
+                    } else if let Some(a) = start.take() {
+                        spans.push(Rectangle {
+                            x: a as i16,
+                            y: y as i16,
+                            width: x - a,
+                            height: 1,
+                        });
+                    }
                 }
             }
         }
@@ -379,18 +461,27 @@ impl Window {
                 .height(h as u32)
                 .stack_mode(StackMode::ABOVE),
         )?;
-        let shape = c.shape_rectangles(
-            SO::SET,
-            SK::BOUNDING,
-            ClipOrdering::UNSORTED,
-            self.id,
-            0,
-            0,
-            &image.spans,
-        )?;
+        // A bounding shape would discard partially transparent pixels.
+        // The separate empty input shape remains in force on both paths.
+        let shape = if self.alpha {
+            None
+        } else {
+            Some(c.shape_rectangles(
+                SO::SET,
+                SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                self.id,
+                0,
+                0,
+                &image.spans,
+            )?)
+        };
         let paint = c.clear_area(false, self.id, 0, 0, w, h)?;
         // A protocol error still aborts presentation of the new surface.
-        for request in [attach, position, shape, paint] {
+        for request in [Some(attach), Some(position), shape, Some(paint)]
+            .into_iter()
+            .flatten()
+        {
             request.check()?;
         }
         Ok(())

@@ -190,7 +190,13 @@ impl Operator {
                         | Action::Drag { .. }
                         | Action::Stroke { .. }
                 );
-                self.ui.lock().await.show(None, &caption, pulse)?;
+                {
+                    // An anchored click ring needs the final pointer
+                    // location. Do not flash it at the previous target.
+                    let mut ui = self.ui.lock().await;
+                    let preview = pulse && ui.painter.is_none();
+                    ui.show(None, &caption, preview)?;
+                }
                 d.act(&a).await?;
                 if a.at().is_some() {
                     self.ui.lock().await.show(None, &caption, pulse)?;

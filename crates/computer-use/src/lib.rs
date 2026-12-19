@@ -82,6 +82,7 @@ pub struct Computer {
     #[cfg(target_os = "linux")]
     observer: RefCell<desktop::linux::Observer>,
     cursor: cursor::Cache,
+    painter: Option<cursor::PointerPainter>,
     goal_index: GoalIndex,
     external_badges: bool,
     // Only the standalone CLI knows how to dispatch the private worker
@@ -102,11 +103,22 @@ impl Computer {
             #[cfg(target_os = "linux")]
             observer: RefCell::default(),
             cursor: cursor::Cache::default(),
+            painter: None,
             goal_index: GoalIndex::default(),
             external_badges: false,
             #[cfg(windows)]
             isolate_capture: false,
         })
+    }
+
+    /// Customize only the physical pointer's artwork for this controller.
+    /// The callback runs on the overlay thread. Cursor visibility policy
+    /// still applies. Desktops without alpha composition use the default
+    /// pointer, and accessibility indicators always retain their own color.
+    pub fn with_pointer_painter(mut self, painter: cursor::PointerPainter) -> Self {
+        self.cursor = cursor::Cache::default();
+        self.painter = Some(painter);
+        self
     }
 
     /// The standalone CLI supplies a short-lived helper for semantic badges
@@ -353,6 +365,12 @@ impl Computer {
             color,
             session.goal(goal.unwrap_or_default()),
         )?;
+        if physical && visible {
+            ui.painter = self.painter;
+            if goal.is_some() {
+                ui.observe()?;
+            }
+        }
         if self.external_badges && !physical {
             ui.use_cli_helper();
         }

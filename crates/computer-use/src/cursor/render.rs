@@ -5,12 +5,135 @@ use crate::desktop::Point;
 use ab_glyph::{Font, FontRef, ScaleFont, point};
 use anyhow::{Context, Result};
 use memmap2::Mmap;
-use std::fs::OpenOptions;
+use std::{
+    fs::OpenOptions,
+    time::{Duration, Instant},
+};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
 
 pub struct Renderer {
     pub(super) scale: f32,
     font: Option<FontFile>,
+}
+
+/// Paint an embedded application's coordinate pointer on its native overlay
+/// thread. The host supplies only artwork. The desktop keeps control of the
+/// hotspot, input transparency, labels, capture exclusion and restoration.
+/// Avoid blocking or doing I/O here. Moves reuse the last completed frame.
+pub type PointerPainter = fn(&mut PointerFrame<'_>);
+
+/// One application-painted frame. The bitmap already includes the label.
+/// Draw in physical pixels relative to the real pointer, in a square with
+/// a 32 logical pixel radius. Positive x goes right and positive y goes down.
+pub struct PointerFrame<'a> {
+    /// Physical pixels per logical pixel for the monitor containing the tip.
+    pub scale: f32,
+    /// Time since the first frame of this presentation.
+    pub elapsed: Duration,
+    /// Distance from the current tip to a recent press, in physical pixels,
+    /// and the time since it completed. The effect ends after 550 ms.
+    pub press: Option<(Point, Duration)>,
+    radius: i32,
+    offset: Point,
+    image: &'a mut Pixmap,
+}
+
+impl PointerFrame<'_> {
+    /// Composite a straight-alpha RGBA pixel over the current frame. The
+    /// native surfaces consume premultiplied color on both platforms.
+    #[inline]
+    pub fn blend(&mut self, [x, y]: Point, [r, g, b, a]: [u8; 4]) {
+        let radius = self.radius;
+        if a == 0 || !(-radius..radius).contains(&x) || !(-radius..radius).contains(&y) {
+            return;
+        }
+        let x = (x + self.offset[0]) as usize;
+        let y = (y + self.offset[1]) as usize;
+        let index = y * self.image.width() as usize + x;
+        let pixel = &mut self.image.pixels_mut()[index];
+        let mix = |src: u8, old: u8| {
+            ((src as u16 * a as u16 + old as u16 * (255 - a as u16) + 127) / 255) as u8
+        };
+        *pixel = PremultipliedColorU8::from_rgba(
+            mix(r, pixel.red()),
+            mix(g, pixel.green()),
+            mix(b, pixel.blue()),
+            mix(255, pixel.alpha()),
+        )
+        .expect("source-over preserves premultiplied alpha");
+    }
+}
+
+/// The font raster and caption shadows are invariant across an animation.
+/// Keep a single clean layer, including the exact physical hotspot, and
+/// redraw only the small area around the pointer. No frame queue is needed.
+pub(super) struct Animation {
+    paint: PointerPainter,
+    start: Instant,
+    motion: Instant,
+    pub(super) next: Option<Instant>,
+    press: Option<(Point, Instant)>,
+    pub(super) layer: Option<Pixmap>,
+}
+
+impl Animation {
+    pub fn new(paint: PointerPainter) -> Self {
+        let now = Instant::now();
+        Self {
+            paint,
+            start: now,
+            motion: now,
+            next: None,
+            press: None,
+            layer: None,
+        }
+    }
+
+    // Deliver moves immediately, even between animation frames. The first
+    // update after a quiet interval restarts the sheen. Let the display
+    // sleep once the pointer has settled and the click ring has faded.
+    pub fn due(&mut self, at: Point, moved: bool, pressed: bool, now: Instant) -> bool {
+        if pressed {
+            self.press = Some((at, now));
+        }
+        if moved || pressed {
+            self.motion = now;
+        }
+        let fresh = self.next.is_none() && moved;
+        if !pressed && !fresh && self.next.is_none_or(|deadline| now < deadline) {
+            return false;
+        }
+        if self
+            .press
+            .is_some_and(|(_, start)| now.duration_since(start) >= Duration::from_millis(550))
+        {
+            self.press = None;
+        }
+        let period = if self.press.is_some() { 16 } else { 33 };
+        self.next = (now.duration_since(self.motion) < Duration::from_millis(1250))
+            .then(|| now + Duration::from_millis(period));
+        true
+    }
+
+    pub fn frame(&self, placement: &Placement, at: Point, scale: f32, now: Instant) -> Pixmap {
+        let mut image = self
+            .layer
+            .as_ref()
+            .expect("paint after label layout")
+            .clone();
+        let press = self
+            .press
+            .map(|([x, y], start)| ([x - at[0], y - at[1]], now.duration_since(start)));
+        (self.paint)(&mut PointerFrame {
+            image: &mut image,
+            scale,
+            elapsed: now.duration_since(self.start),
+            press,
+            radius: (32. * scale).floor() as i32,
+            offset: placement.offset,
+        });
+        image
+    }
 }
 
 // A CJK font collection can exceed 18 MiB. Keep a read-only file view
@@ -75,6 +198,7 @@ impl Placement {
     pub fn reuse(&self, view: &View, at: Point) -> Option<Point> {
         let old = &self.view;
         (old.follow == view.follow
+            && old.custom == view.custom
             && old.pulse == view.pulse
             && old.name == view.name
             && old.title == view.title
@@ -296,6 +420,7 @@ impl Renderer {
         } else {
             (19., 6., 17., 12.)
         };
+        let dx = if v.custom { 21. } else { dx };
         let label = !name.is_empty() && text.font.is_some();
         let limit = if label {
             [
@@ -308,7 +433,7 @@ impl Renderer {
         let flipped = std::array::from_fn(|i| at[i] as f32 > limit[i]);
         let x = if flipped[0] { -w - 6. } else { dx };
         let y = if flipped[1] { -h - 6. } else { dy };
-        let (ox, oy, right, bottom) = if label {
+        let (mut ox, mut oy, mut right, mut bottom) = if label {
             (
                 (4. - x).max(8.),
                 (4. - y).max(8.),
@@ -318,10 +443,17 @@ impl Renderer {
         } else {
             (8., 8., 25., 25.)
         };
+        if v.custom {
+            ox = ox.max(32.);
+            oy = oy.max(32.);
+            right = right.max(32.);
+            bottom = bottom.max(32.);
+        }
         let placement = Placement {
             // A raster does not need the connection's wake handle.
             view: View {
                 idle: None,
+                settle: None,
                 ..v.clone()
             },
             offset: [(s * ox).round() as i32, (s * oy).round() as i32],
@@ -359,6 +491,11 @@ impl Renderer {
                 text.draw(&mut pix, &v.title, ox + x + nw + 21., oy + y + baseline, fg);
             }
             text.draw(&mut pix, &v.summary, ox + x + 8., oy + y + 28., fg);
+        }
+        // The application composites each frame on a copy of the clean
+        // label. The standard pointer path allocates no animation layer.
+        if v.custom {
+            return Ok((pix, placement));
         }
         // The glow is the only click feedback; the black system pointer and
         // each accessibility cursor retain their identity during a press.
@@ -408,6 +545,74 @@ pub fn bgra(pix: Pixmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_tip_and_press_stay_in_physical_pixels_across_label_flips() -> Result<()> {
+        fn paint(frame: &mut PointerFrame<'_>) {
+            frame.blend([0, 0], [40, 160, 240, 128]);
+            if let Some((point, _)) = frame.press {
+                frame.blend(point, [255, 255, 255, 255]);
+            }
+            // Bounds checking must happen before adding the hotspot.
+            frame.blend([i32::MIN, i32::MAX], [255; 4]);
+        }
+        let mut view = View {
+            custom: true,
+            follow: true,
+            name: "CyberHand".into(),
+            ..Default::default()
+        };
+        for scale in [1., 1.125, 1.25, 1.5, 1.75, 2., 2.375, 3.] {
+            let renderer = Renderer::new(scale, &view);
+            for at in [[-1900, -200], [-1, 10], [-1, 799], [-1100, 799]] {
+                let mut animation = Animation::new(paint);
+                let start = animation.start;
+                let (layer, placement) = renderer.render(&view, at, [0, 800])?;
+                animation.layer = Some(layer);
+                let old = [at[0] + 4, at[1] + 3];
+                assert!(animation.due(old, true, true, start));
+                let now = start + Duration::from_millis(18);
+                assert!(animation.due(at, true, false, now));
+                let image = animation.frame(&placement, at, scale, now);
+                let [l, t] = placement.origin(at);
+                let tip = image.pixel((at[0] - l) as u32, (at[1] - t) as u32).unwrap();
+                assert_eq!(
+                    [tip.red(), tip.green(), tip.blue(), tip.alpha()],
+                    [20, 80, 120, 128]
+                );
+                assert_eq!(
+                    image
+                        .pixel((old[0] - l) as u32, (old[1] - t) as u32)
+                        .unwrap()
+                        .alpha(),
+                    255
+                );
+                view.custom = false;
+                assert!(placement.reuse(&view, at).is_none());
+                view.custom = true;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn animation_has_no_idle_deadline_and_a_press_never_replays() {
+        let mut animation = Animation::new(|_| {});
+        let point = [12, 34];
+        let start = animation.start;
+        let mut step = |ms, moved, press| {
+            let due = animation.due(point, moved, press, start + Duration::from_millis(ms));
+            (due, animation.next.is_some(), animation.press.is_some())
+        };
+        assert_eq!(step(0, true, false), (true, true, false));
+        assert_eq!(step(8, true, false), (false, true, false));
+        assert_eq!(step(9, false, true), (true, true, true));
+        assert_eq!(step(25, false, false), (true, true, true));
+        assert_eq!(step(559, false, false), (true, true, false));
+        assert_eq!(step(1300, false, false), (true, false, false));
+        assert_eq!(step(9000, false, false), (false, false, false));
+        assert_eq!(step(9020, true, false), (true, true, false));
+    }
+
     #[test]
     fn moves_reuse_only_the_matching_side_and_appearance() -> Result<()> {
         let view = View {

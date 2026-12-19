@@ -1,6 +1,7 @@
-//! One black pointer follows the actual desktop during exclusive input. An
+//! One pointer follows the actual desktop during exclusive input. An
 //! accessibility session gets an independently positioned, colored indicator.
 mod render;
+pub use render::{PointerFrame, PointerPainter};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -148,8 +149,16 @@ struct View {
     // never crosses a process boundary or enters a cursor marker.
     #[serde(skip)]
     idle: Option<Arc<Wake>>,
+    // Model waits have no explicit idle command. Once the pointer settles,
+    // use the same native event wait as a connected client.
+    #[serde(skip)]
+    settle: Option<Arc<Wake>>,
     #[serde(skip)]
     connected: bool,
+    // Only the in-process renderer can select application artwork, and
+    // only after confirming its native surface supports per-pixel alpha.
+    #[serde(skip)]
+    custom: bool,
 }
 
 // An embedded controller uses a native UI thread. The CLI can opt into
@@ -191,6 +200,7 @@ pub struct Overlay {
     view: View,
     summarize: bool,
     wake: Option<Arc<Wake>>,
+    pub(crate) painter: Option<PointerPainter>,
 }
 
 impl Overlay {
@@ -232,6 +242,7 @@ impl Overlay {
             view,
             summarize: style.detail == Detail::Summary,
             wake: None,
+            painter: None,
         })
     }
     pub(crate) fn use_cli_helper(&mut self) {
@@ -239,6 +250,12 @@ impl Overlay {
     }
     pub(crate) fn connected(&mut self) {
         self.view.connected = true;
+    }
+    pub(crate) fn observe(&mut self) -> Result<()> {
+        let wake = Arc::new(Wake::new()?);
+        self.view.settle = Some(wake.clone());
+        self.wake = Some(wake);
+        Ok(())
     }
     pub(crate) fn reuse(&mut self, cache: &Cache) {
         if self.pending && self.view.follow && self.worker.is_none() {
@@ -274,7 +291,11 @@ impl Overlay {
         {
             // An acknowledgement means the native pointer is back. The
             // physical input lease must still be held until that point.
-            if send.send(None).is_err() || ack.recv().is_err() {
+            let sent = send.send(None);
+            if let Some(wake) = &self.wake {
+                wake.notify();
+            }
+            if sent.is_err() || ack.recv().is_err() {
                 self.finish()?;
                 anyhow::bail!("could not restore the system cursor");
             }
@@ -325,6 +346,7 @@ impl Overlay {
             let (tx, ack) = mpsc::sync_channel(1);
             let marker = self.marker.clone();
             let token = self.token.clone();
+            let painter = self.painter;
             #[cfg(windows)]
             let follow = self.view.follow;
             let thread = thread::Builder::new()
@@ -332,7 +354,7 @@ impl Overlay {
                 .spawn(move || {
                     #[cfg(windows)]
                     let initial = if follow {
-                        let mut surface = Surface::new()?;
+                        let mut surface = Surface::new(painter)?;
                         surface.window.prepare_pointer()?;
                         Some(surface)
                     } else {
@@ -340,7 +362,7 @@ impl Overlay {
                     };
                     #[cfg(target_os = "linux")]
                     let initial = None;
-                    render_loop(rx, &marker, &token, initial, || {
+                    render_loop(rx, &marker, &token, initial, painter, || {
                         tx.send(()).context("cursor owner closed")
                     })
                 })?;
@@ -355,7 +377,13 @@ impl Overlay {
         // Neither a placeholder nor a previous control is a valid location.
         self.view.at = at;
         self.view.pulse = pulse;
-        self.send(false)
+        let sent = self.send(false);
+        // A capture, label change or handoff can resend the same view.
+        // The animated ring belongs only to the completed gesture.
+        if self.painter.is_some() {
+            self.view.pulse = false;
+        }
+        sent
     }
     pub fn send(&mut self, hide: bool) -> Result<()> {
         // Capture pixels before the first window is mapped. A tree read with
@@ -380,7 +408,7 @@ impl Overlay {
             None => (),
             Some(Worker::Local { send, ack, .. }) => {
                 let sent = send.send(Some(self.view.clone()));
-                if let Some(wake) = &sleeping {
+                if let Some(wake) = sleeping.as_ref().or(self.view.settle.as_ref()) {
                     wake.notify();
                 }
                 if sent.is_err() || ack.recv().is_err() {
@@ -455,7 +483,7 @@ pub fn helper(id: &str, token: &str) -> Result<()> {
             }
         }
     });
-    render_loop(rx, &marker, token, None, || {
+    render_loop(rx, &marker, token, None, None, || {
         let mut out = io::stdout().lock();
         writeln!(out, "ok")?;
         out.flush()?;
@@ -470,20 +498,28 @@ struct Surface {
     renderers: [Option<render::Renderer>; 3],
     placement: Option<render::Placement>,
     captions: render::Captions<Image>,
+    animation: Option<render::Animation>,
     last: Option<Point>,
 }
 
 impl Surface {
-    fn new() -> Result<Self> {
+    fn new(painter: Option<PointerPainter>) -> Result<Self> {
+        #[cfg(windows)]
+        let window = Window::new()?;
+        #[cfg(target_os = "linux")]
+        let window = Window::new(painter.is_some())?;
         Ok(Self {
-            window: Window::new()?,
+            animation: painter
+                .filter(|_| window.alpha())
+                .map(render::Animation::new),
+            window,
             renderers: Default::default(),
             placement: None,
             captions: render::Captions::default(),
             last: None,
         })
     }
-    fn display(&mut self, view: &View, resume: bool) -> Result<()> {
+    fn display(&mut self, view: &mut View, resume: bool) -> Result<()> {
         if view.hide || !view.follow && view.at.is_none() {
             if self.last.take().is_some() {
                 self.window.hide(view.hide)?;
@@ -492,7 +528,11 @@ impl Surface {
         }
         let refresh = self.last.is_none() || resume;
         let at = if view.follow {
-            self.window.point(view.connected, refresh)?
+            // A model can observe the desktop immediately after any action.
+            // On bare X11, protect the pixels under that pointer just as for
+            // a connected client's next screenshot.
+            self.window
+                .point(view.connected || view.settle.is_some(), refresh)?
         } else {
             view.at.expect("visible semantic cursors have a target")
         };
@@ -502,7 +542,33 @@ impl Surface {
             self.placement = None;
             self.captions = render::Captions::default();
         }
-        if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
+        view.custom = self.animation.is_some();
+        if let Some(animation) = &mut self.animation {
+            let now = Instant::now();
+            let pressed = std::mem::take(&mut view.pulse);
+            let moved = self.last != Some(at);
+            let due = animation.due(at, moved, pressed, now);
+            let layout = self
+                .placement
+                .as_ref()
+                .and_then(|p| p.reuse(view, at))
+                .is_none();
+            if layout {
+                let renderer = self.renderers[render::Renderer::slot(view)]
+                    .get_or_insert_with(|| render::Renderer::new(self.window.scale, view));
+                renderer.scale = self.window.scale;
+                let (base, placement) = renderer.render(view, at, self.window.edge())?;
+                animation.layer = Some(base);
+                self.placement = Some(placement);
+            }
+            let placement = self.placement.as_ref().unwrap();
+            if due || layout {
+                let image = animation.frame(placement, at, self.window.scale, now);
+                self.window.upload(image, placement.origin(at))?;
+            } else if resume || moved {
+                self.window.reposition(placement.origin(at))?;
+            }
+        } else if let Some(origin) = self.placement.as_ref().and_then(|p| p.reuse(view, at)) {
             if resume || self.last != Some(at) {
                 self.window.reposition(origin)?;
             }
@@ -541,22 +607,42 @@ fn render_loop(
     marker: &Path,
     token: &str,
     mut surface: Option<Surface>,
+    painter: Option<PointerPainter>,
     mut acknowledge: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     use mpsc::RecvTimeoutError::{Disconnected, Timeout};
     let mut active = false;
     let mut v = View::default();
     let mut pulse = Instant::now();
+    let mut changed = pulse;
+    let mut settled = false;
     loop {
         let event = if active {
-            let window = &mut surface.as_mut().unwrap().window;
-            if let Some(wake) = &v.idle {
-                window.wait(wake, v.pulse.then_some(pulse))?;
+            let current = surface.as_mut().unwrap();
+            let window = &mut current.window;
+            let rest = !v.hide
+                && v.settle.is_some()
+                && v.idle.is_none()
+                && changed.elapsed() >= Duration::from_millis(1250);
+            if rest && !settled {
+                // Subscribe before sampling once more. Otherwise a move
+                // in the gap between the last poll and the subscription
+                // would leave the overlay behind until a second motion.
+                window.track(true)?;
+                settled = true;
+                Err(Timeout)
+            } else if let Some(wake) = v.idle.as_ref().or(v.settle.as_ref().filter(|_| rest)) {
+                let frame = current.animation.as_ref().and_then(|a| a.next);
+                window.wait(wake, v.pulse.then_some(pulse).or(frame))?;
                 rx.try_recv().map_err(|e| match e {
                     mpsc::TryRecvError::Empty => Timeout,
                     mpsc::TryRecvError::Disconnected => Disconnected,
                 })
             } else {
+                if settled {
+                    window.track(false)?;
+                    settled = false;
+                }
                 window.pump();
                 rx.recv_timeout(Duration::from_millis(8))
             }
@@ -576,18 +662,19 @@ fn render_loop(
                         .as_mut()
                         .is_some_and(|s| s.window.current().unwrap_or(false))
                     {
-                        surface = Some(Surface::new()?);
+                        surface = Some(Surface::new(painter)?);
                     }
                     active = true;
                 }
-                resume = v.idle.is_some() && view.idle.is_none();
-                if v.idle.is_some() != view.idle.is_some() && view.follow {
+                resume = (settled || v.idle.is_some()) && view.idle.is_none();
+                if (settled || v.idle.is_some()) != view.idle.is_some() && view.follow {
                     surface
                         .as_mut()
                         .unwrap()
                         .window
                         .track(view.idle.is_some())?;
                 }
+                settled = false;
                 v = view;
                 if v.pulse {
                     pulse = Instant::now() + Duration::from_millis(150)
@@ -596,8 +683,16 @@ fn render_loop(
             }
             Ok(None) => {
                 if let Some(s) = &mut surface {
+                    if settled {
+                        s.window.track(false)?;
+                        settled = false;
+                    }
                     s.window.park()?;
                     s.captions = render::Captions::default();
+                    if s.animation.is_some() {
+                        s.animation = painter.map(render::Animation::new);
+                        s.placement = None;
+                    }
                     s.last = None;
                 }
                 v = View::default();
@@ -633,7 +728,20 @@ fn render_loop(
             v.pulse = false;
         }
         if update || clear || (v.follow || v.idle.is_some()) && !v.hide {
-            surface.as_mut().unwrap().display(&v, resume)?;
+            #[cfg(target_os = "linux")]
+            if painter.is_some() && surface.as_mut().unwrap().window.compositor_changed()? {
+                // A visual's depth is immutable. Replace it when a desktop
+                // compositor comes or goes, before hiding the native pointer.
+                let mut replacement = Surface::new(painter)?;
+                replacement.window.track(settled || v.idle.is_some())?;
+                surface = Some(replacement);
+            }
+            let current = surface.as_mut().unwrap();
+            let previous = current.last;
+            current.display(&mut v, resume)?;
+            if v.settle.is_some() && (update || current.last != previous) {
+                changed = Instant::now();
+            }
         }
         if update {
             acknowledge()?;

@@ -1639,6 +1639,127 @@ async fn synchronous_stop_prevents_input_and_follows_a_remapped_key() -> Result<
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a private Xvfb desktop"]
+async fn model_cursor_sleeps_follows_and_preserves_the_covered_app() -> Result<()> {
+    use cyberhand_computer_use::{Computer, Options};
+    use x11rb::{
+        connection::Connection,
+        protocol::{xproto::*, xtest::ConnectionExt as _},
+    };
+
+    let _lease = DESKTOP.lock().await;
+    let (conn, root, _) = xvfb_key(0xff1b)?;
+    let (window, gc) = (conn.generate_id()?, conn.generate_id()?);
+    // Paint just once. The application cannot handle Expose while waiting
+    // on a model capture. Revealing its background color instead of the
+    // painted pixels would leave an arrow-shaped hole in the model image.
+    conn.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        480,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().background_pixel(0),
+    )?
+    .check()?;
+    conn.map_window(window)?.check()?;
+    conn.create_gc(gc, window, &CreateGCAux::new().foreground(0x98a4ce))?
+        .check()?;
+    conn.poly_fill_rectangle(
+        window,
+        gc,
+        &[Rectangle {
+            x: 0,
+            y: 0,
+            width: 480,
+            height: 300,
+        }],
+    )?
+    .check()?;
+    let move_to = |x, y| -> Result<()> {
+        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0)?
+            .check()?;
+        Ok(())
+    };
+    move_to(88, 95)?;
+    let mut screen = desktop::ScreenCapture::open()?;
+    let size = screen.size();
+    let baseline = desktop::jpeg(screen.frame()?, size)?;
+    let home = tempfile::tempdir()?;
+    let computer = Computer::new(home.path().into())?.with_pointer_painter(|frame| {
+        frame.blend([0, 0], [255; 4]);
+    });
+    // Compare bytes from the same capture path. A full-resolution model
+    // screenshot may have JPEG restart markers between parallel strips
+    // even when it decodes to the same pixels as the one-shot encoder.
+    let mut options = Options {
+        no_cursor: true,
+        ..Default::default()
+    };
+    let origin = options.resolve()?;
+    let plain = computer
+        .begin(&options, origin, Default::default(), None, &mut json!({}))
+        .await?;
+    let expected = plain.operator.capture().await?;
+    plain.finish(Ok(()), &mut json!({})).await?;
+    options.no_cursor = false;
+    let origin = options.resolve()?;
+    let mut info = json!({});
+    let task = computer
+        .begin(
+            &options,
+            origin,
+            Default::default(),
+            Some("inspect"),
+            &mut info,
+        )
+        .await?;
+    let cursor = conn
+        .query_tree(root)?
+        .reply()?
+        .children
+        .into_iter()
+        .find(|&id| {
+            conn.get_window_attributes(id)
+                .ok()
+                .and_then(|q| q.reply().ok())
+                .is_some_and(|a| a.override_redirect && a.map_state == MapState::VIEWABLE)
+        })
+        .context("missing model cursor")?;
+    let before = conn.get_geometry(cursor)?.reply()?;
+    tokio::time::sleep(Duration::from_millis(1450)).await;
+    move_to(228, 145)?;
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let after = conn.get_geometry(cursor)?.reply()?;
+            if (after.x - before.x, after.y - before.y) == (140, 50) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("stationary pointer did not resume")??;
+    ensure!(
+        task.operator.capture().await? == expected,
+        "cursor damaged the model observation"
+    );
+    tokio::time::sleep(Duration::from_millis(1450)).await;
+    task.finish(Ok(()), &mut info).await?;
+    ensure!(
+        desktop::jpeg(screen.frame()?, size)? == baseline,
+        "cursor left damaged pixels"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
 async fn connected_cursor_survives_observation_and_stops_between_requests() -> Result<()> {
     use cyberhand_computer_use::{
         Action, Options, Request,

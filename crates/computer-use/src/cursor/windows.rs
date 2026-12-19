@@ -15,7 +15,7 @@ use windows_sys::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT, SIZE, WAIT_FAILED},
         Graphics::{
-            Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmSetWindowAttribute},
+            Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmIsCompositionEnabled, DwmSetWindowAttribute},
             Gdi::*,
         },
         System::{
@@ -207,6 +207,12 @@ impl Window {
     }
     pub fn point(&self, _connected: bool, _refresh: bool) -> Result<Point> {
         MOTION.take().map_or_else(point, Ok)
+    }
+
+    pub fn alpha(&self) -> bool {
+        let mut active = 0;
+        // SAFETY: DWM writes one BOOL to this thread's stack.
+        unsafe { DwmIsCompositionEnabled(&mut active) >= 0 && active != 0 }
     }
 
     pub fn track(&mut self, enabled: bool) -> Result<()> {
