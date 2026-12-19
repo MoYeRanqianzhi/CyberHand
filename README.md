@@ -119,12 +119,12 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/do
 
 | 档位 | 主要要求（逐档累加） | Linux CLI 文件示例 |
 | --- | --- | --- |
-| v1 | x86-64 基线 | `cyberhand-linux-x64` |
+| v1 | x86-64 平台基线。Windows x64 还要求 SSE3、CX16 和 LAHF/SAHF | `cyberhand-linux-x64` |
 | v2 | SSE3、SSSE3、SSE4.1/4.2、POPCNT、CX16、LAHF/SAHF | `cyberhand-linux-x64-v2` |
 | v3 | AVX、AVX2、FMA、F16C、BMI1/2、LZCNT、MOVBE、XSAVE、OSXSAVE | `cyberhand-linux-x64-v3` |
 | v4 | AVX-512 F、BW、CD、DQ、VL | `cyberhand-linux-x64-v4` |
 
-需要固定档位时，用 `sh install.sh cli --cpu v3` 或 `.\install.ps1 cli -Cpu v3`。超出本机能力会停止安装。Windows 的档位后缀放在 `.exe` 前，例如 `cyberhand-harness-windows-x64-v3.exe`。在不同机器间复制程序时，可以选 `v1` 跳过检测。各档的实际速度取决于处理器和工作负载。
+需要固定档位时，用 `sh install.sh cli --cpu v3` 或 `.\install.ps1 cli -Cpu v3`。超出本机能力会停止安装。Windows 的档位后缀放在 `.exe` 前，例如 `cyberhand-harness-windows-x64-v3.exe`。在同一平台的不同机器间复制程序时，可以选 `v1` 跳过检测。各档的实际速度取决于处理器和工作负载。
 
 离线安装时将同一版本的 `SHA256SUMS` 和所选程序放在一个目录，指定版本并加 `--from 目录` 或 `-From 目录`。自动选档还需同版本的 `cyberhand-cpu-linux-x64` 或 `cyberhand-cpu-windows-x64.exe`。离线目录没有检测器时默认选 v1。
 

@@ -8,7 +8,7 @@ license: MIT
 
 For updates, keep the existing method and components. For guides alone, skip to [Skills](#skills). For a new install, download and inspect the matching script.
 
-- Windows x64 — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) installs to `%LOCALAPPDATA%\CyberHand\bin`.
+- Windows x64 (SSE3, CX16, LAHF/SAHF) — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1) installs to `%LOCALAPPDATA%\CyberHand\bin`.
 - Linux x64 glibc — [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh) installs to `~/.local/bin`.
 
 | Install | PowerShell | Linux | npm / Cargo | Commands |
