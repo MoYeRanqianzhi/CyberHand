@@ -21,7 +21,7 @@ In `/settings` or `/mic`, click or press Enter to save. Press S to apply until r
 
 ## Shared model defaults
 
-Use `/model` or `cyberhand models` to find a profile. Set permanent defaults in `config.json`. Shell defaults to enabled. Add `exec.model` if the main agent should delegate desktop tasks.
+Use `/model` to choose a profile. For the built-in `opencode-go/deepseek-v4.1-flash`, set `OPENCODE_API_KEY` before launch. Save defaults in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
 
 ```json
 {

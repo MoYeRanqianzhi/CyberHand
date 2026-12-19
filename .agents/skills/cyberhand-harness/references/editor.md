@@ -1,6 +1,6 @@
 # Editor and slash commands
 
-Type `/` in an empty editor. Use arrows to select, Tab to complete and Enter to confirm. Click a command to run it. Begin with `//` to send ordinary text. All tray actions are available from the editor.
+Type `/` in an empty editor. Click a command or use arrows, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text. All tray actions are available here.
 
 | Command | Action |
 | --- | --- |

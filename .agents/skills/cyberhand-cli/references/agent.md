@@ -27,8 +27,8 @@ Use `text`, `image`, `audio` or `video`. Local media paths are encoded automatic
 
 ## Tools available to the model
 
-- Use `read`, `write` and `edit` in the workspace. Shell runs with user privileges by default. `--no-shell` disables it for this request and its children.
-- Use `computer_use` directly or `computer_exec` with an execution profile. Search, `webfetch`, `mcp` and skills follow configuration.
-- Start or guide children with `subagent` actions `start` and `send`. Shell and both desktop tools accept `"background":true`. Shell defaults to 60 seconds. Set `timeout_s` for longer commands.
-- `wait({})` returns the next completion or `idle`. Use `stop({"id":"TASK_ID"})` for one running task.
-- `compact` accepts empty arguments, a `prompt` or a prepared `summary`. `handoff` finishes with `completed`, `text` and optional `files`. The CLI reports `done` or `handoff`.
+- Use `read` for files, media, the session journal and skills. Use `write` and `edit` in the workspace.
+- Use `computer_use` for ordered actions or `computer_exec` to delegate with `exec.model`. Use native search or `websearch`, `webfetch` and `mcp` as configured.
+- `shell` runs as the current user. Set `timeout_s` to change its 60-second default. `--no-shell` disables it for this request and its children.
+- Start or guide a `subagent` with `start` or `send`. For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels one task.
+- Call `compact` alone with `{}`, a `prompt` or a prepared `summary`. Finish with `handoff` alone, supplying `completed`, `text` and optional `files`. The CLI reports `done` or `handoff`.

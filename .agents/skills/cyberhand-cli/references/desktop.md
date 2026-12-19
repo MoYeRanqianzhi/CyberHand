@@ -24,7 +24,7 @@ Full screenshots default to the primary display. Pointer actions use desktop pix
 
 ## Act
 
-Examples after `cyberhand use --session UUID`, using the returned task ID and observed positions.
+Append one action to `cyberhand use --session UUID`. Use the screenshot's `session` and observed positions.
 
 | Action | Arguments |
 | --- | --- |

@@ -4,7 +4,7 @@ Use `~/.cyberhand` or the absolute `CYBERHAND_HOME`. Choose `.json` or `.jsonc` 
 
 ## Select defaults in `config.json`
 
-Use IDs from `cyberhand models`. The example uses the custom profiles below.
+Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.1-flash`, set `OPENCODE_API_KEY`. The example uses the custom profiles below.
 
 ```json
 {
@@ -40,7 +40,9 @@ Use IDs from `cyberhand models`. The example uses the custom profiles below.
 
 Use the service root and actual deployment IDs. Choose `chat` for Chat Completions, `openai` for Responses or `anthropic` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
-Declare actual `input` and `output` modalities. For continuous video set `supports_skydive:true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.
+Set `type` (default `chat`) and list `text`, `image`, `audio` or `video` independently in `input` and `output`. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
+
+For continuous video set `"supports_skydive":true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.
 
 ## Extend `agent` in `config.json`
 
@@ -55,4 +57,4 @@ Declare actual `input` and `output` modalities. For continuous video set `suppor
 }
 ```
 
-Point `skills` to a skill directory or its parent, relative to the configuration home. MCP uses stdio. Set `web_search:true` on a capable model to prefer native search. Otherwise configure `search`. Omit `fetch` for direct public web reads.
+Point `skills` to a skill directory or its parent. Relative paths start at the configuration home. MCP uses stdio. Set `"web_search":true` on a capable model for native search. External services use DeepSeek-compatible `/search` and `/fetch` endpoints. Omit `fetch` for direct public web reads.
