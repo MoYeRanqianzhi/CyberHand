@@ -197,7 +197,7 @@ cargo test --release -p cyberhand-computer-use --test capture measure_screenshot
 cargo test --release -p cyberhand-computer-use --test capture measure_moving_regions -- --ignored --nocapture --test-threads=1
 ```
 
-对比参考像素检查的实现时，在同一台机器上交替运行两个版本的 `measure_jpeg_bands`，比较相同分辨率下的 `bands` 行。`change=panel` 包含可复用的长同色区间，`change=all` 每帧改变整张图。再用 `measure_screenshots` 核对包含读屏的总耗时。
+对比参考像素检查的实现时，在同一台机器上交替运行两个版本的 `measure_jpeg_bands`，比较相同分辨率下的 `bands` 行。`change=panel` 包含可复用的长同色区间，`change=all` 每帧改变整张图。再用 `measure_screenshots` 核对包含读屏的总耗时。源码仓库中的 [AVX2 实测报告](../../docs/jpeg-avx2.md) 给出了手写汇编与 Rust 内建函数的逐帧对照、适用范围和复测示例。
 
 在隔离的 X11 桌面上，可以分别测量启动输入设备及停止监听、建立采集连接及读取首张 320×200 原始画面的开销。每项测 240 次，每次都重新连接并释放资源，不注入输入。给 Xvfb 添加 `-extension MIT-SHM` 或 `-extension RANDR` 可核对缺少相应扩展时的行为。
 
