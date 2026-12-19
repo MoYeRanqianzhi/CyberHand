@@ -678,6 +678,84 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn stopping_at_admission_keeps_only_submitted_speech() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Event, Interaction},
+        },
+        config::Config,
+    };
+    for admitted in [false, true] {
+        let peer = Peer::new().await?;
+        let home = peer.root.path();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (control, ui) = Interaction::new(false, move |event| {
+            tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+        });
+        let run = agent::run_interactive(
+            home.to_owned(),
+            Config::read(home)?,
+            Default::default(),
+            Message {
+                voice: true,
+                content: vec![Part::Audio {
+                    mime: "audio/wav".into(),
+                    data: vec![1, 2, 3],
+                }],
+            },
+            ui,
+        );
+        let editor = async {
+            let Some(Event::Ready { accept, .. }) = events.recv().await else {
+                anyhow::bail!("missing session")
+            };
+            // No poll of the agent between confirming the draft and
+            // stopping. A draft left open must never enter the journal.
+            if admitted {
+                accept.send(Ok(())).unwrap();
+                control.stop();
+                let report = peer.request().await?;
+                assert!(report.audio().is_empty() && report.body.get("tools").is_none());
+                report.say("Stopped.").await?;
+            } else {
+                control.stop();
+                assert!(matches!(events.recv().await, Some(Event::Stopped)));
+                assert!(accept.send(Ok(())).is_err());
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(Box::pin(run), editor)
+        })
+        .await??;
+        assert_eq!(result["reason"], "user_stop");
+        let history = peer.history(&result)?;
+        assert_eq!(peer.recordings()?.len(), usize::from(admitted));
+        assert_eq!(history.contains(r#""role":"interrupted""#), admitted);
+        if admitted {
+            let session = result["session"].as_str().unwrap();
+            let proc = peer
+                .start(&["--session", session, "continue"], None)
+                .await?;
+            let next = peer.request().await?;
+            assert_eq!(next.audio(), ["AQID"]);
+            next.handoff("done").await?;
+            end(proc, true).await?;
+        } else {
+            assert!(!history.contains(r#""role":"user""#));
+            assert!(
+                timeout(Duration::from_millis(50), peer.server.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn accepted_speech_survives_interruption_before_the_next_poll() -> Result<()> {
     use cyberhand::{
         agent::{

@@ -522,12 +522,14 @@ impl App {
                     let _ = accept.send(Err(anyhow!("conversation changed, reload settings")));
                     return Ok(());
                 }
-                // Retain the previous result until admission succeeds.
-                // A failed draft should never dismiss a deliverable.
+                // A concurrent stop can close admission while the session
+                // pin is saved. Only clear input that reached the agent.
+                if accept.send(Ok(())).is_err() {
+                    return Ok(());
+                }
                 self.delivery = None;
                 run.admitted = true;
                 self.admitted(events)?;
-                let _ = accept.send(Ok(()));
             }
             Signal::Interaction(interaction::Event::Present(presentation)) => {
                 if !run.stopping && !presentation.reply.is_closed() {

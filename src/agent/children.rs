@@ -223,7 +223,11 @@ impl Host {
                 json!({"child":id,"call_id":call}),
             )?;
             let handle = tokio::task::spawn_local(async move {
-                Box::pin(host.drive(client, task)).await.map(Output::data)
+                // A child always starts with an empty, private journal.
+                let context = host.admit(&client, task, Default::default())?;
+                Box::pin(host.drive(client, context))
+                    .await
+                    .map(Output::data)
             });
             self.jobs.insert(
                 id.clone(),

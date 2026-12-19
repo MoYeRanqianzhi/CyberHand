@@ -472,18 +472,12 @@ impl Host {
         Ok(())
     }
 
-    async fn drive(&mut self, client: Client, request: String) -> Result<Value> {
-        self.recover()?;
-        let mut history = self.history()?;
-        let instructions = self.instructions(&client);
+    // Record the accepted input synchronously before allowing inference.
+    // A stop may leave only this request and its interruption in the log.
+    fn admit(&mut self, client: &Client, request: String, mut history: History) -> Result<Context> {
+        let instructions = self.instructions(client);
         let tools = self.tools();
-        // Validate retained speech against the selected profile before
-        // the editor clears a draft or confirms a new conversation pin.
-        if let Some(ui) = &self.interaction {
-            ui.start(&self.env.config.models[&self.profile], &self.log.id)
-                .await?;
-        }
-        self.resume_prefix(&client, &instructions, &tools, &mut history)?;
+        self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
         let mut meta = json!({"model":self.profile,"voice":self.voice});
         if let Some((parent, call)) = &self.parent {
@@ -498,13 +492,16 @@ impl Host {
             self.log.record_event("user", &request, meta)?;
             Record::new(self.request_id, request)
         };
-        let context = Context {
+        Ok(Context {
             instructions,
             request,
             local_context: String::new(),
             tools,
             history,
-        };
+        })
+    }
+
+    async fn drive(&mut self, client: Client, context: Context) -> Result<Value> {
         let id = self.log.id.clone();
         let mut stats = Stats::default();
         let result = core::run(&client, &id, context, self, &mut stats).await;
@@ -963,14 +960,44 @@ async fn run_request(
     let local = tokio::task::LocalSet::new();
     let result = local
         .run_until(async {
+            host.check()?;
+            host.recover()?;
+            // Validate retained speech before the editor commits its pin
+            // or clears a draft. Keep one listener across both phases.
+            let history = host.history()?;
+            let stop = async {
+                tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|&stop| stop) => Err(anyhow::anyhow!("user_stop")),
+                    listener = env.monitor() => {
+                        listener?;
+                        anyhow::bail!("stop listener ended unexpectedly")
+                    },
+                }
+            };
+            tokio::pin!(stop);
+            if let Some(ui) = &host.interaction {
+                let mut admission = ui.start(&env.config.models[&profile], &id)?;
+                tokio::select! {
+                    biased;
+                    result = &mut stop => {
+                        // A successful send commits the editor's draft.
+                        // Close first to give a concurrent sender exactly
+                        // one outcome, then journal only accepted input.
+                        admission.close();
+                        if matches!(admission.try_recv(), Ok(Ok(()))) {
+                            host.admit(&client, request, history)?;
+                        }
+                        return result;
+                    }
+                    accepted = &mut admission => accepted.context("editor closed")??,
+                }
+            }
+            let context = host.admit(&client, request, history)?;
             tokio::select! {
                 biased;
-                _ = rx.wait_for(|&stop| stop) => Err(anyhow::anyhow!("user_stop")),
-                listener = env.monitor() => {
-                    listener?;
-                    anyhow::bail!("stop listener ended unexpectedly")
-                },
-                result = Box::pin(host.drive(client, request)) => result,
+                result = stop => result,
+                result = Box::pin(host.drive(client, context)) => result,
             }
         })
         .await;

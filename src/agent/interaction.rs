@@ -168,14 +168,20 @@ impl Interaction {
         self.shared.stopped.clone()
     }
 
-    pub(super) async fn start(&self, model: &Model, session: &str) -> Result<()> {
+    // The owner must be able to close and inspect this receiver if a
+    // stop and the editor's acceptance become ready in the same poll.
+    pub(super) fn start(
+        &self,
+        model: &Model,
+        session: &str,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
         let (accept, rx) = oneshot::channel();
         self.shared.model.get_or_init(|| model.clone());
         (self.post)(Event::Ready {
             session: session.into(),
             accept,
         })?;
-        rx.await.context("editor closed")?
+        Ok(rx)
     }
 
     pub(super) fn stop(&mut self) -> Option<Message> {
