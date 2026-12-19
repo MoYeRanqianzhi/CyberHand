@@ -73,7 +73,10 @@ try {
     $null = & $exe install-aliases | Out-String
     if ($LASTEXITCODE -ne 0) { throw 'Alias installation failed' }
     $pending = @()
-    foreach ($file in Get-ChildItem -LiteralPath $stage -File | Where-Object Extension -In '.exe', '.cmd') {
+    # Git Bash resolves the short names without a file extension.
+    foreach ($file in Get-ChildItem -LiteralPath $stage -File | Where-Object {
+        $_.Extension -in '.exe', '.cmd' -or $_.Name -in 'ch', 'chh'
+    }) {
         $target = Join-Path $Dir $file.Name
         if ($file.Extension -eq '.cmd') {
             foreach ($ext in 'exe', 'com', 'bat', 'ps1') {
@@ -87,7 +90,7 @@ try {
                 throw "Expected a regular file at $target"
             }
             if ((Get-FileHash -LiteralPath $target).Hash -eq (Get-FileHash -LiteralPath $file.FullName).Hash) { continue }
-            if ($file.Extension -eq '.cmd') { throw "Existing command at $target" }
+            if ($file.Extension -ne '.exe') { throw "Existing command at $target" }
             if (-not $Force) { throw "Use -Force to replace $target" }
         }
         $pending += $file

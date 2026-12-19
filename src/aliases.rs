@@ -35,7 +35,7 @@ fn link(dir: &Path, alias: &str, target: &str) -> Result<()> {
 
 #[cfg(windows)]
 fn link(dir: &Path, alias: &str, target: &str) -> Result<()> {
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
 
     // File symlinks can require elevation on Windows. Resolve the program
     // against the command file's own directory, including paths with spaces.
@@ -45,14 +45,31 @@ fn link(dir: &Path, alias: &str, target: &str) -> Result<()> {
             "{alias}.{ext} already exists"
         );
     }
-    let path = dir.join(format!("{alias}.cmd"));
-    let command = format!("@\"%~dp0{target}\" %*\r\n");
-    if path.is_file() {
-        ensure!(
-            !path.is_symlink() && fs::read(path)? == command.as_bytes(),
-            "command already exists"
-        );
-    } else {
+    // PowerShell and cmd resolve .cmd through PATHEXT. Git Bash looks for
+    // the literal name instead. Check both before creating either and use
+    // exclusive creation so a concurrent install cannot clobber a command.
+    let mut missing = Vec::new();
+    for (path, command) in [
+        (
+            dir.join(format!("{alias}.cmd")),
+            format!("@\"%~dp0{target}\" %*\r\n"),
+        ),
+        (
+            dir.join(alias),
+            format!("#!/bin/sh\nexec \"${{0%/*}}/{target}\" \"$@\"\n"),
+        ),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(
+                meta.is_file() && fs::read(&path)? == command.as_bytes(),
+                "command already exists at {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => missing.push((path, command)),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for (path, command) in missing {
         fs::File::create_new(path)?.write_all(command.as_bytes())?;
     }
     Ok(())
@@ -81,6 +98,10 @@ mod tests {
                     fs::read_to_string(dir.join(format!("{name}.cmd")))?,
                     format!("@\"%~dp0{target}.exe\" %*\r\n")
                 );
+                assert_eq!(
+                    fs::read_to_string(dir.join(name))?,
+                    format!("#!/bin/sh\nexec \"${{0%/*}}/{target}.exe\" \"$@\"\n")
+                );
             }
         }
         Ok(())
@@ -95,6 +116,21 @@ mod tests {
         fs::write(&path, "other command")?;
         assert!(install(dir).is_err());
         assert_eq!(fs::read_to_string(path)?, "other command");
+        #[cfg(windows)]
+        assert!(!dir.join("ch").exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_git_bash_conflict_leaves_cmd_untouched() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        fs::write(dir.join("cyberhand.exe"), [])?;
+        fs::write(dir.join("ch"), "other command")?;
+        assert!(install(dir).is_err());
+        assert_eq!(fs::read_to_string(dir.join("ch"))?, "other command");
+        assert!(!dir.join("ch.cmd").exists());
         Ok(())
     }
 }
