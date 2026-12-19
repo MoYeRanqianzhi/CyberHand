@@ -204,6 +204,7 @@ fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     fs::write(
         home.join("auth.json"),
         r#"{
+        "deepseek":{"api_key":"speech-only"},
         "opencode-go":{"api_key":"original-only"},
         "lab":{"api_key":"provider-only"}
     }"#,
@@ -211,6 +212,7 @@ fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     fs::write(
         home.join("models.json"),
         r#"{"providers":{
+        "deepseek":{"base_url":"http://127.0.0.1:9001/v1"},
         "opencode-go":{"base_url":"http://127.0.0.1:9000/v1"},
         "lab":{"base_url":"https://lab.invalid/v1","api_key_env":"CYBERHAND_TEST_MISSING_52A28",
             "models":[{"id":"default"},{"id":"other","base_url":"https://other.invalid/v1"},
@@ -219,7 +221,12 @@ fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     }}"#,
     )?;
     let cfg = Config::read(home)?;
-    for name in ["opencode-go/deepseek-v4.1-flash", "lab/other", "lab/video"] {
+    for name in [
+        "deepseek/tts",
+        "opencode-go/deepseek-v4.1-flash",
+        "lab/other",
+        "lab/video",
+    ] {
         assert!(cfg.models[name].api_key_env.is_none());
         assert!(cfg.models[name].key(home)?.is_none());
     }

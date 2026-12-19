@@ -2,7 +2,7 @@
 //! device, session directory or model credentials are needed by these tests.
 use anyhow::Result;
 use cyberhand_config::{Api, Config, Input, Route, Vision};
-use cyberhand_model_api::{Client, Event, Exchange, Observation, Prompt, Tool};
+use cyberhand_model_api::{Client, Event, Exchange, Observation, Prompt, Speech, Tool};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs};
 use tokio::{
@@ -264,7 +264,6 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
 #[tokio::test]
 async fn speech_only_sends_explicit_text_and_preserves_split_samples() -> Result<()> {
     use cyberhand_config::Modality;
-    use cyberhand_model_api::Speech;
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let mut cfg = config("chat", &format!("http://{}/v1/", server.local_addr()?))?;
     let model = cfg.models.get_mut("test/flash").unwrap();
@@ -280,7 +279,7 @@ async fn speech_only_sends_explicit_text_and_preserves_split_samples() -> Result
                 req,
                 json!({"input":"Hello","voice":"test-voice","model":"flash","response_format":"pcm"})
             );
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n{body}0\r\n\r\n").as_bytes()).await?;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n{body}0\r\n\r\n").as_bytes()).await?;
         }
         anyhow::Ok(())
     };
@@ -299,5 +298,99 @@ async fn speech_only_sends_explicit_text_and_preserves_split_samples() -> Result
         anyhow::Ok(())
     };
     tokio::try_join!(serve, request)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deepseek_sends_only_utterance_and_voice_and_streams_before_eof() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let home = tempfile::tempdir()?;
+    let mut cfg = Config::read(home.path())?;
+    let model = cfg.models.get_mut("deepseek/tts").unwrap();
+    assert_eq!(model.base_url, "https://api.deepseek.com/v1");
+    assert_eq!(model.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+    assert!(!model.tools);
+    assert!(Speech::validate(model, "unlisted").is_err());
+    model.base_url = format!("http://{}/v1/", server.local_addr()?);
+    for voice in ["stella", "tide"] {
+        let text = "你好，CyberHand。";
+        let reply = async {
+            let (mut socket, headers, body) = receive(&server).await?;
+            assert!(headers.starts_with("post /v1/tools/tts "));
+            assert!(headers.contains("authorization: bearer test-value\r\n"));
+            assert_eq!(body, json!({"text":text, "voice_id":voice, "format":"pcm"}));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: Audio/PCM; rate=24000\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n").await?;
+            anyhow::Ok(socket)
+        };
+        let (mut stream, mut socket) =
+            tokio::try_join!(Speech::start(model, Some("test-value"), voice, text), reply)?;
+        // Don't send the final byte until the first sample was delivered.
+        assert_eq!(stream.next_pcm().await?.unwrap(), b"ab");
+        socket.write_all(b"1\r\nd\r\n0\r\n\r\n").await?;
+        assert_eq!(stream.next_pcm().await?.unwrap(), b"cd");
+        assert!(stream.next_pcm().await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn speech_rejects_redirects_error_bodies_and_wrong_formats() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let home = tempfile::tempdir()?;
+    let mut cfg = Config::read(home.path())?;
+    let model = cfg.models.get_mut("deepseek/tts").unwrap();
+    model.base_url = format!("http://{}/v1", server.local_addr()?);
+    for (response, expected) in [
+        (
+            "307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\n\r\n",
+            "HTTP 307",
+        ),
+        (
+            "503 Unavailable\r\nContent-Length: 6\r\n\r\nsecret",
+            "HTTP 503",
+        ),
+        (
+            "200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 4\r\n\r\nRIFF",
+            "expected raw speech PCM",
+        ),
+        (
+            "200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 99999999\r\n\r\n",
+            "speech too long",
+        ),
+    ] {
+        let reply = async {
+            let (mut socket, _, _) = receive(&server).await?;
+            socket
+                .write_all(format!("HTTP/1.1 {response}").as_bytes())
+                .await?;
+            anyhow::Ok(())
+        };
+        let request = async {
+            let mut stream = Speech::start(model, Some("secret"), "stella", "Private").await?;
+            while stream.next_pcm().await?.is_some() {}
+            anyhow::Ok(())
+        };
+        let (sent, result) = tokio::join!(reply, request);
+        sent?;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("secret") && !error.contains("Private"));
+    }
+    // Even a whole number of samples is incomplete if the server closes
+    // before the advertised length. Fail the stream after the first block.
+    let reply = async {
+        let (mut socket, _, _) = receive(&server).await?;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 8\r\n\r\nabcd",
+            )
+            .await?;
+        anyhow::Ok(socket)
+    };
+    let (mut stream, socket) =
+        tokio::try_join!(Speech::start(model, None, "tide", "Hello"), reply)?;
+    assert_eq!(stream.next_pcm().await?.unwrap(), b"abcd");
+    drop(socket);
+    assert!(stream.next_pcm().await.is_err());
     Ok(())
 }

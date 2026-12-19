@@ -649,6 +649,15 @@ mod tests {
         }
         assert!(controls.app.speech.is_some());
         assert!(!controls.profiles.contains_key("local/tts"));
+        // The built-in synthesis profile works without a local model entry
+        // or credential lookup and never appears among conversational models.
+        for (voice, valid) in [("stella", true), ("tide", true), ("unknown", false)] {
+            let app = serde_json::json!({"speech":{"model":"deepseek/tts","voice":voice}});
+            fs::write(root.join("app.json"), app.to_string())?;
+            assert_eq!(controls.load(root).is_ok(), valid);
+        }
+        assert_eq!(controls.app.speech.as_ref().unwrap().voice, "tide");
+        assert!(!controls.profiles.contains_key("deepseek/tts"));
         Ok(())
     }
 

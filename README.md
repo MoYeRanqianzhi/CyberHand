@@ -178,7 +178,7 @@ Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `f
 
 ```json
 {
-  "speech": { "model": "local/narrate", "voice": "speaker" },
+  "speech": { "model": "deepseek/tts", "voice": "stella" },
   "voice_wake": {
     "enabled": false,
     "url": "ws://127.0.0.1:8765/v1/wake",
@@ -188,7 +188,10 @@ Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `f
 }
 ```
 
-**语音播报**需在 `models.json` 对应服务商的 `models` 列表中声明语音模型，例如 `{"id":"narrate","type":"tts","input":["text"],"output":["audio"]}`。将 `speech.model` 和 `speech.voice` 换成实际的服务商、模型和音色。支持 `chat` 或 `openai` 服务商下的 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。服务返回 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM，Harness 边接收边播放。
+**语音播报**让主模型可以调用 `speak`。Harness 只提交需要朗读的文字，边接收边播放。可以要求“请用语音回答”。语音提问无法播放时会显示文字问题。
+
+- 内置 `deepseek/tts` 调用 [DeepSeek 语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。设置 `DEEPSEEK_API_KEY` 或在本机 `auth.json` 中添加 `"deepseek":{"api_key":"在本机填写"}`。音色可选 `stella`（海星，女声）或 `tide`（暗潮，男声）。无需修改主模型或 `models.json`。
+- 使用 OpenAI 兼容服务时，在 `models.json` 对应的 `chat` 或 `openai` 服务商下添加 `{"id":"narrate","type":"tts","input":["text"],"output":["audio"]}`，再将 `speech.model` 设为对应的 `服务商/narrate`，填写服务支持的 `speech.voice`。接口为 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。返回值应为 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM。
 
 **语音唤醒会持续发送待命期间的麦克风音频。** 请只在信任检测服务时开启。配置接口后可用 `/settings` 或 `enabled: true` 启用。需要已选主模型，且能使用原声或转写。待命时可隐藏运行。打开手动编辑器、播报或执行普通任务会暂停监听。等待语音回答时也能使用唤醒词。
 

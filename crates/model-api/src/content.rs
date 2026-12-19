@@ -219,14 +219,16 @@ pub(super) fn image(api: Api, mime: &str, data: &[u8]) -> Value {
 mod tests {
     use super::*;
     use crate::{Client, Prompt, Tool};
-    use cyberhand_config::{Config, Modality::*};
+    use cyberhand_config::Modality::*;
     use std::collections::VecDeque;
 
     #[test]
     fn verify_modalities_before_encoding_and_omit_media_from_summaries() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut cfg = Config::read(dir.path())?;
-        let model = cfg.models.values_mut().next().unwrap();
+        // Start with a known vision profile, independent of catalog ordering.
+        let model = &mut serde_json::from_value::<Model>(json!({
+            "id":"vision", "type":"chat", "tools":true, "base_url":"https://example.test/v1",
+            "input":["text","image"], "output":["text"]
+        }))?;
         let parts = || {
             serde_json::from_value::<Vec<Part>>(json!([
             {"type":"text","text":"Question"},{"type":"image","mime":"image/png","data":"AQID"},

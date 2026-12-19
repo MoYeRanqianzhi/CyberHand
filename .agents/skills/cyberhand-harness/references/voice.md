@@ -25,16 +25,16 @@ Merge the desired sections into `app.json`. Use HTTPS or WSS for remote services
 }
 ```
 
-**Spoken replies** require a TTS entry in a `chat` or `openai` provider's `models` array in `models.json`.
+**Spoken replies** enable the agent's `speak` tool. For built-in DeepSeek TTS, set `DEEPSEEK_API_KEY` or supply the `deepseek` entry in private `auth.json`. Choose `stella` or `tide` in `app.json`.
+
+```json
+{"speech":{"model":"deepseek/tts","voice":"stella"}}
+```
+
+For OpenAI-compatible speech, add a TTS entry to the `chat` or `openai` provider's `models` array in `models.json`. Select `provider/narrate` and a supported voice in `app.json`.
 
 ```json
 {"id":"narrate","type":"tts","input":["text"],"output":["audio"]}
-```
-
-Select that profile and voice in `app.json` to offer `speak` to the agent.
-
-```json
-{"speech":{"model":"example/narrate","voice":"speaker"}}
 ```
 
 **Voice wake** continuously sends standby microphone audio to the detector when enabled. Configure the detector, turn service and keywords, then enable listening in `/settings` with the user's consent.
