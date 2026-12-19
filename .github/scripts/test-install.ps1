@@ -1,24 +1,27 @@
 # Run the documented commands from independent prefixes, including paths
 # with spaces. Keep npm and all other runtimes off PATH during each smoke test.
-param([string] $Tag, [string] $Registry)
+param([string] $Tag, [string] $Registry, [string] $Cpu)
 $ErrorActionPreference = 'Stop'
 $version = $Tag.Substring(1)
 $dist = (Resolve-Path 'target/dist').Path
 $extension = if ($IsWindows) { '.exe' } else { '' }
-$assetSuffix = if ($IsWindows) { '-windows-x64.exe' } else { '-linux-x64' }
+$platform = if ($IsWindows) { 'windows-x64' } else { 'linux-x64' }
+$level = if ($Cpu -eq 'v1') { '' } else { "-$Cpu" }
+$probe = "cyberhand-cpu-$platform$extension"
 $root = [IO.Directory]::CreateTempSubdirectory('cyberhand installs ').FullName
 $programs = @{
     cli = @('cyberhand', 'ch')
     harness = @('cyberhand-harness', 'chh')
 }
 
-function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
+function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, $NativeSuffix = '') {
     $pathBefore = $env:PATH
     $profileBefore = $env:USERPROFILE
     $homeBefore = $env:HOME
     try {
         $env:PATH = $Bin
         $env:HOME = $env:USERPROFILE = $Bin
+        if (Test-Path -LiteralPath "$Bin/$probe") { throw 'CPU detector left on PATH' }
         foreach ($component in $programs.Keys) {
             $program, $short = $programs[$component]
             if ($component -notin $Components) {
@@ -28,23 +31,30 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
             if (Test-Path -LiteralPath "$Bin/$short.exe") { throw "Duplicate $short.exe" }
             $installed = "$Bin/$program$extension"
             if ($NpmRoot) {
-                $package = "$NpmRoot/node_modules/cyberhand-$component"
-                $files = @(Get-ChildItem -LiteralPath "$package/bin" -File)
-                # A Windows GUI also has a small batch file to wait for its
-                # exit. All other files must be the one platform binary.
-                $native = @($files | Where-Object Length -GT 1024)
-                if ($native.Count -ne 1 -or $files.Name -contains "$program.linux") { throw "Unexpected files in $package/bin" }
-                $installed = $native[0].FullName
-                if (-not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) { throw "Missing npm skill for $component" }
+                $package = "$NpmRoot/node_modules/cyberhand-$component$NativeSuffix"
+                # Both commands must share the one verified application.
+                # The CPU detector is small and never installed on PATH.
+                $installed = if ($NativeSuffix -or $IsWindows) { "$package/bin/$program$extension" } else { "$package/bin/$program.cmd" }
+                $binaries = @(Get-ChildItem -LiteralPath $package -File -Recurse | Where-Object Length -GT 1MB)
+                if ($binaries.Count -ne 1 -or $binaries[0].FullName -ne [IO.Path]::GetFullPath($installed)) {
+                    throw "Unexpected native files in $package"
+                }
+                if (-not $NativeSuffix -and -not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) {
+                    throw "Missing npm skill for $component"
+                }
+                if (-not (Test-Path -LiteralPath "$package/native-notices.txt")) { throw "Missing notices for $component" }
             }
-            # Both installers must deliver exactly the bytes verified for
-            # this platform, even when npm renames the Linux executable.
-            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$dist/$program$assetSuffix").Hash) {
+            # The script and npm must deliver the same verified bytes.
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$dist/$program-$platform$Tier$extension").Hash) {
                 throw "Installed program differs from the release asset at $installed"
             }
             foreach ($command in $program, $short) {
                 $reported = (& $command --version | Out-String).Trim()
                 if ($LASTEXITCODE -ne 0 -or $reported -cne "$program $version") { throw "Unexpected $command version $reported" }
+                if ($IsWindows) {
+                    $reported = & $env:ComSpec /d /c "$command --version"
+                    if ($LASTEXITCODE -ne 0 -or $reported -cne "$program $version") { throw "cmd cannot run $command" }
+                }
             }
             & $short skill install $component | Out-String
             if ($LASTEXITCODE -ne 0) { throw "Cannot install skill from $short" }
@@ -68,24 +78,51 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
     }
 }
 
-# A damaged second download must leave even the valid first command uninstalled.
+# Reject a damaged detector before starting it. A damaged second program
+# must also leave even the valid first command uninstalled.
 $broken = (New-Item -ItemType Directory -Path "$root/broken").FullName
 $rejected = "$root/rejected"
-Copy-Item -LiteralPath "$dist/SHA256SUMS", "$dist/cyberhand$assetSuffix" -Destination $broken
-Set-Content -LiteralPath "$broken/cyberhand-harness$assetSuffix" -Value 'truncated'
-$expected = "SHA256 mismatch for cyberhand-harness$assetSuffix"
-if ($IsWindows) {
-    try {
-        & "$dist/install.ps1" -From $broken -Version $Tag -Dir $rejected
-        throw 'Accepted damaged program'
-    } catch {
-        if ($_.Exception.Message -cne $expected) { throw }
+Copy-Item -LiteralPath "$dist/SHA256SUMS", "$dist/cyberhand-$platform$extension" -Destination $broken
+foreach ($file in "cyberhand-harness-$platform$extension", $probe) {
+    Set-Content -LiteralPath "$broken/$file" -Value 'truncated'
+    $expected = "SHA256 mismatch for $file"
+    if ($IsWindows) {
+        try {
+            & "$dist/install.ps1" -From $broken -Version $Tag -Dir $rejected
+            throw 'Accepted damaged download'
+        } catch {
+            if ($_.Exception.Message -cne $expected) { throw }
+        }
+    } else {
+        $message = sh "$dist/install.sh" --from $broken --version $Tag --dir $rejected 2>&1
+        if ($LASTEXITCODE -eq 0 -or "$message" -cne $expected) { throw "Expected $expected, got $message" }
     }
-} else {
-    $message = sh "$dist/install.sh" --from $broken --version $Tag --dir $rejected 2>&1
-    if ($LASTEXITCODE -eq 0 -or "$message" -cne $expected) { throw "Expected $expected, got $message" }
+    if (Get-ChildItem -LiteralPath $rejected -Force) { throw 'Partial installation after checksum failure' }
 }
-if (Get-ChildItem -LiteralPath $rejected -Force) { throw 'Partial installation after checksum failure' }
+
+# Explicit selections must work up to the detected level. Above that level
+# the installer must refuse before starting an incompatible application.
+foreach ($choice in 'v1', 'v2', 'v3', 'v4') {
+    $bin = Join-Path $root "pinned $choice"
+    $expected = "This machine supports $Cpu, requested $choice"
+    if ($IsWindows) {
+        try {
+            & "$dist/install.ps1" both -Cpu $choice -From $dist -Version $Tag -Dir $bin
+        } catch {
+            if ($choice -le $Cpu -or $_.Exception.Message -cne $expected) { throw }
+            continue
+        }
+    } else {
+        $message = sh "$dist/install.sh" both --cpu $choice --from $dist --version $Tag --dir $bin 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            if ($choice -le $Cpu -or "$message" -cne $expected) { throw "$message" }
+            continue
+        }
+    }
+    if ($choice -gt $Cpu) { throw "Accepted unsupported $choice" }
+    $tier = if ($choice -eq 'v1') { '' } else { "-$choice" }
+    Test-CyberHandCommands $bin @('cli', 'harness') -Tier $tier
+}
 
 foreach ($selection in 'cli', 'harness', 'both') {
     $components = if ($selection -eq 'both') { 'cli', 'harness' } else { $selection }
@@ -98,18 +135,31 @@ foreach ($selection in 'cli', 'harness', 'both') {
     }
     Test-CyberHandCommands $bin $components
 
-    $prefix = (New-Item -ItemType Directory -Path "$root/npm $selection").FullName
-    # A fresh Unix prefix lacks the lib directory npm inspects before
-    # resolving global packages. Windows uses the prefix itself.
-    if (-not $IsWindows) { [void](New-Item -ItemType Directory -Path "$prefix/lib") }
-    $names = @($components | ForEach-Object { "cyberhand-$_" })
-    $allow = $names -join ','
-    npm install --global --prefix $prefix --registry $Registry --no-audit --no-fund --fetch-retries=0 `
-        --strict-allow-scripts "--allow-scripts=$allow" @names
-    if ($LASTEXITCODE -ne 0) { throw "npm install failed for $selection" }
-    if ($IsWindows) {
-        Test-CyberHandCommands $prefix $components $prefix
-    } else {
-        Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib"
+    # A direct native install must provide the same public commands in an
+    # environment that does not permit any npm lifecycle scripts.
+    $suffixes = @('')
+    if ($selection -eq 'both') {
+        $suffixes += if ($IsWindows) { "-win32-x64$level" } else { "-linux-x64-gnu$level" }
+    }
+    foreach ($suffix in $suffixes) {
+        $prefix = (New-Item -ItemType Directory -Path "$root/npm $selection$suffix").FullName
+        # A fresh Unix prefix lacks the lib directory npm inspects before
+        # resolving global packages. Windows uses the prefix itself.
+        if (-not $IsWindows) { [void](New-Item -ItemType Directory -Path "$prefix/lib") }
+        $names = @($components | ForEach-Object { "cyberhand-$_$suffix" })
+        $options = @('--global', '--prefix', $prefix, '--registry', $Registry, '--cache', "$root/npm-cache",
+            '--no-audit', '--no-fund', '--fetch-retries=0')
+        if ($suffix) {
+            $options += '--ignore-scripts'
+        } else {
+            $options += '--strict-allow-scripts', '--include=optional', "--allow-scripts=$($names -join ',')"
+        }
+        npm install @options @names
+        if ($LASTEXITCODE -ne 0) { throw "npm install failed for $names" }
+        if ($IsWindows) {
+            Test-CyberHandCommands $prefix $components $prefix -NativeSuffix $suffix
+        } else {
+            Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib" -NativeSuffix $suffix
+        }
     }
 }

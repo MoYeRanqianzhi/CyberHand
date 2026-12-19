@@ -39,6 +39,17 @@ def check_jpeg(profile):
                   if re.fullmatch(r"(?:/clang:)?[-/]O(?:[0-3dgsxz]|fast)?", flag)}
         if levels != {optimization}:
             raise SystemExit(f"{cache}: expected {optimization}, found {flags}")
+        # A Rust CPU flag alone does not select the native codec's target.
+        # A stale CMake cache must not silently mix two instruction sets.
+        tier = os.environ.get("CPU_LEVEL")
+        if tier:
+            march = ("/clang:" if windows else "") + f"-march=x86-64-{tier}"
+            # The baseline uses the toolchain default. Also reject a
+            # second flag that could override the requested level.
+            targets = {flag for flag in flags
+                       if flag.startswith(("-march=", "/clang:-march=", "/arch:", "-arch:"))}
+            if targets != (set() if tier == "v1" else {march}):
+                raise SystemExit(f"{cache}: expected x86-64-{tier}, found {flags}")
         for key, value in required.items():
             if settings.get(key) != value:
                 raise SystemExit(f"{cache}: expected {key}={value}, found {settings.get(key)}")
@@ -123,16 +134,32 @@ def package(tag, source=Path("target/release")):
     output = Path("target/dist").resolve()
     output.mkdir(parents=True, exist_ok=True)
 
+    # An explicit Cargo target keeps build scripts and proc macros runnable
+    # even when the hosted runner lacks the requested AVX-512 subsets.
+    # The detector itself is compiled once per job for the baseline ISA.
+    tier = os.environ.get("CPU_LEVEL", "v1")
+    suffix = {"v1": "", "v2": "-v2", "v3": "-v3", "v4": "-v4"}[tier]
+    probe = Path("target") / ("cyberhand-cpu" + extension)
+    check_imports(probe)
+    supported = subprocess.check_output([probe], text=True).strip()
+    if not re.fullmatch("v[1-4]", supported):
+        raise SystemExit("Invalid CPU level")
+    if tier == "v1":
+        shutil.copy2(probe, output / f"cyberhand-cpu-{platform}{extension}")
+
     # Check the installed name used by the command and its aliases. The
     # release URL carries the version and the filename identifies the CPU.
     for program in ("cyberhand", "cyberhand-harness"):
         binary = source / (program + extension)
         # Loader warnings can accompany a successful exit and pollute every
         # invocation. Surface them alongside the version in a failed check.
-        version = check_executable(binary)
-        if version != f"{program} {tag.removeprefix('v')}":
-            raise SystemExit(f"Unexpected binary version for {tag}: {version}")
-        asset = output / f"{program}-{platform}{extension}"
+        if tier <= supported:
+            version = check_executable(binary)
+            if version != f"{program} {tag.removeprefix('v')}":
+                raise SystemExit(f"Unexpected binary version for {tag}: {version}")
+        else:
+            print(f"Static checks only for {tier} on {supported} runner:", check_imports(binary))
+        asset = output / f"{program}-{platform}{suffix}{extension}"
         shutil.copy2(binary, asset)
         print(asset)
 

@@ -1,43 +1,107 @@
-// Serve only the two packed tarballs on loopback. npm matches script
-// permissions against the registry URL, so a file: install cannot test
-// the same --allow-scripts commands users run against npmjs.org.
-const { createServer } = require('node:http')
-const { createHash } = require('node:crypto')
-const { readFileSync } = require('node:fs')
-const { execFileSync, spawn } = require('node:child_process')
+// Serve the tested archives on loopback. A file: install would bypass the
+// registry resolution and script-permission checks used by npm users.
 const assert = require('node:assert/strict')
+const { execFileSync, spawn } = require('node:child_process')
+const { createHash } = require('node:crypto')
+const { chmodSync, createReadStream, readFileSync } = require('node:fs')
+const { createServer } = require('node:http')
 
 const [tag] = process.argv.slice(2)
 const version = tag.slice(1)
+const entries = ['cyberhand-cli', 'cyberhand-harness']
+const targets = { 'linux-x64-gnu': 'linux-x64', 'win32-x64': 'windows-x64' }
+const levels = ['', '-v2', '-v3', '-v4']
+const host = process.platform === 'win32' ? 'win32-x64' : 'linux-x64-gnu'
+const dist = 'target/dist/'
+const hash = (algo, file, format) => createHash(algo).update(readFileSync(dist + file)).digest(format)
+
+// Every selectable native package must be tied to exactly the corresponding
+// release asset. This also checks packages above the runner's own CPU level.
+const assets = new Map()
+const probes = {}
+for (const [target, platform] of Object.entries(targets)) {
+  const ext = target === 'win32-x64' ? '.exe' : ''
+  probes['cyberhand-cpu-' + target] = version
+  assets.set('cyberhand-cpu-' + target, 'cyberhand-cpu-' + platform + ext)
+  for (const name of entries) {
+    const program = name === 'cyberhand-cli' ? 'cyberhand' : name
+    for (const level of levels) {
+      assets.set(name + '-' + target + level, program + '-' + platform + level + ext)
+    }
+  }
+}
+const detector = dist + assets.get('cyberhand-cpu-' + host)
+if (process.platform === 'linux') chmodSync(detector, 0o755)
+const cpu = execFileSync(detector, { encoding: 'utf8' }).trim()
+assert.match(cpu, /^v[1-4]$/)
+const suffix = cpu === 'v1' ? '' : '-' + cpu
+
+const downloads = new Set()
 const routes = new Map()
 const server = createServer((request, response) => {
   const data = routes.get(request.url)
-  if (!data) response.writeHead(404)
-  response.end(data)
+  if (!data) return response.writeHead(404).end()
+  if (request.url.endsWith('.tgz')) {
+    downloads.add(request.url.split('/')[1])
+    // Stream the chosen files only. A runner need not retain every build
+    // for both systems and all instruction sets in memory at once.
+    createReadStream(dist + data).pipe(response)
+  } else {
+    response.end(data)
+  }
 })
 server.listen(0, '127.0.0.1', () => {
   const registry = 'http://127.0.0.1:' + server.address().port
-  for (const name of ['cyberhand-cli', 'cyberhand-harness']) {
+  for (const name of [...entries, ...assets.keys()]) {
     const file = name + '-' + version + '.tgz'
-    const path = 'target/dist/' + file
-    const manifest = JSON.parse(execFileSync('tar', ['-xOf', path, 'package/package.json']))
+    const manifest = JSON.parse(execFileSync('tar', ['-xOf', dist + file, 'package/package.json']))
     assert.equal(manifest.name, name)
     assert.equal(manifest.version, version)
-    const bytes = readFileSync(path)
-    const route = '/' + name + '/-/' + file
-    manifest.dist = {
-      integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
-      tarball: registry + route,
+    if (name in probes) {
+      assert.equal(manifest.bin, undefined)
+    } else {
+      // Check both names even for a platform or level the runner cannot start.
+      const cli = name.startsWith('cyberhand-cli')
+      const program = cli ? 'cyberhand' : 'cyberhand-harness'
+      let command = 'bin/' + program
+      if (cli && name.includes('-win32-')) command += '.exe'
+      else if (!name.includes('-linux-')) command += '.cmd'
+      assert.deepEqual(manifest.bin, { [program]: command, [cli ? 'ch' : 'chh']: command })
     }
-    routes.set(route, bytes)
+    if (entries.includes(name)) {
+      assert.deepEqual(manifest.optionalDependencies, probes)
+      const hashes = {}
+      for (const [pkg, asset] of assets) {
+        if (pkg.startsWith(name + '-') || pkg in probes) hashes[pkg] = hash('sha256', asset, 'hex')
+      }
+      assert.deepEqual(manifest.cyberhandSha256, hashes)
+      // A reused build directory could silently ship one binary under
+      // several CPU labels while all per-file checksums still matched.
+      assert.equal(new Set(Object.values(hashes)).size, Object.keys(hashes).length,
+        'Duplicate CPU builds for ' + name)
+    } else {
+      const linux = name.includes('-linux-x64-gnu')
+      assert.deepEqual(manifest.os, [linux ? 'linux' : 'win32'])
+      assert.deepEqual(manifest.cpu, ['x64'])
+      assert.deepEqual(manifest.libc, linux ? ['glibc'] : undefined)
+      assert.equal(manifest.scripts, undefined)
+    }
+    const route = '/' + name + '/-/' + file
+    manifest.dist = { integrity: 'sha512-' + hash('sha512', file, 'base64'), tarball: registry + route }
+    routes.set(route, file)
     routes.set('/' + name, JSON.stringify({
       name, versions: { [version]: manifest }, 'dist-tags': { latest: version },
     }))
   }
-  const test = spawn('pwsh', ['-NoProfile', '-File', '.github/scripts/test-install.ps1', tag, registry],
+  const test = spawn('pwsh', ['-NoProfile', '-File', '.github/scripts/test-install.ps1', tag, registry, cpu],
     { stdio: 'inherit' })
   test.on('exit', code => {
     server.close()
     process.exitCode = code ?? 1
+    if (code === 0) {
+      const native = entries.map(name => name + '-' + host + suffix)
+      assert.deepEqual(downloads, new Set([...entries, 'cyberhand-cpu-' + host, ...native]))
+      console.log('Downloaded packages:', [...downloads].sort().join(', '))
+    }
   })
 })

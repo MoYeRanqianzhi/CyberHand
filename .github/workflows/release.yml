@@ -83,29 +83,73 @@ jobs:
           if-no-files-found: error
 
   build:
-    name: Package (${{ matrix.os }})
+    name: Package (${{ matrix.os }}, ${{ matrix.cpu }})
     needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      CPU_LEVEL: ${{ matrix.cpu }}
     strategy:
       fail-fast: false
       matrix:
         # Keep the Linux build on glibc 2.35. Linking on 24.04 adds weak
         # GLIBC_2.39 imports that print loader warnings on Debian 12.
         os: [ubuntu-22.04, windows-2025]
+        cpu: [v1, v2, v3, v4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/native-tools
+      - name: Build the baseline CPU detector and select target flags
+        id: cpu
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          target=$(rustc -vV | awk '/^host:/ { print $2 }')
+          echo "HOST_TRIPLE=$target" >> "$GITHUB_ENV"
+          mkdir -p target
+          # RUSTFLAGS overrides .cargo/config.toml. Preserve the static
+          # runtime flags and keep the detector itself at the baseline.
+          case "$target" in
+            x86_64-pc-windows-msvc)
+              ext=.exe
+              rustflags='-C target-feature=+crt-static'
+              march="/clang:-march=x86-64-$CPU_LEVEL" ;;
+            x86_64-unknown-linux-gnu)
+              ext=
+              rustflags='-C link-arg=-l:libstdc++.a'
+              march="-march=x86-64-$CPU_LEVEL" ;;
+            *) exit 1 ;;
+          esac
+          read -ra flags <<< "$rustflags"
+          rustc --edition=2024 -D warnings "${flags[@]}" --test .github/scripts/cpu.rs -o "target/cpu-tests$ext"
+          "target/cpu-tests$ext"
+          rustc --edition=2024 -D warnings "${flags[@]}" -C opt-level=z -C strip=symbols -C panic=abort \
+            .github/scripts/cpu.rs -o "target/cyberhand-cpu$ext"
+          supported=$("target/cyberhand-cpu$ext")
+          [[ $supported =~ ^v[1-4]$ ]]
+          if [[ $CPU_LEVEL > $supported ]]; then
+            echo "::notice::Checking imports only for $CPU_LEVEL on a $supported runner"
+          else
+            echo 'runnable=true' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ $CPU_LEVEL != v1 ]]; then
+            echo "RUSTFLAGS=$rustflags -C target-cpu=x86-64-$CPU_LEVEL" >> "$GITHUB_ENV"
+            for lang in C CXX; do
+              echo "${lang}FLAGS_${target//-/_}=$march" >> "$GITHUB_ENV"
+            done
+          fi
       - name: Install the native CLI and Harness with Cargo
         shell: bash
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          cargo install --locked --path . --target-dir target --root target/installed
-          cargo install --locked --path crates/harness --target-dir target --root target/harness
+          # With --target, proc macros and build scripts use the host ISA.
+          cargo install --locked --target "$HOST_TRIPLE" --path . --target-dir target --root target/installed
+          cargo install --locked --target "$HOST_TRIPLE" --path crates/harness --target-dir target --root target/harness
       - name: Test each Cargo package on its own
+        if: steps.cpu.outputs.runnable == 'true'
         shell: pwsh
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -121,8 +165,9 @@ jobs:
       - name: Install Harness alongside the CLI
         shell: bash
         run: |
-          cargo install --locked --path crates/harness --target-dir target --root target/installed
+          cargo install --locked --target "$HOST_TRIPLE" --path crates/harness --target-dir target --root target/installed
       - name: Check the Cargo aliases with only the install directory on PATH
+        if: steps.cpu.outputs.runnable == 'true'
         shell: pwsh
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -134,6 +179,7 @@ jobs:
           if ((chh --version | Out-String).Trim() -ne "cyberhand-harness $($env:TAG.Substring(1))") { throw 'Unexpected chh' }
           if ((Test-Path "$env:PATH/ch.exe") -or (Test-Path "$env:PATH/chh.exe")) { throw 'Unexpected duplicate executable' }
       - name: Check the short commands in Bash
+        if: steps.cpu.outputs.runnable == 'true'
         shell: bash
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -142,7 +188,8 @@ jobs:
           test "$(ch --version)" = "cyberhand ${TAG#v}"
           test "$(chh --version)" = "cyberhand-harness ${TAG#v}"
       - name: Verify the optimized JPEG build
-        run: python .github/scripts/package.py --check-jpeg target/release
+        shell: bash
+        run: python .github/scripts/package.py --check-jpeg "target/$HOST_TRIPLE/release"
       - name: Stage and test both standalone executables
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -150,7 +197,7 @@ jobs:
         run: python .github/scripts/package.py "$TAG" target/installed/bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-${{ runner.os }}
+          name: native-${{ runner.os }}-${{ matrix.cpu }}
           path: target/dist/*
           if-no-files-found: error
           compression-level: 0
@@ -179,18 +226,21 @@ jobs:
           NPM_TAG: ${{ needs.version.outputs.npm_tag }}
         run: |
           cp install.sh install.ps1 target/dist/
-          # One release notice accompanies all four independent downloads.
+          # One release notice accompanies all independent downloads.
           # The native programs do not need to load it at runtime.
           { cat LICENSE; echo; cat docs/native-notices.txt; } > target/dist/LICENSE.txt
           (
             cd target/dist
-            sha256sum cyberhand{,-harness}-linux-x64 cyberhand{,-harness}-windows-x64.exe \
-                      install.sh install.ps1 LICENSE.txt > SHA256SUMS
+            sha256sum cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
+                      cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
+                      cyberhand-cpu-{linux-x64,windows-x64.exe} install.sh install.ps1 LICENSE.txt > SHA256SUMS
             sha256sum --check --strict SHA256SUMS
           )
           bash .github/scripts/pack-npm.sh "$TAG"
           cd target/dist
-          for file in cyberhand-{cli,harness}-"${TAG#v}".tgz; do
+          files=(*.tgz)
+          test "${#files[@]}" -eq 20
+          for file in "${files[@]}"; do
             npm publish "./$file" --access public --tag "$NPM_TAG" --ignore-scripts --dry-run
           done
           sha512sum -- *.tgz > npm.sha512
@@ -198,10 +248,9 @@ jobs:
         with:
           name: release-assets
           path: |
-            target/dist/cyberhand-linux-x64
-            target/dist/cyberhand-harness-linux-x64
-            target/dist/cyberhand-windows-x64.exe
-            target/dist/cyberhand-harness-windows-x64.exe
+            target/dist/cyberhand*-linux-x64
+            target/dist/cyberhand*-linux-x64-v?
+            target/dist/cyberhand*-windows-x64*.exe
             target/dist/install.sh
             target/dist/install.ps1
             target/dist/LICENSE.txt
@@ -320,7 +369,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-npm
-      - name: Publish the two exact archives using npm OIDC
+      - name: Publish npm platform packages before their entry packages using OIDC
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
@@ -329,7 +378,11 @@ jobs:
         run: |
           set -euo pipefail
           sha512sum --check --strict npm.sha512
-          for name in cyberhand-cli cyberhand-harness; do
+          # Both entry packages depend on the detectors and pin the hashes
+          # of their eight application builds. Publish the entries last.
+          for name in cyberhand-cpu-{linux-x64-gnu,win32-x64} \
+                      cyberhand-{cli,harness}-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
+                      cyberhand-cli cyberhand-harness; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
             file="$name-${TAG#v}.tgz"
             # Never republish an immutable version after a partial success.
@@ -372,5 +425,7 @@ jobs:
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "CyberHand $TAG" --generate-notes "${flags[@]}" \
-            cyberhand{,-harness}-linux-x64 cyberhand{,-harness}-windows-x64.exe \
+            cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
+            cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
+            cyberhand-cpu-{linux-x64,windows-x64.exe} \
             install.sh install.ps1 LICENSE.txt SHA256SUMS
