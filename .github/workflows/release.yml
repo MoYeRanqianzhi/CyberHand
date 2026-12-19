@@ -16,16 +16,27 @@ jobs:
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
       commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: source
         with:
           persist-credentials: false
-      - name: Match the CLI version and release tag
+      - name: Match the six crates, internal dependencies and release tag
         id: version
         run: |
-          tag="v$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cyberhand") | .version')"
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          version=$(jq -er '[.packages[].version] | unique | select(length == 1) | .[0]' <<< "$metadata")
+          # Each of these packages has its own trusted publisher. A new
+          # workspace member needs a deliberate decision before publication.
+          jq -e --arg version "$version" '
+            ([.packages[].name] | sort) == [
+              "cyberhand-agent-core", "cyberhand-cli", "cyberhand-computer-use",
+              "cyberhand-config", "cyberhand-harness", "cyberhand-model-api"
+            ] and all(.packages[].dependencies[] | select(.path); .req == "=" + $version)
+          ' <<< "$metadata"
+          tag="v$version"
           number='(0|[1-9][0-9]*)'
           pattern="^v$number[.]$number[.]$number(-(alpha|beta|rc)[.]$number)?$"
           if [[ ! "$tag" =~ $pattern ]]; then
@@ -37,16 +48,45 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$tag" == *-* ]]; then
+            echo "npm_tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "npm_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
 
   checks:
     needs: version
     uses: ./.github/workflows/ci.yml
 
+  crates:
+    name: Rehearse crates.io publication
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-tools
+      - name: Build the packaged sources in dependency order
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable publish --workspace --locked --dry-run
+          cd target/package/tmp-crate
+          files=(*.crate)
+          test "${#files[@]}" -eq 6
+          sha256sum "${files[@]}" > ../crates.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crate-checksums
+          path: target/package/crates.sha256
+          if-no-files-found: error
+
   build:
     name: Package (${{ matrix.os }})
     needs: version
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -58,52 +98,241 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/native-tools
-      - name: Build the native CLI
+      - name: Install the native CLI and Harness with Cargo
+        shell: bash
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-          cargo build --release --locked --bin cyberhand
+          cargo install --locked --path . --target-dir target --root target/installed
+          cargo install --locked --path crates/harness --target-dir target --root target/harness
+      - name: Test each Cargo package on its own
+        shell: pwsh
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          $env:PATH = (Resolve-Path target/installed/bin).Path
+          cyberhand install-aliases
+          if ($LASTEXITCODE -ne 0 -or (Get-Command chh -ErrorAction SilentlyContinue)) { throw 'Unexpected CLI installation' }
+          if ((ch --version | Out-String).Trim() -ne "cyberhand $($env:TAG.Substring(1))") { throw 'Unexpected ch' }
+          $env:PATH = (Resolve-Path target/harness/bin).Path
+          cyberhand-harness install-aliases | Out-String
+          if ($LASTEXITCODE -ne 0 -or (Get-Command ch -ErrorAction SilentlyContinue)) { throw 'Unexpected Harness installation' }
+          if ((chh --version | Out-String).Trim() -ne "cyberhand-harness $($env:TAG.Substring(1))") { throw 'Unexpected chh' }
+      - name: Install Harness alongside the CLI
+        shell: bash
+        run: |
+          cargo install --locked --path crates/harness --target-dir target --root target/installed
+      - name: Check the Cargo aliases with only the install directory on PATH
+        shell: pwsh
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          $env:PATH = (Resolve-Path target/installed/bin).Path
+          cyberhand install-aliases
+          if ($LASTEXITCODE -ne 0) { throw 'Alias installation failed' }
+          if ((ch --version | Out-String).Trim() -ne "cyberhand $($env:TAG.Substring(1))") { throw 'Unexpected ch' }
+          if ((chh --version | Out-String).Trim() -ne "cyberhand-harness $($env:TAG.Substring(1))") { throw 'Unexpected chh' }
+          if ((Test-Path "$env:PATH/ch.exe") -or (Test-Path "$env:PATH/chh.exe")) { throw 'Unexpected duplicate executable' }
       - name: Verify the optimized JPEG build
         run: python .github/scripts/package.py --check-jpeg target/release
-      - name: Package and test the extracted executable
+      - name: Package and test both extracted executables
         env:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
-        run: python .github/scripts/package.py "$TAG"
+        run: python .github/scripts/package.py "$TAG" target/installed/bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cyberhand-${{ runner.os }}
+          name: native-${{ runner.os }}
           path: target/dist/*
           if-no-files-found: error
           compression-level: 0
 
-  checksums:
+  distribution:
+    name: Assemble installers and npm packages
     needs: [version, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: cyberhand-*
+          pattern: native-*
+          path: target/dist
           merge-multiple: true
-      - name: Require both native archives and record their digests
+      - name: Verify four native archives and pack the two matching npm tarballs
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          NPM_TAG: ${{ needs.version.outputs.npm_tag }}
+        run: |
+          cp install.sh install.ps1 target/dist/
+          (
+            cd target/dist
+            sha256sum cyberhand{,-harness}-"$TAG"-x86_64-pc-windows-msvc.zip \
+                      cyberhand{,-harness}-"$TAG"-x86_64-unknown-linux-gnu.tar.gz \
+                      install.sh install.ps1 > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
+          bash .github/scripts/pack-npm.sh "$TAG"
+          cd target/dist
+          for file in cyberhand-{cli,harness}-"${TAG#v}".tgz; do
+            npm publish "./$file" --access public --tag "$NPM_TAG" --ignore-scripts --dry-run
+          done
+          sha512sum *.tgz > npm.sha512
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            target/dist/*.zip
+            target/dist/*.tar.gz
+            target/dist/install.*
+            target/dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-npm
+          path: |
+            target/dist/*.tgz
+            target/dist/npm.sha512
+          if-no-files-found: error
+          compression-level: 0
+
+  install:
+    name: Install CLI, Harness and both (${{ matrix.os }})
+    needs: [version, distribution]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: target/dist
+          merge-multiple: true
+      - name: Test both installation methods, command aliases and offline skills
+        shell: bash
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
-          sha256sum "cyberhand-$TAG-x86_64-pc-windows-msvc.zip" \
-                    "cyberhand-$TAG-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          (cd target/dist && sha256sum --check --strict SHA256SUMS && sha512sum --check --strict npm.sha512)
+          node .github/scripts/test-registry.cjs "$TAG"
+
+  # Only tag pushes can enter the release environment. Neither publisher
+  # has write access to the repository or uses a long-lived registry secret.
+  publish-crates:
+    name: Publish workspace to crates.io
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, checks, crates, install]
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      COMMIT: ${{ needs.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: cyberhand-checksums
-          path: SHA256SUMS
-          if-no-files-found: error
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crate-checksums
+          path: target
+      - name: Match the archives verified by the unprivileged rehearsal
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable publish --workspace --locked --no-verify --dry-run
+          (cd target/package/tmp-crate && sha256sum --check --strict ../../crates.sha256)
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+        id: auth
+      - name: Publish unpublished crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
+          # An interrupted run can leave part of the workspace published.
+          # Only skip matching, non-yanked versions from the tested source.
+          pending=()
+          while read -r digest file; do
+            name=${file%-"${TAG#v}".crate}
+            state=$(curl -fsSL --retry 3 "https://index.crates.io/cy/be/$name" |
+              jq -ser --arg v "${TAG#v}" --arg digest "$digest" '
+                map(select(.vers == $v)) |
+                if length == 0 then "new"
+                elif length == 1 and .[0].cksum == $digest and (.[0].yanked | not) then "published"
+                else error("existing crate does not match") end')
+            if [[ $state == new ]]; then pending+=(-p "$name"); fi
+          done < target/crates.sha256
+          if (( ${#pending[@]} )); then
+            cargo +stable publish --locked --no-verify "${pending[@]}"
+          fi
+
+  publish-npm:
+    name: Publish tested tarballs to npm
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, checks, crates, install]
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-npm
+      - name: Publish the two exact archives using npm OIDC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          NPM_TAG: ${{ needs.version.outputs.npm_tag }}
+          COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          sha512sum --check --strict npm.sha512
+          for name in cyberhand-cli cyberhand-harness; do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
+            file="$name-${TAG#v}.tgz"
+            # Never republish an immutable version after a partial success.
+            existing=$(curl -fsSL --retry 3 "https://registry.npmjs.org/$name" |
+              jq -r --arg v "${TAG#v}" '.versions[$v].dist.integrity // empty')
+            if [[ -n "$existing" ]]; then
+              test "$existing" = "sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
+              continue
+            fi
+            npm publish "./$file" --ignore-scripts --access public --provenance --tag "$NPM_TAG"
+          done
 
   publish:
-    # Only this job can write to the repository. It never checks out or runs
-    # project code, and a manual dispatch cannot publish even on a tag.
+    # Only this job can write to the repository. It never checks out or
+    # runs project code, and a manual dispatch cannot publish even on a tag.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [version, checks, checksums]
+    needs: [version, publish-crates, publish-npm]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -111,8 +340,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: cyberhand-*
-          merge-multiple: true
+          name: release-assets
       - name: Publish the verified tag and assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -130,5 +358,6 @@ jobs:
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "CyberHand $TAG" --generate-notes "${flags[@]}" \
-            "cyberhand-$TAG-x86_64-pc-windows-msvc.zip" \
-            "cyberhand-$TAG-x86_64-unknown-linux-gnu.tar.gz" SHA256SUMS
+            cyberhand{,-harness}-"$TAG"-x86_64-pc-windows-msvc.zip \
+            cyberhand{,-harness}-"$TAG"-x86_64-unknown-linux-gnu.tar.gz \
+            install.sh install.ps1 SHA256SUMS

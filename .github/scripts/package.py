@@ -60,6 +60,10 @@ def check_imports(binary):
             "combase.dll", "dwmapi.dll", "gdi32.dll", "iphlpapi.dll", "ole32.dll", "oleaut32.dll",
             "propsys.dll", "shell32.dll", "user32.dll", "uxtheme.dll", "ws2_32.dll",
         }
+        if binary.stem in {"cyberhand", "cyberhand-harness"}:
+            # std::env::home_dir uses GetUserProfileDirectoryW to find the
+            # default skill directory when USERPROFILE is unavailable.
+            system.add("userenv.dll")
         if binary.stem == "cyberhand-harness":
             # Window composition, text input and device discovery are part
             # of the Windows desktop. Keep the CLI's import check narrower.
@@ -107,7 +111,7 @@ def check_executable(binary):
         return version
 
 
-def package(tag):
+def package(tag, source=Path("target/release")):
     # Derive the platform from the compiler that built the native binary.
     # An unexpected runner architecture must never get an x86-64 filename.
     compiler = subprocess.check_output(["rustc", "-vV"], text=True)
@@ -117,10 +121,10 @@ def package(tag):
 
     # Keep the GUI and its graphics dependencies out of the CLI download.
     for program in ("cyberhand", "cyberhand-harness"):
-        package_program(output, host, tag, program)
+        package_program(output, host, tag, source, program)
 
 
-def package_program(output, host, tag, program):
+def package_program(output, host, tag, source, program):
     suffix, archive_format = {
         "x86_64-pc-windows-msvc": (".exe", "zip"),
         "x86_64-unknown-linux-gnu": ("", "gztar"),
@@ -132,7 +136,7 @@ def package_program(output, host, tag, program):
         root = Path(temp) / name
         root.mkdir()
         binary = program + suffix
-        shutil.copy2(Path("target/release") / binary, root / binary)
+        shutil.copy2(source / binary, root / binary)
         for path in ("README.md", "LICENSE", "docs/cursors.png", "docs/native-notices.txt",
                      "crates/computer-use/README.md", "crates/computer-use/LICENSE"):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -157,4 +161,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--check-jpeg":
         check_jpeg(Path(sys.argv[2]))
     else:
-        package(sys.argv[1])
+        package(sys.argv[1], *map(Path, sys.argv[2:]))

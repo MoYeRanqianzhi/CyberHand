@@ -1,0 +1,74 @@
+# Run the documented commands from independent prefixes, including paths
+# with spaces. Keep npm and all other runtimes off PATH during each smoke test.
+param([string] $Tag, [string] $Registry)
+$ErrorActionPreference = 'Stop'
+$version = $Tag.Substring(1)
+$dist = (Resolve-Path 'target/dist').Path
+$root = [IO.Directory]::CreateTempSubdirectory('cyberhand installs ').FullName
+$programs = @{
+    cli = @('cyberhand', 'ch')
+    harness = @('cyberhand-harness', 'chh')
+}
+
+function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
+    $pathBefore = $env:PATH
+    $profileBefore = $env:USERPROFILE
+    $homeBefore = $env:HOME
+    try {
+        $env:PATH = $Bin
+        $env:HOME = $env:USERPROFILE = $Bin
+        foreach ($component in $programs.Keys) {
+            $program, $short = $programs[$component]
+            if ($component -notin $Components) {
+                if ((Get-Command $program, $short -ErrorAction SilentlyContinue)) { throw "Unexpected $program or $short" }
+                continue
+            }
+            if (Test-Path -LiteralPath "$Bin/$short.exe") { throw "Duplicate $short.exe" }
+            if ($NpmRoot) {
+                $package = "$NpmRoot/node_modules/cyberhand-$component"
+                $files = @(Get-ChildItem -LiteralPath "$package/bin" -File)
+                # A Windows GUI also has a small batch file to wait for its
+                # exit. All other files must be the one platform binary.
+                $native = @($files | Where-Object Length -GT 1024)
+                if ($native.Count -ne 1 -or $files.Name -contains "$program.linux") { throw "Unexpected files in $package/bin" }
+                if (-not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) { throw "Missing npm skill for $component" }
+            }
+            foreach ($command in $program, $short) {
+                $reported = (& $command --version | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0 -or $reported -cne "$program $version") { throw "Unexpected $command version $reported" }
+            }
+            & $short skill install $component | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "Cannot install skill from $short" }
+            $skill = "$Bin/.agents/skills/cyberhand-$component"
+            if (-not (Test-Path "$skill/agents/openai.yaml") -or -not (Test-Path "$skill/SKILL.md")) { throw "Incomplete $skill" }
+        }
+    } finally {
+        $env:PATH = $pathBefore
+        $env:HOME = $homeBefore
+        $env:USERPROFILE = $profileBefore
+    }
+}
+
+foreach ($selection in 'cli', 'harness', 'both') {
+    $components = if ($selection -eq 'both') { 'cli', 'harness' } else { $selection }
+    $bin = Join-Path $root "direct $selection"
+    if ($IsWindows) {
+        & "$dist/install.ps1" $selection -From $dist -Version $Tag -Dir $bin
+    } else {
+        sh "$dist/install.sh" $selection --from $dist --version $Tag --dir $bin
+        if ($LASTEXITCODE -ne 0) { throw 'Direct installation failed' }
+    }
+    Test-CyberHandCommands $bin $components
+
+    $prefix = (New-Item -ItemType Directory -Path "$root/npm $selection").FullName
+    $names = @($components | ForEach-Object { "cyberhand-$_" })
+    $allow = $names -join ','
+    npm install --global --prefix $prefix --registry $Registry --no-audit --no-fund --fetch-retries=0 `
+        --strict-allow-scripts "--allow-scripts=$allow" @names
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed for $selection" }
+    if ($IsWindows) {
+        Test-CyberHandCommands $prefix $components $prefix
+    } else {
+        Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib"
+    }
+}
