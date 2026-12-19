@@ -927,6 +927,8 @@ enum SettingsError {
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
+    #[cfg(target_os = "linux")]
+    unmapping: Option<Arc<Window>>,
     parked: Input,
     resources: Option<Resources>,
     controls: Controls,
@@ -1179,6 +1181,13 @@ impl App {
                         previous.restore(&v.window);
                     }
                     v.window.set_visible(false);
+                    // X11 can deliver the release to the newly focused
+                    // application. Keep only the native handle until winit
+                    // consumes FocusOut and clears its key repeat state.
+                    #[cfg(target_os = "linux")]
+                    if v.window.has_focus() {
+                        self.unmapping = Some(v.window);
+                    }
                     v.lens.suspend();
                     v.recorder.discard();
                     v.input.pending.clear();
@@ -1709,6 +1718,13 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "linux")]
+        if matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed)
+            && self.unmapping.as_ref().is_some_and(|w| w.id() == id)
+        {
+            self.unmapping = None;
+            return;
+        }
         let result = self.route(events, id, event);
         self.check(events, result);
     }

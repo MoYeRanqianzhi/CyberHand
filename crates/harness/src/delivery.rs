@@ -1027,6 +1027,14 @@ impl App {
             }
             Decision::Microphone => return Ok(()),
         }
+        #[cfg(target_os = "linux")]
+        if view.window.has_focus() {
+            // The next question can also be submitted with Enter. Let
+            // the event loop finish processing this window's focus loss.
+            view.restore_focus();
+            view.window.set_visible(false);
+            self.unmapping = Some(view.window.clone());
+        }
         self.delivery = None;
         self.sync_tray();
         Ok(())
