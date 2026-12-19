@@ -11,6 +11,7 @@ mod glass;
 mod input;
 mod palette;
 mod placement;
+mod pointer;
 mod render;
 mod runtime;
 mod selection;

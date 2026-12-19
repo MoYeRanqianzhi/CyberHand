@@ -108,6 +108,7 @@ impl Control {
 pub struct Interaction {
     shared: Arc<Shared>,
     pub(super) speech: bool,
+    pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     post: Box<dyn Fn(Event) -> Result<()> + Send + Sync>,
 }
 
@@ -127,9 +128,20 @@ impl Interaction {
             Self {
                 shared,
                 speech,
+                painter: None,
                 post: Box::new(post),
             },
         )
+    }
+
+    /// Use the host's pointer artwork for physical desktop actions in
+    /// this request and its children. No model can override this choice.
+    pub fn with_pointer_painter(
+        mut self,
+        painter: cyberhand_computer_use::cursor::PointerPainter,
+    ) -> Self {
+        self.painter = Some(painter);
+        self
     }
 
     pub(super) fn stopped(&self) -> watch::Sender<bool> {

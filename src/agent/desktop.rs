@@ -126,7 +126,11 @@ impl Host {
         self.capacity(kind)?;
         let env = self.env.clone();
         if self.desktop.computer.is_none() {
-            self.desktop.computer = Some(Rc::new(Computer::new(env.home.clone())?));
+            let mut computer = Computer::new(env.home.clone())?;
+            if let Some(painter) = env.painter {
+                computer = computer.with_pointer_painter(painter);
+            }
+            self.desktop.computer = Some(Rc::new(computer));
         }
         let computer = self.desktop.computer.as_ref().unwrap().clone();
         let query = matches!(batch.as_slice(), [Action::ListDisplays | Action::Pointer]);

@@ -168,6 +168,11 @@ impl Engine {
                     .send_event(Event::Agent(id, Signal::Interaction(message)))
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
+            let ui = if controls.app.glass_cursor {
+                ui.with_pointer_painter(crate::pointer::paint)
+            } else {
+                ui
+            };
             let worker = thread::Builder::new()
                 .name("cyberhand-agent".into())
                 .stack_size(8 << 20)

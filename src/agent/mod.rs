@@ -150,6 +150,7 @@ struct Environment {
     skills: Arc<Vec<(PathBuf, String, String)>>,
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
+    painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     shortcut: StopToken,
 }
 
@@ -829,6 +830,7 @@ async fn run_request(
         config,
         stopped,
         desktop_started: Notify::new(),
+        painter: ui.as_ref().and_then(|host| host.painter),
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
