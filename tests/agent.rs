@@ -677,6 +677,49 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
 }
 
 #[tokio::test]
+async fn listener_setup_failure_leaves_the_voice_draft_unsubmitted() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Event, Interaction},
+        },
+        config::Config,
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let mut config = Config::read(home)?;
+    // The layout resolves key names when the passive listener starts.
+    // A synchronous editor could otherwise clear its input immediately.
+    config.stop.keys = vec!["nonexistent-stop-key".into()];
+    let (tx, mut ready) = tokio::sync::mpsc::unbounded_channel();
+    let (_, ui) = Interaction::new(false, move |event| {
+        if let Event::Ready { accept, .. } = event {
+            tx.send(()).unwrap();
+            accept.send(Ok(())).unwrap();
+        }
+        Ok(())
+    });
+    let result = agent::run_interactive(
+        home.to_owned(),
+        config,
+        Default::default(),
+        Message {
+            voice: true,
+            content: vec![Part::Audio {
+                mime: "audio/wav".into(),
+                data: vec![1, 2, 3],
+            }],
+        },
+        ui,
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(ready.try_recv().is_err());
+    assert!(peer.recordings()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
 async fn stopping_at_admission_keeps_only_submitted_speech() -> Result<()> {
     use cyberhand::{

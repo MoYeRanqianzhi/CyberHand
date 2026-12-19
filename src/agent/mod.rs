@@ -960,11 +960,6 @@ async fn run_request(
     let local = tokio::task::LocalSet::new();
     let result = local
         .run_until(async {
-            host.check()?;
-            host.recover()?;
-            // Validate retained speech before the editor commits its pin
-            // or clears a draft. Keep one listener across both phases.
-            let history = host.history()?;
             let stop = async {
                 tokio::select! {
                     biased;
@@ -976,6 +971,15 @@ async fn run_request(
                 }
             };
             tokio::pin!(stop);
+            // Arm the passive listener before loading recordings or
+            // inviting the editor to commit its draft. Setup can fail
+            // immediately. File-only CLI runs still wait for desktop use.
+            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut stop) {
+                return result;
+            }
+            host.recover()?;
+            let history = host.history()?;
+            host.check()?;
             if let Some(ui) = &host.interaction {
                 let mut admission = ui.start(&env.config.models[&profile], &id)?;
                 tokio::select! {
