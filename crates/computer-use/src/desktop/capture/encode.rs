@@ -27,17 +27,53 @@ pub(super) struct Encoder {
 }
 
 // A reference hit compares the entire range, often several MiB. On
-// Windows x64, fixed-size equality checks let LLVM compare two AVX2
-// vectors at a time without having to locate the first differing byte.
+// Windows x64, reduce four AVX2 comparisons to a single branch. The
+// position of a differing byte is irrelevant to reference validity.
 // Keep the platform comparison for short slices and other targets.
 fn equal(a: &[u8], b: &[u8]) -> bool {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if a.len() >= 128 && std::is_x86_feature_detected!("avx2") {
+    if a.len() >= 64 && std::is_x86_feature_detected!("avx2") {
         #[target_feature(enable = "avx2")]
         fn blocks(a: &[u8], b: &[u8]) -> bool {
-            let (left, tail) = a.as_chunks::<64>();
-            let (right, end) = b.as_chunks::<64>();
-            left.len() == right.len() && left.iter().zip(right).all(|(x, y)| x == y) && tail == end
+            if a.len() != b.len() {
+                return false;
+            }
+            let (left, tail) = a.as_chunks::<128>();
+            let (right, end) = b.as_chunks::<128>();
+            for (x, y) in left.iter().zip(right) {
+                let mask: i32;
+                // SAFETY: Each operand spans a full 128-byte block.
+                // Unaligned loads also handle overlapping rows. Reuse
+                // the four volatile registers for the equality masks.
+                unsafe {
+                    std::arch::asm!(
+                        "vmovdqu ymm0, [{x}]",
+                        "vmovdqu ymm1, [{x} + 32]",
+                        "vmovdqu ymm2, [{x} + 64]",
+                        "vmovdqu ymm3, [{x} + 96]",
+                        "vpcmpeqd ymm0, ymm0, [{y}]",
+                        "vpcmpeqd ymm1, ymm1, [{y} + 32]",
+                        "vpcmpeqd ymm2, ymm2, [{y} + 64]",
+                        "vpcmpeqd ymm3, ymm3, [{y} + 96]",
+                        "vpand ymm0, ymm0, ymm1",
+                        "vpand ymm2, ymm2, ymm3",
+                        "vpand ymm0, ymm0, ymm2",
+                        "vpmovmskb {mask:e}, ymm0",
+                        x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
+                        mask = lateout(reg) mask,
+                        out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                }
+                if mask != -1 {
+                    return false;
+                }
+            }
+            // Column references end on 64-byte boundaries. Compare the
+            // possible final half-block without calling memcmp for it.
+            let (a, tail) = tail.as_chunks::<64>();
+            let (b, end) = end.as_chunks::<64>();
+            (a.is_empty() || a[0] == b[0]) && (tail.is_empty() || tail == end)
         }
         // SAFETY: AVX2 support is checked before entering this function.
         return unsafe { blocks(a, b) };
@@ -707,7 +743,7 @@ mod tests {
         // pixel on one side only. Include mismatches in every byte lane.
         for offset in [0, 1, 15, 31] {
             for n in [
-                0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 385, 515,
+                0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 383, 384, 385, 515,
             ] {
                 let a = &src[offset..offset + n];
                 let b = &mut copy[7..7 + n];
@@ -723,6 +759,8 @@ mod tests {
         // zip alone would accept a whole extra block on either side.
         assert!(!equal(&src[..128], &src[..192]));
         assert!(!equal(&src[..193], &src[..129]));
+        assert!(!equal(&src[..128], &src[..129]));
+        assert!(!equal(&src[..65], &src[..64]));
     }
 
     #[test]
