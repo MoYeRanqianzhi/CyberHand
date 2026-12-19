@@ -4,4 +4,5 @@
 /.worktrees/
 /.cache/
 /.venv/
+/release/*-4K.mp4
 __pycache__/
