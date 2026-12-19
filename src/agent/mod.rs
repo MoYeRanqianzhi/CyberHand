@@ -323,9 +323,34 @@ impl Host {
         Ok(h)
     }
 
+    fn recover(&mut self) -> Result<()> {
+        // A job receipt can follow a terminal record if a previous process
+        // stopped while writing recovery state. It is not a new request.
+        let unfinished = self
+            .log
+            .history
+            .iter()
+            .rev()
+            .find(|e| !matches!(e.role.as_str(), "task_result" | "child_result"))
+            .is_some_and(|e| {
+                !matches!(
+                    e.role.as_str(),
+                    "done" | "handoff" | "interrupted" | "failed"
+                )
+            });
+        self.recover_jobs()?;
+        if unfinished {
+            self.log.record(
+                "interrupted",
+                "Previous run has no final handoff. Inspect any partial effects before continuing.",
+            )?;
+        }
+        Ok(())
+    }
+
     // A run that died during a tool is ambiguous. Desktop effects and
     // child jobs are not replayable. Consult the last durable child receipt.
-    fn recover(&mut self) -> Result<()> {
+    fn recover_jobs(&mut self) -> Result<()> {
         let mut ids = BTreeSet::new();
         let mut tasks = BTreeMap::new();
         if let Some(active) = self
@@ -393,17 +418,6 @@ impl Host {
                 "child_result",
                 &format!("Recovered {id}: {report}"),
                 json!({"child":id}),
-            )?;
-        }
-        if self.log.history.last().is_some_and(|e| {
-            !matches!(
-                e.role.as_str(),
-                "done" | "handoff" | "interrupted" | "failed"
-            )
-        }) {
-            self.log.record(
-                "interrupted",
-                "Previous run has no final handoff. Inspect any partial effects before continuing.",
             )?;
         }
         Ok(())
@@ -865,6 +879,7 @@ async fn run_request(
     if !env.user_stopped() {
         return result;
     }
+    let had_jobs = !host.jobs.is_empty();
     host.jobs.clear();
     let desktop = host.desktop.id.take();
     host.desktop = desktop::Desktop::default();
@@ -881,6 +896,12 @@ async fn run_request(
     }
     if let Some(desktop) = desktop {
         receipt["desktop_session"] = json!(desktop);
+    }
+    // The local task set has been dropped, including child journal locks
+    // and shell process guards. Close their receipts before the terminal
+    // event so both the stop report and a later resume see one outcome.
+    if had_jobs && let Err(error) = host.recover_jobs() {
+        receipt["cleanup_errors"]["tasks"] = json!(error.to_string());
     }
     if let Err(error) = host.log.record(
         "interrupted",

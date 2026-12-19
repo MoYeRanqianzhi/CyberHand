@@ -366,6 +366,16 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         let request = peer.request().await?;
         assert!(request.body.to_string().contains("finished"));
         assert!(request.has("show") && !request.has("speak"));
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "/bin/sleep 30"
+        };
+        request
+            .calls(&[("shell", json!({"command":command,"background":true}))])
+            .await?;
+        let request = peer.request().await?;
+        assert_eq!(request.last()?["status"], "running");
         request
             .calls(&[("show", json!({"title":"Wait","wait_for_reply":true}))])
             .await?;
@@ -383,6 +393,7 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         );
         let stopped = peer.request().await?;
         assert!(!stopped.has("show") && !stopped.has("shell"));
+        assert!(stopped.body.to_string().contains("was interrupted"));
         stopped.say("stopped").await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -391,7 +402,23 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
     })
     .await??;
     assert_eq!(result["reason"], "user_stop");
-    assert!(!peer.history(&result)?.contains("stale"));
+    let history = peer.history(&result)?;
+    assert!(!history.contains("stale"));
+    assert_eq!(history.matches(r#""role":"task_result""#).count(), 1);
+    assert_eq!(history.matches(r#""role":"interrupted""#).count(), 1);
+    let proc = peer
+        .start(&["--session", &session, "check status"], None)
+        .await?;
+    let resumed = peer.request().await?;
+    assert!(
+        !resumed
+            .body
+            .to_string()
+            .contains("Previous run has no final handoff")
+    );
+    resumed.handoff("confirmed").await?;
+    let history = peer.history(&end(proc, true).await?)?;
+    assert_eq!(history.matches(r#""role":"interrupted""#).count(), 1);
     Ok(())
 }
 
