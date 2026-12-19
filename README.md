@@ -1,20 +1,34 @@
 # CyberHand
 
+[![npm 版本](https://img.shields.io/npm/v/cyberhand?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
+[![crates.io 版本](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
+[![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-b4532a?logo=rust&logoColor=white)](#从源码构建)
+[![MIT 许可证](https://img.shields.io/badge/license-MIT-16846c)](LICENSE)
 
-CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直接嵌入 Rust 核心库 [cyberhand-computer-use](crates/computer-use/README.md)，也可以通过 CLI 在同一任务中切换直接控制和模型委托。
+**CyberHand 是为 AI Agent 打造的高性能电脑操作引擎。** 已有 Agent 可以调用 CLI 或直接嵌入 Rust 核心库。你也可以按 **Alt+X** 唤出桌面浮窗，用文字、语音或附件把任务交给内置 Agent。
+
+[安装与试用](#安装与试用)　[桌面浮窗](#cyberhand-harness)　[Rust 嵌入](crates/computer-use/README.md#进程内调用)　[Agent Skills](#给其他-agent-使用的-skill)　[实机绘画](#实机示例)　[性能实测](#性能实测)
+
+- **极简部署，功能齐全**　一个 CLI 可执行文件就能截图、操作键鼠和无障碍控件。接入模型后，还能委托任务、调度子代理、使用 MCP 和 Skill。
+- **追求极致性能**　[双屏实测](#直接控制与常驻服务)中，从逐次启动 CLI 改为复用长连接，2560 × 1600 主屏截图的中位耗时从 111.10 ms 降至 **20.38 ms**，含 JPEG 编码和写盘。
+- **汇编与 SIMD 加速**　x86-64 上的 JPEG 编码使用 libjpeg-turbo 的 NASM 汇编。连续截图时，CyberHand 在支持 AVX2 的处理器上[加速像素比对](docs/jpeg-avx2.md)，复用未变化区域的编码结果。
+- **多 Agent 并行操作**　不同任务可同时操作独立的无障碍控件，用[不同颜色的光标](#agent-光标)标出各自的目标。真实键鼠由一个任务独占，双击 Esc 可停止操作。
+- **语音唤醒**　为 Harness 配置[唤醒服务](#语音播报和语音唤醒)后，浮窗收起时也能用声音唤出。原声模式可接入话轮判断，在你说完后自动提交。还可让 Agent 朗读结果。
+
+## 选择使用方式
 
 | 命令 | 用途 |
 | --- | --- |
-| `cyberhand use screenshot` | 直接操作电脑，每次执行一个动作，无需模型 |
+| `cyberhand use screenshot` | [直接控制](#单次操作与常驻服务)，无需模型。截图后返回文件路径和尺寸 |
 | `cyberhand models` | 离线查看模型、输入与输出能力和可选的推理强度 |
-| `cyberhand exec "找出当前文档的交付日期"` | 用自然语言描述任务，交给快速执行模型完成 |
-| `cyberhand agent "核对未发货数量，写入报告并复核" "@订单.csv"` | 由内置主模型规划、调用工具、分派子任务并验证结果 |
-| `cyberhand-harness` | 用[桌面浮窗](#cyberhand-harness)向内置主模型发任务，支持文字、语音、附件和交互式问答 |
+| `cyberhand exec "找出当前文档的交付日期"` | [委托执行模型](#把任务交出去再接手)操作电脑，支持按需截图、连续 JPEG 和 Skydive 实时视频 |
+| `cyberhand agent "核对未发货数量并生成报告" "@订单.csv"` | 由[内置 Agent](#内置-agent)规划、调用工具、分派子任务并验证结果 |
+| `cyberhand-harness` | 启动[桌面浮窗](#cyberhand-harness)，在同一会话里发任务、回答问题和查看结果 |
 
 `cyberhand run` 预留给脚本和预先编排的多步操作，当前版本尚未开放。
 
-核心库提供桌面操作、画面采集、光标、标签和会话管理，独立于模型传输层。设计目标是让单次调用快速启动，让常驻服务在连续操作时保持低延迟，空闲时尽量不占用计算资源。下文列出当前版本的实际依赖和实测数据。
+**嵌入 Rust 项目**时，可直接使用 [`cyberhand-computer-use`](crates/computer-use/README.md) 在进程内采集画面、操作桌面、显示光标与标签、管理会话，无需安装 CLI、启动后台服务或配置模型。
 
 需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。`Runtime::respond` 接收一轮的全部调用。宿主可以用 `schedule` 指定并发上限和两个操作之间的冲突条件，按模型发出调用的顺序取回结果。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。`agent` 和 HTTP 模式下的 `exec` 复用同一套循环，各自定义工具和上下文。
 
