@@ -5,7 +5,7 @@ const { execFileSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
-const { name, version, bin, optionalDependencies, cyberhandSha256 } = require('./package.json')
+const { version, bin, optionalDependencies, cyberhandSha256 } = require('./package.json')
 
 const linux = process.platform === 'linux'
 if (linux && !process.report.getReport().header.glibcVersionRuntime) {
@@ -46,17 +46,27 @@ const detector = path.join(path.dirname(manifest), 'bin', linux ? 'cyberhand-cpu
 if (dependency.name !== probe || dependency.version !== version || !matches(detector, probe)) {
   throw new Error(`Expected the verified ${probe}@${version} CPU detector`)
 }
-const tier = execFileSync(detector, { encoding: 'utf8' }).trim()
+// A nested global dependency can exceed Windows MAX_PATH even when
+// the install prefix and public command paths fit. Node can read the
+// file in that case but CreateProcess needs the extended-length path.
+const tier = execFileSync(path.toNamespacedPath(detector), { encoding: 'utf8' }).trim()
 if (!/^v[1-4]$/.test(tier)) throw new Error('Invalid CyberHand CPU level')
-const native = name + '-' + target + (tier === 'v1' ? '' : '-' + tier)
-const program = name === 'cyberhand-cli' ? 'cyberhand' : 'cyberhand-harness'
-const file = program + (linux ? '' : '.exe')
-const installed = path.join(__dirname, linux ? bin[program] : 'bin/' + file)
+// Each entry declares its own public commands. Select by the long names so
+// the two aliases never cause a second download or a second executable.
+const pending = []
+for (const program of ['cyberhand', 'cyberhand-harness']) {
+  if (!bin[program]) continue
+  const component = program === 'cyberhand' ? 'cyberhand-cli' : program
+  const native = component + '-' + target + (tier === 'v1' ? '' : '-' + tier)
+  const file = program + (linux ? '' : '.exe')
+  const installed = path.join(__dirname, linux ? bin[program] : 'bin/' + file)
+  if (!matches(installed, native)) pending.push({ native, file, installed })
+}
 
 // Rebuilds can reuse the selected binary offline. For a new install, let
 // npm handle its registry settings, cache and tar extraction. Disable all
-// nested scripts and shims and retain only the verified executable.
-if (!matches(installed, native)) {
+// nested scripts and shims and retain only the verified executables.
+if (pending.length) {
   const stage = fs.mkdtempSync(path.join(__dirname, '.native-'))
   try {
     fs.writeFileSync(path.join(stage, 'package.json'), '{"private":true}')
@@ -67,12 +77,17 @@ if (!matches(installed, native)) {
     execFileSync(process.execPath, [
       process.env.npm_execpath, 'install', '--no-global', '--prefix', stage, '--ignore-scripts',
       '--no-save', '--no-package-lock', '--no-bin-links', '--no-audit', '--no-fund',
-      native + '@' + version,
+      ...pending.map(({ native }) => native + '@' + version),
     ], { cwd: stage, env, stdio: 'inherit' })
-    const binary = path.join(stage, 'node_modules', native, 'bin', file)
-    if (!matches(binary, native)) throw new Error(`SHA256 mismatch for ${native}@${version}`)
-    if (linux) fs.chmodSync(binary, 0o755)
-    fs.renameSync(binary, installed)
+    // Verify the complete selection before replacing either program. A
+    // corrupt second archive must leave a working first program intact.
+    const verified = pending.map(({ native, file, installed }) => {
+      const binary = path.join(stage, 'node_modules', native, 'bin', file)
+      if (!matches(binary, native)) throw new Error(`SHA256 mismatch for ${native}@${version}`)
+      if (linux) fs.chmodSync(binary, 0o755)
+      return { binary, installed }
+    })
+    for (const { binary, installed } of verified) fs.renameSync(binary, installed)
   } finally {
     fs.rmSync(stage, { recursive: true, force: true })
   }

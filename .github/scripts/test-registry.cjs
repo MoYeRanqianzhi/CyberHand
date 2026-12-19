@@ -8,7 +8,8 @@ const { createServer } = require('node:http')
 
 const [tag] = process.argv.slice(2)
 const version = tag.slice(1)
-const entries = ['cyberhand-cli', 'cyberhand-harness']
+const components = ['cyberhand-cli', 'cyberhand-harness']
+const entries = [...components, 'cyberhand']
 const targets = { 'linux-x64-gnu': 'linux-x64', 'win32-x64': 'windows-x64' }
 const levels = ['', '-v2', '-v3', '-v4']
 const host = process.platform === 'win32' ? 'win32-x64' : 'linux-x64-gnu'
@@ -23,7 +24,7 @@ for (const [target, platform] of Object.entries(targets)) {
   const ext = target === 'win32-x64' ? '.exe' : ''
   probes['cyberhand-cpu-' + target] = version
   assets.set('cyberhand-cpu-' + target, 'cyberhand-cpu-' + platform + ext)
-  for (const name of entries) {
+  for (const name of components) {
     const program = name === 'cyberhand-cli' ? 'cyberhand' : name
     for (const level of levels) {
       assets.set(name + '-' + target + level, program + '-' + platform + level + ext)
@@ -59,6 +60,11 @@ server.listen(0, '127.0.0.1', () => {
     assert.equal(manifest.version, version)
     if (name in probes) {
       assert.equal(manifest.bin, undefined)
+    } else if (name === 'cyberhand') {
+      assert.deepEqual(manifest.bin, {
+        cyberhand: 'bin/cyberhand.cmd', ch: 'bin/cyberhand.cmd',
+        'cyberhand-harness': 'bin/cyberhand-harness.cmd', chh: 'bin/cyberhand-harness.cmd',
+      })
     } else {
       // Check both names even for a platform or level the runner cannot start.
       const cli = name.startsWith('cyberhand-cli')
@@ -99,7 +105,7 @@ server.listen(0, '127.0.0.1', () => {
     server.close()
     process.exitCode = code ?? 1
     if (code === 0) {
-      const native = entries.map(name => name + '-' + host + suffix)
+      const native = components.map(name => name + '-' + host + suffix)
       assert.deepEqual(downloads, new Set([...entries, 'cyberhand-cpu-' + host, ...native]))
       console.log('Downloaded packages:', [...downloads].sort().join(', '))
     }

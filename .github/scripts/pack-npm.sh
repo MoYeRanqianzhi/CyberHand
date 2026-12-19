@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The two entry packages share a small, host-specific CPU detector. npm can
+# All three entry packages share a small, host-specific CPU detector. npm can
 # select OS/CPU/libc dependencies, but all four x86-64 levels have cpu=x64.
 # Pin the exact bytes of each possible selection in the entry package.
 set -euo pipefail
@@ -66,21 +66,41 @@ for component in cpu cli harness; do
             tar -xOf "$out/$package-$version.tgz" "package/bin/$file" | cmp - "$asset"
         done
     done
-    if [[ $component == cpu ]]; then continue; fi
+done
 
-    stage=$work/$name
+# npm links only the top-level package's commands on a global install.
+# Compose the combined entry from the same manifests, guides and digests
+# as the single-component entries, without nesting two more installers.
+entry() {
+    local name=$1 stage=$work/$1 component program
+    local templates=()
+    shift
     mkdir -p "$stage/bin" "$stage/skills"
     cp npm/install.cjs README.md LICENSE docs/native-notices.txt "$stage/"
-    cp -R ".agents/skills/$name" "$stage/skills/"
-    # Both aliases have one bin target. The Linux installer replaces the
-    # batch command with the ELF before npm links the public command names.
-    printf '@"%%~dp0%s.exe" %%*\r\n' "$program" > "$stage/bin/$program.cmd"
-    jq --arg version "$version" --rawfile cpu "$work/cpu.sha256" \
-        --rawfile native "$work/$component.sha256" '
+    for component in "$@"; do
+        templates+=("npm/$component/package.json")
+        cat "$work/$component.sha256" >> "$work/$name.sha256"
+        cp -R ".agents/skills/cyberhand-$component" "$stage/skills/"
+        # Each pair of names has one bin target. On Linux preinstall
+        # replaces the batch command with the ELF before npm links it.
+        program=cyberhand
+        if [[ $component == harness ]]; then program=cyberhand-harness; fi
+        printf '@"%%~dp0%s.exe" %%*\r\n' "$program" > "$stage/bin/$program.cmd"
+    done
+    jq -s --arg name "$name" --arg version "$version" --rawfile cpu "$work/cpu.sha256" \
+        --rawfile native "$work/$name.sha256" '
         def hashes: split("\n") | map(select(length > 0) | split(" ") |
             {key: .[0], value: .[1]}) | from_entries;
+        (map(.bin) | add) as $commands | .[0] | .bin = $commands |
+        if $name == "cyberhand" then
+            .name = $name | .description = "CyberHand CLI and desktop Harness for Windows and Linux X11"
+        else . end |
         .version = $version | .optionalDependencies = ($cpu | hashes | map_values($version)) |
         .cyberhandSha256 = (($cpu + $native) | hashes)
-    ' < "$template" > "$stage/package.json"
+    ' "${templates[@]}" > "$stage/package.json"
     pack "$name"
-done
+}
+
+entry cyberhand-cli cli
+entry cyberhand-harness harness
+entry cyberhand cli harness

@@ -239,7 +239,7 @@ jobs:
           bash .github/scripts/pack-npm.sh "$TAG"
           cd target/dist
           files=(*.tgz)
-          test "${#files[@]}" -eq 20
+          test "${#files[@]}" -eq 21
           for file in "${files[@]}"; do
             npm publish "./$file" --access public --tag "$NPM_TAG" --ignore-scripts --dry-run
           done
@@ -378,11 +378,11 @@ jobs:
         run: |
           set -euo pipefail
           sha512sum --check --strict npm.sha512
-          # Both entry packages depend on the detectors and pin the hashes
-          # of their eight application builds. Publish the entries last.
+          # Each entry pins its detector and application builds. Publish
+          # both individual entries and the combined entry only after them.
           for name in cyberhand-cpu-{linux-x64-gnu,win32-x64} \
                       cyberhand-{cli,harness}-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
-                      cyberhand-cli cyberhand-harness; do
+                      cyberhand-cli cyberhand-harness cyberhand; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
             file="$name-${TAG#v}.tgz"
             # Never republish an immutable version after a partial success.

@@ -14,7 +14,7 @@ $programs = @{
     harness = @('cyberhand-harness', 'chh')
 }
 
-function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, $NativeSuffix = '') {
+function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, $NativeSuffix = '', [switch] $Bundle) {
     $pathBefore = $env:PATH
     $profileBefore = $env:USERPROFILE
     $homeBefore = $env:HOME
@@ -31,12 +31,14 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, $Na
             if (Test-Path -LiteralPath "$Bin/$short.exe") { throw "Duplicate $short.exe" }
             $installed = "$Bin/$program$extension"
             if ($NpmRoot) {
-                $package = "$NpmRoot/node_modules/cyberhand-$component$NativeSuffix"
+                $name = if ($Bundle) { 'cyberhand' } else { "cyberhand-$component$NativeSuffix" }
+                $package = "$NpmRoot/node_modules/$name"
                 # Both commands must share the one verified application.
                 # The CPU detector is small and never installed on PATH.
                 $installed = if ($NativeSuffix -or $IsWindows) { "$package/bin/$program$extension" } else { "$package/bin/$program.cmd" }
                 $binaries = @(Get-ChildItem -LiteralPath $package -File -Recurse | Where-Object Length -GT 1MB)
-                if ($binaries.Count -ne 1 -or $binaries[0].FullName -ne [IO.Path]::GetFullPath($installed)) {
+                $expectedCount = if ($Bundle) { 2 } else { 1 }
+                if ($binaries.Count -ne $expectedCount -or [IO.Path]::GetFullPath($installed) -notin $binaries.FullName) {
                     throw "Unexpected native files in $package"
                 }
                 if (-not $NativeSuffix -and -not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) {
@@ -135,18 +137,23 @@ foreach ($selection in 'cli', 'harness', 'both') {
     }
     Test-CyberHandCommands $bin $components
 
-    # A direct native install must provide the same public commands in an
-    # environment that does not permit any npm lifecycle scripts.
-    $suffixes = @('')
-    if ($selection -eq 'both') {
-        $suffixes += if ($IsWindows) { "-win32-x64$level" } else { "-linux-x64-gnu$level" }
-    }
-    foreach ($suffix in $suffixes) {
-        $prefix = (New-Item -ItemType Directory -Path "$root/npm $selection$suffix").FullName
+    # The combined package must work on its own. Installing the two
+    # independent entries together or both native packages with scripts
+    # disabled must still expose the same four commands.
+    $variants = if ($selection -eq 'both') { 'bundle', 'separate', 'native' } else { 'separate' }
+    foreach ($variant in $variants) {
+        $prefix = (New-Item -ItemType Directory -Path "$root/npm $selection $variant").FullName
         # A fresh Unix prefix lacks the lib directory npm inspects before
         # resolving global packages. Windows uses the prefix itself.
         if (-not $IsWindows) { [void](New-Item -ItemType Directory -Path "$prefix/lib") }
-        $names = @($components | ForEach-Object { "cyberhand-$_$suffix" })
+        $suffix = ''
+        if ($variant -eq 'native') {
+            $suffix = if ($IsWindows) { "-win32-x64$level" } else { "-linux-x64-gnu$level" }
+        }
+        $bundle = $variant -eq 'bundle'
+        # Splat an array even for one package. Splatting a scalar string
+        # would pass each character to npm as a separate package name.
+        $names = @(if ($bundle) { 'cyberhand' } else { $components | ForEach-Object { "cyberhand-$_$suffix" } })
         $options = @('--global', '--prefix', $prefix, '--registry', $Registry, '--cache', "$root/npm-cache",
             '--no-audit', '--no-fund', '--fetch-retries=0')
         if ($suffix) {
@@ -157,9 +164,9 @@ foreach ($selection in 'cli', 'harness', 'both') {
         npm install @options @names
         if ($LASTEXITCODE -ne 0) { throw "npm install failed for $names" }
         if ($IsWindows) {
-            Test-CyberHandCommands $prefix $components $prefix -NativeSuffix $suffix
+            Test-CyberHandCommands $prefix $components $prefix -NativeSuffix $suffix -Bundle:$bundle
         } else {
-            Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib" -NativeSuffix $suffix
+            Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib" -NativeSuffix $suffix -Bundle:$bundle
         }
     }
 }
