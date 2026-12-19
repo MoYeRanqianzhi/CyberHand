@@ -285,7 +285,47 @@ pub type Recording = oneshot::Receiver<Vec<u8>>;
 /// from the editor's resumable take, so standby audio cannot be exported
 /// with a typed request or a manual recording.
 pub const PACKET: usize = RATE / 25;
+pub const TURN_LIMIT: usize = RATE * 30;
 pub type Packet = Zeroizing<[i16; PACKET]>;
+
+/// The detector already owns the open device. After a hit it writes only
+/// post-keyword samples here, publishing the same meter as a manual take.
+/// Painting reads atomics. The lock is shared only by the turn worker and
+/// a one-time transfer to manual control (pause or early submission).
+#[derive(Clone)]
+pub struct WakeTake {
+    meter: Arc<Meter>,
+    take: Arc<Mutex<Option<Take>>>,
+}
+
+impl WakeTake {
+    pub fn new() -> Self {
+        let meter = Arc::<Meter>::default();
+        let take = Take {
+            pcm: Vec::with_capacity(TURN_LIMIT),
+            meter: meter.clone(),
+            stream: None,
+        };
+        Self {
+            meter,
+            take: Arc::new(Mutex::new(Some(take))),
+        }
+    }
+
+    pub fn append(&self, packet: &[i16; PACKET]) -> bool {
+        let mut guard = self.take.lock().unwrap();
+        let Some(take) = guard.as_mut() else {
+            return false;
+        };
+        take.append(Some(packet), PACKET);
+        true
+    }
+
+    pub fn wav(&self, end: usize) -> Option<Vec<u8>> {
+        let guard = self.take.lock().unwrap();
+        Some(wav(&guard.as_ref()?.pcm[..end]))
+    }
+}
 
 pub struct Stream {
     interval: Arc<Interval>,
@@ -377,8 +417,7 @@ impl Inbox {
             .unwrap()
     }
 
-    fn run(&self) {
-        let mut take: Option<Take> = None;
+    fn run(&self, mut take: Option<Take>) {
         loop {
             match self.receive() {
                 Request::Export(meter, tx) => {
@@ -422,6 +461,14 @@ fn listen(take: &mut Option<Take>, interval: &Interval) -> Result<()> {
     }
     let take = take.as_mut().unwrap();
     if !interval.stopped() && !take.full() {
+        // A wake recording only reserves its shorter automatic limit.
+        // Extend it on the first manual resume, wiping the old allocation
+        // instead of leaving a copy behind after a Vec reallocation.
+        if take.pcm.capacity() < LIMIT {
+            let mut longer = Take::new(take.meter.clone())?;
+            longer.pcm.extend_from_slice(&take.pcm);
+            *take = longer;
+        }
         platform::capture(interval, take)?;
     }
     Ok(())
@@ -441,9 +488,25 @@ pub struct Recorder {
     worker: Option<std::thread::JoinHandle<()>>,
     meter: Option<Arc<Meter>>,
     active: Option<Arc<Interval>>,
+    wake: Option<WakeTake>,
 }
 
 impl Recorder {
+    pub fn from_wake(take: WakeTake, device: Option<&str>) -> Self {
+        Self {
+            device: device.map(str::to_owned),
+            meter: Some(take.meter.clone()),
+            wake: Some(take),
+            active: None,
+            inbox: None,
+            worker: None,
+        }
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.wake.is_some()
+    }
+
     // Selection alone never starts capture. End the old interval before
     // the next state update, retaining its PCM and sample clock. The same
     // worker closes one device before opening the next, even on rapid edits.
@@ -457,6 +520,7 @@ impl Recorder {
     }
 
     pub fn discard(&mut self) {
+        self.wake = None;
         if let Some(active) = self.active.take() {
             active.cancel();
         }
@@ -465,6 +529,18 @@ impl Recorder {
         {
             inbox.put(Request::Discard);
         }
+    }
+
+    fn start_worker(&mut self, take: Option<Take>) -> Result<()> {
+        let inbox = Arc::<Inbox>::default();
+        let worker = inbox.clone();
+        self.worker = Some(
+            std::thread::Builder::new()
+                .name("microphone".into())
+                .spawn(move || worker.run(take))?,
+        );
+        self.inbox = Some(inbox);
+        Ok(())
     }
 
     // Only explicit recording gestures start a worker. One worker serializes
@@ -476,12 +552,18 @@ impl Recorder {
             return Ok(());
         }
         if state == State::Paused {
+            if let Some(wake) = self.wake.take() {
+                // The same PCM can now be exported or resumed, but no
+                // pending turn decision can append to or submit it.
+                let take = wake.take.lock().unwrap().take();
+                self.start_worker(take)?;
+            }
             if let Some(active) = self.active.take() {
                 active.cancel();
             }
             return Ok(());
         }
-        if self.active.is_some() {
+        if self.active.is_some() || self.automatic() {
             return Ok(());
         }
         let meter = self.meter.get_or_insert_with(Arc::default);
@@ -491,14 +573,7 @@ impl Recorder {
         );
         let interval = Arc::new(Interval::new(meter.clone(), self.device.clone())?);
         if self.inbox.is_none() {
-            let inbox = Arc::<Inbox>::default();
-            let worker = inbox.clone();
-            self.worker = Some(
-                std::thread::Builder::new()
-                    .name("microphone".into())
-                    .spawn(move || worker.run())?,
-            );
-            self.inbox = Some(inbox);
+            self.start_worker(None)?;
         }
         self.inbox
             .as_ref()
@@ -536,7 +611,7 @@ impl Recorder {
             full: samples == LIMIT,
             ready: samples != 0,
             seconds: (samples / RATE) as u64,
-            bars: if self.active.is_some() {
+            bars: if self.active.is_some() || self.automatic() {
                 meter.levels(samples)
             } else {
                 [0.; BARS]
@@ -584,6 +659,43 @@ pub fn test_bars() -> [f32; BARS] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_meter_and_manual_take_share_only_post_keyword_audio() -> Result<()> {
+        let take = WakeTake::new();
+        let mut recorder = Recorder::from_wake(take.clone(), Some("virtual"));
+        recorder.set(State::Listening)?;
+        assert!(recorder.automatic() && recorder.active.is_none() && recorder.worker.is_none());
+        assert!(!recorder.snapshot().ready);
+        for _ in 0..RATE / PACKET {
+            assert!(take.append(&[4096; PACKET]));
+        }
+        let live = recorder.snapshot();
+        assert_eq!(live.seconds, 1);
+        assert!(live.ready && live.bars[BARS - 1] > 0.5);
+        let expected = take.wav(RATE).unwrap();
+        recorder.set(State::Paused)?;
+        assert!(!recorder.automatic());
+        assert_eq!(recorder.snapshot().bars, [0.; BARS]);
+        assert!(!take.append(&[123; PACKET]));
+        assert!(take.wav(RATE).is_none());
+        let export = recorder.export()?;
+        recorder.discard();
+        assert_eq!(export.blocking_recv()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn early_send_claims_a_wake_recording_once() -> Result<()> {
+        let take = WakeTake::new();
+        let mut recorder = Recorder::from_wake(take.clone(), None);
+        assert!(recorder.export().is_err());
+        assert!(take.append(&[302; PACKET]));
+        let export = recorder.export()?;
+        assert!(!take.append(&[399; PACKET]));
+        assert_eq!(export.blocking_recv()?, wav(&[302; PACKET]));
+        Ok(())
+    }
 
     #[test]
     fn listening_reblocks_fragmented_device_input_and_stops_on_backpressure() -> Result<()> {
@@ -667,6 +779,7 @@ mod tests {
         let mut take = Take::new(meter.clone())?;
         let mut recorder = Recorder {
             meter: Some(meter.clone()),
+            wake: None,
             device: None,
             inbox: None,
             worker: None,
@@ -699,6 +812,7 @@ mod tests {
         let inbox = Arc::<Inbox>::default();
         let mut recorder = Recorder {
             device: None,
+            wake: None,
             meter: None,
             active: None,
             worker: None,
@@ -763,6 +877,7 @@ mod tests {
         take.append(Some(&[1, -2, i16::MAX]), 3);
         let mut recorder = Recorder {
             meter: Some(meter.clone()),
+            wake: None,
             inbox: Some(inbox.clone()),
             device: None,
             worker: None,

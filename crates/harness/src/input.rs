@@ -605,7 +605,14 @@ impl Input {
             self.mode = Mode::Text;
             return true;
         }
-        if self.command().is_some()
+        self.command().is_none() && self.begin_speech()
+    }
+
+    /// A keyword may interrupt a command picker or a typed draft. Park
+    /// the entire line, including its selection. An existing recording or
+    /// unfinished IME composition always retains ownership of the editor.
+    pub fn begin_speech(&mut self) -> bool {
+        if !matches!(self.mode, Mode::Ready | Mode::Text)
             || !self.pending.is_empty()
             || self.hovering_files
             || self.overflow
@@ -1968,7 +1975,32 @@ mod tests {
     }
 
     #[test]
-    fn voice_wake_never_starts_text_dictation_or_overwrites_a_take() {
+    fn keyword_switches_text_and_ready_editors_without_consuming_the_draft() {
+        use crate::{Activation, audio::WakeTake};
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.replace("keep this text");
+        input.step(false, true);
+        let keyword = Activation::Keyword(Some(WakeTake::new()));
+        assert!(keyword.begin(&mut input));
+        assert_eq!(input.voice_ui(), VoiceUi::Speaking);
+        assert!(!keyword.begin(&mut input));
+        assert!(input.cancel_voice());
+        assert_eq!(input.voice_ui(), VoiceUi::Ready);
+        assert!(keyword.begin(&mut input));
+        assert!(input.toggle_voice());
+        assert_eq!(input.text, "keep this text");
+        assert_eq!(&input.text[input.range()], "t");
+        input.replace_text(0..input.text.len(), "/settings");
+        assert!(input.command().is_some());
+        assert!(keyword.begin(&mut input));
+        assert!(input.command().is_none());
+        assert!(input.toggle_voice());
+        assert_eq!(input.command(), Some("settings"));
+    }
+
+    #[test]
+    fn shortcut_never_starts_text_dictation_or_overwrites_a_take() {
         use crate::audio::State;
         for capability in [Voice::Unavailable, Voice::Dictation, Voice::Native] {
             let mut input = Input::default();

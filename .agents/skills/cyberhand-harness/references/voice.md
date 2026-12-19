@@ -58,7 +58,9 @@ For OpenAI-compatible speech, add a TTS entry to the `chat` or `openai` provider
 }
 ```
 
-Omit `turn_url` for manual submission. A matching phrase opens the recorder or the pending reply. Without a supported speech input it opens the text editor.
+A matching phrase opens the editor or the pending reply. With native audio, even an open text editor switches to a live waveform and timer. Switch back to the keyboard to recover the draft. Without a supported speech input, the editor stays in text mode.
+
+Omit `turn_url` for manual submission.
 
 With `turn_url`, a completed native take goes to the current question, running task or new request. It never includes a text draft or attachments. Dictation always inserts editable text for the user to send.
 

@@ -3,13 +3,12 @@
 //! Without a turn service the user finishes the recording in the editor.
 use crate::{
     App,
-    audio::{self, PACKET, Packet, RATE},
+    audio::{self, PACKET, Packet, TURN_LIMIT, WakeTake},
     input::Voice,
     runtime::{Draft, runtime},
     tray::Event,
 };
 use anyhow::{Context, Result, bail, ensure};
-use cyberhand::agent::interaction::Answer;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{net::IpAddr, time::Duration};
@@ -206,10 +205,12 @@ impl Service {
             return Ok(None);
         }
         notify(Signal::Triggered(tx))?;
-        let Ok(stop) = rx.await else { return Ok(None) };
+        let Ok(Capture { stop, take }) = rx.await else {
+            return Ok(None);
+        };
         let Some(stop) = stop else {
             // A running request already owns the global stop gesture.
-            return self.record(key, &mut stream.packets).await;
+            return self.record(key, &mut stream.packets, take).await;
         };
         let token = cyberhand::desktop::StopToken::default();
         tokio::select! {
@@ -221,7 +222,7 @@ impl Service {
                 result?;
                 bail!("stop listener ended")
             }
-            result = self.record(key, &mut stream.packets) => result,
+            result = self.record(key, &mut stream.packets, take) => result,
         }
     }
 
@@ -291,6 +292,7 @@ impl Service {
         &self,
         key: Option<&str>,
         input: &mut mpsc::Receiver<Packet>,
+        take: WakeTake,
     ) -> Result<Option<Vec<u8>>> {
         let mut turn = Turn::default();
         let mut pending = None;
@@ -302,20 +304,24 @@ impl Service {
                 biased;
                 chunk = packet(input) => {
                     let chunk = chunk?;
-                    match turn.push(&chunk) {
+                    let step = turn.push(&chunk);
+                    if step == Step::Discard || !take.append(&chunk) {
+                        return Ok(None);
+                    }
+                    match step {
                         Step::Talking => pending = None,
                         Step::Check => {
-                            pending = Some(Box::pin(self.finished(key, audio::wav(&turn.samples))));
+                            let Some(wav) = take.wav(turn.end) else { return Ok(None) };
+                            pending = Some(Box::pin(self.finished(key, wav)));
                         }
-                        Step::Discard => return Ok(None),
-                        Step::Quiet => {}
+                        Step::Quiet | Step::Discard => {}
                     }
                 }
                 done = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
                     pending = None;
                     if done? {
                         ensure!(!input.is_closed(), "microphone unavailable");
-                        return Ok(Some(audio::wav(&turn.samples[..turn.end])));
+                        return Ok(take.wav(turn.end));
                     }
                 }
             }
@@ -345,7 +351,7 @@ enum Step {
 /// retains the previous words, including hesitation and intervening gaps.
 #[derive(Default)]
 struct Turn {
-    samples: Zeroizing<Vec<i16>>,
+    samples: usize,
     voiced: usize,
     silence: usize,
     end: usize,
@@ -353,14 +359,11 @@ struct Turn {
 
 impl Turn {
     fn push(&mut self, packet: &[i16; PACKET]) -> Step {
-        if self.samples.len() + PACKET > RATE * 30 {
+        if self.samples + PACKET > TURN_LIMIT {
             return Step::Discard;
         }
-        if self.samples.is_empty() {
-            self.samples.reserve_exact(RATE * 30);
-        }
         let energy: i64 = packet.iter().map(|&s| i64::from(s).pow(2)).sum();
-        self.samples.extend_from_slice(packet);
+        self.samples += PACKET;
         if energy >= PACKET as i64 * 160 * 160 {
             self.voiced += 1;
             self.silence = 0;
@@ -370,7 +373,7 @@ impl Turn {
             if self.silence == 10 && self.voiced >= 3 {
                 // Freeze the take at the pause. Network latency is never
                 // part of the user's speech, even for a slow detector.
-                self.end = self.samples.len();
+                self.end = self.samples;
                 Step::Check
             } else if self.silence >= 200 {
                 Step::Discard
@@ -387,8 +390,12 @@ enum Target {
     // a request that starts and finishes before a pending decision arrives.
     Instruction(u64),
     Guidance(u64),
-    Spoken(u64),
     Card(WindowId),
+}
+
+pub struct Capture {
+    stop: Option<cyberhand_config::Stop>,
+    take: WakeTake,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -400,7 +407,7 @@ pub enum Status {
 
 pub enum Signal {
     Status(Status),
-    Triggered(oneshot::Sender<Option<cyberhand_config::Stop>>),
+    Triggered(oneshot::Sender<Capture>),
     End(Result<Option<Zeroizing<Vec<u8>>>>),
 }
 
@@ -423,7 +430,7 @@ impl App {
     pub fn set_voice_wake(&mut self, enabled: bool) {
         if let Some(service) = &mut self.controls.app.voice_wake {
             service.enabled = enabled;
-            self.listener = None;
+            self.clear_listener();
             self.voice_failed = false;
             self.sync_tray();
         }
@@ -462,8 +469,44 @@ impl App {
     fn monitor_microphone(&self) -> bool {
         self.wake_enabled()
             && !self.voice_failed
-            && self.input().recording() != audio::State::Listening
-            && !self.delivery.as_ref().is_some_and(|view| view.has_take())
+            && (self.input().recording() != audio::State::Listening || self.editor_automatic())
+            && !self
+                .delivery
+                .as_ref()
+                .is_some_and(|view| view.has_take() && !view.automatic())
+    }
+
+    fn editor_automatic(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|view| view.recorder.automatic())
+    }
+
+    // A recording can move to manual control before its HTTP decision
+    // reaches the event queue. Only the surface still displaying this
+    // automatic take may submit it or have its recording state cleared.
+    fn still_listening(&self, target: Target) -> bool {
+        self.listen_target() == Some(target)
+            && match target {
+                Target::Instruction(_) | Target::Guidance(_) => self.editor_automatic(),
+                Target::Card(id) => self
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|view| view.id() == id && view.automatic()),
+            }
+    }
+
+    pub fn clear_listener(&mut self) {
+        self.listener = None;
+        if let Some(view) = &mut self.preview
+            && view.recorder.automatic()
+        {
+            view.input.cancel_voice();
+            view.update();
+        }
+        if let Some(view) = &mut self.delivery {
+            view.end_automatic();
+        }
     }
 
     /// Opening the editor by hand cancels an automatic take. It must not
@@ -474,7 +517,7 @@ impl App {
             .as_ref()
             .is_some_and(|job| job.target.is_some())
         {
-            self.listener = None;
+            self.clear_listener();
             self.sync_tray();
         }
     }
@@ -484,8 +527,9 @@ impl App {
     /// and an agent's own narration must not authorize another submission.
     fn listen_target(&self) -> Option<Target> {
         if !self.monitor_microphone()
-            || self.input().recording() != audio::State::Off
+            || self.input().recording() == audio::State::Paused
             || self.input().hovering_files
+            || self.input().overflow
             || !self.input().pending.is_empty()
             || self.pasting.is_some()
             || self.selecting
@@ -498,8 +542,8 @@ impl App {
             if run.stopping || !run.admitted {
                 return None;
             }
-            if let Some(job) = &self.engine.playback {
-                return (job.finished && job.question.is_some()).then_some(Target::Spoken(job.id));
+            if self.engine.playback.is_some() {
+                return None;
             }
             if let Some(view) = self.delivery.as_ref().filter(|view| view.waiting()) {
                 return view.accepts_voice().then(|| Target::Card(view.id()));
@@ -510,20 +554,21 @@ impl App {
     }
 
     pub fn sync_listener(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if let Some(target) = self.listener.as_ref().and_then(|job| job.target) {
+            if self.still_listening(target) {
+                return Ok(());
+            }
+            self.cancel_spoken_turn();
+        }
         if !self.monitor_microphone() {
             if self.listener.take().is_some() {
                 self.sync_tray();
             }
             return Ok(());
         }
-        if let Some(job) = &self.listener
-            && job
-                .target
-                .is_none_or(|target| self.listen_target() == Some(target))
-        {
+        if self.listener.is_some() {
             return Ok(());
         }
-        self.listener = None;
         let service = self.controls.app.voice_wake.as_ref().unwrap().clone();
         let microphone = self.controls.app.microphone.clone();
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
@@ -602,6 +647,20 @@ impl App {
         match signal {
             Signal::Status(status) => self.listener.as_mut().unwrap().status = status,
             Signal::Triggered(accept) => {
+                // A spoken question has a reply channel but no window
+                // until now. Bind the take to the resulting card, never
+                // to generic guidance if presenting that question fails.
+                if self
+                    .engine
+                    .playback
+                    .as_ref()
+                    .is_some_and(|p| p.finished && p.question.is_some())
+                {
+                    self.reveal_spoken_question(events)?;
+                    if !self.delivery.as_ref().is_some_and(|v| v.waiting()) {
+                        return Ok(());
+                    }
+                }
                 let Some(target) = self.listen_target() else {
                     return Ok(());
                 };
@@ -613,36 +672,54 @@ impl App {
                     .is_some_and(|s| s.turn_url.is_some())
                     && !self.controls.selected.is_empty()
                     && self.controls.voice() != Voice::Unavailable;
-                if !automatic {
-                    // Drop permission before opening any surface. Even a
-                    // delayed reply from the old worker cannot auto-send.
-                    self.listener = None;
-                    drop(accept);
-                    match target {
-                        Target::Instruction(_) | Target::Guidance(_) => {
-                            self.reveal(events, crate::Activation::Keyword)?
-                        }
-                        Target::Card(_) | Target::Spoken(_) => {
-                            self.wake_editor(events, false)?;
-                            if self.controls.voice() != Voice::Unavailable
-                                && let Some(view) = &mut self.delivery
-                            {
-                                view.start_recording(self.controls.app.microphone.as_deref());
-                            }
-                        }
-                    }
-                } else {
+                let take = if automatic {
+                    // Start draining the existing stream before allocating
+                    // a cold GPU surface. The first word and the displayed
+                    // waveform must come from the very same recording.
+                    let take = WakeTake::new();
                     let stop = matches!(target, Target::Instruction(_))
                         .then(|| self.controls.stop.clone());
-                    if accept.send(stop).is_ok() {
-                        self.listener.as_mut().unwrap().target = Some(target);
+                    if accept
+                        .send(Capture {
+                            stop,
+                            take: take.clone(),
+                        })
+                        .is_err()
+                    {
+                        self.listener = None;
+                        return self.voice_problem(events);
                     }
+                    Some(take)
+                } else {
+                    self.listener = None;
+                    drop(accept);
+                    None
+                };
+                self.menu = None;
+                match target {
+                    Target::Instruction(_) | Target::Guidance(_) => {
+                        self.reveal(events, crate::Activation::Keyword(take))?;
+                    }
+                    Target::Card(_) => {
+                        let view = self.delivery.as_mut().unwrap();
+                        view.focus()?;
+                        let device = self.controls.app.microphone.as_deref();
+                        if let Some(take) = take {
+                            view.start_automatic(device, take);
+                        } else if self.controls.voice() != Voice::Unavailable {
+                            view.start_recording(device);
+                        }
+                    }
+                }
+                if let Some(listener) = &mut self.listener {
+                    listener.target = Some(target);
                 }
             }
             Signal::End(result) => {
                 let target = job.target;
-                self.listener = None;
-                if target.is_some() && self.listen_target() != target {
+                let stale = target.is_some_and(|t| !self.still_listening(t));
+                self.clear_listener();
+                if stale {
                     self.sync_tray();
                     return Ok(());
                 }
@@ -711,16 +788,6 @@ impl App {
                     matches!(target, Target::Guidance(_)),
                 )?;
                 self.engine.preserve_draft = true;
-            }
-            Target::Spoken(_) => {
-                if let Some((_, reply)) = self
-                    .engine
-                    .playback
-                    .take()
-                    .and_then(|mut p| p.question.take())
-                {
-                    let _ = reply.send(Ok(Answer::Voice(wav)));
-                }
             }
             Target::Card(_) => {
                 if let Some(mut view) = self.delivery.take() {
@@ -806,19 +873,19 @@ mod tests {
         let first = app.listen_target();
         app.engine.sequence += 1;
         assert!(first.is_some() && first != app.listen_target());
-        assert!(!Activation::Keyword.begin(&mut app.parked));
+        assert!(!Activation::Keyword(None).begin(&mut app.parked));
         app.parked.set_voice(Voice::Native);
         assert!(!Activation::Shortcut.begin(&mut app.parked));
-        assert!(Activation::Keyword.begin(&mut app.parked));
+        assert!(Activation::Keyword(None).begin(&mut app.parked));
         assert_eq!(app.parked.recording(), State::Listening);
         assert!(!app.monitor_microphone());
         app.parked.pause_recording();
         assert!(app.monitor_microphone());
         assert!(app.listen_target().is_none());
-        assert!(!Activation::Keyword.begin(&mut app.parked));
+        assert!(!Activation::Keyword(None).begin(&mut app.parked));
         assert_eq!(app.parked.recording(), State::Paused);
         app.parked.set_voice(Voice::Dictation);
-        assert!(Activation::Keyword.begin(&mut app.parked));
+        assert!(Activation::Keyword(None).begin(&mut app.parked));
         assert_eq!(app.parked.recording(), State::Listening);
         app.parked.cancel_voice();
         assert!(app.monitor_microphone());
@@ -997,7 +1064,7 @@ mod tests {
             anyhow::Ok(total)
         };
         let (result, total) = timeout(Duration::from_secs(5), async {
-            tokio::join!(service.record(None, &mut rx), peer)
+            tokio::join!(service.record(None, &mut rx, WakeTake::new()), peer)
         })
         .await?;
         assert_eq!(result?.unwrap().len(), total?);

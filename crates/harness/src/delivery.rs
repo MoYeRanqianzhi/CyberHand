@@ -411,10 +411,30 @@ impl Window {
         }
     }
 
+    /// Keep the answer bound to this window, including when a spoken
+    /// question has only just become visible. A timeout leaves it eligible
+    /// for the next keyword until the user actually chooses an answer.
+    pub fn start_automatic(&mut self, device: Option<&str>, take: audio::WakeTake) {
+        self.recorder = audio::Recorder::from_wake(take, device);
+        self.recording = audio::State::Listening;
+        self.hint(Hint::Listening);
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.recorder.automatic()
+    }
+
+    pub fn end_automatic(&mut self) {
+        if self.automatic() {
+            self.end_recording();
+            self.hint(Hint::Ready);
+        }
+    }
+
     pub fn accepts_voice(&self) -> bool {
         self.waiting()
             && !self.manual_reply
-            && !self.has_take()
+            && (!self.has_take() || self.automatic())
             && self.transcription.is_none()
             && self.editor.input.empty()
     }
@@ -769,10 +789,9 @@ impl Window {
                             self.drag_scrollbar();
                         }
                     }
-                    if matches!(
-                        self.hovered,
-                        Hit::Row(_) | Hit::Mic | Hit::Submit | Hit::Close
-                    ) {
+                    if matches!(self.hovered, Hit::Row(_) | Hit::Close)
+                        || (matches!(self.hovered, Hit::Mic | Hit::Submit) && !self.automatic())
+                    {
                         self.manual_reply();
                     }
                     if let Hit::Row(i) = self.hovered
@@ -989,6 +1008,7 @@ impl App {
                 return Ok(());
             }
             Decision::Microphone | Decision::Submit if view.has_take() => {
+                view.manual_reply();
                 let Ok(take) = view.recorder.export() else {
                     view.end_recording();
                     view.hint(Hint::NoSamples);

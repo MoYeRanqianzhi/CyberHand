@@ -93,13 +93,18 @@ impl Preview {
         mut input: Input,
         mut resources: Option<Resources>,
         microphone: Option<&str>,
+        wake: Option<audio::WakeTake>,
     ) -> Result<Self> {
-        // Open the endpoint alongside the first paint. Only a voice wake
-        // arrives here already listening, never a launch or a tray click.
-        let mut recorder = resources
-            .as_mut()
-            .map(|r| std::mem::take(&mut r.recorder))
-            .unwrap_or_default();
+        // Bind the detector's live take before the first paint. Opening
+        // another endpoint here would split the recording and its meter.
+        let mut recorder = if let Some(take) = wake {
+            audio::Recorder::from_wake(take, microphone)
+        } else {
+            resources
+                .as_mut()
+                .map(|r| std::mem::take(&mut r.recorder))
+                .unwrap_or_default()
+        };
         recorder.select(microphone);
         let audio_error = recorder.set(input.recording()).err();
         if audio_error.is_some() {
@@ -936,21 +941,25 @@ enum SettingsError {
 
 /// A shortcut respects the last editor mode. A keyword is an explicit
 /// request for speech input, even if the last request was typed.
-#[derive(Clone, Copy)]
 enum Activation {
     Focus,
     Shortcut,
-    Keyword,
+    Keyword(Option<audio::WakeTake>),
 }
 
 impl Activation {
-    fn begin(self, input: &mut Input) -> bool {
+    fn begin(&self, input: &mut Input) -> bool {
         match self {
             Self::Focus => false,
             Self::Shortcut => input.segment(Segment::Begin),
-            Self::Keyword if input.recording() != audio::State::Off => false,
-            Self::Keyword if input.native() => input.segment(Segment::Begin),
-            Self::Keyword => input.toggle_voice(),
+            Self::Keyword(_) => input.begin_speech(),
+        }
+    }
+
+    fn take(self) -> Option<audio::WakeTake> {
+        match self {
+            Self::Keyword(take) => take,
+            _ => None,
         }
     }
 }
@@ -1037,11 +1046,25 @@ impl App {
         } else {
             activation
         };
+        let microphone = self.controls.app.microphone.as_deref();
         if let Some(v) = &mut self.preview {
+            if matches!(activation, Activation::Keyword(_)) {
+                // No stale picker, click release or preview can compete
+                // with the first spoken syllable for the visible surface.
+                v.panel = Panel::default();
+                v.showcase = None;
+                v.pressed = None;
+                v.dragging = false;
+                v.window.set_ime_allowed(!v.input.native());
+            }
             if let Some(card) = &v.showcase {
                 return tooltip::Popup::focus(&card.window);
             }
             if (!v.panel.active() || v.panel.expires.is_some()) && activation.begin(&mut v.input) {
+                if let Some(take) = activation.take() {
+                    v.recorder = audio::Recorder::from_wake(take, microphone);
+                }
+                v.window.set_ime_allowed(!v.input.native());
                 v.update();
             }
             if !v.window.has_focus()
@@ -1052,13 +1075,14 @@ impl App {
             v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
-            activation.begin(&mut self.parked);
+            let started = activation.begin(&mut self.parked);
             let first_editor = self.resources.is_none();
             let v = Preview::open(
                 events,
                 std::mem::take(&mut self.parked),
                 self.resources.take(),
-                self.controls.app.microphone.as_deref(),
+                microphone,
+                if started { activation.take() } else { None },
             )?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
@@ -1107,7 +1131,7 @@ impl App {
     }
 
     fn reload(&mut self) -> Result<()> {
-        self.listener = None;
+        self.clear_listener();
         self.voice_failed = false;
         self.sequence = wake::Sequence::default();
         self.attach_sequence = wake::Sequence::default();
@@ -1162,7 +1186,7 @@ impl App {
                 // Change the active interval only after a requested save
                 // succeeds. A write error leaves the current mic live.
                 self.controls.app.microphone = device;
-                self.listener = None;
+                self.clear_listener();
                 self.voice_failed = false;
                 if let Some(v) = &mut self.preview {
                     v.recorder.select(self.controls.app.microphone.as_deref());
@@ -1196,6 +1220,13 @@ impl App {
             Submit(action) => self.submit(events, Some(action))?,
             Show => self.wake_editor(events, false)?,
             Hide if c.available => {
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|v| v.recorder.automatic())
+                {
+                    self.cancel_spoken_turn();
+                }
                 if !self
                     .delivery
                     .as_ref()
@@ -1418,12 +1449,12 @@ impl App {
                     Effort(id, level) => self.controls.effort(&id, level),
                     _ => self.reload(),
                 };
-                let c = &self.controls;
                 if destination && result.is_ok() {
                     self.engine.dictation = None;
-                    self.listener = None;
+                    self.clear_listener();
                     self.voice_failed = false;
                 }
+                let c = &self.controls;
                 if previous != c.app.pinned_session {
                     self.engine.conversation = Default::default();
                     self.delivery = None;
@@ -1491,11 +1522,11 @@ impl App {
                 .as_ref()
                 .is_some_and(|view| view.id() == id && view.can_paste());
             if reply || editor.is_some() {
+                self.pasting = Some((id, editor.map_or_else(Instant::now, |v| v.changed)));
                 if reply && let Some(view) = &mut self.delivery {
                     view.manual_reply();
-                    self.listener = None;
+                    self.clear_listener();
                 }
-                self.pasting = Some((id, editor.map_or_else(Instant::now, |v| v.changed)));
                 let proxy = self.engine.proxy.clone().unwrap();
                 std::thread::Builder::new()
                     .name("paste".into())
