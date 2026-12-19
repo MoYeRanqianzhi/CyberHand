@@ -80,6 +80,14 @@ struct Shared {
     stopped: watch::Sender<bool>,
 }
 
+// The host owns the receiver even if cancellation drops the future
+// waiting for it. A reply accepted before the channel closes is still
+// part of this question, even without a completed batch of tool results.
+struct Question {
+    ids: Vec<String>,
+    reply: oneshot::Receiver<Result<Answer>>,
+}
+
 #[derive(Clone)]
 pub struct Control(Arc<Shared>);
 
@@ -108,6 +116,7 @@ impl Control {
 /// main model has access to this interface. Children get their own inboxes.
 pub struct Interaction {
     shared: Arc<Shared>,
+    question: Option<Question>,
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
@@ -129,6 +138,7 @@ impl Interaction {
             Control(shared.clone()),
             Self {
                 shared,
+                question: None,
                 conversation: None,
                 speech,
                 painter: None,
@@ -168,13 +178,16 @@ impl Interaction {
         rx.await.context("editor closed")?
     }
 
-    pub(super) fn stop(&self) -> Option<Message> {
+    pub(super) fn stop(&mut self) -> Option<Message> {
         let pending = self.close();
+        if let Some(question) = &mut self.question {
+            question.reply.close();
+        }
         let _ = (self.post)(Event::Stopped);
         pending
     }
 
-    fn close(&self) -> Option<Message> {
+    pub(super) fn close(&self) -> Option<Message> {
         let mut inbox = self.shared.inbox.lock().unwrap();
         inbox.closed = true;
         inbox.pending.take()
@@ -247,6 +260,43 @@ impl Card {
 }
 
 impl Host {
+    /// Closing the receiver rejects late answers. Read a delivered one
+    /// without waiting for the microphone or resuming model inference.
+    pub(super) fn interrupted_answer(&mut self) -> Result<()> {
+        if let Some(mut question) = self.interaction.as_mut().and_then(|ui| ui.question.take())
+            && let Ok(Ok(Answer::Voice(data))) = question.reply.try_recv()
+        {
+            self.record_answer(&question.ids, data)?;
+        }
+        Ok(())
+    }
+
+    fn record_answer(&mut self, ids: &[String], data: Vec<u8>) -> Result<()> {
+        let part = Part::Audio {
+            mime: "audio/wav".into(),
+            data,
+        };
+        Part::validate(
+            std::slice::from_ref(&part),
+            &self.env.config.models[&self.profile],
+        )?;
+        // Commit immediately. A later tool in this same batch can
+        // block or be interrupted before the full receipt exists.
+        let label = format!(
+            "The next audio is the user's spoken answer to {}.",
+            ids.join(" and ")
+        );
+        voice::record(
+            &mut self.log,
+            "voice_answer",
+            &label,
+            json!({"calls":ids}),
+            &part,
+        )?;
+        voice::answer(&mut self.answers, &label, Arc::new(part));
+        Ok(())
+    }
+
     pub(super) fn user_updates(&mut self, records: &mut Vec<Record>) -> Result<()> {
         let Some(ui) = &self.interaction else {
             return Ok(());
@@ -307,7 +357,7 @@ impl Host {
     pub(super) async fn present(&mut self, calls: &[ToolCall]) -> Result<Output> {
         let ui = self
             .interaction
-            .as_ref()
+            .as_mut()
             .context("interactive tools unavailable")?;
         let mut card = None;
         let mut speech = None;
@@ -345,7 +395,18 @@ impl Host {
             wait_for_reply: wait,
             reply,
         })))?;
-        let answer = rx.await.context("presentation closed")??;
+        let (answer, ids) = if wait {
+            let question = ui.question.insert(Question {
+                ids: calls.iter().map(|call| call.id.clone()).collect(),
+                reply: rx,
+            });
+            let answer = (&mut question.reply).await;
+            let ids = ui.question.take().expect("pending question").ids;
+            (answer, ids)
+        } else {
+            (rx.await, Vec::new())
+        };
+        let answer = answer.context("presentation closed")??;
         let data = match answer {
             Answer::Delivered if !wait => json!({"status":"delivered"}),
             Answer::Cancelled => json!({"status":"cancelled"}),
@@ -357,29 +418,7 @@ impl Host {
                 json!({"status":"answered","answer":text})
             }
             Answer::Voice(data) if wait => {
-                let part = Part::Audio {
-                    mime: "audio/wav".into(),
-                    data,
-                };
-                Part::validate(
-                    std::slice::from_ref(&part),
-                    &self.env.config.models[&self.profile],
-                )?;
-                // Commit immediately. A later tool in this same batch can
-                // block or be interrupted before the full receipt exists.
-                let ids = calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
-                let label = format!(
-                    "The next audio is the user's spoken answer to {}.",
-                    ids.join(" and ")
-                );
-                voice::record(
-                    &mut self.log,
-                    "voice_answer",
-                    &label,
-                    json!({"calls":ids}),
-                    &part,
-                )?;
-                voice::answer(&mut self.answers, &label, Arc::new(part));
+                self.record_answer(&ids, data)?;
                 json!({"status":"answered","voice":true})
             }
             _ => bail!("invalid presentation reply"),

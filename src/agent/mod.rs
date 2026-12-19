@@ -512,6 +512,11 @@ impl Host {
             Ok(value) => value,
             Err(e) => {
                 if !self.env.user_stopped() {
+                    // A request can fail while an accepted correction is
+                    // still waiting for the next inference boundary.
+                    if let Some(message) = self.interaction.as_ref().and_then(|ui| ui.close()) {
+                        self.guidance_record(message)?;
+                    }
                     self.log.record(
                         "failed",
                         "Run failed. Verify possible partial effects before repeating actions.",
@@ -984,7 +989,7 @@ async fn run_request(
     host.jobs.clear();
     let desktop = host.desktop_id.take();
     host.mcp.clear();
-    let pending = host.interaction.as_ref().and_then(|ui| ui.stop());
+    let pending = host.interaction.as_mut().and_then(|ui| ui.stop());
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
     if let Err(error) = restored {
@@ -997,6 +1002,9 @@ async fn run_request(
     }
     if let Some(desktop) = desktop {
         receipt["desktop_session"] = json!(desktop);
+    }
+    if let Err(error) = host.interrupted_answer() {
+        receipt["cleanup_errors"]["answer"] = json!(error.to_string());
     }
     // The local task set has been dropped, including child journal locks
     // and shell process guards. Close their receipts before the terminal

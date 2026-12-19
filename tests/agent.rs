@@ -678,6 +678,98 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn accepted_speech_survives_interruption_before_the_next_poll() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Answer, Event, Interaction},
+        },
+        config::Config,
+    };
+    for stop in [true, false] {
+        let peer = Peer::new().await?;
+        peer.configure(json!({"model":"local/response"}))?;
+        let home = peer.root.path();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (control, ui) = Interaction::new(false, move |event| {
+            tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+        });
+        let run = agent::run_interactive(
+            home.to_owned(),
+            Config::read(home)?,
+            Default::default(),
+            Message {
+                content: vec![Part::Text {
+                    text: "start".into(),
+                }],
+                voice: false,
+            },
+            ui,
+        );
+        let model = async {
+            let Some(Event::Ready { session, accept }) = events.recv().await else {
+                anyhow::bail!("missing session")
+            };
+            accept.send(Ok(())).unwrap();
+            let request = peer.request().await?;
+            if stop {
+                request
+                    .calls(&[("show", json!({"text":"Name?","wait_for_reply":true}))])
+                    .await?;
+                let Some(Event::Present(display)) = events.recv().await else {
+                    anyhow::bail!("missing question")
+                };
+                // Both notifications arrive before the agent can poll
+                // either receiver. Stopping must still win over inference.
+                assert!(display.reply.send(Ok(Answer::Voice(vec![1, 2, 3]))).is_ok());
+                control.stop();
+                assert!(matches!(events.recv().await, Some(Event::Stopped)));
+                let report = peer.request().await?;
+                assert!(report.audio().is_empty() && report.body.get("tools").is_none());
+                report.say("Stopped.").await?;
+            } else {
+                // The editor already accepted the correction while the
+                // original inference was in flight. It then failed.
+                control.steer(Message {
+                    content: vec![Part::Audio {
+                        mime: "audio/wav".into(),
+                        data: vec![1, 2, 3],
+                    }],
+                    voice: true,
+                })?;
+                request.overflow().await?;
+            }
+            Ok::<_, anyhow::Error>(session)
+        };
+        let (result, session) = timeout(Duration::from_secs(12), async {
+            tokio::join!(Box::pin(run), model)
+        })
+        .await?;
+        let session = session?;
+        if stop {
+            assert_eq!(result?["reason"], "user_stop");
+        } else {
+            assert!(result.is_err());
+        }
+        let proc = peer
+            .start(&["--session", &session, "continue"], None)
+            .await?;
+        let next = peer.request().await?;
+        let audio = next
+            .audio()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        next.handoff("done").await?;
+        end(proc, true).await?;
+        assert_eq!(audio, ["AQID"], "stop={stop}");
+        assert_eq!(peer.recordings()?.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn retry_preserves_unseen_speech_and_does_not_ask_twice() -> Result<()> {
     use cyberhand::{
         agent::{
