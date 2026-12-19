@@ -20,6 +20,7 @@ mod show;
 mod speech;
 mod thumbnail;
 mod tooltip;
+mod transcription;
 mod tray;
 mod voice;
 mod wake;

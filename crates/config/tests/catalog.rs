@@ -222,6 +222,7 @@ fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     )?;
     let cfg = Config::read(home)?;
     for name in [
+        "deepseek/asr",
         "deepseek/tts",
         "opencode-go/deepseek-v4.1-flash",
         "lab/other",

@@ -4,6 +4,7 @@
 use crate::{
     input::{Action, Task, Voice},
     settings::Setting,
+    transcription::Transcription,
     wake::{Chord, Shortcut, Wake},
 };
 use anyhow::{Result, ensure};
@@ -46,13 +47,6 @@ impl Default for AppSettings {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Transcription {
-    pub url: String,
-    pub api_key_env: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Speech {
     pub model: String,
     pub voice: String,
@@ -82,14 +76,9 @@ impl AppSettings {
                 "expected a microphone device ID or null"
             );
         }
-        let Some(service) = &self.transcription else {
-            return Ok(());
-        };
-        crate::voice::endpoint(&service.url, false)?;
-        ensure!(
-            !service.api_key_env.trim().is_empty() && !service.api_key_env.contains(['=', '\0']),
-            "expected a transcription key environment variable"
-        );
+        if let Some(service) = &self.transcription {
+            service.validate()?;
+        }
         Ok(())
     }
 }
@@ -221,6 +210,9 @@ impl Controls {
         let config = Config::read(home)?;
         let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
         app.validate()?;
+        if let Some(service) = &app.transcription {
+            service.validate_profile(&config)?;
+        }
         if let Some(speech) = &app.speech {
             let model = config
                 .models
@@ -699,7 +691,7 @@ mod tests {
             ("wss://speech.example/upload", false),
         ] {
             let app = AppSettings {
-                transcription: Some(Transcription {
+                transcription: Some(Transcription::Endpoint {
                     url: address.into(),
                     api_key_env: "SPEECH_TEST_KEY".into(),
                 }),
@@ -707,6 +699,52 @@ mod tests {
             };
             assert_eq!(app.validate().is_ok(), valid, "{address}");
         }
+    }
+
+    #[test]
+    fn asr_is_optional_and_cannot_override_native_audio_or_accept_mixed_credentials() -> Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"local":{"models":[
+            {"id":"text"},{"id":"native","input":["text","audio"]},
+            {"id":"unconfigured","type":"asr","input":["audio"]}
+        ]}}}"#,
+        )?;
+        // Loading the picker and switching models must remain offline.
+        fs::write(
+            root.join("auth.json"),
+            "credentials never read during selection",
+        )?;
+        let app = root.join("app.json");
+        fs::write(&app, r#"{"transcription":{"model":"deepseek/asr"}}"#)?;
+        let mut controls = Controls::default();
+        controls.load(root)?;
+        assert!(!controls.profiles.contains_key("deepseek/asr"));
+        controls.model("local/text")?;
+        assert_eq!(controls.voice(), Voice::Dictation);
+        controls.model("local/native")?;
+        assert_eq!(controls.voice(), Voice::Native);
+        for bad in [
+            r#"{"model":"deepseek/tts"}"#,
+            r#"{"model":"local/native"}"#,
+            r#"{"model":"local/unconfigured"}"#,
+            r#"{"model":"missing"}"#,
+            r#"{"model":"deepseek/asr","url":"https://wrong.test"}"#,
+            r#"{"model":"deepseek/asr","api_key_env":"WRONG"}"#,
+            r#"{"model":"deepseek/asr","url":"https://wrong.test","api_key_env":"WRONG"}"#,
+        ] {
+            fs::write(&app, format!(r#"{{"transcription":{bad}}}"#))?;
+            assert!(controls.load(root).is_err(), "{bad}");
+            assert_eq!(controls.voice(), Voice::Native);
+        }
+        fs::write(&app, r#"{"transcription":null}"#)?;
+        controls.load(root)?;
+        controls.model("local/text")?;
+        assert_eq!(controls.voice(), Voice::Unavailable);
+        Ok(())
     }
 
     #[test]

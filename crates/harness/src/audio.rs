@@ -249,11 +249,12 @@ impl Interval {
     }
 }
 
-/// Uncompressed little-endian PCM works for both native audio requests and
-/// transcription. No temporary file, capture-device format or path is sent.
-pub fn wav(samples: &[i16]) -> Vec<u8> {
-    let n = (samples.len() * 2) as u32;
-    let mut bytes = Vec::with_capacity(n as usize + 44);
+/// All recordings use this fixed PCM layout. A dictation service can receive
+/// a shorter range of the same samples, with its own RIFF and data sizes.
+pub const WAV_HEADER: usize = 44;
+
+pub fn write_wav_header(bytes: &mut Vec<u8>, pcm_bytes: usize) {
+    let n = pcm_bytes as u32;
     bytes.extend_from_slice(b"RIFF");
     bytes.extend_from_slice(&(36 + n).to_le_bytes());
     bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -261,6 +262,14 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
     bytes.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
     bytes.extend_from_slice(b"\x02\0\x10\0data");
     bytes.extend_from_slice(&n.to_le_bytes());
+}
+
+/// Uncompressed little-endian PCM works for both native audio requests and
+/// transcription. No temporary file, capture-device format or path is sent.
+pub fn wav(samples: &[i16]) -> Vec<u8> {
+    let n = std::mem::size_of_val(samples);
+    let mut bytes = Vec::with_capacity(n + WAV_HEADER);
+    write_wav_header(&mut bytes, n);
     #[cfg(target_endian = "little")]
     bytes.extend_from_slice(bytemuck::cast_slice(samples));
     #[cfg(target_endian = "big")]

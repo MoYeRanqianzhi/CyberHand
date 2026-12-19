@@ -12,9 +12,15 @@ Native speech takes priority. It sends the recording and attachments, preserving
 
 ## Optional services
 
-Merge the desired sections into `app.json`. Use HTTPS or WSS for remote services.
+Merge the desired sections into `app.json`. All are off by default. Use HTTPS or WSS for remote services. Both built-in DeepSeek services use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
 
-**Dictation** uses the full transcription URL and a key from the environment.
+**Dictation** can use the built-in DeepSeek ASR service. Finish recording to transcribe. Harness splits recordings longer than 120 seconds, then inserts the combined text as one undoable edit. Press Esc to cancel a pending transcription.
+
+```json
+{"transcription":{"model":"deepseek/asr"}}
+```
+
+For a custom transcription service, replace the model setting with a full endpoint and its own key variable. The service receives a WAV recording in the multipart `file` field and returns JSON with a `text` field.
 
 ```json
 {
@@ -25,7 +31,7 @@ Merge the desired sections into `app.json`. Use HTTPS or WSS for remote services
 }
 ```
 
-**Spoken replies** enable the agent's `speak` tool. For built-in DeepSeek TTS, set `DEEPSEEK_API_KEY` or supply the `deepseek` entry in private `auth.json`. Choose `stella` or `tide` in `app.json`.
+**Spoken replies** enable the agent's `speak` tool. Choose `stella` or `tide` for built-in DeepSeek TTS.
 
 ```json
 {"speech":{"model":"deepseek/tts","voice":"stella"}}

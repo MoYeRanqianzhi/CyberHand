@@ -86,7 +86,9 @@ Windows 使用通知区域，Linux 使用 StatusNotifierItem 和 DBusMenu。没�
 
 ### 语音输入与音频附件
 
-原声指令和普通音频附件必须保持不同身份。仅 Harness 可以转写，并且只将结果插入文字框。手动录音和回答共用 16 kHz 单声道采集，波形来自实际样本。`runtime.rs` 整段上传录音，CLI 与 Agent 内核没有识别服务。MiMo V2.6 Flash 已通过图像附件配合原声指令、浮窗提问和第二段原声回答。整段转写已用协议对端验证插入、失败与取消。后续按实际服务商能力扩展流式配置，新增字段先确认，覆盖增量修正、手动编辑、撤销和迟到响应。
+原声指令和普通音频附件必须保持不同身份。仅 Harness 可以转写，并且只将结果插入文字框。手动录音和回答共用 16 kHz 单声道采集，波形来自实际样本。MiMo V2.6 Flash 已通过图像附件配合原声指令、浮窗提问和第二段原声回答。
+
+`transcription.rs` 负责鉴权、录音上传和结果合并，`transcription/deepseek.rs` 处理官方地址和单次 120 秒限制。Linux Release 在隔离桌面用合成语音和虚拟麦克风实测 DeepSeek 官方 ASR，识别内容插入光标处，手动提交后主模型才收到文字。回环测试覆盖两种配置、原声优先、失败、取消和撤销。后续按实际服务商能力扩展流式配置，新增字段先确认，覆盖增量修正、手动编辑、撤销和迟到响应。
 
 ### 语音唤醒与指令判断
 
@@ -116,6 +118,6 @@ Shell 默认开启，Shell 与 MCP 进程拥有当前用户的系统权限。使
 - Claude Agent ACP（`37be4f3`）的 `src/resumed-session.ts`，关注如何通过 Claude Agent SDK 区分压缩后的有效上下文和跨压缩边界的历史回放。
 - FreeHand（`f0e2395`）的 `src/freehand/runtime/agent.py`、`src/freehand/attachments.py`、`src/freehand/mcp.py`，关注工具暴露、图片附件与 MCP。
 - DeepSeek Harness（`d87fa15e`）的 `packages/web/web-deepseek-api/src/search.ts` 和 `fetch.ts`，对照 `packages/web/web-search-deepseek/src/provider.ts` 区分独立检索请求与模型内搜索。接口以 DeepSeek 开放平台《联网工具》《网页搜索》《网页抓取》为准。
-- 同一版本的 `packages/experimental/speech-to-text-deepseek/src/` 中，`index.ts`、`audio.ts` 和 `request.ts` 分别展示识别服务选择、完整录音上传和取消处理。接入前核对 DeepSeek 开放平台《语音识别》。
+- 同一版本的 `packages/experimental/speech-to-text-deepseek/src/` 中，`index.ts`、`audio.ts` 和 `request.ts` 分别展示识别服务选择、完整录音上传和取消处理。格式和限制以 DeepSeek 开放平台[语音识别指南](https://api-docs.deepseek.com/zh-cn/guides/asr/)为准。
 - Codex（`3cf6869`）的 `codex-rs/core/src/mcp_tool_exposure.rs`，关注如何向模型提供 MCP 工具。
 - agent-desktop（`a2a9967`）的 `crates/ffi/`，参考独立动态库、`include/agent_desktop.h`、`src/abi_version.rs`、`src/ffi_try.rs` 和 `src/screenshot/` 的版本校验、错误边界与缓冲区所有权。该版本构建 `cdylib` 和 `rlib`，后者供 Rust 使用。

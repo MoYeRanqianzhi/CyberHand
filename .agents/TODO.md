@@ -6,7 +6,7 @@
 - [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘宿主重启、睡眠恢复和键盘布局变化。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。
 - [ ] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。核对不同文件管理器、云端占位文件和访问受限文件，完善选区截图与文字引用的交互设计。
-- [ ] [语音转写服务](plan/product-architecture.md#语音输入与音频附件)。与真实服务商验证整段识别。流式返回由服务能力决定，先确认新增配置，再实现增量插入、修正和撤销。
+- [ ] [流式语音转写](plan/product-architecture.md#语音输入与音频附件)。接入支持流式返回的服务商时，先确认新增配置，再实现增量插入、修正和撤销。
 - [ ] [唤醒与指令判断](plan/product-architecture.md#语音唤醒与指令判断)。区分指令、闲聊、播报与噪声，测量误唤醒、漏识别和持续监听开销。
 
 ## CyberHand Harness 可用后的 Agent 长期实测

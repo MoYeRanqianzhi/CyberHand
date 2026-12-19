@@ -5,6 +5,13 @@
       "api_key_env": "DEEPSEEK_API_KEY",
       "models": [
         {
+          "id": "asr",
+          "name": "DeepSeek ASR",
+          "type": "asr",
+          "input": ["audio"],
+          "output": ["text"]
+        },
+        {
           "id": "tts",
           "name": "DeepSeek TTS",
           "type": "tts",

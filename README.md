@@ -159,18 +159,30 @@ Harness 发起的坐标操作默认使用流光主光标。可在设置中关闭
 
 原声模式下可拖入附件。点中央声波暂停，“继续”接着录，“重录”从零开始。录制中和暂停后均可发送。发送或取消后留在待说话状态，点击中央提示或按唤醒键开始下一段。按唤醒键不会覆盖已有录音。点键盘图标切回文字。未说出的文字草稿和选区会保留，原声发送时只带上附件。每段手动录音上限为 10 分钟，保存在内存中，收起、取消、重录或切换输入方式会清除未发送的录音。
 
-转写默认关闭。在 `app.json` 中增加下列字段即可启用整段转写。地址为提供服务的完整接口，示例域名需替换。
+转写默认关闭，仅由 Harness 提供。在 `app.json` 中选择以下一种写法，省略 `transcription` 或设为 `null` 即可关闭。
+
+**内置 [DeepSeek 语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/)** 与语音合成共用 `DEEPSEEK_API_KEY` 或本机 `auth.json` 的 `deepseek` 凭据，无需修改 `models.json`。
+
+```json
+{"transcription":{"model":"deepseek/asr"}}
+```
+
+录音结束后才开始识别。DeepSeek 每次最多接收 120 秒音频。更长的录音会在接近上限时优先从声音较轻的位置切分，依次上传，全部成功后一次插入。整段结果可以一次撤销。
+
+**自定义接口**使用完整地址和存放密钥的环境变量名。请替换示例地址，并为该服务指定自己的密钥。此写法不读取 `auth.json`，不能同时指定 `model`。
 
 ```json
 {
   "transcription": {
     "url": "https://speech.example.com/transcribe",
-    "api_key_env": "DEEPSEEK_API_KEY"
+    "api_key_env": "TRANSCRIPTION_KEY"
   }
 }
 ```
 
-Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `file` 字段，内容为 16 kHz 单声道 PCM16 WAV。接口应返回 HTTP 200 和 `{"text":"识别出的文字"}`。结果插入当前光标处或替换选区，可撤销，**不会自动发送**。失败或取消保留草稿。语音回答遵循相同规则。音频附件只作为附件处理，模型不支持时提示并保留原输入，附件不会交给转写服务。
+Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `file` 字段，内容为 16 kHz 单声道 PCM16 WAV。接口应返回 HTTP 200 和 `{"text":"识别出的文字"}`。
+
+两种写法都只把录音交给识别服务。结果插入当前光标处或替换选区，**不会自动发送**。识别期间按 Esc 可取消，取消或失败时保留草稿。语音回答遵循相同规则。音频附件只作为附件处理，主模型不支持时提示并保留原输入，附件不会交给转写服务。
 
 ### 语音播报和语音唤醒
 
@@ -620,7 +632,7 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 | `anthropic` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
-- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 可使用 `tts` 模型合成语音。图片和视频生成接口尚未实现。
+- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 可使用 `tts` 模型合成语音，也可使用内置的 `deepseek/asr` 转写录音。图片和视频生成接口尚未实现。
 - 可另填显示名 `name`、上下文窗口 `context_window`、输出上限 `max_tokens`，以及每百万 token 的 `cost.input`、`cost.output`、`cost.cache_read`、`cost.cache_write`。未填价格表示未知。
 - 密钥优先取 `api_key_env` 指定的环境变量。变量未设置时，可在仅本人可读的 `auth.json` 中按服务商配置，例如 `{"local":{"api_key":"在本机填写"}}`。无需认证的本机服务可同时省略这两项。不要把密钥放进 URL 或提交到仓库。
 - 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向，不自动重试桌面请求。

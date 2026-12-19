@@ -3,7 +3,8 @@
 //! carries a monotonically increasing request number.
 use crate::{
     audio::Recording,
-    controls::{AppSettings, Controls, Transcription},
+    controls::{AppSettings, Controls},
+    transcription::Transcription,
     tray::Event,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -12,7 +13,7 @@ use cyberhand::agent::{
     interaction::{self, Control, Interaction},
 };
 use cyberhand_config::{Config, Stop};
-use std::{path::PathBuf, thread, time::Duration};
+use std::{path::PathBuf, thread};
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
@@ -247,7 +248,7 @@ impl Engine {
                                 result?;
                                 Err(anyhow!("stop listener ended"))
                             },
-                            result = async { transcribe(&service,take.await?).await } => result,
+                            result = async { service.transcribe(take.await?).await } => result,
                         }
                     })
                 });
@@ -259,64 +260,6 @@ impl Engine {
         });
         Ok(id)
     }
-}
-
-// Only completed microphone takes reach the recognition service. The body
-// has one file field and no model, attachments, draft text or session ID.
-async fn transcribe(service: &Transcription, mut wav: Vec<u8>) -> Result<String> {
-    use zeroize::Zeroize;
-    let (url, local) = crate::voice::endpoint(&service.url, false)?;
-    let key = std::env::var(&service.api_key_env).context("missing transcription credential")?;
-    ensure!(!key.trim().is_empty(), "empty transcription credential");
-    let boundary = uuid::Uuid::new_v4().simple().to_string();
-    let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
-    body.reserve(wav.len() + 48);
-    body.extend_from_slice(&wav);
-    wav.as_mut_slice().zeroize();
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let mut client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never());
-    if local {
-        client = client.no_proxy();
-    }
-    let mut response = client
-        .build()?
-        .post(url)
-        .bearer_auth(key)
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "transcription HTTP {}",
-        response.status()
-    );
-    let mut data = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        ensure!(
-            data.len() + chunk.len() <= 128 << 10,
-            "transcription response too large"
-        );
-        data.extend_from_slice(&chunk);
-    }
-    #[derive(serde::Deserialize)]
-    struct Transcript {
-        text: String,
-    }
-    let result: Transcript = serde_json::from_slice(&data)?;
-    ensure!(!result.text.trim().is_empty(), "no speech recognized");
-    Ok(result.text)
 }
 
 use crate::{
