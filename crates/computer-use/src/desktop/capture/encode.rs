@@ -31,11 +31,9 @@ pub(super) struct Encoder {
     bands: Vec<Band>,
 }
 
-// A reference hit compares the entire range, often several MiB. On
-// Windows x64, reduce four AVX2 comparisons to a single branch. The
-// position of a differing byte is irrelevant to reference validity.
-// Keep the platform comparison for short slices and other targets.
-#[cfg(all(windows, target_arch = "x86_64"))]
+// Reference validity needs only equality, not the position of the first
+// differing byte. Reduce four vector comparisons to a single branch.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn equal_avx2(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -256,7 +254,7 @@ impl Reference {
         // repeated column thousands of times. Dispatch once for the
         // band and keep each single column at a known width. Longer
         // intervals and the final partial column still need all bytes.
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         if self.unit == COLUMN && std::is_x86_feature_detected!("avx2") {
             #[target_feature(enable = "avx2")]
             fn columns(reference: &Reference, pixels: &[u8]) -> bool {
@@ -264,6 +262,13 @@ impl Reference {
                     if a.len() == COLUMN && b.len() == COLUMN {
                         a.first_chunk::<COLUMN>() == b.first_chunk::<COLUMN>()
                     } else {
+                        // Short runs dominate grids. Beyond four columns
+                        // the system comparison wins on long Linux spans,
+                        // while Windows benefits from the vector loop.
+                        #[cfg(not(windows))]
+                        if a.len() > 4 * COLUMN {
+                            return a == b;
+                        }
                         equal_avx2(a, b)
                     }
                 };
@@ -885,28 +890,32 @@ mod tests {
 
     #[test]
     fn alternating_columns_check_literals_repeats_and_the_tail() {
-        // Even columns change on every row. Odd columns repeat exactly
-        // one unit at a time. An incomplete final unit stays literal.
-        let pitch = 64 * COLUMN;
-        let mut pixels = vec![0; 65 * pitch + 12];
-        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x = i * 4 % pitch;
-            let y = i * 4 / pitch;
-            let value = if (x / COLUMN).is_multiple_of(2) {
-                y as u8
-            } else {
-                0
-            };
-            *pixel = [x as u8, 19, value, 255];
-        }
-        let saved = Reference::new(&pixels, pitch, pixels.len()).unwrap();
-        assert_eq!(saved.unit, COLUMN);
-        assert!(saved.repeats.iter().all(|run| run.len() == 1));
-        assert!(saved.matches(&pixels));
-        for byte in (pitch + COLUMN..pitch + 3 * COLUMN).chain(pixels.len() - 12..pixels.len()) {
-            pixels[byte] ^= 1;
-            assert!(!saved.matches(&pixels), "byte={byte}");
-            pixels[byte] ^= 1;
+        // Alternate changing and repeated spans across the one-column
+        // fast path, both sides of the four-column cutoff and the final
+        // partial column. Check every byte in each kind of span.
+        for columns in 1..=5 {
+            let span = columns * COLUMN;
+            let pitch = 64 * span;
+            let mut pixels = vec![0; 65 * pitch + 12];
+            for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = i * 4 % pitch;
+                let y = i * 4 / pitch;
+                let value = if (x / span).is_multiple_of(2) {
+                    y as u8
+                } else {
+                    0
+                };
+                *pixel = [x as u8, 19, value, 255];
+            }
+            let saved = Reference::new(&pixels, pitch, pixels.len()).unwrap();
+            assert_eq!(saved.unit, COLUMN);
+            assert!(saved.repeats.iter().all(|run| run.len() == columns));
+            assert!(saved.matches(&pixels));
+            for byte in (pitch + span..pitch + 3 * span).chain(pixels.len() - 12..pixels.len()) {
+                pixels[byte] ^= 1;
+                assert!(!saved.matches(&pixels), "columns={columns} byte={byte}");
+                pixels[byte] ^= 1;
+            }
         }
     }
 
