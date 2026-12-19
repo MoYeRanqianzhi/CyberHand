@@ -1,7 +1,7 @@
 // A dark sapphire die, a plated carrier and a recessed bed of traces.
 // The lettering is engraved in the actual surface. A narrow lip around
 // each letter catches the strip lights as the viewing angle changes.
-uniform sampler2D code, pcb, motive, method;
+uniform sampler2D code, pcb, craft, purpose;
 
 float field(vec3 p, out int material){
     float d=99.;
@@ -144,8 +144,8 @@ void main(){
     vec2 p=(uv-.5)*ar;
     float t=time-35.6;
     float scan=fade(-.55,2.78,t);
-    float pull=fade(1.86,3.94,t);
-    float rise=fade(4.64,5.85,t);
+    float pull=fade(1.83,3.51,t);
+    float rise=fade(4.93,5.85,t);
     float thrust=pow(fade(5.29,6.05,t),2.);
     vec3 pivot=mix(vec3(-.665,-.59,0.),vec3(-.072,.352,0.),scan)*(1.-pull);
     float span=mix(.284,.523,scan)*mix(1.,7.26,pull)*(1.-.08*rise);
@@ -181,14 +181,14 @@ void main(){
     }
     float blur=abs(sharp)*mix(23.,3.5,pull);
     col*=.92-.49*smoothstep(.0,1.21,length(p-screen));
-    float first=pulse(.39,.98,1.98,2.58,t);
-    float last=pulse(2.89,3.51,4.74,5.15,t);
-    vec2 left=vec2(-.416-.014*(1.-last),.003);
-    vec2 low=vec2(-.411,.28+.017*(1.-first));
+    float first=pulse(.39,.95,2.01,2.56,t);
+    float last=pulse(2.93,3.38,4.87,5.21,t);
+    vec2 left=vec2(-.461-.014*(1.-last),.003);
+    vec2 low=vec2(-.572+.015*(1.-first),.28+.017*(1.-first));
     float veil=first*bell(length((p-low)*vec2(1.23,3.41)))*1.19;
-    veil+=last*bell(length((p-left)*vec2(1.5,3.2)));
+    veil+=last*bell(length((p-left)*vec2(1.39,3.7)))*1.07;
     col=mix(col,vec3(.008,.025,.042),.94*sat(veil));
-    float a=inscription(motive,p,low,.53,first)+inscription(method,p,left,.576,last);
+    float a=inscription(craft,p,low,.397,first)+inscription(purpose,p,left,.618,last);
     col=mix(col,vec3(1.,.962,.85),a);
     blur*=1.-fade(.01,.14,a);
     col+=dust(p,t,.29*pull);

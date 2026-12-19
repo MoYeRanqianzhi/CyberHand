@@ -34,7 +34,7 @@ void main(){
 """
 
 
-def label(words, size=170, spacing=0, face="serif", weight=500):
+def label(words, size=170, spacing=0, face="serif", weight=500, pigments=()):
     # Inter-glyph tracking is measured in thousandths of an em. Keep
     # transparent gutters on the atlas for the lens to defocus into.
     files = {
@@ -46,11 +46,21 @@ def label(words, size=170, spacing=0, face="serif", weight=500):
     font = ImageFont.truetype(files[face], size)
     if face != "code":
         font.set_variation_by_axes([weight])
-    image = Image.new("L", (int(size * (len(words) * 1.6 + 1)), size * 2))
+    # Separate ordinary ink and two spot colours by coverage. A diagonal
+    # keeps its pigment at every mip level, even in the nested preview.
+    mode = "RGB" if pigments else "L"
+    image = Image.new(mode, (int(size * (len(words) * 1.6 + 1)), size * 2))
     draw = ImageDraw.Draw(image)
     x = size * 0.25
     for char in words:
-        draw.text((x, size * 1.3), char, fill=255, font=font, anchor="ls")
+        fill = 255
+        if pigments:
+            fill = (255, 0, 0)
+            if char in pigments[0]:
+                fill = (0, 255, 0)
+            elif char in pigments[1]:
+                fill = (0, 0, 255)
+        draw.text((x, size * 1.3), char, fill=fill, font=font, anchor="ls")
         x += font.getlength(char) + size * spacing / 1000
     box = image.getbbox()
     return np.asarray(image.crop((box[0] - 12, box[1] - 12, box[2] + 12, box[3] + 12)))
@@ -196,6 +206,9 @@ class Set:
                 desk=cloth,
                 glass=self.plate("voice", max(0, min(503, round((t - 4.8) * 60)))),
                 wake=self.title("一声唤醒", 224, 121, "serif", 555),
+                request=self.title(
+                    "「画一幅青绿山水，添一叶红帆」", 192, 39, "serif", 570, ("青绿", "红帆")
+                ),
                 done=self.title("说完，自动提交", 224, 48, "serif", 555),
             )
             return 0.13
@@ -240,8 +253,8 @@ class Set:
                 "die",
                 code=self.art("assembly"),
                 pcb=self.art("routing"),
-                motive=self.title("为了再快一点", 212, 82, "serif", 535),
-                method=self.title("哪怕手写汇编", 212, 66, "serif", 555),
+                craft=self.title("手写汇编", 212, 106, "serif", 555),
+                purpose=self.title("只为追求极致性能", 212, 51, "serif", 555),
             )
             return 0.248
         if t < 46.4:
@@ -249,9 +262,6 @@ class Set:
                 "raw",
                 "proof",
                 leaves=self.spindle(),
-                numeral=self.title("19,800", 384, -44, "mark", 525),
-                unitGlyph=self.title("帧", 205, 0, "sans", 475),
-                line=self.title("15 个场景，逐帧对照", 148, 32, "serif", 540),
                 scroll=self.art("draft"),
             )
             return 0.18

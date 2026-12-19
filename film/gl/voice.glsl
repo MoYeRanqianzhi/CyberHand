@@ -1,6 +1,7 @@
 uniform sampler2D desk;
 uniform sampler2D glass;
 uniform sampler2D wake;
+uniform sampler2D request;
 uniform sampler2D done;
 
 void main(){
@@ -18,7 +19,7 @@ void main(){
     float bank=-.26+.21*unfurl+.292*slide-.31*back+.048*sin(t*.92);
     mat3 basis=rz(bank)*ry(yaw)*rx(pitch);
     float track=(1.-unfurl)*.94+macro*(.353-.90*sweep);
-    vec2 center=vec2(track,.085-.14*(1.-unfurl)-.126*macro+.059*send);
+    vec2 center=vec2(track,.085-.14*(1.-unfurl)-.052*macro+.059*send);
     vec3 lens=plane(p,center,1.78,basis);
     vec2 q=lens.xy/size;
     // Preserve the full 416 x 128 logical window with 32 units of margin
@@ -52,8 +53,8 @@ void main(){
     }
     // Voice annotations occupy the air above the application. Their
     // baselines stay horizontal while the camera travels along the lip.
-    float first=pulse(.58,1.17,2.39,2.99,t);
-    float last=pulse(5.71,6.3,7.76,8.22,t);
+    float first=pulse(.58,1.17,2.39,2.81,t);
+    float last=pulse(5.99,6.41,7.76,8.22,t);
     float alpha=max(first,last);
     bool early=t<3.;
     vec2 dims=early?textureSize(wake,0):textureSize(done,0);
@@ -64,6 +65,23 @@ void main(){
         float a=early?textureLod(wake,at,lod).r:textureLod(done,at,lod).r;
         c=mix(c,ink,a*alpha);
         coc=mix(coc,0.,fade(0.,.015,a*alpha));
+    }
+    // Let the two pigments in the request anticipate the painting.
+    // The reveal runs with the travelling lens, clear of the native UI.
+    if(t>2.72 && t<6.01){
+        vec2 pixels=textureSize(request,0);
+        float width=.954;
+        vec2 st=(p-vec2(0.,-.341))/width*vec2(1.,pixels.x/pixels.y)+.5;
+        float reveal=pulse(2.72,3.12,5.54,6.01,t-.48*sat(st.x)*fade(5.3,3.86,t));
+        st.y-=.164*(1.-reveal);
+        if(max(abs(st.x-.5),abs(st.y-.5))<.5){
+            float level=log2(pixels.x/(width*res.y))-.5+3.9*(1.-reveal);
+            vec3 masks=textureLod(request,st,level).rgb*reveal;
+            float a=dot(masks,vec3(1.));
+            c=c*(1.-a)+ink*masks.r+vec3(.009,.371,.366)*masks.g
+              +vec3(.749,.166,.062)*masks.b;
+            coc=mix(coc,0.,fade(0.,.015,a));
+        }
     }
     // The pulse is an editorial light passing into the paper, outside
     // the glass. No click, status glyph or artificial button is added.

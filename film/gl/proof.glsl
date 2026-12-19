@@ -1,13 +1,6 @@
 // Gold index lines across concentric tracks recall the dial of a compass.
 // A circular aperture at its centre leads back to the rising vermilion sun.
-uniform sampler2D leaves, numeral, unitGlyph, line, scroll;
-float letters(sampler2D face,vec2 p,float width,float a){
-    vec2 sz=textureSize(face,0);
-    vec2 at=p/width*vec2(1,sz.x/sz.y)+.5;
-    if(max(abs(at.x-.5),abs(at.y-.5))>=.5)return 0.;
-    float lod=log2(sz.x/(res.y*width))-.48+5.*(1.-a);
-    return textureLod(face,at,lod).r*a;
-}
+uniform sampler2D leaves, scroll;
 void main(){
     vec2 p=(uv-.5)*ar;
     float t=time-41.6;
@@ -31,25 +24,29 @@ void main(){
     c+=gold*linework*wide*(.29+.77*shade);
     c+=vec3(.03,.26,.24)*bell(k/.066)*wide*.36;
     c+=dust(p,t,.41*wide);
-    float show=pulse(1.23,1.89,3.67,4.11,t);
-    float caption=pulse(1.48,2.06,3.64,4.02,t);
-    float size=.462+.055*(1.-show)+.009*t;
-    float n=letters(numeral,p+vec2(.044,.033-.027*(1.-show)),size,show);
-    n+=letters(unitGlyph,p-vec2(size*.5+.006,.001),.066,show);
-    float l=letters(line,p-vec2(.0,.112+.018*(1.-caption)),.477,caption);
-    float mirror=bell((p.x-p.y*.36+.65-.31*t)/.13);
-    vec3 leaf=mix(vec3(.938,.69,.403),vec3(1.,.989,.887),fade(.1,-.09,p.y));
-    leaf+=gold*.34*mirror;
-    c=mix(c,leaf,n);
-    c=mix(c,paper,l);
-    blur*=1.-fade(.0,.024,n+l);
     c=mix(vec3(.99,.821,.57),c,fade(0.,.26,t));
-    float portal=fade(3.75,4.39,t);
-    float breakOut=pow(fade(4.24,4.8,t),2.);
-    float aperture=.168*portal+1.04*breakOut;
+    // The circular opening in the film wheel becomes a moon gate. As
+    // the camera flies through it, settle on the exact sun coordinates
+    // and field of view of the first live frame on the river.
+    float portal=fade(1.34,2.42,t);
+    float flightIn=fade(2.23,4.8,t);
+    float breakOut=pow(fade(3.61,4.8,t),2.2);
+    float aperture=.311*portal+.819*breakOut;
     float edge=d-aperture;
-    vec3 sun=texture(scroll,(vec2(1220.,310.)+p*540.)/vec2(1920,1080)).rgb;
-    c+=gold*bell(edge/(.021+.082*breakOut))*(.49+.54*breakOut)*portal;
-    c=mix(c,sun,fade(.057,-.035,edge)*portal);
+    vec2 center=mix(vec2(1100.,437.),vec2(1220.,310.),flightIn);
+    float span=mix(1330.,540.,.17*portal+.83*flightIn);
+    vec2 page=center+p*span;
+    vec3 sun=texture(scroll,page/vec2(1920,1080)).rgb;
+    float clouds=fb(page*vec2(.005,.031)+vec2(t*.24,.01*t));
+    float fog=bell((page.y-520.+144.*(clouds-.46))/88.);
+    sun=mix(sun,paper,.41*fog*clouds*(1.-flightIn));
+    float highlight=bell((sin(angle-.83*t))/.29);
+    float rim=bell((edge-.0045)/.0015)+.32*bell((edge-.012)/.0011);
+    float width=.0024+.019*(1.-portal)+.036*breakOut;
+    c+=gold*(rim*(.51+.62*highlight)+bell(edge/(.018+.064*breakOut))*
+        (.19+.36*highlight+.53*breakOut))*portal;
+    float opening=fade(width,-width,edge)*fade(.0,.34,portal);
+    c=mix(c,sun*(1.-.23*bell((edge+.003)/.012)),opening);
+    blur*=1.-opening;
     outColor=vec4(c,blur);
 }

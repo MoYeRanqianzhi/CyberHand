@@ -5,4 +5,5 @@
 /.cache/
 /.venv/
 /release/*-4K.mp4
+/release/first-cut/
 __pycache__/
