@@ -33,7 +33,16 @@ impl Controls {
         let store = home.join("agent");
         let id = match target {
             Some(id) => Session::summary(&store, &id)?.id,
-            None => Session::open(&store, None, false, String::new(), String::new())?.id,
+            None => {
+                // Do not create an empty journal for an already stale
+                // selection. The save still checks for a concurrent edit.
+                let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
+                ensure!(
+                    app.pinned_session == self.app.pinned_session,
+                    "pinned session changed, reload settings"
+                );
+                Session::open(&store, None, false, String::new(), String::new())?.id
+            }
         };
         Setting::Session {
             previous: self.app.pinned_session.clone(),
@@ -353,16 +362,34 @@ impl Setting {
         let mut pending = tempfile::NamedTempFile::new_in(home)?;
         pending.write_all(updated.as_bytes())?;
         pending.as_file().sync_all()?;
-        ensure!(
-            !(json.try_exists()? && jsonc.try_exists()?),
-            "ambiguous settings"
-        );
         if let Some(old) = old {
-            ensure!(
-                fs::read(path)? == old.as_bytes(),
-                "settings changed during edit"
-            );
-            pending.persist(path).map_err(|error| error.error)?;
+            // On Windows a reader without FILE_SHARE_DELETE briefly
+            // prevents replacement even when the file is writable. Keep
+            // the wait bounded and recheck both names and contents before
+            // every retry so edits made while waiting are preserved.
+            let mut backoff = [2, 4, 8, 16, 32].into_iter();
+            loop {
+                ensure!(
+                    !(json.try_exists()? && jsonc.try_exists()?),
+                    "ambiguous settings"
+                );
+                ensure!(
+                    fs::read(path)? == old.as_bytes(),
+                    "settings changed during edit"
+                );
+                let Err(error) = pending.persist(path) else {
+                    break;
+                };
+                if cfg!(windows)
+                    && matches!(error.error.raw_os_error(), Some(5 | 32))
+                    && let Some(ms) = backoff.next()
+                {
+                    pending = error.file;
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                } else {
+                    return Err(error.error.into());
+                }
+            }
         } else {
             ensure!(!jsonc.try_exists()?, "settings changed during edit");
             pending
@@ -532,10 +559,43 @@ mod tests {
         restarted.pin(home, None)?;
         assert_ne!(restarted.app.pinned_session.as_ref(), Some(&first));
         assert!(c.pin(home, Some(cli_id)).is_err());
+        let count = Session::recent(&agent, 64)?.len();
+        assert!(c.pin(home, None).is_err());
+        assert_eq!(Session::recent(&agent, 64)?.len(), count);
         restarted.pin(home, Some(first.clone()))?;
         assert!(fs::read_to_string(&path)?.contains("// keep this"));
         c.load(home)?;
         assert_eq!(c.app.pinned_session, Some(first));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn settings_replace_survives_brief_readers_but_keeps_a_locked_file() -> Result<()> {
+        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        let original = "{ // keep this comment\n \"glass_cursor\": true }";
+        fs::write(&path, original)?;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)?;
+        assert!(Setting::Glass(false).save(home.path()).is_err());
+        assert_eq!(fs::read_to_string(&path)?, original);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(12));
+                drop(reader);
+            });
+            Setting::Glass(false).save(home.path())
+        })?;
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            original.replace("true", "false")
+        );
         Ok(())
     }
 
