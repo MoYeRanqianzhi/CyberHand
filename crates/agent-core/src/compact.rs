@@ -96,9 +96,15 @@ impl<'a> Excerpts<'a> {
     fn push(&mut self, record: &'a Record) {
         self.text.push_str(&record.text);
         self.text.push('\n');
-        if !record.input.is_empty() {
+        // A tool batch stays atomic in the conversation and its checkpoint
+        // boundary. Within the summary alone, a smaller model may need a
+        // separate request for each answer. Keep its label and audio together.
+        for utterance in record
+            .input
+            .split_inclusive(|part| matches!(part.as_ref(), Part::Audio { .. }))
+        {
             self.groups
-                .push_back((std::mem::take(&mut self.text), &record.input));
+                .push_back((std::mem::take(&mut self.text), utterance));
         }
     }
 
@@ -110,7 +116,12 @@ impl<'a> Excerpts<'a> {
         while let Some((text, parts)) = self.groups.front_mut() {
             let media = parts.iter().map(|p| p.estimated_tokens()).sum::<u64>()
                 + if parts.is_empty() { 0 } else { 8 };
-            let tokens = estimate(text) + if messages.is_empty() { 0 } else { 8 };
+            let tokens = estimate(text)
+                + if messages.is_empty() || text.is_empty() {
+                    0
+                } else {
+                    8
+                };
             if tokens + media > room {
                 if progress {
                     break;

@@ -5,9 +5,9 @@ use cyberhand_agent_core::{
     Checkpoint, Compact, Context, History, Record, Runtime, Stats, Step, View, run,
 };
 use cyberhand_config::Config;
-use cyberhand_model_api::{Client, ContextOverflow, Tool, ToolCall, Usage};
+use cyberhand_model_api::{Client, ContextOverflow, Part, Tool, ToolCall, Usage};
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -327,6 +327,84 @@ async fn cancelling_a_pending_summary_does_not_commit_or_observe() -> Result<()>
     }
     assert_eq!(host.views, 0);
     assert!(host.saved.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_large_group_of_spoken_answers_folds_in_order_at_one_checkpoint() -> Result<()> {
+    let (server, _, mut context) = setup().await?;
+    let model = serde_json::from_value(json!({
+        "id":"voice","type":"chat","base_url":format!("http://{}/v1",server.local_addr()?),
+        "input":["text","audio"],"output":["text"],"tools":true,"context_window":8192,"max_tokens":8192
+    }))?;
+    let client = Client::for_agent(
+        &model,
+        None,
+        None,
+        vec![Part::Text {
+            text: "active request".into(),
+        }],
+        false,
+    )?;
+    // Six individual answers fit the original model but their combined
+    // size exceeds the smaller context window selected on resume.
+    let mut batch = Record::new(11, "Earlier questions");
+    for n in 0..6 {
+        batch.input.push(Arc::new(Part::Text {
+            text: format!("answer {n}"),
+        }));
+        batch.input.push(Arc::new(Part::Audio {
+            mime: "audio/wav".into(),
+            data: vec![0, 0, n],
+        }));
+    }
+    context.history.records.push_back(batch);
+    let mut host = Host::default();
+    let mut stats = Stats::default();
+    let peer = async {
+        let mut seen = vec![];
+        for round in 0..2 {
+            let (socket, body) = request(&server).await?;
+            ensure!(body.get("tools").is_none() && !body.to_string().contains("active request"));
+            if round == 1 {
+                ensure!(body.to_string().contains("first answers"));
+            }
+            let messages = body["messages"].as_array().unwrap();
+            for item in &messages[2..] {
+                let parts = item["content"].as_array().unwrap();
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0]["text"], format!("answer {}", seen.len()));
+                seen.push(parts[1]["input_audio"]["data"].as_str().unwrap().to_owned());
+            }
+            reply(
+                socket,
+                200,
+                text(if round == 0 {
+                    "first answers"
+                } else {
+                    "all six answers"
+                }),
+            )
+            .await?;
+        }
+        assert_eq!(seen, ["AAAA", "AAAB", "AAAC", "AAAD", "AAAE", "AAAF"]);
+        let (socket, main) = request(&server).await?;
+        assert!(main["tools"].is_array());
+        let wire = main.to_string();
+        assert!(wire.contains("all six answers") && wire.contains("active request"));
+        assert!(!wire.contains("input_audio"));
+        reply(socket, 200, text("ok")).await
+    };
+    let (answer, ()) = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            run(&client, "session", context, &mut host, &mut stats),
+            peer
+        )
+    })
+    .await??;
+    assert_eq!(answer, "ok");
+    assert_eq!(host.saved, [("all six answers".into(), None)]);
+    assert_eq!(stats.compactions, 1);
     Ok(())
 }
 
