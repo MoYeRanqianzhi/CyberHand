@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/agent-core", "crates/computer-use", "crates/config", "crates/harness", "crates/model-api"]
+members = ["crates/agent-core", "crates/bundle", "crates/computer-use", "crates/config", "crates/harness", "crates/model-api"]
 default-members = [".", "crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
 resolver = "3"
 
-# One release tag covers the CLI, Harness and all four libraries. Exact
-# requirements also keep a prerelease on its own set of sibling crates.
+# One tag covers the three installers and four libraries. Exact requirements
+# keep the combined installer and both programs on the same prerelease.
 [workspace.package]
 version = "0.1.0"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
@@ -14,6 +14,7 @@ cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0" }
 cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0" }
 cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0" }
 cyberhand-config = { path = "crates/config", version = "=0.1.0" }
+cyberhand-harness = { path = "crates/harness", version = "=0.1.0" }
 cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0" }
 
 [package]
@@ -38,7 +39,7 @@ name = "cyberhand"
 
 [[bin]]
 name = "cyberhand"
-path = "src/main.rs"
+path = "src/bin/cyberhand.rs"
 
 [dependencies]
 cyberhand-agent-core.workspace = true

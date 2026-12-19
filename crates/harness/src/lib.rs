@@ -1,5 +1,3 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 //! Desktop application. The tray owns the process lifetime. Hiding the editor
 //! releases its surfaces, attachment previews and microphone stream.
 mod audio;
@@ -1782,9 +1780,9 @@ struct Args {
     install: Option<cyberhand::install::Command>,
 }
 
-// A Harness-only installation must be able to set up its alias and skills
-// before connecting to the display or touching a running instance.
-fn main() -> Result<()> {
+/// Run Harness on the main thread. Handle aliases and skills before
+/// connecting to the display or touching a running instance.
+pub fn run() -> Result<()> {
     let Args {
         background,
         install,

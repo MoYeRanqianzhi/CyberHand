@@ -23,7 +23,7 @@ jobs:
         id: source
         with:
           persist-credentials: false
-      - name: Match the six crates, internal dependencies and release tag
+      - name: Match the seven crates, internal dependencies and release tag
         id: version
         run: |
           metadata=$(cargo metadata --locked --no-deps --format-version 1)
@@ -32,7 +32,7 @@ jobs:
           # workspace member needs a deliberate decision before publication.
           jq -e --arg version "$version" '
             ([.packages[].name] | sort) == [
-              "cyberhand-agent-core", "cyberhand-cli", "cyberhand-computer-use",
+              "cyberhand", "cyberhand-agent-core", "cyberhand-cli", "cyberhand-computer-use",
               "cyberhand-config", "cyberhand-harness", "cyberhand-model-api"
             ] and all(.packages[].dependencies[] | select(.path); .req == "=" + $version)
           ' <<< "$metadata"
@@ -74,7 +74,7 @@ jobs:
           cargo +stable publish --workspace --locked --dry-run
           cd target/package/tmp-crate
           files=(*.crate)
-          test "${#files[@]}" -eq 6
+          test "${#files[@]}" -eq 7
           sha256sum "${files[@]}" > ../crates.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -142,19 +142,19 @@ jobs:
               echo "${lang}FLAGS_${target//-/_}=$march" >> "$GITHUB_ENV"
             done
           fi
-      - name: Install the native CLI and Harness with Cargo
+      - name: Install the individual Cargo packages separately on each platform
+        if: matrix.cpu == 'v1'
         shell: bash
         run: |
-          # With --target, proc macros and build scripts use the host ISA.
-          cargo install --locked --target "$HOST_TRIPLE" --path . --target-dir target --root target/installed
+          cargo install --locked --target "$HOST_TRIPLE" --path . --target-dir target --root target/cli
           cargo install --locked --target "$HOST_TRIPLE" --path crates/harness --target-dir target --root target/harness
       - name: Test each Cargo package on its own
-        if: steps.cpu.outputs.runnable == 'true'
+        if: matrix.cpu == 'v1'
         shell: pwsh
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
-          $env:PATH = (Resolve-Path target/installed/bin).Path
+          $env:PATH = (Resolve-Path target/cli/bin).Path
           cyberhand install-aliases
           if ($LASTEXITCODE -ne 0 -or (Get-Command chh -ErrorAction SilentlyContinue)) { throw 'Unexpected CLI installation' }
           if ((ch --version | Out-String).Trim() -ne "cyberhand $($env:TAG.Substring(1))") { throw 'Unexpected ch' }
@@ -162,10 +162,12 @@ jobs:
           cyberhand-harness install-aliases | Out-String
           if ($LASTEXITCODE -ne 0 -or (Get-Command ch -ErrorAction SilentlyContinue)) { throw 'Unexpected Harness installation' }
           if ((chh --version | Out-String).Trim() -ne "cyberhand-harness $($env:TAG.Substring(1))") { throw 'Unexpected chh' }
-      - name: Install Harness alongside the CLI
+      - name: Install both programs from the cyberhand crate
         shell: bash
         run: |
-          cargo install --locked --target "$HOST_TRIPLE" --path crates/harness --target-dir target --root target/installed
+          # Both programs come from a single install into an empty prefix.
+          # With --target, proc macros and build scripts use the host ISA.
+          cargo install --locked --target "$HOST_TRIPLE" --path crates/bundle --target-dir target --root target/installed
       - name: Check the Cargo aliases with only the install directory on PATH
         if: steps.cpu.outputs.runnable == 'true'
         shell: pwsh

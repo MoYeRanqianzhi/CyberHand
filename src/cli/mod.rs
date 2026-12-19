@@ -1,12 +1,12 @@
 //! Write one JSON result per desktop request, including each request on
 //! a persistent connection. CLI diagnostics never enter the event log.
-use anyhow::{Context, Result};
-use clap::Parser;
-use cyberhand::{
+use crate::{
     agent,
     config::{self, Config, Input, Vision},
     exec,
 };
+use anyhow::{Context, Result};
+use clap::Parser;
 use cyberhand_computer_use::{
     Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
 };
@@ -19,7 +19,7 @@ use std::{env, io::Write, time::Duration};
 #[command(name = "cyberhand", version, about)]
 enum Cli {
     #[command(flatten)]
-    Install(cyberhand::install::Command),
+    Install(crate::install::Command),
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
     /// Use the built-in agent for reasoning, tools and desktop delegation.
@@ -273,7 +273,9 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     }
 }
 
-fn main() {
+/// Run the CLI from the process arguments. Both Cargo installation options
+/// use this entry point, including when the executable starts a helper.
+pub fn run_cli() {
     let mut args = env::args().skip(1);
     let entry = args.next();
     #[cfg(windows)]

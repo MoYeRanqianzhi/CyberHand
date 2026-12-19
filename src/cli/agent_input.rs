@@ -1,10 +1,10 @@
 //! Explicit host input can expand local paths. Deserializing a model message in an
 //! embedding application must never read files from that application's host.
-use anyhow::{Context, Result, ensure};
-use cyberhand::{
+use crate::{
     agent::{Message, Part},
     config::Modality,
 };
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 #[cfg(test)]
 use std::fs;
@@ -46,7 +46,7 @@ fn resolve(items: Vec<Item>, voice: bool) -> Result<Message> {
     for (index, item) in items.into_iter().enumerate() {
         let part = match item {
             Item::Local(local) => {
-                cyberhand::agent::read_attachment(&local.path, local.kind, local.mime, remaining)
+                crate::agent::read_attachment(&local.path, local.kind, local.mime, remaining)
                     .with_context(|| format!("invalid attachment at content[{index}]"))?
             }
             Item::Inline(part) => part,
@@ -176,8 +176,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("my file.txt");
         fs::write(&path, "@not-another-file")?;
-        assert!(cyberhand::agent::read_attachment(&path, None, None, 3).is_err());
-        assert!(cyberhand::agent::read_attachment(&path, None, None, usize::MAX).is_ok());
+        assert!(crate::agent::read_attachment(&path, None, None, 3).is_err());
+        assert!(crate::agent::read_attachment(&path, None, None, usize::MAX).is_ok());
         let msg = command(vec![
             "a@b @@literal".into(),
             format!("@{}", path.display()),

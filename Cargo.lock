@@ -839,6 +839,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberhand"
+version = "0.1.0"
+dependencies = [
+ "cyberhand-cli",
+ "cyberhand-harness",
+]
+
+[[package]]
 name = "cyberhand-agent-core"
 version = "0.1.0"
 dependencies = [
