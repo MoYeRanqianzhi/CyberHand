@@ -60,7 +60,7 @@ ch skill install both --dir ./my-skills
 也可以用 npm 的 `skills` 工具单独安装，无需先装 CyberHand。下面的命令固定到本版标签，`-g -a universal` 选择用户级 `~/.agents/skills`。如只需要一份，在 `--skill` 后保留对应名称。
 
 ```sh
-npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.1/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
+npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.2/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
 ```
 
 如果想把 Skill 版本固定在项目依赖里，现有的 npm 文档预览包也可以直接使用。在项目根目录执行下面的命令，`skills sync` 会把依赖提供的 Skill 同步到项目的 `.agents/skills`。这组命令只安装文档和管理工具。
@@ -85,12 +85,12 @@ npx skills sync -a universal -y
 把下面这句话粘贴给任意 Agent，即可安装或更新 CyberHand。
 
 ```text
-Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.1/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
+Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.2/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
 ```
 
 ### 手动安装
 
-以下命令安装预发布版 `v0.1.0-alpha.1`。npm 使用 `next`，Cargo 和下载脚本需要指定版本。入口包的 `0.0.0-alpha.0` 只提供文档。
+以下命令安装预发布版 `v0.1.0-alpha.2`。npm 使用 `next`，Cargo 和下载脚本需要指定版本。入口包的 `0.0.0-alpha.0` 只提供文档。
 
 | 组件 | Cargo 和 npm 包名 | 命令 | 短命令 |
 | --- | --- | --- | --- |
@@ -102,10 +102,10 @@ Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.1/.
 
 | 方式 | 只装 CLI | 只装 Harness | 两者都装 |
 | --- | --- | --- | --- |
-| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.1` | `sh install.sh harness --version v0.1.0-alpha.1` | `sh install.sh both --version v0.1.0-alpha.1` |
-| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.1` | `.\install.ps1 harness -Version v0.1.0-alpha.1` | `.\install.ps1 both -Version v0.1.0-alpha.1` |
+| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.2` | `sh install.sh harness --version v0.1.0-alpha.2` | `sh install.sh both --version v0.1.0-alpha.2` |
+| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.2` | `.\install.ps1 harness -Version v0.1.0-alpha.2` | `.\install.ps1 both -Version v0.1.0-alpha.2` |
 | npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
-| Cargo | `cargo install --locked --version 0.1.0-alpha.1 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.1 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.1 cyberhand` |
+| Cargo | `cargo install --locked --version 0.1.0-alpha.2 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.2 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.2 cyberhand` |
 
 ### 直接安装
 
@@ -117,13 +117,13 @@ Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.1/.
 | Linux x86-64（glibc） | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-linux-x64` | `cyberhand-harness-linux-x64` |
 
 ```sh
-curl -fsSL https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.1/install.sh -o install.sh
-sh install.sh both --version v0.1.0-alpha.1
+curl -fsSL https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.2/install.sh -o install.sh
+sh install.sh both --version v0.1.0-alpha.2
 ```
 
 ```powershell
-Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.1/install.ps1 -OutFile install.ps1
-.\install.ps1 both -Version v0.1.0-alpha.1
+Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.2/install.ps1 -OutFile install.ps1
+.\install.ps1 both -Version v0.1.0-alpha.2
 ```
 
 指定版本用 `--version v0.1.0` 或 `-Version v0.1.0`，将示例版本换成已发布的标签。升级已有程序时加 `--force` 或 `-Force`，遇到其他同名短命令仍会停止。
@@ -151,7 +151,7 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/download/
 
 两个组件都需要时，安装 `cyberhand` 即可。合装包和独立包提供相同的命令，在同一目录中任选一种。更新时沿用原来的包名。
 
-使用 npm 时，`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公共命令，启动程序无需 Node.js。`@next` 跟随预发布版，固定此版本可改用 `@0.1.0-alpha.1`。
+使用 npm 时，`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公共命令，启动程序无需 Node.js。`@next` 跟随预发布版，固定此版本可改用 `@0.1.0-alpha.2`。
 
 确认目标机器支持相应档位后，也可直接安装[对应的程序包](#持续集成与发布)，例如 `npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3@next`。这种方式不运行安装脚本，会跳过 CPU 检测。入口包和程序包提供相同的长短命令，每个组件任选一种安装。
 
