@@ -4,6 +4,11 @@
 //! stay the same as in a single pass, including the bottom partial row.
 use crate::desktop::{JpegEncoder, Point, bgra};
 use anyhow::{Context, Result, ensure};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
+    _mm256_set1_epi32,
+};
 use std::{borrow::Cow, ops::Range, thread};
 
 const MCU: usize = 16;
@@ -13,6 +18,10 @@ const MAX_THREADS: usize = 4;
 const BAND_PIXELS: usize = 240 * 1024;
 const MAX_REFERENCE: usize = 4 << 20;
 const CACHE_BYTES: usize = MAX_THREADS * MAX_REFERENCE;
+// Flat runs compare against the preceding BGRA pixel. A 64-byte span
+// can also match the previous row between columns of glyphs.
+const FLAT: usize = 96 * 4;
+const COLUMN: usize = 16 * 4;
 
 pub(super) struct Encoder {
     size: Point,
@@ -22,23 +31,77 @@ pub(super) struct Encoder {
     bands: Vec<Band>,
 }
 
-// A reference hit compares the entire range, often several MiB. On
-// Windows x64, fixed-size equality checks let LLVM compare two AVX2
-// vectors at a time without having to locate the first differing byte.
-// Keep the platform comparison for short slices and other targets.
+// Reference validity needs only equality, not the position of the first
+// differing byte. Reduce four vector comparisons to a single branch.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn equal_avx2(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (left, tail) = a.as_chunks::<128>();
+    let (right, end) = b.as_chunks::<128>();
+    for (x, y) in left.iter().zip(right) {
+        // SAFETY: Both 128-byte arrays contain each 32-byte load, even
+        // at offset 96. Unaligned loads accept any row or column start.
+        let compare = |offset| unsafe {
+            _mm256_cmpeq_epi32(
+                _mm256_loadu_si256(x.as_ptr().add(offset).cast()),
+                _mm256_loadu_si256(y.as_ptr().add(offset).cast()),
+            )
+        };
+        let low = _mm256_and_si256(compare(0), compare(32));
+        let high = _mm256_and_si256(compare(64), compare(96));
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(low, high));
+        if mask != -1 {
+            return false;
+        }
+    }
+    // Column references end on 64-byte boundaries. Compare the
+    // possible final half-block without calling memcmp for it.
+    let (a, tail) = tail.as_chunks::<64>();
+    let (b, end) = end.as_chunks::<64>();
+    (a.is_empty() || a[0] == b[0]) && (tail.is_empty() || tail == end)
+}
+
 fn equal(a: &[u8], b: &[u8]) -> bool {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if a.len() >= 128 && std::is_x86_feature_detected!("avx2") {
-        #[target_feature(enable = "avx2")]
-        fn blocks(a: &[u8], b: &[u8]) -> bool {
-            let (left, tail) = a.as_chunks::<64>();
-            let (right, end) = b.as_chunks::<64>();
-            left.len() == right.len() && left.iter().zip(right).all(|(x, y)| x == y) && tail == end
-        }
+    if a.len() >= 64 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support is checked before entering this function.
-        return unsafe { blocks(a, b) };
+        return unsafe { equal_avx2(a, b) };
     }
     a == b
+}
+
+// A run with a four-byte stride is uniform by induction. Broadcasting
+// its predecessor avoids loading the same pixels a second time from a
+// slightly shifted address. All four bytes, including padding, count.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn solid(color: &[u8; 4], pixels: &[u8]) -> bool {
+    // Most textured areas can be rejected without a single vector load.
+    if pixels.last_chunk() != Some(color) {
+        return false;
+    }
+    let splat = _mm256_set1_epi32(i32::from_le_bytes(*color));
+    let (blocks, tail) = pixels.as_chunks::<128>();
+    for block in blocks {
+        // SAFETY: Each unaligned load stays inside this 128-byte block.
+        // Each equal pixel produces 32 set bits. AND combines the four
+        // comparisons without allowing differences in any lane to cancel.
+        let compare = |offset| unsafe {
+            _mm256_cmpeq_epi32(splat, _mm256_loadu_si256(block.as_ptr().add(offset).cast()))
+        };
+        let low = _mm256_and_si256(compare(0), compare(32));
+        let high = _mm256_and_si256(compare(64), compare(96));
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(low, high));
+        if mask != -1 {
+            return false;
+        }
+    }
+    // Whole 384-byte runs end on a block boundary. Never accept an
+    // unchecked suffix if the unit changes.
+    tail.chunks(4).all(|pixel| pixel == color)
 }
 
 // Text and margins often repeat a full scanline. A panel can break
@@ -75,10 +138,6 @@ impl Reference {
         // single repeated BGRA value, then try spans in the row above.
         // Half of a 3840 by 2160 frame fits in the cache, so stop at
         // that ratio instead of scanning every quiet strip three times.
-        const FLAT: usize = 96 * 4;
-        // A 64-byte span often fits between columns of glyphs. Even
-        // when neighboring pixels differ, a vertical edge can repeat.
-        const COLUMN: usize = 16 * 4;
         let mut best = None;
         for (unit, distance) in [(pitch, pitch), (FLAT, 4), (COLUMN, pitch)] {
             if unit > pitch {
@@ -119,6 +178,40 @@ impl Reference {
         distance: usize,
         limit: usize,
     ) -> Option<(usize, Vec<Range<u16>>)> {
+        // Dispatch once per scan. A constant span size lets the compiler
+        // compare a column in two vectors without a memcmp per 16 pixels.
+        #[cfg(target_arch = "x86_64")]
+        if (unit == COLUMN || (unit == FLAT && distance == 4))
+            && std::is_x86_feature_detected!("avx2")
+        {
+            #[target_feature(enable = "avx2")]
+            fn spans(
+                pixels: &[u8],
+                unit: usize,
+                distance: usize,
+                limit: usize,
+            ) -> Option<(usize, Vec<Range<u16>>)> {
+                if unit == COLUMN {
+                    return Reference::scan(pixels, COLUMN, distance, limit, |a, b| a == b);
+                }
+                Reference::scan(pixels, FLAT, 4, limit, |a, b| {
+                    solid(a.first_chunk().unwrap(), b)
+                })
+            }
+            // SAFETY: Both fixed-width scans require the detected AVX2 support.
+            return unsafe { spans(pixels, unit, distance, limit) };
+        }
+        Self::scan(pixels, unit, distance, limit, |a, b| a == b)
+    }
+
+    #[inline(always)]
+    fn scan(
+        pixels: &[u8],
+        unit: usize,
+        distance: usize,
+        limit: usize,
+        same: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> Option<(usize, Vec<Range<u16>>)> {
         // Keep enough complete units for the first predecessor, rounding
         // up when a scanline is not a multiple of the span width. The
         // partial tail is always literal. Run ends must fit the index.
@@ -132,7 +225,7 @@ impl Reference {
         let mut repeats: Vec<Range<u16>> = Vec::new();
         let previous = pixels[prefix - distance..].chunks_exact(unit);
         for (i, (a, b)) in previous.zip(chunks.skip(lead)).enumerate() {
-            if a != b {
+            if !same(a, b) {
                 size += unit;
                 if size > limit {
                     return None;
@@ -157,6 +250,51 @@ impl Reference {
     }
 
     fn matches(&self, pixels: &[u8]) -> bool {
+        // A grid can alternate between one literal column and one
+        // repeated column thousands of times. Dispatch once for the
+        // band and keep each single column at a known width. Longer
+        // intervals and the final partial column still need all bytes.
+        #[cfg(target_arch = "x86_64")]
+        if self.unit == COLUMN && std::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn columns(reference: &Reference, pixels: &[u8]) -> bool {
+                let same = |a: &[u8], b: &[u8]| {
+                    if a.len() == COLUMN && b.len() == COLUMN {
+                        a.first_chunk::<COLUMN>() == b.first_chunk::<COLUMN>()
+                    } else {
+                        // Short runs dominate grids. Beyond four columns
+                        // the system comparison wins on long Linux spans,
+                        // while Windows benefits from the vector loop.
+                        #[cfg(not(windows))]
+                        if a.len() > 4 * COLUMN {
+                            return a == b;
+                        }
+                        equal_avx2(a, b)
+                    }
+                };
+                reference.matches_with(pixels, same, same)
+            }
+            // SAFETY: The processor supports AVX2 for the entire scan.
+            return unsafe { columns(self, pixels) };
+        }
+
+        self.matches_with(pixels, equal, |previous, run| {
+            #[cfg(target_arch = "x86_64")]
+            if self.distance == 4 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is available and flat runs contain whole units.
+                return unsafe { solid(previous.first_chunk().unwrap(), run) };
+            }
+            equal(run, previous)
+        })
+    }
+
+    #[inline(always)]
+    fn matches_with(
+        &self,
+        pixels: &[u8],
+        literal_matches: impl Fn(&[u8], &[u8]) -> bool,
+        run_matches: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> bool {
         // Every predecessor is earlier in this band. After checking
         // the literals, compare each run to its predecessors in the
         // new frame, including any overlap within the run itself.
@@ -167,10 +305,10 @@ impl Reference {
             let first = usize::from(run.start) * self.unit;
             let end = usize::from(run.end) * self.unit;
             let (literal, tail) = saved.split_at(first - start);
-            if !equal(literal, &pixels[start..first])
-                || !equal(
-                    &pixels[first..end],
+            if !literal_matches(literal, &pixels[start..first])
+                || !run_matches(
                     &pixels[first - self.distance..end - self.distance],
+                    &pixels[first..end],
                 )
             {
                 return false;
@@ -178,7 +316,7 @@ impl Reference {
             saved = tail;
             start = end;
         }
-        equal(saved, &pixels[start..])
+        literal_matches(saved, &pixels[start..])
     }
 }
 
@@ -624,7 +762,7 @@ mod tests {
         // pixel on one side only. Include mismatches in every byte lane.
         for offset in [0, 1, 15, 31] {
             for n in [
-                0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 385, 515,
+                0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 383, 384, 385, 515,
             ] {
                 let a = &src[offset..offset + n];
                 let b = &mut copy[7..7 + n];
@@ -640,6 +778,8 @@ mod tests {
         // zip alone would accept a whole extra block on either side.
         assert!(!equal(&src[..128], &src[..192]));
         assert!(!equal(&src[..193], &src[..129]));
+        assert!(!equal(&src[..128], &src[..129]));
+        assert!(!equal(&src[..65], &src[..64]));
     }
 
     #[test]
@@ -682,6 +822,39 @@ mod tests {
     }
 
     #[test]
+    fn span_scans_agree_with_byte_comparisons() {
+        // An odd pitch makes each new row start in a different vector
+        // lane. Keep an incomplete unit at the end of each scan too.
+        let pitch = 257 * 4;
+        let mut data = vec![0; 5 * pitch + 31];
+        for offset in [0, 1, 15, 31] {
+            let pixels = &mut data[offset..offset + 5 * pitch];
+            for (unit, distance) in [(FLAT, 4), (COLUMN, pitch)] {
+                // Equal columns and flat runs exercise different scans.
+                // Change every byte in the middle, including BGRA padding.
+                for (i, v) in pixels.iter_mut().enumerate() {
+                    *v = if distance == 4 {
+                        [17, 0, 255, 91][i % 4]
+                    } else {
+                        (i % pitch) as u8
+                    };
+                }
+                for byte in 2 * pitch..3 * pitch {
+                    pixels[byte] ^= 1 << (byte % 8);
+                    let expected =
+                        Reference::scan(pixels, unit, distance, pixels.len(), |a, b| a == b);
+                    assert_eq!(
+                        Reference::runs(pixels, unit, distance, pixels.len()),
+                        expected,
+                        "offset={offset} unit={unit} byte={byte}"
+                    );
+                    pixels[byte] ^= 1 << (byte % 8);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flat_spans_charge_the_table_and_check_bgra_and_the_partial_tail() {
         let pitch = 1025 * 4;
         let mut pixels = vec![0; 65 * pitch];
@@ -713,6 +886,37 @@ mod tests {
         }
         *pixels.last_mut().unwrap() ^= 1;
         assert!(!saved.matches(&pixels));
+    }
+
+    #[test]
+    fn alternating_columns_check_literals_repeats_and_the_tail() {
+        // Alternate changing and repeated spans across the one-column
+        // fast path, both sides of the four-column cutoff and the final
+        // partial column. Check every byte in each kind of span.
+        for columns in 1..=5 {
+            let span = columns * COLUMN;
+            let pitch = 64 * span;
+            let mut pixels = vec![0; 65 * pitch + 12];
+            for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = i * 4 % pitch;
+                let y = i * 4 / pitch;
+                let value = if (x / span).is_multiple_of(2) {
+                    y as u8
+                } else {
+                    0
+                };
+                *pixel = [x as u8, 19, value, 255];
+            }
+            let saved = Reference::new(&pixels, pitch, pixels.len()).unwrap();
+            assert_eq!(saved.unit, COLUMN);
+            assert!(saved.repeats.iter().all(|run| run.len() == columns));
+            assert!(saved.matches(&pixels));
+            for byte in (pitch + span..pitch + 3 * span).chain(pixels.len() - 12..pixels.len()) {
+                pixels[byte] ^= 1;
+                assert!(!saved.matches(&pixels), "columns={columns} byte={byte}");
+                pixels[byte] ^= 1;
+            }
+        }
     }
 
     #[test]
