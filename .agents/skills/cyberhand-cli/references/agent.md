@@ -25,11 +25,12 @@ Read `status`, `message`, `sources`, `workspace` and `files`. `--output` exports
 
 Use `text`, `image`, `audio` or `video`. Local media paths are encoded automatically. For inline media replace `path` with `mime` and Base64 `data`. Set top-level `"voice":true` with one audio part for a spoken instruction. The model and API must accept the input. The CLI never transcribes.
 
-Submitted speech stays in the session until compacted. Keep the matching `.voice` files alongside the journal in `agent/sessions/`. Resuming sends active speech to the selected model. For `unsupported_modality` with `source=history`, choose a compatible model or start a new session.
+The session JSONL contains submitted speech, including recordings behind a checkpoint. Protect the unencrypted journal and copy it byte for byte. Keep any older `.voice` files that the journal still references. Resuming sends active speech to the selected model. For `unsupported_modality` with `source=history`, choose a compatible model or start a new session.
 
 ## Tools available to the model
 
 - Use `read` for files, media, the session journal and skills. Use `write` and `edit` in the workspace.
+- To revisit speech, read the current journal and find an event with `details.speech`. Read the same path with `"modality":"audio"` and the event's numeric `id` as `offset` to hear that recording once.
 - Use `computer_use` for ordered actions or `computer_exec` to delegate with `exec.model`. Use native search or `websearch`, `webfetch` and `mcp` as configured.
 - `shell` runs as the current user. Set `timeout_s` to change its 60-second default. `--no-shell` disables it for this request and its children.
 - Start or guide a `subagent` with `start` or `send`. For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels one task.

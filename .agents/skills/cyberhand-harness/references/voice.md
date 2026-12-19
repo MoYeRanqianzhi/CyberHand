@@ -10,7 +10,7 @@ Choose a device with `/mic` or right-click the voice control.
 
 Native speech takes priority. It sends the recording and attachments, preserving the text draft. Switch back with the keyboard icon. Switching away or hiding discards an unsent recording. Audio attachments go directly to the model and never through transcription.
 
-Spoken requests, guidance and replies stay in the pinned conversation across tools, stops and restarts. Keep the `.voice` files beside the journal in `agent/sessions/` until compaction. Resuming sends active speech to the selected model. Use `/model` to select a compatible model or `/new` for an independent conversation.
+Spoken requests, guidance and replies stay in the pinned conversation across tools, stops and restarts. The unencrypted JSONL in `agent/sessions/` keeps the original audio even after compaction. Keep older `.voice` files if the journal references them. Resuming sends active speech to the selected model. The agent can retrieve a specific archived recording on request. Use `/model` to select a compatible model or `/new` for an independent conversation.
 
 ## Optional services
 
