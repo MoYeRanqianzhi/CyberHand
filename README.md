@@ -42,6 +42,13 @@ ch skill install both --dir ./my-skills
 npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/87174a6c93e2b4026432e834e4028e82a226f6aa/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
 ```
 
+如果想把 Skill 版本固定在项目依赖里，现有的 npm 文档预览包也可以直接使用。在项目根目录执行下面的命令，`skills sync` 会把依赖提供的 Skill 同步到项目的 `.agents/skills`。这组命令只安装文档和管理工具。
+
+```sh
+npm install -D --save-exact --ignore-scripts skills@1.11.0 cyberhand-cli@0.0.0-alpha.0 cyberhand-harness@0.0.0-alpha.0
+npx skills sync -a universal -y
+```
+
 运行 CLI 和 Harness 均无需安装 Skill。要在 CyberHand 内置 Agent 中加载自选 Skill，请参阅[搜索、MCP 和 Skill](#搜索mcp-和-skill)。
 
 ## 实机示例
@@ -59,7 +66,7 @@ npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/87174a6c93e2b402
 | CLI | `cyberhand-cli` | `cyberhand` | `ch` |
 | Harness | `cyberhand-harness` | `cyberhand-harness` | `chh` |
 
-每个组件只安装一份原生程序。Linux 的短命令使用相对符号链接，Windows 使用小型命令转发文件，无需 Python。把安装目录加入 `PATH`，用 `ch --version` 或 `chh --version` 验证。下表每列都是独立选项，任选一列安装。
+每个组件只安装一份原生程序。Linux 的短命令使用相对符号链接。Windows 使用小型转发文件，支持 PowerShell、cmd 和 Git Bash，无需 Python。把安装目录加入 `PATH`，用 `ch --version` 或 `chh --version` 验证。下表任选一种方式和一种组件组合。使用 Cargo 时还需按下文创建短命令。
 
 | 方式 | 只装 CLI | 只装 Harness | 两者都装 |
 | --- | --- | --- | --- |
