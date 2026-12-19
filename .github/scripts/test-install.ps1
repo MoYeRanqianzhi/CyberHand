@@ -47,6 +47,16 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot) {
         $env:HOME = $homeBefore
         $env:USERPROFILE = $profileBefore
     }
+    if ($IsWindows) {
+        # Use Git for Windows' shell explicitly. The system bash.exe can
+        # open WSL, which has a different PATH and command lookup policy.
+        $bash = Join-Path (git --exec-path) '../../../bin/bash.exe'
+        foreach ($component in $Components) {
+            $program, $short = $programs[$component]
+            $reported = & $bash -c 'export PATH="$(cygpath -u "$1"):/usr/bin"; "$2" --version' _ $Bin $short
+            if ($LASTEXITCODE -ne 0 -or $reported -cne "$program $version") { throw "Git Bash cannot run $short" }
+        }
+    }
 }
 
 foreach ($selection in 'cli', 'harness', 'both') {
@@ -61,6 +71,9 @@ foreach ($selection in 'cli', 'harness', 'both') {
     Test-CyberHandCommands $bin $components
 
     $prefix = (New-Item -ItemType Directory -Path "$root/npm $selection").FullName
+    # A fresh Unix prefix lacks the lib directory npm inspects before
+    # resolving global packages. Windows uses the prefix itself.
+    if (-not $IsWindows) { [void](New-Item -ItemType Directory -Path "$prefix/lib") }
     $names = @($components | ForEach-Object { "cyberhand-$_" })
     $allow = $names -join ','
     npm install --global --prefix $prefix --registry $Registry --no-audit --no-fund --fetch-retries=0 `

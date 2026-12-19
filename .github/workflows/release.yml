@@ -133,6 +133,14 @@ jobs:
           if ((ch --version | Out-String).Trim() -ne "cyberhand $($env:TAG.Substring(1))") { throw 'Unexpected ch' }
           if ((chh --version | Out-String).Trim() -ne "cyberhand-harness $($env:TAG.Substring(1))") { throw 'Unexpected chh' }
           if ((Test-Path "$env:PATH/ch.exe") -or (Test-Path "$env:PATH/chh.exe")) { throw 'Unexpected duplicate executable' }
+      - name: Check the short commands in Bash
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          export PATH="$PWD/target/installed/bin:$PATH"
+          test "$(ch --version)" = "cyberhand ${TAG#v}"
+          test "$(chh --version)" = "cyberhand-harness ${TAG#v}"
       - name: Verify the optimized JPEG build
         run: python .github/scripts/package.py --check-jpeg target/release
       - name: Package and test both extracted executables
