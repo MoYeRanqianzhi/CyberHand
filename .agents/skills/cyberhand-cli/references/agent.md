@@ -25,6 +25,8 @@ Read `status`, `message`, `sources`, `workspace` and `files`. `--output` exports
 
 Use `text`, `image`, `audio` or `video`. Local media paths are encoded automatically. For inline media replace `path` with `mime` and Base64 `data`. Set top-level `"voice":true` with one audio part for a spoken instruction. The model and API must accept the input. The CLI never transcribes.
 
+Submitted speech stays in the session until compacted. Keep the matching `.voice` files alongside the journal in `agent/sessions/`. Resuming sends active speech to the selected model. For `unsupported_modality` with `source=history`, choose a compatible model or start a new session.
+
 ## Tools available to the model
 
 - Use `read` for files, media, the session journal and skills. Use `write` and `edit` in the workspace.

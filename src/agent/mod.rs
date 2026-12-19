@@ -9,6 +9,7 @@ mod mcp;
 mod prompt;
 mod shell;
 mod tools;
+mod voice;
 mod web;
 
 use crate::{
@@ -33,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc, watch};
+pub use voice::SpeechHistoryError;
 
 /// Runtime options for embedding. Executables and service addresses must come
 /// from the host, never from a model reply or a file in the working directory.
@@ -130,9 +132,7 @@ impl Message {
             .enumerate()
             .map(|(i, part)| match part {
                 Part::Text { text } => text.clone(),
-                Part::Audio { .. } if self.voice && i == 0 => {
-                    "[Spoken user instruction. Audio is not retained.]".into()
-                }
+                Part::Audio { .. } if self.voice && i == 0 => "[Spoken user instruction]".into(),
                 _ => format!("[{:?} attachment]", part.modality()),
             })
             .collect::<Vec<_>>()
@@ -223,6 +223,9 @@ struct Host {
     inbox: Option<mpsc::Receiver<String>>,
     images: bool,
     voice: bool,
+    // A batch can ask more than one question. The answers follow the
+    // complete group of tool results, in the order the user gave them.
+    answers: Vec<Arc<Part>>,
     // Retained through a provider retry only. Multiple read results preserve
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
@@ -250,6 +253,7 @@ impl Host {
             profile,
             images,
             voice: false,
+            answers: vec![],
             desktop_id,
             parent: None,
             interaction: None,
@@ -269,8 +273,20 @@ impl Host {
     }
 
     fn history(&self) -> Result<History> {
+        let model = &self.env.config.models[&self.profile];
+        let mut first_user = self.log.archived_goal().is_none();
         let mut h = History {
-            goal: self.log.archived_goal().map(str::to_owned),
+            goal: self
+                .log
+                .archived_goal()
+                .filter(|_| {
+                    !self
+                        .log
+                        .compaction
+                        .as_ref()
+                        .is_some_and(|e| e.details["spoken_goal"] == true)
+                })
+                .map(str::to_owned),
             summary: self
                 .log
                 .compaction
@@ -281,13 +297,29 @@ impl Host {
         };
         let mut events = self.log.history.iter().peekable();
         while let Some(event) = events.next() {
-            if event.role == "user" && h.goal.is_none() {
-                h.goal = Some(event.text.clone());
-                continue;
+            let spoken = event.details.get("speech").is_some();
+            if event.role == "user" && first_user {
+                first_user = false;
+                // Text goals stay pinned. Speech is a budgeted record so
+                // even a long opening recording can eventually be folded.
+                if !spoken {
+                    h.goal = Some(event.text.clone());
+                    continue;
+                }
             }
-            let mut record = Record {
-                id: event.id,
-                text: format!("{}: {}", event.role, event.text),
+            let mut record = match event.role.as_str() {
+                "user" | "guidance" if spoken => voice::instruction(
+                    event.id,
+                    if event.role == "user" {
+                        voice::REQUEST
+                    } else {
+                        voice::GUIDANCE
+                    },
+                    voice::load(&self.log, event, model)?,
+                ),
+                "user" => Record::new(event.id, &event.text),
+                "voice_answer" => anyhow::bail!("orphan spoken answer"),
+                _ => Record::new(event.id, format!("{}: {}", event.role, event.text)),
             };
             // Child starts, completions and desktop task creation can occur
             // inside an exchange. They share its retention boundary on replay.
@@ -300,9 +332,22 @@ impl Host {
                 while let Some(extra) = events.next_if(|e| {
                     matches!(
                         e.role.as_str(),
-                        "child_start" | "child_result" | "task_start" | "task_result" | "desktop"
+                        "child_start"
+                            | "child_result"
+                            | "task_start"
+                            | "task_result"
+                            | "desktop"
+                            | "voice_answer"
                     )
                 }) {
+                    if extra.role == "voice_answer" {
+                        voice::answer(
+                            &mut record.input,
+                            &extra.text,
+                            voice::load(&self.log, extra, model)?,
+                        );
+                        continue;
+                    }
                     record
                         .text
                         .push_str(&format!("\n{}: {}", extra.role, extra.text));
@@ -427,13 +472,26 @@ impl Host {
     async fn drive(&mut self, client: Client, request: String) -> Result<Value> {
         self.recover()?;
         let history = self.history()?;
+        // Validate retained speech against the selected profile before
+        // the editor clears a draft or confirms a new conversation pin.
+        if let Some(ui) = &self.interaction {
+            ui.start(&self.env.config.models[&self.profile], &self.log.id)
+                .await?;
+        }
         self.request_id = self.log.next_id();
         let mut meta = json!({"model":self.profile,"voice":self.voice});
         if let Some((parent, call)) = &self.parent {
             meta["parent"] = json!(parent);
             meta["call_id"] = json!(call);
         }
-        self.log.record_event("user", &request, meta)?;
+        let request = if self.voice {
+            let audio = client.input()[0].clone();
+            voice::record(&mut self.log, "user", &request, meta, &audio)?;
+            voice::instruction(self.request_id, voice::REQUEST, audio)
+        } else {
+            self.log.record_event("user", &request, meta)?;
+            Record::new(self.request_id, request)
+        };
         let context = Context {
             instructions: self.instructions(&client),
             request,
@@ -476,10 +534,7 @@ impl Host {
         self.log.record("rejected", reason)?;
         Ok(Step::Continue {
             outputs: vec![json!({"error":reason}).to_string(); calls.len().max(1)],
-            record: Record {
-                id,
-                text: reason.into(),
-            },
+            record: Record::new(id, reason),
             one_shot: false,
         })
     }
@@ -593,10 +648,7 @@ impl Runtime for Host {
             while let Some(text) = self.guidance.take().or_else(|| rx.try_recv().ok()) {
                 let id = self.log.next_id();
                 self.log.record("guidance", &text)?;
-                records.push(Record {
-                    id,
-                    text: format!("Parent guidance: {text}"),
-                });
+                records.push(Record::new(id, format!("Parent guidance: {text}")));
             }
         }
         Ok(records)
@@ -693,8 +745,8 @@ impl Runtime for Host {
             {
                 receipt["executed"] = count.clone();
             }
-            // An explicit user answer is conversation history. Never
-            // persist the audio bytes or a model-supplied display payload.
+            // A shared spoken answer already has one journal entry. Both
+            // tool IDs need a receipt, without duplicating the recording.
             if matches!(call.name.as_str(), "show" | "speak") && output["status"] == "answered" {
                 if let Some(answer) = output.get("answer") {
                     receipt["user_answer"] = answer.clone();
@@ -721,7 +773,11 @@ impl Runtime for Host {
         }
         Ok(Step::Continue {
             outputs,
-            record: Record { id, text: evidence },
+            record: Record {
+                id,
+                text: evidence,
+                input: std::mem::take(&mut self.answers),
+            },
             one_shot: false,
         })
     }
@@ -751,14 +807,34 @@ impl Runtime for Host {
                 .unwrap_or(self.request_id)
                 .min(self.request_id)
         };
+        let archived = voice::archived(&self.log, first)?;
+        let spoken_goal = self
+            .log
+            .compaction
+            .as_ref()
+            .is_some_and(|e| e.details["spoken_goal"] == true)
+            || (self.log.archived_goal().is_none()
+                && self
+                    .log
+                    .history
+                    .iter()
+                    .find(|e| e.role == "user")
+                    .is_some_and(|e| e.id < first && e.details.get("speech").is_some()));
         self.log.record_event(
             "compaction",
             p.summary,
-            json!({"first_kept_id":first,"reason":p.reason,
+            json!({"first_kept_id":first,"reason":p.reason,"spoken_goal":spoken_goal,
             "tokens_before":p.tokens_before,"usage":p.usage,"desktop":self.desktop_id,
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()}),
-        )
+        )?;
+        for path in archived {
+            if std::fs::remove_file(path).is_err() {
+                self.notices
+                    .push("Could not remove an archived session recording.".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -873,12 +949,7 @@ async fn run_request(
                     listener?;
                     anyhow::bail!("stop listener ended unexpectedly")
                 },
-                result = Box::pin(async {
-                    if let Some(ui) = &host.interaction {
-                        ui.start(&env.config.models[&profile], &id).await?;
-                    }
-                    host.drive(client, request).await
-                }) => result,
+                result = Box::pin(host.drive(client, request)) => result,
             }
         })
         .await;
@@ -896,9 +967,7 @@ async fn run_request(
     host.jobs.clear();
     let desktop = host.desktop_id.take();
     host.mcp.clear();
-    if let Some(ui) = &host.interaction {
-        ui.stop();
-    }
+    let pending = host.interaction.as_ref().and_then(|ui| ui.stop());
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
     if let Err(error) = restored {
@@ -917,6 +986,13 @@ async fn run_request(
     // event so both the stop report and a later resume see one outcome.
     if had_jobs && let Err(error) = host.recover_jobs() {
         receipt["cleanup_errors"]["tasks"] = json!(error.to_string());
+    }
+    // The editor has already cleared an admitted correction. Preserve it
+    // even if stop won the race with the next inference boundary.
+    if let Some(message) = pending
+        && let Err(error) = host.guidance_record(message)
+    {
+        receipt["cleanup_errors"]["guidance"] = json!(error.to_string());
     }
     if let Err(error) = host.log.record(
         "interrupted",

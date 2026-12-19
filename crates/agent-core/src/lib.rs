@@ -15,11 +15,28 @@ use cyberhand_model_api::{
 use std::{collections::VecDeque, sync::Arc};
 
 /// A replay-safe description of a complete turn or tool exchange. The host
-/// chooses its stable log position and strips any sensitive arguments and
+/// chooses its stable log position and strips sensitive arguments and
 /// private results before handing the description to the summarizer.
 pub struct Record {
     pub id: u64,
     pub text: String,
+    /// Explicit user input following the description or the live tool
+    /// results. Only include content eligible for replay and summarization.
+    pub input: Vec<Arc<Part>>,
+}
+
+impl Record {
+    pub fn new(id: u64, text: impl Into<String>) -> Self {
+        Self {
+            id,
+            text: text.into(),
+            input: vec![],
+        }
+    }
+
+    fn input_tokens(&self) -> u64 {
+        self.input.iter().map(|part| part.estimated_tokens()).sum()
+    }
 }
 
 /// Only the latest summary and its retained suffix participate in a new
@@ -35,7 +52,9 @@ pub struct History {
 /// a checkpoint. Ephemeral local context is excluded from summary requests.
 pub struct Context {
     pub instructions: String,
-    pub request: String,
+    /// The model client carries the full ordered input. This record selects
+    /// only the portion of that input needed to summarize a split turn.
+    pub request: Record,
     pub local_context: String,
     pub tools: Vec<Tool>,
     pub history: History,
@@ -189,15 +208,37 @@ pub async fn complete_text(
     max_bytes: usize,
     usage: &mut Usage,
 ) -> Result<String> {
+    complete(client, session, instructions, user, &[], max_bytes, usage).await
+}
+
+// Checkpoints may need a spoken instruction from the archived prefix.
+// Stop reports never provide this input. Neither path inherits the
+// client's active attachments, observations, tools or hosted search.
+async fn complete(
+    client: &Client,
+    session: &str,
+    instructions: &str,
+    user: &str,
+    history: &[Vec<Arc<Part>>],
+    max_bytes: usize,
+    usage: &mut Usage,
+) -> Result<String> {
     let request = Prompt {
         instructions,
         user,
+        history,
         exchanges: &VecDeque::new(),
         observation: None,
         tools: &[],
     };
     let budget = Budget::new(client);
-    let input = estimate(instructions) + estimate(user) + 16;
+    let input = estimate(instructions)
+        + estimate(user)
+        + 16
+        + history
+            .iter()
+            .map(|parts| 8 + parts.iter().map(|p| p.estimated_tokens()).sum::<u64>())
+            .sum::<u64>();
     let limit = budget
         .output_limit(input)?
         .unwrap_or(u32::MAX)
@@ -267,6 +308,13 @@ pub async fn run<R: Runtime>(
     let mut recovering = false;
     loop {
         runtime.check()?;
+        // New guidance can itself fill the context. Include it in the
+        // preflight estimate, but keep it out of the prefix being folded.
+        for record in runtime.updates().await? {
+            let exchange =
+                Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
+            transcript.push(exchange, record, Usage::default(), false);
+        }
         if !recovering
             && (transcript.pressure() > budget.threshold()
                 || transcript
@@ -286,11 +334,6 @@ pub async fn run<R: Runtime>(
                 .await?;
         }
         runtime.check()?;
-        for record in runtime.updates().await? {
-            let exchange =
-                Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
-            transcript.push(exchange, record, Usage::default(), false);
-        }
         let available = budget.threshold().saturating_sub(transcript.estimated());
         let turn = TurnInfo {
             available,
@@ -327,6 +370,7 @@ pub async fn run<R: Runtime>(
         let prompt = Prompt {
             instructions: &instructions,
             user: transcript.user(),
+            history: transcript.history(),
             exchanges: transcript.exchanges(),
             observation: view.observation(),
             tools: &tools,
@@ -383,6 +427,7 @@ pub async fn run<R: Runtime>(
             }
         };
         recovering = false;
+        transcript.acknowledged();
         stats.usage.add(usage);
         runtime.check()?;
         runtime.citations(&batch.sources);

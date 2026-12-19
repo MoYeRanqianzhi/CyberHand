@@ -188,6 +188,7 @@ async fn redirects_and_incomplete_streams_never_deliver_a_call() -> Result<()> {
     let prompt = Prompt {
         instructions: "Test",
         user: "Inspect",
+        history: &[],
         tools: &[],
         exchanges: &VecDeque::new(),
         observation: None,
@@ -234,6 +235,7 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
             let prompt = Prompt {
                 instructions: "Test",
                 user: "Read",
+                history: &[],
                 tools: &tools,
                 exchanges: &exchanges,
                 observation: (!second).then_some(Observation::Jpeg(&[1, 2, 3])),

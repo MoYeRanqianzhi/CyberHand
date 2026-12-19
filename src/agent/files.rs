@@ -197,9 +197,25 @@ fn resolve(
 
 /// Validate the opened file, not only its name. In particular an apparently
 /// local hard link may alias data outside the workspace on the same volume.
-fn regular(path: &Path) -> Result<fs::File> {
-    ensure!(path.is_file(), "expected an existing regular file");
-    let file = fs::File::open(path)?;
+pub(super) fn regular(path: &Path) -> Result<fs::File> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "expected an existing regular file"
+    );
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular file");
     #[cfg(target_os = "linux")]
@@ -211,13 +227,17 @@ fn regular(path: &Path) -> Result<fs::File> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // The file owns this handle for the duration of the synchronous call.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        ensure!(
+            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "reparse points are not allowed"
+        );
         ensure!(info.nNumberOfLinks == 1, "hard links are not allowed");
     }
     Ok(file)

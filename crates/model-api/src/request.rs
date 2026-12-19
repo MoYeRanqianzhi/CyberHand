@@ -1,10 +1,11 @@
 //! The caller supplies one current observation and complete tool exchanges.
 //! Only this layer decides whether an image is a data URL or a base64 block,
 //! and whether a tool result is a message, response item or content block.
-use super::{Api, Client, Observation, Prompt};
+use super::{Api, Client, Observation, Part, Prompt};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub fn image_url(data: &[u8]) -> String {
     let mut url = String::from("data:image/jpeg;base64,");
@@ -13,16 +14,23 @@ pub fn image_url(data: &[u8]) -> String {
 }
 
 impl Client {
+    // Move large encoded buffers into the array only once. The same wire
+    // representation is used for a fresh message and its later replay.
+    fn message(&self, parts: &[Arc<Part>]) -> Value {
+        let mut item = json!({"role":"user"});
+        item["content"] = Value::Array(parts.iter().map(|part| part.wire(self.api)).collect());
+        item
+    }
+
     pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
         let mut items = vec![];
         if self.api == Api::Chat {
             items.push(json!({"role":"system","content":p.instructions}));
         }
         items.push(json!({"role":"user","content":p.user}));
+        items.extend(p.history.iter().map(|parts| self.message(parts)));
         if !p.tools.is_empty() && !self.parts.is_empty() {
-            let mut input = json!({"role":"user"});
-            input["content"] = Value::Array(self.parts.iter().map(|p| p.wire(self.api)).collect());
-            items.push(input);
+            items.push(self.message(&self.parts));
         }
         for exchange in p.exchanges {
             let batch = &exchange.batch;
@@ -40,6 +48,9 @@ impl Client {
                     items.push(json!({"role":"assistant","content":exchange.text}));
                 }
                 items.push(json!({"role":"user","content":exchange.outputs[0]}));
+                if !exchange.input.is_empty() {
+                    items.push(self.message(&exchange.input));
+                }
                 continue;
             }
             let pairs = batch.calls.iter().zip(&exchange.outputs);
@@ -100,14 +111,13 @@ impl Client {
                     items.push(json!({"role":"user","content":results}));
                 }
             }
+            if !exchange.input.is_empty() {
+                items.push(self.message(&exchange.input));
+            }
         }
         match p.observation {
             Some(Observation::Text(text)) => items.push(json!({"role":"user","content":text})),
-            Some(Observation::Parts(parts)) => {
-                let mut message = json!({"role":"user"});
-                message["content"] = Value::Array(parts.iter().map(|p| p.wire(self.api)).collect());
-                items.push(message);
-            }
+            Some(Observation::Parts(parts)) => items.push(self.message(parts)),
             Some(Observation::Jpeg(bytes)) => {
                 let image = super::content::image(self.api, "image/jpeg", bytes);
                 // Move the encoded image rather than copying it through each

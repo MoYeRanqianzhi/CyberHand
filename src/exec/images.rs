@@ -326,10 +326,7 @@ fn history(session: &crate::session::Session) -> Result<History> {
             history.goal = Some(entry.text.clone());
             continue;
         }
-        let mut record = Record {
-            id: entry.id,
-            text: event(entry).to_string(),
-        };
+        let mut record = Record::new(entry.id, event(entry).to_string());
         if entry.role != "assistant" {
             ensure!(
                 entry.role != "tool" || entry.details.get("call_id").is_none(),
@@ -585,10 +582,7 @@ impl Runtime for Driver<'_, '_> {
         }
         Ok(Step::Continue {
             outputs,
-            record: Record {
-                id: start,
-                text: description,
-            },
+            record: Record::new(start, description),
             // The image expires after one request. A mixed batch must
             // retain the other results along with the screenshot receipt.
             one_shot: self.requested && calls.len() <= 1 && !reply.acted && text.trim().is_empty(),
@@ -631,7 +625,7 @@ async fn rounds(
     let session = turn.session.id.clone();
     let context = agent::Context {
         instructions: guide(turn)?,
-        request: req.task.to_owned(),
+        request: Record::new(turn.session.history.last().unwrap().id, req.task),
         local_context: std::mem::take(&mut turn.prompt),
         tools,
         history: history(turn.session)?,

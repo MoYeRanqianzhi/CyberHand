@@ -10,6 +10,8 @@ Choose a device with `/mic` or right-click the voice control.
 
 Native speech takes priority. It sends the recording and attachments, preserving the text draft. Switch back with the keyboard icon. Switching away or hiding discards an unsent recording. Audio attachments go directly to the model and never through transcription.
 
+Spoken requests, guidance and replies stay in the pinned conversation across tools, stops and restarts. Keep the `.voice` files beside the journal in `agent/sessions/` until compaction. Resuming sends active speech to the selected model. Use `/model` to select a compatible model or `/new` for an independent conversation.
+
 ## Optional services
 
 Merge the desired sections into `app.json`. All are off by default. Use HTTPS or WSS for remote services. Both built-in DeepSeek services use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.

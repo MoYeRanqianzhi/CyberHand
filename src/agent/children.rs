@@ -182,7 +182,7 @@ impl Host {
                 text.truncate(text.floor_char_boundary(65536));
                 text.push_str("\n[truncated]");
             }
-            records.push(Record { id: position, text });
+            records.push(Record::new(position, text));
         }
         Ok(records)
     }

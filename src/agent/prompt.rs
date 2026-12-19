@@ -132,11 +132,6 @@ impl Host {
             }
             prompt.push_str("</mcp_servers>");
         }
-        if self.voice && self.interaction.is_some() {
-            prompt.push_str("\n\nThe first audio is the user's spoken request. All later parts of the initial input are attachments.");
-        } else if self.voice {
-            prompt.push_str("\n\nThe following audio is the user's spoken request.");
-        }
         prompt
     }
 

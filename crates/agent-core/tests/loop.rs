@@ -55,10 +55,10 @@ impl Runtime for Host {
         self.calls += calls.len();
         Ok(Step::Continue {
             outputs: vec!["private answer".into(); calls.len()],
-            record: Record {
-                id: self.calls as u64,
-                text: format!("{text} lookup {} verified", self.calls),
-            },
+            record: Record::new(
+                self.calls as u64,
+                format!("{text} lookup {} verified", self.calls),
+            ),
             one_shot: false,
         })
     }
@@ -79,7 +79,7 @@ async fn setup() -> Result<(TcpListener, Client, Context)> {
     let client = Client::new(&config.models["test/task"], None, None)?;
     let context = Context {
         instructions: "Test assistant".into(),
-        request: "active request".into(),
+        request: Record::new(0, "active request"),
         local_context: "private note index".into(),
         tools: vec![Tool {
             name: "lookup".into(),
@@ -147,10 +147,10 @@ async fn manual_checkpoint_below_threshold_skips_inference_for_supplied_text() -
         Compact::Summary("checkpoint".into()),
     ] {
         let (server, client, mut context) = setup().await?;
-        context.history.records.push_back(Record {
-            id: 1,
-            text: "old receipt".into(),
-        });
+        context
+            .history
+            .records
+            .push_back(Record::new(1, "old receipt"));
         let supplied = matches!(mode, Compact::Summary(_));
         let focused = matches!(mode, Compact::Focus(_));
         let mut host = Host {
@@ -307,10 +307,10 @@ async fn cancelling_a_pending_summary_does_not_commit_or_observe() -> Result<()>
     let (server, client, mut context) = setup().await?;
     context.history.summary = "last valid summary".into();
     for id in 0..20 {
-        context.history.records.push_back(Record {
-            id,
-            text: "long event ".repeat(200),
-        });
+        context
+            .history
+            .records
+            .push_back(Record::new(id, "long event ".repeat(200)));
     }
     let mut host = Host::default();
     let mut stats = Stats::default();
@@ -339,10 +339,10 @@ async fn make_room_for_observations_and_checkpoints_from_larger_models() -> Resu
             // Splitting it mid-character would lose the final correction.
             context.history.summary = format!("{} final correction", "记录".repeat(4600));
         } else {
-            context.history.records.push_back(Record {
-                id: 71,
-                text: "x".repeat(21_000),
-            });
+            context
+                .history
+                .records
+                .push_back(Record::new(71, "x".repeat(21_000)));
         }
         let mut host = Host {
             reserve: if case == "reserve" { 1200 } else { 0 },

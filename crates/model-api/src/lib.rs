@@ -20,7 +20,7 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::Value;
 pub use speech::Speech;
-use std::{collections::VecDeque, net::IpAddr, time::Duration};
+use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Duration};
 pub use stream::Stream;
 
 pub const MAX_RESPONSE: usize = 2 << 20;
@@ -85,6 +85,9 @@ pub struct Exchange {
     batch: ToolBatch,
     text: String,
     outputs: Vec<String>,
+    // Explicit user input received during this group belongs after all
+    // results, even when a provider represents each result separately.
+    input: Vec<Arc<Part>>,
 }
 
 impl Exchange {
@@ -97,7 +100,15 @@ impl Exchange {
             batch,
             text,
             outputs,
+            input: vec![],
         })
+    }
+
+    /// Retain the original user message at this boundary on every retry
+    /// and later inference. Ordinary observations belong in Prompt instead.
+    pub fn with_input(mut self, input: &[Arc<Part>]) -> Self {
+        self.input = input.to_vec();
+        self
     }
 
     pub fn output_bytes(&self) -> usize {
@@ -140,6 +151,9 @@ pub enum Observation<'a> {
 pub struct Prompt<'a> {
     pub instructions: &'a str,
     pub user: &'a str,
+    /// Ordered messages preceding the active request. Keep their original
+    /// boundaries so appending a request cannot rewrite an earlier message.
+    pub history: &'a [Vec<Arc<Part>>],
     pub exchanges: &'a VecDeque<Exchange>,
     pub observation: Option<Observation<'a>>,
     pub tools: &'a [Tool],
@@ -193,7 +207,7 @@ pub struct Client {
     context_window: Option<u64>,
     // Fixed for one user request. Tool-free summaries and stop reports never
     // inherit user attachments or server-side tools.
-    parts: Vec<Part>,
+    parts: Vec<Arc<Part>>,
     search: bool,
 }
 
@@ -332,13 +346,19 @@ impl Client {
         Part::validate(&parts, model)?;
         let mut client = Self::new(model, effort, key)?;
         client.search = search;
-        client.parts = parts;
+        client.parts = parts.into_iter().map(Arc::new).collect();
         Ok(client)
+    }
+
+    /// Share explicitly selected parts with conversation history without
+    /// cloning large binary buffers or retaining unrelated attachments.
+    pub fn input(&self) -> &[Arc<Part>] {
+        &self.parts
     }
 
     /// Budget the pinned message separately from per-turn observations.
     pub fn content_tokens(&self) -> u64 {
-        self.parts.iter().map(Part::estimated_tokens).sum()
+        self.parts.iter().map(|part| part.estimated_tokens()).sum()
     }
     pub fn endpoint(&self) -> &Url {
         &self.endpoint

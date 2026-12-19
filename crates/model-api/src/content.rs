@@ -270,6 +270,7 @@ mod tests {
             let mut p = Prompt {
                 instructions: "System",
                 user: "Current input",
+                history: &[],
                 exchanges: &VecDeque::new(),
                 observation: None,
                 tools: &tools,

@@ -333,6 +333,10 @@ fn main() {
             out = json!(err);
             out["status"] = json!("error");
             out["error"] = json!("unsupported_modality");
+            if let Some(history) = e.downcast_ref::<agent::SpeechHistoryError>() {
+                out["source"] = json!("history");
+                out["message"] = json!(history.to_string());
+            }
         } else {
             out["error"] = json!(format!("{e:#}"))
         }

@@ -1,7 +1,7 @@
 //! A single interactive request owns one control channel. It cannot outlive
 //! the main agent or deliver a delayed answer to the next request, even when
 //! both requests belong to the same conversation.
-use super::{Host, Message, Output, Part, files};
+use super::{Host, Message, Output, Part, files, voice};
 use crate::config::Model;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
@@ -158,15 +158,16 @@ impl Interaction {
         rx.await.context("editor closed")?
     }
 
-    pub(super) fn stop(&self) {
-        self.close();
+    pub(super) fn stop(&self) -> Option<Message> {
+        let pending = self.close();
         let _ = (self.post)(Event::Stopped);
+        pending
     }
 
-    fn close(&self) {
+    fn close(&self) -> Option<Message> {
         let mut inbox = self.shared.inbox.lock().unwrap();
         inbox.closed = true;
-        inbox.pending = None;
+        inbox.pending.take()
     }
 
     pub(super) fn finish(&self) -> bool {
@@ -242,36 +243,53 @@ impl Host {
         };
         let message = ui.shared.inbox.lock().unwrap().pending.take();
         if let Some(message) = message {
-            let text = message.describe(true)?;
-            let id = self.log.next_id();
-            self.log
-                .record_event("guidance", &text, json!({"voice":message.voice}))?;
-            let attached = message
-                .content
-                .iter()
-                .any(|part| !matches!(part, Part::Text { .. }));
-            let note = if attached {
-                // Only the user instruction and file placeholders enter the
-                // journal. The original interleaving travels in the next view.
-                let note = if message.voice {
-                    "User guidance follows. Its first audio is the spoken instruction. Remaining parts are attachments."
-                } else {
-                    "The following parts are new user guidance and attachments."
-                };
-                self.next_media
-                    .push(Arc::new(Part::Text { text: note.into() }));
-                self.next_media
-                    .extend(message.content.into_iter().map(Arc::new));
-                " (see the accompanying input)"
-            } else {
-                ""
-            };
-            records.push(Record {
-                id,
-                text: format!("User guidance{note}: {text}"),
-            });
+            records.push(self.guidance_record(message)?);
         }
         Ok(())
+    }
+
+    pub(super) fn guidance_record(&mut self, message: Message) -> Result<Record> {
+        let text = message.describe(true)?;
+        let id = self.log.next_id();
+        if message.voice {
+            // The first part is guidance for the whole conversation.
+            // Its optional attachments still expire after one view.
+            let mut parts = message.content.into_iter();
+            let audio = Arc::new(parts.next().expect("validated voice message"));
+            voice::record(
+                &mut self.log,
+                "guidance",
+                &text,
+                json!({"voice":true}),
+                &audio,
+            )?;
+            if parts.len() > 0 {
+                self.next_media.push(Arc::new(Part::Text {
+                    text: "Attachments to the spoken guidance follow.".into(),
+                }));
+                self.next_media.extend(parts.map(Arc::new));
+            }
+            return Ok(voice::instruction(id, voice::GUIDANCE, audio));
+        }
+        self.log
+            .record_event("guidance", &text, json!({"voice":false}))?;
+        let attached = message
+            .content
+            .iter()
+            .any(|part| !matches!(part, Part::Text { .. }));
+        let note = if attached {
+            // Only the user instruction and file placeholders enter the
+            // journal. The original interleaving travels in the next view.
+            self.next_media.push(Arc::new(Part::Text {
+                text: "The following parts are new user guidance and attachments.".into(),
+            }));
+            self.next_media
+                .extend(message.content.into_iter().map(Arc::new));
+            " (see the accompanying input)"
+        } else {
+            ""
+        };
+        Ok(Record::new(id, format!("User guidance{note}: {text}")))
     }
 
     /// A visual question and its narration in the same turn share one
@@ -337,13 +355,21 @@ impl Host {
                     std::slice::from_ref(&part),
                     &self.env.config.models[&self.profile],
                 )?;
-                self.next_media.push(Arc::new(Part::Text {
-                    text: format!(
-                        "The next audio is the user's spoken answer to {}.",
-                        calls[0].id
-                    ),
-                }));
-                self.next_media.push(Arc::new(part));
+                // Commit immediately. A later tool in this same batch can
+                // block or be interrupted before the full receipt exists.
+                let ids = calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
+                let label = format!(
+                    "The next audio is the user's spoken answer to {}.",
+                    ids.join(" and ")
+                );
+                voice::record(
+                    &mut self.log,
+                    "voice_answer",
+                    &label,
+                    json!({"calls":ids}),
+                    &part,
+                )?;
+                voice::answer(&mut self.answers, &label, Arc::new(part));
                 json!({"status":"answered","voice":true})
             }
             _ => bail!("invalid presentation reply"),

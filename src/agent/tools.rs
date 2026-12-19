@@ -294,7 +294,7 @@ impl Host {
     }
 
     async fn exclusive(&mut self, call: &ToolCall) -> Result<Output> {
-        if !self.next_media.is_empty()
+        if (!self.next_media.is_empty() || !self.answers.is_empty())
             && matches!(call.name.as_str(), "computer_use" | "computer_exec")
         {
             bail!("inspect pending media before continuing desktop work");

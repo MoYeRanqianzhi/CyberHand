@@ -33,6 +33,12 @@ impl Request {
         self.stream.write_all(data.as_bytes()).await?;
         Ok(())
     }
+    async fn overflow(mut self) -> Result<()> {
+        self.stream
+            .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        Ok(())
+    }
     fn has(&self, name: &str) -> bool {
         self.body["tools"]
             .as_array()
@@ -76,8 +82,67 @@ impl Request {
             .await
     }
     async fn say(self, text: &str) -> Result<()> {
+        if self.path == "/v1/responses" {
+            return self
+                .answer(json!({"status":"completed","output":[
+                    {"type":"message","content":[{"type":"output_text","text":text}]}
+                ]}))
+                .await;
+        }
         self.answer(json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]}))
             .await
+    }
+    fn items(&self) -> &[Value] {
+        self.body["messages"]
+            .as_array()
+            .or_else(|| self.body["input"].as_array())
+            .unwrap()
+    }
+    // Compare complete wire items, including their roles, message boundaries,
+    // opaque provider data and the exact order of all native audio blocks.
+    fn audio(&self) -> Vec<&str> {
+        self.items()
+            .iter()
+            .flat_map(|item| item["content"].as_array().into_iter().flatten())
+            .filter(|part| part["type"] == "input_audio")
+            .map(|part| {
+                part["input_audio"]["data"]
+                    .as_str()
+                    .or_else(|| {
+                        part["audio_url"]
+                            .as_str()?
+                            .split_once(',')
+                            .map(|(_, data)| data)
+                    })
+                    .expect("audio payload")
+            })
+            .collect()
+    }
+    // Only the runtime observation expires. The system message, tool schemas
+    // and every preceding item must remain a prefix of the next request.
+    fn prefix(&self) -> Value {
+        let mut stable = self.body.clone();
+        let key = if self.path == "/v1/responses" {
+            "input"
+        } else {
+            "messages"
+        };
+        let last = stable[key].as_array_mut().unwrap().pop().unwrap();
+        assert!(last.to_string().contains("<runtime>"));
+        stable
+    }
+    fn extends(&self, prefix: &Value) {
+        let mut next = self.prefix();
+        let key = if self.path == "/v1/responses" {
+            "input"
+        } else {
+            "messages"
+        };
+        next[key]
+            .as_array_mut()
+            .unwrap()
+            .truncate(prefix[key].as_array().unwrap().len());
+        assert_eq!(&next, prefix);
     }
     fn last(&self) -> Result<Value> {
         let last = self.body["messages"]
@@ -211,6 +276,16 @@ impl Peer {
                 .join(format!("{}.jsonl", result["session"].as_str().unwrap())),
         )?)
     }
+    fn recordings(&self) -> Result<Vec<PathBuf>> {
+        let mut files = vec![];
+        for entry in fs::read_dir(self.root.path().join("agent/sessions"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "voice") {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
 }
 
 async fn end(proc: Child, success: bool) -> Result<Value> {
@@ -268,7 +343,7 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         accept.send(Ok(())).unwrap();
         let request = peer.request().await?;
         assert!(request.has("show") && request.has("speak"));
-        assert!(request.system().contains("first audio"));
+        assert!(request.items()[2].to_string().contains("first audio"));
         assert!(
             request.body.to_string().contains("AQID") && request.body.to_string().contains("BAUG")
         );
@@ -423,6 +498,265 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
 }
 
 #[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Answer, Event, Interaction},
+        },
+        config::Config,
+    };
+    for profile in ["local/main", "local/response"] {
+        let peer = Peer::new().await?;
+        peer.configure(json!({"model":profile}))?;
+        let home = peer.root.path();
+        let audio = |data| Part::Audio {
+            mime: "audio/wav".into(),
+            data,
+        };
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (control, ui) = Interaction::new(true, move |event| {
+            tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+        });
+        let run = agent::run_interactive(
+            home.to_owned(),
+            Config::read(home)?,
+            Default::default(),
+            Message {
+                voice: true,
+                content: vec![audio(vec![1, 2, 3])],
+            },
+            ui,
+        );
+        let model = async {
+            let Some(Event::Ready { accept, .. }) = events.recv().await else {
+                anyhow::bail!("missing session")
+            };
+            accept.send(Ok(())).unwrap();
+            let first = peer.request().await?;
+            let initial = first.prefix();
+            first
+                .calls(&[
+                    ("show", json!({"title":"Project?","wait_for_reply":true})),
+                    (
+                        "speak",
+                        json!({"text":"Which project?","wait_for_reply":true}),
+                    ),
+                ])
+                .await?;
+            let Some(Event::Present(display)) = events.recv().await else {
+                anyhow::bail!("missing paired question")
+            };
+            assert!(display.card.is_some() && display.speech.is_some());
+            assert!(display.reply.send(Ok(Answer::Voice(vec![4, 5, 6]))).is_ok());
+            let answered = peer.request().await?;
+            answered.extends(&initial);
+            assert_eq!(answered.audio(), ["AQID", "BAUG"]);
+            let items = answered.items();
+            let preceding = items[items.len() - 3].to_string();
+            assert!(preceding.contains("c1") && preceding.contains("answered"));
+            assert!(
+                items[items.len() - 2]
+                    .to_string()
+                    .contains("spoken answer to c0 and c1")
+            );
+            let mut prefix = answered.prefix();
+            answered.calls(&[("read", json!({"path":"."}))]).await?;
+            let more = peer.request().await?;
+            more.extends(&prefix);
+            assert_eq!(more.audio(), ["AQID", "BAUG"]);
+            prefix = more.prefix();
+            control.steer(Message {
+                voice: true,
+                content: vec![audio(vec![7, 8, 9]), audio(vec![10, 11, 12])],
+            })?;
+            more.calls(&[("wait", json!({}))]).await?;
+            let guided = peer.request().await?;
+            guided.extends(&prefix);
+            assert_eq!(guided.audio(), ["AQID", "BAUG", "BwgJ", "CgsM"]);
+            prefix = guided.prefix();
+            guided.calls(&[("read", json!({"path":"."}))]).await?;
+            let more = peer.request().await?;
+            more.extends(&prefix);
+            assert_eq!(more.audio(), ["AQID", "BAUG", "BwgJ"]);
+
+            // Stop while the second question is still open. The first
+            // answer must survive even without a complete tool receipt.
+            more.calls(&[
+                (
+                    "show",
+                    json!({"title":"Which folder?","wait_for_reply":true}),
+                ),
+                ("show", json!({"title":"Which date?","wait_for_reply":true})),
+            ])
+            .await?;
+            let Some(Event::Present(display)) = events.recv().await else {
+                anyhow::bail!("missing first question")
+            };
+            assert!(
+                display
+                    .reply
+                    .send(Ok(Answer::Voice(vec![13, 14, 15])))
+                    .is_ok()
+            );
+            let Some(Event::Present(late)) = events.recv().await else {
+                anyhow::bail!("missing second question")
+            };
+            control.steer(Message {
+                voice: true,
+                content: vec![audio(vec![22, 23, 24])],
+            })?;
+            control.stop();
+            assert!(matches!(events.recv().await, Some(Event::Stopped)));
+            assert!(
+                late.reply
+                    .send(Ok(Answer::Voice(vec![16, 17, 18])))
+                    .is_err()
+            );
+            let stopped = peer.request().await?;
+            assert!(stopped.audio().is_empty() && stopped.body.get("tools").is_none());
+            stopped.say("Stopped.").await?;
+            Ok::<_, anyhow::Error>(initial)
+        };
+        let (result, initial) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(Box::pin(run), model)
+        })
+        .await??;
+        assert_eq!(result["reason"], "user_stop");
+        let history = peer.history(&result)?;
+        for encoded in ["AQID", "BAUG", "BwgJ", "CgsM", "DQ4P", "EBES"] {
+            assert!(!history.contains(encoded));
+        }
+        assert_eq!(history.matches("\"speech\":").count(), 5);
+        let session = result["session"].as_str().unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (_, ui) = Interaction::new(true, move |event| {
+            tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+        });
+        let run = agent::run_interactive(
+            home.to_owned(),
+            Config::read(home)?,
+            agent::Options {
+                session: Some(session.into()),
+                ..Default::default()
+            },
+            Message {
+                voice: true,
+                content: vec![audio(vec![19, 20, 21])],
+            },
+            ui,
+        );
+        let model = async {
+            let Some(Event::Ready { accept, .. }) = events.recv().await else {
+                anyhow::bail!("missing resume")
+            };
+            accept.send(Ok(())).unwrap();
+            let resumed = peer.request().await?;
+            resumed.extends(&initial);
+            assert_eq!(
+                resumed.audio(),
+                ["AQID", "BAUG", "BwgJ", "DQ4P", "FhcY", "ExQV"]
+            );
+            assert!(resumed.body.to_string().contains("Incomplete exchange"));
+            let prefix = resumed.prefix();
+            resumed.calls(&[("read", json!({"path":"."}))]).await?;
+            let more = peer.request().await?;
+            more.extends(&prefix);
+            more.handoff("accepted").await
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(Box::pin(run), model)
+        })
+        .await??;
+        assert_eq!(result["session"], session);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn retry_preserves_unseen_speech_and_does_not_ask_twice() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Answer, Event, Interaction},
+        },
+        config::Config,
+    };
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/response"}))?;
+    let home = peer.root.path();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control, ui) = Interaction::new(false, move |event| {
+        tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+    });
+    let run = agent::run_interactive(
+        home.to_owned(),
+        Config::read(home)?,
+        Default::default(),
+        Message {
+            voice: false,
+            content: vec![Part::Text {
+                text: "find my file".into(),
+            }],
+        },
+        ui,
+    );
+    let model = async {
+        let Some(Event::Ready { accept, .. }) = events.recv().await else {
+            anyhow::bail!("missing session")
+        };
+        accept.send(Ok(())).unwrap();
+        peer.request()
+            .await?
+            .calls(&[("read", json!({"path":"."}))])
+            .await?;
+        peer.request()
+            .await?
+            .calls(&[("show", json!({"text":"Name?","wait_for_reply":true}))])
+            .await?;
+        let Some(Event::Present(display)) = events.recv().await else {
+            anyhow::bail!("missing question")
+        };
+        control.steer(Message {
+            voice: true,
+            content: vec![Part::Audio {
+                mime: "audio/wav".into(),
+                data: vec![4, 5, 6],
+            }],
+        })?;
+        assert!(display.reply.send(Ok(Answer::Voice(vec![1, 2, 3]))).is_ok());
+        let original = peer.request().await?;
+        assert_eq!(original.audio(), ["AQID", "BAUG"]);
+        original.overflow().await?;
+        let summary = peer.request().await?;
+        assert!(summary.audio().is_empty() && !summary.has("show"));
+        assert!(!summary.body.to_string().contains("Name?"));
+        summary.say("already listed").await?;
+        let retry = peer.request().await?;
+        assert_eq!(retry.audio(), ["AQID", "BAUG"]);
+        assert_eq!(retry.body.to_string().matches("Name?").count(), 1);
+        retry.handoff("one answer").await
+    };
+    let (result, ()) = timeout(Duration::from_secs(12), async {
+        tokio::try_join!(Box::pin(run), model)
+    })
+    .await??;
+    assert_eq!(result["compactions"], 1);
+    assert_eq!(peer.recordings()?.len(), 2);
+    let session = result["session"].as_str().unwrap();
+    let proc = peer
+        .start(&["--session", session, "follow up"], None)
+        .await?;
+    let resumed = peer.request().await?;
+    assert_eq!(resumed.audio(), ["AQID", "BAUG"]);
+    resumed.handoff("ok").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reject_before_session_or_inference() -> Result<()> {
     let peer = Peer::new().await?;
     peer.configure(json!({}))?;
@@ -507,13 +841,11 @@ async fn audio_is_an_attachment_unless_explicitly_spoken() -> Result<()> {
     ] {
         let proc = peer.start(&args, input).await?;
         let run = peer.request().await?;
-        let sys = run.body["messages"][0]["content"].as_str().unwrap();
-        assert_eq!(
-            sys.ends_with("The following audio is the user's spoken request."),
-            voice
-        );
+        let sys = run.system();
+        assert!(!sys.contains("spoken request"));
+        assert_eq!(run.items()[2].to_string().contains("spoken request"), voice);
         assert!(!sys.contains("evidence only"));
-        let parts = &run.body["messages"][2]["content"];
+        let parts = &run.items()[2 + usize::from(voice)]["content"];
         assert_eq!(
             parts[usize::from(!voice)]["input_audio"],
             json!({"format":"wav","data":"AQID"})
@@ -534,47 +866,189 @@ async fn audio_is_an_attachment_unless_explicitly_spoken() -> Result<()> {
 }
 
 #[tokio::test]
-async fn voice_scope_ends_at_handoff_even_when_the_conversation_continues() -> Result<()> {
+async fn spoken_requests_survive_handoff_without_promoting_audio_attachments() -> Result<()> {
+    for model in ["local/main", "local/response"] {
+        let peer = Peer::new().await?;
+        peer.configure(json!({"model":model}))?;
+        let voice =
+            json!({"voice":true,"content":[{"type":"audio","mime":"audio/wav","data":"AQID"}]});
+        let proc = peer.start(&["--json"], Some(voice)).await?;
+        let first = peer.request().await?;
+        let prefix = first.prefix();
+        assert_eq!(first.audio(), ["AQID"]);
+        first.calls(&[("read", json!({"path":"."}))]).await?;
+        let more = peer.request().await?;
+        more.extends(&prefix);
+        assert_eq!(more.audio(), ["AQID"]);
+        more.calls(&[("handoff", json!({"completed":false,"text":"Which file?"}))])
+            .await?;
+        let result = end(proc, true).await?;
+        assert_eq!(result["status"], "handoff");
+        assert_eq!(result["completed"], false);
+
+        // The next user message can contain another recording. The explicit
+        // instruction flag cannot be inferred from the session or the file.
+        let attachment = json!({"content":[
+            {"type":"text","text":"Analyze the music"},
+            {"type":"audio","mime":"audio/wav","data":"BAUG"}
+        ]});
+        let proc = peer
+            .start(&["--continue", "--json"], Some(attachment))
+            .await?;
+        let next = peer.request().await?;
+        next.extends(&prefix);
+        assert!(!next.system().contains("spoken request"));
+        assert_eq!(next.audio(), ["AQID", "BAUG"]);
+        let payload = next.body.to_string();
+        assert!(payload.contains("Which file?"));
+        assert_eq!(payload.matches("spoken request").count(), 1);
+        assert!(payload.find("AQID") < payload.find("Which file?"));
+        assert!(payload.find("Which file?") < payload.find("Analyze the music"));
+        assert!(payload.find("Analyze the music") < payload.find("BAUG"));
+        next.handoff("Music report").await?;
+        let resumed = end(proc, true).await?;
+        assert_eq!(resumed["session"], result["session"]);
+        let history = peer.history(&resumed)?;
+        assert!(!history.contains("AQID") && !history.contains("BAUG"));
+        let proc = peer.start(&["--continue", "recap"], None).await?;
+        let recap = peer.request().await?;
+        recap.extends(&prefix);
+        assert_eq!(recap.audio(), ["AQID"]);
+        recap.handoff("remembered").await?;
+        end(proc, true).await?;
+
+        let proc = peer.start(&["unrelated"], None).await?;
+        let fresh = peer.request().await?;
+        assert!(fresh.audio().is_empty());
+        fresh.handoff("new").await?;
+        assert_ne!(end(proc, true).await?["session"], result["session"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_checks_voice_integrity_and_capability_before_sending() -> Result<()> {
     let peer = Peer::new().await?;
     let voice = json!({"voice":true,"content":[{"type":"audio","mime":"audio/wav","data":"AQID"}]});
     let proc = peer.start(&["--json"], Some(voice)).await?;
-    let first = peer.request().await?;
-    let instructions = first.body["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(instructions.ends_with("The following audio is the user's spoken request."));
-    first.calls(&[("read", json!({"path":"."}))]).await?;
-    let more = peer.request().await?;
-    assert_eq!(more.body["messages"][0]["content"], instructions);
-    assert_eq!(more.body.to_string().matches("AQID").count(), 1);
-    more.calls(&[("handoff", json!({"completed":false,"text":"Which file?"}))])
-        .await?;
+    peer.request().await?.handoff("received").await?;
     let result = end(proc, true).await?;
-    assert_eq!(result["status"], "handoff");
-    assert_eq!(result["completed"], false);
-
-    // The next user message can contain another recording. The explicit
-    // instruction flag cannot be inferred from the session or the file.
-    let attachment = json!({"content":[
-        {"type":"text","text":"Analyze the music"},
-        {"type":"audio","mime":"audio/wav","data":"BAUG"}
-    ]});
-    let proc = peer
-        .start(&["--continue", "--json"], Some(attachment))
+    let log = peer.history(&result)?;
+    let files = peer.recordings()?;
+    assert_eq!(files.len(), 1);
+    let path = &files[0];
+    assert_eq!(fs::read(path)?, [1, 2, 3]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o077, 0);
+    }
+    for model in ["local/limited", "local/messages"] {
+        let report = end(
+            peer.start(&["--model", model, "--continue", "next"], None)
+                .await?,
+            false,
+        )
         .await?;
-    let next = peer.request().await?;
-    let instructions = next.body["messages"][0]["content"].as_str().unwrap();
-    assert!(!instructions.contains("spoken request"));
-    let payload = next.body.to_string();
+        assert_eq!(report["error"], "unsupported_modality");
+        assert_eq!(report["source"], "history");
+        assert_eq!(report["modality"], "audio");
+    }
+    // Neither a substituted file of the same length nor a missing one
+    // may silently turn a spoken constraint into an empty placeholder.
+    fs::write(path, [4, 5, 6])?;
+    let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
     assert!(
-        payload.contains("Which file?") && payload.contains("BAUG") && !payload.contains("AQID")
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("recording changed")
     );
-    next.handoff("Music report").await?;
-    let resumed = end(proc, true).await?;
-    assert_eq!(resumed["session"], result["session"]);
-    let history = peer.history(&resumed)?;
-    assert!(!history.contains("AQID") && !history.contains("BAUG"));
+    let saved = path.with_extension("saved");
+    fs::rename(path, &saved)?;
+    let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
+    assert!(report["error"].as_str().unwrap().contains("session audio"));
+    assert!(!path.exists());
+    fs::write(&saved, [1, 2, 3])?;
+    fs::hard_link(&saved, path)?;
+    let report = end(peer.start(&["--continue", "next"], None).await?, false).await?;
+    assert!(report["error"].as_str().unwrap().contains("link"));
+    assert_eq!(peer.history(&result)?, log);
+    assert!(
+        timeout(Duration::from_millis(50), peer.server.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_speech_is_retired_only_by_a_committed_checkpoint() -> Result<()> {
+    for profile in ["local/main", "local/response"] {
+        let peer = Peer::new().await?;
+        peer.configure(json!({"model":profile}))?;
+        let voice = |data: &str| json!({"voice":true,"content":[{"type":"audio","mime":"audio/wav","data":data}]});
+        let proc = peer.start(&["--json"], Some(voice("AQID"))).await?;
+        peer.request().await?.handoff("first done").await?;
+        end(proc, true).await?;
+        let resume = peer
+            .start(&["--continue", "--json"], Some(voice("BAUG")))
+            .await?;
+        let second = peer.request().await?;
+        assert_eq!(second.audio(), ["AQID", "BAUG"]);
+        second.calls(&[("compact", json!({}))]).await?;
+        let failed = peer.request().await?;
+        assert!(failed.body.get("tools").is_none());
+        assert_eq!(failed.audio(), ["AQID"]);
+        failed.answer(json!({"error":"no checkpoint"})).await?;
+        end(resume, false).await?;
+        assert_eq!(peer.recordings()?.len(), 2);
+
+        let proc = peer
+            .start(&["--continue", "--json"], Some(voice("BwgJ")))
+            .await?;
+        let again = peer.request().await?;
+        assert_eq!(again.audio(), ["AQID", "BAUG", "BwgJ"]);
+        again.calls(&[("compact", json!({}))]).await?;
+        let summary = peer.request().await?;
+        assert_eq!(summary.audio(), ["AQID", "BAUG"]);
+        assert!(!summary.body.to_string().contains("<runtime>"));
+        summary.say("Spoken constraint preserved").await?;
+        let active = peer.request().await?;
+        assert_eq!(active.audio(), ["BwgJ"]);
+        assert!(
+            active
+                .body
+                .to_string()
+                .contains("Spoken constraint preserved")
+        );
+        assert_eq!(peer.recordings()?.len(), 1);
+        active.calls(&[("read", json!({"path":"."}))]).await?;
+        peer.request()
+            .await?
+            .calls(&[("compact", json!({}))])
+            .await?;
+        // This time the cut crosses the active request. Its speech must
+        // be available to the summarizer and remain pinned for this run.
+        let summary = peer.request().await?;
+        assert_eq!(summary.audio(), ["BwgJ"]);
+        summary.say("Combined constraints").await?;
+        let final_request = peer.request().await?;
+        assert_eq!(final_request.audio(), ["BwgJ"]);
+        final_request.handoff("finished").await?;
+        let result = end(proc, true).await?;
+        assert!(peer.recordings()?.is_empty());
+        assert_eq!(result["compactions"], 2);
+        let proc = peer
+            .start(&["--continue", "--model", "local/limited", "next"], None)
+            .await?;
+        let next = peer.request().await?;
+        assert!(next.audio().is_empty());
+        assert!(next.body.to_string().contains("Combined constraints"));
+        assert!(!next.body.to_string().contains("Spoken user instruction"));
+        next.handoff("done").await?;
+        end(proc, true).await?;
+    }
     Ok(())
 }
 
