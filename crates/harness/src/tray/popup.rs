@@ -9,6 +9,7 @@ use crate::{
     tooltip::Popup,
 };
 use anyhow::{Context, Result};
+use std::time::Instant;
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::WindowEvent,
@@ -108,7 +109,11 @@ impl TrayMenu {
         Ok(())
     }
 
-    // A page can have a different height. Reuse the device, but give each
+    pub fn tick(&self, now: Instant) -> Option<Instant> {
+        self.panel.tick(now)
+    }
+
+    // A submenu can have a different height. Reuse the device, but give each
     // surface its own ID so a late focus or mouse release from the previous
     // page cannot dismiss or activate the new one.
     fn page(&mut self, events: &ActiveEventLoop, navigate: impl FnOnce(&mut Self)) -> Result<()> {
@@ -136,7 +141,7 @@ impl TrayMenu {
                 false
             }
             WindowEvent::RedrawRequested => {
-                self.panel.popup.as_mut().unwrap().redraw()?;
+                self.panel.redraw(&mut self.line)?;
                 false
             }
             WindowEvent::KeyboardInput {
@@ -181,8 +186,6 @@ impl TrayMenu {
                 return Ok(Some(Command::Cancel));
             };
             self.page(events, |view| view.panel = parent)?;
-        } else if self.panel.dirty {
-            self.page(events, |_| {})?;
         }
         Ok(None)
     }

@@ -28,7 +28,7 @@ pub struct Contents {
 pub struct Popup {
     pub window: Arc<Window>,
     pub canvas: Canvas,
-    frame: Frame,
+    pub frame: Frame,
 }
 
 #[derive(Default)]
@@ -132,11 +132,6 @@ impl Popup {
 
     pub fn redraw(&mut self) -> Result<()> {
         self.canvas.draw(&self.frame)
-    }
-
-    pub fn highlight(&mut self, y: f32) {
-        self.frame.info[1] = -y;
-        self.window.request_redraw();
     }
 
     // Both surfaces use the existing device and font system. An inspector

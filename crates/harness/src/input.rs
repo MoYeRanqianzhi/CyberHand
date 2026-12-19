@@ -1345,7 +1345,6 @@ impl Line {
         width: f32,
         title: &str,
         rows: &[crate::controls::Item],
-        selected: Option<usize>,
     ) -> crate::tooltip::Contents {
         use crate::palette::{ROW, TOP};
         let mut lines = Vec::new();
@@ -1409,7 +1408,7 @@ impl Line {
             (width * scale).round() as u32,
             (height * scale).round() as u32,
             scale,
-            [TOP, -selected.map_or(0., |v| TOP + ROW * (v as f32 + 0.5))],
+            [TOP, 0.],
             lines,
         )
     }

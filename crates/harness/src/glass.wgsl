@@ -788,10 +788,18 @@ fn details(frag: vec2f) -> vec4f {
     }
     // The command picker uses a negative second coordinate for the
     // center of the selected row, leaving image fitting unchanged.
-    if u.info.y < 0. {
+    if u.info.y < 0. && q.y >= u.info.x && (u.gesture.z == 0. || q.y < u.gesture.x) {
         let center = vec2f(p.x, q.y + u.info.y);
         let row = box(center, vec2f(extent.x * .5 - 14., 15.5), 13.);
         layer = highlight(layer, row, clamp(.5 - center.y / 31., 0., 1.), true);
+        // The thumb follows the same logical bounds as pointer dragging.
+        // A narrow pearl rim keeps it legible over both light and dark glass.
+        if u.gesture.z > 0. {
+            let pt = q - vec2f(extent.x - 13., u.gesture.y);
+            let thumb = box(pt, vec2f(1.65, u.gesture.z), 1.65);
+            layer = coat(layer, vec3f(.13, .19, .34), .42 * inside(thumb));
+            layer = coat(layer, vec3f(.92, .96, 1.), .36 * bell((thumb + .4) / .58));
+        }
     }
     if u.desktopBlend > .5 { return layer; }
     let inkColor = select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(split) > .47);

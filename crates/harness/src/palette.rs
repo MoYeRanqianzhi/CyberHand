@@ -18,15 +18,55 @@ use winit::{
 pub const ROW: f32 = 34.;
 pub const TOP: f32 = 44.;
 // Keep the entire root menu visible, including Quit during a task.
-const PAGE: usize = 11;
-pub const MAX_HEIGHT: f32 = TOP + PAGE as f32 * ROW + 14.;
+const VISIBLE: usize = 11;
+const BODY: f32 = VISIBLE as f32 * ROW;
+pub const MAX_HEIGHT: f32 = TOP + BODY + 14.;
+
+// A wheel detent has no intermediate samples. Interpolate its travel in
+// wall time, but let high-resolution pixel gestures follow the OS directly.
+// Only an unfinished wheel motion has a deadline in the event loop.
+struct Motion {
+    from: f32,
+    to: f32,
+    start: Instant,
+    next: Instant,
+}
+
+// Keep nearby labels in a single-channel mask. A frame normally uploads
+// just a slice of this mask, without shaping text, allocating a new surface
+// or sampling the desktop again. Even a huge model catalog costs at most
+// two viewports of cached glyphs.
+struct Ink {
+    first: usize,
+    labels: Contents,
+    scale: f32,
+    width: f32,
+    pixel: u32,
+}
+
+impl Ink {
+    fn body(&self) -> (u32, u32, &[u8]) {
+        let top = (TOP * self.scale).round() as u32;
+        let height = ((TOP + BODY) * self.scale).round() as u32 - top;
+        let y = top + self.pixel - (self.first as f32 * ROW * self.scale).round() as u32;
+        let bytes = self.labels.width as usize;
+        (
+            top,
+            height,
+            &self.labels.mask[y as usize * bytes..(y + height) as usize * bytes],
+        )
+    }
+}
 
 #[derive(Default)]
 pub struct Panel {
     title: String,
     rows: Vec<Item>,
     selected: usize,
-    offset: usize,
+    offset: f32,
+    motion: Option<Motion>,
+    ink: Option<Ink>,
+    grab: Option<f32>,
     navigated: bool,
     pub source: Option<String>,
     pub popup: Option<Popup>,
@@ -34,7 +74,6 @@ pub struct Panel {
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
     pressed: Option<usize>,
-    pub dirty: bool,
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
@@ -54,13 +93,14 @@ impl Panel {
             .iter()
             .position(|i| i.checked == Some(true))
             .unwrap_or(0);
-        Self {
+        let mut panel = Self {
             title: title.into(),
             rows,
             selected,
-            offset: (selected / PAGE) * PAGE,
             ..Default::default()
-        }
+        };
+        panel.center_selection();
+        panel
     }
 
     pub fn help(c: &Controls, task: Task) -> Self {
@@ -150,7 +190,7 @@ impl Panel {
                         .position(|i| i.label.trim_start_matches('/') == needle)
                 })
                 .unwrap_or(0);
-            panel.offset = (panel.selected / PAGE) * PAGE;
+            panel.center_selection();
             if panel.rows.is_empty() {
                 panel.title = c
                     .tr(
@@ -168,17 +208,44 @@ impl Panel {
         !self.title.is_empty()
     }
 
+    fn limit(&self) -> f32 {
+        self.rows.len().saturating_sub(VISIBLE) as f32 * ROW
+    }
+
+    fn center_selection(&mut self) {
+        self.offset = (self.selected.saturating_sub(VISIBLE / 2) as f32 * ROW).min(self.limit());
+    }
+
+    // Center and half-length of the draggable thumb, in logical pixels.
+    fn thumb(&self) -> [f32; 2] {
+        let limit = self.limit();
+        if limit == 0. {
+            return [0.; 2];
+        }
+        let height = (BODY * BODY / (BODY + limit)).max(18.);
+        [
+            TOP + height * 0.5 + (BODY - height) * self.offset / limit,
+            height * 0.5,
+        ]
+    }
+
     pub fn step(&mut self, down: bool) {
         let n = self.rows.len();
         if n != 0 {
-            self.select(
-                if down {
-                    (self.selected + 1) % n
-                } else {
-                    (self.selected + n - 1) % n
-                },
-                true,
-            );
+            self.motion = None;
+            self.grab = None;
+            self.pressed = None;
+            let index = if down {
+                (self.selected + 1) % n
+            } else {
+                (self.selected + n - 1) % n
+            };
+            // Reveal only the missing part of the next row. A stationary
+            // pointer must not steal the keyboard selection as rows move.
+            let top = index as f32 * ROW;
+            self.offset = self.offset.clamp(top + ROW - BODY, top);
+            self.retarget();
+            self.select(index, true);
         }
     }
 
@@ -187,16 +254,8 @@ impl Panel {
         // click or key press authorizes a partially typed command.
         self.navigated = explicit;
         self.selected = index;
-        let offset = index / PAGE * PAGE;
-        if self.offset != offset {
-            self.offset = offset;
-            self.dirty = true;
-            self.pointed = None;
-            self.pressed = None;
-            return;
-        }
-        if let Some(p) = &mut self.popup {
-            p.highlight(TOP + (index - offset) as f32 * ROW + ROW * 0.5);
+        if let Some(p) = &self.popup {
+            p.window.request_redraw();
         }
     }
 
@@ -205,7 +264,7 @@ impl Panel {
     }
 
     // Mapping a new popup can synthesize motion at a stationary cursor.
-    // Preserve the checked row or keyboard selection across page changes,
+    // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.
     pub fn present(&mut self, popup: Popup) {
         if !self.rows.is_empty() {
@@ -213,20 +272,157 @@ impl Panel {
             if let Ok(origin) = popup.window.inner_position()
                 && let Ok(([x, y], _)) = cyberhand_computer_use::desktop::pointer()
             {
-                self.last_pointer = Some([x - origin.x, y - origin.y]);
+                let at = [x - origin.x, y - origin.y];
+                let size = popup.window.inner_size();
+                if (0..size.width as i32).contains(&at[0])
+                    && (0..size.height as i32).contains(&at[1])
+                {
+                    self.last_pointer = Some(at);
+                    self.pointed = self.hit(at, popup.frame.scale);
+                }
             }
         }
         self.popup = Some(popup);
     }
 
     fn point(&mut self, at: [i32; 2], scale: f32) {
-        self.pointed = self.hit(at[1] as f32 / scale);
+        if let Some(grab) = self.grab {
+            self.last_pointer = Some(at);
+            self.drag(at[1] as f32 / scale, grab);
+            return;
+        }
+        self.pointed = self.hit(at, scale);
         if self.last_pointer.replace(at) != Some(at)
             && let Some(i) = self.pointed
             && self.selected != i
         {
             self.select(i, false);
         }
+    }
+
+    fn retarget(&mut self) {
+        if let Some(ink) = &self.ink {
+            self.pointed = self.last_pointer.and_then(|at| self.hit(at, ink.scale));
+        }
+    }
+
+    fn scroll(&mut self, offset: f32) {
+        let offset = offset.clamp(0., self.limit());
+        if offset == self.offset {
+            return;
+        }
+        self.offset = offset;
+        self.pressed = None;
+        self.retarget();
+        // Wheel input never authorizes a partial slash command. When the
+        // pointer is over the gutter, keep keyboard focus in the viewport.
+        let first = (offset / ROW).ceil() as usize;
+        let last = (offset / ROW).floor() as usize + VISIBLE - 1;
+        self.selected = self
+            .pointed
+            .unwrap_or_else(|| self.selected.clamp(first, last));
+        self.navigated = false;
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta, scale: f32, now: Instant) {
+        if self.limit() == 0. || self.grab.is_some() {
+            return;
+        }
+        match delta {
+            MouseScrollDelta::LineDelta(_, dy) if dy != 0. => {
+                // Accumulate detents even if several arrive before a draw.
+                // Reversing direction should stop the old glide immediately.
+                self.advance(now);
+                let base = self
+                    .motion
+                    .as_ref()
+                    .filter(|m| (m.to - self.offset) * dy < 0.)
+                    .map_or(self.offset, |m| m.to);
+                let to = (base - dy * ROW).clamp(0., self.limit());
+                self.motion = (to != self.offset).then_some(Motion {
+                    from: self.offset,
+                    to,
+                    start: now,
+                    next: now,
+                });
+            }
+            MouseScrollDelta::PixelDelta(p) if p.y != 0. => {
+                self.motion = None;
+                self.scroll(self.offset - p.y as f32 / scale);
+                if let Some(p) = &self.popup {
+                    p.window.request_redraw();
+                }
+            }
+            _ => return,
+        }
+        self.pressed = None;
+    }
+
+    fn advance(&mut self, now: Instant) {
+        let Some(m) = &mut self.motion else { return };
+        let t = now.duration_since(m.start).as_secs_f32() / 0.135;
+        let offset = if t >= 1. {
+            let to = m.to;
+            self.motion = None;
+            to
+        } else {
+            m.next = now + Duration::from_millis(8);
+            m.to + (m.from - m.to) * (1. - t).powi(3)
+        };
+        self.scroll(offset);
+    }
+
+    pub fn tick(&self, now: Instant) -> Option<Instant> {
+        let next = self.motion.as_ref()?.next;
+        let popup = self.popup.as_ref()?;
+        if now >= next {
+            popup.window.request_redraw();
+            return None;
+        }
+        Some(next)
+    }
+
+    fn drag(&mut self, y: f32, grab: f32) {
+        let half = self.thumb()[1];
+        self.scroll((y - TOP - half - grab) * self.limit() / (BODY - 2. * half));
+        if let Some(p) = &self.popup {
+            p.window.request_redraw();
+        }
+    }
+
+    fn gutter(&self, [x, y]: [i32; 2], scale: f32) -> bool {
+        self.ink.as_ref().is_some_and(|ink| {
+            x as f32 / scale >= ink.width - 18. && (TOP..TOP + BODY).contains(&(y as f32 / scale))
+        })
+    }
+
+    fn click(&mut self, pressed: bool, scale: f32) -> bool {
+        if pressed {
+            // Freeze the visible frame on press. A pending detent must not
+            // redirect a release to the item that slides underneath it.
+            self.motion = None;
+            if let Some(at) = self.last_pointer
+                && self.gutter(at, scale)
+            {
+                let [center, half] = self.thumb();
+                let y = at[1] as f32 / scale;
+                let grab = if (y - center).abs() <= half {
+                    y - center
+                } else {
+                    0.
+                };
+                self.grab = Some(grab);
+                self.drag(y, grab);
+            }
+            self.pressed = self.pointed;
+        } else if self.grab.take().is_none()
+            && let Some(i) = self.pressed.take()
+            && self.pointed == Some(i)
+        {
+            self.select(i, true);
+            return true;
+        }
+        false
     }
 
     // Keyboard focus can stay on the editor while its non-activating
@@ -240,39 +436,28 @@ impl Panel {
                 self.pointed = None;
                 self.last_pointer = None;
                 self.pressed = None;
+                self.grab = None;
             }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => {
-                if state.is_pressed() {
-                    self.pressed = self.pointed;
-                } else if let Some(i) = self.pressed.take()
-                    && self.pointed == Some(i)
-                {
-                    self.select(i, true);
-                    return true;
-                }
-            }
+            } => return self.click(state.is_pressed(), scale),
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
-                };
-                if dy != 0. {
-                    self.step(dy < 0.);
-                }
+                self.wheel(delta, scale, Instant::now());
             }
             _ => {}
         }
         false
     }
 
-    fn hit(&self, y: f32) -> Option<usize> {
-        let index = ((y - TOP) / ROW).floor();
-        let i = self.offset + index as usize;
-        (index >= 0. && index < PAGE as f32 && i < self.rows.len()).then_some(i)
+    fn hit(&self, at: [i32; 2], scale: f32) -> Option<usize> {
+        let y = at[1] as f32 / scale - TOP;
+        if !(0. ..BODY).contains(&y) || self.gutter(at, scale) {
+            return None;
+        }
+        let i = ((y + self.offset) / ROW).floor() as usize;
+        (i < self.rows.len()).then_some(i)
     }
 
     pub fn completion(&self) -> Option<String> {
@@ -320,41 +505,92 @@ impl Panel {
         }
         Some(command)
     }
+
+    fn highlight(&self) -> f32 {
+        if self.rows.is_empty() {
+            return 0.;
+        }
+        -(TOP + (self.selected as f32 + 0.5) * ROW - self.offset)
+    }
+
+    fn raster(&self, line: &mut Line, scale: f32, width: f32) -> Ink {
+        let first = ((self.offset / ROW).floor() as usize)
+            .saturating_sub(VISIBLE / 2)
+            .min(self.rows.len().saturating_sub(2 * VISIBLE));
+        let end = (first + 2 * VISIBLE).min(self.rows.len());
+        Ink {
+            first,
+            labels: line.command_list(scale, width, &self.title, &self.rows[first..end]),
+            scale,
+            width,
+            pixel: (self.offset * scale).round() as u32,
+        }
+    }
+
     pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
-        self.dirty = false;
         self.pointed = None;
         self.last_pointer = None;
         self.pressed = None;
-        let p = self;
-        let end = (p.offset + PAGE).min(p.rows.len());
-        let title = if p.rows.len() > PAGE {
-            format!(
-                "{}     {}–{} / {}",
-                p.title,
-                p.offset + 1,
-                end,
-                p.rows.len()
-            )
-        } else {
-            p.title.clone()
-        };
-        line.command_list(
-            scale,
+        self.grab = None;
+        let mut ink = self.raster(line, scale, width);
+        ink.labels.info[1] = self.highlight();
+        if self.rows.len() <= VISIBLE {
+            return ink.labels;
+        }
+        // Keep the title and the bottom glass margin fixed. Only the
+        // cropped body changes, including fractions of the two edge rows.
+        let (top, _, body) = ink.body();
+        let width = ink.labels.width;
+        let height = (MAX_HEIGHT * scale).round() as u32;
+        let mut mask = vec![0; (width * height) as usize];
+        let start = (top * width) as usize;
+        mask[..start].copy_from_slice(&ink.labels.mask[..start]);
+        mask[start..start + body.len()].copy_from_slice(body);
+        let info = ink.labels.info;
+        self.ink = Some(ink);
+        Contents {
             width,
-            &title,
-            &p.rows[p.offset..end],
-            (!p.rows.is_empty()).then_some(p.selected - p.offset),
-        )
+            height,
+            mask,
+            info,
+        }
+    }
+
+    pub fn redraw(&mut self, line: &mut Line) -> Result<()> {
+        self.advance(Instant::now());
+        if let Some(ink) = &self.ink {
+            let pixel = (self.offset * ink.scale).round() as u32;
+            if pixel != ink.pixel {
+                let start = ink.first as f32 * ROW;
+                if self.offset < start || self.offset > start + BODY {
+                    self.ink = Some(self.raster(line, ink.scale, ink.width));
+                }
+                let ink = self.ink.as_mut().unwrap();
+                ink.pixel = pixel;
+                let (top, height, body) = ink.body();
+                self.popup.as_ref().unwrap().canvas.renderer.update_ink(
+                    [0, top],
+                    ink.labels.width,
+                    height,
+                    body,
+                );
+            }
+        }
+        let center = self.highlight();
+        let [thumb, half] = self.thumb();
+        let popup = self.popup.as_mut().unwrap();
+        popup.frame.info[1] = center;
+        popup.frame.gesture = [TOP + BODY, thumb, half, 0.];
+        popup.redraw()
     }
 }
 
 impl Preview {
     pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let p = &mut self.panel;
-        if !p.active() || (p.popup.is_some() && !p.dirty) {
+        if !p.active() || p.popup.is_some() {
             return Ok(());
         }
-        p.popup = None;
         // A voice strip has only a waveform between its controls. Use
         // the full window width for settings so input names and shortcut
         // hints are not squeezed into the much narrower waveform slot.
@@ -457,8 +693,104 @@ mod tests {
         );
     }
 
+    fn long_picker() -> Panel {
+        Panel::choices(
+            "Microphones",
+            (0..60)
+                .map(|i| Item::new(format!("Desk {i}"), Command::Model(i.to_string())))
+                .collect(),
+        )
+    }
+
     #[test]
-    fn microphone_picker_marks_exact_ids_across_pages_and_handles_disconnects() {
+    fn detents_glide_without_wrapping_or_changing_the_checked_item() {
+        let mut p = long_picker();
+        p.rows[0].checked = Some(true);
+        let start = Instant::now();
+        let detent = |dy| MouseScrollDelta::LineDelta(0., dy);
+        p.wheel(detent(2.), 2., start);
+        assert!(p.motion.is_none());
+        p.wheel(detent(-2.), 2., start);
+        p.wheel(detent(-1.), 2., start);
+        p.advance(start + Duration::from_millis(25));
+        assert!(p.offset > 0. && p.offset < 3. * ROW);
+        p.advance(start + Duration::from_millis(160));
+        assert_eq!(p.offset, 3. * ROW);
+        assert!(p.motion.is_none() && !p.navigated);
+        p.wheel(detent(-100.), 2., start);
+        p.advance(start + Duration::from_millis(160));
+        assert_eq!(p.offset, p.limit());
+        assert_eq!(p.rows[0].checked, Some(true));
+        p.wheel(detent(-1.), 2., start);
+        assert!(p.motion.is_none());
+    }
+
+    #[test]
+    fn keyboard_crosses_the_view_edge_one_row_at_a_time() {
+        let mut p = long_picker();
+        for _ in 1..VISIBLE {
+            p.step(true);
+        }
+        assert_eq!(p.offset, 0.);
+        p.step(true);
+        assert_eq!((p.selected, p.offset), (VISIBLE, ROW));
+        p.step(false);
+        assert_eq!(p.offset, ROW);
+        p.wheel(MouseScrollDelta::LineDelta(0., -2.), 1., Instant::now());
+        p.step(true);
+        assert!(p.motion.is_none());
+        assert_eq!(p.accept(), Some(Command::Model(VISIBLE.to_string())));
+    }
+
+    #[test]
+    fn scaled_pixel_scroll_clips_the_body_and_retargets_a_stationary_pointer() {
+        use winit::dpi::PhysicalPosition;
+        let mut p = long_picker();
+        let scale = 1.25;
+        let mut line = Line::new(600, scale);
+        let content = p.contents(&mut line, scale, 400.);
+        assert_eq!(content.height, (MAX_HEIGHT * scale) as u32);
+        let at = [60, 85];
+        p.point(at, scale);
+        assert_eq!(p.pointed, Some(0));
+        assert!(!p.click(true, scale));
+        let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0., -18.));
+        p.wheel(delta, scale, Instant::now());
+        assert!((p.offset - 14.4).abs() < 0.001);
+        assert_eq!(p.pointed, Some(1));
+        assert!(!p.click(false, scale));
+        assert!(!p.click(true, scale));
+        assert!(p.click(false, scale));
+        assert_eq!(p.accept(), Some(Command::Model("1".into())));
+        let scrolled = p.contents(&mut line, scale, 400.);
+        let (y, h, _) = p.ink.as_ref().unwrap().body();
+        let top = (y * content.width) as usize;
+        let bottom = ((y + h) * content.width) as usize;
+        let dy = 18 * content.width as usize;
+        assert_eq!(content.mask[..top], scrolled.mask[..top]);
+        assert_eq!(
+            content.mask[top + dy..bottom],
+            scrolled.mask[top..bottom - dy]
+        );
+        assert_eq!(content.mask[bottom..], scrolled.mask[bottom..]);
+        assert_eq!(p.hit([60, 54], scale), None);
+        assert_eq!(p.hit([60, 55], scale), Some(0));
+        assert_eq!(p.hit([60, 522], scale), Some(11));
+        assert_eq!(p.hit([60, 523], scale), None);
+        // Gutter presses and thumb drags never invoke the row underneath.
+        p.point([484, 80], scale);
+        assert!(!p.click(true, scale));
+        p.point([484, 520], scale);
+        assert_eq!(p.offset, p.limit());
+        assert!(!p.click(false, scale));
+        let end = p.contents(&mut line, scale, 400.);
+        assert_eq!(content.mask[..top], end.mask[..top]);
+        assert_eq!(p.hit([60, 522], scale), Some(59));
+        assert!(p.ink.as_ref().unwrap().labels.height < content.height * 2);
+    }
+
+    #[test]
+    fn microphone_picker_reveals_exact_ids_and_handles_disconnects() {
         use crate::audio::{Device, Inputs};
         use crate::settings::Setting;
         let saved = |id| Some(Command::Apply(Setting::Microphone(id), true));
@@ -482,7 +814,7 @@ mod tests {
         assert_eq!(panel.accept(), saved(Some("00".into())));
         c.app.microphone = Some("13".into());
         let mut panel = c.microphones(Ok(catalog()));
-        assert!(panel.offset > 0);
+        assert_eq!(panel.offset, panel.limit());
         assert_eq!(panel.accept(), saved(c.app.microphone.clone()));
         assert_eq!(
             panel
@@ -514,7 +846,7 @@ mod tests {
             );
             assert_eq!(Panel::query(&c, task, "mi").accept(), None);
             let root = c.menu(task, true);
-            assert!(root.items.len() <= PAGE);
+            assert!(root.items.len() <= VISIBLE);
             assert!(
                 root.items
                     .iter()

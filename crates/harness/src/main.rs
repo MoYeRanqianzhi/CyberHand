@@ -519,13 +519,11 @@ impl Preview {
             return Ok(());
         }
         match event {
-            WindowEvent::RedrawRequested => self.panel.popup.as_mut().unwrap().redraw()?,
+            WindowEvent::RedrawRequested => self.panel.redraw(&mut self.line)?,
             event => {
                 if self.panel.pointer(event, self.frame.scale) {
                     self.choose();
                     self.focus();
-                } else if self.panel.dirty {
-                    self.window.request_redraw();
                 }
             }
         }
@@ -626,17 +624,19 @@ impl Preview {
                 event: key,
                 is_synthetic: false,
                 ..
-            } if self.panel.settings && key.state.is_pressed() && !key.repeat => {
+            } if self.panel.settings && key.state.is_pressed() => {
                 let plain = self.modifiers.is_empty();
                 let logical = key.key_without_modifiers();
                 match logical.as_ref() {
+                    // Holding an arrow can traverse a long device catalog.
+                    // A held key must never confirm or record a shortcut.
+                    Key::Named(n @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+                        self.panel.step(n == NamedKey::ArrowDown);
+                    }
+                    _ if key.repeat => {}
                     Key::Named(NamedKey::Escape) => {
                         self.panel = Panel::default();
                         self.update();
-                    }
-                    Key::Named(n @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
-                        self.panel.step(n == NamedKey::ArrowDown);
-                        self.window.request_redraw();
                     }
                     Key::Named(NamedKey::Enter) if plain => self.choose(),
                     Key::Character("s" | "S") if plain => {
@@ -702,7 +702,6 @@ impl Preview {
                         if self.panel.active() =>
                     {
                         self.panel.step(direction == NamedKey::ArrowDown);
-                        self.window.request_redraw();
                         return Ok(());
                     }
                     Key::Named(NamedKey::Tab) if self.panel.active() => {
@@ -1739,7 +1738,16 @@ impl ApplicationHandler<Event> for App {
             self.check(events, result);
         }
         let now = Instant::now();
-        let next = self.delivery.as_mut().and_then(|window| window.tick(now));
+        // The tray can scroll with the editor hidden. Once a wheel motion
+        // settles neither popup needs a timer or a background redraw.
+        let next = [
+            self.delivery.as_mut().and_then(|window| window.tick(now)),
+            self.menu.as_ref().and_then(|menu| menu.tick(now)),
+            self.preview.as_ref().and_then(|view| view.panel.tick(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if let Some(view) = &self.preview
             && !view.occluded
         {
