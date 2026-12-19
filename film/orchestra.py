@@ -257,11 +257,15 @@ class Stage:
         t = timeline(length)
         x = t / length
         u = x if rise else 1.0 - x
-        curve = u**2.51 * ease(u, 1.0, 0.968)
-        y = self.air(t, 135, 344) * 0.71
-        y += self.air(t, 760, 2600) * 0.48 * u + self.air(t, 3980, 10900) * 0.23 * u * u
-        y += 0.77 * np.sin(phase(t, 84 * 2.0 ** (1.44 * u)))
-        self.add(at - length if rise else at, y * curve, db, pan, 0.31)
+        # A large camera move displaces a lower band of air than a small
+        # flick of a tool. Let the air tail spill past the beat.
+        rate = np.clip(0.84 / length, 0.56, 1.62)
+        curve = u ** (1.82 + rate) * ease(u, 1.0, 0.935)
+        y = self.air(t, 115 * rate, 341 * rate) * 0.81
+        y += self.air(t, 581 * rate, 2230 * rate) * 0.37 * u
+        y += self.air(t, 3980, 10900) * 0.13 * u * u
+        y += 0.54 * np.sin(phase(t, 76 * rate * 2.0 ** (1.03 * u)))
+        self.add(at - length if rise else at, y * curve, db - 2.9, pan, 0.42)
 
 
 def write(name, data):
