@@ -24,6 +24,19 @@ pub enum Setting {
 }
 
 impl Controls {
+    // An explicit selection and a submission to a pinned conversation
+    // must give the same recovery choices. Neither changes the pin.
+    pub(super) fn session_format_notice(&self, error: &anyhow::Error) -> Option<&'static str> {
+        error
+            .is::<cyberhand_computer_use::session::HeaderError>()
+            .then(|| {
+                self.tr(
+                    "无法读取此会话格式，请用 /new 新建或 /resume 切换",
+                    "Unreadable session format. Use /new or /resume",
+                )
+            })
+    }
+
     // The pinned UUID, not the last modified log or launch directory,
     // determines the next conversation. A failed save leaves the old
     // destination active. Explicit new conversations are the only empty
@@ -512,6 +525,32 @@ fn edit_object(source: &mut String, data: &[u8], name: &str, value: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_session_formats_leave_the_selection_intact() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let mut controls = Controls::default();
+        controls.pin(home, None)?;
+        let pinned = controls.app.pinned_session.clone();
+        let other = "a1629aa1-8734-4d5c-9fa6-03139bdf7e4e";
+        let path = home.join(format!("agent/sessions/{other}.jsonl"));
+        let header = serde_json::json!({
+            "version":99, "session":other, "timestamp_ms":0, "dir":"", "caller":""
+        });
+        fs::write(&path, header.to_string())?;
+        let error = controls.pin(home, Some(other.into())).unwrap_err();
+        for chinese in [false, true] {
+            controls.chinese = chinese;
+            let notice = controls.session_format_notice(&error).unwrap();
+            assert!(notice.contains("/new") && notice.contains("/resume"));
+        }
+        assert_eq!(controls.app.pinned_session, pinned);
+        controls.load(home)?;
+        assert_eq!(controls.app.pinned_session, pinned);
+        assert_eq!(fs::read_to_string(path)?, header.to_string());
+        Ok(())
+    }
 
     #[test]
     fn pins_survive_restart_without_stealing_the_cli_resume_index() -> Result<()> {

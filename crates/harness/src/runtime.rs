@@ -403,15 +403,17 @@ impl App {
         error: anyhow::Error,
     ) -> Result<()> {
         let c = &self.controls;
-        let message = if let Some(history) = error.downcast_ref::<agent::SpeechHistoryError>() {
+        let message = if let Some(notice) = c.session_format_notice(&error) {
+            notice.to_owned()
+        } else if let Some(history) = error.downcast_ref::<agent::SpeechHistoryError>() {
             match history {
                 agent::SpeechHistoryError::Incompatible => c.tr(
                     "会话含原声，请用 /model 切换兼容模型或 /new 新建会话",
                     "Voice history requires a compatible model. Use /model or /new",
                 ),
                 agent::SpeechHistoryError::Unavailable => c.tr(
-                    "会话录音缺失或损坏，请恢复文件或用 /new 新建会话",
-                    "Session audio is missing or damaged. Restore it or use /new",
+                    "会话录音缺失或损坏，请恢复 JSONL 或用 /new 新建会话",
+                    "Audio unavailable. Restore the JSONL or use /new",
                 ),
             }
             .to_owned()

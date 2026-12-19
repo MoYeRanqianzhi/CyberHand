@@ -21,6 +21,27 @@ pub use payload::{Payload, read_metadata};
 
 const LOG_VERSION: u32 = 2;
 
+/// A session picker can offer a different conversation when a journal
+/// cannot be interpreted, without exposing the raw header to the user.
+#[derive(Debug)]
+pub enum HeaderError {
+    Invalid,
+    UnsupportedVersion(u32),
+}
+
+impl std::fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("invalid task header"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported task log version {version}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HeaderError {}
+
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     version: u32,
@@ -34,11 +55,10 @@ impl Metadata {
     /// Only select journals that can be opened in this format. Validate
     /// the header before considering any write, including tail recovery.
     fn parse(line: &str) -> Result<Self> {
-        let header: Self = serde_json::from_str(line).context("invalid task header")?;
+        let header: Self = serde_json::from_str(line).context(HeaderError::Invalid)?;
         ensure!(
             header.version == LOG_VERSION,
-            "unsupported task log version {}",
-            header.version
+            HeaderError::UnsupportedVersion(header.version)
         );
         Ok(header)
     }
@@ -709,7 +729,7 @@ impl Session {
                 .context("cannot open task")?;
             let mut reader = BufReader::new(f);
             let mut header = String::new();
-            ensure!(reader.read_line(&mut header)? != 0, "empty task");
+            reader.read_line(&mut header)?;
             let meta = Metadata::parse(&header)?;
             ensure!(meta.session == id, "session ID mismatch");
             let start = header.len() as u64;
@@ -1362,10 +1382,15 @@ mod tests {
             event["id"] = prefix.len().into();
             let bytes = format!("{prefix}{event}");
             fs::write(&path, &bytes)?;
-            assert!(Session::summary(home.path(), &id).is_err());
+            let err = Session::summary(home.path(), &id).err().unwrap();
+            assert!(err.is::<HeaderError>());
             assert!(Session::recent(home.path(), 1)?.is_empty());
             assert!(latest(&root, "a", "dir").is_err());
-            assert!(open(Some(id.clone())).is_err());
+            let err = open(Some(id.clone())).err().unwrap();
+            match err.downcast_ref::<HeaderError>().unwrap() {
+                HeaderError::Invalid => assert!(version.is_none()),
+                HeaderError::UnsupportedVersion(v) => assert_eq!(Some(*v), version),
+            }
             assert_eq!(fs::read_to_string(&path)?, bytes);
         }
         Ok(())

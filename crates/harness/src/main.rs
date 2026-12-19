@@ -1341,11 +1341,14 @@ impl App {
                 let c = &self.controls;
                 let message = if let Err(error) = result {
                     eprintln!("Cannot pin conversation: {error:#}");
-                    c.tr(
-                        "会话不可用或配置已改变，请检查后 /reload",
-                        "Check the session ID and /reload settings",
-                    )
-                    .to_owned()
+                    c.session_format_notice(&error)
+                        .unwrap_or_else(|| {
+                            c.tr(
+                                "会话不可用或配置已改变，请检查后 /reload",
+                                "Check the session ID and /reload settings",
+                            )
+                        })
+                        .to_owned()
                 } else {
                     if previous != c.app.pinned_session {
                         self.engine.conversation = Default::default();
