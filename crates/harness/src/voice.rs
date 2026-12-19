@@ -38,27 +38,35 @@ pub struct Service {
     pub api_key_env: Option<String>,
 }
 
+// All microphone services carry private audio. Parse with the same URL
+// rules used for transmission and bypass proxies for cleartext loopback.
+pub fn endpoint(raw: &str, websocket: bool) -> Result<(reqwest::Url, bool)> {
+    let url = reqwest::Url::parse(raw)?;
+    let host = url.host_str().context("missing voice service host")?;
+    let local = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let (plain, tls) = if websocket {
+        ("ws", "wss")
+    } else {
+        ("http", "https")
+    };
+    ensure!(
+        (url.scheme() == tls || local && url.scheme() == plain)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+        "use a secure or loopback voice endpoint"
+    );
+    Ok((url, local))
+}
+
 impl Service {
     pub fn validate(&self) -> Result<()> {
-        let endpoint = |url: &str, plain: &str, tls: &str| -> Result<reqwest::Url> {
-            let url = reqwest::Url::parse(url)?;
-            let host = url.host_str().context("missing voice service host")?;
-            let local = host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-            ensure!(
-                (url.scheme() == tls || local && url.scheme() == plain)
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.fragment().is_none(),
-                "use a secure or loopback voice endpoint"
-            );
-            Ok(url)
-        };
-        let wake = endpoint(&self.url, "ws", "wss")?;
-        let turn = endpoint(&self.turn_url, "http", "https")?;
+        let (wake, _) = endpoint(&self.url, true)?;
+        let (turn, _) = endpoint(&self.turn_url, false)?;
         if let Some(name) = &self.api_key_env {
             ensure!(
                 !name.trim().is_empty()
@@ -96,7 +104,8 @@ impl Service {
     }
 
     async fn connect(&self, key: Option<&str>) -> Result<Socket> {
-        let mut req = self.url.as_str().into_client_request()?;
+        let (url, _) = endpoint(&self.url, true)?;
+        let mut req = url.as_str().into_client_request()?;
         if let Some(key) = key {
             let mut value = http::HeaderValue::from_str(&format!("Bearer {key}"))?;
             value.set_sensitive(true);

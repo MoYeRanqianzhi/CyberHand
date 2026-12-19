@@ -265,6 +265,7 @@ impl Engine {
 // has one file field and no model, attachments, draft text or session ID.
 async fn transcribe(service: &Transcription, mut wav: Vec<u8>) -> Result<String> {
     use zeroize::Zeroize;
+    let (url, local) = crate::voice::endpoint(&service.url, false)?;
     let key = std::env::var(&service.api_key_env).context("missing transcription credential")?;
     ensure!(!key.trim().is_empty(), "empty transcription credential");
     let boundary = uuid::Uuid::new_v4().simple().to_string();
@@ -273,11 +274,16 @@ async fn transcribe(service: &Transcription, mut wav: Vec<u8>) -> Result<String>
     body.extend_from_slice(&wav);
     wav.as_mut_slice().zeroize();
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let mut response = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    if local {
+        client = client.no_proxy();
+    }
+    let mut response = client
         .build()?
-        .post(&service.url)
+        .post(url)
         .bearer_auth(key)
         .header(
             "Content-Type",

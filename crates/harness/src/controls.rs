@@ -85,15 +85,10 @@ impl AppSettings {
         let Some(service) = &self.transcription else {
             return Ok(());
         };
-        let url = service.url.parse::<http::Uri>()?;
+        crate::voice::endpoint(&service.url, false)?;
         ensure!(
-            matches!(url.scheme_str(), Some("https" | "http"))
-                && url
-                    .authority()
-                    .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
-                && !service.api_key_env.trim().is_empty()
-                && !service.api_key_env.contains(['=', '\0']),
-            "expected a transcription endpoint and key environment variable"
+            !service.api_key_env.trim().is_empty() && !service.api_key_env.contains(['=', '\0']),
+            "expected a transcription key environment variable"
         );
         Ok(())
     }
@@ -680,6 +675,29 @@ mod tests {
             assert!(c.app.microphone.is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn transcription_accepts_local_or_tls_audio_uploads_only() {
+        for (address, valid) in [
+            ("https://speech.example/upload", true),
+            ("http://127.0.0.1:9999/upload", true),
+            ("http://[::1]/upload", true),
+            ("http://speech.example/upload", false),
+            ("http://localhost.example/upload", false),
+            ("https://user@speech.example/upload", false),
+            ("https://speech.example/upload#secret", false),
+            ("wss://speech.example/upload", false),
+        ] {
+            let app = AppSettings {
+                transcription: Some(Transcription {
+                    url: address.into(),
+                    api_key_env: "SPEECH_TEST_KEY".into(),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(app.validate().is_ok(), valid, "{address}");
+        }
     }
 
     #[test]
