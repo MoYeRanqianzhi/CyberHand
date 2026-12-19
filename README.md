@@ -20,14 +20,21 @@ CyberHand 是 Agent 观察和操作电脑的基础组件。其他项目可以直
 
 ## 给其他 Agent 使用的 Skill
 
-仓库提供两份独立的英文 Skill，均以 MIT 许可开源。将需要的整个目录复制到调用方的 Skill 搜索路径，保留 `SKILL.md`、`references/`、`agents/` 和 `LICENSE`。调用方先读取名称与描述，匹配任务后才加载正文，再按需读取具体用法和配置示例。
+仓库提供三份独立的英文 Skill，均以 MIT 许可开源。将需要的整个目录复制到调用方的 Skill 搜索路径，保留 `SKILL.md`、`references/`、`agents/` 和 `LICENSE`。调用方先读取名称与描述，匹配任务后才加载正文，再按需读取具体用法和配置示例。
 
 | Skill | 适用场景 |
 | --- | --- |
+| [`cyberhand-install`](.agents/skills/cyberhand-install/SKILL.md) | 选择安装方式，安装或升级 CLI、Harness 和使用指南，检查 `PATH` 和短命令冲突 |
 | [`cyberhand-cli`](.agents/skills/cyberhand-cli/SKILL.md) | 通过命令行操作桌面、接入常驻服务、委托任务、调用内置 Agent，配置模型和控制策略 |
 | [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 使用浮窗、固定会话、添加附件、回答提问，设置快捷键、麦克风和语音服务 |
 
-两个程序都内置了与自身版本匹配的 Skill，可离线安装到 `~/.agents/skills`。只安装 Harness 时可用 `chh` 代替 `ch`。省略组件默认安装两份，`--dir` 指定的是存放各个 Skill 的父目录。重复安装相同内容会保留原文件，遇到本地修改会停止并提示备份。
+还没安装 CyberHand 时，可以在仓库根目录运行以下命令，单独将安装指南装入 `~/.agents/skills`。随后可对 Agent 说「`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`」。
+
+```sh
+npx skills add ./.agents/skills --skill cyberhand-install -g -a universal
+```
+
+CLI 和 Harness 都内置了与自身版本匹配的两份使用指南，可离线安装到 `~/.agents/skills`。只安装 Harness 时可用 `chh` 代替 `ch`。省略组件或选择 `both` 会安装两份使用指南，`--dir` 指定的是存放各个 Skill 的父目录。重复安装相同内容会保留原文件，遇到本地修改会停止并提示备份。
 
 ```sh
 ch skill install cli

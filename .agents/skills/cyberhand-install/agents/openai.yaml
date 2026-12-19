@@ -1,0 +1,4 @@
+interface:
+  display_name: "CyberHand Install"
+  short_description: "Install CyberHand programs, aliases and agent skills"
+  default_prompt: "Use $cyberhand-install to install the CyberHand CLI and verify both cyberhand and ch."

@@ -24,7 +24,7 @@ rust-version = "1.95"
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository.workspace = true
 license = "MIT"
-# The two public skills are compiled into the programs. Keep maintainer
+# The two usage guides are compiled into the programs. Keep maintainer
 # notes, local configuration and other agent data out of registry archives.
 include = [
     "/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt",
