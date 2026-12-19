@@ -64,5 +64,11 @@ rustix = { version = "1", features = ["event", "net", "process"] }
 wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 x11rb = { version = "0.13", features = ["xkb"] }
 
+# Native Windows builds translate the glass shader once, using the same
+# Naga backend as wgpu. The system compiler runs on the build host only.
+[target.'cfg(windows)'.build-dependencies]
+naga = { version = "29", features = ["wgsl-in", "hlsl-out"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D_Fxc"] }
+
 [dev-dependencies]
 png = "0.17"

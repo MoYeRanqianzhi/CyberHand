@@ -29,6 +29,59 @@ fn wallpaper(x: f32, y: f32) -> [u8; 4] {
 }
 
 #[test]
+#[cfg(glass_dxbc)]
+#[ignore = "requires a D3D12 adapter"]
+fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
+    // Wgpu's shader translation determines the DX12 register layout.
+    // Exercise every sampled texture and the second draw's base instance
+    // against that translation, using the release compiler flags for both.
+    let mut options = InstanceDescriptor::new_without_display_handle();
+    options.flags.remove(InstanceFlags::DEBUG);
+    options.backend_options.dx12.shader_compiler = Dx12Compiler::Fxc;
+    let instance = Instance::new(options);
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let mut gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let (w, h) = (WIDTH as u32, HEIGHT as u32);
+    let mut line = Line::new(w, 1.);
+    let mut frame = Frame {
+        scale: 1.,
+        seconds: 1.5,
+        ..Default::default()
+    };
+    let mut draft = Input::default();
+    draft.replace("Compare ");
+    draft.attach("blue.png".into());
+    draft.attach("sample.txt".into());
+    line.layout(&draft, &mut frame);
+    frame.cards[0].photo = Some(0);
+    let bg = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![219, 132, 47, 255],
+    };
+    let mut target = offscreen::Offscreen::new(&gpu.device, w, h, format);
+    let mut render = |gpu: Graphics| -> Result<Vec<u8>> {
+        let renderer = Renderer::new(gpu, &line, &bg);
+        renderer.upload_photo(0, &[32, 72, 240, 255].repeat((SIDE * SIDE) as usize));
+        Ok(target.draw(&renderer, &frame)?.to_vec())
+    };
+    let precompiled = render(gpu.clone())?;
+    let module = gpu
+        .device
+        .create_shader_module(include_wgsl!("../glass.wgsl"));
+    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module));
+    let reference = render(gpu)?;
+    assert!(
+        reference
+            .iter()
+            .zip(precompiled)
+            .all(|(a, b)| a.abs_diff(b) <= 1)
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a GPU adapter"]
 fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
     #[cfg(target_os = "linux")]

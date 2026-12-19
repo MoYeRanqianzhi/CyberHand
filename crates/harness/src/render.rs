@@ -30,7 +30,7 @@ mod x11;
 fn instance() -> Instance {
     let mut options = InstanceDescriptor::new_without_display_handle();
     // A regular HWND swap chain discards alpha. Use DirectComposition
-    // and the system compiler so the window needs no extra DLLs.
+    // and keep the backend on the system's shader model 5.1 compiler.
     options.backend_options.dx12.presentation_system = Dx12SwapchainKind::DxgiFromVisual;
     options.backend_options.dx12.shader_compiler = Dx12Compiler::Fxc;
     Instance::new(options)
@@ -363,6 +363,75 @@ pub struct Renderer {
 // the per-attachment array in the shader.
 const PARAMS: usize = 44;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
+const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
+
+// Native Windows builds include driver-independent SM 5.1 bytecode. An
+// automatic pipeline layout needs shader reflection, so declare the same
+// bindings on every backend and let WGSL validation check them elsewhere.
+fn glass_layout(device: &Device) -> PipelineLayout {
+    let input = |binding, ty| BindGroupLayoutEntry {
+        binding,
+        visibility: if binding == 0 {
+            ShaderStages::VERTEX_FRAGMENT
+        } else {
+            ShaderStages::FRAGMENT
+        },
+        ty,
+        count: None,
+    };
+    let image = BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension: TextureViewDimension::D2,
+        multisampled: false,
+    };
+    let group = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Glass inputs"),
+        entries: &[
+            input(
+                0,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(FRAME_BYTES),
+                },
+            ),
+            input(1, image),
+            input(2, image),
+            input(3, BindingType::Sampler(SamplerBindingType::Filtering)),
+            input(4, image),
+        ],
+    });
+    device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        bind_group_layouts: &[Some(&group)],
+        ..Default::default()
+    })
+}
+
+#[cfg(glass_dxbc)]
+fn glass_stages(device: &Device) -> (ShaderModule, ShaderModule) {
+    const _: () = assert!(FRAME_BYTES == include!(concat!(env!("OUT_DIR"), "/glass_size.rs")));
+    let stage = |bytes: &'static [u8]| {
+        // SAFETY: Only the validated glass.wgsl compiled by build.rs is
+        // accepted here. Wgpu's DX12 bytecode slot forwards the complete
+        // container to D3D12, with the bindings declared in glass_layout.
+        unsafe {
+            device.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
+                dxil: Some(std::borrow::Cow::Borrowed(bytes)),
+                ..Default::default()
+            })
+        }
+    };
+    (
+        stage(include_bytes!(concat!(env!("OUT_DIR"), "/vertex.dxbc"))),
+        stage(include_bytes!(concat!(env!("OUT_DIR"), "/fragment.dxbc"))),
+    )
+}
+
+#[cfg(not(glass_dxbc))]
+fn glass_stages(device: &Device) -> (ShaderModule, ShaderModule) {
+    let module = device.create_shader_module(include_wgsl!("glass.wgsl"));
+    (module.clone(), module)
+}
 
 impl Graphics {
     async fn get(
@@ -380,38 +449,15 @@ impl Graphics {
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 memory_hints: MemoryHints::MemoryUsage,
+                #[cfg(glass_dxbc)]
+                required_features: Features::PASSTHROUGH_SHADERS,
                 // The glass pass has no compute or storage bindings.
                 // EGL devices may expose only the GLES 3.0 render limits.
                 required_limits: Limits::downlevel_webgl2_defaults(),
                 ..Default::default()
             })
             .await?;
-        let module = device.create_shader_module(include_wgsl!("glass.wgsl"));
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Harness glass"),
-            layout: None,
-            vertex: VertexState {
-                module: &module,
-                entry_point: Some("vertex"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &module,
-                entry_point: Some("fragment"),
-                targets: &[Some(ColorTargetState {
-                    format,
-                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = Self::pipeline(&device, format, glass_stages(&device));
         // Sleep and display reconfiguration can invalidate an idle device.
         // Do not bind its pipeline to the next window after a loss.
         let lost = Arc::new(AtomicBool::new(false));
@@ -427,13 +473,45 @@ impl Graphics {
             lost,
         })
     }
+
+    fn pipeline(
+        device: &Device,
+        format: TextureFormat,
+        (vertex, fragment): (ShaderModule, ShaderModule),
+    ) -> RenderPipeline {
+        device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("Harness glass"),
+            layout: Some(&glass_layout(device)),
+            vertex: VertexState {
+                module: &vertex,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &fragment,
+                entry_point: Some("fragment"),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
 }
 
 impl Renderer {
     fn new(gpu: Graphics, line: &Line, bg: &Backdrop) -> Self {
         let uniforms = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),
-            size: size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64,
+            size: FRAME_BYTES,
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });

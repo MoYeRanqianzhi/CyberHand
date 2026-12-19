@@ -935,6 +935,7 @@ dependencies = [
  "image",
  "libc",
  "libloading",
+ "naga",
  "png 0.17.16",
  "pollster",
  "reqwest",
