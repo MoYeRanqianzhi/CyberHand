@@ -111,12 +111,13 @@ fn finish_line(
     loop {
         let complete = line.ends_with(b"\n");
         let end = line.len().saturating_sub(END.len()).max(start);
-        ensure!(
-            line[start..end]
-                .iter()
-                .all(|b| matches!(b, 0x20..=0x7e) && !matches!(b, b'"' | b'\\')),
-            "invalid inline payload string"
-        );
+        // Visit every byte of this bounded block. A bitwise reduction lets
+        // the compiler check several bytes at once. An early-exit branch
+        // per byte otherwise dominates reopening long, compacted journals.
+        let valid = line[start..end].iter().fold(true, |valid, b| {
+            valid & matches!(b, 0x20..=0x7e) & !matches!(b, b'"' | b'\\')
+        });
+        ensure!(valid, "invalid inline payload string");
         if complete {
             ensure!(
                 line[start..].ends_with(END),
