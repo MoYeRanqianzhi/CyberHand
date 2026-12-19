@@ -18,7 +18,6 @@ cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0" }
 
 [package]
 name = "cyberhand"
-default-run = "cyberhand"
 version.workspace = true
 edition = "2024"
 rust-version = "1.95"
@@ -28,14 +27,6 @@ license = "MIT"
 # The repository also contains maintainer notes and CI configuration.
 # Only ship the Rust sources, tests and distribution notices in this crate.
 include = ["/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt"]
-
-# Both names must keep working when copied away from the installation.
-# Test the common implementation once, then exercise both installed binaries.
-[[bin]]
-name = "ch"
-path = "src/ch.rs"
-test = false
-bench = false
 
 [dependencies]
 cyberhand-agent-core.workspace = true

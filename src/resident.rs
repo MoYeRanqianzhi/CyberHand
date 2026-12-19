@@ -1,6 +1,6 @@
 //! CLI lifecycle and the line-oriented bridge for persistent callers. The
 //! desktop service lives in `cyberhand-computer-use` and never parses shell text.
-use super::{Cli, deliver};
+use crate::{Cli, deliver};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, FromArgMatches};
 use cyberhand_computer_use::{

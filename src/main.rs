@@ -11,6 +11,7 @@ use cyberhand_computer_use::{
     Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
 };
 mod agent_input;
+mod aliases;
 mod resident;
 use serde_json::{Value, json};
 use std::{env, io::Write, time::Duration};
@@ -18,6 +19,8 @@ use std::{env, io::Write, time::Duration};
 #[derive(Parser)]
 #[command(version, about)]
 enum Cli {
+    /// Install ch and chh beside the CLI and Harness without copying executables.
+    InstallAliases,
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
     /// Use the built-in agent for reasoning, tools and desktop delegation.
@@ -201,6 +204,12 @@ fn deliver(
 async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     let home = config::home()?;
     match cli {
+        Cli::InstallAliases => {
+            let exe = env::current_exe()?;
+            let dir = exe.parent().context("missing installation directory")?;
+            *out = json!({"aliases": aliases::install(dir)?});
+            Ok(())
+        }
         Cli::Agent(args) => {
             *out = json!({});
             *out = args.execute(home).await?;
@@ -267,7 +276,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
     }
 }
 
-pub(crate) fn main() {
+fn main() {
     let mut args = env::args().skip(1);
     let entry = args.next();
     #[cfg(windows)]

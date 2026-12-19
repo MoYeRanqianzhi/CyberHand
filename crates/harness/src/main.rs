@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Desktop application. The tray owns the process lifetime. Hiding the editor
 //! releases its surfaces, attachment previews and microphone stream.
 mod audio;
@@ -1766,7 +1768,7 @@ impl ApplicationHandler<Event> for App {
 
 /// Start the desktop application on the process main thread. Handle metadata
 /// queries before connecting to the display or touching a running instance.
-pub fn run() -> Result<()> {
+fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let background = match args.next() {
         None => false,

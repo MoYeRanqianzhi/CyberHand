@@ -38,8 +38,7 @@ class Windows:
 
     def __init__(self):
         import psutil
-        # Both command names share one desktop instance and its input focus.
-        assert not any((p.info["name"] or "").lower() in {"cyberhand-harness.exe", "chh.exe"}
+        assert not any((p.info["name"] or "").lower() == "cyberhand-harness.exe"
                        for p in psutil.process_iter(["name"])), "another Harness is running"
         self.user = c.windll.user32
         self.user.GetForegroundWindow.restype = c.c_void_p
