@@ -179,7 +179,9 @@ cargo test --release -p cyberhand-computer-use --test capture compare_jpeg_codec
 
 每次请求都会重新校验显示器并读取当前画面。某段连续三次编码长度相同时，采集器可以保留该段最后一帧的参考像素。较大的分段优先压缩连续相同的整行，也可以按 96 像素一组记录连续同色区域，或按 16 像素一组记录与上一行相同的部分。采集器先统计各方案所需的空间，压缩到原大小的一半时停止尝试，只复制选中方案需要保留的像素。连同索引节省至少四分之一时才使用压缩表示。
 
-下次读屏时，先逐字节核对保留的数据，再将省略的部分与新画面中前一行或前一个像素逐字节比较。支持 AVX2 的 Windows x64 机器会用向量指令核对长数据块，尾部仍逐字节核对。只有整段完全一致才复用对应的 JPEG。任一字节变化都会释放该段参考数据并重新编码。
+下次读屏时，先核对保留的数据，再将省略的部分与新画面中的前一行或前一个像素比较。只有整段逐字节一致才复用对应的 JPEG。任一字节变化都会释放该段参考数据并重新编码。
+
+在支持 AVX2 的 x86-64 机器上，建立和核对同色区域时先检查末像素，再将前一个 BGRA 像素广播到向量寄存器，用 Rust 的 AVX2 内建函数每次检查 128 字节。核对重复列时，每段只检测一次 AVX2 支持。Windows x64 对长块也使用向量比较。Linux 只在列索引中对不超过 256 字节的区间使用专门的比较，较长区间沿用标准切片操作。缺少 AVX2 时走通用路径。JPEG 编解码器自带的 NASM 汇编另行编译。
 
 参考像素和重复范围表合计每段最多 4 MiB，每个采集器最多 16 MiB。原始画面超过整帧预算时，每组最多保留 4 MiB，并按分辨率选择分段高度，减少静止时仍需编码的行数。画面有变化时，同组其他静止分段可以使用释放的空间。参考数据随空闲采集线程一起释放。
 
@@ -196,6 +198,8 @@ cargo test --release -p cyberhand-computer-use --test capture measure_capture_st
 cargo test --release -p cyberhand-computer-use --test capture measure_screenshots -- --ignored --nocapture --test-threads=1
 cargo test --release -p cyberhand-computer-use --test capture measure_moving_regions -- --ignored --nocapture --test-threads=1
 ```
+
+对比参考像素检查的实现时，在同一台机器上交替运行两个版本的 `measure_jpeg_bands`，比较相同分辨率下的 `bands` 行。`change=panel` 包含可复用的长同色区间，`change=all` 每帧改变整张图。再用 `measure_screenshots` 核对包含读屏的总耗时。源码仓库中的 [AVX2 实测报告](../../docs/jpeg-avx2.md) 给出了手写汇编与 Rust 内建函数的逐帧对照、适用范围和复测示例。
 
 在隔离的 X11 桌面上，可以分别测量启动输入设备及停止监听、建立采集连接及读取首张 320×200 原始画面的开销。每项测 240 次，每次都重新连接并释放资源，不注入输入。给 Xvfb 添加 `-extension MIT-SHM` 或 `-extension RANDR` 可核对缺少相应扩展时的行为。
 
