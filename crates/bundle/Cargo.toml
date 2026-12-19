@@ -1,0 +1,27 @@
+[package]
+name = "cyberhand"
+version.workspace = true
+edition = "2024"
+rust-version = "1.95"
+description = "Install the CyberHand CLI and desktop Harness together"
+readme = "../../README.md"
+repository.workspace = true
+license = "MIT"
+
+# Cargo installs only this package's binary targets. Both entry points
+# link the same Rust implementations tested in the individual packages.
+[dependencies]
+cyberhand.workspace = true
+cyberhand-harness.workspace = true
+
+[[bin]]
+name = "cyberhand"
+path = "src/cli.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "cyberhand-harness"
+path = "src/harness.rs"
+test = false
+doc = false

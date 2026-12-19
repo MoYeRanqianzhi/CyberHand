@@ -42,7 +42,7 @@ def build(host):
     tree = subprocess.check_output(["cargo", "tree", "--offline", "--locked", "--color", "never",
                                     "--prefix", "none", "-e", "normal"], cwd=host, text=True)
     names = {line.split()[0] for line in tree.splitlines()}
-    unexpected = names & {"cyberhand", "reqwest", "webrtc", "openh264", "rusqlite", "jpeg-encoder"}
+    unexpected = names & {"cyberhand-cli", "reqwest", "webrtc", "openh264", "rusqlite", "jpeg-encoder"}
     if "cyberhand-computer-use" not in names or unexpected:
         raise SystemExit(f"Unexpected desktop library dependency graph: {sorted(unexpected)}")
     binary = target / "release" / ("ch-embed-host.exe" if os.name == "nt" else "ch-embed-host")

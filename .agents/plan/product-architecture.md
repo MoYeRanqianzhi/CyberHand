@@ -56,7 +56,7 @@
 
 ## CyberHand Harness
 
-[用户说明](../../README.md#cyberhand-harness)覆盖主模型、固定会话、托盘、附件、展示、语音与权限。`crates/harness/src/main.rs` 处理窗口、焦点和指令。`runtime.rs` 用独立线程运行主请求，窗口事件携带请求编号。首次接收任务前保存 `pinned_session`，`/new`、`/resume` 和 `/pin` 立即切换。写入时校验原值，保留 JSONC 注释。停止时先释放输入和后台任务，主模型收尾期间不能恢复或换会话。
+[用户说明](../../README.md#cyberhand-harness)覆盖主模型、固定会话、托盘、附件、展示、语音与权限。`crates/harness/src/lib.rs` 处理窗口、焦点和指令。`runtime.rs` 用独立线程运行主请求，窗口事件携带请求编号。首次接收任务前保存 `pinned_session`，`/new`、`/resume` 和 `/pin` 立即切换。写入时校验原值，保留 JSONC 注释。停止时先释放输入和后台任务，主模型收尾期间不能恢复或换会话。
 
 用 `cargo test --locked -p cyberhand-harness -- --include-ignored` 检查编辑与渲染。设置 `CYBERHAND_HARNESS_PREVIEW` 为新的绝对目录可导出测试图。离屏渲染不能证明合成效果、焦点或命中正确。实际验收用隔离桌面检查折射、字色、点击穿透、失焦动画和多屏缩放。
 

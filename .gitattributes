@@ -1,0 +1,2 @@
+# Shell installers must also run from a Windows checkout shared with WSL.
+*.sh text eol=lf

@@ -1,0 +1,19 @@
+{
+  "name": "cyberhand-harness",
+  "description": "CyberHand desktop Harness for Windows and Linux X11",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MoYeRanqianzhi/CyberHand.git"
+  },
+  "os": ["linux", "win32"],
+  "cpu": ["x64"],
+  "bin": {
+    "cyberhand-harness": "bin/cyberhand-harness.cmd",
+    "chh": "bin/cyberhand-harness.cmd"
+  },
+  "files": ["bin", "install.cjs", "native-notices.txt", "skills"],
+  "scripts": {
+    "preinstall": "node install.cjs"
+  }
+}

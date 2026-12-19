@@ -1,5 +1,3 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 //! Desktop application. Hiding the editor releases its surfaces, previews
 //! and manual recording. Optional keyword detection belongs to the process.
 mod audio;
@@ -26,6 +24,7 @@ mod voice;
 mod wake;
 
 use anyhow::{Context, Result};
+use clap::Parser;
 use controls::{Command, Controls, Item};
 use cyberhand_computer_use::desktop::Region;
 use glass::Lens;
@@ -1842,19 +1841,32 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let background = match args.next() {
-        None => false,
-        Some(arg) if arg == "--background" && args.next().is_none() => true,
-        Some(arg) if arg == "--help" || arg == "-h" => {
-            println!(
-                "cyberhand-harness [--background]\n  --background    Start with the input hidden"
-            );
-            return Ok(());
-        }
-        _ => anyhow::bail!("usage: cyberhand-harness [--background]"),
-    };
+#[derive(Parser)]
+#[command(
+    name = "cyberhand-harness",
+    version,
+    about,
+    args_conflicts_with_subcommands = true
+)]
+struct Args {
+    /// Start with the input hidden.
+    #[arg(long)]
+    background: bool,
+    #[command(subcommand)]
+    install: Option<cyberhand::install::Command>,
+}
+
+/// Run Harness on the main thread. Handle aliases and skills before
+/// connecting to the display or touching a running instance.
+pub fn run() -> Result<()> {
+    let Args {
+        background,
+        install,
+    } = Args::parse();
+    if let Some(command) = install {
+        println!("{}", command.run()?);
+        return Ok(());
+    }
     let events = EventLoop::<Event>::with_user_event().build()?;
     let tray = match Tray::start(events.create_proxy()) {
         Ok(Some(tray)) => Some(tray),

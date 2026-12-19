@@ -39,6 +39,17 @@ def check_jpeg(profile):
                   if re.fullmatch(r"(?:/clang:)?[-/]O(?:[0-3dgsxz]|fast)?", flag)}
         if levels != {optimization}:
             raise SystemExit(f"{cache}: expected {optimization}, found {flags}")
+        # A Rust CPU flag alone does not select the native codec's target.
+        # A stale CMake cache must not silently mix two instruction sets.
+        tier = os.environ.get("CPU_LEVEL")
+        if tier:
+            march = ("/clang:" if windows else "") + f"-march=x86-64-{tier}"
+            # The baseline uses the toolchain default. Also reject a
+            # second flag that could override the requested level.
+            targets = {flag for flag in flags
+                       if flag.startswith(("-march=", "/clang:-march=", "/arch:", "-arch:"))}
+            if targets != (set() if tier == "v1" else {march}):
+                raise SystemExit(f"{cache}: expected x86-64-{tier}, found {flags}")
         for key, value in required.items():
             if settings.get(key) != value:
                 raise SystemExit(f"{cache}: expected {key}={value}, found {settings.get(key)}")
@@ -60,6 +71,15 @@ def check_imports(binary):
             "combase.dll", "dwmapi.dll", "gdi32.dll", "iphlpapi.dll", "ole32.dll", "oleaut32.dll",
             "propsys.dll", "shell32.dll", "user32.dll", "uxtheme.dll", "ws2_32.dll",
         }
+        if binary.stem in {"cyberhand", "cyberhand-harness"}:
+            # std::env::home_dir uses GetUserProfileDirectoryW to find the
+            # default skill directory when USERPROFILE is unavailable.
+            system.add("userenv.dll")
+        if binary.stem == "cyberhand-harness":
+            # Window composition, text input and device discovery are part
+            # of the Windows desktop. Keep the CLI's import check narrower.
+            system.update({"coremessaging.dll", "dcomp.dll", "imm32.dll",
+                           "magnification.dll", "setupapi.dll"})
         unexpected = {s for s in imports - system if not s.startswith("api-ms-win-core-")}
     else:
         report = subprocess.check_output(["readelf", "-h", "-dW", binary], text=True,
@@ -74,15 +94,15 @@ def check_imports(binary):
     return imports
 
 
-def check_cli(binary):
+def check_executable(binary):
     if sys.platform == "win32":
         binary = binary.with_suffix(".exe")
     imports = check_imports(binary)
 
     with tempfile.TemporaryDirectory() as tmp:
-        # Copy just the executable, without the archive's documentation or
-        # any build outputs. Both argument parsing and local IPC discovery
-        # must work without a companion executable or installed service.
+        # Run the executable away from the build tree and other downloads.
+        # Version output verifies that the installed program can load on
+        # its own without a companion executable or installed service.
         cli = Path(tmp) / binary.name
         shutil.copy2(binary, cli)
         env = dict(os.environ, PATH="", CYBERHAND_HOME=str(Path(tmp) / "profile"))
@@ -91,54 +111,67 @@ def check_cli(binary):
             return subprocess.check_output([cli, *args], encoding="utf-8", stderr=subprocess.STDOUT,
                                            env=env, cwd=tmp, timeout=15).strip()
         version = run("--version")
-        run("use", "--help")
-        run("use", "daemon", "status")
-        print(version, "system imports:", ", ".join(sorted(imports)))
+        print(binary.name, version, "system imports:", ", ".join(sorted(imports)))
+        # A manual release rehearsal checks installation only. Keep command
+        # parsing and IPC checks in CI and on the tag used for publication.
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            return version
+        if binary.stem == "cyberhand-harness":
+            # Help exits before initializing the tray or GPU.
+            if "--background" not in run("--help"):
+                raise SystemExit(f"Unexpected Harness help from {binary}")
+        else:
+            run("use", "--help")
+            run("use", "daemon", "status")
         return version
 
 
-def package(tag):
-    # Derive the platform from the compiler that built the native binary.
-    # An unexpected runner architecture must never get an x86-64 filename.
+def package(tag, source=Path("target/release")):
+    # Each stable download name corresponds to one supported target.
+    # Reject any other host before staging files under those names.
     compiler = subprocess.check_output(["rustc", "-vV"], text=True)
     host = next(line.split()[1] for line in compiler.splitlines() if line.startswith("host:"))
-    binary, archive_format = {
-        "x86_64-pc-windows-msvc": ("cyberhand.exe", "zip"),
-        "x86_64-unknown-linux-gnu": ("cyberhand", "gztar"),
+    platform, extension = {
+        "x86_64-pc-windows-msvc": ("windows-x64", ".exe"),
+        "x86_64-unknown-linux-gnu": ("linux-x64", ""),
     }[host]
-    name = f"cyberhand-{tag}-{host}"
     output = Path("target/dist").resolve()
     output.mkdir(parents=True, exist_ok=True)
 
-    # Stage an explicit file list in a fresh directory. In particular, never
-    # include Cargo intermediates or arbitrary files from a local checkout.
-    with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp) / name
-        root.mkdir()
-        shutil.copy2(Path("target/release") / binary, root / binary)
-        for path in ("README.md", "LICENSE", "docs/cursors.png", "docs/native-notices.txt",
-                     "crates/computer-use/README.md", "crates/computer-use/LICENSE"):
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, root / path)
-        archive = shutil.make_archive(str(output / name), archive_format, temp, name)
+    # An explicit Cargo target keeps build scripts and proc macros runnable
+    # even when the hosted runner lacks the requested AVX-512 subsets.
+    # The detector itself is compiled once per job for the baseline ISA.
+    tier = os.environ.get("CPU_LEVEL", "v1")
+    suffix = {"v1": "", "v2": "-v2", "v3": "-v3", "v4": "-v4"}[tier]
+    probe = Path("target") / ("cyberhand-cpu" + extension)
+    check_imports(probe)
+    supported = subprocess.check_output([probe], text=True).strip()
+    if not re.fullmatch("v[1-4]", supported):
+        raise SystemExit("Invalid CPU level")
+    if tier == "v1":
+        shutil.copy2(probe, output / f"cyberhand-cpu-{platform}{extension}")
 
-        # Running the extracted file also catches a lost Unix executable bit
-        # or a missing runtime dependency on the build platform.
-        extracted = Path(temp) / "extracted"
-        shutil.unpack_archive(archive, extracted)
-        cli = extracted / name / binary
+    # Check the installed name used by the command and its aliases. The
+    # release URL carries the version and the filename identifies the CPU.
+    for program in ("cyberhand", "cyberhand-harness"):
+        binary = source / (program + extension)
         # Loader warnings can accompany a successful exit and pollute every
         # invocation. Surface them alongside the version in a failed check.
-        version = check_cli(cli)
-        if version != f"cyberhand {tag.removeprefix('v')}":
-            raise SystemExit(f"Unexpected binary version for {tag}: {version}")
-        print(archive)
+        if tier <= supported:
+            version = check_executable(binary)
+            if version != f"{program} {tag.removeprefix('v')}":
+                raise SystemExit(f"Unexpected binary version for {tag}: {version}")
+        else:
+            print(f"Static checks only for {tier} on {supported} runner:", check_imports(binary))
+        asset = output / f"{program}-{platform}{suffix}{extension}"
+        shutil.copy2(binary, asset)
+        print(asset)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--check-cli":
-        check_cli(Path(sys.argv[2]))
+        check_executable(Path(sys.argv[2]))
     elif sys.argv[1] == "--check-jpeg":
         check_jpeg(Path(sys.argv[2]))
     else:
-        package(sys.argv[1])
+        package(sys.argv[1], *map(Path, sys.argv[2:]))

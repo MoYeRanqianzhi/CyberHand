@@ -1,22 +1,51 @@
 [workspace]
-members = ["crates/agent-core", "crates/computer-use", "crates/config", "crates/harness", "crates/model-api"]
+members = ["crates/agent-core", "crates/bundle", "crates/computer-use", "crates/config", "crates/harness", "crates/model-api"]
 default-members = [".", "crates/agent-core", "crates/computer-use", "crates/config", "crates/model-api"]
 resolver = "3"
 
+# One tag covers the three installers and four libraries. Exact requirements
+# keep the combined installer and both programs on the same prerelease.
+[workspace.package]
+version = "0.1.0-alpha.1"
+repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+
+[workspace.dependencies]
+cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0-alpha.1" }
+cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0-alpha.1" }
+cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0-alpha.1" }
+cyberhand-config = { path = "crates/config", version = "=0.1.0-alpha.1" }
+cyberhand-harness = { path = "crates/harness", version = "=0.1.0-alpha.1" }
+cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0-alpha.1" }
+
 [package]
-name = "cyberhand"
-version = "0.1.0"
+name = "cyberhand-cli"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
-repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+repository.workspace = true
 license = "MIT"
+# The two usage guides are compiled into the programs. Keep maintainer
+# notes, local configuration and other agent data out of registry archives.
+include = [
+    "/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt",
+    "/.agents/skills/cyberhand-cli/", "/.agents/skills/cyberhand-harness/",
+]
+
+# Keep the program name and the Rust import path independent of the
+# package name. The short command is an alias of this single executable.
+[lib]
+name = "cyberhand"
+
+[[bin]]
+name = "cyberhand"
+path = "src/bin/cyberhand.rs"
 
 [dependencies]
-cyberhand-agent-core = { path = "crates/agent-core", version = "0.1.0" }
-cyberhand-computer-use = { path = "crates/computer-use", version = "0.1.0" }
-cyberhand-config = { path = "crates/config", version = "0.1.0" }
-cyberhand-model-api = { path = "crates/model-api", version = "0.1.0" }
+cyberhand-agent-core.workspace = true
+cyberhand-computer-use.workspace = true
+cyberhand-config.workspace = true
+cyberhand-model-api.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"

@@ -1,0 +1,19 @@
+{
+  "name": "cyberhand-cli",
+  "description": "CyberHand native CLI for Windows and Linux X11",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MoYeRanqianzhi/CyberHand.git"
+  },
+  "os": ["linux", "win32"],
+  "cpu": ["x64"],
+  "bin": {
+    "cyberhand": "bin/cyberhand.cmd",
+    "ch": "bin/cyberhand.cmd"
+  },
+  "files": ["bin", "install.cjs", "native-notices.txt", "skills"],
+  "scripts": {
+    "preinstall": "node install.cjs"
+  }
+}

@@ -840,7 +840,28 @@ dependencies = [
 
 [[package]]
 name = "cyberhand"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cyberhand-cli",
+ "cyberhand-harness",
+]
+
+[[package]]
+name = "cyberhand-agent-core"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "cyberhand-config",
+ "cyberhand-model-api",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cyberhand-cli"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -869,21 +890,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cyberhand-agent-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cyberhand-config",
- "cyberhand-model-api",
- "futures-util",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "cyberhand-computer-use"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -910,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-config"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -922,12 +930,13 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-harness"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "clap",
  "cosmic-text",
- "cyberhand",
+ "cyberhand-cli",
  "cyberhand-computer-use",
  "cyberhand-config",
  "dbus",
@@ -961,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-model-api"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

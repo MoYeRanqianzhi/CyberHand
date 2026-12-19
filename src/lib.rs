@@ -2,5 +2,9 @@
 pub use cyberhand_config as config;
 pub use cyberhand_model_api as model_api;
 pub mod agent;
+mod aliases;
+mod cli;
 pub mod exec;
+pub mod install;
+pub use cli::run_cli;
 pub use cyberhand_computer_use::{desktop, operator, session};

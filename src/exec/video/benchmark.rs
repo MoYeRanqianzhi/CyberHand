@@ -50,7 +50,7 @@ fn report(label: &str, mut samples: Vec<Duration>) {
 
 #[cfg(not(debug_assertions))]
 #[test]
-#[ignore = "run with cargo test --release -p cyberhand --lib video::benchmark -- --ignored --nocapture"]
+#[ignore = "run with cargo test --release -p cyberhand-cli --lib video::benchmark -- --ignored --nocapture"]
 fn bgra_to_i420() {
     for (w, h, content) in [
         (1920usize, 1080usize, "mixed"),
