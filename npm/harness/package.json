@@ -14,6 +14,6 @@
   },
   "files": ["bin", "install.cjs", "native-notices.txt", "skills"],
   "scripts": {
-    "postinstall": "node install.cjs"
+    "preinstall": "node install.cjs"
   }
 }

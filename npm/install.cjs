@@ -1,23 +1,79 @@
-// npm generates Windows command shims or extensionless Linux links to the
-// same bin paths. Put the native ELF at that target on Linux, so neither
-// an interpreter nor a download is needed when starting the program.
+// npm filters optional dependencies by platform, not by instruction set.
+// Probe once during preinstall, before npm creates its shims. The installed
+// commands never load Node.js, inspect the registry or run the detector.
+const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
+const { name, version, bin, optionalDependencies, cyberhandSha256 } = require('./package.json')
 
-if (process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime) {
+const linux = process.platform === 'linux'
+if (linux && !process.report.getReport().header.glibcVersionRuntime) {
   throw new Error('The CyberHand Linux binaries require glibc')
 }
+const target = process.platform + '-' + process.arch + (linux ? '-gnu' : '')
+const probe = 'cyberhand-cpu-' + target
+if (optionalDependencies[probe] !== version) throw new Error('Unsupported CyberHand target: ' + target)
 
-const { name, bin } = require('./package.json')
+function matches(file, pkg) {
+  // Pin bytes independently of registry metadata, including when a project
+  // has hoisted a detector that would otherwise resolve to another version.
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false
+  // npm can install both components concurrently. Hash fixed-size blocks
+  // instead of allocating another copy of each executable in memory.
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(128 * 1024)
+  const fd = fs.openSync(file, 'r')
+  try {
+    for (;;) {
+      const size = fs.readSync(fd, buffer)
+      if (size === 0) return hash.digest('hex') === cyberhandSha256[pkg]
+      hash.update(buffer.subarray(0, size))
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+let manifest
+try {
+  manifest = require.resolve(probe + '/package.json')
+} catch (cause) {
+  throw new Error(`Missing ${probe}@${version}. Reinstall with --include=optional.`, { cause })
+}
+const dependency = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+const detector = path.join(path.dirname(manifest), 'bin', linux ? 'cyberhand-cpu' : 'cyberhand-cpu.exe')
+if (dependency.name !== probe || dependency.version !== version || !matches(detector, probe)) {
+  throw new Error(`Expected the verified ${probe}@${version} CPU detector`)
+}
+const tier = execFileSync(detector, { encoding: 'utf8' }).trim()
+if (!/^v[1-4]$/.test(tier)) throw new Error('Invalid CyberHand CPU level')
+const native = name + '-' + target + (tier === 'v1' ? '' : '-' + tier)
 const program = name === 'cyberhand-cli' ? 'cyberhand' : 'cyberhand-harness'
-const binary = path.join(__dirname, 'bin', program)
-const linux = binary + '.linux'
-// Keep exactly one executable per package. npm rebuild may run this
-// hook again after the other platform's files have already gone.
-if (process.platform === 'win32') {
-  fs.rmSync(linux, { force: true })
-} else if (fs.existsSync(linux)) {
-  fs.chmodSync(linux, 0o755)
-  fs.renameSync(linux, path.join(__dirname, bin[program]))
-  if (program === 'cyberhand-harness') fs.rmSync(binary + '.exe')
+const file = program + (linux ? '' : '.exe')
+const installed = path.join(__dirname, linux ? bin[program] : 'bin/' + file)
+
+// Rebuilds can reuse the selected binary offline. For a new install, let
+// npm handle its registry settings, cache and tar extraction. Disable all
+// nested scripts and shims and retain only the verified executable.
+if (!matches(installed, native)) {
+  const stage = fs.mkdtempSync(path.join(__dirname, '.native-'))
+  try {
+    fs.writeFileSync(path.join(stage, 'package.json'), '{"private":true}')
+    // The global --allow-scripts option is invalid for a project install.
+    // The temporary project is stricter and runs no package scripts at all.
+    const env = { ...process.env }
+    delete env.npm_config_allow_scripts
+    execFileSync(process.execPath, [
+      process.env.npm_execpath, 'install', '--no-global', '--prefix', stage, '--ignore-scripts',
+      '--no-save', '--no-package-lock', '--no-bin-links', '--no-audit', '--no-fund',
+      native + '@' + version,
+    ], { cwd: stage, env, stdio: 'inherit' })
+    const binary = path.join(stage, 'node_modules', native, 'bin', file)
+    if (!matches(binary, native)) throw new Error(`SHA256 mismatch for ${native}@${version}`)
+    if (linux) fs.chmodSync(binary, 0o755)
+    fs.renameSync(binary, installed)
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true })
+  }
 }

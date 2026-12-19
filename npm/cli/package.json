@@ -9,11 +9,11 @@
   "os": ["linux", "win32"],
   "cpu": ["x64"],
   "bin": {
-    "cyberhand": "bin/cyberhand.exe",
-    "ch": "bin/cyberhand.exe"
+    "cyberhand": "bin/cyberhand.cmd",
+    "ch": "bin/cyberhand.cmd"
   },
   "files": ["bin", "install.cjs", "native-notices.txt", "skills"],
   "scripts": {
-    "postinstall": "node install.cjs"
+    "preinstall": "node install.cjs"
   }
 }
