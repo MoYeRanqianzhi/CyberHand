@@ -4,6 +4,11 @@
 //! stay the same as in a single pass, including the bottom partial row.
 use crate::desktop::{JpegEncoder, Point, bgra};
 use anyhow::{Context, Result, ensure};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
+    _mm256_set1_epi32,
+};
 use std::{borrow::Cow, ops::Range, thread};
 
 const MCU: usize = 16;
@@ -39,30 +44,17 @@ fn equal_avx2(a: &[u8], b: &[u8]) -> bool {
     let (left, tail) = a.as_chunks::<128>();
     let (right, end) = b.as_chunks::<128>();
     for (x, y) in left.iter().zip(right) {
-        let mask: i32;
-        // SAFETY: Each operand spans a full 128-byte block.
-        // Unaligned loads also handle overlapping rows. Reuse
-        // the four volatile registers for the equality masks.
-        unsafe {
-            std::arch::asm!(
-                "vmovdqu ymm0, [{x}]",
-                "vmovdqu ymm1, [{x} + 32]",
-                "vmovdqu ymm2, [{x} + 64]",
-                "vmovdqu ymm3, [{x} + 96]",
-                "vpcmpeqd ymm0, ymm0, [{y}]",
-                "vpcmpeqd ymm1, ymm1, [{y} + 32]",
-                "vpcmpeqd ymm2, ymm2, [{y} + 64]",
-                "vpcmpeqd ymm3, ymm3, [{y} + 96]",
-                "vpand ymm0, ymm0, ymm1",
-                "vpand ymm2, ymm2, ymm3",
-                "vpand ymm0, ymm0, ymm2",
-                "vpmovmskb {mask:e}, ymm0",
-                x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
-                mask = lateout(reg) mask,
-                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                options(pure, readonly, nostack, preserves_flags),
-            );
-        }
+        // SAFETY: Both 128-byte arrays contain each 32-byte load, even
+        // at offset 96. Unaligned loads accept any row or column start.
+        let compare = |offset| unsafe {
+            _mm256_cmpeq_epi32(
+                _mm256_loadu_si256(x.as_ptr().add(offset).cast()),
+                _mm256_loadu_si256(y.as_ptr().add(offset).cast()),
+            )
+        };
+        let low = _mm256_and_si256(compare(0), compare(32));
+        let high = _mm256_and_si256(compare(64), compare(96));
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(low, high));
         if mask != -1 {
             return false;
         }
@@ -93,30 +85,18 @@ fn solid(color: &[u8; 4], pixels: &[u8]) -> bool {
     if pixels.last_chunk() != Some(color) {
         return false;
     }
-    let splat = std::arch::x86_64::_mm256_set1_epi32(i32::from_le_bytes(*color));
+    let splat = _mm256_set1_epi32(i32::from_le_bytes(*color));
     let (blocks, tail) = pixels.as_chunks::<128>();
     for block in blocks {
-        let mask: i32;
         // SAFETY: Each unaligned load stays inside this 128-byte block.
         // Each equal pixel produces 32 set bits. AND combines the four
         // comparisons without allowing differences in any lane to cancel.
-        unsafe {
-            std::arch::asm!(
-                "vpcmpeqd ymm0, {color}, [{p}]",
-                "vpcmpeqd ymm1, {color}, [{p} + 32]",
-                "vpcmpeqd ymm2, {color}, [{p} + 64]",
-                "vpcmpeqd ymm3, {color}, [{p} + 96]",
-                "vpand ymm0, ymm0, ymm1",
-                "vpand ymm2, ymm2, ymm3",
-                "vpand ymm0, ymm0, ymm2",
-                "vpmovmskb {mask:e}, ymm0",
-                color = in(ymm_reg) splat,
-                p = in(reg) block.as_ptr(),
-                mask = lateout(reg) mask,
-                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
-                options(pure, readonly, nostack, preserves_flags),
-            );
-        }
+        let compare = |offset| unsafe {
+            _mm256_cmpeq_epi32(splat, _mm256_loadu_si256(block.as_ptr().add(offset).cast()))
+        };
+        let low = _mm256_and_si256(compare(0), compare(32));
+        let high = _mm256_and_si256(compare(64), compare(96));
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(low, high));
         if mask != -1 {
             return false;
         }
