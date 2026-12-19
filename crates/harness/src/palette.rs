@@ -22,10 +22,17 @@ const VISIBLE: usize = 11;
 const BODY: f32 = VISIBLE as f32 * ROW;
 pub const MAX_HEIGHT: f32 = TOP + BODY + 14.;
 
-// A wheel detent has no intermediate samples. Interpolate its travel in
-// wall time, but let high-resolution pixel gestures follow the OS directly.
-// Only an unfinished wheel motion has a deadline in the event loop.
+// Arrow keys move the selection and reveal it. A wheel moves the list
+// under the pointer. Keep that distinction until the last animated frame
+// so a stationary mouse cannot replace a keyboard choice during travel.
+#[derive(Clone, Copy, PartialEq)]
+enum Travel {
+    Keyboard,
+    Pointer,
+}
+
 struct Motion {
+    travel: Travel,
     from: f32,
     to: f32,
     start: Instant,
@@ -232,7 +239,6 @@ impl Panel {
     pub fn step(&mut self, down: bool) {
         let n = self.rows.len();
         if n != 0 {
-            self.motion = None;
             self.grab = None;
             self.pressed = None;
             let index = if down {
@@ -240,11 +246,18 @@ impl Panel {
             } else {
                 (self.selected + n - 1) % n
             };
-            // Reveal only the missing part of the next row. A stationary
-            // pointer must not steal the keyboard selection as rows move.
+            // Commit the choice immediately, even if Enter or another
+            // arrow arrives before the next frame. Wrapping from one end
+            // to the other must not animate through the whole catalog.
             let top = index as f32 * ROW;
-            self.offset = self.offset.clamp(top + ROW - BODY, top);
-            self.retarget();
+            let to = self.offset.clamp(top + ROW - BODY, top);
+            if index.abs_diff(self.selected) > 1 {
+                self.motion = None;
+                self.offset = to;
+                self.retarget();
+            } else {
+                self.glide(to, Travel::Keyboard, Instant::now());
+            }
             self.select(index, true);
         }
     }
@@ -296,6 +309,13 @@ impl Panel {
             && let Some(i) = self.pointed
             && self.selected != i
         {
+            if self
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.travel == Travel::Keyboard)
+            {
+                self.motion = None;
+            }
             self.select(i, false);
         }
     }
@@ -306,7 +326,7 @@ impl Panel {
         }
     }
 
-    fn scroll(&mut self, offset: f32) {
+    fn scroll(&mut self, offset: f32, travel: Travel) {
         let offset = offset.clamp(0., self.limit());
         if offset == self.offset {
             return;
@@ -314,6 +334,9 @@ impl Panel {
         self.offset = offset;
         self.pressed = None;
         self.retarget();
+        if travel == Travel::Keyboard {
+            return;
+        }
         // Wheel input never authorizes a partial slash command. When the
         // pointer is over the gutter, keep keyboard focus in the viewport.
         let first = (offset / ROW).ceil() as usize;
@@ -322,6 +345,16 @@ impl Panel {
             .pointed
             .unwrap_or_else(|| self.selected.clamp(first, last));
         self.navigated = false;
+    }
+
+    fn glide(&mut self, to: f32, travel: Travel, now: Instant) {
+        self.motion = (to != self.offset).then_some(Motion {
+            travel,
+            from: self.offset,
+            to,
+            start: now,
+            next: now,
+        });
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta, scale: f32, now: Instant) {
@@ -336,19 +369,15 @@ impl Panel {
                 let base = self
                     .motion
                     .as_ref()
-                    .filter(|m| (m.to - self.offset) * dy < 0.)
+                    .filter(|m| m.travel == Travel::Pointer && (m.to - self.offset) * dy < 0.)
                     .map_or(self.offset, |m| m.to);
                 let to = (base - dy * ROW).clamp(0., self.limit());
-                self.motion = (to != self.offset).then_some(Motion {
-                    from: self.offset,
-                    to,
-                    start: now,
-                    next: now,
-                });
+                self.glide(to, Travel::Pointer, now);
             }
             MouseScrollDelta::PixelDelta(p) if p.y != 0. => {
+                // High-resolution gestures already carry intermediate samples.
                 self.motion = None;
-                self.scroll(self.offset - p.y as f32 / scale);
+                self.scroll(self.offset - p.y as f32 / scale, Travel::Pointer);
                 if let Some(p) = &self.popup {
                     p.window.request_redraw();
                 }
@@ -360,7 +389,12 @@ impl Panel {
 
     fn advance(&mut self, now: Instant) {
         let Some(m) = &mut self.motion else { return };
-        let t = now.duration_since(m.start).as_secs_f32() / 0.135;
+        let travel = m.travel;
+        let seconds = match travel {
+            Travel::Keyboard => 0.095,
+            Travel::Pointer => 0.135,
+        };
+        let t = now.duration_since(m.start).as_secs_f32() / seconds;
         let offset = if t >= 1. {
             let to = m.to;
             self.motion = None;
@@ -369,7 +403,7 @@ impl Panel {
             m.next = now + Duration::from_millis(8);
             m.to + (m.from - m.to) * (1. - t).powi(3)
         };
-        self.scroll(offset);
+        self.scroll(offset, travel);
     }
 
     pub fn tick(&self, now: Instant) -> Option<Instant> {
@@ -384,7 +418,10 @@ impl Panel {
 
     fn drag(&mut self, y: f32, grab: f32) {
         let half = self.thumb()[1];
-        self.scroll((y - TOP - half - grab) * self.limit() / (BODY - 2. * half));
+        self.scroll(
+            (y - TOP - half - grab) * self.limit() / (BODY - 2. * half),
+            Travel::Pointer,
+        );
         if let Some(p) = &self.popup {
             p.window.request_redraw();
         }
@@ -510,7 +547,10 @@ impl Panel {
         if self.rows.is_empty() {
             return 0.;
         }
-        -(TOP + (self.selected as f32 + 0.5) * ROW - self.offset)
+        // Rapid upward repeats can put the target above the viewport.
+        // Keep the center outside the clip until it enters. Positive
+        // coordinates would switch the shared shader to image preview.
+        -(TOP + (self.selected as f32 + 0.5) * ROW - self.offset).max(TOP - ROW * 0.5)
     }
 
     fn raster(&self, line: &mut Line, scale: f32, width: f32) -> Ink {
@@ -726,20 +766,84 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_crosses_the_view_edge_one_row_at_a_time() {
-        let mut p = long_picker();
+    fn slash_suggestions_slide_one_row_and_keep_the_keyboard_choice() {
+        let mut c = Controls::default();
+        c.available = true;
+        let mut p = Panel::query(&c, Task::Idle, "");
+        let mut line = Line::new(600, 1.);
+        p.contents(&mut line, 1., 400.);
+        let at = [80, (TOP + ROW * 2.5) as i32];
+        p.last_pointer = Some(at);
+        p.point(at, 1.);
         for _ in 1..VISIBLE {
             p.step(true);
         }
         assert_eq!(p.offset, 0.);
+        assert!(p.motion.is_none());
         p.step(true);
-        assert_eq!((p.selected, p.offset), (VISIBLE, ROW));
+        let start = p.motion.as_ref().unwrap().start;
+        let next = p.rows[VISIBLE].command.clone();
+        assert_eq!(p.accept(), next);
+        p.advance(start + Duration::from_millis(30));
+        assert!(p.offset > 0. && p.offset < ROW);
+        p.point(at, 1.);
+        assert_eq!(p.accept(), next);
+        p.advance(start + Duration::from_millis(160));
+        assert_eq!(p.offset, ROW);
+        assert_eq!(p.pointed, Some(3));
+        assert_eq!(p.accept(), next);
         p.step(false);
         assert_eq!(p.offset, ROW);
+        assert!(p.motion.is_none());
+        // A click without a preceding motion still targets the visible row.
+        assert!(!p.click(true, 1.));
+        assert!(p.click(false, 1.));
+        assert_eq!(p.accept(), p.rows[3].command);
+    }
+
+    #[test]
+    fn key_repeats_override_wheel_motion_and_wrap_without_sweeping_the_catalog() {
+        let mut p = long_picker();
+        p.step(false);
+        assert_eq!(p.offset, p.limit());
+        assert!(p.motion.is_none());
+        p.step(true);
+        assert_eq!(p.offset, 0.);
+        assert!(p.motion.is_none());
+        for _ in 1..VISIBLE {
+            p.step(true);
+        }
         p.wheel(MouseScrollDelta::LineDelta(0., -2.), 1., Instant::now());
         p.step(true);
-        assert!(p.motion.is_none());
         assert_eq!(p.accept(), Some(Command::Model(VISIBLE.to_string())));
+        p.step(true);
+        p.step(true);
+        let m = p.motion.as_ref().unwrap();
+        assert_eq!(m.to, 3. * ROW);
+        p.advance(m.start + Duration::from_millis(160));
+        assert_eq!(p.offset, 3. * ROW);
+        assert_eq!(p.accept(), Some(Command::Model((VISIBLE + 2).to_string())));
+    }
+
+    #[test]
+    fn moving_the_pointer_takes_over_an_upward_keyboard_glide() {
+        let mut p = long_picker();
+        p.step(false);
+        for _ in 0..VISIBLE + 2 {
+            p.step(false);
+        }
+        // The selection can precede even the title until the next draw.
+        // Keep the command highlight outside the list's clipping edge.
+        assert!(p.highlight() < 0. && -p.highlight() < TOP);
+        let start = p.motion.as_ref().unwrap().start;
+        p.advance(start + Duration::from_millis(20));
+        let at = [80, (TOP + 2.5 * ROW) as i32];
+        let item = p.hit(at, 1.).unwrap();
+        p.point(at, 1.);
+        assert!(p.motion.is_none());
+        p.advance(start + Duration::from_millis(160));
+        assert_eq!(p.selected, item);
+        assert_eq!(p.hit(at, 1.), Some(item));
     }
 
     #[test]

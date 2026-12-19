@@ -731,6 +731,12 @@ impl Preview {
                 }
                 self.update();
             }
+            // The editor owns keyboard focus even with a picker above it.
+            // Accept wheel gestures from either window, including systems
+            // that route them to the focused window instead of the popup.
+            event @ WindowEvent::MouseWheel { .. } if self.panel.active() => {
+                self.panel.pointer(event, self.frame.scale);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = [position.x as f32, position.y as f32];
                 self.pointing = true;
@@ -1741,7 +1747,7 @@ impl ApplicationHandler<Event> for App {
             self.check(events, result);
         }
         let now = Instant::now();
-        // The tray can scroll with the editor hidden. Once a wheel motion
+        // The tray can scroll with the editor hidden. Once scrolling
         // settles neither popup needs a timer or a background redraw.
         let next = [
             self.delivery.as_mut().and_then(|window| window.tick(now)),

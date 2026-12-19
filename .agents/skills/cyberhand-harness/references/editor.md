@@ -1,6 +1,6 @@
 # Editor and slash commands
 
-Type `/` in an empty editor. Click a command or use arrows, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text. All tray actions are available here.
+Type `/` in an empty editor. Scroll over the editor or list, drag the scrollbar, or move one row at a time with the arrow keys. Click a command or use Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text. All tray actions are available here.
 
 | Command | Action |
 | --- | --- |
