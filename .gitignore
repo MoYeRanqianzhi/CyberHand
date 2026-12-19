@@ -5,5 +5,6 @@
 /.cache/
 /.venv/
 /release/*-4K.mp4
+/release/CyberHand-BGM.wav
 /release/first-cut/
 __pycache__/
