@@ -137,17 +137,17 @@ mod tests {
         let harness = root.join("cyberhand-harness");
         assert_eq!(
             install_skills(&root, Component::Harness)?,
-            [harness.clone()]
+            std::slice::from_ref(&harness)
         );
         assert!(!cli.exists());
         assert!(harness.join("references/voice.md").is_file());
-        assert_eq!(install_skills(&root, Component::Cli)?, [cli.clone()]);
-        assert!(cli.join("references/desktop.md").is_file());
         assert_eq!(
-            install_skills(&root, Component::Both)?,
-            [cli.clone(), harness]
+            install_skills(&root, Component::Cli)?,
+            std::slice::from_ref(&cli)
         );
+        assert!(cli.join("references/desktop.md").is_file());
         let guide = cli.join("SKILL.md");
+        assert_eq!(install_skills(&root, Component::Both)?, [cli, harness]);
         fs::write(&guide, "local edits")?;
         assert!(install_skills(&root, Component::Cli).is_err());
         assert_eq!(fs::read_to_string(guide)?, "local edits");

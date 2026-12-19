@@ -72,7 +72,7 @@ jobs:
           # a minimal image. The pointer alone has no label to sample.
           font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
           check_font() {
-            find -L "$font" -type f -user root ! -perm /022 -readable -size +0c -print | grep -q .
+            [[ -n "$(find -L "$font" -type f -user root ! -perm /022 -readable -size +0c -print)" ]]
           }
           if ! check_font; then
             sudo apt-get install -y --no-install-recommends --reinstall fonts-dejavu-core

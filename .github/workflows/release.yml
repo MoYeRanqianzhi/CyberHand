@@ -38,7 +38,7 @@ jobs:
           ' <<< "$metadata"
           tag="v$version"
           number='(0|[1-9][0-9]*)'
-          pattern="^v$number[.]$number[.]$number(-(alpha|beta|rc)[.]$number)?$"
+          pattern="^v${number}[.]${number}[.]${number}(-(alpha|beta|rc)[.]${number})?$"
           if [[ ! "$tag" =~ $pattern ]]; then
             echo "::error::Unsupported CyberHand release version"
             exit 1
@@ -183,7 +183,7 @@ jobs:
           for file in cyberhand-{cli,harness}-"${TAG#v}".tgz; do
             npm publish "./$file" --access public --tag "$NPM_TAG" --ignore-scripts --dry-run
           done
-          sha512sum *.tgz > npm.sha512
+          sha512sum -- *.tgz > npm.sha512
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
