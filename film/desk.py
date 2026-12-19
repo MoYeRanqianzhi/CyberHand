@@ -180,19 +180,14 @@ class Deck:
             for a in [-1, 0, 1]:
                 self.circle(x + 5 * a * k, y, 1.32 * k, c)
 
-    def waveform(self, x, y, w, h, color, seed=1, source=None):
+    def waveform(self, x, y, w, h, color, track):
         # A symmetric thumbnail is drawn from peaks of the corresponding
         # track. Percussion and air have distinct silhouettes in the bin.
         n = round(w * 1.03)
-        rng = np.random.default_rng(seed)
-        u = np.linspace(0.0, 1.0, n)
-        if source is not None:
-            buf = source[: len(source) // n * n].reshape(n, -1)
-            level = np.max(abs(buf), axis=1)
-            level = (level / max(1.0e-7, level.max())) ** 0.73
-        else:
-            level = 0.25 + 0.12 * np.cos(u * 33 + seed) + 0.54 * np.exp(-((u * (9 + seed)) % 1.0) * 3.7)
-            level *= 0.31 + 0.78 * rng.random(n)
+        source = self.audio_data[track]
+        buf = source[: len(source) // n * n].reshape(n, -1)
+        level = np.max(abs(buf), axis=1)
+        level = (level / max(1.0e-7, level.max())) ** 0.73
         for j, r in enumerate(level):
             a = max(0.37, h * 0.47 * r)
             self.line([(x + j * w / n, y - a), (x + j * w / n, y + a)], color, 0.72)
@@ -216,7 +211,7 @@ class Deck:
         self.rect(x, y, w, h, color, 4)
         self.glyph("note", x + 12, y + 10, "d9fcff", 0.7)
         self.text(x + 23, y + 9, title, 12.2, "daeff2", weight=525)
-        self.waveform(x + 3, y + h * 0.65, w - 6, h * 0.63, wave, track, self.audio_data.get(track))
+        self.waveform(x + 3, y + h * 0.65, w - 6, h * 0.63, wave, track)
 
     def top(self):
         self.rect(0, 0, 1920, 48, "151a21")
@@ -268,7 +263,7 @@ class Deck:
             (912, "青绿", "00:03:36"),
             (1078, "朱日", "00:02:24"),
             (1487, "一叶红帆", "00:05:36"),
-            (2244, "汇编", "00:04:48"),
+            (2244, "汇编", "00:06:00"),
             (3158, "江上", "00:08:48"),
             (3467, "落版", "00:04:48"),
         ]
@@ -280,14 +275,14 @@ class Deck:
             self.text(x + 1, y + 84, title, 13.15, TEXT)
             self.circle(x + 125, y + 85, 2.5, ["669aff", MINT, "d8acfa"][j % 3])
         self.line([(17, 449), (445, 449)], EDGE, 1)
-        for i, name in enumerate(["山河 · 原声", "唤醒 · 人声", "纸上行舟"]):
+        for i, name in enumerate(["山河 · 原声", "流光 · 琴键", "纸上行舟"]):
             y = 479 + i * 56
             c = [MINT, "98bcff", "eac180"][i]
             self.rect(15, y - 23, 431, 46, "222a35", 5)
             self.glyph("note", 37, y, c)
             self.text(58, y - 9, name, 13.8, IVORY, weight=530)
-            self.code(58, y + 10, ["48 kHz   01:00", "24 kHz   00:13", "48 kHz   00:09"][i], 12.35, DIM)
-            self.waveform(180, y, 226, 33, c, i + 1, self.audio_data.get(i + 1))
+            self.code(58, y + 10, ["48 kHz   01:00", "48 kHz   00:10", "48 kHz   00:09"][i], 12.35, DIM)
+            self.waveform(180, y, 226, 33, c, i + 1)
             self.text(427, y - 1, "+", 19, IVORY, "mm")
 
     def monitor(self):
@@ -423,7 +418,8 @@ class Deck:
             (310, 85, "一声唤醒"),
             (459, 66, "自动提交"),
             (569, 105, "一笔一画"),
-            (1221, 174, "手写汇编"),
+            (1158, 64, "手写汇编"),
+            (1226, 109, "只为追求极致性能"),
             (1721, 105, "CyberHand"),
         ]:
             self.rect(x, 732, w, 26, "594277", 4)
@@ -433,7 +429,7 @@ class Deck:
             (161, 131, "流光", 0, 2),
             (531, 321, "一笔一画", 2, 5),
             (855, 299, "同屏协作", 3, 5),
-            (1157, 300, "逐帧对照", 4, 5),
+            (1157, 300, "极致性能", 4, 5),
         ]:
             self.clip(x, 823, w, 73, "29548a" if i != 3 else "315697", title, i, count)
         for x, w, title in [(294, 236, "一声唤醒"), (1461, 243, "江上"), (1708, 131, "落版")]:
@@ -441,18 +437,18 @@ class Deck:
         self.rect(162, 766, 245, 51, "3d4576", 4)
         self.text(173, 776, "高光   ·   柔光", 12.4, "dcd9ff")
         self.strip(164, 787, 241, 28, 0, 5)
-        self.audio(246, 902, 293, 38, "唤醒 · 人声", 2, "133f50", "74d3f1")
+        self.audio(246, 902, 293, 38, "流光 · 琴键", 2, "133f50", "74d3f1")
         self.audio(1184, 902, 274, 38, "金石 · 力度", 4, "133f50", "74d3f1")
         self.audio(1462, 902, 369, 38, "江面 · 风声", 5, "133f50", "74d3f1")
         self.audio(1430, 944, 405, 50, "山河 · 尾声", 6)
-        self.audio(274, 1006, 114, 45, "轻触", 5, "42385f", "b19ee1")
-        self.audio(542, 1006, 319, 45, "画笔 · 墨迹", 3, "42385f", "b19ee1")
+        self.audio(274, 1006, 114, 45, "轻触", 10, "42385f", "b19ee1")
+        self.audio(542, 1006, 319, 45, "画笔 · 墨迹", 11, "42385f", "b19ee1")
         self.audio(1438, 1006, 236, 45, "水纹", 7, "42385f", "b19ee1")
         self.audio(1692, 1006, 131, 45, "落款", 9, "42385f", "b19ee1")
 
     def shelves(self):
         self.clip(8, 8, 235, 73, "2d659e", "一声唤醒", 1, 4)
-        self.audio(8, 96, 994, 50, "山河 · 原声", 1)
+        self.audio(8, 96, 994, 50, "山河 · 原声", 12)
         self.clip(8, 160, 243, 73, "26698a", "江上", 5, 4)
         self.rect(8, 248, 238, 27, "695190", 3)
         self.text(17, 261, "T    十个光标，同屏协作", 12.5, "fff2ff", weight=565)
@@ -481,21 +477,21 @@ def atlas():
 
 
 def build(recursive):
+    # Source clips keep the full waveform. A trimmed item shows only
+    # the span on its lane, including the exact gap before the die.
     data = {}
-    for k, file in [
-        (2, ROOT / "assets" / "dialogue.wav"),
-        (1, ROOT / ".cache" / "music.wav"),
-        (3, ROOT / ".cache" / "foley.wav"),
+    for stem, clips in [
+        ("music", [(1, 0, 60), (6, 45.4, 60), (8, 35.6, 45.4), (12, 0, 35.6)]),
+        ("keys", [(2, 3.1, 13.2)]),
+        ("foley", [
+            (3, 28.4, 38.2), (4, 36.6, 46.4), (5, 46.4, 59.6),
+            (7, 45.6, 54.0), (9, 54.7, 59.4), (10, 4.1, 8.2), (11, 13.6, 25.0),
+        ]),
     ]:
-        if file.exists():
-            rate, samples = wavfile.read(file)
-            if samples.ndim == 2:
-                samples = samples.mean(axis=1)
-            if k == 2:
-                samples = samples[round(3.1 * rate) :]
-            if k == 3:
-                samples = samples[round(25.8 * rate) : round(35.6 * rate)]
-            data[k] = samples.astype(float)
+        rate, samples = wavfile.read(ROOT / ".cache" / f"{stem}.wav")
+        mono = samples.mean(axis=1)
+        for track, start, end in clips:
+            data[track] = mono[round(start * rate) : round(end * rate)]
     desk = Deck(1920, 1080)
     desk.recursive = recursive
     desk.audio_data = data

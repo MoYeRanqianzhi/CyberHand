@@ -287,7 +287,7 @@ def crew(t):
         x = (playhead(t), 712.0)
     row.append(hand(5, x, pulls + [(32.05, 32.14)]))
 
-    # 沙洲 adjusts the dialogue gain and checks the recording envelope.
+    # 沙洲 adjusts the piano gain and checks the waveform envelope.
     x = path(
         t,
         (25.3, 758, 997),
