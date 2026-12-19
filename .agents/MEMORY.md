@@ -5,3 +5,4 @@
 - [JPEG compiler selection](memory/jpeg-compiler.md) -- Clang had the lowest mixed-frame median on both tested targets. Check CMake's actual compiler before comparing builds.
 - [Cargo in nested worktrees](memory/cargo-worktrees.md) -- Compare the resolved release flags before attributing a rebuild or link difference to a code change.
 - [Pre-release formats](memory/pre-release-formats.md) -- Earlier development builds do not require compatibility readers before the first release.
+- [宣传片分支](memory/promo-video.md) -- 宣传片工程、成片与效果记忆在独立历史的 `promo-video` 分支。
