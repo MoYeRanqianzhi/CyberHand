@@ -187,6 +187,24 @@ impl Controls {
         if self.chinese { zh } else { en }
     }
 
+    // The first visible editor can be opened long after a background
+    // launch. Describe only registered shortcuts and never select a model
+    // or inspect credentials just to display the getting-started hint.
+    pub fn welcome(&self) -> String {
+        let start = self.tr(
+            "选模型 /model    指令 /help",
+            "/model  Choose model    /help  Commands",
+        );
+        let Some(wake) = &self.app.wake else {
+            return start.into();
+        };
+        let keys = wake.label();
+        if keys.len() > 15 {
+            return format!("{start}    /settings");
+        }
+        format!("{start}    {keys} {}", self.tr("唤出", "to wake"))
+    }
+
     // Resolve everything before committing a reload. An invalid edit on
     // disk must not partially replace a valid model/effort pair in memory.
     pub fn reload(&mut self, bind: impl FnMut(&[Chord]) -> Result<()>) -> Result<()> {
@@ -552,6 +570,19 @@ pub fn clean(value: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn startup_hint_uses_the_active_gesture_without_a_default_model() {
+        let mut c = Controls::default();
+        let hint = c.welcome();
+        assert!(hint.contains("/model") && hint.contains("/help") && hint.contains("Alt+X"));
+        c.chinese = true;
+        c.app.wake = Some(serde_json::from_str(r#"{"keys":["f9","f9"]}"#).unwrap());
+        assert!(c.welcome().contains("F9  →  F9 唤出"));
+        c.app.wake = None;
+        assert!(!c.welcome().contains("唤出"));
+        assert!(c.selected.is_empty());
+    }
 
     #[test]
     fn busy_shortcut_retains_previous_registration_and_invalid_edits_do_not_register() -> Result<()>

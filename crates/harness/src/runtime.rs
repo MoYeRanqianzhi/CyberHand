@@ -459,6 +459,15 @@ impl App {
                     c.tr("无法添加附件", "Cannot attach"),
                     crate::controls::clean(detail.trim_start_matches("cannot attach "))
                 )
+            } else if detail.starts_with("missing API key for ")
+                || detail.contains("API key environment variable")
+                || detail.contains("provider key in auth.json")
+            {
+                c.tr(
+                    "请检查模型密钥环境变量或 auth.json",
+                    "Check the model key environment variable or auth.json",
+                )
+                .to_owned()
             } else if detail.contains("reload") {
                 c.tr(
                     "配置已变更，请用 /reload 重读",

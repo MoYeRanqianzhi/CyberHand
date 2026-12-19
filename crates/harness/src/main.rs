@@ -1027,6 +1027,7 @@ impl App {
             if shortcut {
                 self.parked.segment(Segment::Begin);
             }
+            let first_editor = self.resources.is_none();
             let v = Preview::open(
                 events,
                 std::mem::take(&mut self.parked),
@@ -1046,6 +1047,9 @@ impl App {
                     "配置无效，请检查后用 /reload 重读",
                     "Configuration invalid. Fix it and /reload",
                 ));
+                v.refresh = false;
+            } else if first_editor && self.controls.selected.is_empty() && !v.panel.active() {
+                v.panel = Panel::notice(self.controls.welcome());
                 v.refresh = false;
             }
             self.preview = Some(v);
