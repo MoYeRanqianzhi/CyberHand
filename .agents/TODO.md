@@ -9,6 +9,7 @@
 - [ ] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。核对不同文件管理器、云端占位文件和访问受限文件，完善选区截图与文字引用的交互设计。
 - [ ] [流式语音转写](plan/product-architecture.md#语音输入与音频附件)。接入支持流式返回的服务商时，先确认新增配置，再实现增量插入、修正和撤销。
 - [ ] [唤醒与指令判断](plan/product-architecture.md#语音唤醒与指令判断)。区分指令、闲聊、播报与噪声，测量误唤醒、漏识别和持续监听开销。
+- [ ] [后续评估语音唤醒与话轮结束模型](plan/product-architecture.md#语音唤醒与指令判断)。保留现有 API，暂停当前模型调优。将 AudioJev 列为待评估候选。
 
 ## CyberHand Harness 可用后的 Agent 长期实测
 
