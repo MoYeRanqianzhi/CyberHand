@@ -82,6 +82,50 @@ fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires a GPU adapter"]
+fn shaped_windows_transmit_full_color_and_clip_the_desktop_after_a_move() -> Result<()> {
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let (w, h) = (780, 160);
+    let mut line = Line::new(w, 1.25);
+    let mut frame = Frame {
+        scale: 1.25,
+        blend: DesktopBlend::Shaped,
+        ..Default::default()
+    };
+    let mut input = Input::default();
+    input.attach("sample.png".into());
+    line.layout(&input, &mut frame);
+    let bg = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![230, 148, 62, 255],
+    };
+    let mut target = offscreen::Offscreen::new(&gpu.device, w, h, format);
+    let renderer = Renderer::new(gpu, &line, &bg);
+    let center = (75 * w as usize + 390) * 4;
+    let card = (130 * w as usize + 142) * 4;
+    let pixels = target.draw(&renderer, &frame)?;
+    assert_eq!(&pixels[center..center + 4], &[62, 148, 230, 255]);
+    assert_eq!(pixels[card + 3], 255);
+    assert_eq!(pixels[3], 0);
+    frame.stale = true;
+    let moved = target.draw(&renderer, &frame)?;
+    assert!(
+        moved[center..center + 3]
+            .iter()
+            .all(|c| c.abs_diff(128) <= 1)
+    );
+    assert_eq!(moved[center + 3], 255);
+    assert_eq!(moved[3], 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a GPU adapter"]
 fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -95,7 +139,7 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         let mut line = Line::new(w, scale);
         let mut frame = Frame {
             scale,
-            live: true,
+            blend: DesktopBlend::Live,
             ..Frame::default()
         };
         let mut input = Input::default();
@@ -302,7 +346,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
             frame.blink = if input.native() { 0. } else { 1. };
             renderer.update_text(&line);
             frame.seconds = seconds;
-            frame.live = true;
+            frame.blend = DesktopBlend::Live;
             frame.stale = matches!(i, "split" | "silk");
             if matches!(frame.voice, VoiceUi::Speaking | VoiceUi::Dictating) {
                 frame.bars.fill(0.);
@@ -412,7 +456,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 assert!(alpha(icon, 103) > 210 && alpha(icon, 121) > 210);
                 assert!(alpha(228, 151) > 210 && alpha(228, 216) > 210);
             }
-            frame.live = false;
+            frame.blend = DesktopBlend::Alpha;
             frame.stale = false;
             let pixels = target.draw(&renderer, &frame)?;
             assert_eq!(pixels[3], 0);
@@ -468,12 +512,12 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                         .copied()
                         .collect::<Vec<_>>()
                 };
-                frame.live = true;
+                frame.blend = DesktopBlend::Live;
                 frame.seconds = 0.74;
                 let after = patch(live.draw(&renderer, &frame)?);
                 frame.seconds = seconds;
                 let baseline = patch(live.draw(&renderer, &frame)?);
-                frame.live = false;
+                frame.blend = DesktopBlend::Alpha;
                 // Subpixel contributions from the glass can differ
                 // by one quantization step on different backends.
                 let changed = baseline.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 3);
@@ -486,7 +530,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                 input.overflow = state == "waiting";
                 line.layout(&input, &mut frame);
                 renderer.update_text(&line);
-                frame.live = true;
+                frame.blend = DesktopBlend::Live;
                 let notice = live.draw(&renderer, &frame)?;
                 assert!(notice[pixel(0, h)..].iter().any(|&a| a > 190));
                 input.hovering_files = false;
@@ -656,7 +700,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
 
     // Live glass has a second text layer. The label is painted once,
     // directly on the button, while the keyboard hints use that layer.
-    frame.live = true;
+    frame.blend = DesktopBlend::Live;
     let mut live = offscreen::Offscreen::new(&renderer.gpu.device, w, h * 2, format);
     let layers = live.draw(&renderer, &frame)?;
     let mask = &layers[at(0, h as usize)..];
@@ -674,7 +718,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
                 .all(|&a| a == 0)
         );
     }
-    frame.live = false;
+    frame.blend = DesktopBlend::Alpha;
 
     // Very light backgrounds expose both a tinted center and white
     // lettering accidentally carried over from the dark desktop.

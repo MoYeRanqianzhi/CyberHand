@@ -110,7 +110,7 @@ impl Canvas {
             // SAFETY: Canvas drops the surface before the owning composition,
             // and locals are dropped in reverse order on early return.
             let surface = unsafe { instance.create_surface_unsafe(layers.surface_target())? };
-            frame.live = true;
+            frame.blend = DesktopBlend::Live;
             surface
         } else {
             instance.create_surface(window)?
@@ -125,7 +125,8 @@ impl Canvas {
             // Some software Vulkan drivers accept an ARGB surface but
             // present only to 24-bit windows. EGL surfaces can also be
             // opaque-only. Preserve the same shader and let X11 composite
-            // its pixels on these devices. Hardware Vulkan stays zero-copy.
+            // its pixels on these devices. A screen without a compositor
+            // also needs readback to shape the window around its contents.
             let mut gpu = match cached {
                 Some(gpu) => gpu.adapter.clone(),
                 None => adapter(&instance, None).await?,
@@ -144,10 +145,12 @@ impl Canvas {
                 gpu = gl;
             }
             let info = gpu.get_info();
-            if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl {
+            let display = x11::Display::open()?;
+            if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl || !display.alpha
+            {
                 let gpu = Graphics::get(instance, gpu, TextureFormat::Bgra8Unorm, cached).await?;
                 let renderer = Renderer::new(gpu, line, bg);
-                let screen = x11::ArgbWindow::new(&window, &renderer)?;
+                let screen = display.attach(&window, &renderer, frame)?;
                 return Ok(Self {
                     presentation: Presentation::X11(Box::new(screen)),
                     renderer,
@@ -160,7 +163,7 @@ impl Canvas {
             (surface, gpu)
         };
         let caps = surface.get_capabilities(&adapter);
-        let height = size.height + if frame.live { line.height } else { 0 };
+        let height = size.height + if frame.live() { line.height } else { 0 };
         let mut config = surface
             .get_default_config(&adapter, size.width, height)
             .context("graphics device cannot present to this window")?;
@@ -207,12 +210,12 @@ impl Canvas {
         let composition =
             composition::Composition::attach(window.clone(), frame.scale, size.height).ok();
         #[cfg(windows)]
-        {
-            frame.live = composition.is_some();
+        if composition.is_some() {
+            frame.blend = DesktopBlend::Live;
         }
         // A popup samples its own desktop region, never the pixels behind
         // the input bar. Native blur needs no second screen capture.
-        let bg = if frame.live {
+        let bg = if frame.live() {
             None
         } else {
             Some(Backdrop::behind(&window, frame.scale)?)
@@ -233,7 +236,7 @@ impl Canvas {
                 let surface = instance.create_surface(window)?;
                 let mut config = config.clone();
                 config.width = size.width;
-                config.height = size.height * if frame.live { 2 } else { 1 };
+                config.height = size.height * if frame.live() { 2 } else { 1 };
                 surface.configure(&renderer.gpu.device, &config);
                 Presentation::Native {
                     surface,
@@ -243,9 +246,9 @@ impl Canvas {
                 }
             }
             #[cfg(target_os = "linux")]
-            Presentation::X11(_) => {
-                Presentation::X11(Box::new(x11::ArgbWindow::new(&window, &renderer)?))
-            }
+            Presentation::X11(_) => Presentation::X11(Box::new(
+                x11::Display::open()?.attach(&window, &renderer, frame)?,
+            )),
         };
         Ok(Self {
             presentation,
@@ -265,7 +268,7 @@ impl Canvas {
                 composition,
             } => {
                 config.width = size.width;
-                config.height = size.height + if frame.live { line.height } else { 0 };
+                config.height = size.height + if frame.live() { line.height } else { 0 };
                 surface.configure(&self.renderer.gpu.device, config);
                 #[cfg(windows)]
                 if let Some(layers) = composition {
@@ -313,6 +316,19 @@ impl Canvas {
     }
 }
 
+// The shader needs a separate glyph strip only for native live blur.
+// A shaped X11 window carries its silhouette in alpha and its already
+// composited color in RGB. All other surfaces use premultiplied alpha.
+#[derive(Clone, Copy, Default, PartialEq)]
+#[repr(i8)]
+pub enum DesktopBlend {
+    #[cfg(target_os = "linux")]
+    Shaped = -1,
+    #[default]
+    Alpha = 0,
+    Live = 1,
+}
+
 /// Text endpoints are physical pixels from the shaper. Attachments and
 /// their vertical offset share logical geometry with pointer hit testing.
 #[derive(Default)]
@@ -337,7 +353,7 @@ pub struct Frame {
     pub ripple: f32,
     pub composition: [f32; 2],
     pub action: Action,
-    pub live: bool,
+    pub blend: DesktopBlend,
     pub backdrop_fraction: f32,
     pub info: [f32; 2],
     // The preview uses logical pixels relative to its own window. A
@@ -348,6 +364,12 @@ pub struct Frame {
     // capsule. A stale sample must never follow a moving window.
     pub light: [f32; 3],
     pub stale: bool,
+}
+
+impl Frame {
+    fn live(&self) -> bool {
+        self.blend == DesktopBlend::Live
+    }
 }
 
 pub struct Renderer {
@@ -817,7 +839,7 @@ impl Renderer {
     }
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
-        let height = target.height() - if f.live { self.text.height() } else { 0 };
+        let height = target.height() - if f.live() { self.text.height() } else { 0 };
         let popup = f.info[0] > 0.;
         let [text_x, text_y] = text_origin(height, f.scale, self.text.height());
         // The first four rows contain pixel coordinates and state. Send the
@@ -838,7 +860,7 @@ impl Renderer {
             f.composition[0],
             f.composition[1],
             f.action as u32 as f32,
-            u8::from(f.live) as f32,
+            f.blend as i8 as f32,
             text_x,
             text_y,
             center_y(height, f.scale),

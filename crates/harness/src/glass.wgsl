@@ -9,7 +9,7 @@ struct Frame {
     pixels: vec2f, scale: f32, time: f32,
     caret: f32, anchor: f32, blink: f32, hover: f32,
     filled: f32, voice: f32, composition: vec2f,
-    action: f32, live: f32, textOrigin: vec2f,
+    action: f32, desktopBlend: f32, textOrigin: vec2f,
     centerY: f32, shadow: f32, halfHeight: f32, corner: f32,
     inset: f32, buttonRadius: f32, rise: f32, fileHover: f32,
     ripple: f32, cardSide: f32, info: vec2f,
@@ -81,6 +81,17 @@ fn coat(base: vec4f, color: vec3f, opacity: f32) -> vec4f {
     return mix(base, vec4f(color, 1.), opacity);
 }
 
+// X11 without a compositor ignores window alpha. Resolve transmitted
+// light here, before the attachment pass, and keep the coverage for
+// SHAPE. The premultiplied source-over blend still puts each thumbnail
+// over the correct desktop color on both sides of the lower lip.
+fn resolveGlass(layer: vec4f, uv: vec2f, coverage: f32) -> vec4f {
+    if u.desktopBlend < 0. {
+        return vec4f(layer.rgb + behind(uv) * (1. - layer.a), coverage);
+    }
+    return layer;
+}
+
 // A shallow convex face magnifies the desktop about the optical center
 // of the capsule. Only the last few pixels roll down to the edge. The
 // surface slope there bends light back along the local normal, including
@@ -119,7 +130,7 @@ fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> ve
     let nearby = .25 * (behind(uv - dx) + behind(uv + dx) + behind(uv - dy) + behind(uv + dy));
     let diff = max(abs(bent - original), abs(nearby - original));
     let detail = smoothstep(.003, .055, max(diff.x, max(diff.y, diff.z)));
-    let amount = mix(.50 * (1. - u.live), .985, detail);
+    let amount = mix(select(.50, 0., u.desktopBlend > .5), .985, detail);
     return vec4f(bent, 1.) * amount;
 }
 
@@ -753,11 +764,12 @@ fn details(frag: vec2f) -> vec4f {
     // A native popup has its own compositor blur, independent of the
     // editor texture. Never displace a photograph or its caption.
     var split = vec3f(0.);
-    if u.live < .5 {
+    if u.desktopBlend < .5 {
         split = behind(uv - (n * bell(d / 5.) * 11. + p * .012) / extent);
     }
-    var layer = polishedRim(vec4f(split, 1.) * (1. - u.live) * .88, p, n, d, vec3f(0.));
+    var layer = polishedRim(vec4f(split, 1.) * select(.88, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
+    layer = resolveGlass(layer, uv, inside(d));
     if result {
         if submit { return submitButton(buttonPoint, frag, layer); }
         layer = resultCard(q, layer);
@@ -781,7 +793,7 @@ fn details(frag: vec2f) -> vec4f {
         let row = box(center, vec2f(extent.x * .5 - 14., 15.5), 13.);
         layer = highlight(layer, row, clamp(.5 - center.y / 31., 0., 1.), true);
     }
-    if u.live > .5 { return layer; }
+    if u.desktopBlend > .5 { return layer; }
     let inkColor = select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(split) > .47);
     return coat(layer, inkColor, coverage);
 }
@@ -824,7 +836,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let contact = .044 * bell(d / 3.5);
     let outer = vec4f(vec3f(.05, .07, .15) * shadow, shadow + contact);
     if cover <= 0. {
-        return outer;
+        return resolveGlass(outer, frag.xy / u.pixels, 0.);
     }
 
     let uv = frag.xy / u.pixels;
@@ -880,7 +892,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         if label.x > ends.x && label.x < ends.y && abs(lineY) < 11. {
             body = coat(body, vec3f(.20, .52, 1.), .38);
         }
-        if u.live < .5 {
+        if u.desktopBlend < .5 {
             let coverage = textureLoad(ink, vec2i(label), 0).r;
             let fringe = inkEdge(label, maskSize).x;
             let contrast = abs(luminance(body.rgb + behind(uv) * (1. - body.a)) - luminance(foreground));
@@ -895,5 +907,5 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         let cursor = box(vec2f((label.x - u.caret) / u.scale, lineY), vec2f(.8, 9.5), .8);
         body = coat(body, mix(vec3f(.48, .81, 1.), vec3f(.15, .30, .86), darkInk), inside(cursor) * u.blink);
     }
-    return mix(outer, body, cover);
+    return resolveGlass(mix(outer, body, cover), uv, cover);
 }
