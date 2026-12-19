@@ -234,7 +234,52 @@ class Set:
                 tc=index,
             )
             return 0.073
+        if t < 41.6:
+            self.draw(
+                "raw",
+                "die",
+                code=self.art("assembly"),
+                pcb=self.art("routing"),
+                motive=self.title("为了再快一点", 212, 82, "serif", 535),
+                method=self.title("哪怕手写汇编", 212, 66, "serif", 555),
+            )
+            return 0.248
+        if t < 46.4:
+            self.draw(
+                "raw",
+                "proof",
+                leaves=self.spindle(),
+                numeral=self.title("19,800", 384, -44, "mark", 525),
+                unitGlyph=self.title("帧", 205, 0, "sans", 475),
+                line=self.title("15 个场景，逐帧对照", 148, 32, "serif", 540),
+                scroll=self.art("draft"),
+            )
+            return 0.18
         raise ValueError(t)
+
+    def spindle(self):
+        # The comparison table needs a depth buffer. Numbered leaves
+        # approach the lens independently and pass in front of each other.
+        name = "spindle"
+        if name not in self.programs:
+            program = self.ctx.program(
+                vertex_shader=(HERE / "gl/spindle.vert").read_text("utf-8"),
+                fragment_shader=(HERE / "gl/spindle.frag").read_text("utf-8"),
+            )
+            self.programs[name] = (program, self.ctx.vertex_array(program, []))
+            size = (self.w, self.h)
+            self.targets[name] = self.ctx.framebuffer(
+                [self.ctx.texture(size, 4, dtype="f2")], self.ctx.depth_renderbuffer(size)
+            )
+        target = self.targets[name]
+        program, vao = self.programs[name]
+        program["time"].value = self.t
+        program["jitter"].value = self.jitter
+        with self.ctx.scope(framebuffer=target, enable_only=gl.DEPTH_TEST):
+            target.clear()
+            self.art("negatives").use(0)
+            vao.render(mode=gl.TRIANGLES, vertices=36, instances=228 * 15)
+        return target.color_attachments[0]
 
     def render(self, i):
         t = i / FPS
@@ -274,6 +319,8 @@ class Set:
             program.release()
         for f in self.targets.values():
             f.color_attachments[0].release()
+            if f.depth_attachment is not None:
+                f.depth_attachment.release()
             f.release()
         for tex in self.textures.values():
             tex.release()
