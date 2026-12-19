@@ -4,7 +4,7 @@ use crate::{
     App, audio,
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
-    placement::{monitor_at, usable},
+    placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, monitor_at, usable},
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
     thumbnail,
@@ -41,6 +41,7 @@ struct Document {
     // attach an executable verb to a path supplied by a model.
     files: Vec<std::path::PathBuf>,
     file_top: f32,
+    pinned_files: bool,
     start: f32,
     height: f32,
     limit: f32,
@@ -75,7 +76,14 @@ fn label(line: &mut Line, scale: f32, text: &str, size: f32, width: f32, wrap: b
 }
 
 impl Document {
-    fn new(line: &mut Line, scale: f32, card: &Card, wait: bool, photo: f32) -> Self {
+    fn new(
+        line: &mut Line,
+        scale: f32,
+        card: &Card,
+        wait: bool,
+        photo: f32,
+        available: f32,
+    ) -> Self {
         let title = if card.title.trim().is_empty() {
             "CyberHand"
         } else {
@@ -83,7 +91,14 @@ impl Document {
         };
         let mut fixed = vec![(label(line, scale, title, 17., 350., false), 30., 26.)];
         let start = if photo > 0. { 74. + photo } else { 59. };
+        // Use the available work area before introducing a scrollbar. A
+        // question always keeps its choices and submit button in reach.
+        let rows = if wait { card.options.len() + 1 } else { 0 };
+        let options = (rows.saturating_sub(1) as f32) * ROW_STEP;
+        let chrome = start + 22. + if wait { options + 90. } else { 0. };
+        let budget = (available - chrome).clamp(87., if wait { 360. } else { 480. });
         let mut body = vec![];
+        let mut ends = vec![];
         let mut y = 0.;
         // Wrap table cells independently. The tallest cell sets the next
         // row's origin so long answers never overlap the next record.
@@ -95,6 +110,11 @@ impl Document {
                 height = height.max(buffer.layout_runs().count() as f32 * 24.);
                 body.push((buffer, 31. + i as f32 * width, y));
             }
+            let mut end = y + 24.;
+            while end <= (y + height).min(budget) {
+                ends.push(end);
+                end += 24.;
+            }
             y += height + 5.;
         };
         if !card.text.trim().is_empty() {
@@ -103,28 +123,34 @@ impl Document {
         for cells in &card.table {
             row(cells, 13.);
         }
-        let file_top = y;
-        for file in &card.files {
-            let name =
-                crate::controls::clean(&file.file_name().unwrap_or_default().to_string_lossy());
-            body.push((label(line, scale, &name, 13.5, 276., false), 31., y));
-            let copy = if line.chinese {
-                "复制路径"
-            } else {
-                "Copy path"
-            };
-            body.push((label(line, scale, copy, 12., 98., false), 331., y));
-            y += 29.;
-        }
-        let rows = if wait { card.options.len() + 1 } else { 0 };
-        let height = y.min(if wait { 168. } else { 312. });
-        let first = start + height + 22.;
-        let submit = first + (rows.saturating_sub(1) as f32) * ROW_STEP + 51.;
-        let total = if wait {
-            submit + 39.
+        // A short file list remains visible even at the end of a long
+        // report. Larger lists scroll with the content so the rest of the
+        // document never loses its viewport to a stack of attachments.
+        let files_height = card.files.len() as f32 * 29.;
+        let pinned_files = !card.files.is_empty() && files_height + y.min(87.) <= budget;
+        let cap = if pinned_files {
+            budget - files_height
         } else {
-            start + height + 22.
+            budget
         };
+        let length = if pinned_files { y } else { y + files_height };
+        if !pinned_files {
+            ends.extend((1..=card.files.len()).map(|i| y + i as f32 * 29.));
+        }
+        // At first paint, stop between lines instead of exposing a sliver
+        // of the next row. Subsequent wheel/trackpad movement is continuous.
+        let height = if length <= cap {
+            length
+        } else {
+            ends.into_iter()
+                .rev()
+                .find(|&end| end <= cap)
+                .unwrap_or(cap)
+        };
+        let file_top = start + if pinned_files { height } else { y };
+        let first = start + height + if pinned_files { files_height } else { 0. } + 22.;
+        let submit = first + options + 51.;
+        let total = if wait { submit + 39. } else { first };
         if wait {
             for (i, text) in card.options.iter().enumerate() {
                 fixed.push((
@@ -134,15 +160,33 @@ impl Document {
                 ));
             }
         }
+        let (labels, mut top) = if pinned_files {
+            (&mut fixed, file_top)
+        } else {
+            (&mut body, y)
+        };
+        for file in &card.files {
+            let name =
+                crate::controls::clean(&file.file_name().unwrap_or_default().to_string_lossy());
+            labels.push((label(line, scale, &name, 13.5, 276., false), 31., top));
+            let copy = if line.chinese {
+                "复制路径"
+            } else {
+                "Copy path"
+            };
+            labels.push((label(line, scale, copy, 12., 98., false), 331., top));
+            top += 29.;
+        }
         Self {
             fixed,
             footer: wait.then(|| Hint::Ready.footer(line, scale, submit, false)),
             body,
             files: card.files.clone(),
             file_top,
+            pinned_files,
             start,
             height,
-            limit: (y - height).max(0.),
+            limit: (length - height).max(0.),
             offset: 0.,
             rows,
             first,
@@ -175,25 +219,42 @@ impl Document {
                 (self.height * scale).round() as u32,
                 scale,
                 frame.info,
-                self.body.iter().map(|(b, x, y)| (b, *x, *y - self.offset)),
+                // Hidden rows must not rasterize every glyph on every
+                // scroll. A wrapped cell may start above the visible area.
+                self.body
+                    .iter()
+                    .take_while(|(_, _, y)| *y < self.offset + self.height)
+                    .filter(|(b, _, y)| {
+                        *y >= self.offset || *y + 24. * b.layout_runs().count() as f32 > self.offset
+                    })
+                    .map(|(b, x, y)| (b, *x, *y - self.offset)),
             );
             let offset = (self.start * scale).round() as usize * width as usize;
             line.mask[offset..offset + body.mask.len()].copy_from_slice(&body.mask);
         }
         if self.limit > 0. {
-            let thumb = (self.height * self.height / (self.limit + self.height)).max(14.);
+            let thumb = self.thumb();
             frame.gesture[3] = thumb * 0.5;
             frame.exhibit[2] =
                 self.start + thumb * 0.5 + (self.height - thumb) * self.offset / self.limit;
         }
     }
 
+    fn thumb(&self) -> f32 {
+        (self.height * self.height / (self.limit + self.height)).max(14.)
+    }
+
     fn hit(&self, [x, y]: [f32; 2], voice: bool) -> Hit {
         if (x - 416.).hypot(y - 38.) <= 16. {
             return Hit::Close;
         }
-        if (self.start..self.start + self.height).contains(&y) && (28. ..426.).contains(&x) {
-            let row = ((y - self.start + self.offset - self.file_top) / 29.).floor();
+        let visible = (self.start..self.start + self.height).contains(&y);
+        if visible && self.limit > 0. && (x - 436.).abs() <= 9. {
+            return Hit::Scroll;
+        }
+        if (visible || self.pinned_files) && (28. ..426.).contains(&x) {
+            let offset = if self.pinned_files { 0. } else { self.offset };
+            let row = ((y + offset - self.file_top) / 29.).floor();
             if row >= 0. && row < self.files.len() as f32 {
                 return Hit::File(row as usize);
             }
@@ -220,6 +281,7 @@ enum Hit {
     None,
     Row(usize),
     File(usize),
+    Scroll,
     Close,
     Submit,
     Mic,
@@ -312,6 +374,8 @@ pub struct Window {
     hovered: Hit,
     pressed: Hit,
     x: f32,
+    y: f32,
+    grab: f32,
     modifiers: ModifiersState,
     reply: Option<ReplyChannel>,
     voice: Voice,
@@ -401,10 +465,15 @@ impl Window {
         });
         let mut scale = (monitor.scale_factor() as f32).min((r - l) as f32 / WIDTH);
         let mut line = Line::new((scale * WIDTH) as u32, scale);
-        let mut page = Document::new(&mut line, scale, card, wait, photo_height);
+        // Results can stay open while the user drafts a follow-up. Leave
+        // room for the editor and its shadow so neither glass surface
+        // samples or obscures the other. A question already owns the input.
+        let bottom = BOTTOM_GAP + if wait { 0. } else { GLASS_HEIGHT + SHADOW };
+        let available = (b - t) as f32 / scale - bottom;
+        let mut page = Document::new(&mut line, scale, card, wait, photo_height, available);
         if page.total * scale > (b - t) as f32 {
             scale = (b - t) as f32 / (page.total + 1.);
-            page = Document::new(&mut line, scale, card, wait, photo_height);
+            page = Document::new(&mut line, scale, card, wait, photo_height, available);
         }
         let mut frame = Frame {
             scale,
@@ -422,7 +491,7 @@ impl Window {
         let size = PhysicalSize::new(line.width, line.height);
         let origin = PhysicalPosition::new(
             l + ((r - l - line.width as i32) / 2).max(0),
-            (b - line.height as i32 - (72. * scale) as i32).max(t),
+            (b - line.height as i32 - (bottom * scale).round() as i32).max(t),
         );
         let window = Popup::window(events, origin, size, wait, false)?;
         window.set_title("CyberHand show");
@@ -447,6 +516,8 @@ impl Window {
             hovered: Hit::None,
             pressed: Hit::None,
             x: 0.,
+            y: 0.,
+            grab: 0.,
             modifiers: ModifiersState::empty(),
             reply: None,
             voice,
@@ -567,9 +638,21 @@ impl Window {
             (true, Some(false)) => "复制失败",
             (false, Some(false)) => "Copy failed",
         };
-        let action = self.page.body.len() - 2 * (self.page.files.len() - index) + 1;
-        self.page.body[action].0 = label(&mut self.line, self.frame.scale, text, 12., 98., false);
+        let labels = if self.page.pinned_files {
+            &mut self.page.fixed
+        } else {
+            &mut self.page.body
+        };
+        let action = labels.len() - 2 * (self.page.files.len() - index) + 1;
+        labels[action].0 = label(&mut self.line, self.frame.scale, text, 12., 98., false);
         self.repaint_body();
+    }
+
+    fn drag_scrollbar(&mut self) {
+        let thumb = self.page.thumb();
+        let y = self.y - self.grab - self.page.start - thumb * 0.5;
+        let pos = self.page.limit * y / (self.page.height - thumb);
+        self.scroll(pos - self.page.offset);
     }
 
     fn scroll(&mut self, delta: f32) {
@@ -580,8 +663,10 @@ impl Window {
         self.page.offset = next;
         // Scrolling can move another path under a stationary pointer.
         // Require a new hit test before accepting any file click.
-        self.pressed = Hit::None;
-        if matches!(self.hovered, Hit::File(_)) {
+        if self.pressed != Hit::Scroll {
+            self.pressed = Hit::None;
+        }
+        if !self.page.pinned_files && matches!(self.hovered, Hit::File(_)) {
             self.hovered = Hit::None;
         }
         self.repaint_body();
@@ -609,11 +694,13 @@ impl Window {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.x = position.x as f32;
+                self.y = position.y as f32 / self.frame.scale;
+                if self.pressed == Hit::Scroll {
+                    self.drag_scrollbar();
+                    return Ok(Decision::Stay);
+                }
                 let hit = self.page.hit(
-                    [
-                        self.x / self.frame.scale,
-                        position.y as f32 / self.frame.scale,
-                    ],
+                    [self.x / self.frame.scale, self.y],
                     self.voice != Voice::Unavailable,
                 );
                 if self.hovered != hit {
@@ -654,6 +741,15 @@ impl Window {
             } => {
                 if state.is_pressed() {
                     self.pressed = self.hovered;
+                    if self.pressed == Hit::Scroll {
+                        // Grab the thumb at the original contact, or jump
+                        // directly to a point on the track.
+                        self.grab = self.y - self.frame.exhibit[2];
+                        if self.grab.abs() > self.frame.gesture[3] {
+                            self.grab = 0.;
+                            self.drag_scrollbar();
+                        }
+                    }
                     if matches!(
                         self.hovered,
                         Hit::Row(_) | Hit::Mic | Hit::Submit | Hit::Close
@@ -934,5 +1030,64 @@ impl App {
         self.delivery = None;
         self.sync_tray();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(rows: usize, files: usize) -> Card {
+        Card {
+            title: "Inventory".into(),
+            text: "Stock count".into(),
+            table: (0..rows)
+                .map(|i| vec!["Store".into(), i.to_string()])
+                .collect(),
+            files: (0..files)
+                .map(|i| format!("result-{i}.txt").into())
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reports_use_the_work_area_and_keep_short_file_lists_in_reach() {
+        let mut line = Line::new(570, 1.25);
+        let short = Document::new(&mut line, 1.25, &report(11, 1), false, 0., 648.);
+        assert_eq!(short.limit, 0.);
+        assert_eq!(short.hit([340., short.file_top + 12.], false), Hit::File(0));
+
+        let mut page = Document::new(&mut line, 1.25, &report(64, 2), false, 0., 480.);
+        assert!(page.limit > 0. && page.total <= 480.);
+        let mut frame = Frame {
+            scale: 1.25,
+            ..Default::default()
+        };
+        for offset in [0., page.limit / 2., page.limit] {
+            page.offset = offset;
+            page.paint(&mut line, &mut frame);
+            let thumb = frame.exhibit[2];
+            assert_eq!(page.hit([436., thumb], false), Hit::Scroll);
+            assert_eq!(page.hit([340., page.file_top + 38.], false), Hit::File(1));
+            let top = (page.file_top * frame.scale).round() as usize * line.width as usize;
+            assert!(line.mask[top..].iter().any(|&v| v > 0));
+        }
+    }
+
+    #[test]
+    fn large_file_lists_scroll_above_the_question_controls() {
+        let mut line = Line::new(456, 1.);
+        let mut card = report(40, 16);
+        card.options = vec!["Yes".into(), "No".into()];
+        let mut page = Document::new(&mut line, 1., &card, true, 110., 584.);
+        assert!(page.total <= 584. && !page.pinned_files);
+        let bottom = page.start + page.height;
+        assert_eq!(page.hit([335., bottom - 10.], true), Hit::None);
+        page.offset = page.limit;
+        assert_eq!(page.hit([335., bottom - 10.], true), Hit::File(15));
+        assert_eq!(page.hit([335., page.first], true), Hit::Row(0));
+        assert_eq!(page.hit([282., page.submit], true), Hit::Mic);
+        assert_eq!(page.hit([SUBMIT_X, page.submit], true), Hit::Submit);
     }
 }

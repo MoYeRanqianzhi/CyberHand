@@ -531,4 +531,14 @@ mod tests {
         input.set_command("//home");
         assert!(input.command().is_none());
     }
+
+    #[test]
+    fn pasted_result_paths_remain_text_and_model_ids_remain_arguments() {
+        let mut input = Input::default();
+        input.insert_plain("/tmp/workspace/report 1.txt");
+        assert!(input.command().is_none());
+        input.undo();
+        input.replace("/model provider/model");
+        assert_eq!(input.command(), Some("model provider/model"));
+    }
 }

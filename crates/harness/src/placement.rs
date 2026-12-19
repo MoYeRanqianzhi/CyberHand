@@ -27,7 +27,7 @@ pub const BUTTON_RADIUS: f32 = 17.;
 pub const TEXT_INSET: f32 = CONTROL_INSET + 27.;
 pub const FONT_SIZE: f32 = 16.;
 pub const LINE_HEIGHT: f32 = 32.;
-const BOTTOM_GAP: f32 = 72.;
+pub const BOTTOM_GAP: f32 = 72.;
 
 pub fn center_y(height: u32, scale: f32) -> f32 {
     height as f32 * 0.5 - LIFT * scale

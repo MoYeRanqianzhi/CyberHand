@@ -497,8 +497,8 @@ impl Input {
         };
     }
 
-    /// Only a leading slash in committed, attachment-free text addresses
-    /// the local controls. A double slash leaves an ordinary draft alone.
+    /// A pasted absolute file path belongs to the draft. Check only the
+    /// first token because command arguments can contain provider/model IDs.
     pub fn command(&self) -> Option<&str> {
         if self.mode != Mode::Text
             || !self.pending.is_empty()
@@ -509,7 +509,9 @@ impl Input {
         {
             return None;
         }
-        self.text.strip_prefix('/')
+        let query = self.text.strip_prefix('/')?;
+        let name = query.split_whitespace().next().unwrap_or_default();
+        (!name.contains('/')).then_some(query)
     }
 
     // Replacing a command must never consume a draft behind a tray action.
