@@ -259,6 +259,7 @@ pub struct Window {
     voice: Voice,
     recorder: audio::Recorder,
     recording: bool,
+    manual_reply: bool,
     pub transcription: Option<u64>,
     blink: Instant,
     copied: Option<(usize, Instant)>,
@@ -267,6 +268,27 @@ pub struct Window {
 impl Window {
     pub fn waiting(&self) -> bool {
         self.reply.is_some()
+    }
+
+    pub fn accepts_voice(&self) -> bool {
+        self.waiting()
+            && !self.manual_reply
+            && !self.recording
+            && self.transcription.is_none()
+            && self.editor.input.empty()
+    }
+
+    // Once the user starts interacting with the answer, keep that choice
+    // even if they erase their text or move back to the first option.
+    pub fn manual_reply(&mut self) {
+        self.manual_reply = true;
+    }
+
+    pub fn answer_voice(&mut self, wav: Vec<u8>) {
+        self.restore_focus();
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Ok(Answer::Voice(wav)));
+        }
     }
 
     pub fn focus(&self) -> Result<()> {
@@ -368,6 +390,7 @@ impl Window {
             voice,
             recorder: audio::Recorder::default(),
             recording: false,
+            manual_reply: false,
             transcription: None,
             blink: Instant::now(),
             copied: None,
@@ -547,6 +570,12 @@ impl Window {
             } => {
                 if state.is_pressed() {
                     self.pressed = self.hovered;
+                    if matches!(
+                        self.hovered,
+                        Hit::Row(_) | Hit::Mic | Hit::Submit | Hit::Close
+                    ) {
+                        self.manual_reply();
+                    }
                     if let Hit::Row(i) = self.hovered
                         && !self.recording
                     {
@@ -579,6 +608,7 @@ impl Window {
             }
             WindowEvent::Ime(event) if self.page.rows > 0 && !self.recording => {
                 if self.editor.input.ime(event) {
+                    self.manual_reply();
                     self.selected = self.page.rows - 1;
                     self.layout();
                 }
@@ -601,6 +631,7 @@ impl Window {
                     Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
                     _ if self.recording => {}
                     Key::Named(n @ (NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Tab)) => {
+                        self.manual_reply();
                         let back = n == NamedKey::ArrowUp
                             || (n == NamedKey::Tab && self.modifiers.shift_key());
                         self.selected = (self.selected + if back { self.page.rows - 1 } else { 1 })
@@ -608,6 +639,7 @@ impl Window {
                         self.layout();
                     }
                     _ if self.editor.input.edit_key(&key, self.modifiers) => {
+                        self.manual_reply();
                         self.selected = self.page.rows - 1;
                         self.layout();
                     }

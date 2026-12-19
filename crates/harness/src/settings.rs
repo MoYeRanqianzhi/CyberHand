@@ -14,6 +14,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
     Glass(bool),
+    VoiceWake(bool),
     Shortcut(Shortcut, Option<Wake>),
     Microphone(Option<String>),
     Session {
@@ -77,48 +78,63 @@ impl Controls {
         } else {
             tr("开启流光光标", "Turn on glass cursor")
         };
+        let mut rows = vec![
+            Item::new(
+                toggle,
+                Command::Apply(Setting::Glass(!self.app.glass_cursor), true),
+            ),
+            Item {
+                hint: self
+                    .app
+                    .wake
+                    .as_ref()
+                    .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
+                ..Item::new(
+                    tr("修改唤醒键", "Change wake shortcut"),
+                    Command::Capture(Shortcut::Wake, None),
+                )
+            },
+            Item {
+                hint: if self.app.microphone.is_none() {
+                    tr("跟随系统", "System default")
+                } else {
+                    tr("指定设备", "Custom device")
+                }
+                .into(),
+                ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
+            },
+            Item {
+                hint: self
+                    .app
+                    .attach
+                    .as_ref()
+                    .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
+                ..Item::new(
+                    tr("附加所选文件", "Attach selected files"),
+                    Command::Capture(Shortcut::Attach, None),
+                )
+            },
+        ];
+        if let Some(service) = &self.app.voice_wake {
+            let label = if service.enabled {
+                tr("关闭语音唤醒", "Turn off voice wake")
+            } else {
+                tr("开启语音唤醒", "Turn on voice wake")
+            };
+            rows.push(Item {
+                hint: tr("持续发送麦克风音频", "Streams microphone audio").into(),
+                ..Item::new(
+                    label,
+                    Command::Apply(Setting::VoiceWake(!service.enabled), true),
+                )
+            });
+        }
         let mut panel = Panel::choices(
             tr(
                 "设置     Enter 保存     S 仅本次",
                 "Settings     Enter Save     S This session",
             ),
-            vec![
-                Item::new(
-                    toggle,
-                    Command::Apply(Setting::Glass(!self.app.glass_cursor), true),
-                ),
-                Item {
-                    hint: self
-                        .app
-                        .wake
-                        .as_ref()
-                        .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
-                    ..Item::new(
-                        tr("修改唤醒键", "Change wake shortcut"),
-                        Command::Capture(Shortcut::Wake, None),
-                    )
-                },
-                Item {
-                    hint: if self.app.microphone.is_none() {
-                        tr("跟随系统", "System default")
-                    } else {
-                        tr("指定设备", "Custom device")
-                    }
-                    .into(),
-                    ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
-                },
-                Item {
-                    hint: self
-                        .app
-                        .attach
-                        .as_ref()
-                        .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
-                    ..Item::new(
-                        tr("附加所选文件", "Attach selected files"),
-                        Command::Capture(Shortcut::Attach, None),
-                    )
-                },
-            ],
+            rows,
         );
         panel.settings = true;
         panel
@@ -261,6 +277,14 @@ pub fn capture(key: &Key, mods: ModifiersState) -> Option<Chord> {
 
 impl Setting {
     pub fn save(&self, home: &Path) -> Result<()> {
+        self.save_with_voice(home, None)
+    }
+
+    pub fn save_with_voice(
+        &self,
+        home: &Path,
+        service: Option<&crate::voice::Service>,
+    ) -> Result<()> {
         let json = home.join("app.json");
         let jsonc = home.join("app.jsonc");
         let path = if jsonc.try_exists()? { &jsonc } else { &json };
@@ -284,6 +308,24 @@ impl Setting {
                 ("pinned_session", serde_json::to_string(id)?)
             }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
+            Self::VoiceWake(enabled) => {
+                // Consent applies only to the endpoints the user selected.
+                // Never enable a replacement service edited on disk while
+                // this menu was open. Switching off always remains safe.
+                if *enabled {
+                    let mut current = parse(&updated)?
+                        .1
+                        .voice_wake
+                        .context("missing voice service")?;
+                    let expected = service.context("voice service changed")?;
+                    current.enabled = expected.enabled;
+                    ensure!(
+                        &current == expected,
+                        "voice service changed, reload settings"
+                    );
+                }
+                ("voice_wake.enabled", enabled.to_string())
+            }
             Self::Microphone(id) => ("microphone", serde_json::to_string(id)?),
             Self::Shortcut(shortcut, None) => (shortcut.field(), "null".into()),
             Self::Shortcut(shortcut, Some(w)) => {
@@ -345,6 +387,12 @@ fn parse(source: &str) -> Result<(Vec<u8>, AppSettings)> {
 
 fn update_field(source: &mut String, name: &str, value: &str) -> Result<()> {
     let (data, _) = parse(source)?;
+    edit_object(source, &data, name, value)
+}
+
+// Offsets refer to the masked copy of the very same JSONC object.
+// Editing a nested switch cannot reserialize provider URLs or keywords.
+fn edit_object(source: &mut String, data: &[u8], name: &str, value: &str) -> Result<()> {
     let skip = |i: usize| {
         i + data[i..]
             .iter()
@@ -362,6 +410,14 @@ fn update_field(source: &mut String, name: &str, value: &str) -> Result<()> {
             serde_json::Deserializer::from_slice(&data[i..]).into_iter::<IgnoredAny>();
         current.next().context("missing value")??;
         let end = i + current.byte_offset();
+        if let Some((parent, child)) = name.split_once('.')
+            && field == parent
+        {
+            let mut nested = source[i..end].to_owned();
+            edit_object(&mut nested, &data[i..end], child, value)?;
+            source.replace_range(i..end, &nested);
+            return Ok(());
+        }
         if field == name {
             // A shortcut object may contain comments between keys. Keep
             // each comment near the replacement, including its newline.
@@ -406,6 +462,7 @@ fn update_field(source: &mut String, name: &str, value: &str) -> Result<()> {
     }
     // Inserting at the front leaves trailing comments, commas and the
     // original indentation of every existing key untouched.
+    ensure!(!name.contains('.'), "missing service configuration");
     let eol = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -522,6 +579,43 @@ mod tests {
         assert_eq!(
             parse(&fs::read_to_string(path)?)?.1.wake,
             Some(Wake::default())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn voice_wake_is_opt_in_and_toggling_keeps_the_service_object() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        let service = r#""url":"ws://localhost/wake", // detector
+            "turn_url":"http://localhost/turn","keywords":["Good morning"]"#;
+        fs::write(&path, format!(r#"{{"voice_wake":{{{service}}}}}"#))?;
+        assert!(
+            !parse(&fs::read_to_string(&path)?)?
+                .1
+                .voice_wake
+                .unwrap()
+                .enabled
+        );
+        let mut expected = parse(&fs::read_to_string(&path)?)?.1.voice_wake.unwrap();
+        for enabled in [true, false] {
+            Setting::VoiceWake(enabled).save_with_voice(home.path(), Some(&expected))?;
+            let updated = fs::read_to_string(&path)?;
+            assert!(updated.contains(service));
+            assert_eq!(parse(&updated)?.1.voice_wake.unwrap().enabled, enabled);
+        }
+        expected.url = "wss://other.example/wake".to_owned();
+        assert!(
+            Setting::VoiceWake(true)
+                .save_with_voice(home.path(), Some(&expected))
+                .is_err()
+        );
+        assert!(
+            !parse(&fs::read_to_string(&path)?)?
+                .1
+                .voice_wake
+                .unwrap()
+                .enabled
         );
         Ok(())
     }

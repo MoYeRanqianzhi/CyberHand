@@ -26,6 +26,7 @@ pub struct AppSettings {
     pub microphone: Option<String>,
     pub transcription: Option<Transcription>,
     pub speech: Option<Speech>,
+    pub voice_wake: Option<crate::voice::Service>,
 }
 
 impl Default for AppSettings {
@@ -38,6 +39,7 @@ impl Default for AppSettings {
             microphone: None,
             transcription: None,
             speech: None,
+            voice_wake: None,
         }
     }
 }
@@ -63,6 +65,9 @@ impl AppSettings {
 
     pub fn validate(&self) -> Result<()> {
         self.bindings()?;
+        if let Some(service) = &self.voice_wake {
+            service.validate()?;
+        }
         if let Some(id) = &self.pinned_session {
             ensure!(
                 cyberhand_computer_use::session::valid(id),

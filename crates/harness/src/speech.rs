@@ -20,13 +20,14 @@ use winit::event_loop::ActiveEventLoop;
 type Reply = oneshot::Sender<Result<Answer>>;
 
 pub struct Playback {
-    id: u64,
+    pub id: u64,
     stop: Option<oneshot::Sender<()>>,
     cancelled: Arc<AtomicBool>,
     // When a visible question owns the reply, finishing its narration must
     // neither answer it nor create a second prompt.
     pub receipt: Option<Reply>,
     pub question: Option<(String, Reply)>,
+    pub finished: bool,
 }
 
 impl Drop for Playback {
@@ -67,6 +68,7 @@ impl Engine {
             stop: Some(stop),
             receipt: None,
             question: None,
+            finished: false,
         });
         Ok(())
     }
@@ -123,9 +125,11 @@ impl App {
     /// A spoken question remains audio-only until the user explicitly
     /// invokes the editor. The main draft is never used as its answer.
     pub fn wake_editor(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
-        if let Some(view) = &self.delivery
+        self.listener = None;
+        if let Some(view) = &mut self.delivery
             && view.waiting()
         {
+            view.manual_reply();
             return view.focus();
         }
         if let Some((text, reply)) = self
@@ -135,7 +139,7 @@ impl App {
             .and_then(|p| p.question.take())
         {
             self.engine.playback = None;
-            return self.present(
+            self.present(
                 events,
                 Presentation {
                     card: Some(Card {
@@ -146,7 +150,11 @@ impl App {
                     wait_for_reply: true,
                     reply,
                 },
-            );
+            )?;
+            if let Some(view) = &mut self.delivery {
+                view.manual_reply();
+            }
+            return Ok(());
         }
         self.reveal(events, shortcut)
     }
@@ -166,6 +174,7 @@ impl App {
             );
         }
         if job.question.is_some() {
+            job.finished = true;
             if failed || !self.controls.available {
                 // If the user cannot hear a question or has no way to
                 // reopen the app, expose the same reply in a text window.

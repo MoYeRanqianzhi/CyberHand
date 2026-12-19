@@ -10,7 +10,9 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 cyberhand = { path = "../..", version = "0.1.0" }
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 bytemuck = "1"
 cosmic-text = "0.18.2"

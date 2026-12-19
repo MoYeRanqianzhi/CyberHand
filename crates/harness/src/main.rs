@@ -20,6 +20,7 @@ mod speech;
 mod thumbnail;
 mod tooltip;
 mod tray;
+mod voice;
 mod wake;
 
 use anyhow::{Context, Result};
@@ -932,6 +933,9 @@ struct App {
     menu: Option<tray::TrayMenu>,
     error: Option<anyhow::Error>,
     started: bool,
+    background: bool,
+    listener: Option<voice::Listener>,
+    voice_failed: bool,
     engine: runtime::Engine,
     pasting: Option<(WindowId, Instant)>,
     delivery: Option<delivery::Window>,
@@ -970,6 +974,18 @@ impl App {
             );
             menu.items[0].label = self.controls.tr("回答问题", "Answer question").into();
         }
+        if let Some(listener) = &self.listener {
+            let status = if listener.triggered {
+                self.controls.tr("正在听取指令", "Listening for speech")
+            } else {
+                self.controls
+                    .tr("语音唤醒已开启", "Listening for wake word")
+            };
+            menu.title = format!(
+                "CyberHand    {status}    {}",
+                controls::clean(&self.controls.selected)
+            );
+        }
         menu
     }
 
@@ -985,6 +1001,7 @@ impl App {
     }
 
     fn reveal(&mut self, events: &ActiveEventLoop, shortcut: bool) -> Result<()> {
+        self.listener = None;
         // A hotkey can arrive during attachment I/O. It may refocus
         // the editor, but cannot start a second take before admission.
         let shortcut = shortcut && !self.engine.preparing;
@@ -1059,6 +1076,8 @@ impl App {
     }
 
     fn reload(&mut self) -> Result<()> {
+        self.listener = None;
+        self.voice_failed = false;
         self.sequence = wake::Sequence::default();
         self.attach_sequence = wake::Sequence::default();
         self.controls
@@ -1081,7 +1100,10 @@ impl App {
                 .map_err(SettingsError::Register)?;
             requested = Some((previous, keys));
         }
-        if save && let Err(error) = cyberhand_config::home().and_then(|home| setting.save(&home)) {
+        if save
+            && let Err(error) = cyberhand_config::home()
+                .and_then(|home| setting.save_with_voice(&home, app.voice_wake.as_ref()))
+        {
             if let Some((previous, _)) = requested.as_ref() {
                 Self::bind(&mut self.tray, previous).map_err(SettingsError::Register)?;
             }
@@ -1096,12 +1118,21 @@ impl App {
         match setting {
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
+            Setting::VoiceWake(enabled) => {
+                if let Some(service) = &mut self.controls.app.voice_wake {
+                    service.enabled = enabled;
+                    self.listener = None;
+                    self.voice_failed = false;
+                }
+            }
             Setting::Shortcut(Shortcut::Wake, wake) => self.controls.app.wake = wake,
             Setting::Shortcut(Shortcut::Attach, attach) => self.controls.app.attach = attach,
             Setting::Microphone(device) => {
                 // Change the active interval only after a requested save
                 // succeeds. A write error leaves the current mic live.
                 self.controls.app.microphone = device;
+                self.listener = None;
+                self.voice_failed = false;
                 if let Some(v) = &mut self.preview {
                     v.recorder.select(self.controls.app.microphone.as_deref());
                     v.update();
@@ -1185,6 +1216,7 @@ impl App {
                 )?;
             }
             Hide | Quit | ConfirmExit => {
+                self.listener = None;
                 if let Some(v) = &mut self.preview
                     && let Some(previous) = v.previous.take()
                 {
@@ -1292,6 +1324,7 @@ impl App {
                     .to_owned()
                 } else {
                     if previous != c.app.pinned_session {
+                        self.listener = None;
                         self.delivery = None;
                         self.engine.dictation = None;
                         let input = self
@@ -1327,6 +1360,8 @@ impl App {
                 let c = &self.controls;
                 if destination && result.is_ok() {
                     self.engine.dictation = None;
+                    self.listener = None;
+                    self.voice_failed = false;
                 }
                 if previous != c.app.pinned_session {
                     self.delivery = None;
@@ -1394,6 +1429,10 @@ impl App {
                 .as_ref()
                 .is_some_and(|view| view.id() == id && view.can_paste());
             if reply || editor.is_some() {
+                if reply && let Some(view) = &mut self.delivery {
+                    view.manual_reply();
+                    self.listener = None;
+                }
                 self.pasting = Some((id, editor.map_or_else(Instant::now, |v| v.changed)));
                 let proxy = self.engine.proxy.clone().unwrap();
                 std::thread::Builder::new()
@@ -1510,6 +1549,16 @@ impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if !self.started {
             self.started = true;
+            // Background and hands-free launches do not need a surface,
+            // fonts or a graphics device until something must be shown.
+            if self.tray.is_some()
+                && !self.controls.failed
+                && !self.controls.wake_failed
+                && (self.background || self.listen_target_available())
+            {
+                self.sync_tray();
+                return;
+            }
             let result = self.show(events);
             self.check(events, result);
         }
@@ -1524,6 +1573,11 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Spoken(id, result) => {
                 self.spoken(events, id, result);
+                None
+            }
+            Event::Voice(id, signal) => {
+                let result = self.voice_event(events, id, signal);
+                self.check(events, result);
                 None
             }
             Event::Selection(source, start, files) => {
@@ -1655,6 +1709,10 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if !events.exiting() {
+            let result = self.sync_listener(events);
+            self.check(events, result);
+        }
         let now = Instant::now();
         let next = self.delivery.as_mut().and_then(|window| window.tick(now));
         if let Some(view) = &self.preview
@@ -1675,6 +1733,18 @@ impl ApplicationHandler<Event> for App {
 }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let background = match args.next() {
+        None => false,
+        Some(arg) if arg == "--background" && args.next().is_none() => true,
+        Some(arg) if arg == "--help" || arg == "-h" => {
+            println!(
+                "cyberhand-harness [--background]\n  --background    Start with the input hidden"
+            );
+            return Ok(());
+        }
+        _ => anyhow::bail!("usage: cyberhand-harness [--background]"),
+    };
     let events = EventLoop::<Event>::with_user_event().build()?;
     let tray = match Tray::start(events.create_proxy()) {
         Ok(Some(tray)) => Some(tray),
@@ -1686,6 +1756,7 @@ fn main() -> Result<()> {
     };
     let mut app = App {
         tray,
+        background,
         ..Default::default()
     };
     app.engine.proxy = Some(events.create_proxy());

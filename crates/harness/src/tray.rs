@@ -18,6 +18,7 @@ pub enum Event {
     Agent(u64, crate::runtime::Signal),
     Transcript(u64, anyhow::Result<String>),
     Spoken(u64, anyhow::Result<()>),
+    Voice(u64, crate::voice::Signal),
     Selection(
         crate::focus::Previous,
         std::time::Instant,

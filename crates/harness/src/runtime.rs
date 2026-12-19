@@ -124,7 +124,7 @@ pub struct Engine {
     pub proxy: Option<EventLoopProxy<Event>>,
     pub run: Option<Run>,
     pub preparing: bool,
-    resume: bool,
+    pub(super) preserve_draft: bool,
     pub dictation: Option<Dictation>,
     pub playback: Option<crate::speech::Playback>,
     pub(crate) sequence: u64,
@@ -372,7 +372,7 @@ impl App {
             Draft { parts, recording },
             action == Some(Action::Steer),
         )?;
-        self.engine.resume = resume;
+        self.engine.preserve_draft = resume;
         Ok(())
     }
 
@@ -410,6 +410,7 @@ impl App {
     }
 
     pub fn stop_request(&mut self) {
+        self.listener = None;
         self.engine.stop();
         self.delivery = None;
         if let Some(view) = &mut self.preview {
@@ -428,7 +429,11 @@ impl App {
         self.sync_tray();
     }
 
-    fn request_problem(&mut self, events: &ActiveEventLoop, error: anyhow::Error) -> Result<()> {
+    pub(super) fn request_problem(
+        &mut self,
+        events: &ActiveEventLoop,
+        error: anyhow::Error,
+    ) -> Result<()> {
         let c = &self.controls;
         let message = if let Some(e) = error.downcast_ref::<agent::UnsupportedModality>() {
             format!(
@@ -487,7 +492,7 @@ impl App {
 
     fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
-        if !self.engine.resume {
+        if !self.engine.preserve_draft {
             let input = self
                 .preview
                 .as_mut()

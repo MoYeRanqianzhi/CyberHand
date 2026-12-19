@@ -7,8 +7,8 @@ use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
-use tokio::sync::oneshot;
-use zeroize::Zeroize;
+use tokio::sync::{mpsc, oneshot};
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "linux")]
 #[path = "audio/linux.rs"]
@@ -90,7 +90,7 @@ impl Speaker {
 // The system audio engine converts the selected capture endpoint into one
 // signed 16-bit voice channel. Limit a take to ten minutes (19.2 MB). The
 // vector reserves once on the worker and touches pages only as they fill.
-const RATE: usize = 16_000;
+pub const RATE: usize = 16_000;
 const LIMIT: usize = RATE * 600;
 const BLOCK: usize = RATE / 100;
 pub const BARS: usize = 32;
@@ -139,6 +139,7 @@ impl Meter {
 struct Take {
     pcm: Vec<i16>,
     meter: Arc<Meter>,
+    stream: Option<(mpsc::Sender<Packet>, Arc<Interval>)>,
 }
 
 impl Drop for Take {
@@ -153,12 +154,40 @@ impl Take {
     fn new(meter: Arc<Meter>) -> Result<Self> {
         let mut pcm = Vec::new();
         pcm.try_reserve_exact(LIMIT)?;
-        Ok(Self { pcm, meter })
+        Ok(Self {
+            pcm,
+            meter,
+            stream: None,
+        })
     }
 
     // A device may split or combine blocks arbitrarily. Complete a
     // partially filled block after resume without adding a silent gap.
     fn append(&mut self, packet: Option<&[i16]>, frames: usize) {
+        if let Some((tx, interval)) = &self.stream {
+            // Continuous listening never accumulates a take or a waveform
+            // history. Stop on a stalled consumer instead of splicing two
+            // unrelated pieces of speech across a missing packet.
+            let mut sent = 0;
+            while sent < frames && !interval.stopped() {
+                let n = (PACKET - self.pcm.len()).min(frames - sent);
+                match packet {
+                    Some(src) => self.pcm.extend_from_slice(&src[sent..sent + n]),
+                    None => self.pcm.resize(self.pcm.len() + n, 0),
+                }
+                sent += n;
+                if self.pcm.len() == PACKET {
+                    let mut frame = Zeroizing::new([0; PACKET]);
+                    frame.copy_from_slice(&self.pcm);
+                    self.pcm.as_mut_slice().zeroize();
+                    self.pcm.clear();
+                    if tx.try_send(frame).is_err() {
+                        interval.cancel();
+                    }
+                }
+            }
+            return;
+        }
         let start = self.pcm.len();
         let count = frames.min(LIMIT - start);
         match packet {
@@ -242,6 +271,56 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
 }
 
 pub type Recording = oneshot::Receiver<Vec<u8>>;
+
+/// The wake service accepts 40 ms PCM packets. This channel is separate
+/// from the editor's resumable take, so standby audio cannot be exported
+/// with a typed request or a manual recording.
+pub const PACKET: usize = RATE / 25;
+pub type Packet = Zeroizing<[i16; PACKET]>;
+
+pub struct Stream {
+    interval: Arc<Interval>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pub packets: mpsc::Receiver<Packet>,
+}
+
+impl Stream {
+    pub fn start(device: Option<String>) -> Result<Self> {
+        let meter = Arc::<Meter>::default();
+        let interval = Arc::new(Interval::new(meter.clone(), device)?);
+        let (tx, packets) = mpsc::channel(8);
+        let active = interval.clone();
+        let worker = std::thread::Builder::new()
+            .name("wake-microphone".into())
+            .spawn(move || {
+                let mut take = Take {
+                    pcm: Vec::with_capacity(PACKET),
+                    meter,
+                    stream: Some((tx, active.clone())),
+                };
+                if !active.stopped() {
+                    let _ = platform::capture(&active, &mut take);
+                }
+            })?;
+        Ok(Self {
+            interval,
+            worker: Some(worker),
+            packets,
+        })
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.interval.cancel();
+        // This stream lives on the detector thread. Wait here, away from
+        // the event loop, so a completed take never races the next wake
+        // connection for a microphone that is still being released.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 enum Request {
     Listen(Arc<Interval>),
@@ -496,6 +575,29 @@ pub fn test_bars() -> [f32; BARS] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_reblocks_fragmented_device_input_and_stops_on_backpressure() -> Result<()> {
+        let meter = Arc::<Meter>::default();
+        let interval = Arc::new(Interval::new(meter.clone(), None)?);
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut take = Take {
+            pcm: Vec::with_capacity(PACKET),
+            meter,
+            stream: Some((tx, interval.clone())),
+        };
+        take.append(Some(&[42; 127]), 127);
+        take.append(None, PACKET - 127 + 1);
+        let packet = rx.try_recv().unwrap();
+        assert!(packet[..127].iter().all(|v| *v == 42));
+        assert!(packet[127..].iter().all(|v| *v == 0));
+        assert_eq!(take.pcm, [0]);
+        assert!(!interval.stopped());
+        take.append(None, 3 * PACKET);
+        assert!(interval.stopped());
+        assert_eq!(take.meter.samples.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
 
     #[test]
     fn playback_queue_distinguishes_a_network_gap_from_end_of_stream() {
