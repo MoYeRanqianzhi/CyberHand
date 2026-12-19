@@ -153,7 +153,7 @@ impl Payload {
         ensure!(preceding[0] == b'\n', "offset is not a journal event ID");
         let mut line = Vec::new();
         let (at, entry) = read_head(&mut reader, &mut line)?.context("missing inline payload")?;
-        Entry::validate_position(entry.id, id, 2)?;
+        Entry::validate_position(entry.id, id)?;
         reader.seek_relative(-((line.len() - at - FIELD.len()) as i64))?;
         Ok((entry, Self { reader }))
     }
@@ -303,12 +303,15 @@ mod tests {
 
     #[test]
     fn payload_endings_are_validated_across_blocks_without_decoding_the_archive() -> Result<()> {
-        let head = r#"{"id":1,"role":"user","text":"sample","base64":""#;
+        let head = r#"{"id":1,"timestamp_ms":0,"role":"user","text":"sample","base64":""#;
         for end in BLOCK - 2..=BLOCK + 2 {
             let line = format!("{head}{}\"}}\n", "A".repeat(end - head.len()));
             let mut buf = vec![];
             assert_eq!(read_metadata(&mut line.as_bytes(), &mut buf)?, line.len());
-            assert_eq!(buf, b"{\"id\":1,\"role\":\"user\",\"text\":\"sample\"}\n");
+            assert_eq!(
+                buf,
+                b"{\"id\":1,\"timestamp_ms\":0,\"role\":\"user\",\"text\":\"sample\"}\n"
+            );
             for bad in [b'\\', b'"', b'\t', 0xff] {
                 let mut broken = line.clone().into_bytes();
                 broken[end - 1] = bad;

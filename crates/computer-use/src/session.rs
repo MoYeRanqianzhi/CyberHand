@@ -19,25 +19,36 @@ use uuid::Uuid;
 mod payload;
 pub use payload::{Payload, read_metadata};
 
+const LOG_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Metadata {
-    #[serde(default)]
     version: u32,
-    #[serde(default)]
     timestamp_ms: u64,
     session: String,
-    #[serde(default)]
     caller: String,
     dir: String,
+}
+
+impl Metadata {
+    /// Only select journals that can be opened in this format. Validate
+    /// the header before considering any write, including tail recovery.
+    fn parse(line: &str) -> Result<Self> {
+        let header: Self = serde_json::from_str(line).context("invalid task header")?;
+        ensure!(
+            header.version == LOG_VERSION,
+            "unsupported task log version {}",
+            header.version
+        );
+        Ok(header)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Entry {
     /// The byte position in this task's append-only stream is also its
     /// stable ID. A direct operation needs no sequence file or history scan.
-    #[serde(default)]
     pub id: u64,
-    #[serde(default)]
     pub timestamp_ms: u64,
     pub role: String,
     pub text: String,
@@ -68,20 +79,18 @@ fn timestamp_ms() -> u64 {
 }
 
 impl Entry {
-    fn parse(line: &[u8], offset: u64, version: u32) -> Result<Self> {
-        let mut entry: Self = serde_json::from_slice(line)
+    fn parse(line: &[u8], offset: u64) -> Result<Self> {
+        let entry: Self = serde_json::from_slice(line)
             .with_context(|| format!("invalid task record at byte {offset}"))?;
-        Self::validate_position(entry.id, offset, version)?;
-        entry.id = offset;
+        Self::validate_position(entry.id, offset)?;
         Ok(entry)
     }
 
-    fn validate_position(id: u64, offset: u64, version: u32) -> Result<()> {
-        // Only legacy journals can contain records written without IDs.
-        // In v2 the header occupies byte zero, so an absent or zero ID
-        // cannot identify an event, even in a completely archived prefix.
+    fn validate_position(id: u64, offset: u64) -> Result<()> {
+        // Checkpoint boundaries and audio reads both address the physical
+        // start of an event, even after the event leaves the active history.
         ensure!(
-            id == offset || (version < 2 && id == 0),
+            id == offset,
             "invalid task record position at byte {offset}"
         );
         Ok(())
@@ -107,9 +116,7 @@ impl Entry {
 /// and the byte offsets still eligible for retention survive the scan.
 #[derive(Deserialize)]
 struct IndexedEntry<'a> {
-    #[serde(default)]
     id: u64,
-    #[serde(default)]
     timestamp_ms: u64,
     #[serde(borrow)]
     role: Cow<'a, str>,
@@ -132,7 +139,7 @@ impl Projection {
     /// Small logs fit comfortably in one pass. For long ones, find the
     /// surviving range first so a checkpoint at EOF never requires keeping
     /// every preceding action in memory. The task lock covers both reads.
-    fn read(file: &mut File, start: u64, end: u64, version: u32) -> Result<Self> {
+    fn read(file: &mut File, start: u64, end: u64) -> Result<Self> {
         const BLOCK: usize = 64 << 10;
         let mut result = Self::default();
         file.seek(SeekFrom::Start(start))?;
@@ -147,10 +154,10 @@ impl Projection {
                 let n = payload::read_line(&mut reader, &mut line)?;
                 let event: IndexedEntry<'_> = serde_json::from_slice(&line)
                     .with_context(|| format!("invalid task record at byte {offset}"))?;
-                Entry::validate_position(event.id, offset, version)?;
+                Entry::validate_position(event.id, offset)?;
                 if event.role == "compaction" {
                     let checkpoint = Entry {
-                        id: offset,
+                        id: event.id,
                         timestamp_ms: event.timestamp_ms,
                         role: event.role.into_owned(),
                         text: event.text.into_owned(),
@@ -182,7 +189,7 @@ impl Projection {
         while offset < end {
             line.clear();
             let n = payload::read_line(&mut reader, &mut line)?;
-            let event = Entry::parse(&line, offset, version)?;
+            let event = Entry::parse(&line, offset)?;
             offset += n as u64;
             if event.role != "compaction" {
                 result.history.push(event);
@@ -220,13 +227,13 @@ impl GoalIndex {
     // observes a goal appended by another process after many direct actions.
     fn first(
         &self,
-        meta: &Metadata,
+        session: &str,
         reader: &mut BufReader<File>,
         start: u64,
         end: u64,
         buffered: bool,
     ) -> Result<Option<Entry>> {
-        let task = Uuid::parse_str(&meta.session)?;
+        let task = Uuid::parse_str(session)?;
         let mut offset = match self.0.get() {
             Some((previous, at)) if previous == task && (start..=end).contains(&at) => at,
             _ => start,
@@ -244,7 +251,7 @@ impl GoalIndex {
         while offset < end {
             line.clear();
             let n = payload::read_line(reader, &mut line)?;
-            let event = Entry::parse(&line, offset, meta.version)?;
+            let event = Entry::parse(&line, offset)?;
             if event.role == "user" {
                 found = Some(event);
                 break;
@@ -557,7 +564,7 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
             // A task that never opened its desktop has no resumable work.
             continue;
         }
-        let Ok(m) = serde_json::from_str::<Metadata>(&line) else {
+        let Ok(m) = Metadata::parse(&line) else {
             continue;
         };
         let matches = if caller.is_empty() {
@@ -601,18 +608,16 @@ impl Session {
         let mut reader = BufReader::with_capacity(1024, file.take(64 * 1024));
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        let meta: Metadata = serde_json::from_str(&line)?;
-        ensure!(
-            meta.session == id && meta.version <= 2,
-            "invalid session header"
-        );
+        let meta = Metadata::parse(&line)?;
+        ensure!(meta.session == id, "session ID mismatch");
+        let start = line.len() as u64;
         let mut line = line.into_bytes();
         line.clear();
         let first_request = reader
             .read_until(b'\n', &mut line)
             .ok()
             .and_then(|_| payload::preview(&mut line))
-            .filter(|entry| entry.role == "user")
+            .filter(|entry| entry.id == start && entry.role == "user")
             .map(|entry| entry.text.chars().take(140).collect());
         Ok(Summary {
             id: meta.session,
@@ -689,7 +694,7 @@ impl Session {
         let (log, end) = if create {
             let mut f = private_file(&path, true)?;
             let meta = Metadata {
-                version: 2,
+                version: LOG_VERSION,
                 timestamp_ms: timestamp_ms(),
                 session: id.clone(),
                 caller,
@@ -705,9 +710,8 @@ impl Session {
             let mut reader = BufReader::new(f);
             let mut header = String::new();
             ensure!(reader.read_line(&mut header)? != 0, "empty task");
-            let meta: Metadata = serde_json::from_str(&header)?;
+            let meta = Metadata::parse(&header)?;
             ensure!(meta.session == id, "session ID mismatch");
-            ensure!(meta.version <= 2, "unsupported task log version");
             let start = header.len() as u64;
             // A complete buffered suffix also proves the file cursor is
             // at EOF. A short read, missing newline or larger log still
@@ -718,7 +722,7 @@ impl Session {
             let end = if buffered {
                 len
             } else {
-                prepare_append(reader.get_mut(), &path, start, len, meta.version)?
+                prepare_append(reader.get_mut(), &path, start, len)?
             };
             let start = start + u64::from(!header.ends_with('\n'));
             // A direct action only needs the first goal when it has a title.
@@ -727,7 +731,7 @@ impl Session {
                 History::Header => {}
                 History::FirstGoal(index) => {
                     projection.history.extend(index.first(
-                        &meta,
+                        &id,
                         &mut reader,
                         start,
                         end,
@@ -735,7 +739,7 @@ impl Session {
                     )?);
                 }
                 History::All => {
-                    projection = Projection::read(reader.get_mut(), start, end, meta.version)?;
+                    projection = Projection::read(reader.get_mut(), start, end)?;
                 }
             }
             (reader.into_inner(), end)
@@ -928,13 +932,7 @@ fn save_goal(goal: &mut Option<String>, removed: &[Entry]) {
 /// last line requires a backwards scan. Preserve the exact damaged suffix
 /// privately before restoring a valid boundary. Interior corruption must
 /// remain visible to a reader instead of being silently discarded.
-fn prepare_append(
-    file: &mut File,
-    path: &Path,
-    header: u64,
-    len: u64,
-    version: u32,
-) -> Result<u64> {
+fn prepare_append(file: &mut File, path: &Path, header: u64, len: u64) -> Result<u64> {
     file.seek(SeekFrom::End(-1))?;
     let mut last = [0];
     file.read_exact(&mut last)?;
@@ -963,7 +961,7 @@ fn prepare_append(
     } else {
         match serde_json::from_slice::<Entry>(&suffix) {
             Ok(entry) => {
-                Entry::validate_position(entry.id, start, version)?;
+                Entry::validate_position(entry.id, start)?;
                 false
             }
             Err(error) if error.is_eof() => true,
@@ -1338,43 +1336,38 @@ mod tests {
     }
 
     #[test]
-    fn legacy_offsets_survive_a_new_checkpoint_and_interior_damage_is_not_repaired() -> Result<()> {
+    fn only_current_journals_can_be_selected_or_repaired() -> Result<()> {
         let home = tempfile::tempdir()?;
         let root = home.path().join("sessions");
-        fs::create_dir(&root)?;
-        let id = Uuid::new_v4().to_string();
-        let path = root.join(format!("{id}.jsonl"));
-        let header = serde_json::json!({"session":id,"dir":"dir"});
-        let prefix = format!("{header}\r\n{{\"role\":\"user\",\"text\":\"画一幅画\"}}\r\n");
-        let original = format!("{prefix}{{\"role\":\"action\",\"text\":\"first line\"}}\n");
-        fs::write(&path, &original)?;
-        let open = || {
-            Session::open(
-                home.path(),
-                Some(id.clone()),
-                false,
-                String::new(),
-                "dir".into(),
-            )
-        };
-        let mut session = open()?;
-        assert_eq!(session.history[1].id, prefix.len() as u64);
-        session.record_event(
-            "compaction",
-            "started",
-            serde_json::json!({"first_kept_id":prefix.len()}),
-        )?;
-        drop(session);
-        let restored = open()?;
-        assert_eq!(restored.archived_goal(), Some("画一幅画"));
-        assert_eq!(restored.history[0].text, "first line");
-        drop(restored);
-        let mut bytes = fs::read(&path)?;
-        assert!(bytes.starts_with(original.as_bytes()));
-        bytes[prefix.len()] = b'!';
-        fs::write(&path, &bytes)?;
-        assert!(open().is_err());
-        assert_eq!(fs::read(path)?, bytes);
+        let open = |id| Session::open(home.path(), id, false, "a".into(), "dir".into());
+        let mut task = open(None)?;
+        let id = task.id.clone();
+        let path = task.log_path().to_owned();
+        task.record("user", "original")?;
+        drop(task);
+
+        // Make the event valid at its actual offset but omit its newline.
+        // A rejected header must prevent even a one-byte tail repair.
+        let original = fs::read_to_string(&path)?;
+        let (header, event) = original.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(header)?;
+        let mut event: Value = serde_json::from_str(event)?;
+        for version in [None, Some(0), Some(1), Some(3)] {
+            if let Some(version) = version {
+                header["version"] = version.into();
+            } else {
+                header.as_object_mut().unwrap().remove("version");
+            }
+            let prefix = format!("{header}\n");
+            event["id"] = prefix.len().into();
+            let bytes = format!("{prefix}{event}");
+            fs::write(&path, &bytes)?;
+            assert!(Session::summary(home.path(), &id).is_err());
+            assert!(Session::recent(home.path(), 1)?.is_empty());
+            assert!(latest(&root, "a", "dir").is_err());
+            assert!(open(Some(id.clone())).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bytes);
+        }
         Ok(())
     }
 
@@ -1472,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn versioned_events_require_their_own_position_on_every_read_path() -> Result<()> {
+    fn events_require_their_own_position_on_every_read_path() -> Result<()> {
         let home = tempfile::tempdir()?;
         let task = Session::open(home.path(), None, false, "a".into(), "dir".into())?;
         let path = task.log_path().to_owned();
@@ -1490,10 +1483,11 @@ mod tests {
             )
         };
         let index = GoalIndex::default();
-        for field in ["", r#""id":0,"#] {
-            let line = format!(r#"{{{field}"role":"user","text":"unverified goal"}}"#);
+        for field in ["", r#""id":0,"#, r#""id":1,"#] {
+            let line =
+                format!(r#"{{{field}"timestamp_ms":0,"role":"user","text":"unverified goal"}}"#);
             // A final JSON object missing only its newline must also pass
-            // the version checks before recovery is allowed to modify it.
+            // the position check before recovery is allowed to modify it.
             let tail = format!("{header}{line}");
             fs::write(&path, &tail)?;
             assert!(open(History::Header).is_err());
@@ -1501,6 +1495,7 @@ mod tests {
             for padding in [0, 65536] {
                 let journal = format!("{tail}{}\n", " ".repeat(padding));
                 fs::write(&path, &journal)?;
+                assert!(Session::summary(home.path(), &id)?.first_request.is_none());
                 assert!(open(History::All).is_err());
                 assert!(open(History::FirstGoal(&index)).is_err());
                 assert_eq!(fs::read_to_string(&path)?, journal);
@@ -1517,7 +1512,7 @@ mod tests {
         let path = task.log_path().to_owned();
         let id = task.id.clone();
         task.log
-            .write_all(br#"{"id":1,"role":"user","text":"keep me"}"#)?;
+            .write_all(br#"{"id":1,"timestamp_ms":0,"role":"user","text":"keep me"}"#)?;
         drop(task);
         let bytes = fs::read(&path)?;
         assert!(open(Some(id)).is_err());
