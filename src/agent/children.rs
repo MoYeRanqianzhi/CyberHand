@@ -181,6 +181,7 @@ impl Host {
             if text.len() > 65536 {
                 text.truncate(text.floor_char_boundary(65536));
                 text.push_str("\n[truncated]");
+                text.shrink_to_fit();
             }
             records.push(Record::new(position, text));
         }

@@ -144,8 +144,7 @@ pub(super) fn answer(input: &mut Vec<Arc<Part>>, label: &str, audio: Arc<Part>) 
 
 pub(super) fn instruction(id: u64, label: &str, audio: Arc<Part>) -> Record {
     Record {
-        id,
-        text: label.into(),
         input: vec![audio],
+        ..Record::new(id, label)
     }
 }

@@ -23,6 +23,9 @@ pub struct Record {
     /// Explicit user input following the description or the live tool
     /// results. Only include content eligible for replay and summarization.
     pub input: Vec<Arc<Part>>,
+    /// Optional, in-memory continuation from the same provider and session.
+    /// The summarizer always uses the description and explicit input above.
+    pub replay: Option<Exchange>,
 }
 
 impl Record {
@@ -31,11 +34,20 @@ impl Record {
             id,
             text: text.into(),
             input: vec![],
+            replay: None,
         }
     }
 
     fn input_tokens(&self) -> u64 {
-        self.input.iter().map(|part| part.estimated_tokens()).sum()
+        if self.input.is_empty() {
+            0
+        } else {
+            8 + self
+                .input
+                .iter()
+                .map(|part| part.estimated_tokens())
+                .sum::<u64>()
+        }
     }
 }
 
@@ -184,6 +196,11 @@ pub trait Runtime {
 
     /// Delivered only after the provider validates the entire response.
     fn citations(&mut self, _sources: &[String]) {}
+
+    /// Optionally retain a complete turn across requests in the same
+    /// conversation. The exchange excludes observations and user media.
+    /// A one-shot receipt never reaches this callback.
+    fn remember(&mut self, _id: u64, _exchange: &Exchange) {}
 }
 
 #[derive(Default)]
@@ -219,7 +236,7 @@ async fn complete(
     session: &str,
     instructions: &str,
     user: &str,
-    history: &[Vec<Arc<Part>>],
+    history: &[Exchange],
     max_bytes: usize,
     usage: &mut Usage,
 ) -> Result<String> {
@@ -235,10 +252,7 @@ async fn complete(
     let input = estimate(instructions)
         + estimate(user)
         + 16
-        + history
-            .iter()
-            .map(|parts| 8 + parts.iter().map(|p| p.estimated_tokens()).sum::<u64>())
-            .sum::<u64>();
+        + history.iter().map(Exchange::estimated_tokens).sum::<u64>();
     let limit = budget
         .output_limit(input)?
         .unwrap_or(u32::MAX)
@@ -313,6 +327,7 @@ pub async fn run<R: Runtime>(
         for record in runtime.updates().await? {
             let exchange =
                 Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
+            runtime.remember(record.id, &exchange);
             transcript.push(exchange, record, Usage::default(), false);
         }
         if !recovering
@@ -456,6 +471,9 @@ pub async fn run<R: Runtime>(
                 one_shot,
             } => {
                 let exchange = Exchange::new(batch, text, outputs)?;
+                if !one_shot {
+                    runtime.remember(record.id, &exchange);
+                }
                 transcript.push(exchange, record, usage, one_shot);
             }
         }

@@ -79,8 +79,8 @@ struct Pair {
 // the next user message is appended.
 const CONVERSATION: &str = "Conversation in chronological order. Follow the latest user request and applicable earlier instructions. Verify uncertain outcomes before repeating actions.";
 
-fn text_message(text: impl Into<String>) -> Vec<Arc<Part>> {
-    vec![Arc::new(Part::Text { text: text.into() })]
+fn text_message(text: impl Into<String>) -> Exchange {
+    Exchange::user(vec![Arc::new(Part::Text { text: text.into() })])
 }
 
 // Concatenate ordinary text as before. Break only at explicit user input
@@ -104,7 +104,7 @@ impl<'a> Excerpts<'a> {
 
     // Pack adjacent utterances into one summary when possible. Never slice
     // compressed media at a byte boundary or silently drop an oversized part.
-    fn take(&mut self, mut room: u64, input: &mut String) -> Result<Vec<Vec<Arc<Part>>>> {
+    fn take(&mut self, mut room: u64, input: &mut String) -> Result<Vec<Exchange>> {
         let mut messages = vec![];
         let mut progress = false;
         while let Some((text, parts)) = self.groups.front_mut() {
@@ -145,7 +145,7 @@ impl<'a> Excerpts<'a> {
                 messages.push(text_message(text));
             }
             if !parts.is_empty() {
-                messages.push(parts.to_vec());
+                messages.push(Exchange::user(parts.to_vec()));
             }
             progress = true;
         }
@@ -162,7 +162,7 @@ pub(super) struct Transcript {
     local: String,
     fixed: u64,
     user: String,
-    messages: Vec<Vec<Arc<Part>>>,
+    messages: Vec<Exchange>,
     base: u64,
     pairs: VecDeque<Pair>,
     exchanges: VecDeque<Exchange>,
@@ -219,9 +219,14 @@ impl Transcript {
             // Never concatenate later records into the last text block of
             // an older message. Its bytes and its boundary are cacheable.
             for record in &self.history.records {
-                self.messages.push(text_message(&record.text));
-                if !record.input.is_empty() {
-                    self.messages.push(record.input.clone());
+                if let Some(exchange) = &record.replay {
+                    self.messages
+                        .push(exchange.clone().with_input(&record.input));
+                } else {
+                    self.messages.push(text_message(&record.text));
+                    if !record.input.is_empty() {
+                        self.messages.push(Exchange::user(record.input.clone()));
+                    }
                 }
             }
             if !self.local.is_empty() {
@@ -235,12 +240,7 @@ impl Transcript {
                 + self
                     .messages
                     .iter()
-                    .map(|parts| {
-                        8 + parts
-                            .iter()
-                            .map(|part| part.estimated_tokens())
-                            .sum::<u64>()
-                    })
+                    .map(Exchange::estimated_tokens)
                     .sum::<u64>();
             return;
         }
@@ -269,7 +269,7 @@ impl Transcript {
         self.base = self.fixed + estimate(&self.user);
     }
 
-    pub fn history(&self) -> &[Vec<Arc<Part>>] {
+    pub fn history(&self) -> &[Exchange] {
         &self.messages
     }
 
@@ -300,7 +300,7 @@ impl Transcript {
         self.one_shot = one_shot;
         let count = exchange.output_count() as u64;
         let input = record.input_tokens();
-        let tokens = (exchange.byte_len() as u64).div_ceil(4) + 24 * count + input;
+        let tokens = exchange.estimated_tokens() + input;
         self.live += tokens;
         let result = (exchange.output_bytes() as u64).div_ceil(4) + 8 * count + input;
         self.measured = if usage.input_tokens != 0 {
@@ -333,7 +333,11 @@ impl Transcript {
             .records
             .iter()
             .map(|e| {
-                estimate(&e.text) + e.input_tokens() + if self.ordered_content { 8 } else { 1 }
+                let body = e.replay.as_ref().map_or_else(
+                    || estimate(&e.text) + if self.ordered_content { 8 } else { 1 },
+                    Exchange::estimated_tokens,
+                );
+                body + e.input_tokens()
             })
             .chain(self.pairs.iter().map(|p| p.tokens));
         let request = if self.ordered_content {

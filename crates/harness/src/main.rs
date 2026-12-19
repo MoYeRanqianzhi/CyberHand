@@ -1342,6 +1342,7 @@ impl App {
                     .to_owned()
                 } else {
                     if previous != c.app.pinned_session {
+                        self.engine.conversation = Default::default();
                         self.listener = None;
                         self.delivery = None;
                         self.engine.dictation = None;
@@ -1382,6 +1383,7 @@ impl App {
                     self.voice_failed = false;
                 }
                 if previous != c.app.pinned_session {
+                    self.engine.conversation = Default::default();
                     self.delivery = None;
                     self.preview
                         .as_mut()

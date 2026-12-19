@@ -503,7 +503,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
     use cyberhand::{
         agent::{
             self, Message, Part,
-            interaction::{Answer, Event, Interaction},
+            interaction::{Answer, Conversation, Event, Interaction},
         },
         config::Config,
     };
@@ -511,6 +511,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
         let peer = Peer::new().await?;
         peer.configure(json!({"model":profile}))?;
         let home = peer.root.path();
+        let conversation = Conversation::default();
         let audio = |data| Part::Audio {
             mime: "audio/wav".into(),
             data,
@@ -527,7 +528,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
                 voice: true,
                 content: vec![audio(vec![1, 2, 3])],
             },
-            ui,
+            ui.with_conversation(conversation.clone()),
         );
         let model = async {
             let Some(Event::Ready { accept, .. }) = events.recv().await else {
@@ -580,6 +581,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             let more = peer.request().await?;
             more.extends(&prefix);
             assert_eq!(more.audio(), ["AQID", "BAUG", "BwgJ"]);
+            let last_complete = more.prefix();
 
             // Stop while the second question is still open. The first
             // answer must survive even without a complete tool receipt.
@@ -617,9 +619,9 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             let stopped = peer.request().await?;
             assert!(stopped.audio().is_empty() && stopped.body.get("tools").is_none());
             stopped.say("Stopped.").await?;
-            Ok::<_, anyhow::Error>(initial)
+            Ok::<_, anyhow::Error>(last_complete)
         };
-        let (result, initial) = timeout(Duration::from_secs(20), async {
+        let (result, last_complete) = timeout(Duration::from_secs(20), async {
             tokio::try_join!(Box::pin(run), model)
         })
         .await??;
@@ -645,7 +647,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
                 voice: true,
                 content: vec![audio(vec![19, 20, 21])],
             },
-            ui,
+            ui.with_conversation(conversation),
         );
         let model = async {
             let Some(Event::Ready { accept, .. }) = events.recv().await else {
@@ -653,7 +655,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             };
             accept.send(Ok(())).unwrap();
             let resumed = peer.request().await?;
-            resumed.extends(&initial);
+            resumed.extends(&last_complete);
             assert_eq!(
                 resumed.audio(),
                 ["AQID", "BAUG", "BwgJ", "DQ4P", "FhcY", "ExQV"]
@@ -753,6 +755,122 @@ async fn retry_preserves_unseen_speech_and_does_not_ask_twice() -> Result<()> {
     assert_eq!(resumed.audio(), ["AQID", "BAUG"]);
     resumed.handoff("ok").await?;
     end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn live_prefix_is_bound_to_one_unchanged_journal_and_model_route() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Conversation, Event, Interaction},
+        },
+        config::Config,
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let conversation = Conversation::default();
+    let mut session = None;
+    let mut prefix = Value::Null;
+    for step in [
+        "first", "same", "key", "route", "schema", "external", "rewrite", "compact", "after", "new",
+    ] {
+        let (_, ui) = Interaction::new(false, |event| {
+            if let Event::Ready { accept, .. } = event {
+                accept.send(Ok(())).unwrap();
+            }
+            Ok(())
+        });
+        if step == "key" {
+            peer.write("auth.json", json!({"local":{"api_key":"loopback-account"}}))?;
+        }
+        let mut config = Config::read(home)?;
+        if !matches!(step, "first" | "same" | "key") {
+            config.models.get_mut("local/main").unwrap().base_url = format!("{}/route", peer.url());
+        }
+        if step == "external" {
+            let external = peer
+                .start(
+                    &["--session", session.as_deref().unwrap(), "elsewhere"],
+                    None,
+                )
+                .await?;
+            let request = peer.request().await?;
+            assert!(!request.body.to_string().contains("volatile-value-"));
+            request.handoff("external handoff").await?;
+            end(external, true).await?;
+        }
+        if step == "rewrite" {
+            // A concurrent editor can leave a valid journal with the same
+            // byte offsets while changing what a previous event meant.
+            let id = session.as_deref().unwrap();
+            let path = home.join(format!("agent/sessions/{id}.jsonl"));
+            let before = fs::read_to_string(&path)?;
+            let after = before.replace("external handoff", "modified handoff");
+            assert_ne!(before, after);
+            assert_eq!(before.len(), after.len());
+            fs::write(path, after)?;
+        }
+        let options = agent::Options {
+            session: if step == "new" { None } else { session.clone() },
+            no_shell: !matches!(step, "first" | "same" | "key" | "route"),
+            ..Default::default()
+        };
+        let run = agent::run_interactive(
+            home.to_owned(),
+            config,
+            options,
+            Message {
+                voice: false,
+                content: vec![Part::Text { text: step.into() }],
+            },
+            ui.with_conversation(conversation.clone()),
+        );
+        let model = async {
+            let request = peer.request().await?;
+            if matches!(step, "same" | "compact") {
+                request.extends(&prefix);
+                assert!(request.body.to_string().contains("volatile-value-"));
+            } else {
+                assert!(
+                    !request.body.to_string().contains("volatile-value-"),
+                    "{step}"
+                );
+            }
+            if step == "after" {
+                assert!(request.body.to_string().contains("saved checkpoint"));
+            }
+            if step == "rewrite" {
+                assert!(request.body.to_string().contains("modified handoff"));
+            }
+            let next = if step == "compact" {
+                request
+                    .calls(&[("compact", json!({"summary":"saved checkpoint"}))])
+                    .await?;
+                let next = peer.request().await?;
+                assert!(!next.body.to_string().contains("volatile-value-"));
+                next
+            } else {
+                let dir = request.workspace();
+                fs::create_dir_all(&dir)?;
+                fs::write(dir.join("note.txt"), format!("volatile-value-{step}"))?;
+                request
+                    .calls(&[("read", json!({"path":"note.txt"}))])
+                    .await?;
+                peer.request().await?
+            };
+            prefix = next.prefix();
+            next.handoff("accepted").await
+        };
+        let (result, ()) = timeout(Duration::from_secs(12), async {
+            tokio::try_join!(Box::pin(run), model)
+        })
+        .await??;
+        let journal = peer.history(&result)?;
+        assert!(!journal.contains("volatile-value-") && !journal.contains("loopback-account"));
+        session = Some(result["session"].as_str().unwrap().to_owned());
+    }
     Ok(())
 }
 

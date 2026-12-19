@@ -22,98 +22,112 @@ impl Client {
         item
     }
 
+    // Each retained group uses exactly the same serializer as a live
+    // turn. Provider continuation blocks stay attached to the tool batch.
+    fn append_turn(&self, items: &mut Vec<Value>, turn: &super::Turn) -> Result<()> {
+        let batch = &turn.batch;
+        if batch.calls.is_empty() {
+            // A hosted search can finish with ordinary text before the
+            // model returns a local completion call. Keep that evidence
+            // for its next turn. Plain host notifications have no answer.
+            if self.api == Api::Anthropic && !batch.reasoning.is_empty() {
+                let mut blocks = batch.reasoning.clone();
+                if !turn.text.is_empty() {
+                    blocks.push(json!({"type":"text","text":turn.text}));
+                }
+                items.push(json!({"role":"assistant","content":blocks}));
+            } else if !turn.text.is_empty() {
+                items.push(json!({"role":"assistant","content":turn.text}));
+            }
+            items.push(json!({"role":"user","content":turn.outputs[0]}));
+            return Ok(());
+        }
+        let pairs = batch.calls.iter().zip(&turn.outputs);
+        match self.api {
+            Api::Chat => {
+                let calls: Vec<_> = batch
+                    .calls
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "id":call.id,"type":"function",
+                            "function":{"name":call.name,"arguments":call.arguments}
+                        })
+                    })
+                    .collect();
+                let mut assistant = json!({"role":"assistant"});
+                assistant["tool_calls"] = Value::Array(calls);
+                if !batch.reasoning_text.is_empty() {
+                    assistant["reasoning_content"] = json!(batch.reasoning_text);
+                }
+                if !turn.text.is_empty() {
+                    assistant["content"] = json!(turn.text);
+                }
+                items.push(assistant);
+                for (call, output) in pairs {
+                    items.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
+                }
+            }
+            Api::Openai => {
+                items.extend_from_slice(&batch.reasoning);
+                if !turn.text.is_empty() {
+                    items.push(json!({"role":"assistant","content":turn.text}));
+                }
+                for call in &batch.calls {
+                    items.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments}));
+                }
+                for (call, output) in pairs {
+                    items.push(
+                        json!({"type":"function_call_output","call_id":call.id,"output":output}),
+                    );
+                }
+            }
+            Api::Anthropic => {
+                let mut blocks = batch.reasoning.clone();
+                if !turn.text.is_empty() {
+                    blocks.push(json!({"type":"text","text":turn.text}));
+                }
+                let mut results = Vec::with_capacity(batch.calls.len());
+                for (call, output) in pairs {
+                    let input: Value = serde_json::from_str(&call.arguments)?;
+                    blocks.push(
+                        json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}),
+                    );
+                    results
+                        .push(json!({"type":"tool_result","tool_use_id":call.id,"content":output}));
+                }
+                // All results must precede any new user observation.
+                items.push(json!({"role":"assistant","content":blocks}));
+                items.push(json!({"role":"user","content":results}));
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&self, items: &mut Vec<Value>, exchange: &super::Exchange) -> Result<()> {
+        if let Some(turn) = &exchange.turn {
+            self.append_turn(items, turn)?;
+        }
+        if !exchange.input.is_empty() {
+            items.push(self.message(&exchange.input));
+        }
+        Ok(())
+    }
+
     pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
         let mut items = vec![];
         if self.api == Api::Chat {
             items.push(json!({"role":"system","content":p.instructions}));
         }
         items.push(json!({"role":"user","content":p.user}));
-        items.extend(p.history.iter().map(|parts| self.message(parts)));
+        for exchange in p.history {
+            self.append(&mut items, exchange)?;
+        }
         if !p.tools.is_empty() && !self.parts.is_empty() {
             items.push(self.message(&self.parts));
         }
         for exchange in p.exchanges {
-            let batch = &exchange.batch;
-            if batch.calls.is_empty() {
-                // A hosted search can finish with ordinary text before the
-                // model returns a local completion call. Keep that evidence
-                // for its next turn. Plain host notifications have no answer.
-                if self.api == Api::Anthropic && !batch.reasoning.is_empty() {
-                    let mut blocks = batch.reasoning.clone();
-                    if !exchange.text.is_empty() {
-                        blocks.push(json!({"type":"text","text":exchange.text}));
-                    }
-                    items.push(json!({"role":"assistant","content":blocks}));
-                } else if !exchange.text.is_empty() {
-                    items.push(json!({"role":"assistant","content":exchange.text}));
-                }
-                items.push(json!({"role":"user","content":exchange.outputs[0]}));
-                if !exchange.input.is_empty() {
-                    items.push(self.message(&exchange.input));
-                }
-                continue;
-            }
-            let pairs = batch.calls.iter().zip(&exchange.outputs);
-            match self.api {
-                Api::Chat => {
-                    let calls: Vec<_> = batch
-                        .calls
-                        .iter()
-                        .map(|call| {
-                            json!({
-                                "id":call.id,"type":"function",
-                                "function":{"name":call.name,"arguments":call.arguments}
-                            })
-                        })
-                        .collect();
-                    let mut assistant = json!({"role":"assistant"});
-                    assistant["tool_calls"] = Value::Array(calls);
-                    if !batch.reasoning_text.is_empty() {
-                        assistant["reasoning_content"] = json!(batch.reasoning_text);
-                    }
-                    if !exchange.text.is_empty() {
-                        assistant["content"] = json!(exchange.text);
-                    }
-                    items.push(assistant);
-                    for (call, output) in pairs {
-                        items.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
-                    }
-                }
-                Api::Openai => {
-                    items.extend_from_slice(&batch.reasoning);
-                    if !exchange.text.is_empty() {
-                        items.push(json!({"role":"assistant","content":exchange.text}));
-                    }
-                    for call in &batch.calls {
-                        items.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments}));
-                    }
-                    for (call, output) in pairs {
-                        items.push(json!({"type":"function_call_output","call_id":call.id,"output":output}));
-                    }
-                }
-                Api::Anthropic => {
-                    let mut blocks = batch.reasoning.clone();
-                    if !exchange.text.is_empty() {
-                        blocks.push(json!({"type":"text","text":exchange.text}));
-                    }
-                    let mut results = Vec::with_capacity(batch.calls.len());
-                    for (call, output) in pairs {
-                        let input: Value = serde_json::from_str(&call.arguments)?;
-                        blocks.push(
-                            json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}),
-                        );
-                        results.push(
-                            json!({"type":"tool_result","tool_use_id":call.id,"content":output}),
-                        );
-                    }
-                    // All results must precede any new user observation.
-                    items.push(json!({"role":"assistant","content":blocks}));
-                    items.push(json!({"role":"user","content":results}));
-                }
-            }
-            if !exchange.input.is_empty() {
-                items.push(self.message(&exchange.input));
-            }
+            self.append(&mut items, exchange)?;
         }
         match p.observation {
             Some(Observation::Text(text)) => items.push(json!({"role":"user","content":text})),

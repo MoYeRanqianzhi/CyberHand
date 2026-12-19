@@ -2,6 +2,7 @@
 //! requested desktop goal. No recording device, shell, MCP process, desktop
 //! connection or model is started merely by importing the library.
 mod children;
+mod conversation;
 mod desktop;
 mod files;
 pub mod interaction;
@@ -217,6 +218,7 @@ struct Host {
     profile: String,
     parent: Option<(String, String)>,
     interaction: Option<interaction::Interaction>,
+    prefix: Option<conversation::Prefix>,
     output: Option<PathBuf>,
     jobs: BTreeMap<String, children::Job>,
     guidance: Option<String>,
@@ -257,6 +259,7 @@ impl Host {
             desktop_id,
             parent: None,
             interaction: None,
+            prefix: None,
             output: None,
             jobs: BTreeMap::new(),
             guidance: None,
@@ -471,13 +474,16 @@ impl Host {
 
     async fn drive(&mut self, client: Client, request: String) -> Result<Value> {
         self.recover()?;
-        let history = self.history()?;
+        let mut history = self.history()?;
+        let instructions = self.instructions(&client);
+        let tools = self.tools();
         // Validate retained speech against the selected profile before
         // the editor clears a draft or confirms a new conversation pin.
         if let Some(ui) = &self.interaction {
             ui.start(&self.env.config.models[&self.profile], &self.log.id)
                 .await?;
         }
+        self.resume_prefix(&client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
         let mut meta = json!({"model":self.profile,"voice":self.voice});
         if let Some((parent, call)) = &self.parent {
@@ -493,10 +499,10 @@ impl Host {
             Record::new(self.request_id, request)
         };
         let context = Context {
-            instructions: self.instructions(&client),
+            instructions,
             request,
             local_context: String::new(),
-            tools: self.tools(),
+            tools,
             history,
         };
         let id = self.log.id.clone();
@@ -664,6 +670,11 @@ impl Runtime for Host {
         self.sources
             .extend(sources.iter().take(128 - self.sources.len()).cloned());
     }
+    fn remember(&mut self, id: u64, exchange: &cyberhand_model_api::Exchange) {
+        if let Some(prefix) = &mut self.prefix {
+            prefix.remember(id, exchange);
+        }
+    }
     async fn respond(&mut self, text: &str, calls: &[ToolCall], _: Usage) -> Result<Step<Value>> {
         self.turns += 1;
         self.next_media.clear();
@@ -759,6 +770,9 @@ impl Runtime for Host {
             if raw.len() > 65536 {
                 raw.truncate(raw.floor_char_boundary(65536));
                 raw.push_str("\n[truncated]");
+                // A retained result should not keep the much larger
+                // allocation of the original file or web response.
+                raw.shrink_to_fit();
             }
             prompt::tool_evidence(&mut evidence, call, &raw);
             outputs.push(raw);
@@ -774,9 +788,8 @@ impl Runtime for Host {
         Ok(Step::Continue {
             outputs,
             record: Record {
-                id,
-                text: evidence,
                 input: std::mem::take(&mut self.answers),
+                ..Record::new(id, evidence)
             },
             one_shot: false,
         })
@@ -828,6 +841,9 @@ impl Runtime for Host {
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()}),
         )?;
+        if let Some(prefix) = &mut self.prefix {
+            prefix.compact(first);
+        }
         for path in archived {
             if std::fs::remove_file(path).is_err() {
                 self.notices
@@ -958,6 +974,7 @@ async fn run_request(
     // between tools. A text-only closing request must never retain input.
     let restored = env.computer.release_pointer();
     if !env.user_stopped() {
+        host.publish_prefix();
         if result.is_ok() {
             restored?;
         }
@@ -1000,6 +1017,7 @@ async fn run_request(
     ) {
         receipt["cleanup_errors"]["session"] = json!(error.to_string());
     }
+    host.publish_prefix();
     let model = &env.config.models[&profile];
     // The parent is the only recipient. No tools, observations, child loops
     // or attachments remain active while it describes the interruption.

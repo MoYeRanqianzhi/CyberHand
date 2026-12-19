@@ -1,6 +1,7 @@
 //! A single interactive request owns one control channel. It cannot outlive
 //! the main agent or deliver a delayed answer to the next request, even when
 //! both requests belong to the same conversation.
+pub use super::conversation::Conversation;
 use super::{Host, Message, Output, Part, files, voice};
 use crate::config::Model;
 use anyhow::{Context, Result, bail, ensure};
@@ -107,6 +108,7 @@ impl Control {
 /// main model has access to this interface. Children get their own inboxes.
 pub struct Interaction {
     shared: Arc<Shared>,
+    pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     post: Box<dyn Fn(Event) -> Result<()> + Send + Sync>,
@@ -127,11 +129,19 @@ impl Interaction {
             Control(shared.clone()),
             Self {
                 shared,
+                conversation: None,
                 speech,
                 painter: None,
                 post: Box::new(post),
             },
         )
+    }
+
+    /// Reuse native turns for the same pinned session. Every request still
+    /// receives a fresh control channel and fresh presentation senders.
+    pub fn with_conversation(mut self, conversation: Conversation) -> Self {
+        self.conversation = Some(conversation);
+        self
     }
 
     /// Use the host's pointer artwork for physical desktop actions in

@@ -79,29 +79,61 @@ pub struct ToolBatch {
     reasoning_text: String,
 }
 
-/// One native assistant message and all its results, or one observation
-/// receipt from a line protocol. Only complete groups can enter history.
-pub struct Exchange {
+struct Turn {
     batch: ToolBatch,
     text: String,
     outputs: Vec<String>,
+    bytes: usize,
+}
+
+/// A complete assistant turn and its results, a notification, or a user
+/// message. Sharing the turn allows an interactive session to retain a
+/// bounded prefix without copying tool bodies or holding onto audio.
+#[derive(Clone)]
+pub struct Exchange {
+    turn: Option<Arc<Turn>>,
     // Explicit user input received during this group belongs after all
     // results, even when a provider represents each result separately.
     input: Vec<Arc<Part>>,
 }
 
 impl Exchange {
-    pub fn new(batch: ToolBatch, text: String, outputs: Vec<String>) -> Result<Self> {
+    pub fn new(mut batch: ToolBatch, text: String, outputs: Vec<String>) -> Result<Self> {
         ensure!(
             outputs.len() == batch.calls.len().max(1),
             "tool result count mismatch"
         );
+        // Citation URLs have already been reported separately. They are
+        // never serialized as part of a native tool continuation.
+        batch.sources = Vec::new();
+        // Computing this once also bounds the work of a later budget
+        // check, even with many opaque provider continuation blocks.
+        let bytes = outputs.iter().map(String::len).sum::<usize>()
+            + text.len()
+            + batch.reasoning_text.len()
+            + batch
+                .reasoning
+                .iter()
+                .map(|v| v.to_string().len())
+                .sum::<usize>()
+            + batch
+                .calls
+                .iter()
+                .map(|c| c.id.len() + c.name.len() + c.arguments.len())
+                .sum::<usize>();
         Ok(Self {
-            batch,
-            text,
-            outputs,
+            turn: Some(Arc::new(Turn {
+                batch,
+                text,
+                outputs,
+                bytes,
+            })),
             input: vec![],
         })
+    }
+
+    pub fn user(input: Vec<Arc<Part>>) -> Self {
+        Self { turn: None, input }
     }
 
     /// Retain the original user message at this boundary on every retry
@@ -112,31 +144,34 @@ impl Exchange {
     }
 
     pub fn output_bytes(&self) -> usize {
-        self.outputs.iter().map(String::len).sum()
+        self.turn
+            .as_ref()
+            .map_or(0, |turn| turn.outputs.iter().map(String::len).sum())
     }
 
     pub fn output_count(&self) -> usize {
-        self.outputs.len()
+        self.turn.as_ref().map_or(0, |turn| turn.outputs.len())
     }
 
-    /// Include IDs and private continuation data in the budget. The
-    /// caller separately accounts for protocol overhead per call.
+    /// Estimated payload bytes for a native turn, excluding user input
+    /// and allocator overhead. This is independent of the wire protocol.
     pub fn byte_len(&self) -> usize {
-        self.output_bytes()
-            + self.text.len()
-            + self.batch.reasoning_text.len()
-            + self
-                .batch
-                .reasoning
-                .iter()
-                .map(|v| v.to_string().len())
-                .sum::<usize>()
-            + self
-                .batch
-                .calls
-                .iter()
-                .map(|c| c.id.len() + c.name.len() + c.arguments.len())
-                .sum::<usize>()
+        self.turn.as_ref().map_or(0, |turn| turn.bytes)
+    }
+
+    /// Use the same estimate for live and retained native messages.
+    pub fn estimated_tokens(&self) -> u64 {
+        (self.byte_len() as u64).div_ceil(4)
+            + 24 * self.output_count() as u64
+            + if self.input.is_empty() {
+                0
+            } else {
+                8 + self
+                    .input
+                    .iter()
+                    .map(|part| part.estimated_tokens())
+                    .sum::<u64>()
+            }
     }
 }
 
@@ -153,7 +188,7 @@ pub struct Prompt<'a> {
     pub user: &'a str,
     /// Ordered messages preceding the active request. Keep their original
     /// boundaries so appending a request cannot rewrite an earlier message.
-    pub history: &'a [Vec<Arc<Part>>],
+    pub history: &'a [Exchange],
     pub exchanges: &'a VecDeque<Exchange>,
     pub observation: Option<Observation<'a>>,
     pub tools: &'a [Tool],

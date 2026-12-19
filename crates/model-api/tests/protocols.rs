@@ -75,7 +75,7 @@ async fn receive(server: &TcpListener) -> Result<(tokio::net::TcpStream, String,
     Ok((reader.into_inner(), headers, request))
 }
 
-async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
+async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
     let (mut socket, headers, request) = receive(server).await?;
     assert!(headers.contains("x-test-session: task-id"));
     assert_eq!(
@@ -176,7 +176,7 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<()> {
             .as_bytes(),
         )
         .await?;
-    Ok(())
+    Ok(request)
 }
 
 #[tokio::test]
@@ -231,18 +231,20 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
             parameters: json!({"type":"object"}),
         }];
         let mut exchanges = VecDeque::new();
-        for second in [false, true] {
+        let mut history = vec![];
+        let mut original = None;
+        for step in 0..3 {
             let prompt = Prompt {
                 instructions: "Test",
                 user: "Read",
-                history: &[],
+                history: &history,
                 tools: &tools,
                 exchanges: &exchanges,
-                observation: (!second).then_some(Observation::Jpeg(&[1, 2, 3])),
+                observation: (step == 0).then_some(Observation::Jpeg(&[1, 2, 3])),
             };
-            let (mut stream, ()) = tokio::try_join!(
+            let (mut stream, request) = tokio::try_join!(
                 client.stream("task-id", &prompt),
-                peer(&server, model.api, second)
+                peer(&server, model.api, step != 0)
             )?;
             let Event::Done { batch, usage } = stream.next().await? else {
                 panic!("missing tool call")
@@ -253,11 +255,21 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
             assert_eq!(batch.calls[0].name, "read");
             assert_eq!(batch.calls[0].id, "call-1");
             assert_eq!(batch.calls[1].id, "call-2");
-            exchanges.push_back(Exchange::new(
-                batch,
-                String::new(),
-                vec!["42".into(), "43".into()],
-            )?);
+            // Move the same batch from the running turn to the next
+            // request's history. Compare the full wire representation,
+            // including native reasoning and both tool result IDs.
+            match step {
+                0 => exchanges.push_back(Exchange::new(
+                    batch,
+                    String::new(),
+                    vec!["42".into(), "43".into()],
+                )?),
+                1 => {
+                    history.extend(exchanges.drain(..));
+                    original = Some(request);
+                }
+                _ => assert_eq!(Some(request), original),
+            }
         }
     }
     Ok(())
