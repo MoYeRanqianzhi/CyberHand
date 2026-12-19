@@ -216,10 +216,14 @@ impl Preview {
     }
 
     fn focus(&self) {
-        self.window.focus_window();
+        #[cfg(windows)]
+        focus::activate(&self.window);
         #[cfg(target_os = "linux")]
-        if let Err(error) = placement::activate_unmanaged(&self.window) {
-            eprintln!("Cannot focus the X11 editor: {error}");
+        {
+            self.window.focus_window();
+            if let Err(error) = placement::activate_unmanaged(&self.window) {
+                eprintln!("Cannot focus the X11 editor: {error}");
+            }
         }
     }
 
@@ -519,7 +523,7 @@ impl Preview {
             event => {
                 if self.panel.pointer(event, self.frame.scale) {
                     self.choose();
-                    self.window.focus_window();
+                    self.focus();
                 } else if self.panel.dirty {
                     self.window.request_redraw();
                 }

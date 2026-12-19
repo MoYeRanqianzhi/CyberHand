@@ -118,7 +118,7 @@ impl Popup {
     /// surface has no window manager to handle an activation request.
     pub fn focus(window: &Window) -> Result<()> {
         #[cfg(windows)]
-        window.focus_window();
+        crate::focus::activate(window);
         #[cfg(target_os = "linux")]
         {
             use x11rb::protocol::xproto::{ConnectionExt, InputFocus};

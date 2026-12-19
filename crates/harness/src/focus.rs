@@ -3,6 +3,28 @@
 //! a closed window or a stale handle always takes priority over restoration.
 use winit::window::Window;
 
+/// Ask Windows to activate the editor or a question without injecting
+/// a key into the previous application. Winit's Win32 focus helper can
+/// synthesize an Alt press and release, including while the user still
+/// holds Alt for the wake shortcut. If Windows declines activation, the
+/// visible surface remains available for a click or another shortcut.
+#[cfg(windows)]
+pub fn activate(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(h) = handle.as_raw()
+    {
+        let hwnd = h.hwnd.get() as _;
+        // SAFETY: The borrowed window keeps this HWND alive for both calls.
+        unsafe {
+            if GetForegroundWindow() != hwnd {
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Previous {
