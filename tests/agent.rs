@@ -1341,6 +1341,72 @@ async fn native_speech_is_retired_only_by_a_committed_checkpoint() -> Result<()>
 }
 
 #[tokio::test]
+async fn automatic_voice_checkpoints_only_replace_the_archived_prefix() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.write(
+        "models.json",
+        json!({"providers":{"local":{"base_url":peer.url(),"models":[{
+            "id":"main","api":"openai","input":["text","audio"],
+            "context_window":16384,"max_tokens":2048
+        }]}}}),
+    )?;
+    let mut prefix = None;
+    let mut active = Vec::<String>::new();
+    let mut cuts = 0;
+    // Use a new process for each message. Every third input is text so
+    // switching modes cannot explain a change in the conversation prefix.
+    for (i, letter) in ('A'..='X').enumerate() {
+        let clip = (i % 3 != 2).then(|| format!("AAA{letter}"));
+        let message = match &clip {
+            Some(data) => json!({"voice":true,
+                "content":[{"type":"audio","mime":"audio/wav","data":data}]}),
+            None => json!({"content":[{"type":"text","text":format!("follow up {i}")}]}),
+        };
+        let args = if i == 0 {
+            &["--json"][..]
+        } else {
+            &["--continue", "--json"][..]
+        };
+        let proc = peer.start(args, Some(message)).await?;
+        let mut request = peer.request().await?;
+        if !request.has("handoff") {
+            // The summary may see only older, contiguous recordings.
+            // Until it succeeds, even those files must remain available.
+            let archived = request.audio();
+            assert!(!archived.is_empty() && archived.len() < active.len());
+            assert_eq!(archived, active[..archived.len()]);
+            assert_eq!(
+                peer.recordings()?.len(),
+                active.len() + usize::from(clip.is_some())
+            );
+            active.drain(..archived.len());
+            cuts += 1;
+            request.say(&format!("voice checkpoint {cuts}")).await?;
+            request = peer.request().await?;
+        } else if let Some(previous) = &prefix {
+            request.extends(previous);
+        }
+        if cuts > 0 {
+            assert!(
+                request
+                    .body
+                    .to_string()
+                    .contains(&format!("voice checkpoint {cuts}"))
+            );
+        }
+        active.extend(clip);
+        assert_eq!(request.audio(), active);
+        assert_eq!(peer.recordings()?.len(), active.len());
+        prefix = Some(request.prefix());
+        request.handoff("received").await?;
+        end(proc, true).await?;
+    }
+    // Exercise loading an already compacted journal at least twice.
+    assert!(cuts >= 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn instructions_are_per_request_and_the_workspace_is_per_session() -> Result<()> {
     let p = Peer::new().await?;
     let root = p.root.path();
