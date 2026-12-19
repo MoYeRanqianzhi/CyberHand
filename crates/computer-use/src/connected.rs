@@ -1,6 +1,7 @@
-//! Presentation and stop handling for one interactive IPC connection. The
-//! task log, caller identity, capture buffers and display selection still
-//! belong to individual requests.
+//! Keep a presentation across desktop tasks. The task log, caller identity,
+//! capture buffers and display selection still belong to individual requests.
+//! Only IPC connections need a listener here. An embedded agent already
+//! monitors the stop shortcut throughout the enclosing run.
 use crate::{
     Action, Operator, Response, Task, access,
     config::{Input, Stop},
@@ -8,15 +9,19 @@ use crate::{
     desktop::{StopSource, StopToken, Takeover},
     operator::{self, Backend, Captured},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{fs::File, pin::Pin};
+use std::{
+    fs::File,
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
+};
 
 /// Drop the visible pointer before releasing its exclusive lease. A badge
 /// over an accessibility target never needs the physical input lease.
 struct Presented {
     ui: Overlay,
-    lease: Option<File>,
+    lease: Option<Arc<File>>,
     session: String,
 }
 
@@ -28,8 +33,101 @@ struct Listener {
 
 #[derive(Default)]
 pub(crate) struct Connection {
-    shown: Option<Presented>,
+    pub cursor: Presentation,
     listener: Option<Listener>,
+}
+
+/// A presentation owns the physical lease only *between* tasks. During an
+/// action the task takes both the window and the lease, so a concurrent
+/// action must still acquire the normal cross-process lock. The mutex is
+/// never held over a native call, a renderer acknowledgement or an await.
+#[derive(Default)]
+pub(crate) struct Presentation {
+    shown: Mutex<Option<Presented>>,
+}
+
+impl Presentation {
+    pub fn owns_pointer(&self) -> bool {
+        self.shown
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.lease.is_some())
+    }
+
+    /// A focus change redirects physical keyboard input. The native worker
+    /// can outlive its future, so it borrows the file until the provider is
+    /// finished. No second focus or coordinate operation may use it then.
+    pub fn focus(pointer: &Weak<Self>) -> Result<Arc<File>> {
+        if let Some(pointer) = pointer.upgrade() {
+            let shown = pointer.shown.lock().unwrap();
+            if let Some(file) = shown.as_ref().and_then(|p| p.lease.as_ref()) {
+                ensure!(Arc::strong_count(file) == 1, "coordinate input is busy");
+                return Ok(file.clone());
+            }
+        }
+        Ok(Arc::new(crate::session::coordinate_lock()?))
+    }
+
+    /// Transfer only after validating the next request. An invalid session,
+    /// monitor or cursor option must not end the preceding presentation.
+    pub fn transfer(
+        &self,
+        ui: &mut Overlay,
+        physical: bool,
+        lease: &mut Option<File>,
+    ) -> Result<()> {
+        ui.connected();
+        let previous = {
+            let mut shown = self.shown.lock().unwrap();
+            if let Some(file) = shown.as_ref().and_then(|p| p.lease.as_ref()) {
+                ensure!(Arc::strong_count(file) == 1, "coordinate input is busy");
+            }
+            shown.take()
+        };
+        if let Some(mut previous) = previous {
+            let compatible = physical == previous.lease.is_some();
+            if physical && compatible {
+                // All borrows originate under the mutex above. Once removed
+                // from the slot the file is exclusively owned by this task.
+                *lease = previous
+                    .lease
+                    .take()
+                    .map(|file| Arc::try_unwrap(file).unwrap());
+            }
+            if compatible && ui.visible() {
+                ui.inherit(previous.ui);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn present(&self, mut task: Task<'_>, result: Result<()>) -> Result<()> {
+        if task.operator.ui.get_mut().retain()? {
+            let shown = Presented {
+                ui: task.operator.ui.into_inner(),
+                lease: task._lease.map(Arc::new),
+                session: task.session.id.clone(),
+            };
+            let previous = self.shown.lock().unwrap().replace(shown);
+            debug_assert!(previous.is_none());
+        }
+        // A rejected gesture can keep an existing pointer visible. Never
+        // cache its device, which may have detected an invalid native state.
+        result?;
+        if let Backend::Coordinate(device) = task.operator.backend {
+            *task.owner.idle.borrow_mut() = Some(device);
+        }
+        Ok(())
+    }
+
+    pub fn release(&self) -> Result<()> {
+        let previous = self.shown.lock().unwrap().take();
+        if let Some(mut presented) = previous {
+            presented.ui.finish()?;
+        }
+        Ok(())
+    }
 }
 
 impl Connection {
@@ -46,25 +144,6 @@ impl Connection {
         )
     }
 
-    pub fn owns_pointer(&self) -> bool {
-        self.shown.as_ref().is_some_and(|p| p.lease.is_some())
-    }
-
-    /// Transfer only after validating the next request. An invalid session,
-    /// monitor or cursor option must not end the preceding presentation.
-    pub fn transfer(&mut self, ui: &mut Overlay, physical: bool, lease: &mut Option<File>) {
-        ui.connected();
-        if let Some(mut previous) = self.shown.take() {
-            let compatible = physical == previous.lease.is_some();
-            if physical && compatible {
-                *lease = previous.lease.take();
-            }
-            if compatible && ui.visible() {
-                ui.inherit(previous.ui);
-            }
-        }
-    }
-
     pub fn active(&self) -> bool {
         self.listener.is_some()
     }
@@ -72,10 +151,11 @@ impl Connection {
     /// Only keep a listener while a visible cursor is owned. In particular
     /// a plain handshake does not subscribe to input or lock the desktop.
     pub fn settle(&mut self, stopped: bool) {
+        let shown = self.cursor.shown.get_mut().unwrap();
         if stopped || self.listener.is_none() {
-            self.shown = None;
+            *shown = None;
         }
-        if self.shown.is_none() {
+        if shown.is_none() {
             self.listener = None;
         }
     }
@@ -127,23 +207,6 @@ impl Connection {
         result
     }
 
-    pub fn present(&mut self, mut task: Task<'_>, result: Result<()>) -> Result<()> {
-        if task.operator.ui.get_mut().retain()? {
-            self.shown = Some(Presented {
-                ui: task.operator.ui.into_inner(),
-                lease: task._lease,
-                session: task.session.id.clone(),
-            });
-        }
-        // A rejected gesture can keep an existing pointer visible. Never
-        // cache its device, which may have detected an invalid native state.
-        result?;
-        if let Backend::Coordinate(device) = task.operator.backend {
-            *task.owner.idle.borrow_mut() = Some(device);
-        }
-        Ok(())
-    }
-
     /// Between requests there is no open session writer. Report the last
     /// visible task without reopening it or changing its resume history.
     pub fn end(&mut self, error: anyhow::Error) -> Response {
@@ -152,7 +215,7 @@ impl Connection {
         } else {
             json!({"status":"error","error":format!("{error:#}")})
         };
-        if let Some(mut shown) = self.shown.take() {
+        if let Some(mut shown) = self.cursor.shown.get_mut().unwrap().take() {
             info["session"] = json!(shown.session);
             info["input"] = json!(if shown.lease.is_some() {
                 Input::Coordinate
@@ -166,5 +229,50 @@ impl Connection {
         }
         self.listener = None;
         Response { info, jpeg: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Cursor, session::lock};
+
+    #[test]
+    fn outstanding_focus_excludes_input_even_after_the_pointer_is_released() -> Result<()> {
+        // Model a provider that has accepted a focus request but has not
+        // returned when the host cancels its future. Use a private file so
+        // this test neither reserves system input nor opens a window.
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir(home.path().join("sessions"))?;
+        let path = home.path().join("exclusive");
+        let session = uuid::Uuid::new_v4().to_string();
+        let overlay = || {
+            Overlay::new(
+                home.path(),
+                &session,
+                Input::Coordinate,
+                &Cursor::default(),
+                false,
+                0,
+                "",
+            )
+        };
+        let cursor = Arc::new(Presentation::default());
+        *cursor.shown.lock().unwrap() = Some(Presented {
+            ui: overlay()?,
+            lease: Some(Arc::new(lock(&path, "busy")?)),
+            session: session.clone(),
+        });
+        let pointer = Arc::downgrade(&cursor);
+        let focus = Presentation::focus(&pointer)?;
+        assert!(Presentation::focus(&pointer).is_err());
+        assert!(cursor.transfer(&mut overlay()?, true, &mut None).is_err());
+        assert!(cursor.owns_pointer());
+        cursor.release()?;
+        assert!(!cursor.owns_pointer());
+        assert!(lock(&path, "busy").is_err());
+        drop(focus);
+        let _released = lock(&path, "still busy")?;
+        Ok(())
     }
 }

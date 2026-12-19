@@ -88,7 +88,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 自建多步循环时，用 `let result = task.operator.run_until_stopped(&stop, work).await;` 监听整个循环。移除监听器后还会检查一次停止信号，覆盖动作和停止同时完成的情况。用户停止时，返回的错误可用 `error.is::<desktop::Takeover>()` 识别。监听器初始化失败和普通操作错误应按错误处理。
 
-同一批操作需要连续控制时，先用 `Computer::begin` 取得任务，再调用 `task.perform_batch(actions, &stop, &mut info).await`。坐标操作要用 `Options.display` 选屏，或给 `begin` 传入目标以选中主屏。一次最多 32 个同类输入动作，可在末尾追加截图或控件树观察。指针位置与显示器列表需要单独查询。批次会先检查动作格式、坐标和按键，再在同一把输入锁下依次操作。此方法会结束任务并释放控制权，返回可选的 JPEG 字节。即使报错也要检查 `info["executed"]`，它包括已完成的观察。停止时检查 `info["reason"]`，不要重放整批操作。
+同一批操作需要连续控制时，先用 `Computer::begin` 取得任务，再调用 `task.perform_batch(actions, &stop, &mut info).await`。坐标操作要用 `Options.display` 选屏，或给 `begin` 传入目标以选中主屏。一次最多 32 个同类输入动作，可在末尾追加截图或控件树观察。指针位置与显示器列表需要单独查询。批次会先检查动作格式、坐标和按键，再在同一把输入锁下依次操作。此方法会结束任务，默认释放控制权，返回可选的 JPEG 字节。即使报错也要检查 `info["executed"]`，它包括已完成的观察。停止时检查 `info["reason"]`，不要重放整批操作。
+
+需要在多次 `begin` 之间持续显示坐标光标时，用 `Computer::new(home)?.with_continuous_pointer()` 创建本次运行专用的控制器。可见的坐标光标会保留物理输入锁，下一批操作沿用原窗口。各批次仍独立选择会话、屏幕和目标。宿主应在等待期间持续监听停止快捷键。任务结束或交还控制时，先取消未完成的操作，再调用 `computer.release_pointer()?` 或释放控制器。单次 `Computer::execute` 不会延长光标的生命周期。
 
 一个宿主需要跨任务或在两次桌面调用之间监听时，可以将 `operator::Operator::listen(&stop, token.clone())` 和宿主工作一起轮询。每个监听器使用独立的 `desktop::StopToken::default()`。它无需占用桌面或维持光标。命中快捷键时令牌失效并返回 `desktop::Takeover`，宿主应取消相关任务。释放监听器后再检查一次 `token.check()`，以免漏掉与工作同时结束的停止事件。
 

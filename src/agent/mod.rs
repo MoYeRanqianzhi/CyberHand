@@ -19,7 +19,7 @@ use anyhow::{Context as _, Result, ensure};
 use cyberhand_agent_core::{
     self as core, Checkpoint, Compact, Context, History, Record, Runtime, Stats, Step, View,
 };
-use cyberhand_computer_use::{desktop::StopToken, operator::Operator};
+use cyberhand_computer_use::{Computer, desktop::StopToken, operator::Operator};
 use cyberhand_model_api::{Client, ToolCall, Usage};
 pub use cyberhand_model_api::{Part, UnsupportedModality};
 use serde::Deserialize;
@@ -150,7 +150,9 @@ struct Environment {
     skills: Arc<Vec<(PathBuf, String, String)>>,
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
-    painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
+    // One physical pointer per request, including its children. Each host
+    // still owns its own desktop journal and accessibility references.
+    computer: Computer,
     shortcut: StopToken,
 }
 
@@ -162,7 +164,7 @@ impl Environment {
     async fn monitor(&self) -> Result<()> {
         // File-only runs work without a graphical session. Once any worker
         // enters the desktop, keep a single passive listener across model
-        // requests, without holding focus, a cursor or the pointer lease.
+        // requests, including the gaps between physical input operations.
         self.desktop_started.notified().await;
         Operator::listen(&self.config.stop, self.shortcut.clone()).await
     }
@@ -225,7 +227,7 @@ struct Host {
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
     started: Instant,
-    desktop: desktop::Desktop,
+    desktop_id: Option<String>,
     mcp: BTreeMap<String, mcp::Connection>,
     notices: Vec<String>,
     sources: BTreeSet<String>,
@@ -236,8 +238,7 @@ struct Host {
 
 impl Host {
     fn new(env: Rc<Environment>, log: Session, profile: String, images: bool) -> Self {
-        let mut desktop = desktop::Desktop::default();
-        desktop.id = log
+        let desktop_id = log
             .history
             .iter()
             .rev()
@@ -249,7 +250,7 @@ impl Host {
             profile,
             images,
             voice: false,
-            desktop,
+            desktop_id,
             parent: None,
             interaction: None,
             output: None,
@@ -464,7 +465,7 @@ impl Host {
         if !self.sources.is_empty() {
             report["sources"] = json!(self.sources);
         }
-        if let Some(desktop) = &self.desktop.id {
+        if let Some(desktop) = &self.desktop_id {
             report["desktop_session"] = json!(desktop);
         }
         Ok(report)
@@ -754,7 +755,7 @@ impl Runtime for Host {
             "compaction",
             p.summary,
             json!({"first_kept_id":first,"reason":p.reason,
-            "tokens_before":p.tokens_before,"usage":p.usage,"desktop":self.desktop.id,
+            "tokens_before":p.tokens_before,"usage":p.usage,"desktop":self.desktop_id,
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()}),
         )
@@ -834,6 +835,12 @@ async fn run_request(
         .as_ref()
         .map_or_else(|| watch::channel(false).0, |ui| ui.stopped());
     let mut rx = stopped.subscribe();
+    // Constructing the controller opens no desktop connection. Only a
+    // visible coordinate task starts a renderer and reserves the pointer.
+    let mut computer = Computer::new(home.clone())?.with_continuous_pointer();
+    if let Some(painter) = ui.as_ref().and_then(|host| host.painter) {
+        computer = computer.with_pointer_painter(painter);
+    }
     // The caller directory still selects --continue and resolves @files.
     // An explicit resume from a different directory keeps the same workspace.
     let env = Rc::new(Environment {
@@ -844,7 +851,7 @@ async fn run_request(
         config,
         stopped,
         desktop_started: Notify::new(),
-        painter: ui.as_ref().and_then(|host| host.painter),
+        computer,
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
@@ -876,19 +883,27 @@ async fn run_request(
         })
         .await;
     drop(local);
+    // Drop active tasks first, then restore any pointer that was waiting
+    // between tools. A text-only closing request must never retain input.
+    let restored = env.computer.release_pointer();
     if !env.user_stopped() {
+        if result.is_ok() {
+            restored?;
+        }
         return result;
     }
     let had_jobs = !host.jobs.is_empty();
     host.jobs.clear();
-    let desktop = host.desktop.id.take();
-    host.desktop = desktop::Desktop::default();
+    let desktop = host.desktop_id.take();
     host.mcp.clear();
     if let Some(ui) = &host.interaction {
         ui.stop();
     }
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
+    if let Err(error) = restored {
+        receipt["cleanup_errors"]["close_cursor"] = json!(format!("{error:#}"));
+    }
     if host.request_id == 0 {
         // Cancelling before the editor admits the request must not contact a
         // provider or add an interruption to a previously completed session.

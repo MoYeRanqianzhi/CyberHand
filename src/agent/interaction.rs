@@ -305,6 +305,11 @@ impl Host {
             }
         }
         let options = card.as_ref().map(|c| c.options.clone()).unwrap_or_default();
+        // A question explicitly hands interaction to the user. Ordinary
+        // notifications and model inference leave the agent pointer up.
+        if wait {
+            self.env.computer.release_pointer()?;
+        }
         let (reply, rx) = oneshot::channel();
         (ui.post)(Event::Present(Box::new(Presentation {
             card,

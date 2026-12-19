@@ -1227,15 +1227,15 @@ fn xvfb_stop() -> Result<()> {
     xvfb_escape(2)
 }
 
-fn desktop_agent(home: &Path, server: &TcpListener) -> Result<Command> {
+fn desktop_agent(home: &Path, server: &TcpListener, cursor: bool) -> Result<Command> {
     // The Windows known-folder API only resolves an existing profile cache.
     // The isolated profile keeps real personal instructions out of the peer.
     #[cfg(windows)]
     fs::create_dir_all(home.join("AppData/Local"))?;
     fs::write(
         home.join("config.json"),
-        r#"{"agent":{"model":"lab/lead","shell":false},
-        "cursor":{"enabled":false},"exec":{"model":"lab/fast","vision":"on-demand"}}"#,
+        json!({"agent":{"model":"lab/lead","shell":false},
+        "cursor":{"enabled":cursor,"detail":"pointer"},"exec":{"model":"lab/fast","vision":"on-demand"}}).to_string(),
     )?;
     fs::write(
         home.join("models.json"),
@@ -1266,7 +1266,7 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let mut cmd = desktop_agent(home.path(), &server)?;
+    let mut cmd = desktop_agent(home.path(), &server, false)?;
     let peer = async {
         let (mut parent, lead) = request(&server).await?;
         ensure!(lead["model"] == "lead");
@@ -1330,7 +1330,7 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
     require_xvfb()?;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let mut cmd = desktop_agent(home.path(), &server)?;
+    let mut cmd = desktop_agent(home.path(), &server, true)?;
     let receipt = |reply: &Value| -> Result<Value> {
         let last = reply["messages"]
             .as_array()
@@ -1444,8 +1444,8 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
     Ok(())
 }
 
-/// An unanswered inference must be cancelled even when the last desktop
-/// tool has released its lease. A worker may also be operating the desktop
+/// An unanswered inference must be cancelled even while a completed desktop
+/// tool is retaining the pointer. A worker may also be operating the desktop
 /// while its parent is waiting on a completely different inference.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -1456,7 +1456,8 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
     for mode in ["delegate", "child", "between"] {
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
-        let mut cmd = desktop_agent(home.path(), &server)?;
+        let mut cmd = desktop_agent(home.path(), &server, true)?;
+        cmd.env("XDG_CACHE_HOME", home.path());
         let peer = async {
             let (mut parent, lead) = request(&server).await?;
             ensure!(lead["model"] == "lead");
@@ -1502,6 +1503,12 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
             pending.push(socket);
             xvfb_stop()?;
             let (mut closing, report) = request(&server).await?;
+            // Cleanup must precede the network round trip. Checking only
+            // after process exit would miss a blocked user during reporting.
+            let _released = cyberhand_computer_use::session::lock(
+                &home.path().join("cyberhand/desktop.lock"),
+                "stop retained input",
+            )?;
             ensure!(
                 report["model"] == "lead"
                     && report["tools"].is_null()
@@ -1530,6 +1537,183 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
             "{mode}: {receipt}"
         );
     }
+    Ok(())
+}
+
+/// Watch native unmap events as well as window identity. Parking and
+/// immediately reusing the same renderer still flashes the system pointer.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn agent_cursor_stays_mapped_across_direct_and_delegated_work() -> Result<()> {
+    use cyberhand_computer_use::session::lock;
+    use x11rb::{
+        connection::Connection,
+        protocol::{Event, xproto::*},
+    };
+    let _lease = DESKTOP.lock().await;
+    let (conn, root, _) = xvfb_key(0xff1b)?;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cmd = desktop_agent(home.path(), &server, true)?;
+    cmd.env("XDG_CACHE_HOME", home.path());
+    let path = home.path().join("cyberhand/desktop.lock");
+    let original = conn.query_tree(root)?.reply()?.children;
+    let visible = || -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        for id in conn.query_tree(root)?.reply()?.children {
+            if !original.contains(&id)
+                && let Ok(a) = conn.get_window_attributes(id)?.reply()
+                && a.override_redirect
+                && a.map_state == MapState::VIEWABLE
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    };
+    let step = |id, name, args| model_turn("chat", "", Some((id, name, args)), 10);
+    let peer = async {
+        let (mut parent, _) = request(&server).await?;
+        ensure!(
+            visible()?.is_empty(),
+            "agent opened a pointer before using the desktop"
+        );
+        respond(
+            &mut parent,
+            step(
+                "move",
+                "computer_use",
+                json!({"actions":[{"type":"move","at":[125,140]}]}),
+            ),
+        )
+        .await?;
+        let (mut parent, _) = request(&server).await?;
+        let ids = visible()?;
+        ensure!(
+            ids.len() == 1,
+            "expected a visible pointer between tools, found {ids:?}"
+        );
+        let id = ids[0];
+        let before = conn.get_geometry(id)?.reply()?;
+        conn.change_window_attributes(
+            id,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )?
+        .check()?;
+        ensure!(
+            lock(&path, "busy").is_err(),
+            "lost physical input between operations"
+        );
+        respond(
+            &mut parent,
+            step("query", "computer_use", json!({"observe":"pointer"})),
+        )
+        .await?;
+        let (mut parent, _) = request(&server).await?;
+        ensure!(visible()? == ids, "query replaced the cursor");
+        respond(
+            &mut parent,
+            step("delegate", "computer_exec", json!({"task":"inspect"})),
+        )
+        .await?;
+        let (mut worker, body) = request(&server).await?;
+        ensure!(body["model"] == "fast" && visible()? == ids);
+        // Cross the automatic settle deadline while the inherited renderer
+        // waits for a model. Both the next command and final teardown must
+        // wake the original native wait handle.
+        tokio::time::sleep(Duration::from_millis(1450)).await;
+        respond(
+            &mut worker,
+            step(
+                "worker",
+                "computer",
+                json!({"actions":[{"type":"move","at":[225,175]}]}),
+            ),
+        )
+        .await?;
+        let (mut worker, body) = request(&server).await?;
+        ensure!(body["model"] == "fast" && visible()? == ids);
+        ensure!(desktop::pointer()?.0 == [225, 175]);
+        let finish = json!({"completed":true,"text":"done"});
+        respond(&mut worker, step("return", "handoff", finish.clone())).await?;
+        let (mut parent, body) = request(&server).await?;
+        ensure!(body["model"] == "lead" && visible()? == ids);
+
+        // The child uses its own desktop journal. It must still be able to
+        // move the same pointer while the parent waits for its report.
+        respond(
+            &mut parent,
+            step(
+                "child",
+                "subagent",
+                json!({"action":"start","model":"lab/fast","task":"move the pointer"}),
+            ),
+        )
+        .await?;
+        let mut lead = request(&server).await?;
+        let mut child = request(&server).await?;
+        if lead.1["model"] == "fast" {
+            std::mem::swap(&mut lead, &mut child);
+        }
+        ensure!(lead.1["model"] == "lead" && child.1["model"] == "fast");
+        respond(&mut lead.0, step("await", "wait", json!({}))).await?;
+        respond(
+            &mut child.0,
+            step(
+                "child_move",
+                "computer_use",
+                json!({"actions":[{"type":"move","at":[275,195]}]}),
+            ),
+        )
+        .await?;
+        let (mut child, body) = request(&server).await?;
+        ensure!(body["model"] == "fast" && visible()? == ids);
+        ensure!(desktop::pointer()?.0 == [275, 195]);
+        respond(&mut child, step("report", "handoff", finish.clone())).await?;
+        let (mut parent, body) = request(&server).await?;
+        ensure!(body["model"] == "lead" && visible()? == ids);
+        ensure!(
+            fs::read_dir(home.path().join("sessions"))?
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
+                .count()
+                == 2,
+            "parent and child should have separate desktop journals"
+        );
+        respond(
+            &mut parent,
+            step(
+                "last",
+                "computer_use",
+                json!({"actions":[{"type":"move","at":[325,210]}]}),
+            ),
+        )
+        .await?;
+        let (mut parent, _) = request(&server).await?;
+        let after = conn.get_geometry(id)?.reply()?;
+        ensure!((after.x - before.x, after.y - before.y) == (200, 70));
+        ensure!(visible()? == ids && lock(&path, "busy").is_err());
+        while let Some(event) = conn.poll_for_event()? {
+            ensure!(
+                !matches!(event, Event::UnmapNotify(_) | Event::DestroyNotify(_)),
+                "cursor disappeared between tools"
+            );
+        }
+        respond(&mut parent, step("done", "handoff", finish)).await
+    };
+    let (out, ()) = timeout(Duration::from_secs(12), async {
+        tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
+    })
+    .await
+    .context("agent pointer did not wake")??;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(
+        out.status.success() && result["status"] == "done",
+        "{result}"
+    );
+    ensure!(visible()?.is_empty(), "cursor leaked after handoff");
+    let _released = lock(&path, "handoff retained input")?;
     Ok(())
 }
 

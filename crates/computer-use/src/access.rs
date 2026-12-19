@@ -444,6 +444,9 @@ pub struct Client {
     index: PathBuf,
     target: Target,
     pub(crate) interrupt: StopSource,
+    // Only focus needs to coordinate with a visible physical pointer.
+    // A semantic client must never extend the lifetime of that pointer.
+    pub(crate) pointer: std::sync::Weak<crate::connected::Presentation>,
 }
 impl Client {
     pub async fn new(
@@ -469,6 +472,7 @@ impl Client {
         Ok(Self {
             index: home.join("sessions").join(format!("{session}.refs")),
             interrupt: StopSource::default(),
+            pointer: Default::default(),
             target: Target {
                 app: app.map(str::to_owned),
                 window: window.map(str::to_owned),
@@ -528,12 +532,13 @@ impl Client {
         let (point, position) = oneshot::channel();
         let (ack, shown) = std::sync::mpsc::sync_channel(1);
         let preview = ui.visible().then_some(Preview { point, shown });
+        let pointer = self.pointer.clone();
         let operation = native_call(self.interrupt.token(), move |backend, job| {
             // Focus redirects keyboard input. Keep the physical lease in
             // the worker until the provider returns, even if the calling
             // future is cancelled while a native request is in flight.
             let _lease = matches!(action, Action::Focus { .. })
-                .then(crate::session::coordinate_lock)
+                .then(|| crate::connected::Presentation::focus(&pointer))
                 .transpose()?;
             backend.act(&target, &owner, &key, &action, preview, job)
         });

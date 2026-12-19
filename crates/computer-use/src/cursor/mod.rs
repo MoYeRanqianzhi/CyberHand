@@ -252,10 +252,19 @@ impl Overlay {
         self.view.connected = true;
     }
     pub(crate) fn observe(&mut self) -> Result<()> {
-        let wake = Arc::new(Wake::new()?);
-        self.view.settle = Some(wake.clone());
-        self.wake = Some(wake);
+        // The inherited worker may be asleep on the previous view's wake.
+        // Its next model wait, a new command and teardown must all signal
+        // the same native event, even after the idle tracking mode changes.
+        self.view.settle = Some(self.wake_handle()?);
         Ok(())
+    }
+    fn wake_handle(&mut self) -> Result<Arc<Wake>> {
+        if let Some(wake) = &self.wake {
+            return Ok(wake.clone());
+        }
+        let wake = Arc::new(Wake::new()?);
+        self.wake = Some(wake.clone());
+        Ok(wake)
     }
     pub(crate) fn reuse(&mut self, cache: &Cache) {
         if self.pending && self.view.follow && self.worker.is_none() {
@@ -276,13 +285,11 @@ impl Overlay {
         if self.worker.is_none() || !self.view.follow && self.view.at.is_none() {
             return Ok(false);
         }
-        if self.wake.is_none() {
-            self.wake = Some(Arc::new(Wake::new()?));
-        }
+        let wake = self.wake_handle()?;
         if self.summarize {
             self.view.summary = "等待指令".into();
         }
-        self.update(self.wake.clone())?;
+        self.update(Some(wake))?;
         Ok(true)
     }
     pub(crate) fn park(&mut self, cache: &Cache) -> Result<()> {

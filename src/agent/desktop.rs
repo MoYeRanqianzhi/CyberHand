@@ -4,10 +4,9 @@
 use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
 use anyhow::{Result, bail, ensure};
-use cyberhand_computer_use::{Action, Computer, Options, Request, desktop::Region};
+use cyberhand_computer_use::{Action, Options, Request, desktop::Region};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::rc::Rc;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,12 +28,6 @@ struct Delegate {
     display: Option<String>,
     app: Option<String>,
     window_id: Option<String>,
-}
-
-#[derive(Default)]
-pub(super) struct Desktop {
-    computer: Option<Rc<Computer>>,
-    pub id: Option<String>,
 }
 
 fn actions(args: &Direct, images: bool) -> Result<Vec<Action>> {
@@ -125,16 +118,8 @@ impl Host {
         };
         self.capacity(kind)?;
         let env = self.env.clone();
-        if self.desktop.computer.is_none() {
-            let mut computer = Computer::new(env.home.clone())?;
-            if let Some(painter) = env.painter {
-                computer = computer.with_pointer_painter(painter);
-            }
-            self.desktop.computer = Some(Rc::new(computer));
-        }
-        let computer = self.desktop.computer.as_ref().unwrap().clone();
         let query = matches!(batch.as_slice(), [Action::ListDisplays | Action::Pointer]);
-        if !query && self.desktop.id.is_none() {
+        if !query && self.desktop_id.is_none() {
             let session = Session::open(
                 &env.home,
                 None,
@@ -142,17 +127,18 @@ impl Host {
                 format!("agent:{}", self.log.id),
                 String::new(),
             )?;
-            self.desktop.id = Some(session.id.clone());
+            self.desktop_id = Some(session.id.clone());
             self.log.record_event(
                 "desktop",
                 "Desktop task created.",
                 json!({"desktop":session.id}),
             )?;
         }
-        let session = self.desktop.id.clone();
+        let session = self.desktop_id.clone();
         // Own the request state so cancellation drops the real desktop lease
         // before the job receipt. The computer cache survives the operation.
         let work = async move {
+            let computer = &env.computer;
             if query {
                 let response = computer
                     .execute(Request::new(batch.pop().unwrap(), options)?)

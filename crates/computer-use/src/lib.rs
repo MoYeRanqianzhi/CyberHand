@@ -32,7 +32,7 @@ use desktop::{Desktop, Takeover};
 use operator::{Backend, Operator};
 use serde_json::{Value, json};
 use session::{GoalIndex, History, Session};
-use std::{cell::RefCell, fs::File, path::PathBuf};
+use std::{cell::RefCell, fs::File, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 /// A screenshot stays in memory until its recipient chooses how to deliver it.
@@ -74,14 +74,15 @@ impl Response {
     }
 }
 
-/// A controller owns no physical input lease while idle. Only a cleanly
-/// completed operation can put its native connection back into the cache.
+/// By default a controller owns no physical input lease while idle. Only a
+/// cleanly completed operation can return a native connection to the cache.
 pub struct Computer {
     home: PathBuf,
     idle: RefCell<Option<Box<Desktop>>>,
     #[cfg(target_os = "linux")]
     observer: RefCell<desktop::linux::Observer>,
     cursor: cursor::Cache,
+    continuous: Option<Arc<connected::Presentation>>,
     painter: Option<cursor::PointerPainter>,
     goal_index: GoalIndex,
     external_badges: bool,
@@ -103,6 +104,7 @@ impl Computer {
             #[cfg(target_os = "linux")]
             observer: RefCell::default(),
             cursor: cursor::Cache::default(),
+            continuous: None,
             painter: None,
             goal_index: GoalIndex::default(),
             external_badges: false,
@@ -119,6 +121,28 @@ impl Computer {
         self.cursor = cursor::Cache::default();
         self.painter = Some(painter);
         self
+    }
+
+    /// Keep the visible physical pointer across [Self::begin] tasks in one
+    /// agent run. The first visible task reserves physical input until the
+    /// controller is dropped or [Self::release_pointer] is called. A hidden
+    /// task releases it on completion. Semantic indicators stay independent.
+    ///
+    /// The host must listen for cancellation between tasks, for example
+    /// with [Operator::listen], and drop pending work before releasing the
+    /// pointer. [Self::execute] remains a one-shot operation.
+    pub fn with_continuous_pointer(mut self) -> Self {
+        self.continuous = Some(Arc::default());
+        self
+    }
+
+    /// Restore the system pointer and release a retained lease. This does
+    /// not cancel or take input away from a task that is still running.
+    pub fn release_pointer(&self) -> Result<()> {
+        if let Some(pointer) = &self.continuous {
+            pointer.release()?;
+        }
+        Ok(())
     }
 
     /// The standalone CLI supplies a short-lived helper for semantic badges
@@ -210,10 +234,12 @@ impl Computer {
         }
         let settings = DesktopSettings::read(&self.home)?;
         let replace = connected::Connection::replaces(&action);
-        let continuing = connection.as_ref().is_some_and(|link| link.owns_pointer())
+        let continuing = connection
+            .as_ref()
+            .is_some_and(|link| link.cursor.owns_pointer())
             && options.input == Input::Coordinate;
         let previous = if replace || !settings.cursor.visible(false)? {
-            connection.as_deref_mut()
+            connection.as_ref().map(|link| &link.cursor)
         } else {
             None
         };
@@ -258,7 +284,7 @@ impl Computer {
             && (status.is_ok() || continuing)
             && let Some(link) = connection.filter(|link| link.active())
         {
-            link.present(task, status)?;
+            link.cursor.present(task, status)?;
         } else {
             task.finish(status, info).await?;
         }
@@ -275,8 +301,15 @@ impl Computer {
         goal: Option<&str>,
         info: &mut Value,
     ) -> Result<Task<'a>> {
-        self.begin_with_cursor(options, origin, style, goal, info, None)
-            .await
+        let pointer = self
+            .continuous
+            .as_deref()
+            .filter(|_| options.input == Input::Coordinate);
+        let mut task = self
+            .begin_with_cursor(options, origin, style, goal, info, pointer)
+            .await?;
+        task.continuation = pointer;
+        Ok(task)
     }
 
     async fn begin_with_cursor<'a>(
@@ -286,7 +319,7 @@ impl Computer {
         mut style: Cursor,
         goal: Option<&str>,
         info: &mut Value,
-        previous: Option<&mut connected::Connection>,
+        previous: Option<&connected::Presentation>,
     ) -> Result<Task<'a>> {
         options.validate()?;
         let visible = style.visible(options.no_cursor)?;
@@ -341,15 +374,17 @@ impl Computer {
             describe_region(info, &display.id, display.bounds());
             Backend::Coordinate(device)
         } else {
-            Backend::Accessibility(
-                access::Client::new(
-                    &self.home,
-                    &session.id,
-                    options.app.as_deref(),
-                    options.window_id.as_deref(),
-                )
-                .await?,
+            let mut client = access::Client::new(
+                &self.home,
+                &session.id,
+                options.app.as_deref(),
+                options.window_id.as_deref(),
             )
+            .await?;
+            if let Some(pointer) = &self.continuous {
+                client.pointer = Arc::downgrade(pointer);
+            }
+            Backend::Accessibility(client)
         };
         let color = if physical || !visible && requested.is_none() {
             0
@@ -365,17 +400,17 @@ impl Computer {
             color,
             session.goal(goal.unwrap_or_default()),
         )?;
+        if self.external_badges && !physical {
+            ui.use_cli_helper();
+        }
+        if let Some(previous) = previous {
+            previous.transfer(&mut ui, physical, &mut lease)?;
+        }
         if physical && visible {
             ui.painter = self.painter;
             if goal.is_some() {
                 ui.observe()?;
             }
-        }
-        if self.external_badges && !physical {
-            ui.use_cli_helper();
-        }
-        if let Some(previous) = previous {
-            previous.transfer(&mut ui, physical, &mut lease);
         }
         if !self.external_badges {
             ui.reuse(&self.cursor);
@@ -394,6 +429,7 @@ impl Computer {
             },
             session,
             owner: self,
+            continuation: None,
             _lease: lease,
         })
     }
@@ -405,6 +441,7 @@ pub struct Task<'a> {
     pub operator: Operator,
     pub session: Session,
     owner: &'a Computer,
+    continuation: Option<&'a connected::Presentation>,
     _lease: Option<File>,
 }
 
@@ -528,13 +565,19 @@ impl Task<'_> {
         self.session
     }
 
-    /// Finish the task and release its desktop resources. A [desktop::Takeover]
+    /// Finish the task, retaining only an opted-in visible pointer and its
+    /// input lease between operations. A [desktop::Takeover]
     /// becomes a `user_stop` handoff in `info` and returns `Ok(())`. Check the
     /// reason before scheduling more work. Other failures return `Err`.
     pub async fn finish(mut self, result: Result<()>, info: &mut Value) -> Result<()> {
         if result.as_ref().err().is_some_and(|e| e.is::<Takeover>()) {
             drop(self.interrupt(info));
             return Ok(());
+        }
+        if let Some(pointer) = self.continuation
+            && self.operator.ui.get_mut().visible()
+        {
+            return pointer.present(self, result);
         }
         let ui = self.operator.ui.get_mut();
         // A handoff or failed operation ends the burst. Destroy its window
