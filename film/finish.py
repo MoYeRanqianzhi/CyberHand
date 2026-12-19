@@ -172,7 +172,7 @@ def print_film(size, output):
         "-metadata",
         f"title={PROJECT}",
         "-metadata:s:a:0",
-        "language=zho",
+        "language=zxx",
         "-movflags",
         "+faststart",
         str(out),
