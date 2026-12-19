@@ -16,6 +16,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod payload;
+pub use payload::{Payload, read_metadata};
+
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     #[serde(default)]
@@ -141,7 +144,7 @@ impl Projection {
             let mut goal = None;
             while offset < end {
                 line.clear();
-                let n = reader.read_until(b'\n', &mut line)?;
+                let n = payload::read_line(&mut reader, &mut line)?;
                 let event: IndexedEntry<'_> = serde_json::from_slice(&line)
                     .with_context(|| format!("invalid task record at byte {offset}"))?;
                 Entry::validate_position(event.id, offset, version)?;
@@ -178,7 +181,7 @@ impl Projection {
         let indexed = result.compaction.is_some();
         while offset < end {
             line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
+            let n = payload::read_line(&mut reader, &mut line)?;
             let event = Entry::parse(&line, offset, version)?;
             offset += n as u64;
             if event.role != "compaction" {
@@ -240,7 +243,7 @@ impl GoalIndex {
         let mut found = None;
         while offset < end {
             line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
+            let n = payload::read_line(reader, &mut line)?;
             let event = Entry::parse(&line, offset, meta.version)?;
             if event.role == "user" {
                 found = Some(event);
@@ -603,11 +606,12 @@ impl Session {
             meta.session == id && meta.version <= 2,
             "invalid session header"
         );
+        let mut line = line.into_bytes();
         line.clear();
         let first_request = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .ok()
-            .and_then(|_| serde_json::from_str::<Entry>(&line).ok())
+            .and_then(|_| payload::preview(&mut line))
             .filter(|entry| entry.role == "user")
             .map(|entry| entry.text.chars().take(140).collect());
         Ok(Summary {
@@ -774,6 +778,29 @@ impl Session {
     /// Append a receipt or checkpoint under the exclusive writer lock.
     /// Install the new projection only after the complete record was written.
     pub fn record_event(&mut self, role: &str, text: &str, details: Value) -> Result<()> {
+        self.append(role, text, details, None)
+    }
+
+    /// Append original bytes in the same JSONL object as their metadata.
+    /// The payload is deliberately absent from the in-memory projection.
+    /// Keep its format, length and integrity information in the receipt.
+    pub fn record_with_payload(
+        &mut self,
+        role: &str,
+        text: &str,
+        details: Value,
+        data: &[u8],
+    ) -> Result<()> {
+        self.append(role, text, details, Some(data))
+    }
+
+    fn append(
+        &mut self,
+        role: &str,
+        text: &str,
+        details: Value,
+        data: Option<&[u8]>,
+    ) -> Result<()> {
         ensure!(
             !self.failed_write,
             "task log requires recovery after an incomplete write"
@@ -789,7 +816,10 @@ impl Session {
             .then(|| entry.cut(&self.history, |e| e.id))
             .transpose()?;
         self.failed_write = true;
-        self.end += write_record(&mut self.log, &entry)?;
+        self.end += match data {
+            Some(bytes) => payload::write(&mut self.log, &entry, bytes)?,
+            None => write_record(&mut self.log, &entry)?,
+        };
         self.failed_write = false;
         if let Some(count) = cut {
             save_goal(&mut self.first_goal, &self.history[..count]);
