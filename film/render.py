@@ -255,7 +255,42 @@ class Set:
                 scroll=self.art("draft"),
             )
             return 0.18
-        raise ValueError(t)
+        # The same reference lens carries the mountain silhouettes and
+        # the boat. A positive distance to the sheet keeps the foreground
+        # needles moving faster than the successive ridges in the mist.
+        shot = edit.path(
+            t,
+            (46.4, 1220, 310, 540, 0.0),
+            (46.55, 1220, 310, 540, 0.0),
+            (47.6, 1106, 332, 519, -0.063),
+            (48.48, 969, 490, 594, -0.11),
+            (49.37, 998, 647, 521, 0.035),
+            (50.11, 1086, 681, 488, 0.087),
+            (51.12, 1160, 682, 532, 0.018),
+            (52.22, 1125, 595, 709, -0.061),
+            (53.3, 1005, 550, 942, -0.024),
+            (54.94, 958, 537, 1056, 0.0),
+            (56.32, 960, 540, 1080, 0.0),
+            (60.0, 960, 540, 1080, 0.0),
+        )
+        self.draw(
+            "raw",
+            "river",
+            lens=tuple(shot),
+            sky=self.art("sky"),
+            peaks0=self.art("ridge0"),
+            peaks1=self.art("ridge1"),
+            peaks2=self.art("ridge2"),
+            peaks3=self.art("ridge3"),
+            waves=self.art("currents"),
+            shore=self.art("bank"),
+            redSail=self.art("junk"),
+            pine=self.art("pine"),
+            brand=self.title("CyberHand", 384, -49, "mark", 620),
+            line=self.title("让 AI 自如操作电脑", 200, 58, "serif", 565),
+            nib=self.plate("pointer", max(0, min(719, round((t - 54.6) * 60)))),
+        )
+        return 0.105
 
     def spindle(self):
         # The comparison table needs a depth buffer. Numbered leaves

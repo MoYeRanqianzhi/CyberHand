@@ -189,6 +189,9 @@ def river(s):
             rng.choice(["fffadc", "fffbe4", "ffd477", "eaa24c"]),
             rng.uniform(0.29, 0.97),
         )
+    # The moving boat projects its own reflection. Keep the still sky
+    # broken up by the water, with the contact shadow on a separate pass.
+    save("currents", b.pixels())
     for i in range(28):
         y = 864 + i**1.36
         x = 1179 + rng.normal(0, i * 0.92)
