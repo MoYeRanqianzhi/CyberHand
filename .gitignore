@@ -1,0 +1,7 @@
+# Private session notes, generated frames, transcodes and local source exports.
+/.agents/**/*.local.*
+/.agents/**/*.local
+/.worktrees/
+/.cache/
+/.venv/
+__pycache__/
