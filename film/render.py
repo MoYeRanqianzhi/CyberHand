@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image,ImageDraw,ImageFont
 
 from native import Native, ROOT
+import ink
 
 HERE = Path(__file__).resolve().parent
 CACHE = ROOT / ".cache"
@@ -107,6 +108,13 @@ class Set:
     def title(self,words,*args):
         return self.texture((words,args),lambda:label(words,*args))
 
+    def art(self,name):
+        def load():
+            path=CACHE/"art"/(name+".png")
+            image=cv2.imread(str(path),cv2.IMREAD_UNCHANGED)
+            return cv2.cvtColor(image,cv2.COLOR_BGRA2RGBA if image.shape[2]==4 else cv2.COLOR_BGR2RGB)
+        return self.texture(name,load)
+
     def draw(self,dest,shader,**values):
         if shader not in self.programs:
             text=(HERE/"gl"/f"{shader}.glsl").read_text("utf-8")
@@ -147,6 +155,13 @@ class Set:
                       wake=self.title("一声唤醒",224,121,"serif",555),
                       done=self.title("说完，自动提交",224,48,"serif",555))
             return .13
+        if t<24.8:
+            self.draw("raw","paint",ground=self.art("draft"),longScroll=self.art("finished"),
+                      boat=self.art("junk"),tip=tuple(ink.position(ink.solo(),t)),
+                      nib=self.plate("pointer",min(719,round((t-13.2)*60))),
+                      contact=self.texture("strokes",lambda:np.load(CACHE/"art"/"ink.npy"),levels=False),
+                      caption=self.title("一笔一画",200,138,"serif",565))
+            return .075
         raise ValueError(t)
 
     def render(self,i):
