@@ -385,8 +385,9 @@ jobs:
           sha512sum --check --strict npm.sha512
           # Each entry pins its detector and application builds. Publish
           # both individual entries and the combined entry only after them.
-          for name in cyberhand-cpu-{linux-x64-gnu,win32-x64} \
-                      cyberhand-{cli,harness}-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
+          for name in cyberhand-cpu-{linux-x64-gnu,win32-x64-msvc} \
+                      cyberhand-cli-{linux-x64-gnu,win32-x64-msvc}{,-v2,-v3,-v4} \
+                      cyberhand-harness-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
                       cyberhand-cli cyberhand-harness cyberhand; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
             file="$name-${TAG#v}.tgz"

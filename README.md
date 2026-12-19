@@ -1188,11 +1188,11 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" taskset -c 0,2,4,6 python3 tests
 
 crates.io 按依赖顺序发布七个源码包。四个库为 `cyberhand-config`、`cyberhand-computer-use`、`cyberhand-model-api` 和 `cyberhand-agent-core`。两个独立包为 `cyberhand-cli` 和 `cyberhand-harness`，合装包 `cyberhand` 依赖它们的同一精确版本。
 
-同一版本在 npm 发布 21 个无作用域包。先发布两个检测包 `cyberhand-cpu-win32-x64`、`cyberhand-cpu-linux-x64-gnu` 和 16 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包。在基线包名末尾加 `-v2`、`-v3` 或 `-v4` 即为其余三个[指令集档位](#x86-64-指令集)。
+同一版本在 npm 发布 21 个无作用域包。先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 16 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包。在基线包名末尾加 `-v2`、`-v3` 或 `-v4` 即为其余三个[指令集档位](#x86-64-指令集)。
 
 | npm 入口包 | Windows x64 基线 | Linux x64 基线（glibc） |
 | --- | --- | --- |
-| `cyberhand-cli` | `cyberhand-cli-win32-x64` | `cyberhand-cli-linux-x64-gnu` |
+| `cyberhand-cli` | `cyberhand-cli-win32-x64-msvc` | `cyberhand-cli-linux-x64-gnu` |
 | `cyberhand-harness` | `cyberhand-harness-win32-x64` | `cyberhand-harness-linux-x64-gnu` |
 
 工作流使用显式编译目标，将构建脚本和过程宏保留在宿主指令集。每个档位都检查可执行文件架构、动态依赖和 JPEG 编译选项。构建机只运行受支持的档位，日志会注明哪些更高档位只做了静态检查。安装测试验证自动选档、手动指定和拒绝不兼容档位。

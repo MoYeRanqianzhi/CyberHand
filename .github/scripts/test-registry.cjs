@@ -16,22 +16,30 @@ const host = process.platform === 'win32' ? 'win32-x64' : 'linux-x64-gnu'
 const dist = 'target/dist/'
 const hash = (algo, file, format) => createHash(algo).update(readFileSync(dist + file)).digest(format)
 
+// Only the Windows CPU detector and CLI carry a toolchain suffix.
+function nativePackage(name, target) {
+  const abi = target === 'win32-x64' && name !== 'cyberhand-harness' ? '-msvc' : ''
+  return name + '-' + target + abi
+}
+
 // Every selectable native package must be tied to exactly the corresponding
 // release asset. This also checks packages above the runner's own CPU level.
 const assets = new Map()
 const probes = {}
 for (const [target, platform] of Object.entries(targets)) {
   const ext = target === 'win32-x64' ? '.exe' : ''
-  probes['cyberhand-cpu-' + target] = version
-  assets.set('cyberhand-cpu-' + target, 'cyberhand-cpu-' + platform + ext)
+  const probe = nativePackage('cyberhand-cpu', target)
+  probes[probe] = version
+  assets.set(probe, 'cyberhand-cpu-' + platform + ext)
   for (const name of components) {
     const program = name === 'cyberhand-cli' ? 'cyberhand' : name
     for (const level of levels) {
-      assets.set(name + '-' + target + level, program + '-' + platform + level + ext)
+      assets.set(nativePackage(name, target) + level, program + '-' + platform + level + ext)
     }
   }
 }
-const detector = dist + assets.get('cyberhand-cpu-' + host)
+const hostProbe = nativePackage('cyberhand-cpu', host)
+const detector = dist + assets.get(hostProbe)
 if (process.platform === 'linux') chmodSync(detector, 0o755)
 const cpu = execFileSync(detector, { encoding: 'utf8' }).trim()
 assert.match(cpu, /^v[1-4]$/)
@@ -105,8 +113,8 @@ server.listen(0, '127.0.0.1', () => {
     server.close()
     process.exitCode = code ?? 1
     if (code === 0) {
-      const native = components.map(name => name + '-' + host + suffix)
-      assert.deepEqual(downloads, new Set([...entries, 'cyberhand-cpu-' + host, ...native]))
+      const native = components.map(name => nativePackage(name, host) + suffix)
+      assert.deepEqual(downloads, new Set([...entries, hostProbe, ...native]))
       console.log('Downloaded packages:', [...downloads].sort().join(', '))
     }
   })

@@ -14,7 +14,15 @@ $programs = @{
     harness = @('cyberhand-harness', 'chh')
 }
 
-function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, $NativeSuffix = '', [switch] $Bundle) {
+# The Windows native pair uses two different suffixes. Resolve each name
+# separately for both the install request and the on-disk package check.
+function Get-CyberHandNativePackage($Component) {
+    if (-not $IsWindows) { return "cyberhand-$Component-linux-x64-gnu$level" }
+    if ($Component -eq 'cli') { return "cyberhand-cli-win32-x64-msvc$level" }
+    return "cyberhand-harness-win32-x64$level"
+}
+
+function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, [switch] $Native, [switch] $Bundle) {
     $pathBefore = $env:PATH
     $profileBefore = $env:USERPROFILE
     $homeBefore = $env:HOME
@@ -31,17 +39,17 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, $Na
             if (Test-Path -LiteralPath "$Bin/$short.exe") { throw "Duplicate $short.exe" }
             $installed = "$Bin/$program$extension"
             if ($NpmRoot) {
-                $name = if ($Bundle) { 'cyberhand' } else { "cyberhand-$component$NativeSuffix" }
+                $name = if ($Bundle) { 'cyberhand' } elseif ($Native) { Get-CyberHandNativePackage $component } else { "cyberhand-$component" }
                 $package = "$NpmRoot/node_modules/$name"
                 # Both commands must share the one verified application.
                 # The CPU detector is small and never installed on PATH.
-                $installed = if ($NativeSuffix -or $IsWindows) { "$package/bin/$program$extension" } else { "$package/bin/$program.cmd" }
+                $installed = if ($Native -or $IsWindows) { "$package/bin/$program$extension" } else { "$package/bin/$program.cmd" }
                 $binaries = @(Get-ChildItem -LiteralPath $package -File -Recurse | Where-Object Length -GT 1MB)
                 $expectedCount = if ($Bundle) { 2 } else { 1 }
                 if ($binaries.Count -ne $expectedCount -or [IO.Path]::GetFullPath($installed) -notin $binaries.FullName) {
                     throw "Unexpected native files in $package"
                 }
-                if (-not $NativeSuffix -and -not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) {
+                if (-not $Native -and -not (Test-Path "$package/skills/cyberhand-$component/SKILL.md")) {
                     throw "Missing npm skill for $component"
                 }
                 if (-not (Test-Path -LiteralPath "$package/native-notices.txt")) { throw "Missing notices for $component" }
@@ -146,17 +154,18 @@ foreach ($selection in 'cli', 'harness', 'both') {
         # A fresh Unix prefix lacks the lib directory npm inspects before
         # resolving global packages. Windows uses the prefix itself.
         if (-not $IsWindows) { [void](New-Item -ItemType Directory -Path "$prefix/lib") }
-        $suffix = ''
-        if ($variant -eq 'native') {
-            $suffix = if ($IsWindows) { "-win32-x64$level" } else { "-linux-x64-gnu$level" }
-        }
+        $native = $variant -eq 'native'
         $bundle = $variant -eq 'bundle'
         # Splat an array even for one package. Splatting a scalar string
         # would pass each character to npm as a separate package name.
-        $names = @(if ($bundle) { 'cyberhand' } else { $components | ForEach-Object { "cyberhand-$_$suffix" } })
+        $names = @(
+            if ($bundle) { 'cyberhand' }
+            elseif ($native) { $components | ForEach-Object { Get-CyberHandNativePackage $_ } }
+            else { $components | ForEach-Object { "cyberhand-$_" } }
+        )
         $options = @('--global', '--prefix', $prefix, '--registry', $Registry, '--cache', "$root/npm-cache",
             '--no-audit', '--no-fund', '--fetch-retries=0')
-        if ($suffix) {
+        if ($native) {
             $options += '--ignore-scripts'
         } else {
             $options += '--strict-allow-scripts', '--include=optional', "--allow-scripts=$($names -join ',')"
@@ -164,9 +173,9 @@ foreach ($selection in 'cli', 'harness', 'both') {
         npm install @options @names
         if ($LASTEXITCODE -ne 0) { throw "npm install failed for $names" }
         if ($IsWindows) {
-            Test-CyberHandCommands $prefix $components $prefix -NativeSuffix $suffix -Bundle:$bundle
+            Test-CyberHandCommands $prefix $components $prefix -Native:$native -Bundle:$bundle
         } else {
-            Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib" -NativeSuffix $suffix -Bundle:$bundle
+            Test-CyberHandCommands "$prefix/bin" $components "$prefix/lib" -Native:$native -Bundle:$bundle
         }
     }
 }

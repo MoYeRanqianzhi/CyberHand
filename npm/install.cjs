@@ -12,7 +12,10 @@ if (linux && !process.report.getReport().header.glibcVersionRuntime) {
   throw new Error('The CyberHand Linux binaries require glibc')
 }
 const target = process.platform + '-' + process.arch + (linux ? '-gnu' : '')
-const probe = 'cyberhand-cpu-' + target
+// The Windows detector and CLI use the MSVC package suffix. Harness
+// packages use the original platform name on both systems.
+const cliTarget = process.platform === 'win32' ? target + '-msvc' : target
+const probe = 'cyberhand-cpu-' + cliTarget
 if (optionalDependencies[probe] !== version) throw new Error('Unsupported CyberHand target: ' + target)
 
 function matches(file, pkg) {
@@ -56,8 +59,8 @@ if (!/^v[1-4]$/.test(tier)) throw new Error('Invalid CyberHand CPU level')
 const pending = []
 for (const program of ['cyberhand', 'cyberhand-harness']) {
   if (!bin[program]) continue
-  const component = program === 'cyberhand' ? 'cyberhand-cli' : program
-  const native = component + '-' + target + (tier === 'v1' ? '' : '-' + tier)
+  const base = program === 'cyberhand' ? 'cyberhand-cli-' + cliTarget : program + '-' + target
+  const native = base + (tier === 'v1' ? '' : '-' + tier)
   const file = program + (linux ? '' : '.exe')
   const installed = path.join(__dirname, linux ? bin[program] : 'bin/' + file)
   if (!matches(installed, native)) pending.push({ native, file, installed })

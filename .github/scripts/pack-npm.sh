@@ -28,8 +28,12 @@ for component in cpu cli harness; do
         platform=linux-x64
         extension=
         if [[ $target == win32-x64 ]]; then platform=windows-x64; extension=.exe; fi
+        # Windows names include the toolchain for the detector and CLI.
+        # Harness keeps its existing win32-x64 package family.
+        package_target=$target
+        if [[ $target == win32-x64 && $component != harness ]]; then package_target+=-msvc; fi
         for tier in "${tiers[@]}"; do
-            package=$name-$target$tier
+            package=$name-$package_target$tier
             stage=$work/$package
             mkdir -p "$stage/bin"
             cp LICENSE "$stage/"
