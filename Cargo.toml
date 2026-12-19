@@ -24,9 +24,12 @@ rust-version = "1.95"
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository.workspace = true
 license = "MIT"
-# The repository also contains maintainer notes and CI configuration.
-# Only ship the Rust sources, tests and distribution notices in this crate.
-include = ["/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt"]
+# The two public skills are compiled into the programs. Keep maintainer
+# notes, local configuration and other agent data out of registry archives.
+include = [
+    "/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt",
+    "/.agents/skills/cyberhand-cli/", "/.agents/skills/cyberhand-harness/",
+]
 
 # Keep the program name and the Rust import path independent of the
 # package name. The short command is an alias of this single executable.

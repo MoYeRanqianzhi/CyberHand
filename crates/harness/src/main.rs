@@ -26,6 +26,7 @@ mod voice;
 mod wake;
 
 use anyhow::{Context, Result};
+use clap::Parser;
 use controls::{Command, Controls, Item};
 use cyberhand_computer_use::desktop::Region;
 use glass::Lens;
@@ -1766,25 +1767,32 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-/// Start the desktop application on the process main thread. Handle metadata
-/// queries before connecting to the display or touching a running instance.
+#[derive(Parser)]
+#[command(
+    name = "cyberhand-harness",
+    version,
+    about,
+    args_conflicts_with_subcommands = true
+)]
+struct Args {
+    /// Start with the input hidden.
+    #[arg(long)]
+    background: bool,
+    #[command(subcommand)]
+    install: Option<cyberhand::install::Command>,
+}
+
+// A Harness-only installation must be able to set up its alias and skills
+// before connecting to the display or touching a running instance.
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let background = match args.next() {
-        None => false,
-        Some(arg) if arg == "--background" && args.next().is_none() => true,
-        Some(arg) if arg == "--version" || arg == "-V" => {
-            println!("cyberhand-harness {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Some(arg) if arg == "--help" || arg == "-h" => {
-            println!(
-                "cyberhand-harness (chh) [--background]\n  --background    Start with the input hidden\n  -V, --version   Print the version"
-            );
-            return Ok(());
-        }
-        _ => anyhow::bail!("usage: cyberhand-harness [--background]"),
-    };
+    let Args {
+        background,
+        install,
+    } = Args::parse();
+    if let Some(command) = install {
+        println!("{}", command.run()?);
+        return Ok(());
+    }
     let events = EventLoop::<Event>::with_user_event().build()?;
     let tray = match Tray::start(events.create_proxy()) {
         Ok(Some(tray)) => Some(tray),
