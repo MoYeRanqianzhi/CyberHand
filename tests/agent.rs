@@ -1993,6 +1993,34 @@ async fn ambiguous_targets_are_rejected_before_opening_the_desktop() -> Result<(
     let peer = Peer::new().await?;
     let proc = peer.start(&["inspect a window"], None).await?;
     let first = peer.request().await?;
+    // The model sees the targeting policy in the desktop tools even when
+    // the system prompt contains no desktop-specific task instructions.
+    for name in ["computer_use", "computer_exec"] {
+        let tool = first.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| &item["function"])
+            .find(|f| f["name"] == name)
+            .unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("accessibility") && description.contains("pointer"));
+        if name == "computer_use" {
+            let args = &tool["parameters"]["properties"];
+            assert!(
+                args["actions"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ref_id")
+            );
+            assert!(
+                args["observe"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("snapshot")
+            );
+        }
+    }
     first
         .calls(&[
             (

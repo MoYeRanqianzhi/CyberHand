@@ -44,9 +44,9 @@ impl Host {
         let background = json!({"type":"boolean","default":false,"description":"Return a task ID immediately. Reports arrive automatically. Use wait() for any completion or stop(id) to cancel."});
         let mut direct = target.clone();
         direct["background"] = background.clone();
-        direct["observe"] = json!({"type":"string","description":"Observe alone or after actions. Use list-displays or pointer alone.","enum":["screenshot","snapshot","list-displays","list-windows","pointer"]});
+        direct["observe"] = json!({"type":"string","description":"Use list-windows to identify a window, then snapshot with window_id for its controls and ref_id values. Observe alone or after actions of the same kind. Use list-displays or pointer alone.","enum":["list-windows","snapshot","screenshot","list-displays","pointer"]});
         direct["region"] = json!({"type":"object","description":"Optional screenshot crop {at:[x,y],size:[width,height]} in display pixels."});
-        direct["actions"] = json!({"type":"array","description":"Ordered actions. Use display-local [x,y] pixels or qualified refs from snapshot or find, in separate batches. Click with at, drag with at and to, type with text and press with key.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
+        direct["actions"] = json!({"type":"array","description":"Use exact ref_id as ref from the latest snapshot or find. For example, click with ref, set-value with ref and text, or check with ref. Refresh stale refs. Use separate calls for physical input: click with at, drag with at and to, text with text, press with key. Coordinates are display-local pixels.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
             "type":{"type":"string","enum":["click","double","move","drag","stroke","scroll","text","press","hold","wait","modified","find","read","focus","select","set-value","toggle","check","uncheck","expand","collapse","scroll-to"]},
             "ref":s,"text":s,"key":s,"at":{"type":"array","items":{"type":"integer"}},"to":{"type":"array","items":{"type":"integer"}},
             "points":{"type":"array","items":{"type":"array","items":{"type":"integer"}}},"duration_ms":{"type":"integer"},
@@ -57,7 +57,7 @@ impl Host {
         let mut tools = vec![
             tool(
                 "computer_use",
-                "Directly observe and interact with the user's computer through screenshots, accessibility, keyboard, and pointer actions. Desktop observation and control use CyberHand computer tools exclusively.",
+                "Observe and operate the desktop. Prefer accessibility controls for ordinary UI. Snapshot or find the target and act by ref to leave the user's pointer in place. Use screenshots for visual evidence and physical input for gestures, canvases or controls unavailable through accessibility. Physical input shares the user's pointer and keyboard. Use only CyberHand computer tools for desktop control.",
                 direct,
                 &[],
             ),
@@ -127,12 +127,12 @@ impl Host {
             delegate["task"] = s.clone();
             delegate["background"] = background.clone();
             delegate["input"] = json!({
-                "type":"string","enum":["coordinate","accessibility"],
-                "description":"Defaults to coordinate. Set accessibility when targeting a window."
+                "type":"string","enum":["accessibility","coordinate"],
+                "description":"Choose accessibility for window controls, with window_id or app if known. Choose coordinate for visual tasks and gestures. Omitting input uses coordinate."
             });
             tools.push(tool(
                 "computer_exec",
-                "Delegate a desktop task to a dedicated computer-use model and receive its result. Shares the desktop session with computer_use.",
+                "Delegate a desktop task in the same desktop session as computer_use. Prefer input=accessibility to avoid moving the user's pointer. The worker stays in the chosen mode for the task.",
                 delegate,
                 &["task"],
             ));
