@@ -5,7 +5,7 @@ cyberhand agent --no-shell --output summary.md "Write one Markdown report" "@Mar
 cyberhand agent --no-shell --continue "Which rows need review?"
 ```
 
-Read `status`, `message`, `sources`, `workspace` and `files`. `--output` exports one completed file to a new path. Resume with `--session UUID` to reuse the workspace. Reattach media for another inspection.
+Read `status`, `message`, `sources`, `workspace` and `files`. Check `model`, `effort`, `usage` and `retries` for the completed request. `--output` exports one completed file to a new path. Resume with `--session UUID` to reuse the workspace. Reattach media for another inspection.
 
 ## Input
 
@@ -35,3 +35,9 @@ The session JSONL contains submitted speech, including recordings behind a check
 - `shell` runs as the current user. Set `timeout_s` to change its 60-second default. `--no-shell` disables it for this request and its children.
 - Start or guide a `subagent` with `start` or `send`. For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels one task.
 - Call `compact` alone with `{}`, a `prompt` or a prepared `summary`. Finish with `handoff` alone, supplying `completed`, `text` and optional `files`. The CLI reports `done` or `handoff`.
+
+## Desktop pointers
+
+Use `computer_use` with `{"observe":"list-windows"}` to find a target. For a background control, request `{"pointer_id":"orders","window_id":"ID","observe":"snapshot"}`, then reuse the same pointer and window with `"actions":[{"type":"click","ref":"REF"}]`. A delegated `computer_exec` task with `window_id` or `app` also uses accessibility by default.
+
+Use different pointer names and distinct window IDs to work concurrently. The `pointers` result maps names to reusable desktop session IDs. Use the task's `id` for cancellation. Physical gestures share the system pointer and keyboard.

@@ -340,7 +340,7 @@ impl Host {
                 if background {
                     self.capacity("shell")?;
                 }
-                let work = shell::start(&env.root, args)?;
+                let work = shell::start(&env.root, env.harness, args)?;
                 Ok(self.launch("shell", background, None, work)?.result().await)
             }
             "mcp" => {

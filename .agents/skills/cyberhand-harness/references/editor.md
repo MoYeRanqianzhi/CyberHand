@@ -1,24 +1,48 @@
-# Editor and slash commands
+# Command line and editor
 
-Type `/` in an empty editor. Scroll over the editor or list, drag the scrollbar, or move one row at a time with the arrow keys. Click a command or use Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text. All tray actions are available here.
+## Control the running instance
+
+Use `cyberhand-harness` or its installed alias `chh` under the same user, desktop and `CYBERHAND_HOME`. From the app's own shell tool, invoke `"$CYBERHAND_HARNESS_EXE" status` on Linux or `& $env:CYBERHAND_HARNESS_EXE status | Out-Host` in PowerShell. This works without an installed alias.
+
+| Arguments | Effect |
+| --- | --- |
+| `status`, `reload` | Inspect effective settings or reload without focusing the editor |
+| `focus`, `hide` | Focus the question, result or editor, or hide the editor |
+| `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
+| `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one |
+| `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
+| `continue`, `retry` | Resume a stopped request |
+| `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
+
+Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change. A stop or compaction receipt acknowledges the request. Check subsequent state for completion.
+
+## Slash commands
+
+Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` to enter a command while recording. Navigate with arrows or scroll, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text.
 
 | Command | Action |
 | --- | --- |
 | `/help`, `/status` | List commands or check the task, model and pin |
-| `/model`, `/effort` | Choose for this process, or type `/model provider/id`, `/effort high` or `/effort default` |
+| `/model`, `/effort` | Choose with Enter to save or S for this process. Also accepts `/model provider/id`, `/effort high` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
-| `/settings`, `/mic` | Change preferences or choose an input device |
+| `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
+| `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
+| `/pause`, `/resume-recording`, `/retake` | Control a recording |
+| `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
+| `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction |
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
 | `/hide`, `/quit` | Hide with the draft intact or exit and discard it |
 
 ## Run a task
 
-Enter or the arrow sends a draft. During a task, send more content to steer it. With no content, click the square or use `/stop`. Two Esc taps within 400 ms stop the task group by default. Once stopped, click the triangle or use `/continue`. Switch models, conversations or reload when idle or stopped.
+Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores focus to the question, result or editor without sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
+
+With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. Two Esc taps within 400 ms stop the task group by default. Ctrl+Alt+X or `/force-stop` also cancels the closing model request and pauses voice wake. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 
 ## Attach and answer
 
-Drop files, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
+Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files, drop them, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
 Ask for a visible result when needed. The agent uses `show` for text, images, tables, files or questions and can use `speak` for audio. Scroll results or select Copy path for a file. Select an option or type in the last row, then click Submit or press Enter. Voice replies are also available. Use the wake shortcut to answer a spoken question in writing.

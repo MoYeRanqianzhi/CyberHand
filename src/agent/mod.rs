@@ -150,6 +150,7 @@ struct Environment {
     // reads the user's current preferences without replaying old instructions.
     user_instructions: Option<String>,
     skills: Arc<Vec<(PathBuf, String, String)>>,
+    harness: bool,
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
     registry: Option<interaction::Registry>,
@@ -829,7 +830,8 @@ async fn run_request(
         "attachments require a text instruction; for a spoken request use --voice or JSON voice=true"
     );
     let user_instructions = files::user_instructions()?;
-    let skills = Arc::new(files::discover(&config.agent.skills)?);
+    let harness = ui.as_ref().is_some_and(|ui| ui.harness);
+    let skills = Arc::new(files::discover(&config.agent.skills, harness)?);
     let output = options.output.map(files::destination).transpose()?;
     let (caller, dir) = if ui.is_some() {
         (String::new(), String::new())
@@ -860,6 +862,7 @@ async fn run_request(
         root: home.join("agent").join("workspaces").join(&id),
         user_instructions,
         skills,
+        harness,
         home,
         config,
         stopped,

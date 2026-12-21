@@ -4,18 +4,25 @@ Use `~/.cyberhand` or the absolute `CYBERHAND_HOME` directory. Choose `.json` or
 
 ## Desktop preferences
 
-In `/settings` or `/mic`, click or press Enter to save. Press S to apply until reload or exit. These are the `app.json` defaults.
+Use `/settings`, `/shortcuts` or `/mic`. Click or press Enter to save. Press S to apply until reload or exit. These are the `app.json` defaults.
 
 ```json
 {
   "wake": {"keys": ["alt+x"], "interval_ms": 400},
   "attach": {"keys": ["alt+shift+x"], "interval_ms": 400},
+  "focus": {"keys": ["alt+z"], "interval_ms": 400},
+  "force_stop": {"keys": ["ctrl+alt+x"], "interval_ms": 400},
+  "toggle_input": {"keys": ["alt+s"], "interval_ms": 400},
+  "voice_once": {"keys": ["alt+v"], "interval_ms": 400},
+  "pause_recording": {"keys": ["alt+space"], "interval_ms": 400},
+  "resume_recording": {"keys": ["alt+c"], "interval_ms": 400},
+  "retake_recording": {"keys": ["alt+r"], "interval_ms": 400},
   "glass_cursor": true,
   "microphone": null
 }
 ```
 
-- Set either shortcut to `null` to disable it. Each entry is a chord. Use `["alt+x","alt+x"]` for two taps within the interval. Give wake and attach distinct chords.
+- Set any shortcut to `null` to disable it. Each entry is a chord. Use `["alt+x","alt+x"]` for two taps within the interval. Keep chords distinct across actions. Recording controls are registered only when available. Check `shortcut_conflicts` in `cyberhand-harness status` if another app uses a key.
 - Set `glass_cursor` to `false` for the ordinary coordinate pointer. `microphone` takes a device ID or `null` for the system default.
 - The first accepted task saves `pinned_session`. Use `/new`, `/resume` or `/pin` to change it, or set an existing main conversation UUID and reload.
 

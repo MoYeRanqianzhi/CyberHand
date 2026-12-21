@@ -30,6 +30,7 @@ fn default_timeout() -> NonZeroU32 {
 /// and the same wall-clock budget covers foreground and background work.
 pub(super) fn start(
     root: &Path,
+    harness: bool,
     args: Value,
 ) -> Result<impl Future<Output = Result<Output>> + use<>> {
     let args: Args = serde_json::from_value(args)?;
@@ -38,6 +39,12 @@ pub(super) fn start(
     let seconds = args.timeout_s.get();
     let deadline = Instant::now() + Duration::from_secs(seconds.into());
     let mut command = platform::command(&args.command)?;
+    // A shortcut launch need not inherit a PATH containing the app. Use
+    // the actual executable as a separate environment value, never script
+    // interpolation or a persistent change to the user's shell profile.
+    if harness {
+        command.env("CYBERHAND_HARNESS_EXE", std::env::current_exe()?);
+    }
     command
         .current_dir(dir)
         .kill_on_drop(true)

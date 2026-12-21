@@ -42,9 +42,30 @@ pub(super) fn user_instructions() -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-/// Return only public metadata from explicitly configured skill directories.
-/// Read full instructions through the file tool when a task matches.
-pub(super) fn discover(roots: &[PathBuf]) -> Result<Vec<(PathBuf, String, String)>> {
+const GUIDE: &str = "builtin://cyberhand-harness/SKILL.md";
+const GUIDE_ROOT: &str = "builtin://cyberhand-harness/";
+
+fn metadata(head: &str) -> Option<(&str, &str)> {
+    let mut lines = head.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut name = None;
+    let mut description = None;
+    for line in lines.take_while(|s| s.trim() != "---") {
+        if let Some(value) = line.strip_prefix("name:") {
+            name = Some(value.trim());
+        }
+        if let Some(value) = line.strip_prefix("description:") {
+            description = Some(value.trim());
+        }
+    }
+    Some((name?, description?))
+}
+
+/// Only metadata enters the stable prompt. An explicitly configured
+/// guide takes precedence over the bundled one with the same name.
+pub(super) fn discover(roots: &[PathBuf], harness: bool) -> Result<Vec<(PathBuf, String, String)>> {
     let mut entries = Vec::new();
     for dir in roots {
         let mut candidates = vec![dir.join("SKILL.md")];
@@ -68,21 +89,7 @@ pub(super) fn discover(roots: &[PathBuf]) -> Result<Vec<(PathBuf, String, String
             let mut head = Vec::new();
             fs::File::open(&path)?.take(8192).read_to_end(&mut head)?;
             let head = String::from_utf8_lossy(&head);
-            let mut lines = head.lines();
-            if lines.next().map(str::trim) != Some("---") {
-                continue;
-            }
-            let mut name = None;
-            let mut description = None;
-            for line in lines.take_while(|s| s.trim() != "---") {
-                if let Some(value) = line.strip_prefix("name:") {
-                    name = Some(value.trim());
-                }
-                if let Some(value) = line.strip_prefix("description:") {
-                    description = Some(value.trim());
-                }
-            }
-            if let (Some(n), Some(d)) = (name, description) {
+            if let Some((n, d)) = metadata(&head) {
                 ensure!(
                     entries.len() < 128 && n.len() + d.len() <= 2048,
                     "skill catalog too large"
@@ -90,6 +97,15 @@ pub(super) fn discover(roots: &[PathBuf]) -> Result<Vec<(PathBuf, String, String
                 entries.push((path, n.to_owned(), d.to_owned()));
             }
         }
+    }
+    let (name, pages) = crate::install::HARNESS;
+    if harness && !entries.iter().any(|(_, n, _)| n == name) {
+        let (_, description) = metadata(pages[0].1).context("invalid embedded Harness guide")?;
+        entries.push((
+            PathBuf::from(GUIDE),
+            name.to_string(),
+            description.to_string(),
+        ));
     }
     entries.sort_unstable();
     entries.dedup();
@@ -141,6 +157,10 @@ fn resolve(
     path: &str,
     write: bool,
 ) -> Result<PathBuf> {
+    ensure!(
+        !path.starts_with("builtin://"),
+        "embedded resources are read-only"
+    );
     let input = Path::new(path);
     ensure!(
         !input
@@ -181,9 +201,8 @@ fn resolve(
     ensure!(
         dest.starts_with(root)
             || (!write
-                && skills
-                    .iter()
-                    .any(|(entry, ..)| entry.parent().is_some_and(|p| dest.starts_with(p)))),
+                && skills.iter().any(|(entry, ..)| entry.is_absolute()
+                    && entry.parent().is_some_and(|p| dest.starts_with(p)))),
         "path outside workspace"
     );
     ensure!(
@@ -269,6 +288,11 @@ fn page(mut file: fs::File, args: &Value) -> Result<Output> {
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::new();
     file.take((PAGE + 1) as u64).read_to_end(&mut bytes)?;
+    text_page(&bytes, offset)
+}
+
+// Embedded pages and disk files expose identical UTF-8 byte offsets.
+fn text_page(bytes: &[u8], offset: u64) -> Result<Output> {
     let more = bytes.len() > PAGE;
     let data = &bytes[..bytes.len().min(PAGE)];
     let text = match std::str::from_utf8(data) {
@@ -403,6 +427,23 @@ pub(super) fn read(
     args: &Value,
 ) -> Result<Output> {
     let input = string(args, "path")?;
+    if let Some(relative) = input.strip_prefix(GUIDE_ROOT) {
+        // Only an exact manifest key can name an embedded page. No disk
+        // lookup or path normalization can widen this read-only grant.
+        ensure!(
+            skills.iter().any(|(entry, ..)| entry == Path::new(GUIDE)),
+            "skill not listed"
+        );
+        ensure!(args.get("modality").is_none(), "skill pages are text");
+        let (_, text) = crate::install::HARNESS
+            .1
+            .iter()
+            .find(|(key, _)| *key == relative)
+            .context("unknown embedded skill page")?;
+        let start = offset(args)?;
+        ensure!(start <= text.len() as u64, "offset past end of file");
+        return text_page(&text.as_bytes()[start as usize..], start);
+    }
     if Path::new(input) == log {
         let id = offset(args)?;
         if args["modality"] == "audio" {
@@ -516,4 +557,49 @@ pub(super) fn export(source: &Path, destination: &Path) -> Result<()> {
         .persist_noclobber(destination)
         .map_err(|e| e.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_guide_is_lazy_read_only_and_does_not_grant_local_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        let log = dir.path().join("log.jsonl");
+        let cli = discover(&[], false)?;
+        let harness = discover(&[], true)?;
+        assert!(cli.is_empty());
+        assert_eq!(harness.len(), 1);
+        assert_eq!(harness[0].1, "cyberhand-harness");
+        let args = json!({"path":GUIDE});
+        assert!(read(&root, &log, &cli, &args).is_err());
+        let entry = read(&root, &log, &harness, &args)?;
+        assert_eq!(entry.data["text"], crate::install::HARNESS.1[0].1);
+        for (key, content) in crate::install::HARNESS.1 {
+            let args = json!({"path":format!("{GUIDE_ROOT}{key}"), "offset": 1});
+            assert_eq!(
+                read(&root, &log, &harness, &args)?.data["text"],
+                &content[1..]
+            );
+        }
+        for page in ["../secret", "references/../SKILL.md", "missing.md", ""] {
+            let args = json!({"path":format!("{GUIDE_ROOT}{page}")});
+            assert!(read(&root, &log, &harness, &args).is_err());
+        }
+        assert!(!root.exists());
+        assert!(resolve(&root, &[], GUIDE, true).is_err());
+        let custom = dir.path().join("custom");
+        fs::create_dir(&custom)?;
+        fs::write(
+            custom.join("SKILL.md"),
+            "---\nname: cyberhand-harness\ndescription: Custom guide\n---\n",
+        )?;
+        let selected = discover(&[custom], true)?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].2, "Custom guide");
+        assert!(read(&root, &log, &selected, &args).is_err());
+        Ok(())
+    }
 }

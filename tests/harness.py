@@ -175,17 +175,23 @@ class Question(BaseHTTPRequestHandler):
         assert "show" in tools and "shell" not in tools and "speak" not in tools
         messages = payload["messages"]
         text = json.dumps(messages)
+        guide = "builtin://cyberhand-harness/"
+        assert text.count(guide + "SKILL.md") == 1
         number = len(self.server.requests)
         if number == 0:
+            assert "first-draft" in text and "CYBERHAND_HARNESS_EXE" not in text
+            name, args = "read", {"path": guide + "references/editor.md"}
+        elif number == 1:
+            assert "CYBERHAND_HARNESS_EXE" in text
             assert "first-draft" in text
             name = "show"
             args = dict(title="Inventory", text="Select the item", options=["A", "B"], wait_for_reply=True)
-        elif number in (1, 2):
+        elif number in (2, 3):
             # A fresh observation can follow the tool receipt. Match its
             # actual call id rather than assuming the receipt comes last.
             answer = next(json.loads(m["content"]) for m in messages
                           if m["role"] == "tool" and m["tool_call_id"] == str(number - 1))
-            if number == 1:
+            if number == 2:
                 assert answer == {"status": "answered", "choice": 1, "answer": "B"}, answer
                 name = "show"
                 args = dict(title="New chat", text="Which command starts a chat?",
@@ -194,7 +200,7 @@ class Question(BaseHTTPRequestHandler):
                 assert answer == {"status": "answered", "answer": "/new"}, answer
                 name, args = "handoff", dict(completed=True, text="confirmed-item-B")
         else:
-            assert number == 3 and "confirmed-item-B" in text and "after-restart" in text
+            assert number == 4 and "confirmed-item-B" in text and "after-restart" in text
             name, args = "handoff", dict(completed=True, text="verified-restart")
         self.server.requests.append(name)
         call = dict(type="function", id=str(number),
@@ -423,7 +429,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     for command, sid in [("/resume", first), ("/pin", second)]:
         assert switch(f"{command} {sid}") == sid, f"{command} selected the wrong session"
     close()
-    assert server.requests == ["show", "show", "handoff", "handoff"]
+    assert server.requests == ["read", "show", "show", "handoff", "handoff"]
     log(recall="ok", questions="ok", resume="ok", pin="ok")
 
     assert not server.wake_attempts, "configured detector contacted without opt-in"

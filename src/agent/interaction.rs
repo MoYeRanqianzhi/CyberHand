@@ -260,6 +260,7 @@ pub struct Interaction {
     question: Option<Question>,
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
+    pub(super) harness: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     post: Box<dyn Fn(Event) -> Result<()> + Send + Sync>,
 }
@@ -286,10 +287,19 @@ impl Interaction {
                 question: None,
                 conversation: None,
                 speech,
+                harness: false,
                 painter: None,
                 post: Box::new(post),
             },
         )
+    }
+
+    /// Advertise the embedded Harness guide and expose the running binary
+    /// to authorized shell calls. Only the desktop Harness opts into this,
+    /// so other embeddings keep their own tools and discovery scope.
+    pub fn with_harness_skill(mut self) -> Self {
+        self.harness = true;
+        self
     }
 
     /// Reuse native turns for the same pinned session. Every request still

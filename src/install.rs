@@ -63,9 +63,21 @@ impl Command {
 // be installed, and a missing reference fails the build of the crate.
 macro_rules! skill {
     ($name:literal, $($path:literal),+ $(,)?) => {
-        ($name, &[$(($path, include_str!(concat!("../.agents/skills/", $name, "/", $path)))),+][..])
+        ($name, &[$(($path, include_str!(concat!("../.agents/skills/", $name, "/", $path)))),+] as &[(&str, &str)])
     };
 }
+
+// Runtime discovery and offline installation must use exactly the same
+// version of each page. This manifest is also the read-only virtual root.
+pub(crate) const HARNESS: (&str, &[(&str, &str)]) = skill!(
+    "cyberhand-harness",
+    "SKILL.md",
+    "LICENSE",
+    "agents/openai.yaml",
+    "references/editor.md",
+    "references/settings.md",
+    "references/voice.md",
+);
 
 fn install_skills(root: &Path, component: Component) -> Result<Vec<PathBuf>> {
     let cli = skill!(
@@ -79,19 +91,10 @@ fn install_skills(root: &Path, component: Component) -> Result<Vec<PathBuf>> {
         "references/exec.md",
         "references/resident.md",
     );
-    let harness = skill!(
-        "cyberhand-harness",
-        "SKILL.md",
-        "LICENSE",
-        "agents/openai.yaml",
-        "references/editor.md",
-        "references/settings.md",
-        "references/voice.md",
-    );
     let selected = match component {
         Component::Cli => &[cli][..],
-        Component::Harness => &[harness][..],
-        Component::Both => &[cli, harness][..],
+        Component::Harness => &[HARNESS][..],
+        Component::Both => &[cli, HARNESS][..],
     };
     fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
     let mut installed = Vec::new();

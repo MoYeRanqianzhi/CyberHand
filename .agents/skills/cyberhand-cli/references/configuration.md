@@ -15,7 +15,7 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 }
 ```
 
-- `agent` and `exec` each accept `effort`. Command flags override mode settings, which override model defaults.
+- `agent` and `exec` each accept `effort`. Command flags override mode settings, which override model defaults. A different profile uses its own levels. The desktop app can save independent choices in `app.json`.
 - For `use` or `exec`, set `--cursor-detail` to `pointer`, `name`, `title` or `summary`. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
 - Press `stop.keys` in order, releasing between presses. The default is two Esc taps within 400 ms.
 
@@ -41,6 +41,8 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 Use the service root and actual deployment IDs. Choose `chat` for Chat Completions, `openai` for Responses or `anthropic` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
 Set `type` (default `chat`) and list `text`, `image`, `audio` or `video` independently in `input` and `output`. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
+
+If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 
 For continuous video set `"supports_skydive":true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.
 

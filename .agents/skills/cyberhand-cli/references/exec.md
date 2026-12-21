@@ -22,3 +22,5 @@ cyberhand exec --session UUID "Check the next order"
 ```
 
 Repeat any target flags. Task notes persist across resumes. The executor can `read`, `write`, `edit`, `glob`, `grep`, `move` and `delete` notes. HTTP history compacts automatically.
+
+The HTTP agent loop retries transient inference failures up to ten times. The first three retries are immediate unless the service asks it to wait. Later delays grow to one minute. If a desktop action may already have reached the target, inspect its effect before issuing another request.

@@ -176,7 +176,9 @@ impl Engine {
                     .send_event(Event::Agent(id, Signal::Interaction(message)))
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
-            let ui = ui.with_conversation(self.conversation.clone());
+            let ui = ui
+                .with_harness_skill()
+                .with_conversation(self.conversation.clone());
             let ui = if controls.app.glass_cursor {
                 ui.with_pointer_painter(crate::pointer::paint)
             } else {
