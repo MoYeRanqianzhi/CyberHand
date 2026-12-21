@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::watch;
 use winit::event_loop::ActiveEventLoop;
 
-#[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdleCompact {
     pub before_minutes: u32,
@@ -91,7 +91,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    fn read(home: &Path, pin: &str) -> Result<Self> {
+    pub(super) fn read(home: &Path, pin: &str) -> Result<Self> {
         let mut summary = Self::default();
         Session::visit_records(&home.join("agent"), pin, |event| {
             summary.eligible = None;
@@ -397,7 +397,7 @@ impl App {
         )
     }
 
-    fn start_compaction(
+    pub(super) fn start_compaction(
         &mut self,
         request: compaction::Request,
         expires: Option<u64>,

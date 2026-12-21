@@ -441,6 +441,16 @@ impl Controls {
         self.profiles.get(&self.selected)?.window
     }
 
+    /// Only public profile IDs and the selected profile's levels cross
+    /// the control channel. The endpoint and auth source stay private.
+    pub fn profile_ids(&self) -> Vec<&str> {
+        self.profiles.keys().map(String::as_str).collect()
+    }
+
+    pub fn effort_levels(&self) -> &[String] {
+        self.profiles.get(&self.selected).map_or(&[], |m| &m.levels)
+    }
+
     fn level(&self) -> &str {
         self.effective_effort()
             .unwrap_or(self.tr("服务商默认", "Provider default"))

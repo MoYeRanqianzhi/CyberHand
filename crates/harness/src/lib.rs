@@ -12,6 +12,7 @@ mod palette;
 mod picker;
 mod placement;
 mod pointer;
+mod remote;
 mod render;
 mod runtime;
 mod selection;
@@ -1695,9 +1696,7 @@ impl App {
                     Pin(id) => Some(id),
                     _ => None,
                 };
-                let previous = c.app.pinned_session.clone();
-                let result =
-                    cyberhand_config::home().and_then(|home| self.controls.pin(&home, target));
+                let result = self.change_pin(target);
                 let c = &self.controls;
                 let message = if let Err(error) = result {
                     eprintln!("Cannot pin conversation: {error:#}");
@@ -1710,26 +1709,6 @@ impl App {
                         })
                         .to_owned()
                 } else {
-                    if previous != c.app.pinned_session {
-                        self.context.invalidate();
-                        self.engine.conversation = Default::default();
-                        self.listener = None;
-                        self.delivery = None;
-                        self.engine.dictation = None;
-                        let input = self
-                            .preview
-                            .as_mut()
-                            .map_or(&mut self.parked, |v| &mut v.input);
-                        input.task = Task::Idle;
-                        input.discard_recording();
-                        if let Some(resources) = &mut self.resources {
-                            resources.recorder.discard();
-                        }
-                        if let Some(v) = &mut self.preview {
-                            v.recall = Default::default();
-                            v.update();
-                        }
-                    }
                     format!(
                         "{}  {}",
                         c.tr("已固定", "Pinned"),
@@ -1791,11 +1770,39 @@ impl App {
         Ok(())
     }
 
-    fn select_profile(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
+    // IPC and the editor must invalidate the same session state. Leave
+    // presentation to the caller so a remote change never opens a panel.
+    fn change_pin(&mut self, target: Option<String>) -> Result<()> {
+        let previous = self.controls.app.pinned_session.clone();
+        self.controls.pin(&cyberhand_config::home()?, target)?;
+        let c = &self.controls;
+        if previous != c.app.pinned_session {
+            self.context.invalidate();
+            self.engine.conversation = Default::default();
+            self.listener = None;
+            self.delivery = None;
+            self.engine.dictation = None;
+            let input = self
+                .preview
+                .as_mut()
+                .map_or(&mut self.parked, |v| &mut v.input);
+            input.task = Task::Idle;
+            input.discard_recording();
+            if let Some(resources) = &mut self.resources {
+                resources.recorder.discard();
+            }
+            if let Some(v) = &mut self.preview {
+                v.recall = Default::default();
+                v.update();
+            }
+        }
+        Ok(())
+    }
+
+    fn change_profile(&mut self, cmd: Command) -> Result<()> {
         let previous = self.controls.app.pinned_session.clone();
         let previous_model = self.controls.selected.clone();
         let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
-        let temporary = matches!(cmd, Command::Apply(_, false));
         let result = match cmd {
             Command::Apply(setting, save) => {
                 let home = save.then(cyberhand_config::home).transpose()?;
@@ -1841,6 +1848,13 @@ impl App {
             v.pressed = None;
             v.update();
         }
+        result
+    }
+
+    fn select_profile(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
+        let temporary = matches!(cmd, Command::Apply(_, false));
+        let result = self.change_profile(cmd);
+        let c = &self.controls;
         let message = if let Err(error) = &result {
             eprintln!("Cannot apply profile: {error:#}");
             c.tr(
@@ -2029,6 +2043,10 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
+            Event::Control(request) => {
+                self.control(events, request);
+                None
+            }
             Event::Context(id, summary) => {
                 let result = self.context_loaded(events, id, summary);
                 self.check(events, result);
@@ -2237,7 +2255,15 @@ struct Args {
     #[arg(long)]
     background: bool,
     #[command(subcommand)]
-    install: Option<cyberhand::install::Command>,
+    command: Option<Operation>,
+}
+
+#[derive(clap::Subcommand)]
+enum Operation {
+    #[command(flatten)]
+    Install(cyberhand::install::Command),
+    #[command(flatten)]
+    Control(remote::Operation),
 }
 
 /// Run Harness on the main thread. Handle aliases and skills before
@@ -2245,11 +2271,15 @@ struct Args {
 pub fn run() -> Result<()> {
     let Args {
         background,
-        install,
+        command,
     } = Args::parse();
-    if let Some(command) = install {
-        println!("{}", command.run()?);
-        return Ok(());
+    match command {
+        Some(Operation::Install(command)) => {
+            println!("{}", command.run()?);
+            return Ok(());
+        }
+        Some(Operation::Control(command)) => return remote::call(command),
+        None => {}
     }
     let events = EventLoop::<Event>::with_user_event().build()?;
     let tray = match Tray::start(events.create_proxy()) {
@@ -2273,6 +2303,9 @@ pub fn run() -> Result<()> {
     app.controls.app.wake = None;
     app.controls.app.attach = None;
     let _ = app.reload();
+    let _server = remote::Server::start(events.create_proxy()).map_err(|e| {
+        eprintln!("Harness control unavailable: {e:#}");
+    });
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

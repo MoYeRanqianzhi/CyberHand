@@ -281,6 +281,15 @@ use winit::event_loop::ActiveEventLoop;
 
 impl App {
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
+        if let Err(error) = self.enqueue(action) {
+            self.request_problem(events, error)?;
+        }
+        Ok(())
+    }
+
+    // A remote continuation must get an error receipt without opening
+    // the editor. Both entry points preserve any unsubmitted draft.
+    pub(super) fn enqueue(&mut self, action: Option<Action>) -> Result<()> {
         if self.context.busy()
             && action != Some(Action::Transcribe)
             && self
@@ -299,11 +308,7 @@ impl App {
             run.control.force_stop();
             return Ok(());
         }
-        let result = self.prepare(action);
-        if let Err(error) = result {
-            self.request_problem(events, error)?;
-        }
-        Ok(())
+        self.prepare(action)
     }
 
     fn prepare(&mut self, action: Option<Action>) -> Result<()> {

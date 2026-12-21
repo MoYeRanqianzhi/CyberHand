@@ -170,6 +170,7 @@ class Question(BaseHTTPRequestHandler):
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.path == "/v1/chat/completions" and payload["model"] == "test"
+        assert payload.get("reasoning_effort") == "high"
         tools = {entry["function"]["name"] for entry in payload["tools"]}
         assert "show" in tools and "shell" not in tools and "speak" not in tools
         messages = payload["messages"]
@@ -215,9 +216,21 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     profile = dict(attach=None, microphone=f"missing-{uuid.uuid4()}", voice_wake=detector)
     settings.write_text("// keep this comment\n" + json.dumps(profile, indent=2))
     (root / "models.json").write_text(json.dumps({"providers": {"local": {
-        "base_url": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": "test"}]}}}))
+        "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+        "models": [{"id": "test", "efforts": ["low", "high"]}, {"id": "other"}]}}}))
     (root / "config.json").write_text('{"agent":{"model":"local/test","shell":false}}')
     title, card = "CyberHand Harness", "CyberHand show"
+
+    def control(*args, error=None):
+        result = subprocess.run([app, *args], env=env, capture_output=True,
+                                creationflags=flags, timeout=15)
+        reply = json.loads(result.stdout)
+        assert (result.returncode == 0) == (error is None), (args, reply)
+        assert reply.get("error") == error, (args, reply)
+        assert not any(secret in str(reply) for secret in [
+            "first-draft", "after-restart", "confirmed-item-B", "Example",
+            profile["microphone"], detector["url"], str(root)])
+        return reply
 
     def pin():
         saved = settings.read_text()
@@ -306,6 +319,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
         enter("/quit")
         assert proc.wait(timeout=12) == 0
 
+    assert not control("status", error="not_running")["running"]
     start = time.perf_counter_ns()
     proc = launch()
     if isinstance(desk, Windows):
@@ -322,6 +336,31 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
         log(cold_focus_ms=round((time.perf_counter_ns() - start) / 1e6, 3), **resources(proc.pid))
     gesture("text", "first-draft")
     hide(hold=True)
+    # All of these calls address the same resident process. A failed
+    # reload must leave the draft and focus intact and be recoverable.
+    status = control("status")
+    assert status["pid"] == proc.pid and not status["visible"] and status["task"] == "idle"
+    assert "local/test" in control("model")["models"]
+    assert control("model", "local/other", "--temporary")["model"] == "local/other"
+    assert control("reload")["model"] == "local/test"
+    assert control("effort")["efforts"] == ["low", "high"]
+    assert control("effort", "high")["effort"] == "high"
+    saved = settings.read_text()
+    assert "keep this comment" in saved and "high" in saved
+    assert control("effort", "low", "--temporary")["effort"] == "low"
+    assert settings.read_text() == saved
+    settings.write_text("{broken")
+    control("reload", error="invalid_config")
+    assert not control("status")["config_valid"]
+    settings.write_text(saved)
+    assert control("reload")["effort"] == "high"
+    assert restored() and not focused()
+    assert control("tasks")["tasks"] == []
+    control("retry", error="cannot_continue")
+    assert control("focus")["visible"]
+    until(focused, "remote focus did not show the editor")
+    assert not control("hide")["visible"]
+    until(restored, "remote hide did not return focus")
     times = []
     for _ in range(samples):
         times.append(wake())
@@ -340,6 +379,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     until(focused, "second launch lost the editor")
     gesture("press", "enter")
     until(lambda: focused(card), "question did not obtain focus")
+    assert control("status")["waiting_for_reply"]
+    control("reload", error="busy")
+    control("new", error="busy")
+    assert focused(card)
     gesture("press", "down", card)
     previous = desk.foreground()
     gesture("press", "enter", card, dismiss=True)
@@ -352,8 +395,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     complete(1)
     first = pin()
     until(restored, "question kept focus")
+    until(lambda: not control("status")["active"], "worker did not release the session")
+    assert control("usage")["metrics"]["effort"] == "high"
+    assert first in control("sessions")["sessions"]
+    fresh = control("new")["pinned_session"]
+    assert first != fresh == pin()
+    assert control("pin", first)["pinned_session"] == first == pin()
+    assert restored() and not focused()
     wake()
     close()
+    control("status", error="not_running")
 
     proc = launch("--background")
     time.sleep(1)

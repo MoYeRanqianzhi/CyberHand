@@ -1,0 +1,640 @@
+//! One authenticated local exchange per invocation. Only the UI thread
+//! changes the running instance. There is deliberately no arbitrary input,
+//! shell, audio, path or configuration patch command in this protocol.
+use crate::{
+    App, Command, Event, Setting, Shortcut, Task, audio, context::Summary, input::Voice, runtime,
+};
+use anyhow::{Result, ensure};
+use cyberhand::agent::compaction;
+use cyberhand_computer_use::{ipc::LocalListener, session::Session};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::oneshot,
+    task::JoinSet,
+    time::timeout,
+};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+
+const CHANNEL: &str = "harness";
+const MAGIC: [u8; 4] = *b"CHH1";
+const MAX_CALL: usize = 16 * 1024;
+const MAX_REPLY: usize = 256 * 1024;
+const DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(clap::Subcommand, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Operation {
+    /// Read effective settings and task state without opening the editor.
+    Status,
+    /// Reload settings in the running instance without changing focus.
+    Reload,
+    /// Focus the active question, result or editor without starting recording.
+    #[command(visible_alias = "show")]
+    Focus,
+    /// Hide the editor, keeping its draft and any running task.
+    Hide,
+    /// List available main models or select one.
+    Model {
+        profile: Option<String>,
+        /// Apply until reload or exit without saving.
+        #[arg(long, requires = "profile")]
+        temporary: bool,
+    },
+    /// List reasoning levels or choose one. Use default to clear the override.
+    Effort {
+        level: Option<String>,
+        /// Apply until reload or exit without saving.
+        #[arg(long, requires = "level")]
+        temporary: bool,
+    },
+    /// List recent main conversation IDs without prompts or file names.
+    Sessions,
+    /// Create and pin a new conversation.
+    New,
+    /// Pin an existing main conversation by full ID.
+    #[command(visible_alias = "pin")]
+    Resume { id: String },
+    /// Continue the stopped request, preserving the editor draft.
+    #[command(visible_alias = "retry")]
+    Continue,
+    /// List active child, shell and desktop task IDs.
+    Tasks,
+    /// Request an orderly stop, or cancel just one task by ID.
+    Stop { id: Option<String> },
+    /// Interrupt the current run and its closing report. Pause voice wake.
+    ForceStop,
+    /// Inspect context size, usage and compaction state.
+    #[command(visible_alias = "usage")]
+    Context,
+    /// Request a summary of the pinned conversation, optionally with a focus.
+    Compact { focus: Option<String> },
+}
+
+fn error(code: &'static str) -> Value {
+    json!({"status":"error","error":code})
+}
+
+async fn read(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Vec<u8>> {
+    let mut magic = [0; 4];
+    stream.read_exact(&mut magic).await?;
+    ensure!(magic == MAGIC, "wrong control protocol");
+    let len = stream.read_u32_le().await? as usize;
+    ensure!((1..=limit).contains(&len), "invalid control message length");
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+async fn write(stream: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> Result<()> {
+    stream.write_all(&MAGIC).await?;
+    stream.write_u32_le(body.len() as u32).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
+async fn exchange(home: &Path, op: Operation) -> Result<Value> {
+    let body = serde_json::to_vec(&op)?;
+    if body.len() > MAX_CALL {
+        return Ok(error("request_too_large"));
+    }
+    let Some(mut pipe) = LocalListener::connect(home, CHANNEL).await? else {
+        return Ok(json!({"status":"error","error":"not_running","running":false}));
+    };
+    // After writing, a missing receipt is ambiguous. Never replay a
+    // mutation, especially a request to create a new conversation.
+    write(&mut pipe, &body).await?;
+    Ok(serde_json::from_slice(&read(&mut pipe, MAX_REPLY).await?)?)
+}
+
+pub fn call(op: Operation) -> Result<()> {
+    let response = runtime::runtime()?
+        .block_on(async {
+            let home = cyberhand_config::home()?;
+            match timeout(DEADLINE + Duration::from_secs(3), exchange(&home, op)).await {
+                Ok(result) => result,
+                Err(_) => Ok(error("timeout")),
+            }
+        })
+        .unwrap_or_else(|_: anyhow::Error| error("control_unavailable"));
+    println!("{response}");
+    ensure!(response["status"] == "ok", "Harness command failed");
+    Ok(())
+}
+
+pub struct Request {
+    operation: Operation,
+    expires: Instant,
+    answer: oneshot::Sender<Value>,
+}
+
+// History traversal never blocks the winit event loop. Resolve the pin
+// from its receipt rather than the file, which may have un-reloaded edits.
+fn history(home: &Path, mut response: Value, sessions: bool) -> Result<Value> {
+    if sessions {
+        let ids: Vec<_> = Session::recent(&home.join("agent"), 64)?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        response["sessions"] = json!(ids);
+    } else if let Some(pin) = response["pinned_session"].as_str() {
+        let summary = Summary::read(home, pin)?;
+        response["metrics"] = json!(summary.latest);
+        response["compacted"] = json!(summary.compacted);
+    }
+    Ok(response)
+}
+
+async fn dispatch(
+    home: &Path,
+    proxy: &EventLoopProxy<Event>,
+    operation: Operation,
+) -> Result<Value> {
+    let sessions = operation == Operation::Sessions;
+    let context = operation == Operation::Context;
+    let (answer, wait) = oneshot::channel();
+    let request = Request {
+        operation,
+        expires: Instant::now() + DEADLINE,
+        answer,
+    };
+    proxy
+        .send_event(Event::Control(request))
+        .map_err(|_| anyhow::anyhow!("editor closed"))?;
+    let response = wait.await?;
+    if response["status"] == "ok" && (sessions || context && response["active"] == false) {
+        let home = home.to_owned();
+        return Ok(
+            tokio::task::spawn_blocking(move || history(&home, response, sessions))
+                .await?
+                .unwrap_or_else(|_| error("history_unavailable")),
+        );
+    }
+    Ok(response)
+}
+
+async fn serve(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    proxy: EventLoopProxy<Event>,
+) -> Result<()> {
+    let body = timeout(Duration::from_secs(2), read(&mut stream, MAX_CALL)).await??;
+    let response = match serde_json::from_slice::<Operation>(&body) {
+        Err(_) => error("invalid_request"),
+        Ok(operation) => {
+            let home = cyberhand_config::home()?;
+            // A disconnected client relinquishes a still-queued operation.
+            // The reply channel closes before the UI can accept it.
+            tokio::select! {
+                biased;
+                _ = stream.read_u8() => return Ok(()),
+                result = timeout(DEADLINE, dispatch(&home, &proxy, operation)) => {
+                    match result {
+                        Ok(result) => result?,
+                        Err(_) => error("timeout"),
+                    }
+                }
+            }
+        }
+    };
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() > MAX_REPLY {
+        bytes = serde_json::to_vec(&error("response_too_large"))?;
+    }
+    timeout(DEADLINE, write(&mut stream, &bytes)).await??;
+    // Windows discards unread bytes when its server handle closes.
+    // Wait for the reader to consume the response, never a second command.
+    let _ = timeout(Duration::from_secs(1), stream.read_u8()).await;
+    Ok(())
+}
+
+/// The dedicated current-thread reactor blocks on native I/O while idle.
+/// Bound both partial frames and UI waiters. Dropping the server revokes
+/// queued requests and releases the listener before the app returns.
+pub struct Server {
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Server {
+    pub fn start(proxy: EventLoopProxy<Event>) -> Result<Self> {
+        let runtime = runtime::runtime()?;
+        let mut listener = {
+            let _entered = runtime.enter();
+            LocalListener::bind(&cyberhand_config::home()?, CHANNEL)?
+        };
+        let (stop, mut shutdown) = oneshot::channel();
+        let worker = thread::Builder::new()
+            .name("harness-control".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    let mut active = JoinSet::new();
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown => break,
+                            Some(_) = active.join_next(), if !active.is_empty() => {},
+                            client = listener.accept(), if active.len() < 8 => {
+                                let Ok(client) = client else { break };
+                                active.spawn(serve(client, proxy.clone()));
+                            }
+                        }
+                    }
+                });
+                runtime.shutdown_timeout(Duration::from_millis(200));
+            })?;
+        Ok(Self {
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl App {
+    /// Project only public, effective state. Never serialize the settings,
+    /// draft, user questions, file paths, wake words or provider errors.
+    fn remote_status(&self) -> Value {
+        let c = &self.controls;
+        let task = match self.input().task {
+            Task::Idle => "idle",
+            Task::Running => "running",
+            Task::Stopping => "stopping",
+            Task::Stopped => "stopped",
+        };
+        let voice = match c.voice() {
+            Voice::Unavailable => "unavailable",
+            Voice::Native => "native",
+            Voice::Dictation => "dictation",
+        };
+        let recording = match self.input().device_state() {
+            audio::State::Off => "off",
+            audio::State::Listening => "listening",
+            audio::State::Paused => "paused",
+        };
+        let shortcuts: serde_json::Map<_, _> = Shortcut::ALL
+            .into_iter()
+            .map(|kind| {
+                (
+                    kind.field().to_owned(),
+                    json!(c.app.shortcut(kind).map(|key| key.label())),
+                )
+            })
+            .collect();
+        let conflicts: Vec<_> = self
+            .shortcuts
+            .unavailable
+            .iter()
+            .map(|key| key.field())
+            .collect();
+        let retry = self
+            .engine
+            .run
+            .as_ref()
+            .filter(|run| !run.stopping)
+            .and_then(|r| r.control.retry_status())
+            .map(|(attempt, delay)| json!({"attempt":attempt,"delay_ms":delay.as_millis()}));
+        let waiting = self.delivery.as_ref().is_some_and(|d| d.waiting())
+            || self
+                .engine
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.question.is_some());
+        json!({
+            "status":"ok", "running":true, "pid":std::process::id(),
+            "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some(),
+            "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
+            "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
+            "retry":retry, "config_valid":!c.failed,
+            "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
+            "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
+            "voice_input":voice, "recording":recording, "speech":c.app.speech.is_some(),
+            "voice_wake":self.wake_enabled(), "wake_failed":self.voice_failed,
+            "transcribing":self.engine.dictation.is_some(),
+            "shortcuts":shortcuts, "shortcut_fallback":c.wake_failed, "shortcut_conflicts":conflicts,
+            "cache_ttl_minutes":c.cache_ttl_minutes(), "idle_compact":c.app.idle_compact,
+            "compacting":self.context.busy()
+        })
+    }
+
+    pub(super) fn control(&mut self, events: &ActiveEventLoop, request: Request) {
+        let Request {
+            operation,
+            expires,
+            answer,
+        } = request;
+        if answer.is_closed() || Instant::now() >= expires {
+            return;
+        }
+        let response = match operation {
+            Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
+            // Hide can quit a foreground-only app. A remote caller does
+            // not own the editor draft, so never fall through to that path.
+            Operation::Hide if !self.controls.available => Ok(error("cannot_hide")),
+            Operation::Hide if self.engine.preparing || self.engine.dictation.is_some() => {
+                Ok(error("busy"))
+            }
+            Operation::Hide => self
+                .execute(events, Command::Hide)
+                .map(|_| self.remote_status()),
+            op => Ok(self.control_state(op)),
+        };
+        let _ = answer.send(response.unwrap_or_else(|_| error("window_unavailable")));
+    }
+
+    fn control_state(&mut self, operation: Operation) -> Value {
+        use Operation::*;
+        let taking_input = self.engine.preparing
+            || self.engine.dictation.is_some()
+            || self.input().device_state() != audio::State::Off;
+        let busy = taking_input || self.engine.run.is_some() || self.context.busy();
+        match operation {
+            Focus | Hide => unreachable!("window actions require an event loop"),
+            Status | Sessions => return self.remote_status(),
+            Model { profile: None, .. } => {
+                let mut reply = self.remote_status();
+                reply["models"] = json!(self.controls.profile_ids());
+                return reply;
+            }
+            Effort { level: None, .. } => {
+                let mut reply = self.remote_status();
+                reply["efforts"] = json!(self.controls.effort_levels());
+                return reply;
+            }
+            Context => {
+                let mut reply = self.remote_status();
+                reply["context_window"] = json!(self.controls.context_window());
+                reply["metrics"] = json!(self.metrics());
+                return reply;
+            }
+            Tasks => {
+                let mut reply = self.remote_status();
+                reply["tasks"] = json!(
+                    self.engine
+                        .run
+                        .as_ref()
+                        .map(|r| r.control.tasks())
+                        .unwrap_or_default()
+                );
+                return reply;
+            }
+            Reload | Model { .. } | Effort { .. } | New | Resume { .. } if busy => {
+                return error("busy");
+            }
+            Reload => {
+                let result = self.change_profile(Command::Reload);
+                if result.is_err() {
+                    self.sync_tray();
+                    return error("invalid_config");
+                }
+                if self.controls.wake_failed {
+                    self.sync_tray();
+                    let mut reply = self.remote_status();
+                    reply["status"] = json!("error");
+                    reply["error"] = json!("shortcut_conflict");
+                    return reply;
+                }
+            }
+            Model {
+                profile: Some(id),
+                temporary,
+            } => {
+                if self
+                    .change_profile(Command::Apply(Setting::Model(id), !temporary))
+                    .is_err()
+                {
+                    return error("model_unavailable");
+                }
+            }
+            Effort {
+                level: Some(level),
+                temporary,
+            } => {
+                let setting = Setting::Effort(
+                    self.controls.selected.clone(),
+                    (level != "default").then_some(level),
+                );
+                if self
+                    .change_profile(Command::Apply(setting, !temporary))
+                    .is_err()
+                {
+                    return error("effort_unavailable");
+                }
+            }
+            New | Resume { .. } => {
+                let target = match operation {
+                    Resume { id } => Some(id),
+                    _ => None,
+                };
+                if self.change_pin(target).is_err() {
+                    return error("session_unavailable");
+                }
+            }
+            Stop { id: Some(id) } => {
+                if !self
+                    .engine
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.control.stop_task(&id).is_ok())
+                {
+                    return error("unknown_task");
+                }
+            }
+            Stop { id: None } => {
+                if self.engine.run.is_none() && !self.context.busy() {
+                    return error("no_active_request");
+                }
+                self.stop_request();
+            }
+            ForceStop => self.emergency_stop(),
+            Continue => {
+                if taking_input {
+                    return error("busy");
+                }
+                if self.input().task != Task::Stopped || self.enqueue(None).is_err() {
+                    return error("cannot_continue");
+                }
+            }
+            Compact { focus } => {
+                if taking_input || self.context.busy() {
+                    return error("busy");
+                }
+                if focus
+                    .as_ref()
+                    .is_some_and(|f| f.trim().is_empty() || f.len() > 4096)
+                {
+                    return error("invalid_focus");
+                }
+                if let Some(run) = &self.engine.run {
+                    if run.control.compact(focus).is_err() {
+                        return error("busy");
+                    }
+                } else if self.controls.failed
+                    || self.controls.selected.is_empty()
+                    || self.controls.app.pinned_session.is_none()
+                    || self
+                        .start_compaction(compaction::Request::Manual(focus), None)
+                        .is_err()
+                {
+                    return error("cannot_compact");
+                }
+            }
+        }
+        self.sync_tray();
+        self.remote_status()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Args, Operation::Control};
+    use clap::Parser;
+
+    #[test]
+    fn typed_control_commands_do_not_launch_a_second_editor() {
+        let cases = [
+            (vec!["status"], Operation::Status),
+            (vec!["show"], Operation::Focus),
+            (vec!["pin", "id"], Operation::Resume { id: "id".into() }),
+            (
+                vec!["model", "p/m", "--temporary"],
+                Operation::Model {
+                    profile: Some("p/m".into()),
+                    temporary: true,
+                },
+            ),
+            (
+                vec!["effort", "default"],
+                Operation::Effort {
+                    level: Some("default".into()),
+                    temporary: false,
+                },
+            ),
+            (
+                vec!["stop", "id"],
+                Operation::Stop {
+                    id: Some("id".into()),
+                },
+            ),
+            (vec!["force-stop"], Operation::ForceStop),
+            (vec!["usage"], Operation::Context),
+            (
+                vec!["compact", "retain ids"],
+                Operation::Compact {
+                    focus: Some("retain ids".into()),
+                },
+            ),
+            (vec!["retry"], Operation::Continue),
+        ];
+        for (args, expected) in cases {
+            let parsed = Args::try_parse_from(std::iter::once("chh").chain(args)).unwrap();
+            let Some(Control(op)) = parsed.command else {
+                panic!("missing control command")
+            };
+            assert_eq!(op, expected);
+            assert_eq!(
+                serde_json::from_slice::<Operation>(&serde_json::to_vec(&op).unwrap()).unwrap(),
+                expected
+            );
+        }
+        for args in [
+            ["--background", "reload"],
+            ["effort", "--temporary"],
+            ["status", "unexpected"],
+        ] {
+            assert!(Args::try_parse_from(std::iter::once("chh").chain(args)).is_err());
+        }
+        assert!(serde_json::from_str::<Operation>(r#"{"command":"shell"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Operation>(r#"{"command":"stop","id":null,"script":"extra"}"#)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn no_listener_and_incomplete_frames_are_distinct() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let absent = exchange(dir.path(), Operation::Status).await?;
+        assert_eq!(absent["error"], "not_running");
+        for (magic, count) in [(MAGIC, 0), (MAGIC, MAX_CALL + 1), (MAGIC, 2), (*b"CHU1", 1)] {
+            let mut frame = magic.to_vec();
+            frame.extend_from_slice(&(count as u32).to_le_bytes());
+            frame.push(42);
+            assert!(read(&mut &frame[..], MAX_CALL).await.is_err());
+        }
+        let mut listener = LocalListener::bind(dir.path(), CHANNEL)?;
+        let peer = async {
+            let mut stream = listener.accept().await?;
+            let bytes = read(&mut stream, MAX_CALL).await?;
+            assert_eq!(
+                serde_json::from_slice::<Operation>(&bytes)?,
+                Operation::Status
+            );
+            write(&mut stream, br#"{"status":"ok","visible":false}"#).await?;
+            let _ = stream.read_u8().await;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reply, _) = timeout(DEADLINE, async {
+            tokio::try_join!(exchange(dir.path(), Operation::Status), peer)
+        })
+        .await??;
+        assert_eq!(reply["visible"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_control_rejects_retargeting_and_keeps_user_content_private() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("app.json"),
+            r#"{"microphone":"private-id","model":"p/m"}"#,
+        )?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:11991/secret-path","models":[{"id":"m","efforts":["low","high"],"default_effort":"low"}]}}}"#,
+        )?;
+        let mut app = App::default();
+        app.controls.load(home.path())?;
+        app.engine.preparing = true;
+        for op in [
+            Operation::Reload,
+            Operation::New,
+            Operation::Resume { id: "id".into() },
+            Operation::Effort {
+                level: Some("high".into()),
+                temporary: false,
+            },
+            Operation::Compact { focus: None },
+        ] {
+            assert_eq!(app.control_state(op)["error"], "busy");
+        }
+        let reply = app.control_state(Operation::Status);
+        assert_eq!(reply["model"], "p/m");
+        assert_eq!(reply["effort"], "low");
+        assert_eq!(reply["preparing"], true);
+        assert!(!reply.to_string().contains("private-id"));
+        assert!(!reply.to_string().contains("secret-path"));
+        assert_eq!(app.control_state(Operation::Tasks)["tasks"], json!([]));
+        assert_eq!(
+            app.control_state(Operation::Stop {
+                id: Some("id".into())
+            })["error"],
+            "unknown_task"
+        );
+        Ok(())
+    }
+}
