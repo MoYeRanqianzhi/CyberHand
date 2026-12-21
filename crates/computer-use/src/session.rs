@@ -617,6 +617,39 @@ pub struct Summary {
 }
 
 impl Session {
+    /// Visit committed event metadata in journal order, including archived
+    /// requests. The reader holds no writer lease and never repairs a file.
+    /// Limit the scan to the size at open so an active agent cannot keep
+    /// a history picker reading indefinitely. Large recordings are skipped
+    /// without decoding them or allocating a copy of their Base64 data.
+    pub fn visit_records(home: &Path, id: &str, mut visit: impl FnMut(Entry)) -> Result<()> {
+        ensure!(valid(id), "invalid CyberHand session ID");
+        let path = home.join("sessions").join(format!("{id}.jsonl"));
+        let (file, size) = checked_file(&path, OpenOptions::new().read(true))?;
+        let mut reader = BufReader::with_capacity(64 << 10, file.take(size));
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        ensure!(
+            Metadata::parse(&header)?.session == id,
+            "session ID mismatch"
+        );
+        let mut offset = header.len() as u64;
+        let mut line = Vec::new();
+        while offset < size {
+            let n = read_metadata(&mut reader, &mut line);
+            // A writer may have been inside a payload when size was
+            // sampled. Nothing after the last newline is a receipt yet.
+            if !line.ends_with(b"\n") && reader.fill_buf()?.is_empty() {
+                break;
+            }
+            let n = n?;
+            ensure!(n > 0 && line.ends_with(b"\n"), "incomplete session record");
+            visit(Entry::parse(&line, offset)?);
+            offset += n as u64;
+        }
+        Ok(())
+    }
+
     /// Check a particular journal in the selected store. Do not follow file
     /// links or use a session ID from a different journal's header.
     pub fn summary(home: &Path, id: &str) -> Result<Summary> {
@@ -1142,6 +1175,24 @@ mod tests {
             caller(|k| Some(k.into())),
             "CODEX_THREAD_ID:CODEX_THREAD_ID"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_records_skip_audio_and_uncommitted_tail_under_a_writer() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut session = Session::open(home.path(), None, false, String::new(), String::new())?;
+        session.record("user", "first")?;
+        session.record_with_payload("user", "speech", Value::Null, &vec![1; 1 << 20])?;
+        let end = session.next_id();
+        session.log.write_all(br#"{"id":0,"text":"still writing"#)?;
+        let mut events = Vec::new();
+        Session::visit_records(home.path(), &session.id, |e| events.push(e))?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].text, "first");
+        assert_eq!(events[1].text, "speech");
+        assert!(session.log.metadata()?.len() > end);
+        assert!(Session::visit_records(home.path(), "../", |_| {}).is_err());
         Ok(())
     }
 
