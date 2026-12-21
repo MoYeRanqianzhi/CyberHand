@@ -397,7 +397,7 @@ async fn serve_client(
                 tokio::select! {
                     biased;
                     _ = pipe.read_u8() => return Ok(None),
-                    response = timeout(ACTION, computer.execute_on(*request, connection.as_mut())) => response?,
+                    response = timeout(ACTION, computer.execute_on(*request, connection.as_mut(), None)) => response?,
                 }
             }
         };

@@ -8,13 +8,54 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tokio::sync::Notify;
+
+/// Host-controlled cancellation, independent of the user's physical
+/// stop shortcut. A clone can interrupt a pending operation from another
+/// thread. Cancellation is permanent. Create a fresh value for new work.
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<Signal>);
+
+#[derive(Default)]
+struct Signal {
+    cancelled: AtomicBool,
+    wake: Notify,
+}
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+        self.0.wake.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        // Subscribe before checking. A cancellation between these two
+        // steps must wake the future even if no waker was installed yet.
+        let wake = self.0.wake.notified();
+        if !self.is_cancelled() {
+            wake.await;
+        }
+    }
+}
 
 /// A read-only view of a task's stop request. Workers can check it even
 /// while the async executor is busy inside a synchronous operation.
 #[derive(Clone, Default)]
-pub struct StopToken(Arc<AtomicBool>);
+pub struct StopToken(Arc<AtomicBool>, Option<Cancellation>);
 
 impl StopToken {
+    pub(crate) fn with_host(host: &Cancellation) -> Self {
+        Self(Arc::default(), Some(host.clone()))
+    }
+
+    pub(crate) fn user_stopped(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     pub(crate) fn trigger(&self) {
         self.0.store(true, Ordering::Release);
     }
@@ -22,7 +63,7 @@ impl StopToken {
     /// Return a typed interruption before starting another side effect.
     /// Releasing previously acquired input must always remain possible.
     pub fn check(&self) -> Result<()> {
-        if self.0.load(Ordering::Acquire) {
+        if self.user_stopped() || self.1.as_ref().is_some_and(Cancellation::is_cancelled) {
             return Err(Takeover.into());
         }
         Ok(())
@@ -44,7 +85,8 @@ impl StopSource {
     }
 
     pub fn arm(&self) {
-        if self.check().is_err() {
+        let stopped = self.0.borrow().user_stopped();
+        if stopped {
             self.0.replace(StopToken::default());
         }
     }
@@ -157,6 +199,34 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_an_active_wait_wakes_every_clone_and_remains_set() {
+        let host = Cancellation::default();
+        let other = host.clone();
+        let wake = async {
+            tokio::task::yield_now().await;
+            other.cancel();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(host.cancelled(), other.cancelled(), wake);
+            host.cancelled().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn arming_the_keyboard_cannot_clear_a_concurrent_host_cancellation() {
+        let cancel = Cancellation::default();
+        let source = StopSource::shared(StopToken::with_host(&cancel));
+        cancel.cancel();
+        source.arm();
+        assert!(source.check().is_err());
+        assert!(!source.token().user_stopped());
+        source.token().trigger();
+        assert!(source.token().user_stopped());
+    }
 
     #[test]
     fn rearming_never_revives_a_cancelled_worker() {

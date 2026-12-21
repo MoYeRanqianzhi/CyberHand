@@ -28,7 +28,7 @@ use anyhow::{Context, Result, ensure};
 pub use command::{Action, Options, Origin, Request};
 use config::{Cursor, DesktopSettings, Detail, Input};
 use cursor::Overlay;
-use desktop::{Desktop, Takeover};
+use desktop::{Cancellation, Desktop, Takeover};
 use operator::{Backend, Operator};
 use serde_json::{Value, json};
 use session::{GoalIndex, History, Session};
@@ -57,6 +57,12 @@ impl Response {
     /// Discard queued actions and wait for new user instructions.
     pub fn user_stopped(&self) -> bool {
         self.info.get("reason").and_then(Value::as_str) == Some("user_stop")
+    }
+
+    /// The embedding host cancelled this request. An action that was
+    /// already injected cannot be rolled back. Inspect before retrying.
+    pub fn cancelled(&self) -> bool {
+        self.info.get("reason").and_then(Value::as_str) == Some("cancelled")
     }
 
     /// Convert a desktop error to `Err`. An intentional stop is an `Ok`
@@ -155,17 +161,25 @@ impl Computer {
     /// Run one operation. Access to the same task or to the physical pointer
     /// is exclusive across processes, even if the caller changes its home.
     pub async fn execute(&self, request: Request) -> Response {
-        self.execute_on(request, None).await
+        self.execute_on(request, None, None).await
+    }
+
+    /// Execute with a cooperative cancellation signal supplied by the
+    /// host. Input waits are interruptible. An in-flight native call can
+    /// finish first. Physical stop always wins a simultaneous cancellation.
+    pub async fn execute_cancellable(&self, request: Request, host: &Cancellation) -> Response {
+        self.execute_on(request, None, Some(host)).await
     }
 
     async fn execute_on(
         &self,
         request: Request,
         mut connection: Option<&mut connected::Connection>,
+        host: Option<&Cancellation>,
     ) -> Response {
         let mut info = json!({"cursor":false});
         let jpeg = match self
-            .dispatch(request, &mut info, connection.as_deref_mut())
+            .dispatch(request, &mut info, connection.as_deref_mut(), host)
             .await
         {
             Ok(data) => data,
@@ -186,8 +200,15 @@ impl Computer {
         request: Request,
         info: &mut Value,
         mut connection: Option<&mut connected::Connection>,
+        host: Option<&Cancellation>,
     ) -> Result<Option<Vec<u8>>> {
         request.validate()?;
+        if host.is_some_and(Cancellation::is_cancelled) {
+            info["status"] = json!("handoff");
+            info["reason"] = json!("cancelled");
+            info["message"] = json!("Cancelled before desktop dispatch.");
+            return Ok(None);
+        }
         let Request {
             options,
             action,
@@ -249,7 +270,38 @@ impl Computer {
         let watch = matches!(action, Action::Coordinate(_) | Action::Accessibility(_));
         let op = &mut task.operator;
         let keep = replace && op.ui.get_mut().visible();
-        let result = if let Some(link) = connection
+        let result = if let Some(host) = host {
+            // The async branch releases held keys while a gesture sleeps.
+            // The same signal reaches synchronous checks in the native
+            // backend and any accessibility worker before the next input.
+            let token = desktop::StopToken::with_host(host);
+            match &mut op.backend {
+                Backend::Coordinate(device) => device.share_stop(token.clone()),
+                Backend::Accessibility(client) => {
+                    client.interrupt = desktop::StopSource::shared(token.clone())
+                }
+            }
+            let result = tokio::select! {
+                biased;
+                _ = host.cancelled() => Err(Takeover.into()),
+                result = async {
+                    if watch {
+                        op.run_until_stopped(&settings.stop, op.perform(action)).await
+                    } else {
+                        op.perform(action).await
+                    }
+                } => result,
+            };
+            if host.is_cancelled() && !token.user_stopped() {
+                task.finish_interruption(
+                    info,
+                    "cancelled",
+                    "Cancelled by the host. The last action may have partially executed.",
+                );
+                return Ok(None);
+            }
+            result
+        } else if let Some(link) = connection
             .as_deref_mut()
             .filter(|link| keep || link.active())
         {
@@ -538,10 +590,14 @@ impl Task<'_> {
     /// Stop input and release the desktop before any report to a model.
     /// The surviving session has no UI capabilities. Cleanup failures are
     /// secondary to the stop receipt and appear in its `cleanup_errors`.
-    pub fn interrupt(mut self, info: &mut Value) -> Session {
+    pub fn interrupt(self, info: &mut Value) -> Session {
+        self.finish_interruption(info, "user_stop", &Takeover.to_string())
+    }
+
+    fn finish_interruption(mut self, info: &mut Value, reason: &str, message: &str) -> Session {
         info["status"] = json!("handoff");
-        info["reason"] = json!("user_stop");
-        info["message"] = json!(Takeover.to_string());
+        info["reason"] = json!(reason);
+        info["message"] = json!(message);
         if let Backend::Coordinate(device) = &self.operator.backend {
             device.report_releases(info);
         }
@@ -559,7 +615,7 @@ impl Task<'_> {
         // A stalled session store must not keep the desktop reserved.
         drop(self.operator);
         drop(self._lease);
-        if let Err(error) = self.session.record("interrupted", &Takeover.to_string()) {
+        if let Err(error) = self.session.record("interrupted", message) {
             info["cleanup_errors"]["session"] = json!(format!("{error:#}"));
         }
         self.session

@@ -6,7 +6,7 @@ mod stop;
 #[doc(hidden)]
 pub use capture::capture_helper;
 pub(crate) use stop::StopSource;
-pub use stop::StopToken;
+pub use stop::{Cancellation, StopToken};
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]

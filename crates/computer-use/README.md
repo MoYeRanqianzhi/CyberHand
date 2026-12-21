@@ -82,6 +82,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。`Response::into_result()` 只把 `status: error` 转成 `Err`，用户停止仍会返回 `Ok`。收到响应后先检查 `response.user_stopped()`，为真时丢弃剩余动作，等用户明确允许后再继续。
 
+需要宿主取消时，用 `desktop::Cancellation::default()` 创建信号，传给 `computer.execute_cancellable(request, &signal).await`。可把信号克隆到其他线程调用 `cancel()`。取消后 `response.cancelled()` 为真，回执为 `handoff` 和 `cancelled`，与用户的物理停止键分开。已发出的操作无法撤回，同步系统调用可能先完成，收到回执前不要重试。信号永久有效，下一次操作应创建新信号。
+
 `Computer::execute` 每次创建或恢复任务时从 `config.json` 读取 `stop`，只在 `Action::Coordinate` 和 `Action::Accessibility` 期间监听快捷键。单独截图、枚举显示器或窗口、查询指针、读取整棵控件树时不监听。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
 
 用户停止时，`info["status"]` 为 `handoff`，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。已经送出的动作可能稍后才生效。检查 `info["cleanup_errors"]` 中的 `release_key`、`release_button`、`restore_layout`、`hide_cursor`、`close_cursor` 和 `session`，各项只在对应清理失败时出现。若含有 `session` 错误，应停止向该日志追加内容。
