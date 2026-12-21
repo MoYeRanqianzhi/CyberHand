@@ -281,6 +281,15 @@ use winit::event_loop::ActiveEventLoop;
 
 impl App {
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
+        if self.context.busy()
+            && action != Some(Action::Transcribe)
+            && self
+                .context
+                .preempt(action.map_or(Command::Continue, Command::Submit))
+        {
+            self.engine.preparing = true;
+            return Ok(());
+        }
         if self.input().task == Task::Stopped
             && let Some(run) = self.engine.run.as_ref().filter(|run| run.stopping)
             && matches!(action, None | Some(Action::Start))
@@ -383,6 +392,9 @@ impl App {
     }
 
     pub fn stop_request(&mut self) {
+        if self.context.stop() {
+            self.engine.preparing = false;
+        }
         if self.engine.run.as_ref().is_some_and(|r| r.stopping) {
             return;
         }
@@ -609,7 +621,9 @@ impl App {
             }
             Signal::Finished(result) => {
                 let admitted = run.admitted;
+                let compact = run.control.pending_compaction();
                 self.engine.run = None;
+                self.context.invalidate();
                 self.engine.playback = None;
                 self.engine.preparing = false;
                 if admitted {
@@ -631,6 +645,10 @@ impl App {
                     self.request_problem(events, error)?;
                 } else if let Some(command) = self.engine.resume_after_stop.take() {
                     self.execute(events, command)?;
+                } else if let Some(request) = compact
+                    && matches!(result, Ok(false))
+                {
+                    self.compact(events, request.focus)?;
                 }
             }
         }

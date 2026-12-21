@@ -167,6 +167,27 @@ impl Panel {
         let (name, arg) = query
             .split_once(char::is_whitespace)
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        if name == "compact" && !arg.is_empty() {
+            let mut panel = if arg.len() > 4096 {
+                Self::choices(
+                    c.tr("压缩重点最多 4096 字节", "Focus must fit in 4096 bytes"),
+                    vec![],
+                )
+            } else {
+                Self::choices(
+                    c.tr(
+                        "压缩会话    Enter 确认",
+                        "Compact session    Enter to confirm",
+                    ),
+                    vec![Item::new(
+                        format!("/{query}"),
+                        Command::Compact(Some(arg.into())),
+                    )],
+                )
+            };
+            panel.source = Some(query.into());
+            return panel;
+        }
         // Do not enumerate journals on every key stroke. The bare command
         // opens the picker. A typed UUID must be complete, never a prefix.
         if task == Task::Stopping && matches!(name, "new" | "resume" | "pin" | "continue") {
@@ -751,6 +772,18 @@ mod tests {
             Some(Command::Continue)
         );
         assert_eq!(Panel::query(&c, Task::Running, "retry").accept(), None);
+        assert_eq!(
+            Panel::query(&c, Task::Running, "compact keep the file paths").accept(),
+            Some(Command::Compact(Some("keep the file paths".into())))
+        );
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "compact").accept(),
+            Some(Command::Compact(None))
+        );
+        assert_eq!(
+            Panel::query(&c, Task::Idle, &format!("compact {}", "a".repeat(4097))).accept(),
+            None
+        );
         assert_eq!(
             Panel::query(&c, Task::Idle, "new").accept(),
             Some(Command::New)

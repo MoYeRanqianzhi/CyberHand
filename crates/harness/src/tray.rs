@@ -15,6 +15,8 @@ mod linux;
 pub use linux::Tray;
 
 pub enum Event {
+    Context(u64, anyhow::Result<crate::context::Summary>),
+    Compacted(u64, anyhow::Result<bool>),
     History(
         winit::window::WindowId,
         std::time::Instant,

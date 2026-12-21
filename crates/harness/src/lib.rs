@@ -2,6 +2,7 @@
 //! manual input devices. A paused recording stays in the editor's memory.
 mod audio;
 mod clipboard;
+mod context;
 mod controls;
 mod delivery;
 mod focus;
@@ -1081,6 +1082,7 @@ struct App {
     listener: Option<voice::Listener>,
     voice_failed: bool,
     engine: runtime::Engine,
+    context: context::State,
     pasting: Option<(WindowId, Instant)>,
     delivery: Option<delivery::Window>,
     shortcuts: wake::Shortcuts,
@@ -1440,6 +1442,8 @@ impl App {
         let c = &self.controls;
         match cmd {
             Submit(action) => self.submit(events, Some(action))?,
+            Compact(focus) => self.compact(events, focus)?,
+            Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
             Key(shortcut) => self.shortcut(events, shortcut)?,
@@ -1707,6 +1711,7 @@ impl App {
                         .to_owned()
                 } else {
                     if previous != c.app.pinned_session {
+                        self.context.invalidate();
                         self.engine.conversation = Default::default();
                         self.listener = None;
                         self.delivery = None;
@@ -1759,6 +1764,9 @@ impl App {
             self.voice_failed = false;
         }
         let c = &self.controls;
+        if result.is_ok() {
+            self.context.invalidate();
+        }
         if previous != c.app.pinned_session || previous_model != c.selected {
             self.preview
                 .as_mut()
@@ -1976,6 +1984,16 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
+            Event::Context(id, summary) => {
+                let result = self.context_loaded(events, id, summary);
+                self.check(events, result);
+                None
+            }
+            Event::Compacted(id, result) => {
+                let result = self.compact_finished(events, id, result);
+                self.check(events, result);
+                None
+            }
             Event::History(window, changed, id, menu, result) => {
                 self.history_loaded(window, changed, id, menu, result);
                 None
@@ -2133,6 +2151,11 @@ impl ApplicationHandler<Event> for App {
         // The tray can scroll with the editor hidden. Once scrolling
         // settles neither popup needs a timer or a background redraw.
         let next = [
+            if events.exiting() {
+                None
+            } else {
+                self.idle_deadline(now)
+            },
             self.delivery.as_mut().and_then(|window| window.tick(now)),
             self.menu.as_ref().and_then(|menu| menu.tick(now)),
             self.preview.as_ref().and_then(|view| view.panel.tick(now)),

@@ -86,7 +86,12 @@ pub enum Event {
 #[derive(Default)]
 struct Inbox {
     pending: Option<Message>,
+    compact: Option<Compaction>,
     closed: bool,
+}
+
+pub struct Compaction {
+    pub focus: Option<String>,
 }
 
 struct Shared {
@@ -113,6 +118,28 @@ struct Question {
 pub struct Control(Arc<Shared>);
 
 impl Control {
+    /// A pending editor request never goes through model text. If the
+    /// current turn finishes first, the editor may apply it to the closed
+    /// session without asking the model to repeat the handoff.
+    pub fn compact(&self, focus: Option<String>) -> Result<()> {
+        ensure!(
+            focus
+                .as_ref()
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 4096),
+            "invalid compaction focus"
+        );
+        let mut inbox = self.0.inbox.lock().unwrap();
+        ensure!(
+            !inbox.closed && !*self.0.stopped.borrow() && inbox.compact.is_none(),
+            "request ended or compaction already queued"
+        );
+        inbox.compact = Some(Compaction { focus });
+        Ok(())
+    }
+
+    pub fn pending_compaction(&self) -> Option<Compaction> {
+        self.0.inbox.lock().unwrap().compact.take()
+    }
     pub fn metrics(&self) -> Option<Metrics> {
         self.0.metrics.lock().unwrap().clone()
     }
@@ -226,6 +253,13 @@ impl Interaction {
     pub(super) fn progress(&self, metrics: &Metrics) {
         *self.shared.retry.lock().unwrap() = None;
         *self.shared.metrics.lock().unwrap() = Some(metrics.clone());
+    }
+
+    pub(super) fn take_compaction(&self) -> Option<super::Compact> {
+        self.shared.inbox.lock().unwrap().compact.take().map(|c| {
+            c.focus
+                .map_or(super::Compact::Default, super::Compact::Focus)
+        })
     }
 
     // The owner must be able to close and inspect this receiver if a

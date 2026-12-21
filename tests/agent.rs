@@ -401,6 +401,54 @@ async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Re
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Result<()> {
+    use cyberhand::agent::{
+        self, Message, Part,
+        interaction::{Event, Interaction},
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let (control, ui) = Interaction::new(false, |event| {
+        if let Event::Ready { accept, .. } = event {
+            accept.send(Ok(())).unwrap();
+        }
+        Ok(())
+    });
+    let run = agent::run_interactive(
+        home.to_owned(),
+        cyberhand::config::Config::read(home)?,
+        Default::default(),
+        Message {
+            voice: false,
+            content: vec![Part::Text {
+                text: "inspect".into(),
+            }],
+        },
+        ui,
+    );
+    let model = async {
+        let first = peer.request().await?;
+        control.compact(Some("keep file names".into()))?;
+        assert!(control.compact(None).is_err());
+        first.calls(&[("glob", json!({"pattern":"*"}))]).await?;
+        let summary = peer.request().await?;
+        assert!(summary.body["tools"].is_null());
+        assert!(summary.body.to_string().contains("keep file names"));
+        assert_eq!(control.metrics().unwrap().turns, 1);
+        summary.say("checked workspace").await?;
+        let next = peer.request().await?;
+        assert!(next.body.to_string().contains("checked workspace"));
+        next.handoff("done").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    assert_eq!(result["compactions"], 1);
+    assert!(control.compact(None).is_err());
+    assert_eq!(control.metrics().unwrap().turns, 2);
+    Ok(())
+}
+
 /// Exercise a real passive keyboard listener and a local model peer. Nothing
 /// is typed on the desktop. The two runs deliberately share one journal.
 #[tokio::test]

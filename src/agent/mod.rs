@@ -566,6 +566,9 @@ impl Host {
 
 impl Runtime for Host {
     type Output = Value;
+    fn take_compaction(&mut self) -> Option<Compact> {
+        self.interaction.as_ref()?.take_compaction()
+    }
     fn progress(&mut self, p: core::Progress) {
         self.metrics = interaction::Metrics {
             model: self.profile.clone(),

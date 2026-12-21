@@ -174,6 +174,12 @@ pub trait Runtime {
     /// them without invalidating an otherwise reusable prompt prefix.
     fn progress(&mut self, _progress: Progress) {}
 
+    /// An editor may request a checkpoint while inference or a tool is in
+    /// flight. Consume it at a boundary before accepting the next updates.
+    fn take_compaction(&mut self) -> Option<Compact> {
+        None
+    }
+
     /// Reserve space before a potentially expensive observation. A host
     /// can return ContextOverflow if even a minimal view cannot fit.
     fn observation_reserve(&self) -> u64 {
@@ -405,6 +411,22 @@ pub async fn run<R: Runtime>(
     let mut retries = Retries::default();
     loop {
         runtime.check()?;
+        if !recovering
+            && transcript.can_checkpoint()
+            && let Some(mode) = runtime.take_compaction()
+        {
+            let changed = transcript
+                .compact(
+                    client,
+                    session,
+                    runtime,
+                    stats,
+                    &budget,
+                    compact::Trigger::Manual(mode),
+                )
+                .await?;
+            runtime.compacted(changed);
+        }
         // New guidance can itself fill the context. Include it in the
         // preflight estimate, but keep it out of the prefix being folded.
         for record in runtime.updates().await? {

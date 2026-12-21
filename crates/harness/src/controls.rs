@@ -21,6 +21,7 @@ pub struct AppSettings {
     // Absence inherits the shared setting for this profile. An explicit
     // null requests the model default even if the CLI sets an override.
     pub efforts: BTreeMap<String, Option<String>>,
+    pub idle_compact: Option<crate::context::IdleCompact>,
     pub wake: Option<Wake>,
     pub attach: Option<Wake>,
     pub focus: Option<Wake>,
@@ -46,6 +47,7 @@ impl Default for AppSettings {
         Self {
             model: None,
             efforts: BTreeMap::new(),
+            idle_compact: None,
             wake: Some(Wake::default()),
             attach: Some(Shortcut::Attach.preset()),
             focus: Some(Shortcut::Focus.preset()),
@@ -110,6 +112,9 @@ impl AppSettings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(settings) = self.idle_compact {
+            settings.validate()?;
+        }
         let mut used = Vec::new();
         for kind in Shortcut::ALL {
             if let Some(gesture) = self.shortcut(kind) {
@@ -165,6 +170,9 @@ pub enum Command {
     Capture(Shortcut, Option<Chord>),
     Apply(Setting, bool),
     Status,
+    Context,
+    Usage,
+    Compact(Option<String>),
     Models,
     Efforts,
     Reload,
@@ -215,6 +223,8 @@ pub struct Menu {
 
 struct Profile {
     audio: bool,
+    ttl: Option<u32>,
+    window: Option<u64>,
     name: String,
     levels: Vec<String>,
     default: Option<String>,
@@ -307,6 +317,8 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        ttl: m.cache_ttl_minutes,
+                        window: m.context_window,
                         name: m.name,
                         levels: m.efforts,
                         default: m.default_effort,
@@ -317,6 +329,7 @@ impl Controls {
             .collect();
         let mut next = Self {
             profiles,
+            app: app.clone(),
             ..Default::default()
         };
         let id = app.model.as_deref().unwrap_or(&config.agent.model);
@@ -376,6 +389,9 @@ impl Controls {
             .profiles
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("unknown or incompatible main model"))?;
+        if let Some(settings) = self.app.idle_compact {
+            settings.validate_lead(profile.ttl)?;
+        }
         let level = match setting {
             Setting::Effort(_, level) => {
                 ensure!(!profile.levels.is_empty(), "unsupported effort");
@@ -413,6 +429,14 @@ impl Controls {
         self.level
             .as_deref()
             .or_else(|| self.profiles.get(&self.selected)?.default.as_deref())
+    }
+
+    pub fn cache_ttl_minutes(&self) -> Option<u32> {
+        self.profiles.get(&self.selected)?.ttl
+    }
+
+    pub fn context_window(&self) -> Option<u64> {
+        self.profiles.get(&self.selected)?.window
     }
 
     fn level(&self) -> &str {
@@ -556,6 +580,24 @@ impl Controls {
                 Showcase,
             ),
             ("status", self.tr("查看当前状态", "Show status"), Status),
+            (
+                "context",
+                self.tr("上下文与压缩", "Context and compaction"),
+                Context,
+            ),
+            (
+                "usage",
+                self.tr("用量与缓存命中", "Usage and cache hits"),
+                Usage,
+            ),
+            (
+                "compact",
+                self.tr(
+                    "压缩当前会话，可附加重点",
+                    "Compact session with optional focus",
+                ),
+                Compact(None),
+            ),
             (
                 "reload",
                 self.tr("重新读取配置", "Reload configuration"),

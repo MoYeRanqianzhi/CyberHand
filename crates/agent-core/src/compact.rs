@@ -361,6 +361,10 @@ impl Transcript {
         self.unseen = 0;
     }
 
+    pub fn can_checkpoint(&self) -> bool {
+        self.unseen == 0 && !self.one_shot
+    }
+
     pub fn push(&mut self, exchange: Exchange, record: Record, usage: Usage, one_shot: bool) {
         // A temporary receipt stays through retries of the observation it
         // describes, then expires with the pixels on the next success.
