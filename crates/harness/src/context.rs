@@ -19,6 +19,8 @@ use winit::event_loop::ActiveEventLoop;
 pub struct IdleCompact {
     pub before_minutes: u32,
     pub min_tokens: u64,
+    /// Opt in only to short-lived caches. The lead, token threshold and
+    /// expiry checks apply even when this exception is enabled.
     pub allow_cache_ttl_under_10_minutes: bool,
 }
 
@@ -548,6 +550,38 @@ mod tests {
         assert!(short.window(5, 20_000, 0, 300_000).is_none());
         assert!(short.window(5, 1, 0, 299_999).is_none());
         assert!(serde_json::from_str::<IdleCompact>(r#"{"force":true}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn model_selection_validates_an_opted_in_short_cache_before_applying_it() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        std::fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"p":{"models":[{"id":"m","cache_ttl_minutes":5}]}}}"#,
+        )?;
+        let app = root.join("app.jsonc");
+        std::fs::write(&app, r#"{"model":"p/m","idle_compact":{}}"#)?;
+        let mut controls = Controls::default();
+        controls.load(root)?;
+        let ttl = controls.cache_ttl_minutes().unwrap();
+        assert!(!controls.app.idle_compact.unwrap().enabled(ttl));
+        // The default lead is the entire lifetime. Opting in to short
+        // caches must not schedule immediate work or poison a valid reload.
+        std::fs::write(
+            &app,
+            r#"{"model":"p/m","idle_compact":{"allow_cache_ttl_under_10_minutes":true}}"#,
+        )?;
+        assert!(controls.load(root).is_err());
+        assert!(!controls.app.idle_compact.unwrap().enabled(ttl));
+        std::fs::write(
+            &app,
+            r#"{"model":"p/m","idle_compact":{"allow_cache_ttl_under_10_minutes":true,"before_minutes":2}}"#,
+        )?;
+        controls.load(root)?;
+        let policy = controls.app.idle_compact.unwrap();
+        assert_eq!(policy.window(ttl, 16_384, 0, 0), Some((180_000, 300_000)));
         Ok(())
     }
 

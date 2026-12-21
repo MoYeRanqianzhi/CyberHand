@@ -21,7 +21,7 @@ In `/settings` or `/mic`, click or press Enter to save. Press S to apply until r
 
 ## Shared model defaults
 
-Use `/model` to choose a profile. For the built-in `opencode-go/deepseek-v4.1-flash`, set `OPENCODE_API_KEY` before launch. Save defaults in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
+Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
 
 ```json
 {
@@ -40,9 +40,19 @@ For a custom profile, set the API root, supported inputs, outputs and effort lev
       "base_url": "https://models.example.com/v1",
       "api_key_env": "CYBERHAND_MODEL_KEY",
       "models": [
-        {"id": "main", "tools": true, "input": ["text", "image"], "output": ["text"], "efforts": ["low", "high"]}
+        {"id": "main", "tools": true, "input": ["text", "image"], "output": ["text"], "efforts": ["low", "high"], "cache_ttl_minutes": 60}
       ]
     }
   }
 }
 ```
+
+## Idle compaction
+
+Set `cache_ttl_minutes` on the model only if its cache lifetime is known. Idle compaction is off until you add `idle_compact` to `app.json`. Use `{}` for the following defaults.
+
+```json
+{"idle_compact":{"before_minutes":5,"min_tokens":16384,"allow_cache_ttl_under_10_minutes":false}}
+```
+
+Harness may send one paid summary request for the pinned conversation if its context reaches the threshold and the model and effort still match. It skips expired windows. A lifetime below ten minutes requires `allow_cache_ttl_under_10_minutes: true`. Always set a positive lead shorter than the lifetime, for example 2 minutes for a 5-minute cache. Use `/context` to inspect scheduling, `/compact [focus]` to compact manually, or set `idle_compact` to `null` to disable scheduling.
