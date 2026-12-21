@@ -153,6 +153,7 @@ struct Environment {
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
     registry: Option<interaction::Registry>,
+    desktop_queue: Rc<desktop::Queue>,
     // One physical pointer per request, including its children. Each host
     // still owns its own desktop journal and accessibility references.
     computer: Computer,
@@ -238,7 +239,7 @@ struct Host {
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
     started: Instant,
-    desktop_id: Option<String>,
+    pointers: BTreeMap<String, String>,
     mcp: BTreeMap<String, mcp::Connection>,
     notices: Vec<String>,
     sources: BTreeSet<String>,
@@ -250,12 +251,7 @@ struct Host {
 
 impl Host {
     fn new(env: Rc<Environment>, log: Session, profile: String, images: bool) -> Self {
-        let desktop_id = log
-            .history
-            .iter()
-            .rev()
-            .chain(log.compaction.iter())
-            .find_map(|e| e.details["desktop"].as_str().map(str::to_owned));
+        let pointers = desktop::pointers(&log);
         Self {
             env,
             log,
@@ -264,7 +260,7 @@ impl Host {
             images,
             voice: false,
             answers: vec![],
-            desktop_id,
+            pointers,
             parent: None,
             interaction: None,
             prefix: None,
@@ -454,8 +450,11 @@ impl Host {
         if !self.sources.is_empty() {
             report["sources"] = json!(self.sources);
         }
-        if let Some(desktop) = &self.desktop_id {
+        if let Some(desktop) = self.pointers.get("main") {
             report["desktop_session"] = json!(desktop);
+        }
+        if !self.pointers.is_empty() {
+            report["pointers"] = json!(self.pointers);
         }
         Ok(report)
     }
@@ -699,6 +698,9 @@ impl Runtime for Host {
             if let Some(id) = output.get("id").filter(|_| output.get("tool").is_some()) {
                 receipt["task"] = id.clone();
                 receipt["kind"] = output["tool"].clone();
+                if let Some(pointer) = output.get("pointer_id") {
+                    receipt["pointer_id"] = pointer.clone();
+                }
             }
             if matches!(
                 call.name.as_str(),
@@ -756,7 +758,7 @@ impl Runtime for Host {
         );
     }
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
-        let details = json!({"desktop":self.desktop_id,
+        let details = json!({"pointers":self.pointers,
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
         let first = compaction::commit(&mut self.log, self.request_id, p, details)?;
@@ -863,6 +865,7 @@ async fn run_request(
         stopped,
         desktop_started: Notify::new(),
         registry: ui.as_ref().map(interaction::Interaction::registry),
+        desktop_queue: Rc::default(),
         computer,
         shortcut: StopToken::default(),
     });
@@ -936,7 +939,6 @@ async fn run_request(
     }
     let had_jobs = !host.jobs.is_empty();
     host.jobs.clear();
-    let desktop = host.desktop_id.take();
     host.mcp.clear();
     let pending = host.interaction.as_mut().and_then(|ui| ui.stop());
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
@@ -949,8 +951,11 @@ async fn run_request(
         // provider or add an interruption to a previously completed session.
         return Ok(receipt);
     }
-    if let Some(desktop) = desktop {
+    if let Some(desktop) = host.pointers.get("main") {
         receipt["desktop_session"] = json!(desktop);
+    }
+    if !host.pointers.is_empty() {
+        receipt["pointers"] = json!(host.pointers);
     }
     if let Err(error) = host.interrupted_answer() {
         receipt["cleanup_errors"]["answer"] = json!(error.to_string());

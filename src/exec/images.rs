@@ -98,11 +98,11 @@ fn computer_tool(route: Route) -> Tool {
         required.push("ref");
         json!({
             "type":{"type":"string","enum":["click","set-value","focus","select","toggle","check","uncheck","expand","collapse","scroll-to","scroll"]},
-            "ref":{"type":"string"},"text":{"type":"string"},
+            "ref":{"type":"string","description":"Exact ref_id in the current accessibility tree. The control can be in the background. focus requires the foreground window."},"text":{"type":"string","description":"Replacement value for the field identified by ref."},
             "direction":{"type":"string","enum":["up","down","left","right"]},"amount":{"type":"integer","minimum":1,"maximum":100}
         })
     } else {
-        let point = json!({"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2});
+        let point = json!({"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2,"description":"[x,y] pixels in the displayed frame. Pointer actions move the shared system pointer."});
         json!({
             "type":{"type":"string","enum":["click","double","move","drag","scroll","stroke","press","hold","text","wait","modified"]},
             "at":point,"to":point,"button":{"type":"string","enum":["left","middle","right"]},

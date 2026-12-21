@@ -1,16 +1,147 @@
-//! One lazily-created desktop timeline per conversation. Both ways of
-//! controlling the computer use this ID. The conversation itself stays out
+//! A pointer owns its desktop history, accessibility references and color.
+//! Both computer tools can reuse it by name. The conversation stays out
 //! of the execution model's context and out of the desktop resume index.
 use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
 use anyhow::{Result, bail, ensure};
-use cyberhand_computer_use::{Action, Options, Request, desktop::Region};
+use cyberhand_computer_use::{Action, Options, Request, access, desktop::Region};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use tokio::sync::Notify;
+
+const MAIN: &str = "main";
+// A pointer owns a persistent journal, not just an in-flight job. Reuse
+// names across turns to keep the checkpoint and file count bounded.
+const MAX_POINTERS: usize = 64;
+
+fn valid_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// The pin names a conversation, not a desktop session. Fold the last
+/// checkpoint and any later allocations in chronological order. A name
+/// is never interpreted as a user-supplied desktop UUID or file path.
+pub(super) fn pointers(log: &Session) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(checkpoint) = &log.compaction {
+        // Published single-pointer checkpoints recorded the main desktop
+        // directly. Its allocation may no longer be in the retained tail.
+        if let Some(id) = checkpoint.details["desktop"]
+            .as_str()
+            .filter(|id| crate::session::valid(id))
+        {
+            map.insert(MAIN.into(), id.into());
+        }
+        for (name, id) in checkpoint.details["pointers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            if valid_name(name)
+                && map.len() < MAX_POINTERS
+                && let Some(id) = id.as_str().filter(|id| crate::session::valid(id))
+            {
+                map.insert(name.clone(), id.to_string());
+            }
+        }
+    }
+    for event in log.history.iter().filter(|e| e.role == "desktop") {
+        let name = event.details["pointer_id"].as_str().unwrap_or(MAIN);
+        if valid_name(name)
+            && map.len() < MAX_POINTERS
+            && let Some(id) = event.details["desktop"]
+                .as_str()
+                .filter(|id| crate::session::valid(id))
+        {
+            map.insert(name.into(), id.into());
+        }
+    }
+    map
+}
+
+struct Claim {
+    session: String,
+    input: Input,
+    window: Option<String>,
+    focus: bool,
+}
+
+impl Claim {
+    fn conflicts(&self, other: &Self) -> bool {
+        if self.session == other.session {
+            return true;
+        }
+        let physical = |c: &Self| c.input == Input::Coordinate || c.focus;
+        if physical(self) && physical(other) {
+            return true;
+        }
+        // Titles are ambiguous. Only distinct native window identities
+        // establish independence for operations that can change controls.
+        self.input == Input::Accessibility
+            && other.input == Input::Accessibility
+            && !matches!((&self.window, &other.window), (Some(a), Some(b)) if a != b)
+    }
+}
+
+/// Shared by the main agent and all its children on the local executor.
+/// Reserve before spawning so a newly polled job cannot overtake an
+/// earlier conflicting caller. The core still owns cross-process locks.
+#[derive(Default)]
+pub(super) struct Queue {
+    claims: RefCell<Vec<Rc<Claim>>>,
+    changed: Notify,
+}
+
+struct Reservation {
+    queue: Rc<Queue>,
+    claim: Rc<Claim>,
+}
+
+impl Queue {
+    fn reserve(self: &Rc<Self>, claim: Claim) -> Reservation {
+        let claim = Rc::new(claim);
+        self.claims.borrow_mut().push(claim.clone());
+        Reservation {
+            queue: self.clone(),
+            claim,
+        }
+    }
+}
+
+impl Reservation {
+    async fn acquire(&self) {
+        while self
+            .queue
+            .claims
+            .borrow()
+            .iter()
+            .take_while(|claim| !Rc::ptr_eq(claim, &self.claim))
+            .any(|earlier| earlier.conflicts(&self.claim))
+        {
+            self.queue.changed.notified().await;
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.queue
+            .claims
+            .borrow_mut()
+            .retain(|c| !Rc::ptr_eq(c, &self.claim));
+        self.queue.changed.notify_waiters();
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Direct {
+    pointer_id: Option<String>,
+    background: bool,
     actions: Vec<Value>,
     observe: Option<String>,
     region: Option<Region>,
@@ -23,8 +154,10 @@ struct Direct {
 #[serde(deny_unknown_fields)]
 struct Delegate {
     task: String,
+    pointer_id: Option<String>,
     #[serde(default)]
-    input: Input,
+    background: bool,
+    input: Option<Input>,
     display: Option<String>,
     app: Option<String>,
     window_id: Option<String>,
@@ -69,25 +202,46 @@ fn actions(args: &Direct, images: bool) -> Result<Vec<Action>> {
 }
 
 impl Host {
-    pub(super) async fn desktop(
+    /// A foreground screenshot ends the group so the next desktop call
+    /// sees the pending image before it can allocate a pointer or act.
+    pub(super) fn desktop(
         &mut self,
-        delegate: bool,
-        args: Value,
-        background: bool,
-    ) -> Result<Output> {
+        call: &super::ToolCall,
+    ) -> Result<(super::children::Started, bool)> {
+        ensure!(
+            self.next_media.is_empty() && self.answers.is_empty(),
+            "inspect pending media before continuing desktop work"
+        );
+        let delegate = call.name == "computer_exec";
+        let (pointer, background);
         let mut options = Options::default();
         let mut batch = vec![];
         let mut task = String::new();
         if delegate {
-            let d: Delegate = serde_json::from_value(args)?;
+            ensure!(
+                !self.env.config.exec.model.is_empty(),
+                "execution model unavailable"
+            );
+            let d: Delegate = serde_json::from_str(&call.arguments)?;
+            pointer = d.pointer_id;
+            background = d.background;
             task = d.task;
-            options.input = d.input;
+            ensure!(!task.trim().is_empty(), "task cannot be empty");
+            options.input = d
+                .input
+                .unwrap_or(if d.app.is_some() || d.window_id.is_some() {
+                    Input::Accessibility
+                } else {
+                    Input::Coordinate
+                });
             options.display = d.display;
             options.app = d.app;
             options.window_id = d.window_id;
         } else {
-            let direct: Direct = serde_json::from_value(args)?;
+            let direct: Direct = serde_json::from_str(&call.arguments)?;
             batch = actions(&direct, self.images)?;
+            pointer = direct.pointer_id;
+            background = direct.background;
             options.input = batch[0].input();
             options.display = direct.display;
             options.app = direct.app;
@@ -116,10 +270,26 @@ impl Host {
         } else {
             "computer_use"
         };
-        self.capacity(kind)?;
+        let pointer = pointer.unwrap_or_else(|| MAIN.into());
+        ensure!(
+            valid_name(&pointer),
+            "pointer_id must contain 1 to 48 ASCII letters, digits, _ or -"
+        );
+        if background {
+            self.capacity(kind)?;
+        }
         let env = self.env.clone();
         let query = matches!(batch.as_slice(), [Action::ListDisplays | Action::Pointer]);
-        if !query && self.desktop_id.is_none() {
+        let image = !background
+            && matches!(
+                batch.last(),
+                Some(Action::Screenshot | Action::ScreenshotRegion(_))
+            );
+        if !query && !self.pointers.contains_key(&pointer) {
+            ensure!(
+                self.pointers.len() < MAX_POINTERS,
+                "this conversation already has {MAX_POINTERS} desktop pointers. Reuse an existing pointer_id"
+            );
             let session = Session::open(
                 &env.home,
                 None,
@@ -127,17 +297,35 @@ impl Host {
                 format!("agent:{}", self.log.id),
                 String::new(),
             )?;
-            self.desktop_id = Some(session.id.clone());
             self.log.record_event(
                 "desktop",
-                "Desktop task created.",
-                json!({"desktop":session.id}),
+                &format!("Desktop pointer {pointer} created."),
+                json!({"desktop":session.id, "pointer_id":pointer}),
             )?;
+            self.pointers.insert(pointer.clone(), session.id.clone());
         }
-        let session = self.desktop_id.clone();
+        let session = self.pointers.get(&pointer).cloned();
+        let reservation =
+            if query {
+                None
+            } else {
+                Some(env.desktop_queue.reserve(Claim {
+                    session: session.clone().expect("allocated pointer"),
+                    input: options.input,
+                    window: options.window_id.clone(),
+                    focus:
+                        batch.iter().any(|a| {
+                            matches!(a, Action::Accessibility(access::Action::Focus { .. }))
+                        }),
+                }))
+            };
         // Own the request state so cancellation drops the real desktop lease
         // before the job receipt. The computer cache survives the operation.
         let work = async move {
+            if let Some(reservation) = &reservation {
+                reservation.acquire().await;
+            }
+            ensure!(!env.user_stopped(), "user_stop");
             let computer = &env.computer;
             if query {
                 let response = computer
@@ -215,6 +403,107 @@ impl Host {
                 media: jpeg.map(super::files::Media::Screenshot),
             })
         };
-        Ok(self.launch(kind, background, None, work)?.result().await)
+        Ok((
+            self.launch(kind, background, (!query).then_some(pointer), work)?,
+            image,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(session: &str, window: Option<&str>) -> Claim {
+        Claim {
+            session: session.to_owned(),
+            input: if window.is_some() {
+                Input::Accessibility
+            } else {
+                Input::Coordinate
+            },
+            window: window.map(str::to_owned),
+            focus: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn reservations_order_conflicts_and_release_waiters_on_cancellation() {
+        let queue = Rc::new(Queue::default());
+        let first = queue.reserve(claim("a", Some("one")));
+        let other = queue.reserve(claim("b", Some("two")));
+        let waiting = queue.reserve(claim("a", Some("three")));
+        let behind = queue.reserve(claim("c", Some("three")));
+        assert!(futures_util::poll!(Box::pin(first.acquire())).is_ready());
+        assert!(futures_util::poll!(Box::pin(other.acquire())).is_ready());
+        assert!(futures_util::poll!(Box::pin(waiting.acquire())).is_pending());
+        let mut wake = Box::pin(behind.acquire());
+        assert!(futures_util::poll!(&mut wake).is_pending());
+        drop(waiting);
+        assert!(futures_util::poll!(&mut wake).is_ready());
+        let same = queue.reserve(claim("d", Some("one")));
+        assert!(futures_util::poll!(Box::pin(same.acquire())).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(Box::pin(same.acquire())).is_ready());
+        let mouse = queue.reserve(claim("e", None));
+        assert!(futures_util::poll!(Box::pin(mouse.acquire())).is_ready());
+        let next = queue.reserve(claim("f", None));
+        assert!(futures_util::poll!(Box::pin(next.acquire())).is_pending());
+        let focus = queue.reserve(Claim {
+            focus: true,
+            ..claim("g", Some("four"))
+        });
+        assert!(futures_util::poll!(Box::pin(focus.acquire())).is_pending());
+        drop(next);
+        drop(mouse);
+        assert!(futures_util::poll!(Box::pin(focus.acquire())).is_ready());
+    }
+
+    #[test]
+    fn main_pointer_is_preserved_when_only_a_single_desktop_checkpoint_remains() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut log = Session::open(home.path(), None, false, String::new(), String::new())?;
+        let desktop = uuid::Uuid::new_v4().to_string();
+        log.record_event(
+            "compaction",
+            "summary",
+            json!({"desktop":desktop, "first_kept_id":log.next_id()}),
+        )?;
+        let id = log.id.clone();
+        drop(log);
+        let log = Session::open(home.path(), Some(id), false, String::new(), String::new())?;
+        assert_eq!(pointers(&log)[MAIN], desktop);
+        Ok(())
+    }
+
+    #[test]
+    fn named_pointers_survive_compaction_and_resume_without_sharing_refs() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut log = Session::open(home.path(), None, false, String::new(), String::new())?;
+        for name in ["main", "notes", "sheet-2"] {
+            log.record_event(
+                "desktop",
+                "created",
+                json!({
+                    "pointer_id":name, "desktop":uuid::Uuid::new_v4().to_string()
+                }),
+            )?;
+        }
+        let map = pointers(&log);
+        assert_eq!(map.len(), 3);
+        assert_ne!(map["notes"], map["sheet-2"]);
+        log.record_event(
+            "compaction",
+            "summary",
+            json!({"pointers":map,"first_kept_id":log.next_id()}),
+        )?;
+        let id = log.id.clone();
+        drop(log);
+        let log = Session::open(home.path(), Some(id), false, String::new(), String::new())?;
+        assert_eq!(pointers(&log), map);
+        for invalid in ["", "../id", "name with spaces", &"p".repeat(49)] {
+            assert!(!valid_name(invalid));
+        }
+        Ok(())
     }
 }

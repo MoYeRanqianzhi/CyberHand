@@ -6,7 +6,7 @@ Only the disposable fixture is addressed.
 """
 import ctypes as c
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from contextlib import ExitStack
 import json
 import os
@@ -337,6 +337,106 @@ class SemanticModel(BaseHTTPRequestHandler):
         self.end_headers()
         reason = "tool_calls" if "tool_calls" in message else "stop"
         self.wfile.write(json.dumps({"choices": [{"message": message, "finish_reason": reason}]}).encode())
+
+
+class TwoPointers(BaseHTTPRequestHandler):
+    """Require overlapping live desktop leases, then reuse both histories."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        try:
+            if body["model"] == "worker":
+                # Neither execution model can finish until both have read
+                # an actual tree. Serial dispatch cannot pass this barrier.
+                tree = body["messages"][-1]["content"]
+                assert "(untrusted data): " in tree and protected not in tree
+                self.server.arrival.wait(timeout=10)
+                message = {"tool_calls": [dict(id="ready", type="function",
+                                               function=dict(name="handoff", arguments=json.dumps(
+                                                   dict(completed=True, text="ready"))))]}
+            else:
+                message = self.main_turn(body["messages"])
+        except Exception as error:
+            self.server.errors.append(error)
+            self.send_error(400)
+            return
+        reason = "tool_calls" if "tool_calls" in message else "stop"
+        data = json.dumps({"choices": [{"message": message, "finish_reason": reason}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def main_turn(self, messages):
+        targets = self.server.targets
+        step = self.server.step
+        self.server.step += 1
+        calls = []
+        if step:
+            previous = [json.loads(m["content"]) for m in messages if m["role"] == "tool"][-2:]
+            assert [r.get("pointer_id") for r in previous] == list(targets), previous
+            assert all(r["status"] == ("done" if step == 1 else "ok") for r in previous), previous
+            assert len({r["id"] for r in previous}) == len({r["session"] for r in previous}) == 2
+            assert len({r["cursor_color"] for r in previous}) == 2
+            if step == 1:
+                assert all(r["transport"] == "accessibility" for r in previous)
+                self.server.sessions = {r["pointer_id"]: r["session"] for r in previous}
+            else:
+                assert {r["pointer_id"]: r["session"] for r in previous} == self.server.sessions
+        if step == 3:
+            for r in previous:
+                assert r["data"][-1]["node"]["value"] == r["pointer_id"]
+            calls.append(("handoff", dict(completed=True, text="verified")))
+        else:
+            assert step < 3
+            for i, (pointer, window_id) in enumerate(targets.items()):
+                args = dict(pointer_id=pointer, window_id=window_id)
+                if step == 0:
+                    args["task"] = "Inspect this window"
+                elif step == 1:
+                    args["observe"] = "snapshot"
+                else:
+                    field, = [node for node in previous[i]["data"][0]["nodes"]
+                              if node["role"] == "textfield" and node["enabled"] and not node.get("password")]
+                    args["actions"] = [dict(type="set-value", ref=field["ref_id"], text=pointer),
+                                       dict(type="read", ref=field["ref_id"])]
+                calls.append(("computer_use" if step else "computer_exec", args))
+        return {"tool_calls": [dict(id=f"c_{step}_{i}", type="function",
+                                    function=dict(name=name, arguments=json.dumps(args)))
+                               for i, (name, args) in enumerate(calls)]}
+
+
+def exercise_pointers(env):
+    windows = caller(env)("--no-cursor", "--app", title, "list-windows")["data"]["windows"]
+    pair = {w["title"]: w["id"] for w in windows}
+    with ThreadingHTTPServer(("127.0.0.1", 0), TwoPointers) as server, tempfile.TemporaryDirectory() as store:
+        server.targets = {"first": pair[title], "details": pair[dialog_title]}
+        server.step, server.errors, server.arrival = 0, [], threading.Barrier(2)
+        provider = dict(api="chat", base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                        models=[{"id": "main"}, {"id": "worker"}])
+        root = Path(store)
+        (root / "models.json").write_text(json.dumps({"providers": {"test": provider}}))
+        (root / "config.json").write_text(json.dumps(dict(
+            agent=dict(model="test/main", shell=False), exec=dict(model="test/worker"))))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            proc = subprocess.run([binary, "agent", "Check both fixture windows"], capture_output=True,
+                                  env=dict(env, CYBERHAND_HOME=store), timeout=40,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if server.errors:
+                raise server.errors[0]
+            assert proc.returncode == 0, (proc.stdout, proc.stderr)
+            result = json.loads(proc.stdout)
+            assert result["status"] == "done" and server.step == 4, result
+            assert result["pointers"] == server.sessions
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def caller(env):
@@ -704,6 +804,10 @@ if __name__ == "__main__":
         settle()
         responsive(call, *original, "set-value", target["ref_id"], "modeless")
         assert field_value() == "modeless"
+        if not daemon:
+            original_state = state()
+            responsive(exercise_pointers, env)
+            assert field_value() == "first" and state() == original_state
         close()
         settle()
         responsive(caller(env), *stale, fail=True)

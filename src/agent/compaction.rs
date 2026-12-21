@@ -162,14 +162,7 @@ impl<F: Fn() -> Result<()>> compact::Store for Writer<'_, F> {
 
     fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()> {
         let previous = Prefix::journal(self.log);
-        let desktop = self
-            .log
-            .history
-            .iter()
-            .rev()
-            .chain(self.log.compaction.iter())
-            .find_map(|e| e.details["desktop"].as_str());
-        let details = json!({"desktop": desktop});
+        let details = json!({"pointers": super::desktop::pointers(self.log)});
         // A failed or cancelled summary has not consumed the in-memory
         // prefix. Update it only after the matching journal append.
         self.check()?;

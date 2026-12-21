@@ -84,14 +84,15 @@ impl Host {
         let count = self.jobs.values().filter(|job| job.kind == kind).count();
         match kind {
             "subagent" | "shell" => ensure!(count < 4, "wait for or stop a {kind} task first"),
-            // Both computer tools use the same ordered desktop journal.
-            // A separate subagent can use an independent accessibility target.
+            // The per-window queue orders conflicting operations. Keep
+            // queued and active background jobs within one shared budget.
             _ => ensure!(
-                !self
-                    .jobs
+                self.jobs
                     .values()
-                    .any(|j| matches!(j.kind, "computer_use" | "computer_exec")),
-                "a desktop task is active in this session. Wait for it or stop it first."
+                    .filter(|j| matches!(j.kind, "computer_use" | "computer_exec"))
+                    .count()
+                    < 4,
+                "wait for or stop a desktop task first"
             ),
         }
         Ok(())

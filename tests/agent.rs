@@ -2209,8 +2209,35 @@ async fn ambiguous_targets_are_rejected_before_opening_the_desktop() -> Result<(
             .unwrap();
         let description = tool["description"].as_str().unwrap();
         assert!(description.contains("accessibility") && description.contains("pointer"));
+        assert!(!description.contains("Prefer"));
+        let args = &tool["parameters"]["properties"];
+        assert_eq!(args["pointer_id"]["default"], "main");
+        assert!(
+            args["pointer_id"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("concurrently")
+        );
+        assert!(
+            args["window_id"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("background")
+        );
         if name == "computer_use" {
-            let args = &tool["parameters"]["properties"];
+            let fields = &args["actions"]["items"]["properties"];
+            assert!(
+                fields["ref"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ref_id")
+            );
+            assert!(
+                fields["at"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("shared system pointer")
+            );
             assert!(
                 args["actions"]["description"]
                     .as_str()
@@ -2222,6 +2249,13 @@ async fn ambiguous_targets_are_rejected_before_opening_the_desktop() -> Result<(
                     .as_str()
                     .unwrap()
                     .contains("snapshot")
+            );
+        } else {
+            assert!(
+                args["input"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("background")
             );
         }
     }

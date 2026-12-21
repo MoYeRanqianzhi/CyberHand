@@ -28,27 +28,35 @@ impl Host {
         // A selector is exclusive. Explain the fields on both tools so a
         // model can reuse an exact window without also guessing its title.
         let target = json!({
+            "pointer_id":{
+                "type":"string","pattern":"^[A-Za-z0-9_-]{1,48}$","default":"main",
+                "description":"Reusable name for one desktop history, control references and cursor color. Use the same name for snapshot and ref actions. Different names with distinct window_id values can work concurrently. All coordinate actions share one system pointer."
+            },
             "display":{
                 "type":"string","minLength":1,
-                "description":"Coordinate input only. Use an ID from list-displays. Omit for the primary screen."
+                "description":"For screenshot pixels and coordinate input. ID from list-displays. Actions use pixels from that screen's top left, defaulting to the primary screen. The pointer query without a display reports global coordinates."
             },
             "app":{
                 "type":"string","minLength":1,
-                "description":"Accessibility only. Name filter for finding a window. Omit when using window_id."
+                "description":"Accessibility selector by app name or a unique title fragment. Omit when using window_id. An ambiguous match needs an exact ID."
             },
             "window_id":{
                 "type":"string","minLength":1,
-                "description":"Accessibility only. Use the exact window ID. Omit app and display entirely."
+                "description":"Exact accessibility target from list-windows, including a background window. Omit app and display. Operations on this window are ordered. Focus may affect keyboard input."
             }
         });
         let background = json!({"type":"boolean","default":false,"description":"Return a task ID immediately. Reports arrive automatically. Use wait() for any completion or stop(id) to cancel."});
         let mut direct = target.clone();
         direct["background"] = background.clone();
-        direct["observe"] = json!({"type":"string","description":"Use list-windows to identify a window, then snapshot with window_id for its controls and ref_id values. Observe alone or after actions of the same kind. Use list-displays or pointer alone.","enum":["list-windows","snapshot","screenshot","list-displays","pointer"]});
+        direct["observe"] = json!({"type":"string","description":"list-windows gives window_id. snapshot returns accessible controls with ref_id without moving the system pointer. screenshot returns visible pixels. Observe alone or after actions of the same input type. Use list-displays or pointer alone.","enum":["list-windows","snapshot","screenshot","list-displays","pointer"]});
         direct["region"] = json!({"type":"object","description":"Optional screenshot crop {at:[x,y],size:[width,height]} in display pixels."});
-        direct["actions"] = json!({"type":"array","description":"Use exact ref_id as ref from the latest snapshot or find. For example, click with ref, set-value with ref and text, or check with ref. Refresh stale refs. Use separate calls for physical input: click with at, drag with at and to, text with text, press with key. Coordinates are display-local pixels.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
+        direct["actions"] = json!({"type":"array","description":"Ordered operations of one input type. Accessibility uses find or a ref_id for controls. Physical input uses pixels or keyboard events and can interfere with the user. Separate the two in different calls.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
             "type":{"type":"string","enum":["click","double","move","drag","stroke","scroll","text","press","hold","wait","modified","find","read","focus","select","set-value","toggle","check","uncheck","expand","collapse","scroll-to"]},
-            "ref":s,"text":s,"key":s,"at":{"type":"array","items":{"type":"integer"}},"to":{"type":"array","items":{"type":"integer"}},
+            "ref":{"type":"string","description":"Exact ref_id from this pointer's latest snapshot or find. click, read, check or set-value can target background controls without moving the system pointer. Refresh stale references. focus needs the foreground window."},
+            "text":{"type":"string","description":"set-value with ref targets one accessible field. text without ref types into the focused application."},
+            "key":{"type":"string","description":"Physical key or chord sent to the focused application."},
+            "at":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2,"description":"[x,y] in the selected screenshot. Moves the shared system pointer for gestures, drawing or visual targets. Omit for a control ref."},
+            "to":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2,"description":"End of a physical drag in the same screen pixels."},
             "points":{"type":"array","items":{"type":"array","items":{"type":"integer"}}},"duration_ms":{"type":"integer"},
             "dx":{"type":"integer"},"dy":{"type":"integer"},"ms":{"type":"integer"},"button":s,
             "role":s,"name":s,"focused":{"type":"boolean"},"direction":s,"amount":{"type":"integer"},
@@ -57,7 +65,7 @@ impl Host {
         let mut tools = vec![
             tool(
                 "computer_use",
-                "Observe and operate the desktop. Prefer accessibility controls for ordinary UI. Snapshot or find the target and act by ref to leave the user's pointer in place. Use screenshots for visual evidence and physical input for gestures, canvases or controls unavailable through accessibility. Physical input shares the user's pointer and keyboard. Use only CyberHand computer tools for desktop control.",
+                "Observe the desktop or operate it through accessibility controls or the system pointer and keyboard.",
                 direct,
                 &[],
             ),
@@ -128,11 +136,11 @@ impl Host {
             delegate["background"] = background.clone();
             delegate["input"] = json!({
                 "type":"string","enum":["accessibility","coordinate"],
-                "description":"Choose accessibility for window controls, with window_id or app if known. Choose coordinate for visual tasks and gestures. Omitting input uses coordinate."
+                "description":"accessibility uses a window's control tree, can work in the background and leaves the system pointer in place. coordinate uses visible pixels, the shared pointer and keyboard for visual interaction or gestures. The worker stays in this mode. Omitting input selects accessibility with window_id or app, otherwise coordinate."
             });
             tools.push(tool(
                 "computer_exec",
-                "Delegate a desktop task in the same desktop session as computer_use. Prefer input=accessibility to avoid moving the user's pointer. The worker stays in the chosen mode for the task.",
+                "Delegate a desktop task to the execution model using an accessibility or coordinate pointer shared with computer_use.",
                 delegate,
                 &["task"],
             ));
@@ -211,7 +219,26 @@ impl Host {
                 })
                 .count()
                 .min(4);
-            let group = if matches!(calls[0].name.as_str(), "show" | "speak")
+            let desktop =
+                |call: &ToolCall| matches!(call.name.as_str(), "computer_use" | "computer_exec");
+            let group = if desktop(&calls[0]) {
+                // Allocate journals and reserve conflicts in provider order.
+                // Only the work overlaps. Media and receipts keep that order.
+                let mut jobs = Vec::new();
+                for call in calls.iter().take(4).take_while(|c| desktop(c)) {
+                    let job = self.desktop(call);
+                    let ends_group = matches!(job, Ok((_, true)));
+                    jobs.push(job);
+                    if ends_group {
+                        break;
+                    }
+                }
+                futures_util::future::join_all(
+                    jobs.into_iter()
+                        .map(|job| async { Ok(job?.0.result().await) }),
+                )
+                .await
+            } else if matches!(calls[0].name.as_str(), "show" | "speak")
                 && self.interaction.is_some()
             {
                 let pair = calls.get(1).is_some_and(|call| {
@@ -294,16 +321,8 @@ impl Host {
     }
 
     async fn exclusive(&mut self, call: &ToolCall) -> Result<Output> {
-        if (!self.next_media.is_empty() || !self.answers.is_empty())
-            && matches!(call.name.as_str(), "computer_use" | "computer_exec")
-        {
-            bail!("inspect pending media before continuing desktop work");
-        }
         let mut args: Value = serde_json::from_str(&call.arguments)?;
-        let background = if matches!(
-            call.name.as_str(),
-            "computer_use" | "computer_exec" | "shell"
-        ) {
+        let background = if call.name == "shell" {
             args.as_object_mut()
                 .and_then(|a| a.remove("background"))
                 .map(serde_json::from_value::<bool>)
@@ -314,10 +333,6 @@ impl Host {
         };
         let env = &self.env;
         match call.name.as_str() {
-            "computer_use" => self.desktop(false, args, background).await,
-            "computer_exec" if !env.config.exec.model.is_empty() => {
-                self.desktop(true, args, background).await
-            }
             "subagent" => self.child(&call.id, args).await,
             "wait" => self.wait(args).await,
             "stop" => self.stop(args).await,
