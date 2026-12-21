@@ -928,8 +928,16 @@ impl Desktop {
         if let Some(n) = self.wayland()
             && !matches!(a, Action::Wait { .. })
         {
+            // Upgrading a read-only portal session replaces its monitor
+            // binding. A warm worker must not keep serving the old grant.
+            if n.grant().is_some_and(|s| !s.control) {
+                self.screenshots.take();
+            }
             n.authorize(true).await?;
             self.native.interrupt.check()?;
+            if matches!(a, Action::Scroll { at: None, .. }) {
+                n.prepare_scroll(self.selected.as_ref())?;
+            }
         }
         if let Action::Text { text } = a {
             // The backend can read the device state and text destination

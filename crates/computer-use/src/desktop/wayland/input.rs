@@ -187,6 +187,62 @@ impl Native {
         Ok(self.client.borrow().pointer().ok().map(|p| p.0))
     }
 
+    // Cursor metadata belongs to a particular output. Read the initial
+    // state before sending motion, so an old sample cannot acknowledge a
+    // new target. Keep that stream only for the duration of the task.
+    fn track(&self, session: &Session, c: &Client, index: usize) -> Result<()> {
+        if session.metadata
+            && self
+                .tracking
+                .borrow()
+                .as_ref()
+                .is_none_or(|(i, _)| *i != index)
+        {
+            let video = session.video(c, index, true)?;
+            let last = video
+                .initial_pointer()?
+                .and_then(|p| self.displays[index].desktop_point(p).ok());
+            self.motion.replace(Motion {
+                last,
+                ..Motion::default()
+            });
+            self.tracking.send_replace(Some((index, video)));
+        }
+        Ok(())
+    }
+
+    // Scrolling without --at does not issue a motion. Establish cursor
+    // observation first, before any modifiers go down. Never substitute a
+    // previously requested position for the current selected output.
+    pub(in crate::desktop) fn prepare_scroll(&self, selected: Option<&Display>) -> Result<()> {
+        self.check()?;
+        if let Some(devices) = self.direct.borrow_mut().as_mut() {
+            devices.pointer(&mut self.client.borrow_mut())?;
+        } else {
+            let session = self.portal()?;
+            let c = self.client.borrow();
+            if let Some(display) = selected {
+                self.track(&session, &c, c.index(display)?)?;
+            } else if session.metadata && self.tracking.borrow().is_none() {
+                for i in 0..self.displays.len() {
+                    if session.stream(&c, i).is_ok() {
+                        self.track(&session, &c, i)?;
+                        if self.observed()?.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(display) = selected {
+            ensure!(
+                self.observed()?.is_some_and(|at| display.contains(at)),
+                "cannot verify pointer on selected Wayland display. Use scroll --at X Y"
+            );
+        }
+        self.check()
+    }
+
     pub(in crate::desktop) fn point(&self) -> Result<Point> {
         Ok(self.observed()?.unwrap_or(self.held.get().at))
     }
@@ -280,21 +336,7 @@ impl Native {
         } else {
             let session = self.portal()?;
             let stream = session.stream(&c, index)?;
-            if session.metadata
-                && self
-                    .tracking
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|(i, _)| *i != index)
-            {
-                let video = session.video(&c, index, true)?;
-                video.initial_pointer()?;
-                self.motion.replace(Motion {
-                    last: video.pointer().and_then(|p| display.desktop_point(p).ok()),
-                    ..Motion::default()
-                });
-                self.tracking.send_replace(Some((index, video)));
-            }
+            self.track(&session, &c, index)?;
             let size = c.events.outputs[index].logical_size();
             let coord = |axis: usize| {
                 f64::from(local[axis]) * f64::from(size[axis]) / f64::from(display.size()[axis])

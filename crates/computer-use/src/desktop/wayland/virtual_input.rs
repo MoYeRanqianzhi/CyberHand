@@ -116,7 +116,7 @@ impl Devices {
         })
     }
 
-    fn pointer(&mut self, c: &mut Client) -> Result<&Pointer> {
+    pub fn pointer(&mut self, c: &mut Client) -> Result<&Pointer> {
         if self.pointer.is_none() {
             let manager = c
                 .bind::<Pointers>(2)
