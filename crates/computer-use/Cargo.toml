@@ -41,6 +41,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored", "stdfd"] }
+# A portal may bind absolute input to a logical EIS region instead of
+# video pixels. Decode the compositor's keyboard map in memory as well:
+# the portal's D-Bus keyboard methods retire when that socket is opened.
+kbvm = { version = "0.2", default-features = false }
+reis = "0.7.1"
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "time"] }
 # Default wayland-client uses the in-process Rust wire implementation.
 # Do not link libwayland-client or require a separate capture executable.

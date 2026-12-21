@@ -1,6 +1,6 @@
 //! ScreenCast and RemoteDesktop share one authorized session, never a
 //! persistent permission or the unrestricted system PipeWire connection.
-use super::{Client, Point, pipewire::Video};
+use super::{Client, Point, eis, pipewire::Video};
 use crate::desktop::Takeover;
 use anyhow::{Context, Result, bail, ensure};
 use dbus::{
@@ -13,7 +13,7 @@ use std::{
     env,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -156,6 +156,7 @@ pub(super) struct Stream {
     pub serial: Option<u64>,
     pub origin: Option<Point>,
     pub size: Option<Point>,
+    pub mapping: Option<String>,
 }
 
 // DBus represents the streams as a nested array inside a variant. Decode
@@ -200,6 +201,9 @@ fn streams(reply: &Message) -> Result<Vec<Stream>> {
                         serial: prop_cast::<u64>(&props, "pipewire-serial").copied(),
                         origin: pair("position")?,
                         size: pair("size")?,
+                        mapping: prop_cast::<String>(&props, "mapping_id")
+                            .filter(|id| !id.is_empty())
+                            .cloned(),
                     })
                 })
                 .collect();
@@ -215,7 +219,8 @@ pub(crate) struct Session {
     bus: Bus,
     path: Path<'static>,
     revoked: AtomicBool,
-    pub(super) revocation: tokio::sync::Notify,
+    pub(super) revocation: Arc<tokio::sync::Notify>,
+    input: OnceLock<Result<eis::Input, String>>,
     streams: Vec<Stream>,
     pub control: bool,
     pub metadata: bool,
@@ -247,6 +252,7 @@ impl Session {
             videos: Mutex::default(),
             revoked: AtomicBool::new(false),
             revocation: Default::default(),
+            input: OnceLock::new(),
         };
         let bus = &session.bus;
         let path = &session.path;
@@ -345,6 +351,42 @@ impl Session {
         &self.bus.socket
     }
 
+    // Legacy absolute motion may be checked against logical portal
+    // bounds but interpreted as video pixels by the compositor. Select
+    // the mapped region protocol before the first event on a scaled seat.
+    pub(super) fn needs_mapping(&self, client: &Client) -> bool {
+        self.control
+            && self.input.get().is_none()
+            && client.events.outputs.iter().enumerate().any(|(i, o)| {
+                o.pixels() != o.logical_size()
+                    && self.stream(client, i).is_ok_and(|s| s.mapping.is_some())
+            })
+    }
+
+    pub(super) fn connect_input(&self) -> Result<()> {
+        self.input.get_or_init(|| {
+            let open = || -> Result<eis::Input> {
+                self.check()?;
+                let (fd,): (OwnedFd,) = self.bus.proxy().method_call(
+                    REMOTE,
+                    "ConnectToEIS",
+                    (&self.path, PropMap::new()),
+                )?;
+                eis::Input::open(fd, self.revocation.clone())
+            };
+            open().map_err(|e| format!("{e:#}"))
+        });
+        self.input().map(|_| ())
+    }
+
+    pub(super) fn input(&self) -> Result<Option<&eis::Input>> {
+        match self.input.get() {
+            None => Ok(None),
+            Some(Ok(input)) => Ok(Some(input)),
+            Some(Err(e)) => bail!("Wayland input unavailable: {e}"),
+        }
+    }
+
     // A status query, a capture thread and an input monitor can read
     // the same private bus. Exactly one of them consumes the signal, so
     // also wake observers whose socket may no longer look readable.
@@ -371,6 +413,13 @@ impl Session {
         if !channel.is_connected() || self.revoked.load(Ordering::Acquire) {
             return Err(self.revoke());
         }
+        // A failed input channel can leave a working capture grant.
+        // Still close that grant explicitly when the owner exits.
+        if let Some(Ok(input)) = self.input.get()
+            && input.disconnected()
+        {
+            return Err(Takeover.into());
+        }
         Ok(())
     }
 
@@ -380,6 +429,7 @@ impl Session {
         args: impl FnOnce(Path<'static>, PropMap) -> A,
     ) -> Result<()> {
         ensure!(self.control, "read-only Wayland session");
+        ensure!(self.input.get().is_none(), "desktop input is bound to EIS");
         self.check()?;
         self.bus
             .proxy()
@@ -418,6 +468,7 @@ mod tests {
         option(&mut props, "position", (-1536i32, 20i32));
         option(&mut props, "pipewire-serial", u64::from(u32::MAX) + 1);
         option(&mut props, "source_type", 1u32);
+        option(&mut props, "mapping_id", "output-a".to_owned());
         let mut result = PropMap::new();
         option(&mut result, "streams", vec![(57u32, props)]);
         let response = Message::new_signal(OBJECT, REQUEST, "Response")
@@ -425,6 +476,7 @@ mod tests {
             .append2(0u32, result);
         let stream = streams(&response)?.pop().unwrap();
         assert_eq!(stream.node, 57);
+        assert_eq!(stream.mapping.as_deref(), Some("output-a"));
         assert_eq!(stream.serial, Some(1 << 32));
         assert_eq!(stream.origin, Some([-1536, 20]));
         assert_eq!(stream.size, Some([1536, 864]));

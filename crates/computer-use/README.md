@@ -41,7 +41,7 @@ Windows 需要交互式桌面。Linux 的 X11 后端需要 XTEST，停止快捷�
 
 Linux 可调用 `desktop::is_wayland()` 查询当前选择的后端。显式的 `XDG_SESSION_TYPE=wayland` 或 `x11` 优先，否则根据 `WAYLAND_DISPLAY` 选择。此查询不会打开显示连接或申请权限。
 
-- GNOME、KDE 等桌面通过 XDG ScreenCast、RemoteDesktop 门户和 PipeWire 授权。请选择目标显示器，单独读屏无需键鼠权限。当前支持 PipeWire ClientNode 6、激活区版本 1 和共享内存中的 32 位 RGB 帧。
+- GNOME、KDE 等桌面通过 XDG ScreenCast、RemoteDesktop 门户和 PipeWire 授权。请选择目标显示器，单独读屏无需键鼠权限。当前支持 PipeWire ClientNode 6、激活区版本 1 和共享内存中的 32 位 RGB 帧。缩放屏幕也使用截图像素坐标。门户提供 `mapping_id` 时，首次指针操作会连接该授权的 EIS 输入通道，后续键鼠输入复用该通道。若输入区域无法唯一匹配，将拒绝定位。
 - 在支持对应协议的 wlroots 合成器上，读屏直接使用输出图像源和 `ext-image-copy-capture-v1`，或使用 `wlr-screencopy-unstable-v1`。输入使用同一座席上的虚拟指针与键盘。不具备这些协议时需要桌面门户提供对应能力。
 - Wayland 使用系统指针，不显示自绘光标或标签。`cursor.required` 要求显示浮层，开启后无法在 Wayland 启动任务。用户仍能使用物理输入设备。键盘输入前确认焦点。GNOME 的非 ASCII 文本需要能通过 AT-SPI 核验的前台可编辑文本框。
 

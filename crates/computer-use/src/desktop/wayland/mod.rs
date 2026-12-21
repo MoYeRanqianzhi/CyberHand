@@ -33,6 +33,7 @@ use wayland_protocols::{
 };
 
 mod capture;
+mod eis;
 mod pipewire;
 mod portal;
 pub(super) use capture::Capture;
@@ -74,8 +75,8 @@ pub(crate) enum Grant {
     Shared(Arc<Session>),
 }
 
-// A completed request owns only the portal session. Device objects,
-// pointer history, video readers and input locks belong to each operation.
+// The grant owns the portal session and any channel bound to it. Held
+// input, pointer history, video readers and locks belong to each operation.
 enum Decision {
     Pending,
     Ready(Grant),

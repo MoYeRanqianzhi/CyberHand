@@ -8,7 +8,7 @@ use super::{
 use crate::{
     config::Stop,
     desktop::{
-        Button, ReleaseErrors, State, StopToken, Takeover,
+        Button, HeldKeys, ReleaseErrors, State, StopToken, Takeover,
         linux::{self, Controls, KeyboardTarget},
         resolve_keys, text_chars,
     },
@@ -80,6 +80,16 @@ pub(crate) struct Native {
     tracking: watch::Sender<Option<(usize, Arc<Video>)>>,
     motion: RefCell<Motion>,
     held: Cell<State>,
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        if let Some(session) = self.grant()
+            && let Ok(Some(input)) = session.input()
+        {
+            input.finish();
+        }
+    }
 }
 
 impl Native {
@@ -206,6 +216,13 @@ impl Native {
     }
 
     pub(in crate::desktop) async fn prepare(&self, pointer: bool, keyboard: bool) -> Result<bool> {
+        if pointer
+            && let Some(session) = self.grant()
+            && session.needs_mapping(&self.client.borrow())
+        {
+            tokio::task::spawn_blocking(move || session.connect_input()).await??;
+            self.check()?;
+        }
         let added = if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.prepare(&mut self.client.borrow_mut(), pointer, keyboard)?
         } else {
@@ -378,13 +395,21 @@ impl Native {
             let session = self.portal()?;
             let stream = session.stream(&c, index)?;
             self.track(&session, &c, index)?;
-            let size = c.events.outputs[index].logical_size();
-            let coord = |axis: usize| {
-                f64::from(local[axis]) * f64::from(size[axis]) / f64::from(display.size()[axis])
-            };
-            session.notify("NotifyPointerMotionAbsolute", |p, o| {
-                (p, o, stream.node, coord(0), coord(1))
-            })?;
+            if let Some(input) = session.input()? {
+                let id = stream
+                    .mapping
+                    .as_deref()
+                    .context("display has no EIS mapping")?;
+                input.motion(id, local, display.size())?;
+            } else {
+                let size = c.events.outputs[index].logical_size();
+                let coord = |axis: usize| {
+                    f64::from(local[axis]) * f64::from(size[axis]) / f64::from(display.size()[axis])
+                };
+                session.notify("NotifyPointerMotionAbsolute", |p, o| {
+                    (p, o, stream.node, coord(0), coord(1))
+                })?;
+            }
         }
         let output = &c.events.outputs[index];
         let tolerance = (0..2)
@@ -415,9 +440,14 @@ impl Native {
         if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.button(&mut self.client.borrow_mut(), code, down)?;
         } else {
-            self.portal()?.notify("NotifyPointerButton", |p, o| {
-                (p, o, code as i32, u32::from(down))
-            })?;
+            let session = self.portal()?;
+            if let Some(input) = session.input()? {
+                input.button(code, down)?;
+            } else {
+                session.notify("NotifyPointerButton", |p, o| {
+                    (p, o, code as i32, u32::from(down))
+                })?;
+            }
         }
         let mut state = self.held.get();
         if down {
@@ -433,7 +463,11 @@ impl Native {
         if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.wheel(&mut self.client.borrow_mut(), horizontal, delta)
         } else {
-            self.portal()?.notify("NotifyPointerAxisDiscrete", |p, o| {
+            let session = self.portal()?;
+            if let Some(input) = session.input()? {
+                return input.wheel(horizontal, delta);
+            }
+            session.notify("NotifyPointerAxisDiscrete", |p, o| {
                 (p, o, u32::from(horizontal), delta)
             })
         }
@@ -453,9 +487,14 @@ impl Native {
         let result = if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.key(&mut self.client.borrow_mut(), key, down)
         } else {
-            self.portal()?.notify("NotifyKeyboardKeycode", |p, o| {
-                (p, o, i32::from(key), u32::from(down))
-            })
+            let session = self.portal()?;
+            if let Some(input) = session.input()? {
+                input.key(key, down)
+            } else {
+                session.notify("NotifyKeyboardKeycode", |p, o| {
+                    (p, o, i32::from(key), u32::from(down))
+                })
+            }
         };
         result.inspect_err(|e| {
             if !down {
@@ -504,11 +543,23 @@ impl Native {
                     k.type_symbol(&mut self.client.borrow_mut(), index)?;
                 } else {
                     let session = self.portal()?;
-                    let send = |state: u32| {
-                        session.notify("NotifyKeyboardKeysym", |p, o| (p, o, symbol as i32, state))
-                    };
-                    send(1)?;
-                    send(0).inspect_err(|e| ReleaseErrors::note(&self.controls.releases.key, e))?;
+                    if let Some(input) = session.input()? {
+                        let (code, shift) = input.stroke(symbol)?;
+                        let keys = if shift {
+                            vec![virtual_input::code("shift")?, code]
+                        } else {
+                            vec![code]
+                        };
+                        HeldKeys::press(keys, |key, down| self.key(key, down))?.release()?;
+                    } else {
+                        let send = |state: u32| {
+                            session
+                                .notify("NotifyKeyboardKeysym", |p, o| (p, o, symbol as i32, state))
+                        };
+                        send(1)?;
+                        send(0)
+                            .inspect_err(|e| ReleaseErrors::note(&self.controls.releases.key, e))?;
+                    }
                 }
                 tokio::task::yield_now().await;
             }
