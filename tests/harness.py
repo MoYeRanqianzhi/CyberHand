@@ -703,6 +703,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert control("status")["compaction_state"] == "cancelled"
         assert journal.read_bytes() == rows
         wake()
+        # Standalone compaction never puts the editor into the agent's
+        # running state. The slash command must still cancel its worker.
+        enter("/compact cancel-from-editor")
+        manual = next_request()
+        assert "cancel-from-editor" in manual.text and control("status")["task"] == "idle"
+        enter("/stop")
+        until(lambda: control("status")["compaction_state"] == "cancelled",
+              "editor did not stop standalone compaction")
+        manual.cancel()
+        assert journal.read_bytes() == rows and focused()
         enter("/compact preserve-ids")
         manual = next_request()
         assert "preserve-ids" in manual.text

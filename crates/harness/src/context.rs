@@ -150,7 +150,7 @@ impl State {
         self.job.is_some()
     }
 
-    pub fn cancel(&mut self) {
+    fn cancel(&self) {
         if let Some(job) = &self.job {
             job.cancel.send_replace(true);
         }
@@ -188,6 +188,28 @@ impl State {
 }
 
 impl App {
+    // An open slash menu and a native tray can outlive a worker. Refresh
+    // their commands without taking focus or rebuilding a file picker.
+    fn summary_actions(&mut self) {
+        self.controls.summary_job = self.context.job.as_ref().map(|job| job.id);
+        if let Some(view) = &mut self.preview
+            && view.panel.source.is_some()
+        {
+            view.panel.source = None;
+            view.refresh_picker(&self.controls);
+            view.window.request_redraw();
+        }
+        self.sync_tray();
+    }
+
+    // A delayed click on an old menu must not stop a different summary,
+    // an admitted task or the user's live microphone.
+    pub(super) fn cancel_compaction(&self, id: u64) {
+        if self.context.job.as_ref().is_some_and(|job| job.id == id) {
+            self.context.cancel();
+        }
+    }
+
     // The interactive host owns an in-turn summary. Once its journal is
     // released, a separate worker can complete any request still queued.
     pub(super) fn compaction_state(&self) -> Option<CompactionState> {
@@ -493,6 +515,7 @@ impl App {
             cancel,
             pending: None,
         });
+        self.summary_actions();
         Ok(())
     }
 
@@ -506,6 +529,7 @@ impl App {
             return Ok(());
         }
         let job = self.context.job.take().unwrap();
+        self.summary_actions();
         let cancelled = *job.cancel.borrow();
         // A committed append wins even if a cancellation raced the reply.
         // A later unchanged or cancelled request must not look successful
@@ -523,7 +547,12 @@ impl App {
             self.engine.preparing = false;
             return self.execute(events, command);
         }
-        if !cancelled && job.notify && self.preview.is_some() {
+        if !cancelled
+            && job.notify
+            && self.preview.as_ref().is_some_and(|v| {
+                v.showcase.is_none() && (!v.panel.active() || v.panel.expires.is_some())
+            })
+        {
             let c = &self.controls;
             let label = match result {
                 Ok(true) => c.tr(
@@ -545,6 +574,41 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_targets_only_the_summary_that_created_the_menu() {
+        let mut app = App::default();
+        let (cancel, rx) = watch::channel(false);
+        app.context.job = Some(Job {
+            id: 42,
+            notify: true,
+            cancel,
+            pending: None,
+        });
+        app.summary_actions();
+        for task in [crate::Task::Idle, crate::Task::Stopped] {
+            let query = |line| Panel::query(&app.controls, task, line).accept();
+            assert_eq!(query("stop"), Some(Command::CancelCompaction(42)));
+            assert_eq!(query("stop typo"), None);
+            assert!(
+                app.controls
+                    .menu(task, true)
+                    .items
+                    .iter()
+                    .any(|item| { item.command == Some(Command::CancelCompaction(42)) })
+            );
+        }
+        app.cancel_compaction(41);
+        assert!(!*rx.borrow());
+        app.cancel_compaction(42);
+        assert!(*rx.borrow());
+        app.context.job = None;
+        app.summary_actions();
+        assert_eq!(
+            Panel::query(&app.controls, crate::Task::Idle, "stop").accept(),
+            None
+        );
+    }
 
     #[test]
     fn the_first_submission_preempts_a_summary_and_stop_revokes_it() {

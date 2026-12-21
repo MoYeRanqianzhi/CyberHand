@@ -1453,6 +1453,7 @@ impl App {
         match cmd {
             Submit(action) => self.submit(events, Some(action))?,
             Compact(focus) => self.compact(events, focus)?,
+            CancelCompaction(id) => self.cancel_compaction(id),
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
@@ -2132,7 +2133,9 @@ impl ApplicationHandler<Event> for App {
             Event::Shortcut(key, time) => {
                 let scope = self.shortcut_scope();
                 let matched = self.shortcuts.press(&self.controls.app, scope, key, time);
-                if matched == Some(Shortcut::ForceStop) && self.engine.run.is_some() {
+                if matched == Some(Shortcut::ForceStop)
+                    && (self.engine.run.is_some() || self.context.busy())
+                {
                     Some(Command::Key(Shortcut::ForceStop))
                 } else if let Some(kind) = self
                     .preview

@@ -173,6 +173,7 @@ pub enum Command {
     Context,
     Usage,
     Compact(Option<String>),
+    CancelCompaction(u64),
     Models,
     Efforts,
     Reload,
@@ -241,6 +242,9 @@ pub struct Controls {
     pub level: Option<String>,
     pub stop: cyberhand_config::Stop,
     pub app: AppSettings,
+    // A summary between turns leaves both the draft and the agent's
+    // continue button usable. Its menu action targets that worker alone.
+    pub summary_job: Option<u64>,
     pub wake_failed: bool,
     pub chinese: bool,
     pub available: bool,
@@ -664,6 +668,15 @@ impl Controls {
             ]),
             Task::Idle | Task::Stopping => {}
         }
+        if !task.active()
+            && let Some(id) = self.summary_job
+        {
+            items.push((
+                "stop",
+                self.tr("停止会话压缩", "Cancel compaction"),
+                CancelCompaction(id),
+            ));
+        }
         if !task.active() {
             items.extend([
                 ("new", self.tr("新建并固定会话", "New conversation"), New),
@@ -734,8 +747,8 @@ impl Controls {
                 continue;
             }
             if let Some(
-                command
-                @ (Status | Settings | Microphones | Reload | Help | Stop | Continue | Quit),
+                command @ (Status | Settings | Microphones | Reload | Help | Stop
+                | CancelCompaction(_) | Continue | Quit),
             ) = item.command
             {
                 if command == Status && !task.active() {

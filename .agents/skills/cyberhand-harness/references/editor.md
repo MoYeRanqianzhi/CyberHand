@@ -32,7 +32,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
-| `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction |
+| `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
 | `/hide`, `/quit` | Hide with the draft intact or exit and discard it |
