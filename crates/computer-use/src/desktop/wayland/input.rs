@@ -498,7 +498,7 @@ impl Native {
 
     pub(in crate::desktop) async fn monitor(&self, stop: &Stop) -> Result<()> {
         let token = self.controls.interrupt.token();
-        stop.validate()?;
+        validate_stop(stop)?;
         let wayland = readable(
             self.client
                 .borrow()
@@ -616,8 +616,19 @@ fn readable(fd: OwnedFd) -> std::io::Result<AsyncFd<OwnedFd>> {
     unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }.map_err(std::io::Error::from)
 }
 
-pub(crate) async fn listen(stop: &Stop, token: StopToken) -> Result<()> {
+// Key names must be valid before accepting a task or consuming an
+// editor draft, even on a seat that exposes no global key events.
+// A sequence may repeat the same key, unlike a simultaneous chord.
+fn validate_stop(stop: &Stop) -> Result<()> {
     stop.validate()?;
+    for name in &stop.keys {
+        virtual_input::code(&name.trim().to_ascii_lowercase()).context("invalid stop key")?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn listen(stop: &Stop, token: StopToken) -> Result<()> {
+    validate_stop(stop)?;
     token.check()?;
     let mut c = Client::open()?;
     let fd = readable(c.connection.as_fd().try_clone_to_owned()?)?;
@@ -631,6 +642,16 @@ pub(crate) async fn listen(stop: &Stop, token: StopToken) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_stop_names_before_opening_the_session() {
+        let mut stop = Stop::default();
+        assert!(validate_stop(&stop).is_ok());
+        stop.keys = vec!["F5".into(), "f5".into()];
+        assert!(validate_stop(&stop).is_ok());
+        stop.keys.push("unknown-key".into());
+        assert!(validate_stop(&stop).is_err());
+    }
 
     #[test]
     fn coalesced_motion_cannot_mask_a_later_takeover() -> Result<()> {
