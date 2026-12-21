@@ -2,6 +2,7 @@
 - [Windows pointer coordinates](memory/windows-pointer-dpi.md) -- At 150% scaling, an unaware thread could read back the requested point while missing the physical target.
 - [Windows drawing input](memory/windows-drawing-input.md) -- A Tk canvas can receive every corner while a pointer-aware drawing app receives only the endpoints.
 - [Windows capture checks](memory/windows-capture.md) -- A queued presentation can predate a screenshot request. Account for the capture process and shared GDI mappings.
+- [Windows glass sampling](memory/windows-glass-sampling.md) -- Immediate hide can skip the live sample and conceal memory growth across repeated wakes.
 - [JPEG compiler selection](memory/jpeg-compiler.md) -- Clang had the lowest mixed-frame median on both tested targets. Check CMake's actual compiler before comparing builds.
 - [Cargo in nested worktrees](memory/cargo-worktrees.md) -- Compare the resolved release flags before attributing a rebuild or link difference to a code change.
 - [Pre-release formats](memory/pre-release-formats.md) -- Earlier development builds do not require compatibility readers before the first release.
