@@ -2429,6 +2429,21 @@ async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn(
     let last_event = tail["id"].as_u64().unwrap();
     assert_eq!(tail["details"]["run"]["usage"]["cached_input_tokens"], 4000);
     assert_eq!(tail["details"]["run"]["model"], "local/main");
+    assert_eq!(tail["details"]["run"]["effort"], "low");
+    // The idle timer was set while the catalog still defaulted to low.
+    // A reread must not start a different inference at the higher level.
+    let mut changed = Config::read(home)?;
+    changed.models.get_mut("local/main").unwrap().default_effort = Some("high".into());
+    let stale = run(
+        home,
+        &changed,
+        id,
+        Mode::Idle { last_event },
+        &conversation,
+        || Ok(()),
+    );
+    assert!(!timeout(Duration::from_secs(2), stale).await??);
+    assert_eq!(peer.history(&report)?, before);
     let idle = |last_event| {
         run(
             home,

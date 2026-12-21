@@ -467,36 +467,64 @@ impl App {
         let effort = self.controls.level.clone();
         let ttl = self.controls.cache_ttl_minutes();
         let policy = self.controls.app.idle_compact;
+        // Compare saved choices with the saved snapshot, never with a
+        // temporary model or effort chosen for just this desktop session.
+        let saved_model = self.controls.app.model.clone();
+        let saved_effort = self.controls.app.efforts.get(&model).cloned();
         let conversation = self.engine.conversation.clone();
         let (cancel, mut rx) = watch::channel(false);
         let consent = rx.clone();
         self.engine.sequence += 1;
         let id = self.engine.sequence;
-        std::thread::Builder::new().name("session-compaction".into()).stack_size(8 << 20).spawn(move || {
+        let worker = std::thread::Builder::new()
+            .name("session-compaction".into())
+            .stack_size(8 << 20);
+        worker.spawn(move || {
             let execute = || -> Result<bool> {
                 let home = cyberhand_config::home()?;
                 let mut config = Config::read(&home)?;
                 config.agent.model.clone_from(&model);
                 config.agent.effort = effort;
                 if expires.is_some() {
-                    ensure!(config.models.get(&model).and_then(|m| m.cache_ttl_minutes) == ttl, "cache settings changed");
+                    ensure!(
+                        config.models.get(&model).and_then(|m| m.cache_ttl_minutes) == ttl,
+                        "cache settings changed"
+                    );
                 }
                 let guard = || {
-                    ensure!(!*consent.borrow() && consent.has_changed().is_ok(), "compaction cancelled");
-                    ensure!(expires.is_none_or(|deadline| wall_ms() < deadline), "cache window ended");
+                    ensure!(
+                        !*consent.borrow() && consent.has_changed().is_ok(),
+                        "compaction cancelled"
+                    );
+                    ensure!(
+                        expires.is_none_or(|deadline| wall_ms() < deadline),
+                        "cache window ended"
+                    );
                     let app: AppSettings = cyberhand_config::read_jsonc(&home, "app")?;
-                    ensure!(app.pinned_session.as_ref() == Some(&pin), "pinned session changed");
-                    ensure!(expires.is_none() || app.idle_compact == policy, "idle policy changed");
+                    ensure!(
+                        app.pinned_session.as_ref() == Some(&pin),
+                        "pinned session changed"
+                    );
+                    if expires.is_some() {
+                        ensure!(
+                            app.idle_compact == policy
+                                && app.model == saved_model
+                                && app.efforts.get(&model) == saved_effort.as_ref(),
+                            "idle compaction settings changed"
+                        );
+                    }
                     Ok(())
                 };
                 runtime::runtime()?.block_on(async {
-                    let summary = compaction::run(&home, &config, &pin, request, &conversation, guard);
+                    let summary =
+                        compaction::run(&home, &config, &pin, request, &conversation, guard);
                     tokio::select! {
                         biased;
                         _ = rx.changed() => Ok(false),
                         _ = async {
                             if let Some(end) = expires {
-                                tokio::time::sleep(Duration::from_millis(end.saturating_sub(wall_ms()))).await;
+                                let remaining = end.saturating_sub(wall_ms());
+                                tokio::time::sleep(Duration::from_millis(remaining)).await;
                             } else {
                                 std::future::pending::<()>().await;
                             }

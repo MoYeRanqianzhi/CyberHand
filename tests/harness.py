@@ -682,6 +682,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert server.pending.empty() and journal.read_bytes() == aged
         policy.update(min_tokens=18050)
         settings.write_text(json.dumps(saved))
+        # Even if an edit has not been reloaded, a changed destination
+        # invalidates the result of an unattended, paid summary request.
+        control("reload")
+        stale = next_request()
+        settings.write_text(json.dumps(dict(saved, model="local/other")))
+        stale.summarize("stale-checkpoint")
+        until(lambda: not control("status")["compacting"], "stale summary stalled")
+        assert control("status")["compaction_state"] == "failed"
+        assert journal.read_bytes() == aged and restored()
+        settings.write_text(json.dumps(saved))
         control("reload")
         checkpoint = next_request()
         assert "hold-open" in checkpoint.text and control("status")["compacting"]

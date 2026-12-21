@@ -186,6 +186,11 @@ pub async fn run(
     guard()?;
     let profile = &config.agent.model;
     let model = config.models.get(profile).context("unknown agent model")?;
+    let effort = config
+        .agent
+        .effort
+        .as_deref()
+        .or(model.default_effort.as_deref());
     ensure!(
         model.input.contains(&Modality::Text)
             && model.output.contains(&Modality::Text)
@@ -212,9 +217,13 @@ pub async fn run(
     let mode = match request {
         Request::Manual(focus) => compact::Request::Manual(focus),
         Request::Idle { last_event } => {
+            // The catalog is read again by the worker. A change to the
+            // default effort can invalidate the timer even when the model
+            // ID and the editor's explicit override have not changed.
             if last.id != last_event
                 || !matches!(last.role.as_str(), "done" | "handoff")
                 || last.details["run"]["model"].as_str() != Some(profile.as_str())
+                || last.details["run"]["effort"].as_str() != effort
                 || log.compaction.as_ref().is_some_and(|cp| cp.id > last.id)
             {
                 return Ok(false);
@@ -226,15 +235,7 @@ pub async fn run(
     if history.records.is_empty() {
         return Ok(false);
     }
-    let client = Client::new(
-        model,
-        config
-            .agent
-            .effort
-            .as_deref()
-            .or(model.default_effort.as_deref()),
-        model.key(home)?.as_deref(),
-    )?;
+    let client = Client::new(model, effort, model.key(home)?.as_deref())?;
     let mut writer = Writer {
         log: &mut log,
         conversation,
