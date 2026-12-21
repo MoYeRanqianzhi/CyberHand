@@ -49,9 +49,9 @@ pub(crate) struct Presentation {
 }
 
 impl Presentation {
-    // Only an idle owner watches this slot. A task takes its grant out of
-    // the slot before operating and monitors the session itself. Releasing
-    // the pointer must also wake this observer and drop its reference.
+    // A task borrows an on-demand grant from this slot while operating.
+    // A host grant stays here from first use until the run releases its
+    // pointer. Releasing it must wake this observer and drop its reference.
     #[cfg(target_os = "linux")]
     pub(crate) async fn revoked(&self) -> Result<()> {
         let mut changes = self.grant.subscribe();

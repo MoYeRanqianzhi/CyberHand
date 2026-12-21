@@ -6,7 +6,6 @@ use super::{
 };
 use crate::config::Stop;
 use anyhow::Result;
-use std::sync::Arc;
 
 pub(super) use x11::KeyboardTarget;
 
@@ -72,7 +71,7 @@ impl ScreenCapture {
     pub(super) fn bound(
         display: &Display,
         region: Region,
-        grant: Option<Arc<wayland::Session>>,
+        grant: Option<wayland::Grant>,
     ) -> Result<Self> {
         if wayland::active() {
             Ok(Self(Reader::Wayland(Box::new(wayland::Capture::open(

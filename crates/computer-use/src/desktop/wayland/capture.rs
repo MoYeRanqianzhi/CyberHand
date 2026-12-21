@@ -2,7 +2,8 @@
 //! ext session guarantees a frame even on a completely static desktop.
 //! Reuse the allocation and never attach a buffer still being written.
 use super::{
-    Client, CopyManager, Display, Events, Point, Region, Sources, pipewire::Video, portal::Session,
+    Client, CopyManager, Display, Events, Grant, Point, Region, Sources, pipewire::Video,
+    portal::Session,
 };
 use anyhow::{Context, Result, ensure};
 use memmap2::Mmap;
@@ -155,7 +156,7 @@ pub(in crate::desktop) struct Capture {
 impl Capture {
     pub(in crate::desktop) fn open(
         selected: Option<(&Display, Region)>,
-        grant: Option<Arc<Session>>,
+        grant: Option<Grant>,
     ) -> Result<Self> {
         let client = Client::open()?;
         let (display, region) = selected.unwrap_or_else(|| {
@@ -164,11 +165,12 @@ impl Capture {
         });
         display.check_region(region)?;
         let index = client.index(display)?;
-        let method = if grant.is_some() || !direct(&client) {
-            let session = match grant {
-                Some(session) => session,
-                None => Session::open(false, || false)?,
-            };
+        let granted = match grant {
+            Some(Grant::Shared(session)) => Some(session),
+            None if !direct(&client) => Some(Session::open(false, || false)?),
+            _ => None,
+        };
+        let method = if let Some(session) = granted {
             let video = session.video(&client, index, false)?;
             Method::Portal {
                 session,
@@ -181,7 +183,7 @@ impl Capture {
                 _ => Method::Wlr(
                     client
                         .bind::<Screencopy>(3)
-                        .context("Wayland compositor requires a screen cast portal")?,
+                        .context("Wayland capture protocol no longer available")?,
                 ),
             }
         };

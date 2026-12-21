@@ -215,6 +215,7 @@ pub(crate) struct Session {
     bus: Bus,
     path: Path<'static>,
     revoked: AtomicBool,
+    pub(super) revocation: tokio::sync::Notify,
     streams: Vec<Stream>,
     pub control: bool,
     pub metadata: bool,
@@ -245,6 +246,7 @@ impl Session {
             metadata: false,
             videos: Mutex::default(),
             revoked: AtomicBool::new(false),
+            revocation: Default::default(),
         };
         let bus = &session.bus;
         let path = &session.path;
@@ -343,20 +345,31 @@ impl Session {
         &self.bus.socket
     }
 
+    // A status query, a capture thread and an input monitor can read
+    // the same private bus. Exactly one of them consumes the signal, so
+    // also wake observers whose socket may no longer look readable.
+    fn revoke(&self) -> anyhow::Error {
+        if !self.revoked.swap(true, Ordering::AcqRel) {
+            self.revocation.notify_waiters();
+        }
+        Takeover.into()
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.revoked.load(Ordering::Acquire) {
             return Err(Takeover.into());
         }
         let channel = self.bus.connection.channel();
-        if !channel.is_connected() {
-            self.revoked.store(true, Ordering::Release);
-            return Err(Takeover.into());
-        }
-        while let Some(m) = channel.blocking_pop_message(Duration::ZERO)? {
+        while let Some(m) = channel
+            .blocking_pop_message(Duration::ZERO)
+            .map_err(|_| self.revoke())?
+        {
             if self.bus.signal(&m, &self.path, SESSION, "Closed") || self.bus.lost(&m) {
-                self.revoked.store(true, Ordering::Release);
-                return Err(Takeover.into());
+                return Err(self.revoke());
             }
+        }
+        if !channel.is_connected() || self.revoked.load(Ordering::Acquire) {
+            return Err(self.revoke());
         }
         Ok(())
     }

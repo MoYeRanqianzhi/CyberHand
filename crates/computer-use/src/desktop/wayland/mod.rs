@@ -1,14 +1,17 @@
 //! Native Wayland clients. Bind by advertised protocol, never by the
 //! desktop's branding or the presence of an unrelated Xwayland server.
-use super::{Display, Point, Region};
+use super::{Display, Point, Region, StopToken, Takeover};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
     env,
     os::unix::net::UnixStream,
     path::PathBuf,
+    sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_callback, wl_output, wl_pointer, wl_registry, wl_seat},
@@ -47,6 +50,129 @@ pub fn active() -> bool {
         Ok("wayland") => true,
         Ok("x11") => false,
         _ => env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+    }
+}
+
+/// The state of a host's single Wayland authorization request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaylandStatus {
+    /// The compositor or the user has yet to respond.
+    Pending,
+    /// The compositor exposes native capture and input without a portal.
+    Direct,
+    /// A portal grant is live. This does not mean a video reader is active.
+    Shared,
+    /// Permission was denied, revoked or could not be established.
+    Unavailable,
+}
+
+// An explicit native binding differs from an unbound reader. Losing a
+// protocol between a task and its worker must not open another dialog.
+#[derive(Clone)]
+pub(crate) enum Grant {
+    Direct,
+    Shared(Arc<Session>),
+}
+
+// A completed request owns only the portal session. Device objects,
+// pointer history, video readers and input locks belong to each operation.
+enum Decision {
+    Pending,
+    Ready(Grant),
+    Denied,
+    Failed(String),
+}
+
+struct Request {
+    decision: watch::Receiver<Decision>,
+    stop: StopToken,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        // Closing the host in the middle of Start must also dismiss its
+        // dialog. Let the private bus finish Request.Close before exit.
+        self.stop.trigger();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// One in-memory screen and input grant for a trusted application instance.
+/// Give clones to [crate::Computer::with_wayland_access] for successive
+/// requests in this host. Never pass it to an unrelated IPC client.
+#[derive(Clone)]
+pub struct WaylandAccess(Arc<Request>);
+
+impl WaylandAccess {
+    /// Start authorization without blocking the GUI or acquiring the input
+    /// lock. Every consumer waits for the same decision. Cancellation,
+    /// denial and revocation are final for this handle. Dropping the last
+    /// owner and any outstanding readers releases the portal session.
+    pub fn request() -> Result<Self> {
+        ensure!(active(), "expected a Wayland desktop");
+        let (send, decision) = watch::channel(Decision::Pending);
+        let stop = StopToken::default();
+        let cancelled = stop.clone();
+        let worker = thread::Builder::new()
+            .name("wayland-consent".into())
+            .spawn(move || {
+                let result = Self::open(&cancelled);
+                send.send_replace(match result {
+                    Ok(grant) => Decision::Ready(grant),
+                    Err(e) if e.is::<Takeover>() => Decision::Denied,
+                    Err(e) => Decision::Failed(format!("{e:#}")),
+                });
+            })?;
+        Ok(Self(Arc::new(Request {
+            decision,
+            stop,
+            worker: Some(worker),
+        })))
+    }
+
+    fn open(stop: &StopToken) -> Result<Grant> {
+        let client = Client::open()?;
+        let control = !virtual_input::supported(&client);
+        if !control && capture::direct(&client) {
+            return Ok(Grant::Direct);
+        }
+        // A compositor with native virtual input only needs ScreenCast.
+        // RemoteDesktop otherwise requests input and the monitor together.
+        drop(client);
+        stop.check()?;
+        Session::open(control, || stop.check().is_err()).map(Grant::Shared)
+    }
+
+    /// Inspect the current decision without starting a request or a reader.
+    pub fn status(&self) -> WaylandStatus {
+        match &*self.0.decision.borrow() {
+            Decision::Pending => WaylandStatus::Pending,
+            Decision::Ready(Grant::Direct) => WaylandStatus::Direct,
+            Decision::Ready(Grant::Shared(s)) if s.check().is_ok() => WaylandStatus::Shared,
+            _ => WaylandStatus::Unavailable,
+        }
+    }
+
+    pub(crate) async fn grant(&self) -> Result<Grant> {
+        let mut decision = self.0.decision.clone();
+        let result = decision
+            .wait_for(|d| !matches!(d, Decision::Pending))
+            .await
+            .context("Wayland permission worker stopped")?;
+        match &*result {
+            Decision::Pending => unreachable!(),
+            Decision::Ready(grant) => {
+                if let Grant::Shared(session) = grant {
+                    session.check()?;
+                }
+                Ok(grant.clone())
+            }
+            Decision::Denied => Err(Takeover.into()),
+            Decision::Failed(error) => bail!("Wayland permission unavailable: {error}"),
+        }
     }
 }
 
@@ -474,16 +600,19 @@ pub(super) fn pointer() -> Result<(Point, Option<Display>)> {
 // screenshot. This reader consumes only cursor metadata and exposes no
 // keyboard or pointer control. A connected caller can reuse its own grant.
 fn read_pointer(
-    grant: Option<std::sync::Arc<Session>>,
+    grant: Option<Grant>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(Point, Option<Display>)> {
     let mut client = Client::open()?;
-    if client.global::<Sources>().is_some() && client.global::<CopyManager>().is_some() {
-        client.watch_pointer()?;
-        return client.pointer();
-    }
     let session = match grant {
-        Some(session) => session,
+        Some(Grant::Shared(session)) => session,
+        _ if client.global::<Sources>().is_some() && client.global::<CopyManager>().is_some() => {
+            client.watch_pointer()?;
+            return client.pointer();
+        }
+        // Legacy screencopy can capture a monitor but cannot report the
+        // hotspot. An explicit host decision rules out a fallback dialog.
+        Some(Grant::Direct) => bail!("Wayland compositor does not expose the pointer position"),
         None => Session::open(false, &cancelled)?,
     };
     ensure!(
@@ -508,13 +637,85 @@ fn read_pointer(
     bail!("no visible pointer on the shared Wayland monitors")
 }
 
-pub(crate) async fn query_pointer(
-    grant: Option<std::sync::Arc<Session>>,
-) -> Result<(Point, Option<Display>)> {
+pub(crate) async fn query_pointer(grant: Option<Grant>) -> Result<(Point, Option<Display>)> {
     let (send, receive) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
         let result = read_pointer(grant, || send.is_closed());
         let _ = send.send(result);
     });
     receive.await.context("Wayland pointer reader stopped")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Computer, Options, operator::Backend};
+
+    #[tokio::test]
+    async fn cancelling_one_waiter_does_not_restart_or_cancel_consent() {
+        let (send, decision) = watch::channel(Decision::Pending);
+        let access = WaylandAccess(Arc::new(Request {
+            decision,
+            stop: StopToken::default(),
+            worker: None,
+        }));
+        assert_eq!(access.status(), WaylandStatus::Pending);
+        let first = access.clone();
+        tokio::select! {
+            biased;
+            _ = first.grant() => panic!("operation ran before consent"),
+            _ = tokio::task::yield_now() => (),
+        }
+        drop(first);
+        assert!(access.0.stop.check().is_ok());
+        let (decision, ()) = tokio::join!(access.grant(), async move {
+            send.send_replace(Decision::Denied);
+        });
+        assert!(matches!(decision, Err(e) if e.is::<Takeover>()));
+        assert_eq!(access.status(), WaylandStatus::Unavailable);
+        // A new conversation observes the same refusal after the
+        // permission worker and every previous waiter have gone away.
+        assert!(matches!(access.clone().grant().await, Err(e) if e.is::<Takeover>()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated Wayland desktop with screen and input access"]
+    async fn startup_grant_survives_new_controllers() -> Result<()> {
+        ensure!(env::var("CYBERHAND_TEST_WAYLAND").as_deref() == Ok("1"));
+        let home = tempfile::tempdir()?;
+        let access = WaylandAccess::request()?;
+        let initial = access.grant().await?;
+        for _ in 0..2 {
+            let computer = Computer::new(home.path().into())?
+                .with_continuous_pointer()
+                .with_wayland_access(access.clone());
+            let mut options = Options::default();
+            let origin = options.resolve()?;
+            let mut info = serde_json::json!({});
+            let task = computer
+                .begin(&options, origin, Default::default(), None, &mut info)
+                .await?;
+            let Backend::Coordinate(device) = &task.operator.backend else {
+                unreachable!()
+            };
+            // Switching from observation to control and opening a new
+            // reader must preserve the exact grant, even across runs.
+            let source = device.capture_source().await?;
+            device.authorize_input().await?;
+            match (&initial, &source.grant, device.wayland().unwrap().grant()) {
+                (Grant::Direct, Some(Grant::Direct), None) => {
+                    assert_eq!(access.status(), WaylandStatus::Direct);
+                }
+                (Grant::Shared(a), Some(Grant::Shared(b)), Some(c)) => {
+                    assert!(Arc::ptr_eq(a, b) && Arc::ptr_eq(a, &c));
+                    assert_eq!(access.status(), WaylandStatus::Shared);
+                }
+                _ => panic!("desktop authorization changed"),
+            }
+            assert!(!source.open()?.frame()?.is_empty());
+            task.finish(Ok(()), &mut info).await?;
+            computer.release_pointer()?;
+        }
+        Ok(())
+    }
 }

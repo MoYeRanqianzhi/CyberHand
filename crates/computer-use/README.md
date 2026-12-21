@@ -100,6 +100,8 @@ Wayland 没有全局停止快捷键，也无法检查所有物理按键。请提
 
 需要在多次 `begin` 之间持续显示坐标光标时，用 `Computer::new(home)?.with_continuous_pointer()` 创建本次运行专用的控制器。Windows 和 X11 的可见坐标光标会保留物理输入锁，下一批操作沿用原窗口。Wayland 下同一次运行的任务可以复用门户授权，等待期间释放输入锁。各批次仍独立选择会话、屏幕和目标。宿主应在等待期间持续监听停止信号。任务结束或交还控制时，先取消未完成的操作，再调用 `computer.release_pointer()?` 或释放控制器。单次 `Computer::execute` 不会延长光标的生命周期。
 
+需要在同一应用的多次运行之间复用授权时，在 Wayland 启动时调用一次 `let access = desktop::WaylandAccess::request()?`，保留它并为各次运行创建 `Computer::new(home)?.with_wayland_access(access.clone())`。此接口同时申请屏幕和输入权限，原生协议足够时跳过门户。调用立即返回，桌面操作在申请完成后才获取输入锁。用 `access.status()` 读取 `desktop::WaylandStatus`。取消、失败或撤销后，同一份授权不会重试。所有持有者和读取器释放后共享结束。授权仅保存在内存里，请勿把它交给其他 IPC 客户端。独立调用 `desktop::pointer()` 或 `ScreenCapture::open()` 不使用控制器的授权。
+
 一个宿主需要跨任务或在两次桌面调用之间监听时，可以将 `computer.listen(&stop, token.clone())` 和宿主工作一起轮询。它也能观察连续操作之间的 Wayland 授权撤销。每个监听器使用独立的 `desktop::StopToken::default()`。它无需占用桌面或维持光标。收到停止信号时令牌失效并返回 `desktop::Takeover`，宿主应取消相关任务。释放监听器后再检查一次 `token.check()`，以免漏掉与工作同时结束的停止事件。
 
 若 `work` 的输出是 `anyhow::Result<()>`，调用 `task.finish(result, &mut info).await?`。若输出带有返回值，先保存需要的值，再传入 `result.map(|_| ())`。`finish` 将用户停止写入 `info` 并返回 `Ok(())`，因此还要检查 `info["reason"]`。若停止后需要保留会话写收尾说明，可在识别出 `desktop::Takeover` 后改用 `let session = task.interrupt(&mut info);` 释放桌面并保留会话。

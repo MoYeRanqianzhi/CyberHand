@@ -1,4 +1,4 @@
-//! Model-free desktop operations on Windows and Linux X11.
+//! Model-free desktop operations on Windows, Linux X11 and Wayland.
 //!
 //! Keep a [Computer] in the current task to reuse native resources. No model,
 //! background process or network endpoint is required for local use.
@@ -81,6 +81,8 @@ pub struct Computer {
     idle: RefCell<Option<Box<Desktop>>>,
     #[cfg(target_os = "linux")]
     observer: RefCell<desktop::linux::Observer>,
+    #[cfg(target_os = "linux")]
+    wayland_access: Option<desktop::WaylandAccess>,
     cursor: cursor::Cache,
     continuous: Option<Arc<connected::Presentation>>,
     painter: Option<cursor::PointerPainter>,
@@ -103,6 +105,8 @@ impl Computer {
             idle: RefCell::new(None),
             #[cfg(target_os = "linux")]
             observer: RefCell::default(),
+            #[cfg(target_os = "linux")]
+            wayland_access: None,
             cursor: cursor::Cache::default(),
             continuous: None,
             painter: None,
@@ -134,6 +138,39 @@ impl Computer {
     pub fn with_continuous_pointer(mut self) -> Self {
         self.continuous = Some(Arc::default());
         self
+    }
+
+    /// Use a Wayland authorization owned by this application instead of
+    /// showing dialogs in individual desktop operations. Releasing the
+    /// pointer still ends all input leases and readers for this run.
+    #[cfg(target_os = "linux")]
+    pub fn with_wayland_access(mut self, access: desktop::WaylandAccess) -> Self {
+        self.wayland_access = Some(access);
+        self
+    }
+
+    // Start watching only once this run uses the shared desktop. Text-only
+    // conversations can continue when sharing is denied or later stopped.
+    // A pointer query can be the first (or only) desktop operation.
+    #[cfg(target_os = "linux")]
+    async fn host_grant(&self) -> Result<Option<desktop::wayland::Grant>> {
+        let Some(access) = &self.wayland_access else {
+            return Ok(None);
+        };
+        ensure!(desktop::is_wayland(), "Wayland desktop changed");
+        let grant = access.grant().await?;
+        if let desktop::wayland::Grant::Shared(session) = &grant
+            && let Some(pointer) = &self.continuous
+        {
+            pointer.grant.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(session.clone());
+                true
+            });
+        }
+        Ok(Some(grant))
     }
 
     /// Listen across tasks, including revocation of an idle Wayland grant.
@@ -242,11 +279,14 @@ impl Computer {
                 options.validate()?;
                 #[cfg(target_os = "linux")]
                 let (mut at, output) = if desktop::wayland::active() {
-                    let grant = connection
-                        .as_ref()
-                        .map(|link| &link.cursor)
-                        .or(self.continuous.as_deref())
-                        .and_then(|p| p.grant.borrow().clone());
+                    let grant = self.host_grant().await?.or_else(|| {
+                        connection
+                            .as_ref()
+                            .map(|link| &link.cursor)
+                            .or(self.continuous.as_deref())
+                            .and_then(|p| p.grant.borrow().clone())
+                            .map(desktop::wayland::Grant::Shared)
+                    });
                     desktop::wayland::query_pointer(grant).await?
                 } else {
                     self.observer.borrow_mut().pointer()?
@@ -389,6 +429,14 @@ impl Computer {
             .as_deref()
             .map(cursor::parse_color)
             .transpose()?;
+        // A still-open startup dialog must not reserve the physical
+        // pointer or a session writer while waiting for the user.
+        #[cfg(target_os = "linux")]
+        let authorized = if physical {
+            self.host_grant().await?
+        } else {
+            None
+        };
         // Avoid an unlock/relock gap even on the final hidden action.
         let mut lease = if physical && !previous.as_ref().is_some_and(|link| link.owns_pointer()) {
             Some(session::coordinate_lock()?)
@@ -428,10 +476,12 @@ impl Computer {
                 device.select_primary();
             }
             #[cfg(target_os = "linux")]
-            if let Some(native) = device.wayland()
-                && let Some(previous) = previous
-            {
-                native.resume(previous.grant.send_replace(None))?;
+            if let Some(native) = device.wayland() {
+                if let Some(grant) = authorized {
+                    native.bind(grant)?;
+                } else if let Some(previous) = previous {
+                    native.resume(previous.grant.send_replace(None))?;
+                }
             }
             let display = device.capture_display();
             describe_region(info, &display.id, display.bounds());
@@ -642,11 +692,11 @@ impl Task<'_> {
         {
             return pointer.present(self, result);
         }
-        // Only a controller explicitly scoped to one run can retain its
-        // grant. Never keep video frames, physical devices or a lease in
-        // this slot, and never carry permission across a failed task.
+        // Keep an on-demand grant only across successful tasks in this
+        // run. Host grants already have their own independent lifetime.
         #[cfg(target_os = "linux")]
         if result.is_ok()
+            && self.owner.wayland_access.is_none()
             && let Some(pointer) = self.continuation
             && let Backend::Coordinate(device) = &self.operator.backend
             && let Some(native) = device.wayland()

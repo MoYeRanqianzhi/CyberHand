@@ -1,7 +1,7 @@
-//! Keep permissions, observed cursor state and held input local to a
-//! desktop operation. Never use Xwayland state to confirm a native action.
+//! Keep observed cursor state and held input local to a desktop operation,
+//! even with a shared grant. Never use Xwayland to confirm a native action.
 use super::{
-    Client, Display, Events, Point, Session, capture,
+    Client, Display, Events, Grant, Point, Session, capture,
     pipewire::Video,
     virtual_input::{self, Devices},
 };
@@ -76,7 +76,7 @@ pub(crate) struct Native {
     client: RefCell<Client>,
     displays: Vec<Display>,
     direct: RefCell<Option<Devices>>,
-    session: watch::Sender<Option<Arc<Session>>>,
+    session: watch::Sender<Option<Grant>>,
     tracking: watch::Sender<Option<(usize, Arc<Video>)>>,
     motion: RefCell<Motion>,
     held: Cell<State>,
@@ -109,24 +109,46 @@ impl Native {
     }
 
     pub fn grant(&self) -> Option<Arc<Session>> {
-        self.session.borrow().clone()
+        match &*self.session.borrow() {
+            Some(Grant::Shared(session)) => Some(session.clone()),
+            _ => None,
+        }
     }
     pub fn resume(&self, session: Option<Arc<Session>>) -> Result<()> {
         if let Some(s) = &session {
             s.check()?;
         }
-        self.session.send_replace(session);
+        self.session.send_replace(session.map(Grant::Shared));
         Ok(())
+    }
+
+    // A grant from a host must cover every operation on this connection.
+    // If native protocols disappeared, fail before an action can take the
+    // ordinary on-demand path and open another consent dialog.
+    pub fn bind(&self, grant: Grant) -> Result<()> {
+        let direct = self.direct.borrow().is_some();
+        match grant {
+            Grant::Shared(s) if s.control != direct => self.resume(Some(s)),
+            Grant::Direct if direct && capture::direct(&self.client.borrow()) => {
+                self.session.send_replace(Some(Grant::Direct));
+                Ok(())
+            }
+            _ => anyhow::bail!("Wayland desktop capabilities changed. Restart the application"),
+        }
     }
 
     // Never wait for a user-facing permission dialog on the async runtime.
     // If the operation is dropped, the worker dismisses the active request.
     pub async fn authorize(&self, control: bool) -> Result<()> {
-        if let Some(s) = self.grant() {
-            s.check()?;
-            if !control || s.control {
-                return Ok(());
+        match &*self.session.borrow() {
+            Some(Grant::Direct) => return Ok(()),
+            Some(Grant::Shared(s)) => {
+                s.check()?;
+                if !control || s.control {
+                    return Ok(());
+                }
             }
+            None => (),
         }
         if (control && self.direct.borrow().is_some())
             || (!control && capture::direct(&self.client.borrow()))
@@ -145,11 +167,16 @@ impl Native {
         self.resume(Some(grant))
     }
 
-    pub(in crate::desktop) fn reader(&self) -> Result<Option<Arc<Session>>> {
-        if self.grant().is_none() && !capture::direct(&self.client.borrow()) {
-            self.resume(Some(Session::open(false, || false)?))?;
+    pub(in crate::desktop) fn reader(&self) -> Result<Grant> {
+        if let Some(grant) = self.session.borrow().clone() {
+            return Ok(grant);
         }
-        Ok(self.grant())
+        if capture::direct(&self.client.borrow()) {
+            return Ok(Grant::Direct);
+        }
+        let session = Session::open(false, || false)?;
+        self.resume(Some(session.clone()))?;
+        Ok(Grant::Shared(session))
     }
 
     fn portal(&self) -> Result<Arc<Session>> {
@@ -510,7 +537,7 @@ impl Native {
                 let session = updates.borrow_and_update().clone();
                 let tracked = tracking.borrow_and_update().clone();
                 let remote = async {
-                    let Some(session) = session else {
+                    let Some(Grant::Shared(session)) = session else {
                         return std::future::pending().await;
                     };
                     session.closed().await
@@ -551,8 +578,14 @@ impl Session {
     pub(crate) async fn closed(&self) -> Result<()> {
         let fd = readable(self.socket().try_clone()?)?;
         loop {
+            // Subscribe before checking the flag so a concurrent reader
+            // cannot consume Closed between the check and the wait.
+            let revoked = self.revocation.notified();
             self.check()?;
-            fd.readable().await?.clear_ready();
+            tokio::select! {
+                _ = revoked => return Err(Takeover.into()),
+                ready = fd.readable() => ready?.clear_ready(),
+            }
         }
     }
 }

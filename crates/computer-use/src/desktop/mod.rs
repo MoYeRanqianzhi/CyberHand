@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};
 #[cfg(target_os = "linux")]
-pub use wayland::active as is_wayland;
+pub use wayland::{WaylandAccess, WaylandStatus, active as is_wayland};
 
 pub type Point = [i32; 2];
 
@@ -526,7 +526,7 @@ impl State {
 pub struct CaptureSource {
     display: Display,
     #[cfg(target_os = "linux")]
-    grant: Option<std::sync::Arc<wayland::Session>>,
+    grant: Option<wayland::Grant>,
 }
 
 impl CaptureSource {
@@ -622,7 +622,7 @@ impl Desktop {
             #[cfg(target_os = "linux")]
             grant: match &self.native {
                 Native::X11(_) => None,
-                Native::Wayland(n) => n.reader()?,
+                Native::Wayland(n) => Some(n.reader()?),
             },
         })
     }
