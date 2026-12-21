@@ -932,6 +932,10 @@ async fn run_request(
     if let Some(painter) = ui.as_ref().and_then(|host| host.painter) {
         computer = computer.with_pointer_painter(painter);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(access) = ui.as_ref().and_then(|host| host.wayland_access.as_ref()) {
+        computer = computer.with_wayland_access(access.clone());
+    }
     // The caller directory still selects --continue and resolves @files.
     // An explicit resume from a different directory keeps the same workspace.
     let env = Rc::new(Environment {

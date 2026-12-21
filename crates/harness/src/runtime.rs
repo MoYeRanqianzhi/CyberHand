@@ -125,6 +125,10 @@ pub struct Engine {
     pub proxy: Option<EventLoopProxy<Event>>,
     pub conversation: interaction::Conversation,
     pub run: Option<Run>,
+    // Owned by the primary instance, independent of conversation pins,
+    // editor visibility, settings reloads and per-request runtimes.
+    #[cfg(target_os = "linux")]
+    pub wayland_access: Option<cyberhand_computer_use::desktop::WaylandAccess>,
     pub preparing: bool,
     pub(super) preserve_draft: bool,
     pub dictation: Option<Dictation>,
@@ -171,6 +175,11 @@ impl Engine {
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
             let ui = ui.with_conversation(self.conversation.clone());
+            #[cfg(target_os = "linux")]
+            let ui = match &self.wayland_access {
+                Some(access) => ui.with_wayland_access(access.clone()),
+                None => ui,
+            };
             let ui = if controls.app.glass_cursor {
                 ui.with_pointer_painter(crate::pointer::paint)
             } else {

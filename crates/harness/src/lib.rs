@@ -1423,6 +1423,19 @@ impl App {
                 if let Some(wake) = self.voice_status() {
                     status = format!("{wake}    {status}");
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(access) = &self.engine.wayland_access {
+                    use cyberhand_computer_use::desktop::WaylandStatus;
+                    let label = match access.status() {
+                        WaylandStatus::Pending => c.tr("等待桌面授权", "Awaiting desktop access"),
+                        WaylandStatus::Direct => c.tr("原生桌面控制", "Native desktop control"),
+                        WaylandStatus::Shared => c.tr("桌面已授权", "Desktop authorized"),
+                        WaylandStatus::Unavailable => {
+                            c.tr("重启可重新授权桌面", "Restart for desktop access")
+                        }
+                    };
+                    status = format!("{label}    {status}");
+                }
                 self.panel(events, Panel::notice(status))?;
             }
             Models => self.panel(events, Panel::models(c))?,
@@ -1946,13 +1959,17 @@ pub fn run() -> Result<()> {
     };
     app.engine.proxy = Some(events.create_proxy());
     #[cfg(target_os = "linux")]
-    if wayland()
-        && let Err(e) = app.clipboard.connect(events.owned_display_handle())
-    {
-        eprintln!("Wayland clipboard unavailable: {e:#}");
+    if wayland() {
+        // Tray::start has already redirected a second launch to the
+        // running instance. Only the owner may open a consent dialog.
+        app.engine.wayland_access =
+            Some(cyberhand_computer_use::desktop::WaylandAccess::request()?);
+        if let Err(e) = app.clipboard.connect(events.owned_display_handle()) {
+            eprintln!("Wayland clipboard unavailable: {e:#}");
+        }
     }
     // A second launch can recall the editor via the Windows owner HWND
-    // or the X11 session channel even when no shell hosts tray icons.
+    // or the Linux session bus even when no shell hosts tray icons.
     app.controls.available = app.tray.is_some();
     // Until the first successful registration no shortcut is active.
     app.controls.app.wake = None;

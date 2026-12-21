@@ -120,6 +120,8 @@ pub struct Interaction {
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
+    #[cfg(target_os = "linux")]
+    pub(super) wayland_access: Option<cyberhand_computer_use::desktop::WaylandAccess>,
     post: Box<dyn Fn(Event) -> Result<()> + Send + Sync>,
 }
 
@@ -142,6 +144,8 @@ impl Interaction {
                 conversation: None,
                 speech,
                 painter: None,
+                #[cfg(target_os = "linux")]
+                wayland_access: None,
                 post: Box::new(post),
             },
         )
@@ -151,6 +155,17 @@ impl Interaction {
     /// receives a fresh control channel and fresh presentation senders.
     pub fn with_conversation(mut self, conversation: Conversation) -> Self {
         self.conversation = Some(conversation);
+        self
+    }
+
+    /// Use the desktop host's in-memory permission for this request and
+    /// its children. Nothing about that permission enters the conversation.
+    #[cfg(target_os = "linux")]
+    pub fn with_wayland_access(
+        mut self,
+        access: cyberhand_computer_use::desktop::WaylandAccess,
+    ) -> Self {
+        self.wayland_access = Some(access);
         self
     }
 

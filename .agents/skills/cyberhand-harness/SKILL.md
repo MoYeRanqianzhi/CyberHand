@@ -8,6 +8,8 @@ license: MIT
 
 Start `cyberhand-harness` or launch hidden with `cyberhand-harness --background`. Use the tray or launch again to open the editor. Windows and X11 also support Alt+X. On Wayland the compositor places the window.
 
+On Wayland, Harness requests screen and input access once at startup, even in the background. Select the intended monitor if prompted. Check `/status` for access. After cancellation or revocation, text chat still works. Use `/quit` and relaunch to request access again.
+
 Choose a main model with `/model`. Type a request, attach files if needed and press Enter. The editor hides while the task runs. Reopen it to steer the task or check `/status`. The same conversation stays pinned across launches.
 
 | Goal | Read |

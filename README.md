@@ -228,7 +228,7 @@ cyberhand use --once --display eDP-1 screenshot
 - **GNOME 和 KDE** 通过系统的 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) 和 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) 门户请求授权。弹窗中选择指定的整块屏幕。枚举显示器无需授权。单独截图只请求共享屏幕，查询指针也可能需要共享。输入需要键盘、鼠标和屏幕授权，键盘事件交给当前焦点。
 - **Sway、Cage 等 wlroots 会话** 按合成器实际公开的协议选择后端。读屏使用 `ext-image-copy-capture-v1` 和输出图像源，或 `wlr-screencopy-unstable-v1`。输入需要虚拟指针和虚拟键盘协议。合成器已允许直接访问时可能没有弹窗。缺少相关协议时尝试桌面门户，只有录屏门户的桌面无法由此获得键鼠权限。
 - **鼠标与接管**　操作使用现有系统指针，用户仍能移动鼠标和打字。请勿同时操作同一窗口。可用终端 Ctrl+C、桌面上的“停止共享”或 Harness 的 `/stop` 中止。能读取指针位置时，操作期间检测到指针偏离预期轨迹会交还控制。部分合成器不提供指针位置，不能依靠移动鼠标停止。Wayland 下没有全局双击 Esc 监听。
-- **连续使用**　`--once` 结束即释放授权，每次运行可能再次弹窗。需要多条命令时，可用[常驻服务和长连接](#单次操作与常驻服务)。同一条 `use connect` 连接可复用授权，首次从只读升级到输入时会再请求授权。断开连接或结束当前 Agent 任务会释放授权，其他连接和恢复的任务不能继承。桌面撤销共享时应停止发送命令。
+- **连续使用**　[Harness](#cyberhand-harness) 在启动时统一申请桌面权限。独立的命令行进程不继承这份授权。`--once` 结束即释放授权，每次运行可能再次弹窗。需要多条命令时，可用[常驻服务和长连接](#单次操作与常驻服务)。同一条 `use connect` 连接可复用授权，首次从只读升级到输入时会再请求授权。断开连接或结束命令行 Agent 任务后即释放授权。
 
 `use screenshot` 只取一帧。[Skydive](#画面传输) 在同一授权会话内持续取帧，直接编码 H.264 并通过 WebRTC 发送。GNOME 和 KDE 使用门户返回的 PipeWire 连接。当前支持 ClientNode 版本 6、激活区版本 1 和共享内存中的 32 位 RGB 图像。只提供 DMA-BUF 或无法唯一定位目标屏幕时会报错。
 
@@ -245,7 +245,11 @@ cargo run --release --locked -p cyberhand-harness
 
 Linux 支持原生 Wayland 和 X11，需要可用的 Vulkan 或 OpenGL ES 驱动和所用语言的字体。通过 StatusNotifierItem 注册托盘，桌面面板可用 DBusMenu 绘制菜单。
 
-Wayland 下窗口的位置和焦点由合成器决定。唤出输入框无需共享屏幕，半透明底色不采样桌面。菜单和预览放在输入框下方，长列表可滚动。可在桌面设置里把启动 `cyberhand-harness` 绑定为快捷键。
+Wayland 下，Harness 在启动时申请一次屏幕、鼠标和键盘权限，包括用 `--background` 启动时。在系统对话框里选择要共享的显示器。合成器已允许原生采集和输入时无需弹窗。再次唤出、提交新任务、`/new`、`/reload` 和 `/stop` 都保留本次启动的授权。空闲时系统可能仍显示共享指示，Harness 不持续取帧，也不占用键鼠锁。
+
+输入 `/status` 查看授权状态。取消授权或在桌面上选择“停止共享”后，仍可进行文字对话。需要桌面权限的操作会停止，本次运行不会再弹窗。用 `/quit` 完全退出后，共享结束。下次启动会重新申请。
+
+Wayland 下窗口的位置和焦点由合成器决定。半透明底色不采样桌面。菜单和预览放在输入框下方，长列表可滚动。可在桌面设置里把启动 `cyberhand-harness` 绑定为快捷键。
 
 ### 第一个任务
 
