@@ -169,7 +169,7 @@ impl Capture {
                 Some(session) => session,
                 None => Session::open(false, || false)?,
             };
-            let video = session.video(&client, index)?;
+            let video = session.video(&client, index, false)?;
             Method::Portal {
                 session,
                 video,

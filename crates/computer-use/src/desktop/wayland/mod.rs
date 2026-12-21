@@ -464,7 +464,54 @@ pub(super) fn displays() -> Result<Vec<Display>> {
 }
 
 pub(super) fn pointer() -> Result<(Point, Option<Display>)> {
+    read_pointer(None, || false)
+}
+
+// An explicit pointer query may need the same user-approved stream as a
+// screenshot. This reader consumes only cursor metadata and exposes no
+// keyboard or pointer control. A connected caller can reuse its own grant.
+fn read_pointer(
+    grant: Option<std::sync::Arc<Session>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Point, Option<Display>)> {
     let mut client = Client::open()?;
-    client.watch_pointer()?;
-    client.pointer()
+    if client.global::<Sources>().is_some() && client.global::<CopyManager>().is_some() {
+        client.watch_pointer()?;
+        return client.pointer();
+    }
+    let session = match grant {
+        Some(session) => session,
+        None => Session::open(false, &cancelled)?,
+    };
+    ensure!(
+        session.metadata,
+        "Wayland portal does not expose cursor position"
+    );
+    for i in 0..client.displays.len() {
+        ensure!(!cancelled(), "Wayland pointer query cancelled");
+        if session.stream(&client, i).is_err() {
+            continue;
+        }
+        let video = session.video(&client, i, true)?;
+        if let Some(at) = video.initial_pointer()? {
+            client.sync()?;
+            session.check()?;
+            let display = &client.displays[i];
+            if let Ok(point) = display.desktop_point(at) {
+                return Ok((point, Some(display.clone())));
+            }
+        }
+    }
+    bail!("no visible pointer on the shared Wayland monitors")
+}
+
+pub(crate) async fn query_pointer(
+    grant: Option<std::sync::Arc<Session>>,
+) -> Result<(Point, Option<Display>)> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result = read_pointer(grant, || send.is_closed());
+        let _ = send.send(result);
+    });
+    receive.await.context("Wayland pointer reader stopped")?
 }

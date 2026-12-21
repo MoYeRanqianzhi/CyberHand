@@ -191,6 +191,7 @@ use std::{
 // by the consumer. Back pressure never holds a compositor buffer hostage.
 #[derive(Default)]
 struct Image {
+    ready: bool,
     pixels: Option<Arc<Vec<u8>>>,
     error: Option<String>,
 }
@@ -210,7 +211,9 @@ struct Node {
     buffers: Vec<Buffer>,
     format: Option<Format>,
     size: Point,
+    cursor_only: bool,
     back: Vec<u8>,
+    spare: Option<Arc<Vec<u8>>>,
 }
 
 impl Node {
@@ -304,7 +307,11 @@ impl Node {
                         );
                         self.buffers.clear();
                         for _ in 0..count {
-                            self.buffers.push(Buffer::import(&self.memory, &mut args)?);
+                            self.buffers.push(Buffer::import(
+                                &self.memory,
+                                &mut args,
+                                self.cursor_only,
+                            )?);
                         }
                     }
                     _ => {
@@ -357,9 +364,32 @@ impl Node {
             io.atom(0).store(1, Ordering::Release);
             if updated {
                 let front = Arc::new(std::mem::take(&mut self.back));
-                let old = latest.image.lock().unwrap().pixels.replace(front);
-                self.back = old.and_then(Arc::into_inner).unwrap_or_default();
+                let old = {
+                    let mut image = latest.image.lock().unwrap();
+                    image.ready = true;
+                    image.pixels.replace(front)
+                };
                 latest.changed.notify_all();
+                // The previous frame can still be borrowed by a JPEG or
+                // H.264 encoder. Give it another cycle before recycling.
+                if let Some(old) = old {
+                    match Arc::try_unwrap(old) {
+                        Ok(bytes) => self.back = bytes,
+                        Err(busy) => {
+                            self.back = self
+                                .spare
+                                .replace(busy)
+                                .and_then(Arc::into_inner)
+                                .unwrap_or_default()
+                        }
+                    }
+                }
+            } else if self.cursor_only {
+                let mut image = latest.image.lock().unwrap();
+                if !image.ready {
+                    image.ready = true;
+                    latest.changed.notify_all();
+                }
             }
         }
         activation.finish();
@@ -404,7 +434,7 @@ pub(super) struct Video {
 }
 
 impl Video {
-    pub fn open(fd: OwnedFd, stream: &Stream, size: Point) -> Result<Self> {
+    pub fn open(fd: OwnedFd, stream: &Stream, size: Point, cursor_only: bool) -> Result<Self> {
         let wire = connect(fd, stream)?;
         let socket = wire.socket.try_clone()?;
         let mut node = Node {
@@ -417,7 +447,9 @@ impl Video {
             buffers: Vec::new(),
             format: None,
             size,
+            cursor_only,
             back: Vec::new(),
+            spare: None,
         };
         let latest = Arc::new(Latest {
             image: Mutex::default(),
@@ -441,23 +473,34 @@ impl Video {
         })
     }
 
-    pub fn frame(&self) -> Result<Arc<Vec<u8>>> {
+    fn first(&self) -> Result<std::sync::MutexGuard<'_, Image>> {
         let (image, _) = self
             .latest
             .changed
             .wait_timeout_while(
                 self.latest.image.lock().unwrap(),
                 Duration::from_secs(4),
-                |i| i.pixels.is_none() && i.error.is_none(),
+                |i| !i.ready && i.error.is_none(),
             )
             .unwrap();
         if let Some(error) = &image.error {
             bail!("PipeWire: {error}")
         }
-        image
+        ensure!(
+            image.ready,
+            "timed out waiting for a PipeWire monitor frame"
+        );
+        Ok(image)
+    }
+    pub fn initial_pointer(&self) -> Result<Option<Point>> {
+        drop(self.first()?);
+        Ok(self.pointer())
+    }
+    pub fn frame(&self) -> Result<Arc<Vec<u8>>> {
+        self.first()?
             .pixels
             .clone()
-            .context("timed out waiting for a PipeWire monitor frame")
+            .context("this PipeWire stream has only cursor metadata")
     }
 
     pub fn check(&self) -> Result<()> {

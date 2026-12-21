@@ -287,8 +287,8 @@ impl Native {
                     .as_ref()
                     .is_none_or(|(i, _)| *i != index)
             {
-                let video = session.video(&c, index)?;
-                video.frame()?;
+                let video = session.video(&c, index, true)?;
+                video.initial_pointer()?;
                 self.motion.replace(Motion {
                     last: video.pointer().and_then(|p| display.desktop_point(p).ok()),
                     ..Motion::default()

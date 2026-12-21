@@ -213,7 +213,14 @@ impl Computer {
             Action::Pointer => {
                 options.validate()?;
                 #[cfg(target_os = "linux")]
-                let (mut at, output) = self.observer.borrow_mut().pointer()?;
+                let (mut at, output) = if desktop::wayland::active() {
+                    let grant = connection
+                        .as_ref()
+                        .and_then(|link| link.cursor.grant.lock().unwrap().clone());
+                    desktop::wayland::query_pointer(grant).await?
+                } else {
+                    self.observer.borrow_mut().pointer()?
+                };
                 #[cfg(windows)]
                 let (mut at, output) = desktop::pointer()?;
                 if let Some(id) = options.display.as_deref() {

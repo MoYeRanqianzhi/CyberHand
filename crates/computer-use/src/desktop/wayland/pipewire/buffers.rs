@@ -142,11 +142,11 @@ pub(super) struct Buffer {
     metadata: Area,
     cursor: Option<usize>,
     chunk: usize,
-    pixels: Area,
+    pixels: Option<Area>,
 }
 
 impl Buffer {
-    pub fn import(memory: &Memory, f: &mut Fields<'_>) -> Result<Self> {
+    pub fn import(memory: &Memory, f: &mut Fields<'_>, cursor_only: bool) -> Result<Self> {
         let id = f.int()?;
         let offset = f.int()?;
         let size = f.int()?;
@@ -175,24 +175,30 @@ impl Buffer {
         let map_offset = f.int()?;
         let capacity = f.int()?;
         ensure!(flags & 1 != 0, "PipeWire buffer not readable");
-        let pixels = match kind {
-            4 => Area::map(memory, data, map_offset, capacity, false)?,
-            1 => {
-                ensure!(
-                    data.checked_add(capacity).is_some_and(|end| end <= size),
-                    "invalid inline PipeWire buffer"
-                );
-                Area::map(
-                    memory,
-                    id,
-                    offset
-                        .checked_add(data)
-                        .context("invalid PipeWire offset")?,
-                    capacity,
-                    false,
-                )?
-            }
-            _ => bail!("unsupported PipeWire memory type {kind}"),
+        // A pointer observer needs only metadata. Do not map the video
+        // plane or touch the contents of a single screen pixel.
+        let pixels = if cursor_only {
+            None
+        } else {
+            Some(match kind {
+                4 => Area::map(memory, data, map_offset, capacity, false)?,
+                1 => {
+                    ensure!(
+                        data.checked_add(capacity).is_some_and(|end| end <= size),
+                        "invalid inline PipeWire buffer"
+                    );
+                    Area::map(
+                        memory,
+                        id,
+                        offset
+                            .checked_add(data)
+                            .context("invalid PipeWire offset")?,
+                        capacity,
+                        false,
+                    )?
+                }
+                _ => bail!("unsupported PipeWire memory type {kind}"),
+            })
         };
         Ok(Self {
             metadata,
@@ -213,6 +219,9 @@ impl Buffer {
     }
 
     pub fn copy(&self, format: Format, output: &mut Vec<u8>) -> Result<bool> {
+        let Some(pixels) = &self.pixels else {
+            return Ok(false);
+        };
         let [width, height] = format.size.map(|v| v as usize);
         let offset = self.metadata.word(self.chunk) as usize;
         let len = self.metadata.word(self.chunk + 4) as usize;
@@ -234,14 +243,14 @@ impl Buffer {
                 && bytes <= len
                 && offset
                     .checked_add(bytes)
-                    .is_some_and(|end| end <= self.pixels.0.len()),
+                    .is_some_and(|end| end <= pixels.0.len()),
             "PipeWire frame exceeds buffer"
         );
         output.resize(line * height, 0);
         // SAFETY: the producer has completed this buffer. Each row lies
         // inside the checked extent, and the destination is a private Vec.
         unsafe {
-            let src = self.pixels.0.as_ptr().add(offset);
+            let src = pixels.0.as_ptr().add(offset);
             if stride == line {
                 std::ptr::copy_nonoverlapping(src, output.as_mut_ptr(), output.len());
             } else {

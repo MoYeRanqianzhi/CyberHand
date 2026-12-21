@@ -278,6 +278,9 @@ impl Session {
     pub(super) fn stream(&self, client: &Client, index: usize) -> Result<&Stream> {
         let mut selected = None;
         for stream in &self.streams {
+            if stream.origin.is_none() && client.displays.len() != 1 {
+                continue;
+            }
             let mut matches = client.events.outputs.iter().enumerate().filter(|(_, o)| {
                 stream.origin.is_none_or(|p| p == o.origin)
                     && stream.size.is_none_or(|s| s == o.logical_size())
@@ -292,7 +295,12 @@ impl Session {
 
     // Sharing lives only inside the grant. When the last reader drops,
     // no idle video client keeps the compositor producing frames.
-    pub(super) fn video(&self, client: &Client, index: usize) -> Result<Arc<Video>> {
+    pub(super) fn video(
+        &self,
+        client: &Client,
+        index: usize,
+        cursor_only: bool,
+    ) -> Result<Arc<Video>> {
         self.check()?;
         let stream = self.stream(client, index)?;
         let mut videos = self.videos.lock().unwrap();
@@ -303,8 +311,13 @@ impl Session {
             self.pipewire()?,
             stream,
             client.displays[index].size(),
+            cursor_only,
         )?);
-        videos.insert(stream.node, Arc::downgrade(&reader));
+        // A full stream can also serve a pointer observer, but never
+        // present a metadata-only connection as an image source.
+        if !cursor_only {
+            videos.insert(stream.node, Arc::downgrade(&reader));
+        }
         Ok(reader)
     }
 
