@@ -295,12 +295,38 @@ impl Request {
 
     /// A typed action determines its backend. Reusing a task is always explicit.
     pub fn new(action: Action, mut options: Options) -> Result<Self> {
-        options.input = action.input();
         options.apply_environment();
+        Self::build(action, options, Origin::current)
+    }
+
+    /// Construct a request for a host that multiplexes conversations in
+    /// one process. Use the same namespaced ID as `session::caller` to share
+    /// a task with a shell client. Environment variables are intentionally
+    /// ignored here. A missing identity cannot safely resume by directory
+    /// in a shared host. A concrete task UUID remains an explicit selector.
+    pub fn for_caller(action: Action, options: Options, caller: String) -> Result<Self> {
+        ensure!(
+            !options.resume || !caller.trim().is_empty(),
+            "missing caller identity for resume, pass a CyberHand session UUID"
+        );
+        Self::build(action, options, || {
+            Ok(Origin {
+                caller,
+                directory: session::directory()?,
+            })
+        })
+    }
+
+    fn build(
+        action: Action,
+        mut options: Options,
+        origin: impl FnOnce() -> Result<Origin>,
+    ) -> Result<Self> {
+        options.input = action.input();
         // Canonicalizing a path can touch the filesystem or a network
         // mount. Never do it for a query or an already identified task.
         let origin = if action.needs_origin(&options) {
-            Origin::current()?
+            origin()?
         } else {
             Origin {
                 caller: String::new(),
@@ -357,6 +383,26 @@ fn action_value(mode: Input, args: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiplexed_requests_require_an_identity_to_resume() -> Result<()> {
+        let resume = || Options {
+            resume: true,
+            ..Options::default()
+        };
+        assert!(Request::for_caller(Action::Screenshot, resume(), String::new()).is_err());
+        let first = Request::for_caller(
+            Action::Screenshot,
+            Options::default(),
+            "PI_SESSION_ID:one".into(),
+        )?;
+        let second = Request::for_caller(Action::Screenshot, resume(), "PI_SESSION_ID:two".into())?;
+        assert_eq!(first.origin.caller, "PI_SESSION_ID:one");
+        assert!(first.options.session.is_none());
+        assert_eq!(second.origin.caller, "PI_SESSION_ID:two");
+        assert_eq!(first.origin.directory, second.origin.directory);
+        Ok(())
+    }
+
     #[test]
     fn semantic_queries_round_trip_over_the_same_wire_as_cli_requests() -> Result<()> {
         let parse = |cmd: &str| {

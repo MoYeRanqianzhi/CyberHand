@@ -586,7 +586,7 @@ if ($result.status -eq "handoff") {
 
 - `--session <UUID>` 恢复指定任务。没有命令行选择器时，也可以用 `CYBERHAND_SESSION`。
 - `--continue` 恢复当前调用方对话的最近任务。如果没有识别到调用方对话，则按当前目录查找。已识别对话但没有匹配记录时会报错，防止误接其他 Agent 的任务。
-- 依次检查 `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID` 和 `GEMINI_SESSION_ID`。只有调用方确实传入这些变量时才可识别。
+- 依次检查 `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID`、`GEMINI_SESSION_ID` 和 `DSH_SESSION_ID`。只有调用方确实传入这些变量时才可识别。嵌套启动多个 Agent 时，若继承了其他会话的标识，使用明确的 `--session UUID`。
 - 同一任务同时只允许一个写入者。恢复时按本次参数和配置选择模型，之前的模型记录不会覆盖当前选择。
 
 ### 长任务与上下文压缩

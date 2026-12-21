@@ -66,7 +66,7 @@ def environment(root):
     env = dict(os.environ, CYBERHAND_HOME=str(root), TMP=str(root), PATH="",
                TEMP=str(root), TMPDIR=str(root))
     for name in ["CYBERHAND_SESSION", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "PI_SESSION_ID",
-                 "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID"]:
+                 "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID", "DSH_SESSION_ID"]:
         env.pop(name, None)
     return env
 

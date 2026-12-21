@@ -305,9 +305,14 @@ pub fn caller(get: impl Fn(&str) -> Option<String>) -> String {
         "OPENCODE_SESSION_ID",
         "CLAUDE_CODE_SESSION_ID",
         "GEMINI_SESSION_ID",
+        "DSH_SESSION_ID",
     ]
     .into_iter()
-    .find_map(|k| get(k).filter(|v| !v.is_empty()).map(|v| format!("{k}:{v}")))
+    .find_map(|k| {
+        get(k)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| format!("{k}:{v}"))
+    })
     .unwrap_or_default()
 }
 
@@ -1208,6 +1213,10 @@ mod tests {
         assert_eq!(
             caller(|k| Some(k.into())),
             "CODEX_THREAD_ID:CODEX_THREAD_ID"
+        );
+        assert_eq!(
+            caller(|k| Some(if k == "DSH_SESSION_ID" { "one" } else { " " }.into())),
+            "DSH_SESSION_ID:one"
         );
         Ok(())
     }
