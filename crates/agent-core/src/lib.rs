@@ -223,11 +223,19 @@ struct Retries(usize);
 impl Retries {
     fn delay(&self, error: &anyhow::Error) -> Option<Duration> {
         let transient = error.downcast_ref::<Transient>()?;
-        if self.0 >= 3 {
-            return None;
-        }
-        let backoff = Duration::from_millis(fastrand::u64(900..=1100) << self.0);
-        let delay = backoff.max(transient.retry_after.unwrap_or_default());
+        self.backoff(transient.retry_after.unwrap_or_default())
+    }
+
+    // A short connection hiccup should not cost seconds. Spread longer
+    // outages across clients, but never shorten a server's Retry-After.
+    fn backoff(&self, minimum: Duration) -> Option<Duration> {
+        let backoff = match self.0 {
+            0..=2 => Duration::ZERO,
+            3..=8 => Duration::from_millis(fastrand::u64(900..=1100) << (self.0 - 3)),
+            9 => Duration::from_secs(60),
+            _ => return None,
+        };
+        let delay = backoff.max(minimum);
         (delay <= Duration::from_secs(60)).then_some(delay)
     }
 
@@ -244,11 +252,28 @@ impl Retries {
         self.0 += 1;
         runtime.retrying(self.0, delay);
         // Dropping the owner cancels this timer along with the request.
-        tokio::time::sleep(delay).await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         runtime.check()?;
         stats.retries += 1;
         Ok(true)
     }
+}
+
+#[test]
+fn retry_budget_counts_retries_after_the_initial_attempt() {
+    for (i, seconds) in [0, 0, 0, 1, 2, 4, 8, 16, 32, 60].into_iter().enumerate() {
+        let retry = Retries(i);
+        let wait = retry.backoff(Duration::ZERO).unwrap().as_millis();
+        assert!((900 * seconds..=1100 * seconds).contains(&wait));
+        assert_eq!(
+            retry.backoff(Duration::from_secs(60)),
+            Some(Duration::from_secs(60))
+        );
+        assert!(retry.backoff(Duration::from_secs(61)).is_none());
+    }
+    assert!(Retries(10).backoff(Duration::ZERO).is_none());
 }
 
 /// Approximate text only when the provider has not measured it yet. UTF-8

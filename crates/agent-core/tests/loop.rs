@@ -398,7 +398,7 @@ async fn a_summary_retries_only_the_current_chunk() -> Result<()> {
 }
 
 #[tokio::test]
-async fn repeated_overload_stops_after_three_exponential_waits() -> Result<()> {
+async fn three_immediate_retries_then_backoff_on_persistent_overload() -> Result<()> {
     let (server, client, context) = setup().await?;
     let mut host = Host::default();
     let mut stats = Stats::default();
@@ -407,18 +407,23 @@ async fn repeated_overload_stops_after_three_exponential_waits() -> Result<()> {
             let (socket, _) = request(&server).await?;
             reply(socket, 200, json!({"error":{"type":"overloaded_error"}})).await?;
         }
-        Ok::<_, anyhow::Error>(())
+        let (socket, _) = request(&server).await?;
+        reply(socket, 200, text("recovered")).await
     };
     let (result, served) = timeout(Duration::from_secs(13), async {
         tokio::join!(run(&client, "task", context, &mut host, &mut stats), peer)
     })
     .await?;
     served?;
-    assert!(result.unwrap_err().is::<cyberhand_model_api::Transient>());
-    assert_eq!(stats.retries, 3);
+    assert_eq!(result?, "recovered");
+    assert_eq!(stats.retries, 4);
     for (i, (attempt, delay)) in host.delays.into_inner().into_iter().enumerate() {
         assert_eq!(attempt, i + 1);
-        assert!(((900 << i)..=(1100 << i)).contains(&delay.as_millis()));
+        if attempt <= 3 {
+            assert!(delay.is_zero());
+        } else {
+            assert!((900..=1100).contains(&delay.as_millis()));
+        }
     }
     Ok(())
 }
