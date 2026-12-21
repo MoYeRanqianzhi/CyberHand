@@ -1,0 +1,452 @@
+//! The command and file pickers edit a separate line. They never replace
+//! a parked draft or its selection, including while a microphone is live.
+use crate::{
+    App, Preview,
+    controls::{Command, Controls, Item, clean},
+    input::Input,
+    palette::Panel,
+};
+use anyhow::{Context, Result};
+use cyberhand_computer_use::session::Session;
+use std::{
+    collections::VecDeque,
+    path::{MAIN_SEPARATOR, Path, PathBuf},
+    thread,
+    time::Instant,
+};
+use winit::event_loop::ActiveEventLoop;
+
+#[derive(Default)]
+pub struct Picker {
+    pub line: Option<Input>,
+    // At most one directory scan can run. A changed query supersedes the
+    // result, without spawning an unbounded queue on a slow volume.
+    worker: Option<thread::JoinHandle<(String, Result<Vec<Item>>)>>,
+    requested: Option<String>,
+}
+
+impl Picker {
+    fn caption(&self) -> String {
+        let Some(line) = &self.line else {
+            return String::new();
+        };
+        let (mut text, caret) = line.display_text();
+        text.insert(caret, '│');
+        let start = text[..caret]
+            .char_indices()
+            .rev()
+            .nth(38)
+            .map_or(0, |(i, _)| i);
+        format!(
+            "{}{}",
+            if start > 0 { "…" } else { "" },
+            clean(&text[start..])
+        )
+    }
+
+    pub fn set(&mut self, text: &str) {
+        let mut line = Input::default();
+        line.replace(text);
+        self.line = (!text.is_empty()).then_some(line);
+        self.requested = None;
+    }
+
+    pub fn files(&self) -> bool {
+        self.line
+            .as_ref()
+            .is_some_and(|line| line.value().starts_with('@'))
+    }
+
+    fn search(&mut self) {
+        if self.worker.is_none()
+            && let Some(query) = &self.requested
+        {
+            let query = query.clone();
+            self.worker = thread::Builder::new()
+                .name("attachment-picker".into())
+                .spawn(move || {
+                    let result = list(&query);
+                    (query, result)
+                })
+                .ok();
+        }
+    }
+
+    pub fn poll(&mut self, panel: &mut Panel, chinese: bool) {
+        if !self.worker.as_ref().is_some_and(|job| job.is_finished()) {
+            return;
+        }
+        let completed = self.worker.take().unwrap().join();
+        if let Ok((query, result)) = completed
+            && self.requested.as_ref() == Some(&query)
+            && self.files()
+        {
+            self.requested = None;
+            let mut title = self.caption();
+            let rows = match result {
+                Ok(rows) if !rows.is_empty() => rows,
+                Ok(_) => {
+                    title.push_str(if chinese {
+                        "   无匹配文件"
+                    } else {
+                        "   No matches"
+                    });
+                    vec![]
+                }
+                Err(_) => {
+                    title.push_str(if chinese {
+                        "   无法读取目录"
+                    } else {
+                        "   Cannot read folder"
+                    });
+                    vec![]
+                }
+            };
+            *panel = Panel::choices(&title, rows);
+        } else {
+            self.search();
+        }
+    }
+}
+
+// A query names exactly one folder. Navigating into a child is explicit.
+// No index, recursive crawl, file content read or shell expansion occurs.
+fn resolve(base: &Path, query: &str) -> (PathBuf, String) {
+    let trimmed = query
+        .strip_prefix("~/")
+        .or_else(|| {
+            if cfg!(windows) {
+                query.strip_prefix("~\\")
+            } else {
+                None
+            }
+        })
+        .unwrap_or(query);
+    let path = base.join(trimmed);
+    if trimmed.is_empty() || trimmed.ends_with(std::path::is_separator) || trimmed == "~" {
+        return (
+            if trimmed == "~" {
+                base.to_owned()
+            } else {
+                path
+            },
+            String::new(),
+        );
+    }
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    (path.parent().unwrap_or(base).to_owned(), name)
+}
+
+fn list(query: &str) -> Result<Vec<Item>> {
+    let base = std::env::home_dir().context("home directory unavailable")?;
+    let (directory, needle) = resolve(&base, query);
+    let mut results = std::collections::BinaryHeap::new();
+    for entry in std::fs::read_dir(&directory)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !needle.starts_with('.') && name.starts_with('.') {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        let Some(rank) = crate::palette::match_rank(&lower, &needle) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let folder = kind.is_dir() || (kind.is_symlink() && path.is_dir());
+        if !folder && !kind.is_file() && !kind.is_symlink() {
+            continue;
+        }
+        results.push((rank, !folder, lower, path));
+        if results.len() > 128 {
+            results.pop();
+        }
+    }
+    let mut rows: Vec<_> = results
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, file, _, path)| {
+            let name = clean(&path.file_name().unwrap_or_default().to_string_lossy());
+            let label = if file {
+                name
+            } else {
+                format!("{name}{MAIN_SEPARATOR}")
+            };
+            Item::new(label, Command::Path(path, !file))
+        })
+        .collect();
+    if needle.is_empty()
+        && let Some(parent) = directory.parent()
+    {
+        rows.push(Item::new("..", Command::Path(parent.to_owned(), true)));
+    }
+    Ok(rows)
+}
+
+impl Preview {
+    pub fn start_picker(&mut self, marker: &str) {
+        // Take manual ownership before a late automatic turn decision can
+        // submit the recording while the user is choosing a file or command.
+        if self.recorder.automatic() && self.recorder.set(crate::audio::State::Paused).is_err() {
+            self.microphone_notice();
+            return;
+        }
+        self.picker.set(marker);
+        self.window.set_ime_allowed(true);
+        self.update();
+    }
+
+    pub fn end_picker(&mut self) {
+        self.picker.set("");
+        self.panel = Panel::default();
+        self.window.set_ime_allowed(!self.input.native());
+    }
+
+    pub fn set_query(&mut self, text: &str) {
+        if self.picker.line.is_some() {
+            self.picker.set(text);
+        } else {
+            self.input.set_command(text);
+        }
+    }
+
+    pub fn refresh_picker(&mut self, controls: &Controls) {
+        if let Some(line) = &self.picker.line {
+            let value = line.value();
+            if let Some(query) = value.strip_prefix('@') {
+                self.picker.requested = Some(query.to_owned());
+                self.panel = Panel::choices(&self.picker.caption(), vec![]);
+                self.picker.search();
+            } else if let Some(query) = value.strip_prefix('/') {
+                let mut panel = Panel::query(controls, self.input.task, query);
+                panel.title = self.picker.caption();
+                self.panel = panel;
+            } else {
+                self.end_picker();
+            }
+            return;
+        }
+        let query = self.input.command();
+        if query != self.panel.source.as_deref() || query.is_none() {
+            self.panel = query
+                .map(|s| Panel::query(controls, self.input.task, s))
+                .unwrap_or_default();
+        }
+    }
+
+    pub fn pick_path(&mut self, path: PathBuf, folder: bool) {
+        if folder {
+            let mut text = format!("@{}", path.display());
+            if !text.ends_with(std::path::is_separator) {
+                text.push(MAIN_SEPARATOR);
+            }
+            self.start_picker(&text);
+        } else {
+            self.end_picker();
+            if self.input.attach(path) {
+                self.dropped = Some(Instant::now());
+            }
+            self.update();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Recall {
+    texts: VecDeque<String>,
+    index: usize,
+    pub pending: bool,
+}
+
+impl Recall {
+    pub fn read(home: &Path, id: &str) -> Result<Self> {
+        let mut history = Self::default();
+        Session::visit_records(&home.join("agent"), id, |event| {
+            if matches!(event.role.as_str(), "user" | "guidance")
+                && event.details["voice"] != true
+                && !event.text.is_empty()
+                && event.text.len() <= 16384
+                && event.text != crate::runtime::CONTINUE
+            {
+                let text = event.text.replace(char::is_control, " ");
+                if history.texts.front() != Some(&text) {
+                    history.texts.push_front(text);
+                    history.texts.truncate(128);
+                }
+            }
+        })?;
+        Ok(history)
+    }
+
+    pub fn step(&mut self, input: &mut Input, older: bool) -> bool {
+        if input.native() || !input.files.is_empty() || !input.pending.is_empty() {
+            return false;
+        }
+        if input.empty() {
+            self.index = 0;
+        } else if self.index == 0 || self.texts[self.index - 1] != input.value() {
+            return false;
+        }
+        if self.texts.is_empty() {
+            return false;
+        }
+        self.index = if older || self.index == 0 {
+            (self.index + 1).min(self.texts.len())
+        } else {
+            self.index.saturating_sub(1)
+        };
+        input.fill_text(if self.index == 0 {
+            ""
+        } else {
+            &self.texts[self.index - 1]
+        });
+        true
+    }
+}
+
+impl App {
+    pub fn recall(&mut self, events: &ActiveEventLoop, menu: bool) -> Result<()> {
+        if self.preview.is_none() {
+            self.show(events)?;
+        }
+        let view = self.preview.as_mut().unwrap();
+        let Some(id) = self.controls.app.pinned_session.clone() else {
+            view.notice("当前会话没有历史", "No history in this conversation");
+            return Ok(());
+        };
+        if view.recall.pending {
+            return Ok(());
+        }
+        let window = view.window.id();
+        let changed = view.changed;
+        let proxy = self.engine.proxy.clone().context("no event loop")?;
+        let job = thread::Builder::new()
+            .name("input-history".into())
+            .spawn(move || {
+                let history = cyberhand_config::home().and_then(|home| Recall::read(&home, &id));
+                let _ = proxy.send_event(crate::tray::Event::History(
+                    window, changed, id, menu, history,
+                ));
+            });
+        view.recall.pending = job.is_ok();
+        Ok(())
+    }
+
+    pub fn history_loaded(
+        &mut self,
+        window: winit::window::WindowId,
+        changed: Instant,
+        id: String,
+        menu: bool,
+        history: Result<Recall>,
+    ) {
+        let Some(view) = &mut self.preview else {
+            return;
+        };
+        if view.window.id() != window || self.controls.app.pinned_session.as_ref() != Some(&id) {
+            return;
+        }
+        view.recall.pending = false;
+        if changed != view.changed || self.engine.preparing {
+            return;
+        }
+        let Ok(recall) = history else {
+            view.notice("无法读取历史", "Cannot read history");
+            return;
+        };
+        view.recall = recall;
+        if view.recall.texts.is_empty() {
+            view.notice(
+                "当前会话没有文字历史",
+                "No text history in this conversation",
+            );
+        } else if menu {
+            let rows = view
+                .recall
+                .texts
+                .iter()
+                .map(|text| Item::new(clean(text), Command::Recall(text.clone())))
+                .collect();
+            view.panel = Panel::choices(
+                self.controls
+                    .tr("历史输入    Enter 复用", "Input history    Enter to reuse"),
+                rows,
+            );
+            view.refresh = false;
+            view.window.request_redraw();
+        } else if view.input.empty() && view.recall.step(&mut view.input, true) {
+            view.update();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_picker_limits_search_to_the_requested_folder_and_accepts_spaces() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        std::fs::create_dir(root.join("Other"))?;
+        std::fs::write(root.join("my report.txt"), "a")?;
+        std::fs::write(root.join("Other/report.txt"), "b")?;
+        let results = list(&root.join("mrpt").to_string_lossy())?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].command,
+            Some(Command::Path(root.join("my report.txt"), false))
+        );
+        assert_eq!(resolve(root, "~/Other/").1, "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_recalled_slash_line_is_a_message_even_after_undo() {
+        let mut input = Input::default();
+        input.fill_text("/stop");
+        assert!(input.command().is_none());
+        input.fill_text("");
+        input.undo();
+        assert_eq!(input.value(), "/stop");
+        assert!(input.command().is_none());
+        input.fill_text("");
+        input.replace("/stop");
+        assert_eq!(input.command(), Some("stop"));
+    }
+
+    #[test]
+    fn up_and_down_skip_voice_and_stop_when_the_user_edits_a_recalled_line() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut log = Session::open(
+            &tmp.path().join("agent"),
+            None,
+            false,
+            String::new(),
+            String::new(),
+        )?;
+        log.record("user", "first")?;
+        log.record_event("user", "voice", serde_json::json!({"voice":true}))?;
+        log.record("guidance", "last")?;
+        let mut recall = Recall::read(tmp.path(), &log.id)?;
+        let mut input = Input::default();
+        assert!(recall.step(&mut input, true));
+        assert_eq!(input.value(), "last");
+        assert!(recall.step(&mut input, true));
+        assert_eq!(input.value(), "first");
+        assert!(recall.step(&mut input, false));
+        assert_eq!(input.value(), "last");
+        assert!(recall.step(&mut input, false));
+        assert!(input.empty());
+        assert!(recall.step(&mut input, false));
+        input.replace(" bit");
+        assert!(!recall.step(&mut input, true));
+        assert_eq!(input.value(), "last bit");
+        Ok(())
+    }
+}

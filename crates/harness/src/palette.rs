@@ -65,9 +65,26 @@ impl Ink {
     }
 }
 
+/// Prefer exact matches, then prefixes, substrings and subsequences.
+/// A fuzzy match changes navigation only. Enter still needs either an
+/// exact token or an explicit selection before it can run a command.
+pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
+    if name == needle {
+        return Some(0);
+    }
+    if name.starts_with(needle) {
+        return Some(1);
+    }
+    if name.contains(needle) {
+        return Some(2);
+    }
+    let mut chars = name.chars();
+    needle.chars().all(|c| chars.any(|x| x == c)).then_some(3)
+}
+
 #[derive(Default)]
 pub struct Panel {
-    title: String,
+    pub(super) title: String,
     rows: Vec<Item>,
     selected: usize,
     offset: f32,
@@ -174,15 +191,18 @@ impl Panel {
             let lower = needle.to_lowercase();
             panel.rows.retain(|item| {
                 if argument {
-                    item.label.to_lowercase().contains(&lower)
+                    match_rank(&item.label.to_lowercase(), &lower).is_some()
                         || (name == "model" && item.hint.to_lowercase().contains(&lower))
                         || (name == "effort"
                             && item.checked.is_some()
                             && matches!(item.command, Some(Command::Effort(_, None)))
                             && "default".starts_with(&lower))
                 } else {
-                    item.label[1..].starts_with(&lower)
+                    match_rank(&item.label[1..], &lower).is_some()
                 }
+            });
+            panel.rows.sort_by_key(|item| {
+                match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower).unwrap_or(4)
             });
             panel.selected = panel
                 .rows
@@ -634,8 +654,8 @@ impl Preview {
         // A voice strip has only a waveform between its controls. Use
         // the full window width for settings so input names and shortcut
         // hints are not squeezed into the much narrower waveform slot.
-        let width = if p.settings && self.input.native() {
-            self.window.inner_size().width as f32 / self.frame.scale
+        let width = if self.input.native() {
+            (self.window.inner_size().width as f32 / self.frame.scale).max(360.)
         } else {
             self.line.width as f32 / self.frame.scale + 30.
         }
@@ -700,6 +720,11 @@ mod tests {
             Panel::query(&c, Task::Stopped, "continue").accept(),
             Some(Command::Continue)
         );
+        assert_eq!(
+            Panel::query(&c, Task::Stopped, "retry").accept(),
+            Some(Command::Continue)
+        );
+        assert_eq!(Panel::query(&c, Task::Running, "retry").accept(), None);
         assert_eq!(
             Panel::query(&c, Task::Idle, "new").accept(),
             Some(Command::New)
@@ -957,7 +982,9 @@ mod tests {
                     .any(|item| item.command == Some(Command::Microphones))
             );
             let mut settings = c.settings();
-            settings.step(false);
+            for _ in 0..3 {
+                settings.step(true);
+            }
             assert_eq!(
                 settings.accept(),
                 Some(Command::Capture(crate::wake::Shortcut::Attach, None))

@@ -15,22 +15,161 @@ pub const SUPER: u8 = 8;
 pub enum Shortcut {
     Wake,
     Attach,
+    Focus,
+    ForceStop,
+    ToggleInput,
+    VoiceOnce,
+    Pause,
+    Resume,
+    Retake,
 }
 
 impl Shortcut {
+    pub const ALL: [Self; 9] = [
+        Self::Wake,
+        Self::Attach,
+        Self::ForceStop,
+        Self::Focus,
+        Self::ToggleInput,
+        Self::VoiceOnce,
+        Self::Pause,
+        Self::Resume,
+        Self::Retake,
+    ];
+
     pub fn field(self) -> &'static str {
         match self {
             Self::Wake => "wake",
             Self::Attach => "attach",
+            Self::ForceStop => "force_stop",
+            Self::Focus => "focus",
+            Self::ToggleInput => "toggle_input",
+            Self::VoiceOnce => "voice_once",
+            Self::Pause => "pause_recording",
+            Self::Resume => "resume_recording",
+            Self::Retake => "retake_recording",
         }
     }
 
     pub fn preset(self) -> Wake {
         let mut wake = Wake::default();
-        if self == Self::Attach {
-            wake.keys[0].modifiers |= SHIFT;
-        }
+        let chord = &mut wake.keys[0];
+        chord.key = match self {
+            Self::Wake => b'X',
+            Self::Focus => b'Z',
+            Self::ForceStop => {
+                chord.modifiers |= CTRL;
+                b'X'
+            }
+            Self::Attach => {
+                chord.modifiers |= SHIFT;
+                b'X'
+            }
+            Self::ToggleInput => b'S',
+            Self::VoiceOnce => b'V',
+            Self::Pause => b' ',
+            Self::Resume => b'C',
+            Self::Retake => b'R',
+        };
         wake
+    }
+}
+
+/// Only reserve the transport keys while there is a take to control.
+/// In particular Alt+Space belongs to the desktop the rest of the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Text,
+    Voice,
+    Listening,
+    Paused,
+}
+
+impl Scope {
+    pub fn accepts(self, shortcut: Shortcut) -> bool {
+        match shortcut {
+            Shortcut::Wake | Shortcut::Attach | Shortcut::Focus | Shortcut::ForceStop => true,
+            Shortcut::ToggleInput | Shortcut::VoiceOnce => self != Self::Text,
+            Shortcut::Pause => self == Self::Listening,
+            Shortcut::Resume => self == Self::Paused,
+            Shortcut::Retake => matches!(self, Self::Listening | Self::Paused),
+        }
+    }
+}
+
+/// Every chord belongs to at most one command, even if a gesture has
+/// several steps. A press for another command breaks the previous sequence.
+#[derive(Default)]
+pub struct Shortcuts {
+    pub scope: Option<Scope>,
+    pub unavailable: Vec<Shortcut>,
+    matched: Option<Shortcut>,
+    sequence: Sequence,
+}
+
+impl Shortcuts {
+    /// Bind only on a state transition. The native registration is atomic
+    /// so a failed addition never removes the previous wake gesture.
+    pub fn sync(
+        &mut self,
+        app: &crate::controls::AppSettings,
+        scope: Scope,
+        mut bind: impl FnMut(&[Chord]) -> Result<()>,
+    ) {
+        if self.scope == Some(scope) {
+            return;
+        }
+        self.scope = Some(scope);
+        self.matched = None;
+        self.unavailable.clear();
+        let active = || {
+            Shortcut::ALL
+                .into_iter()
+                .filter(|&kind| scope.accepts(kind))
+                .filter_map(|kind| app.shortcut(kind).map(|w| (kind, &w.keys)))
+        };
+        let mut keys: Vec<_> = active()
+            .flat_map(|(_, keys)| keys.iter().copied())
+            .collect();
+        if bind(&keys).is_ok() {
+            return;
+        }
+        // Test complete gestures rather than individual chords. No part of
+        // an unavailable sequence should consume another program's shortcut.
+        keys.clear();
+        for (kind, chords) in active() {
+            let before = keys.len();
+            keys.extend_from_slice(chords);
+            if bind(&keys).is_err() {
+                keys.truncate(before);
+                self.unavailable.push(kind);
+            }
+        }
+        if keys.is_empty() {
+            let _ = bind(&[]);
+        }
+    }
+
+    pub fn press(
+        &mut self,
+        app: &crate::controls::AppSettings,
+        scope: Scope,
+        key: Chord,
+        time: u32,
+    ) -> Option<Shortcut> {
+        let hit = Shortcut::ALL.into_iter().find(|&kind| {
+            scope.accepts(kind)
+                && !self.unavailable.contains(&kind)
+                && app.shortcut(kind).is_some_and(|w| w.keys.contains(&key))
+        });
+        if hit != self.matched {
+            self.sequence = Sequence::default();
+            self.matched = hit;
+        }
+        let kind = hit?;
+        self.sequence
+            .press(app.shortcut(kind)?, key, time)
+            .then_some(kind)
     }
 }
 
@@ -195,6 +334,38 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_is_state_driven_and_one_busy_key_cannot_block_stop_or_wake() {
+        let app = crate::controls::AppSettings::default();
+        let mut state = Shortcuts::default();
+        let mut active = vec![];
+        let busy = Shortcut::Pause.preset().keys[0];
+        state.sync(&app, Scope::Listening, |keys| {
+            ensure!(!keys.contains(&busy), "busy");
+            active = keys.to_vec();
+            Ok(())
+        });
+        assert_eq!(state.unavailable, [Shortcut::Pause]);
+        for key in [
+            Shortcut::Wake,
+            Shortcut::ForceStop,
+            Shortcut::Retake,
+            Shortcut::Focus,
+        ] {
+            let chord = key.preset().keys[0];
+            assert!(active.contains(&chord));
+            assert_eq!(state.press(&app, Scope::Listening, chord, 50), Some(key));
+        }
+        state.sync(&app, Scope::Listening, |_| panic!("idle re-registration"));
+        state.sync(&app, Scope::Text, |keys| {
+            active = keys.to_vec();
+            Ok(())
+        });
+        assert!(!active.contains(&Shortcut::Retake.preset().keys[0]));
+        assert!(!active.contains(&Shortcut::ToggleInput.preset().keys[0]));
+        assert!(state.unavailable.is_empty());
+    }
 
     #[test]
     fn attach_is_independent_from_every_part_of_the_wake_sequence() {

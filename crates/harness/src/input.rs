@@ -129,6 +129,7 @@ enum Mode {
     #[default]
     Text,
     Dictating,
+    DictationPaused,
     Ready,
     Speaking(u64),
     Paused(u64),
@@ -174,6 +175,7 @@ impl VoiceUi {
 // permits an unfinished thumbnail to identify a different file by index.
 struct Snapshot {
     text: String,
+    literal: bool,
     files: Vec<Rc<Attachment>>,
     cursor: usize,
     anchor: usize,
@@ -184,8 +186,15 @@ pub struct Input {
     pub task: Task,
     voice: Voice,
     mode: Mode,
+    // A native recording can be parked while editing text. The recorder
+    // keeps its PCM in memory with the endpoint closed until voice returns.
+    parked_seconds: Option<u64>,
+    one_shot: bool,
     voice_selection: Option<u64>,
     text: String,
+    // A recalled message is user text, even if it starts with a slash.
+    // Clearing or replacing the line restores command interpretation.
+    literal: bool,
     cursor: usize,
     anchor: usize,
     pub pending: String,
@@ -353,9 +362,47 @@ impl Input {
         }
     }
 
+    /// Card navigation is independent of the insertion point in the text
+    /// parked under a waveform. Reordering moves only attachment identities.
+    pub fn file_arrow(&mut self, right: bool, reorder: bool) -> bool {
+        if self.files.is_empty() || !self.pending.is_empty() {
+            return false;
+        }
+        let current = self
+            .selected_file()
+            .and_then(|id| self.files.iter().position(|f| f.id == id));
+        let last = self.files.len() - 1;
+        let to = match current {
+            None if right => 0,
+            None => last,
+            Some(i) if right => (i + 1).min(last),
+            Some(i) => i.saturating_sub(1),
+        };
+        let id = self.files[to].id;
+        if reorder && let Some(from) = current {
+            self.reorder(self.files[from].id, id);
+        } else {
+            self.select_file(id);
+        }
+        true
+    }
+
+    pub fn selected_file(&self) -> Option<u64> {
+        if self.native() {
+            return self.voice_selection;
+        }
+        let range = self.range();
+        if &self.text[range.clone()] == OBJECT {
+            self.files.get(self.file_range(&range).start).map(|f| f.id)
+        } else {
+            None
+        }
+    }
+
     pub fn undo(&mut self) {
         if let Some(old) = self.undo.pop_back() {
             self.text = old.text;
+            self.literal = old.literal;
             self.files = old.files;
             self.cursor = old.cursor;
             self.anchor = old.anchor;
@@ -374,6 +421,9 @@ impl Input {
             return;
         }
         self.remember();
+        if range.start == 0 && range.end == self.text.len() {
+            self.literal = false;
+        }
         let files = self.file_range(&range);
         self.files.splice(files, file);
         self.cursor = range.start + replacement.len();
@@ -387,6 +437,7 @@ impl Input {
         }
         self.undo.push_back(Snapshot {
             text: self.text.clone(),
+            literal: self.literal,
             files: self.files.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
@@ -455,7 +506,7 @@ impl Input {
 
     // Temporarily replace the selection while composing. Both layouts
     // must use byte positions in the displayed string, never in the hint.
-    fn display_text(&self) -> (String, usize) {
+    pub fn display_text(&self) -> (String, usize) {
         let mut line = self.text.clone();
         if self.pending.is_empty() {
             return (line, self.cursor);
@@ -510,6 +561,7 @@ impl Input {
     /// first token because command arguments can contain provider/model IDs.
     pub fn command(&self) -> Option<&str> {
         if self.mode != Mode::Text
+            || self.literal
             || !self.pending.is_empty()
             || !self.files.is_empty()
             || self.hovering_files
@@ -534,8 +586,12 @@ impl Input {
     /// Changing the destination invalidates any in-progress utterance.
     /// Preserve all text and attachments, including unsent edits.
     pub fn set_voice(&mut self, voice: Voice) {
+        if self.voice == voice {
+            return;
+        }
         self.voice = voice;
         self.cancel_voice();
+        self.parked_seconds = None;
         if voice != Voice::Native {
             self.mode = Mode::Text;
         }
@@ -555,8 +611,16 @@ impl Input {
     pub fn recording(&self) -> crate::audio::State {
         match self.mode {
             Mode::Speaking(_) | Mode::Dictating => crate::audio::State::Listening,
-            Mode::Paused(_) => crate::audio::State::Paused,
+            Mode::Paused(_) | Mode::DictationPaused => crate::audio::State::Paused,
             Mode::Text | Mode::Ready => crate::audio::State::Off,
+        }
+    }
+
+    pub fn device_state(&self) -> crate::audio::State {
+        if self.parked_seconds.is_some() {
+            crate::audio::State::Paused
+        } else {
+            self.recording()
         }
     }
 
@@ -569,9 +633,11 @@ impl Input {
     // Device loss and the recording limit apply even during a file drag.
     // Keep captured audio available for sending or an explicit resume.
     pub fn pause_recording(&mut self) {
-        if let Mode::Speaking(seconds) = self.mode {
-            self.mode = Mode::Paused(seconds);
-        }
+        self.mode = match self.mode {
+            Mode::Speaking(seconds) => Mode::Paused(seconds),
+            Mode::Dictating => Mode::DictationPaused,
+            current => current,
+        };
     }
 
     /// Begin is also the global shortcut gesture. A repeated wake cannot
@@ -581,9 +647,13 @@ impl Input {
             return false;
         }
         self.mode = match (self.mode, action) {
-            (Mode::Ready, Segment::Begin) | (Mode::Paused(_), Segment::Retake) => Mode::Speaking(0),
+            (Mode::Ready, Segment::Begin)
+            | (Mode::Speaking(_) | Mode::Paused(_), Segment::Retake) => Mode::Speaking(0),
             (Mode::Speaking(seconds), Segment::Pause) => Mode::Paused(seconds),
             (Mode::Paused(seconds), Segment::Resume) => Mode::Speaking(seconds),
+            (Mode::Dictating, Segment::Pause) => Mode::DictationPaused,
+            (Mode::DictationPaused, Segment::Resume)
+            | (Mode::Dictating | Mode::DictationPaused, Segment::Retake) => Mode::Dictating,
             _ => return false,
         };
         true
@@ -592,20 +662,45 @@ impl Input {
     pub fn cancel_voice(&mut self) -> bool {
         self.voice_selection = None;
         self.mode = match self.mode {
-            Mode::Speaking(_) | Mode::Paused(_) => Mode::Ready,
-            Mode::Dictating => Mode::Text,
+            Mode::Speaking(_) | Mode::Paused(_) if !self.one_shot => Mode::Ready,
+            Mode::Speaking(_) | Mode::Paused(_) | Mode::Dictating | Mode::DictationPaused => {
+                Mode::Text
+            }
             _ => return false,
         };
+        self.one_shot = false;
         true
+    }
+
+    /// Even two destinations with the same audio capability must not
+    /// share a take. The text editor can hide a suspended voice draft.
+    pub fn discard_recording(&mut self) {
+        self.cancel_voice();
+        self.parked_seconds = None;
     }
 
     pub fn toggle_voice(&mut self) -> bool {
         if self.mode != Mode::Text {
+            self.parked_seconds = match self.mode {
+                Mode::Dictating | Mode::DictationPaused => Some(0),
+                _ => self.voice_seconds(),
+            };
             self.voice_selection = None;
+            self.one_shot = false;
             self.mode = Mode::Text;
             return true;
         }
         self.command().is_none() && self.begin_speech()
+    }
+
+    /// Alt+V borrows the voice surface until this instruction is admitted.
+    /// Repeated gestures must not replace audio still awaiting submission.
+    pub fn voice_once(&mut self) -> bool {
+        if !self.begin_speech() {
+            return false;
+        }
+        self.one_shot = self.native();
+        true
     }
 
     /// A keyword may interrupt a command picker or a typed draft. Park
@@ -621,7 +716,11 @@ impl Input {
         }
         self.mode = match self.voice {
             Voice::Unavailable => return false,
-            Voice::Native => Mode::Speaking(0),
+            Voice::Native => self
+                .parked_seconds
+                .take()
+                .map_or(Mode::Speaking(0), Mode::Paused),
+            Voice::Dictation if self.parked_seconds.take().is_some() => Mode::DictationPaused,
             Voice::Dictation => Mode::Dictating,
         };
         true
@@ -632,7 +731,7 @@ impl Input {
             Mode::Ready => VoiceUi::Ready,
             Mode::Speaking(_) => VoiceUi::Speaking,
             Mode::Paused(_) => VoiceUi::Paused,
-            Mode::Dictating => VoiceUi::Dictating,
+            Mode::Dictating | Mode::DictationPaused => VoiceUi::Dictating,
             Mode::Text
                 if self.voice == Voice::Unavailable
                     || self.action() == Action::Voice
@@ -651,7 +750,7 @@ impl Input {
 
     pub fn action(&self) -> Action {
         let draft = match self.mode {
-            Mode::Dictating => return Action::Transcribe,
+            Mode::Dictating | Mode::DictationPaused => return Action::Transcribe,
             Mode::Speaking(_) | Mode::Paused(_) => true,
             Mode::Ready => false,
             Mode::Text => self.has_draft() || !self.pending.is_empty(),
@@ -753,7 +852,9 @@ impl Input {
         *self = Self {
             task,
             voice: self.voice,
-            mode: if self.native() {
+            parked_seconds: self.parked_seconds,
+            literal: self.native() && self.literal,
+            mode: if self.native() && !self.one_shot {
                 Mode::Ready
             } else {
                 Mode::Text
@@ -789,6 +890,36 @@ impl Input {
 
     pub fn empty(&self) -> bool {
         self.text.is_empty() && self.pending.is_empty()
+    }
+
+    pub fn value(&self) -> &str {
+        &self.text
+    }
+
+    // In the middle of an address '@' is literal. After whitespace,
+    // punctuation or a non-Latin word it can start a file selection.
+    pub fn can_pick_file(&self) -> bool {
+        self.pending.is_empty()
+            && !self.overflow
+            && (self.native()
+                || self.selected()
+                || self.text[..self.cursor]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric()))
+    }
+
+    pub fn fill_text(&mut self, text: &str) {
+        if !self.native() && self.files.is_empty() && self.pending.is_empty() {
+            self.replace_text(0..self.text.len(), text);
+            self.literal = !self.text.is_empty();
+        }
+    }
+
+    pub fn recall_text(&mut self, value: &str) {
+        if self.insert_plain(value) {
+            self.literal = true;
+        }
     }
 
     pub fn selected(&self) -> bool {
@@ -1600,7 +1731,7 @@ impl Line {
             .into();
             files.clear();
             index = 0;
-        } else if input.empty() && input.mode != Mode::Dictating {
+        } else if input.empty() && input.voice_ui() != VoiceUi::Dictating {
             line.push_str(input.hint(self.chinese));
         } else if !input.pending.is_empty() {
             files.drain(input.file_range(&input.range()));
@@ -2030,6 +2161,53 @@ mod tests {
     }
 
     #[test]
+    fn a_single_voice_turn_parks_drafts_and_only_returns_to_text_on_admission_or_cancel() {
+        use crate::audio::State;
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.replace("keep");
+        input.step(false, true);
+        assert!(input.voice_once());
+        assert!(!input.voice_once());
+        input.set_voice_seconds(9);
+        input.pause_recording();
+        assert_eq!(input.activate(true), Some(Action::Send));
+        assert!(!input.native());
+        assert_eq!(&input.text[input.range()], "p");
+        assert!(input.voice_once());
+        assert!(input.cancel_voice());
+        assert!(!input.native());
+        assert!(input.toggle_voice());
+        input.set_voice_seconds(7);
+        assert!(input.toggle_voice());
+        assert_eq!(input.device_state(), State::Paused);
+        assert_eq!(input.recording(), State::Off);
+        assert!(input.toggle_voice());
+        assert_eq!(input.voice_seconds(), Some(7));
+        assert_eq!(input.recording(), State::Paused);
+        assert!(input.segment(Segment::Resume));
+        assert_eq!(input.recording(), State::Listening);
+        assert!(input.cancel_voice());
+        assert_eq!(input.device_state(), State::Off);
+    }
+
+    #[test]
+    fn a_parked_recording_must_not_follow_a_change_of_session() {
+        for voice in [Voice::Native, Voice::Dictation] {
+            let mut input = Input::default();
+            input.set_voice(voice);
+            input.replace("typed");
+            assert!(input.toggle_voice());
+            assert!(input.toggle_voice());
+            input.discard_recording();
+            assert_eq!(input.device_state(), crate::audio::State::Off);
+            assert!(input.toggle_voice());
+            assert_eq!(input.recording(), crate::audio::State::Listening);
+            assert_eq!(input.value(), "typed");
+        }
+    }
+
+    #[test]
     fn pausing_preserves_duration_and_retake_only_resets_the_audio() {
         let mut input = Input::default();
         input.set_voice(Voice::Native);
@@ -2037,7 +2215,9 @@ mod tests {
         input.step(false, true);
         assert!(input.toggle_voice());
         input.set_voice_seconds(5);
-        assert!(!input.segment(Segment::Retake));
+        assert!(input.segment(Segment::Retake));
+        assert_eq!(input.voice_seconds(), Some(0));
+        input.set_voice_seconds(5);
         assert!(input.segment(Segment::Pause));
         let Mode::Paused(duration) = input.mode else {
             unreachable!()
@@ -2094,7 +2274,10 @@ mod tests {
             assert!(input.segment(Segment::Pause));
             input.set_voice(Voice::Dictation);
             assert!(input.toggle_voice());
-            assert!(!input.segment(Segment::Pause));
+            assert!(input.segment(Segment::Pause));
+            assert_eq!(input.recording(), crate::audio::State::Paused);
+            assert!(input.segment(Segment::Resume));
+            assert!(input.segment(Segment::Retake));
             assert_eq!(input.action(), Action::Transcribe);
         }
     }

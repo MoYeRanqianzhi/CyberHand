@@ -527,7 +527,7 @@ impl App {
     /// and an agent's own narration must not authorize another submission.
     fn listen_target(&self) -> Option<Target> {
         if !self.monitor_microphone()
-            || self.input().recording() == audio::State::Paused
+            || self.input().device_state() == audio::State::Paused
             || self.input().hovering_files
             || self.input().overflow
             || !self.input().pending.is_empty()
@@ -884,6 +884,10 @@ mod tests {
         assert!(app.listen_target().is_none());
         assert!(!Activation::Keyword(None).begin(&mut app.parked));
         assert_eq!(app.parked.recording(), State::Paused);
+        assert!(app.parked.toggle_voice());
+        assert!(app.monitor_microphone());
+        assert!(app.listen_target().is_none());
+        assert_eq!(app.parked.device_state(), State::Paused);
         app.parked.set_voice(Voice::Dictation);
         assert!(Activation::Keyword(None).begin(&mut app.parked));
         assert_eq!(app.parked.recording(), State::Listening);

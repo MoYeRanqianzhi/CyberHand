@@ -1,5 +1,5 @@
-//! Desktop application. Hiding the editor releases its surfaces, previews
-//! and manual recording. Optional keyword detection belongs to the process.
+//! Desktop application. Hiding the editor releases surfaces and closes
+//! manual input devices. A paused recording stays in the editor's memory.
 mod audio;
 mod clipboard;
 mod controls;
@@ -8,6 +8,7 @@ mod focus;
 mod glass;
 mod input;
 mod palette;
+mod picker;
 mod placement;
 mod pointer;
 mod render;
@@ -38,7 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tray::{Event, Tray};
-use wake::{Chord, Shortcut, Wake};
+use wake::{Chord, Scope, Shortcut};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::{
     application::ApplicationHandler,
@@ -74,6 +75,8 @@ struct Preview {
     tooltip: tooltip::Tooltip,
     occluded: bool,
     panel: Panel,
+    picker: picker::Picker,
+    recall: picker::Recall,
     showcase: Option<show::Showcase>,
     refresh: bool,
     request: Option<Command>,
@@ -105,7 +108,7 @@ impl Preview {
                 .unwrap_or_default()
         };
         recorder.select(microphone);
-        let audio_error = recorder.set(input.recording()).err();
+        let audio_error = recorder.set(input.device_state()).err();
         if audio_error.is_some() {
             input.cancel_voice();
             recorder.discard();
@@ -204,6 +207,8 @@ impl Preview {
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
+            picker: Default::default(),
+            recall: Default::default(),
             showcase: None,
             refresh: true,
             request: None,
@@ -265,7 +270,7 @@ impl Preview {
     }
 
     fn microphone_failed(&mut self) {
-        if self.input.native() && self.recorder.snapshot().ready {
+        if self.recorder.snapshot().ready {
             self.input.pause_recording();
         } else {
             self.input.cancel_voice();
@@ -274,11 +279,11 @@ impl Preview {
 
     fn update(&mut self) {
         self.refresh = true;
-        if let Err(error) = self.recorder.set(self.input.recording()) {
+        if let Err(error) = self.recorder.set(self.input.device_state()) {
             eprintln!("Cannot start microphone: {error:#}");
             self.microphone_failed();
             // Neither pausing nor discarding needs to open an endpoint.
-            let _ = self.recorder.set(self.input.recording());
+            let _ = self.recorder.set(self.input.device_state());
             self.microphone_notice();
         }
         self.files_changed = false;
@@ -333,6 +338,7 @@ impl Preview {
     }
 
     fn draw(&mut self) -> Result<()> {
+        self.picker.poll(&mut self.panel, self.line.chinese);
         if self.files_changed {
             self.update();
         }
@@ -350,7 +356,7 @@ impl Preview {
                     self.update();
                     self.limit_notice();
                 } else {
-                    self.input.cancel_voice();
+                    self.input.pause_recording();
                     self.finish_dictation();
                 }
             }
@@ -446,14 +452,20 @@ impl Preview {
 
     fn choose(&mut self) {
         if let Some(cmd) = self.panel.accept() {
-            if self.panel.source.is_some() {
+            if let Command::Path(path, folder) = cmd {
+                self.pick_path(path, folder);
+                return;
+            }
+            if self.picker.line.is_some() {
+                self.end_picker();
+            } else if self.panel.source.is_some() {
                 self.input.set_command("");
             }
             self.panel = Panel::default();
             self.update();
             self.request = Some(cmd);
         } else if let Some(text) = self.panel.completion() {
-            self.input.set_command(&text);
+            self.set_query(&text);
             self.update();
         }
     }
@@ -471,14 +483,35 @@ impl Preview {
         self.request = Some(Command::Submit(Action::Transcribe));
     }
 
+    fn segment(&mut self, action: Segment) {
+        if action == Segment::Resume && self.recorder.snapshot().full {
+            self.limit_notice();
+        } else if self.input.segment(action) {
+            if action == Segment::Retake {
+                self.recorder.discard();
+            }
+            self.update();
+            if action == Segment::Pause && !self.input.native() {
+                self.notice("录音已暂停", "Recording paused");
+            }
+        }
+    }
+
     fn activate(&mut self, enter: bool) {
-        if self.input.command().is_some() || (self.panel.active() && self.panel.expires.is_none()) {
+        if self.picker.line.is_some()
+            || self.input.command().is_some()
+            || (self.panel.active() && self.panel.expires.is_none())
+        {
             self.choose();
             return;
         }
+        self.submit_draft(enter);
+    }
+
+    fn submit_draft(&mut self, enter: bool) {
         // An early click while the driver is negotiating a format must
         // not consume the parked attachments or start an empty task.
-        if self.input.native() && self.input.recording() != audio::State::Off {
+        if self.input.recording() != audio::State::Off {
             let snapshot = self.recorder.snapshot();
             if snapshot.failed || !snapshot.ready {
                 self.notice("尚未收到录音，请稍候或重录", "No audio yet. Wait or retry");
@@ -617,6 +650,7 @@ impl Preview {
                 self.update();
             }
             WindowEvent::DroppedFile(path) => {
+                self.end_picker();
                 if self.input.attach(path) {
                     self.dropped = Some(Instant::now());
                 }
@@ -670,6 +704,11 @@ impl Preview {
             }
             // Disabling the IME does not retract events already queued
             // for the old editor. The voice strip has its own byte offsets.
+            WindowEvent::Ime(event) if self.picker.line.is_some() => {
+                if self.picker.line.as_mut().unwrap().ime(event) {
+                    self.update();
+                }
+            }
             WindowEvent::Ime(event) if !self.input.native() => {
                 if self.input.ime(event) {
                     self.update();
@@ -679,13 +718,23 @@ impl Preview {
                 event: key,
                 is_synthetic: false,
                 ..
-            } if key.state.is_pressed() && self.input.pending.is_empty() => {
+            } if key.state.is_pressed()
+                && self.input.pending.is_empty()
+                && self
+                    .picker
+                    .line
+                    .as_ref()
+                    .is_none_or(|l| l.pending.is_empty()) =>
+            {
                 match key.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => {
                         if key.repeat {
                             return Ok(());
                         }
-                        if self.panel.expires.is_some() && self.input.cancel_voice() {
+                        if self.picker.line.is_some() {
+                            self.end_picker();
+                            self.update();
+                        } else if self.panel.expires.is_some() && self.input.cancel_voice() {
                             // An informational toast never takes precedence
                             // over an explicit request to stop recording.
                             self.panel = Panel::default();
@@ -704,14 +753,16 @@ impl Preview {
                         return Ok(());
                     }
                     Key::Named(direction @ (NamedKey::ArrowDown | NamedKey::ArrowUp))
-                        if self.panel.active() =>
+                        if self.panel.active() && self.panel.expires.is_none() =>
                     {
                         self.panel.step(direction == NamedKey::ArrowDown);
                         return Ok(());
                     }
                     Key::Named(NamedKey::Tab) if self.panel.active() => {
-                        if let Some(text) = self.panel.completion() {
-                            self.input.set_command(&text);
+                        if self.picker.files() {
+                            self.choose();
+                        } else if let Some(text) = self.panel.completion() {
+                            self.set_query(&text);
                             self.update();
                         }
                         return Ok(());
@@ -719,6 +770,53 @@ impl Preview {
                     Key::Named(NamedKey::Enter) => {
                         if !key.repeat {
                             self.activate(true);
+                        }
+                        return Ok(());
+                    }
+                    _ if self.picker.line.is_some() => {
+                        let line = self.picker.line.as_mut().unwrap();
+                        if line.edit_key(&key, self.modifiers) {
+                            self.update();
+                        }
+                        return Ok(());
+                    }
+                    Key::Character("/")
+                        if !key.repeat
+                            && (self.input.device_state() != audio::State::Off
+                                || self.input.native()
+                                || self.modifiers.control_key()) =>
+                    {
+                        self.start_picker("/");
+                        return Ok(());
+                    }
+                    _ if !key.repeat
+                        && (key.text.as_deref() == Some("@")
+                            || key.logical_key == Key::Character("@".into()))
+                        && self.input.can_pick_file() =>
+                    {
+                        self.start_picker("@");
+                        return Ok(());
+                    }
+                    Key::Named(direction @ (NamedKey::ArrowDown | NamedKey::ArrowUp))
+                        if !self.input.native() =>
+                    {
+                        let older = direction == NamedKey::ArrowUp;
+                        if self.recall.step(&mut self.input, older) {
+                            self.update();
+                        } else if self.input.empty() {
+                            self.request = Some(Command::History(false));
+                        }
+                        return Ok(());
+                    }
+                    Key::Named(n @ (NamedKey::ArrowLeft | NamedKey::ArrowRight))
+                        if self.input.native() || self.modifiers.alt_key() =>
+                    {
+                        if self
+                            .input
+                            .file_arrow(n == NamedKey::ArrowRight, self.modifiers.alt_key())
+                        {
+                            self.update();
+                            self.tooltip.aim(self.input.selected_file());
                         }
                         return Ok(());
                     }
@@ -911,14 +1009,7 @@ impl Preview {
                             Target::Segment(action)
                                 if !self.panel.active() || self.panel.expires.is_some() =>
                             {
-                                if action == Segment::Resume && self.recorder.snapshot().full {
-                                    self.limit_notice();
-                                } else if self.input.segment(action) {
-                                    if action == Segment::Retake {
-                                        self.recorder.discard();
-                                    }
-                                    self.update();
-                                }
+                                self.segment(action);
                             }
                             Target::Button => self.activate(false),
                             _ => {}
@@ -981,8 +1072,7 @@ struct App {
     engine: runtime::Engine,
     pasting: Option<(WindowId, Instant)>,
     delivery: Option<delivery::Window>,
-    sequence: wake::Sequence,
-    attach_sequence: wake::Sequence,
+    shortcuts: wake::Shortcuts,
     selecting: bool,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
 }
@@ -1051,6 +1141,7 @@ impl App {
                 // No stale picker, click release or preview can compete
                 // with the first spoken syllable for the visible surface.
                 v.panel = Panel::default();
+                v.picker.set("");
                 v.showcase = None;
                 v.pressed = None;
                 v.dragging = false;
@@ -1108,7 +1199,9 @@ impl App {
     }
 
     fn panel(&mut self, events: &ActiveEventLoop, panel: Panel) -> Result<()> {
-        self.show(events)?;
+        if self.preview.is_none() {
+            self.show(events)?;
+        }
         let v = self.preview.as_mut().unwrap();
         v.tooltip.aim(None);
         if v.showcase.take().is_some() {
@@ -1129,11 +1222,126 @@ impl App {
         tray.as_mut().context("no desktop listener")?.bind(keys)
     }
 
+    fn shortcut_scope(&self) -> Scope {
+        let (state, voice) = if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting())
+        {
+            (question.recording(), question.supports_voice())
+        } else {
+            (
+                self.input().recording(),
+                self.controls.voice() != input::Voice::Unavailable,
+            )
+        };
+        match state {
+            audio::State::Listening => Scope::Listening,
+            audio::State::Paused => Scope::Paused,
+            audio::State::Off if voice => Scope::Voice,
+            audio::State::Off => Scope::Text,
+        }
+    }
+
+    // Bringing a window back is deliberately free of input side effects.
+    // A focus gesture must not dismiss a question or submit a recording.
+    fn focus_surface(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        self.reveal_spoken_question(events)?;
+        if let Some(window) = &self.delivery
+            && (window.waiting() || self.preview.is_none() || !window.focused())
+        {
+            return window.focus();
+        }
+        if let Some(view) = &self.preview {
+            if let Some(card) = &view.showcase {
+                return tooltip::Popup::focus(&card.window);
+            }
+            view.focus();
+            return Ok(());
+        }
+        self.show(events)
+    }
+
+    fn send_input(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if self.engine.preparing || self.engine.dictation.is_some() {
+            return Ok(());
+        }
+        if let Some(v) = &mut self.preview {
+            if v.input.command().is_some() {
+                return Ok(());
+            }
+            v.end_picker();
+            // Enter semantics avoid starting an empty turn or stopping a
+            // running one when a second global hotkey arrives late.
+            v.submit_draft(true);
+            if let Some(command) = v.request.take() {
+                return self.execute(events, command);
+            }
+        }
+        Ok(())
+    }
+
+    fn shortcut(&mut self, events: &ActiveEventLoop, shortcut: Shortcut) -> Result<()> {
+        self.menu = None;
+        match shortcut {
+            Shortcut::ForceStop => {
+                self.emergency_stop();
+                return Ok(());
+            }
+            Shortcut::Focus => return self.focus_surface(events),
+            Shortcut::Attach => {
+                if let Err(error) = self.select_files() {
+                    eprintln!("Cannot start file selection: {error}");
+                }
+                return Ok(());
+            }
+            _ if self.engine.preparing || self.engine.dictation.is_some() => return Ok(()),
+            _ => {}
+        }
+        self.reveal_spoken_question(events)?;
+        if self.delivery.as_ref().is_some_and(|v| v.waiting()) {
+            return self.answer_shortcut(shortcut);
+        }
+        if shortcut == Shortcut::Wake {
+            if self.preview.as_ref().is_some_and(|view| {
+                view.input.recording() != audio::State::Off
+                    || (!view.input.native()
+                        && !view.input.empty()
+                        && view.input.command().is_none()
+                        && view.picker.line.is_none()
+                        && (!view.panel.active() || view.panel.expires.is_some()))
+            }) {
+                return self.send_input(events);
+            }
+            return self.wake_editor(events, true);
+        }
+        if self.preview.is_none() {
+            if !matches!(shortcut, Shortcut::ToggleInput | Shortcut::VoiceOnce) {
+                return Ok(());
+            }
+            self.show(events)?;
+        }
+        let v = self.preview.as_mut().unwrap();
+        match shortcut {
+            Shortcut::ToggleInput | Shortcut::VoiceOnce => {
+                let changed = if shortcut == Shortcut::VoiceOnce {
+                    v.input.voice_once()
+                } else {
+                    v.input.toggle_voice()
+                };
+                if changed {
+                    v.update();
+                }
+            }
+            Shortcut::Pause => v.segment(Segment::Pause),
+            Shortcut::Resume => v.segment(Segment::Resume),
+            Shortcut::Retake => v.segment(Segment::Retake),
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn reload(&mut self) -> Result<()> {
         self.clear_listener();
         self.voice_failed = false;
-        self.sequence = wake::Sequence::default();
-        self.attach_sequence = wake::Sequence::default();
+        self.shortcuts = wake::Shortcuts::default();
         self.controls
             .reload(|keys| Self::bind(&mut self.tray, keys))
     }
@@ -1148,15 +1356,18 @@ impl App {
         let mut requested = None;
         if let Setting::Shortcut(kind, next) = &setting {
             let previous = app.bindings().map_err(SettingsError::Register)?;
-            let keys = match kind {
-                Shortcut::Wake => Wake::bindings(next.as_ref(), app.attach.as_ref()),
-                Shortcut::Attach => Wake::bindings(app.wake.as_ref(), next.as_ref()),
+            let mut candidate = app.clone();
+            candidate.set_shortcut(*kind, next.clone());
+            candidate.validate().map_err(SettingsError::Register)?;
+            let keys = candidate.bindings().map_err(SettingsError::Register)?;
+            // Probe the new chord even when its action is dormant. Keep
+            // the old wake key reserved until persistence succeeds.
+            let mut probe = previous.clone();
+            if let Some(next) = next {
+                probe.extend_from_slice(&next.keys);
             }
-            .map_err(SettingsError::Register)?;
-            // Reserve both bindings until the write commits. A busy key
-            // or a read-only file must leave the old shortcut usable.
-            Self::bind(&mut self.tray, &[previous.as_slice(), &keys].concat())
-                .map_err(SettingsError::Register)?;
+            Self::bind(&mut self.tray, &probe).map_err(SettingsError::Register)?;
+            self.shortcuts = wake::Shortcuts::default();
             requested = Some((previous, keys));
         }
         if save
@@ -1170,8 +1381,6 @@ impl App {
         }
         if let Some((_, keys)) = requested {
             Self::bind(&mut self.tray, &keys).map_err(SettingsError::Register)?;
-            self.sequence = wake::Sequence::default();
-            self.attach_sequence = wake::Sequence::default();
             self.controls.wake_failed = false;
         }
         match setting {
@@ -1179,8 +1388,7 @@ impl App {
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::VoiceWake(true) => self.set_voice_wake(true),
             Setting::VoiceWake(false) => {}
-            Setting::Shortcut(Shortcut::Wake, wake) => self.controls.app.wake = wake,
-            Setting::Shortcut(Shortcut::Attach, attach) => self.controls.app.attach = attach,
+            Setting::Shortcut(kind, wake) => self.controls.app.set_shortcut(kind, wake),
             Setting::Microphone(device) => {
                 // Change the active interval only after a requested save
                 // succeeds. A write error leaves the current mic live.
@@ -1205,7 +1413,10 @@ impl App {
         if self.engine.preparing
             && !matches!(
                 cmd,
-                Show | Stop | ConfirmExit | Apply(Setting::VoiceWake(false), _)
+                Show | Stop
+                    | Key(Shortcut::ForceStop | Shortcut::Focus)
+                    | ConfirmExit
+                    | Apply(Setting::VoiceWake(false), _)
             )
         {
             if let Some(v) = &mut self.preview {
@@ -1218,6 +1429,37 @@ impl App {
         match cmd {
             Submit(action) => self.submit(events, Some(action))?,
             Show => self.wake_editor(events, false)?,
+            Send => self.send_input(events)?,
+            Key(shortcut) => self.shortcut(events, shortcut)?,
+            Voice(enabled) => {
+                if self.preview.is_none() {
+                    self.show(events)?;
+                }
+                let v = self.preview.as_mut().unwrap();
+                let voice = v.input.native() || v.input.recording() != audio::State::Off;
+                if enabled != voice && v.input.toggle_voice() {
+                    v.update();
+                }
+            }
+            Attach => {
+                if self.preview.is_none() {
+                    self.show(events)?;
+                }
+                let v = self.preview.as_mut().unwrap();
+                v.start_picker("@");
+                v.refresh_picker(&self.controls);
+            }
+            Path(_, _) => {}
+            History(menu) => self.recall(events, menu)?,
+            Recall(text) => {
+                if let Some(view) = &mut self.preview {
+                    if view.input.native() {
+                        view.input.toggle_voice();
+                    }
+                    view.input.recall_text(&text);
+                    view.update();
+                }
+            }
             Hide if c.available => {
                 if self
                     .preview
@@ -1248,9 +1490,9 @@ impl App {
                         self.unmapping = Some(v.window);
                     }
                     v.lens.suspend();
-                    v.recorder.discard();
+                    v.input.pause_recording();
+                    v.recorder.set(v.input.device_state())?;
                     v.input.pending.clear();
-                    v.input.cancel_voice();
                     v.input.hovering_files = false;
                     self.parked = v.input;
                     self.resources = Some(Resources {
@@ -1367,6 +1609,20 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if !self.shortcuts.unavailable.is_empty() {
+                    let names = self
+                        .shortcuts
+                        .unavailable
+                        .iter()
+                        .filter_map(|kind| c.app.shortcut(*kind))
+                        .map(wake::Wake::label)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    status = format!(
+                        "{} {names}    {status}",
+                        c.tr("快捷键冲突", "Shortcut conflict")
+                    );
+                }
                 if let Some((attempt, delay)) = self
                     .engine
                     .run
@@ -1438,8 +1694,12 @@ impl App {
                             .as_mut()
                             .map_or(&mut self.parked, |v| &mut v.input);
                         input.task = Task::Idle;
-                        input.cancel_voice();
+                        input.discard_recording();
+                        if let Some(resources) = &mut self.resources {
+                            resources.recorder.discard();
+                        }
                         if let Some(v) = &mut self.preview {
+                            v.recall = Default::default();
                             v.update();
                         }
                     }
@@ -1457,6 +1717,7 @@ impl App {
             Continue => {}
             Model(_) | Effort(_, _) | Reload => {
                 let previous = c.app.pinned_session.clone();
+                let previous_model = c.selected.clone();
                 let destination = matches!(cmd, Model(_) | Reload);
                 let result = match cmd {
                     Model(id) => self.controls.model(&id),
@@ -1469,9 +1730,21 @@ impl App {
                     self.voice_failed = false;
                 }
                 let c = &self.controls;
+                if previous != c.app.pinned_session || previous_model != c.selected {
+                    self.preview
+                        .as_mut()
+                        .map_or(&mut self.parked, |v| &mut v.input)
+                        .discard_recording();
+                    if let Some(resources) = &mut self.resources {
+                        resources.recorder.discard();
+                    }
+                }
                 if previous != c.app.pinned_session {
                     self.engine.conversation = Default::default();
                     self.delivery = None;
+                    if let Some(v) = &mut self.preview {
+                        v.recall = Default::default();
+                    }
                     self.preview
                         .as_mut()
                         .map_or(&mut self.parked, |v| &mut v.input)
@@ -1619,11 +1892,7 @@ impl App {
             if query.is_some() || !v.input.empty() || v.input.native() || task != v.input.task {
                 v.showcase = None;
             }
-            if query != v.panel.source.as_deref() || query.is_none() {
-                v.panel = query
-                    .map(|s| Panel::query(&self.controls, v.input.task, s))
-                    .unwrap_or_default();
-            }
+            v.refresh_picker(&self.controls);
         }
         if task != v.input.task {
             self.sync_tray();
@@ -1673,6 +1942,10 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
+            Event::History(window, changed, id, menu, result) => {
+                self.history_loaded(window, changed, id, menu, result);
+                None
+            }
             Event::Agent(id, signal) => {
                 let result = self.agent_event(events, id, signal);
                 self.check(events, result);
@@ -1711,12 +1984,19 @@ impl ApplicationHandler<Event> for App {
                         .filter(|v| v.window.id() == id && v.changed == before)
                     {
                         let pasted = match result {
+                            Ok(clipboard::Clip::Text(text)) if v.picker.line.is_some() => {
+                                v.picker.line.as_mut().unwrap().insert_plain(&text)
+                            }
+                            _ if v.picker.line.is_some() => false,
                             Ok(clipboard::Clip::Text(text)) => v.input.insert_plain(&text),
                             Ok(clipboard::Clip::Image(bytes)) => v.input.paste_image(bytes),
                             Ok(clipboard::Clip::Files(paths)) => v.input.attach_files(paths),
                             Err(_) => false,
                         };
                         v.update();
+                        if v.picker.line.is_some() {
+                            v.refresh_picker(&self.controls);
+                        }
                         if !pasted {
                             v.notice("无法粘贴此内容", "Cannot paste this content");
                         }
@@ -1726,54 +2006,37 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Invoke(cmd) => Some(cmd),
             Event::Shortcut(key, time) => {
-                if let Some(kind) = self
+                let scope = self.shortcut_scope();
+                let matched = self.shortcuts.press(&self.controls.app, scope, key, time);
+                if matched == Some(Shortcut::ForceStop) && self.engine.run.is_some() {
+                    Some(Command::Key(Shortcut::ForceStop))
+                } else if let Some(kind) = self
                     .preview
                     .as_ref()
                     .filter(|v| v.window.has_focus())
                     .and_then(|v| v.panel.capture)
                 {
                     Some(Command::Capture(kind, Some(key)))
-                } else if self
-                    .controls
-                    .app
-                    .wake
-                    .as_ref()
-                    .is_some_and(|w| self.sequence.press(w, key, time))
-                {
-                    self.attach_sequence = wake::Sequence::default();
-                    self.menu = None;
-                    let result = self.wake_editor(events, true);
-                    self.check(events, result);
-                    None
-                } else if self
-                    .controls
-                    .app
-                    .attach
-                    .as_ref()
-                    .is_some_and(|w| self.attach_sequence.press(w, key, time))
-                {
-                    if let Err(error) = self.select_files() {
-                        eprintln!("Cannot start file selection: {error}");
-                    }
-                    None
                 } else {
-                    None
+                    matched.map(Command::Key)
                 }
             }
             #[cfg(target_os = "linux")]
             Event::WakeLost => {
                 self.controls.wake_failed = true;
-                self.controls.app.wake = None;
-                self.controls.app.attach = None;
+                for kind in Shortcut::ALL {
+                    self.controls.app.set_shortcut(kind, None);
+                }
                 Some(Command::Show)
             }
             #[cfg(target_os = "linux")]
             Event::RecallLost => {
                 self.controls.available = false;
                 if let Some(v) = &mut self.preview
-                    && let Some(query) = v.input.command()
+                    && (v.input.command().is_some() || v.picker.line.is_some())
                 {
-                    v.panel = Panel::query(&self.controls, v.input.task, query);
+                    v.panel.source = None;
+                    v.refresh_picker(&self.controls);
                     v.window.request_redraw();
                 }
                 self.preview.is_none().then_some(Command::Show)
@@ -1825,6 +2088,10 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() {
+            let scope = self.shortcut_scope();
+            self.shortcuts.sync(&self.controls.app, scope, |keys| {
+                Self::bind(&mut self.tray, keys)
+            });
             let result = self.sync_listener(events);
             self.check(events, result);
         }

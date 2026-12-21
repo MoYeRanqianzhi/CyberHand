@@ -137,6 +137,23 @@ impl Controls {
                 )
             },
         ];
+        for (kind, zh, en) in [
+            (Shortcut::Focus, "恢复焦点", "Restore focus"),
+            (Shortcut::ForceStop, "强制停止任务", "Emergency stop"),
+            (Shortcut::ToggleInput, "切换输入方式", "Switch input mode"),
+            (Shortcut::VoiceOnce, "单次语音输入", "Voice once"),
+            (Shortcut::Pause, "暂停录音", "Pause recording"),
+            (Shortcut::Resume, "继续录音", "Resume recording"),
+            (Shortcut::Retake, "重录", "Record again"),
+        ] {
+            rows.push(Item {
+                hint: self
+                    .app
+                    .shortcut(kind)
+                    .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
+                ..Item::new(tr(zh, en), Command::Capture(kind, None))
+            });
+        }
         if let Some(service) = &self.app.voice_wake {
             let label = if service.enabled {
                 tr("关闭语音唤醒", "Turn off voice wake")
@@ -235,11 +252,7 @@ impl Controls {
     pub fn shortcuts(&self, shortcut: Shortcut, candidate: Option<Chord>) -> Panel {
         let mut rows = Vec::new();
         let apply = |wake| Command::Apply(Setting::Shortcut(shortcut, wake), true);
-        let current = match shortcut {
-            Shortcut::Wake => &self.app.wake,
-            Shortcut::Attach => &self.app.attach,
-        };
-        let interval = current.as_ref().map_or(400, |w| w.interval_ms);
+        let interval = self.app.shortcut(shortcut).map_or(400, |w| w.interval_ms);
         if let Some(chord) = candidate {
             for count in 1..=2 {
                 let w = Wake {

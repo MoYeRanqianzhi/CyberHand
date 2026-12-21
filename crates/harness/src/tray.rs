@@ -15,6 +15,13 @@ mod linux;
 pub use linux::Tray;
 
 pub enum Event {
+    History(
+        winit::window::WindowId,
+        std::time::Instant,
+        String,
+        bool,
+        anyhow::Result<crate::picker::Recall>,
+    ),
     Agent(u64, crate::runtime::Signal),
     Transcript(u64, anyhow::Result<String>),
     Spoken(u64, anyhow::Result<()>),

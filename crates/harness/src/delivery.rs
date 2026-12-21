@@ -300,6 +300,7 @@ enum Decision {
 enum Hint {
     Ready,
     Listening,
+    Paused,
     Full,
     NoSamples,
     Microphone,
@@ -315,6 +316,7 @@ impl Hint {
         let (zh, en) = match self {
             Self::Ready => ("Esc  取消", "Esc  Cancel"),
             Self::Listening => ("正在录音，Esc 取消录音", "Recording… Esc to cancel"),
+            Self::Paused => ("已暂停，Enter 提交", "Paused. Enter to submit"),
             Self::Full => (
                 "已达录音上限，Esc 取消录音",
                 "Recording full. Esc to cancel",
@@ -398,6 +400,14 @@ impl Window {
         self.recording != audio::State::Off
     }
 
+    pub fn recording(&self) -> audio::State {
+        self.recording
+    }
+
+    pub fn supports_voice(&self) -> bool {
+        self.voice != Voice::Unavailable && self.transcription.is_none()
+    }
+
     /// A keyword without a turn service and an explicit microphone click
     /// both leave the final submit gesture to the person answering.
     pub fn start_recording(&mut self, device: Option<&str>) {
@@ -454,6 +464,10 @@ impl Window {
 
     pub fn focus(&self) -> Result<()> {
         Popup::focus(&self.window)
+    }
+
+    pub fn focused(&self) -> bool {
+        self.window.has_focus()
     }
 
     fn restore_focus(&mut self) {
@@ -687,6 +701,17 @@ impl Window {
         self.repaint_body();
     }
 
+    fn copy_file(&mut self, index: usize) {
+        if let Some((prev, _)) = self.copied.take() {
+            self.copy_label(prev, None);
+        }
+        let ok = self.page.files[index]
+            .to_str()
+            .is_some_and(|text| crate::clipboard::copy(&self.window, text).is_ok());
+        self.copy_label(index, Some(ok));
+        self.copied = Some((index, Instant::now() + Duration::from_secs(2)));
+    }
+
     fn drag_scrollbar(&mut self) {
         let thumb = self.page.thumb();
         let y = self.y - self.grab - self.page.start - thumb * 0.5;
@@ -808,16 +833,7 @@ impl Window {
                         Hit::Submit if self.frame.action == Action::Send => {
                             return Ok(Decision::Submit);
                         }
-                        Hit::File(i) => {
-                            if let Some((prev, _)) = self.copied.take() {
-                                self.copy_label(prev, None);
-                            }
-                            let ok = self.page.files[i].to_str().is_some_and(|text| {
-                                crate::clipboard::copy(&self.window, text).is_ok()
-                            });
-                            self.copy_label(i, Some(ok));
-                            self.copied = Some((i, Instant::now() + Duration::from_secs(2)));
-                        }
+                        Hit::File(i) => self.copy_file(i),
                         Hit::Mic if self.transcription.is_some() => {
                             return Ok(Decision::CancelVoice);
                         }
@@ -849,6 +865,19 @@ impl Window {
                     }
                     Key::Named(NamedKey::PageDown) => self.scroll(self.page.height),
                     Key::Named(NamedKey::PageUp) => self.scroll(-self.page.height),
+                    // First press copies the first path. Subsequent presses
+                    // within the feedback interval cycle through the files.
+                    Key::Character("c" | "C")
+                        if self.modifiers.control_key()
+                            && self.modifiers.shift_key()
+                            && !key.repeat
+                            && !self.page.files.is_empty() =>
+                    {
+                        let index = self
+                            .copied
+                            .map_or(0, |(i, _)| (i + 1) % self.page.files.len());
+                        self.copy_file(index);
+                    }
                     _ if self.page.rows == 0 => {}
                     Key::Named(NamedKey::Enter)
                         if !key.repeat && self.frame.action == Action::Send =>
@@ -896,6 +925,7 @@ impl Window {
         self.transcription = None;
         let hint = match result {
             Ok(text) if self.editor.input.insert_plain(&text) => {
+                self.end_recording();
                 self.selected = self.page.rows - 1;
                 Hint::Ready
             }
@@ -962,6 +992,15 @@ impl App {
         match Window::open(events, &card, wait_for_reply, self.controls.voice(), gpu) {
             Ok(mut view) => {
                 if wait_for_reply {
+                    // A question takes ownership of the recording gestures.
+                    // Suspend a live guidance take rather than recording a
+                    // private reply into the pre-existing editor as well.
+                    if let Some(editor) = &mut self.preview
+                        && editor.input.recording() == audio::State::Listening
+                    {
+                        editor.input.pause_recording();
+                        editor.update();
+                    }
                     view.reply = Some(reply);
                 } else if let Some(job) = &mut self.engine.playback {
                     job.receipt = Some(reply);
@@ -981,8 +1020,56 @@ impl App {
     }
 
     pub fn delivery_event(&mut self, _events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        let decision = self.delivery.as_mut().unwrap().event(event)?;
+        self.delivery_decision(decision)
+    }
+
+    // A focused editor and an answer can coexist. Global recording keys
+    // belong to the outstanding question until its reply has been delivered.
+    pub fn answer_shortcut(&mut self, key: crate::Shortcut) -> Result<()> {
+        use crate::Shortcut;
+        use audio::State;
+        let voice = self.input().native();
+        let Some(view) = self.delivery.as_mut().filter(|v| v.waiting()) else {
+            return Ok(());
+        };
+        if !view.supports_voice() {
+            return view.focus();
+        }
+        match key {
+            Shortcut::Wake if view.has_take() => self.delivery_decision(Decision::Submit),
+            Shortcut::Wake if !voice => view.focus(),
+            Shortcut::ToggleInput if view.has_take() => {
+                self.delivery_decision(Decision::CancelVoice)
+            }
+            Shortcut::VoiceOnce | Shortcut::ToggleInput | Shortcut::Wake if !view.has_take() => {
+                view.focus()?;
+                self.delivery_decision(Decision::Microphone)
+            }
+            Shortcut::Pause if view.recording == State::Listening => {
+                view.manual_reply();
+                if view.recorder.set(State::Paused).is_ok() {
+                    view.recording = State::Paused;
+                    view.hint(Hint::Paused);
+                }
+                Ok(())
+            }
+            Shortcut::Resume if view.recording == State::Paused => {
+                view.start_recording(self.controls.app.microphone.as_deref());
+                Ok(())
+            }
+            Shortcut::Retake if view.has_take() => {
+                view.end_recording();
+                view.start_recording(self.controls.app.microphone.as_deref());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn delivery_decision(&mut self, decision: Decision) -> Result<()> {
         let view = self.delivery.as_mut().unwrap();
-        match view.event(event)? {
+        match decision {
             Decision::Stay => return Ok(()),
             Decision::CancelVoice => {
                 if view.transcription.take().is_some() {
@@ -1008,14 +1095,16 @@ impl App {
                 return Ok(());
             }
             Decision::Microphone | Decision::Submit if view.has_take() => {
+                if view.transcription.is_some() {
+                    return Ok(());
+                }
                 view.manual_reply();
                 let Ok(take) = view.recorder.export() else {
-                    view.end_recording();
                     view.hint(Hint::NoSamples);
                     return Ok(());
                 };
-                view.end_recording();
                 if view.voice == Voice::Dictation {
+                    view.recording = audio::State::Paused;
                     if let Some(service) = self.controls.app.transcription.clone()
                         && let Ok(id) =
                             self.engine
@@ -1027,6 +1116,7 @@ impl App {
                     }
                     return Ok(());
                 }
+                view.end_recording();
                 view.restore_focus();
                 if let Some(reply) = view.reply.take() {
                     std::thread::Builder::new()

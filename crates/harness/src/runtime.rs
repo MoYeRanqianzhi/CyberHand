@@ -17,6 +17,8 @@ use std::{path::PathBuf, thread};
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
+pub const CONTINUE: &str = "Continue the stopped task. Verify any partial effects before resuming.";
+
 pub enum Fragment {
     Text(String),
     File(PathBuf),
@@ -98,7 +100,7 @@ pub struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        self.control.stop();
+        self.control.force_stop();
         // Native input and shell guards must finish dropping before the
         // desktop process exits. The UI does not join during normal work.
         if let Some(worker) = self.worker.take() {
@@ -126,6 +128,10 @@ pub struct Engine {
     pub conversation: interaction::Conversation,
     pub run: Option<Run>,
     pub preparing: bool,
+    // The old worker may still hold the journal for a text-only closing
+    // report. A single explicit Continue can interrupt that report, but
+    // no replacement worker starts until its predecessor has released it.
+    resume_after_stop: Option<Command>,
     pub(super) preserve_draft: bool,
     pub dictation: Option<Dictation>,
     pub playback: Option<crate::speech::Playback>,
@@ -275,6 +281,15 @@ use winit::event_loop::ActiveEventLoop;
 
 impl App {
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
+        if self.input().task == Task::Stopped
+            && let Some(run) = self.engine.run.as_ref().filter(|run| run.stopping)
+            && matches!(action, None | Some(Action::Start))
+        {
+            self.engine.resume_after_stop = Some(action.map_or(Command::Continue, Command::Submit));
+            self.engine.preparing = true;
+            run.control.force_stop();
+            return Ok(());
+        }
         let result = self.prepare(action);
         if let Err(error) = result {
             self.request_problem(events, error)?;
@@ -296,7 +311,7 @@ impl App {
                 .clone()
                 .context("no transcription service")?;
             let take = view.recorder.export()?;
-            view.input.cancel_voice();
+            view.input.pause_recording();
             view.update();
             self.engine
                 .transcribe(service, take, self.controls.stop.clone())?;
@@ -319,9 +334,7 @@ impl App {
         let resume = recording.is_none() && parts.is_empty();
         if resume {
             ensure!(self.input().task == Task::Stopped, "nothing to send");
-            parts.push(Fragment::Text(
-                "Continue the stopped task. Verify any partial effects before resuming.".into(),
-            ));
+            parts.push(Fragment::Text(CONTINUE.into()));
         }
         self.engine.submit(
             &self.controls,
@@ -353,6 +366,7 @@ impl App {
         };
         if let Ok(text) = result {
             if v.input.insert_plain(&text) {
+                v.input.cancel_voice();
                 v.update();
             } else {
                 v.notice(
@@ -361,7 +375,10 @@ impl App {
                 );
             }
         } else {
-            v.notice("转写未完成，草稿已保留", "Dictation failed. Draft kept");
+            v.notice(
+                "转写未完成，录音和草稿已保留",
+                "Dictation failed. Audio and draft kept",
+            );
         }
     }
 
@@ -373,7 +390,7 @@ impl App {
         self.engine.stop();
         self.delivery = None;
         if let Some(view) = &mut self.preview {
-            view.input.cancel_voice();
+            view.input.pause_recording();
         }
         if self.engine.run.as_ref().is_some_and(|r| r.admitted) {
             self.set_task(Task::Stopping);
@@ -382,14 +399,36 @@ impl App {
         }
     }
 
+    pub fn emergency_stop(&mut self) {
+        // Even a pending closing report or approval must be interruptible.
+        // Suspend live keyword detection for this run so it cannot start
+        // another task until the person explicitly re-enables listening.
+        if self.engine.resume_after_stop.take().is_some() {
+            self.engine.preparing = false;
+        }
+        if let Some(run) = &self.engine.run {
+            run.control.force_stop();
+        }
+        self.set_voice_wake(false);
+        self.engine.playback = None;
+        self.engine.dictation = None;
+        self.stop_request();
+        if let Some(view) = &mut self.preview {
+            view.input.pause_recording();
+            view.update();
+        }
+        self.sync_tray();
+    }
+
     fn set_task(&mut self, task: Task) {
         if let Some(v) = self.preview.as_mut() {
             v.input.task = task;
             v.update();
             // A command typed while the worker was closing can become
             // available now. Refresh its menu without submitting it.
-            if let Some(text) = v.input.command() {
-                v.panel = Panel::query(&self.controls, task, text);
+            if v.input.command().is_some() || v.picker.line.is_some() {
+                v.panel.source = None;
+                v.refresh_picker(&self.controls);
             }
         } else {
             self.parked.task = task;
@@ -490,6 +529,9 @@ impl App {
                 .map_or(&mut self.parked, |v| &mut v.input);
             input.activate(false);
         }
+        if let Some(v) = &mut self.preview {
+            v.recall = Default::default();
+        }
         self.set_task(Task::Running);
         if self.controls.available {
             self.execute(events, Command::Hide)?;
@@ -544,9 +586,20 @@ impl App {
                     return Ok(());
                 }
                 self.stop_request();
+                // Native input is released before this event. Do not leave
+                // the editor showing Stop while a private report is pending.
+                self.engine.preparing = false;
+                self.set_task(Task::Stopped);
+                if self.preview.is_none() {
+                    self.show(events)?;
+                }
             }
             Signal::Guidance(message) => {
-                self.engine.preparing = false;
+                // A late file read from the cancelled turn must not unlock
+                // an editor already committed to the next submission.
+                if self.engine.resume_after_stop.is_none() {
+                    self.engine.preparing = false;
+                }
                 if !run.stopping {
                     match message.and_then(|m| run.control.steer(m)) {
                         Ok(()) => self.admitted(events)?,
@@ -574,7 +627,10 @@ impl App {
                     self.set_task(if stopped { Task::Stopped } else { Task::Idle });
                 }
                 if let Err(error) = result {
+                    self.engine.resume_after_stop = None;
                     self.request_problem(events, error)?;
+                } else if let Some(command) = self.engine.resume_after_stop.take() {
+                    self.execute(events, command)?;
                 }
             }
         }

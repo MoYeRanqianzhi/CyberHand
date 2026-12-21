@@ -14,11 +14,18 @@ use std::{collections::BTreeMap, path::Path};
 
 // Only the desktop application reads this file. Credentials are resolved
 // by the worker at request time, never by the tray or command picker.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
     pub wake: Option<Wake>,
     pub attach: Option<Wake>,
+    pub focus: Option<Wake>,
+    pub force_stop: Option<Wake>,
+    pub toggle_input: Option<Wake>,
+    pub voice_once: Option<Wake>,
+    pub pause_recording: Option<Wake>,
+    pub resume_recording: Option<Wake>,
+    pub retake_recording: Option<Wake>,
     pub glass_cursor: bool,
     // An explicit main journal is independent of the CLI's caller and directory.
     pub pinned_session: Option<String>,
@@ -35,6 +42,13 @@ impl Default for AppSettings {
         Self {
             wake: Some(Wake::default()),
             attach: Some(Shortcut::Attach.preset()),
+            focus: Some(Shortcut::Focus.preset()),
+            force_stop: Some(Shortcut::ForceStop.preset()),
+            toggle_input: Some(Shortcut::ToggleInput.preset()),
+            voice_once: Some(Shortcut::VoiceOnce.preset()),
+            pause_recording: Some(Shortcut::Pause.preset()),
+            resume_recording: Some(Shortcut::Resume.preset()),
+            retake_recording: Some(Shortcut::Retake.preset()),
             glass_cursor: true,
             pinned_session: None,
             microphone: None,
@@ -53,12 +67,55 @@ pub struct Speech {
 }
 
 impl AppSettings {
+    pub fn shortcut(&self, kind: Shortcut) -> Option<&Wake> {
+        match kind {
+            Shortcut::Wake => &self.wake,
+            Shortcut::Attach => &self.attach,
+            Shortcut::Focus => &self.focus,
+            Shortcut::ForceStop => &self.force_stop,
+            Shortcut::ToggleInput => &self.toggle_input,
+            Shortcut::VoiceOnce => &self.voice_once,
+            Shortcut::Pause => &self.pause_recording,
+            Shortcut::Resume => &self.resume_recording,
+            Shortcut::Retake => &self.retake_recording,
+        }
+        .as_ref()
+    }
+
+    pub fn set_shortcut(&mut self, kind: Shortcut, new: Option<Wake>) {
+        let binding = match kind {
+            Shortcut::Wake => &mut self.wake,
+            Shortcut::Attach => &mut self.attach,
+            Shortcut::Focus => &mut self.focus,
+            Shortcut::ForceStop => &mut self.force_stop,
+            Shortcut::ToggleInput => &mut self.toggle_input,
+            Shortcut::VoiceOnce => &mut self.voice_once,
+            Shortcut::Pause => &mut self.pause_recording,
+            Shortcut::Resume => &mut self.resume_recording,
+            Shortcut::Retake => &mut self.retake_recording,
+        };
+        *binding = new;
+    }
+
+    // Permanent registrations are independent of voice capability and
+    // must survive a busy recording shortcut or a model change.
     pub fn bindings(&self) -> Result<Vec<Chord>> {
         Wake::bindings(self.wake.as_ref(), self.attach.as_ref())
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.bindings()?;
+        let mut used = Vec::new();
+        for kind in Shortcut::ALL {
+            if let Some(gesture) = self.shortcut(kind) {
+                gesture.validate()?;
+                ensure!(
+                    !gesture.keys.iter().any(|k| used.contains(k)),
+                    "conflicting shortcut for {}",
+                    kind.field()
+                );
+                used.extend_from_slice(&gesture.keys);
+            }
+        }
         if let Some(service) = &self.voice_wake {
             service.validate()?;
         }
@@ -86,6 +143,13 @@ impl AppSettings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
+    Send,
+    Attach,
+    Path(std::path::PathBuf, bool),
+    History(bool),
+    Recall(String),
+    Key(Shortcut),
+    Voice(bool),
     Submit(Action),
     Hide,
     Help,
@@ -262,8 +326,9 @@ impl Controls {
             {
                 app.attach = None;
             } else {
-                app.wake = self.app.wake.take();
-                app.attach = self.app.attach.take();
+                for kind in Shortcut::ALL {
+                    app.set_shortcut(kind, self.app.shortcut(kind).cloned());
+                }
             }
         }
         self.stop = config.stop;
@@ -413,6 +478,33 @@ impl Controls {
         let mut items = vec![
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
+            ("attach", self.tr("选择文件", "Choose a file"), Attach),
+            (
+                "history",
+                self.tr("复用历史输入", "Reuse an earlier input"),
+                History(true),
+            ),
+            ("send", self.tr("发送当前输入", "Send draft"), Send),
+            (
+                "focus",
+                self.tr("恢复焦点", "Restore focus"),
+                Key(Shortcut::Focus),
+            ),
+            (
+                "force-stop",
+                self.tr("强制停止所有任务", "Stop all tasks immediately"),
+                Key(Shortcut::ForceStop),
+            ),
+            (
+                "text",
+                self.tr("切换到文字", "Switch to text"),
+                Voice(false),
+            ),
+            (
+                "shortcuts",
+                self.tr("设置快捷键", "Keyboard shortcuts"),
+                Settings,
+            ),
             (
                 "settings",
                 self.tr(
@@ -438,13 +530,41 @@ impl Controls {
                 Reload,
             ),
         ];
+        if self.voice() != crate::input::Voice::Unavailable {
+            items.extend([
+                ("voice", self.tr("语音输入", "Voice input"), Voice(true)),
+                (
+                    "voice-once",
+                    self.tr("单次语音", "Voice once"),
+                    Key(Shortcut::VoiceOnce),
+                ),
+                (
+                    "pause",
+                    self.tr("暂停录音", "Pause recording"),
+                    Key(Shortcut::Pause),
+                ),
+                (
+                    "resume-recording",
+                    self.tr("继续录音", "Resume recording"),
+                    Key(Shortcut::Resume),
+                ),
+                (
+                    "retake",
+                    self.tr("重录", "Record again"),
+                    Key(Shortcut::Retake),
+                ),
+            ]);
+        }
         match task {
             Task::Running => items.push(("stop", self.tr("停止任务", "Stop task"), Stop)),
-            Task::Stopped => items.push((
-                "continue",
-                self.tr("继续当前任务", "Continue task"),
-                Continue,
-            )),
+            Task::Stopped => items.extend([
+                (
+                    "continue",
+                    self.tr("继续当前任务", "Continue task"),
+                    Continue,
+                ),
+                ("retry", self.tr("继续当前任务", "Continue task"), Continue),
+            ]),
             Task::Idle | Task::Stopping => {}
         }
         if !task.active() {
@@ -513,6 +633,9 @@ impl Controls {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
         for item in self.commands(task) {
+            if matches!(item.label.as_str(), "/retry" | "/shortcuts") {
+                continue;
+            }
             if let Some(
                 command
                 @ (Status | Settings | Microphones | Reload | Help | Stop | Continue | Quit),
