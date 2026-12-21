@@ -132,7 +132,7 @@ impl Identity {
         Ok(())
     }
 
-    fn address(&self, home: &Path) -> Result<String> {
+    fn address(&self, home: &Path, channel: &str) -> Result<String> {
         let mut name = [0u16; 256];
         let mut len = 0;
         // SAFETY: the current thread owns this desktop association. The name
@@ -152,13 +152,16 @@ impl Identity {
             "{}:{}:{:?}:{}:{}:{}",
             self.sid, self.integrity, self.logon, self.session, self.elevated, desktop
         );
-        Ok(format!(r"\\.\pipe\cyberhand-{}", super::key(home, &scope)))
+        Ok(format!(
+            r"\\.\pipe\cyberhand-{}",
+            super::key(home, &scope, channel)
+        ))
     }
 }
 
-pub(super) async fn connect(home: &Path) -> Result<Option<Pipe>> {
+pub(super) async fn connect(home: &Path, channel: &str) -> Result<Option<Pipe>> {
     let identity = Identity::current()?;
-    let address = identity.address(home)?;
+    let address = identity.address(home, channel)?;
     loop {
         // Tokio defaults to identification-only security QoS. Never grant
         // impersonation rights to a server before its identity is checked.
@@ -217,9 +220,9 @@ impl Listener {
         }
     }
 
-    pub(super) fn bind(home: &Path) -> Result<Self> {
+    pub(super) fn bind(home: &Path, channel: &str) -> Result<Self> {
         let identity = Identity::current()?;
-        let address = identity.address(home)?;
+        let address = identity.address(home, channel)?;
         let pending = Self::create(&identity, &address, true)?;
         Ok(Self {
             identity,

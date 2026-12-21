@@ -8,7 +8,7 @@ pub(super) type Pipe = UnixStream;
 pub(super) type Connection = UnixStream;
 pub(super) struct Listener(UnixListener);
 
-fn address(home: &Path) -> String {
+fn address(home: &Path, channel: &str) -> String {
     // Two clients can share DISPLAY while only one sees a Wayland socket.
     // Keep their input guarantees separate even without XDG_SESSION_TYPE.
     let scope = format!(
@@ -18,7 +18,7 @@ fn address(home: &Path) -> String {
         env::var("DISPLAY").unwrap_or_default(),
         env::var_os("WAYLAND_DISPLAY")
     );
-    format!("\0cyberhand-{}", super::key(home, &scope))
+    format!("\0cyberhand-{}", super::key(home, &scope, channel))
 }
 
 fn same_user(stream: &UnixStream) -> bool {
@@ -27,8 +27,8 @@ fn same_user(stream: &UnixStream) -> bool {
         .is_ok_and(|c| c.uid() == rustix::process::geteuid().as_raw())
 }
 
-pub(super) async fn connect(home: &Path) -> Result<Option<Pipe>> {
-    match UnixStream::connect(address(home)).await {
+pub(super) async fn connect(home: &Path, channel: &str) -> Result<Option<Pipe>> {
+    match UnixStream::connect(address(home, channel)).await {
         Ok(stream) => {
             ensure!(
                 same_user(&stream),
@@ -44,8 +44,8 @@ pub(super) async fn connect(home: &Path) -> Result<Option<Pipe>> {
 }
 
 impl Listener {
-    pub(super) fn bind(home: &Path) -> Result<Self> {
-        Ok(Self(UnixListener::bind(address(home))?))
+    pub(super) fn bind(home: &Path, channel: &str) -> Result<Self> {
+        Ok(Self(UnixListener::bind(address(home, channel))?))
     }
 
     pub(super) async fn accept(&mut self) -> Result<Connection> {

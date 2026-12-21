@@ -36,13 +36,59 @@ const CONNECT: Duration = Duration::from_secs(3);
 const TRANSFER: Duration = Duration::from_secs(10);
 const ACTION: Duration = Duration::from_secs(120);
 
-fn key(home: &Path, scope: &str) -> String {
+fn key(home: &Path, scope: &str, channel: &str) -> String {
     // Discovery is stable across CLI processes. The name is not a secret.
     let mut digest = Sha256::new();
     digest.update(home.as_os_str().as_encoded_bytes());
     digest.update([0]);
     digest.update(scope);
+    // The empty channel retains the standalone desktop service address.
+    // Application names are hashed, never used as native paths. The
+    // separate prefix also prevents protocol confusion with the daemon.
+    if !channel.is_empty() {
+        digest.update([0]);
+        digest.update(channel);
+        return format!("app-{:x}", digest.finalize());
+    }
     format!("{:x}", digest.finalize())
+}
+
+/// An application-specific, local-only channel with the same peer checks
+/// as the desktop service. This type provides transport only. Applications
+/// supply their own bounded framing, request policy and timeouts.
+pub struct LocalListener(native::Listener);
+
+impl LocalListener {
+    /// Bind one named channel for this home, login and desktop. Use a
+    /// nonempty application name. An existing listener is never replaced.
+    pub fn bind(home: &Path, channel: &str) -> Result<Self> {
+        ensure!(
+            home.is_absolute() && !channel.is_empty(),
+            "invalid local endpoint"
+        );
+        Ok(Self(native::Listener::bind(home, channel)?))
+    }
+
+    /// Wait for the next authenticated local client.
+    pub async fn accept(
+        &mut self,
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static + use<>> {
+        self.0.accept().await
+    }
+
+    /// Authenticate the server before returning the stream. None means
+    /// no matching server. A busy or unverifiable server is never treated
+    /// as absent. Connecting does not start a service or create files.
+    pub async fn connect(
+        home: &Path,
+        channel: &str,
+    ) -> Result<Option<impl AsyncRead + AsyncWrite + Unpin + Send + 'static + use<>>> {
+        ensure!(
+            home.is_absolute() && !channel.is_empty(),
+            "invalid local endpoint"
+        );
+        timeout(CONNECT, native::connect(home, channel)).await?
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,7 +220,7 @@ impl Client {
             "desktop state directory must be absolute"
         );
         timeout(CONNECT, async {
-            let Some(pipe) = native::connect(home).await? else {
+            let Some(pipe) = native::connect(home, "").await? else {
                 return Ok(None);
             };
             let mut client = Self {
@@ -398,7 +444,8 @@ impl Server {
 
     pub fn bind(home: &Path) -> Result<Self> {
         let computer = Rc::new(Computer::new(home.to_path_buf())?);
-        let listener = native::Listener::bind(home).context("cannot bind local desktop service")?;
+        let listener =
+            native::Listener::bind(home, "").context("cannot bind local desktop service")?;
         Ok(Self { listener, computer })
     }
 
@@ -443,6 +490,29 @@ mod tests {
             bytes.extend_from_slice(&(n as u32).to_le_bytes());
         }
         bytes
+    }
+
+    #[tokio::test]
+    async fn named_channels_are_disjoint_from_the_daemon_and_other_homes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let mut app = LocalListener::bind(home, "embedded")?;
+        assert!(LocalListener::bind(home, "embedded").is_err());
+        assert!(LocalListener::bind(home, "").is_err());
+        assert!(LocalListener::connect(home, "different").await?.is_none());
+        assert!(
+            LocalListener::connect(&home.join("other"), "embedded")
+                .await?
+                .is_none()
+        );
+        assert!(native::connect(home, "").await?.is_none());
+        let mut client = LocalListener::connect(home, "embedded").await?.unwrap();
+        let mut server = timeout(CONNECT, app.accept()).await??;
+        client.write_u8(42).await?;
+        assert_eq!(server.read_u8().await?, 42);
+        server.write_u8(27).await?;
+        assert_eq!(client.read_u8().await?, 27);
+        Ok(())
     }
 
     #[tokio::test]
@@ -509,7 +579,7 @@ mod tests {
     async fn incompatible_service_only_receives_management_requests() -> Result<()> {
         let home = tempfile::tempdir()?;
         let path = home.path();
-        let mut listener = native::Listener::bind(path)?;
+        let mut listener = native::Listener::bind(path, "")?;
         let server = async {
             for advertised in [None, Some(STOP_PROTOCOL + 1)] {
                 let mut pipe = listener.accept().await?;
@@ -548,7 +618,7 @@ mod tests {
     async fn older_daemon_can_run_once_but_cannot_accept_a_cursor_lease() -> Result<()> {
         let home = tempfile::tempdir()?;
         let path = home.path();
-        let mut listener = native::Listener::bind(path)?;
+        let mut listener = native::Listener::bind(path, "")?;
         let server = async {
             let mut pipe = listener.accept().await?;
             assert!(matches!(receive_call(&mut pipe).await?, Call::Status));
@@ -579,7 +649,7 @@ mod tests {
     async fn idle_client_reads_a_split_stop_frame_and_retires_a_broken_pipe() -> Result<()> {
         let home = tempfile::tempdir()?;
         let path = home.path();
-        let mut listener = native::Listener::bind(path)?;
+        let mut listener = native::Listener::bind(path, "")?;
         let server = async {
             for complete in [true, false] {
                 let mut pipe = listener.accept().await?;
@@ -630,7 +700,7 @@ mod tests {
         // ordinary action error leaves the connection available for a fix.
         let home = tempfile::tempdir()?;
         let path = home.path();
-        let mut listener = native::Listener::bind(path)?;
+        let mut listener = native::Listener::bind(path, "")?;
         let server = async {
             let mut pipe = listener.accept().await?;
             assert!(matches!(receive_call(&mut pipe).await?, Call::Status));
