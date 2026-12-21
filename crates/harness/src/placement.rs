@@ -48,6 +48,52 @@ pub const CARD_STEP: f32 = 36.;
 pub const MAX_CARDS: usize = 12;
 pub const TEXT_RISE: f32 = 4.;
 
+/// The shader evaluates the signed distance to a rounded rectangle at
+/// pixel centers. Its translucent center is interactive even when the
+/// desktop shows through completely. Only the outer shadow is decoration.
+#[derive(Clone, Copy)]
+pub struct Glass {
+    center: [f32; 2],
+    half: [f32; 2],
+    radius: f32,
+}
+
+impl Glass {
+    pub fn new(size: PhysicalSize<u32>, scale: f32, popup: bool) -> Self {
+        let x = size.width as f32 * 0.5;
+        if popup {
+            let y = size.height as f32 * 0.5;
+            let inset = POPUP_INSET * scale;
+            Self {
+                center: [x, y],
+                half: [x - inset, y - inset],
+                radius: (POPUP_CORNER * scale).min(y - inset),
+            }
+        } else {
+            Self {
+                center: [x, center_y(size.height, scale)],
+                half: [x - SHADOW * scale, GLASS_HEIGHT * 0.5 * scale],
+                radius: CORNER * scale,
+            }
+        }
+    }
+
+    /// A horizontal slice through the straight sides or the two corner
+    /// arcs. Half-open pixel bounds also describe the native window region.
+    pub fn row(&self, y: i32) -> Option<std::ops::Range<i32>> {
+        let dy = (y as f32 + 0.5 - self.center[1]).abs();
+        if dy > self.half[1] {
+            return None;
+        }
+        let corner = (dy - (self.half[1] - self.radius)).max(0.);
+        let extent = self.half[0] - self.radius
+            + (self.radius * self.radius - corner * corner).max(0.).sqrt();
+        let left = (self.center[0] - extent - 0.5).ceil() as i32;
+        let right = (self.center[0] + extent + 0.5).floor() as i32;
+        (left < right).then_some(left..right)
+    }
+}
+
 pub struct Chip {
     pub id: u64,
     pub kind: Kind,
@@ -80,12 +126,74 @@ impl Card {
             photo: None,
         }
     }
+
+    pub fn footprint(&self, hovered: Option<u64>) -> Footprint {
+        Footprint {
+            x: self.x,
+            y: self.y,
+            angle: self.angle,
+            lift: self.lift,
+            hovering: Some(self.id) == hovered,
+        }
+    }
+}
+
+/// Invert the rotation and lift in glass.wgsl before measuring the
+/// rounded thumbnail. During hover the resting tile stays reachable at
+/// the lower edge, otherwise the pointer repeatedly raises and drops it.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Footprint {
+    x: f32,
+    y: f32,
+    angle: f32,
+    lift: f32,
+    hovering: bool,
+}
+
+impl Footprint {
+    // Each horizontal slice of a rounded tile is a single interval.
+    // Compute rotation once per slice when testing the exposed edges
+    // of a full strip of attachments at high DPI.
+    fn slice(&self, y: f32) -> impl Fn(f32) -> bool {
+        let pose = |lift: f32| {
+            let (s, c) = (self.angle * (1. - lift)).sin_cos();
+            let dy = y - self.y + 3. * lift;
+            move |dx: f32| {
+                let straight = CARD_SIDE * 0.5 - 9.;
+                let u = ((dx * c + dy * s).abs() - straight).max(0.);
+                let v = ((dy * c - dx * s).abs() - straight).max(0.);
+                u * u + v * v <= 9. * 9.
+            }
+        };
+        let current = pose(self.lift);
+        let resting = self.hovering.then(|| pose(0.));
+        move |x| current(x - self.x) || resting.is_some_and(|p| p(x - self.x))
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        (x - self.x).abs() <= CARD_SIDE && self.slice(y)(x)
+    }
+
+    pub fn row(&self, y: f32, scale: f32) -> Option<std::ops::Range<i32>> {
+        // The half diagonal bounds the rotated square at every angle.
+        let reach = CARD_SIDE * std::f32::consts::FRAC_1_SQRT_2;
+        if y > self.y + reach {
+            return None;
+        }
+        let left = ((self.x - reach) * scale).floor() as i32;
+        let right = ((self.x + reach) * scale).ceil() as i32;
+        let inside = self.slice(y);
+        let mut row = (left..right).filter(|&x| inside((x as f32 + 0.5) / scale));
+        let first = row.next()?;
+        Some(first..row.next_back().unwrap_or(first) + 1)
+    }
 }
 
 // The clickable diameters of the handle and button stay at 54 and 44
 // logical pixels. The smaller artwork leaves room for imprecise clicks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
+    Outside,
     Handle,
     Button,
     Speech,
@@ -118,8 +226,10 @@ pub fn hit(
     voice: VoiceUi,
     wave: [f32; 2],
 ) -> Target {
+    let [px, py] = mouse.map(|v| v.floor() as i32);
     let x = mouse[0] / scale;
-    let y = (mouse[1] - center_y(size.height, scale)) / scale;
+    let center = center_y(size.height, scale);
+    let y = (mouse[1] - center) / scale;
     let button = size.width as f32 / scale - CONTROL_INSET;
     for c in cards {
         if (Some(c.id) == hovered || c.selected) && (x - c.x - 15.).hypot(y - c.y + 18.) <= 7. {
@@ -128,12 +238,24 @@ pub fn hit(
     }
     if let Some(card) = cards
         .iter()
-        .filter(|c| (x - c.x).abs() <= CARD_SIDE * 0.5 && (y - c.y).abs() <= CARD_SIDE * 0.5)
+        .filter(|c| {
+            c.footprint(hovered).contains(
+                (px as f32 + 0.5) / scale,
+                (py as f32 + 0.5 - center) / scale,
+            )
+        })
         .min_by(|a, b| (x - a.x).abs().total_cmp(&(x - b.x).abs()))
     {
         return Target::Card(card.id);
     }
-    if (x - CONTROL_INSET).hypot(y) <= 27. {
+    // A captured drag can still deliver motion and release after the
+    // pointer has crossed the native region or the editor has resized.
+    if !Glass::new(size, scale, false)
+        .row(py)
+        .is_some_and(|row| row.contains(&px))
+    {
+        Target::Outside
+    } else if (x - CONTROL_INSET).hypot(y) <= 27. {
         Target::Handle
     } else if voice != VoiceUi::None && (x - button + SPEECH_OFFSET).hypot(y) <= 18. {
         Target::Speech
@@ -433,7 +555,7 @@ mod tests {
             assert_eq!(tap(311., 60., VoiceUi::Paused), Target::Speech);
             assert_eq!(tap(351., 60., VoiceUi::Paused), Target::Button);
             assert_eq!(tap(208., 60., VoiceUi::Dictating), Target::Text);
-            assert_eq!(tap(208., 18., VoiceUi::Ready), Target::Text);
+            assert_eq!(tap(208., 18., VoiceUi::Ready), Target::Outside);
             assert_eq!(tap(114., 78., VoiceUi::Ready), Target::Card(7));
             assert_eq!(tap(311., 60., VoiceUi::Ready), Target::Speech);
             assert_eq!(tap(351., 60., VoiceUi::Ready), Target::Button);

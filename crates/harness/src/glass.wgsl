@@ -82,8 +82,8 @@ fn coat(base: vec4f, color: vec3f, opacity: f32) -> vec4f {
 }
 
 // X11 without a compositor ignores window alpha. Resolve transmitted
-// light here, before the attachment pass, and keep the coverage for
-// SHAPE. The premultiplied source-over blend still puts each thumbnail
+// light here, before the attachment pass, and retain geometric coverage
+// in alpha. The premultiplied source-over blend still puts each thumbnail
 // over the correct desktop color on both sides of the lower lip.
 fn resolveGlass(layer: vec4f, uv: vec2f, coverage: f32) -> vec4f {
     if u.desktopBlend < 0. {

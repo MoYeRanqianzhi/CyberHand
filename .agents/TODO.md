@@ -6,6 +6,7 @@
 
 - [ ] [严重，复测双击 Esc 后的系统指针恢复](plan/manual-testing.md#改动后待真人复测)。在 Windows 连续坐标操作中随机打断，确认真实可见性。
 - [ ] [复测继续按钮、取回焦点和强制停止](plan/manual-testing.md#改动后待真人复测)。核对浮窗打开、收起和另一个应用获得焦点的情形。
+- [ ] [复测浮窗透明区域](plan/manual-testing.md#改动后待真人复测)。在不同屏幕缩放下核对点击穿透和附件边缘。
 - [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对中文输入法、跨屏缩放及大图收起后的资源释放。
 - [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘宿主重启、睡眠恢复和键盘布局变化。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。

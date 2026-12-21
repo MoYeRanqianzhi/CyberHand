@@ -326,7 +326,9 @@ chh tasks
 
 例如 `"keys": ["alt+x", "alt+x"]` 需要松开 X 再按一次，两次按下的间隔不能超过 `interval_ms`，长按不算连按。修改全局唤醒键不会改变 `config.json` 中的停止手势。
 
-输入框默认位于指针所在屏幕的工作区底部居中，距底边 72 个逻辑像素。拖动左侧指针可移动浮窗。文字框为 560 × 64，原声模式收窄到 352 × 64。中心轻微放大下方画面，圆边折射更明显。打开前只取样所在区域。Windows 显示期间异步更新背景并排除输入框自身，X11 使用打开前的局部画面。没有合成器时，X11 通过 SHAPE 裁出输入框、附件和浮窗的轮廓，用局部画面合成玻璃。移动后原位置的取样会失效。收起后停止绘制和取样。背景只在本机内存中处理。
+输入框默认位于指针所在屏幕的工作区底部居中，距底边 72 个逻辑像素。拖动左侧指针可移动浮窗。文字框为 560 × 64，原声模式收窄到 352 × 64。点击玻璃轮廓外的透明留白和圆角外侧时，下方应用会收到点击。伸出输入框的附件仍可点选和拖动。
+
+玻璃中心轻微放大下方画面，圆边折射更明显。打开前只取样所在区域。Windows 显示期间异步更新背景并排除输入框自身，X11 使用打开前的局部画面。X11 通过 SHAPE 设置鼠标可操作区域，没有合成器时用局部画面合成玻璃。移动后原位置的取样会失效。收起后停止绘制和取样。背景只在本机内存中处理。
 
 Harness 发起的坐标操作默认使用流光主光标。可在设置中关闭，或设置 `"glass_cursor": false`。关闭流光或桌面无法透明合成时沿用普通坐标光标。无障碍多光标和独立 CLI 沿用[原有样式](#agent-光标)。
 
@@ -1057,7 +1059,7 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 用 `cargo test --locked -p cyberhand-harness -- --include-ignored` 验证编辑、会话、设备与协议，以及有图形设备时的离屏渲染。另在隔离桌面检查实际透明度、焦点、全局唤回和音频输入。渲染测试无需发送模型请求。
 
-用 [`tests/harness.py`](tests/harness.py) 验证实际窗口。先分别构建发布版 CLI 和 Harness。脚本使用临时配置，由本地 HTTP 服务模拟模型回复，无需密钥。脚本通过 CLI 输入草稿、收起唤回，连续回答一道选择题和一道自由输入题，随后重启并检查固定会话、`/new`、`/resume` 和 `/pin`。Windows 需要 Python 的 `psutil`，请在没有其他 Harness 实例的空闲测试桌面上运行，期间会切换焦点和发送按键。Linux 使用独立 Xvfb。
+用 [`tests/harness.py`](tests/harness.py) 验证实际窗口。先分别构建发布版 CLI 和 Harness。脚本使用临时配置，由本地 HTTP 服务模拟模型回复，无需密钥。脚本通过 CLI 输入草稿、收起唤回，连续回答一道选择题和一道自由输入题，随后重启并检查固定会话、`/new`、`/resume` 和 `/pin`。Windows 需要 Python 的 `psutil`，请在没有其他 Harness 实例的空闲测试桌面上运行，期间会切换焦点和发送按键。Linux 使用独立 Xvfb，在输入框下方放置另一个窗口，检查透明区点击穿透、附件移除和撤销，以及拖出发送键松开时的行为。
 
 ```powershell
 python -B tests/harness.py target/release/cyberhand.exe target/release/cyberhand-harness.exe --interactive

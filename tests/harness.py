@@ -131,7 +131,7 @@ class Xvfb:
         assert self.lib.XGetInputFocus(self.display, c.byref(window), c.byref(mode))
         return window.value
 
-    def action_center(self):
+    def editor(self):
         """Measure the editor on this private display. Only the CLI clicks."""
         window = c.c_ulong(self.foreground())
         root = c.c_ulong()
@@ -139,9 +139,62 @@ class Xvfb:
         assert self.lib.XGetGeometry(self.display, window, c.byref(root),
                                     c.byref(x), c.byref(y), c.byref(width),
                                     c.byref(height), c.byref(border), c.byref(depth))
-        scale = height.value / 128
-        assert abs(width.value - 624 * scale) <= 1
-        return str(x.value + width.value - round(65 * scale)), str(y.value + round(60 * scale))
+        return x.value, y.value, width.value, height.value / 128
+
+    def action_center(self):
+        x, y, width, scale = self.editor()
+        assert abs(width - 624 * scale) <= 1
+        return str(x + width - round(65 * scale)), str(y + round(60 * scale))
+
+    def receiver(self, alpha=False):
+        """A separate X client under the glass records actual button events."""
+        x, d = self.lib, self.display
+        x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+        root = c.c_ulong(x.XDefaultRootWindow(d))
+        window = c.c_ulong(x.XCreateSimpleWindow(
+            d, root, 0, 0, x.XDisplayWidth(d, 0), x.XDisplayHeight(d, 0), 0, 0, 0))
+        assert window.value
+        x.XSelectInput(d, window, 4)  # ButtonPressMask
+        x.XMapWindow(d, window)
+        x.XLowerWindow(d, window)
+        if alpha:
+            # An owner tells the application to leave shadow pixels in
+            # the composited surface. No pixel compositor is needed to
+            # test the independent input region on this private server.
+            atom = c.c_ulong(x.XInternAtom(d, b"_NET_WM_CM_S0", 0))
+            assert not x.XGetSelectionOwner(d, atom)
+            x.XSetSelectionOwner(d, atom, window, 0)
+            assert x.XGetSelectionOwner(d, atom) == window.value
+        x.XSync(d, False)
+        return window
+
+    def check_glass(self, receiver, send, points, width=624):
+        def layout():
+            left, top, physical, scale = self.editor()
+            if abs(physical - width * scale) <= 1:
+                return left, top, scale
+
+        left, top, scale = until(layout, "editor did not finish resizing")
+        event = (c.c_long * 24)()  # XEvent
+        for x, y, through in points:
+            px, py = left + round(scale * x), top + round(scale * y)
+
+            def ready():
+                # Layout and thumbnail removal take effect on the next
+                # paint. Wait for the X server to see that region before
+                # issuing exactly one click, even on a software adapter.
+                root = c.c_ulong(self.lib.XDefaultRootWindow(self.display))
+                child = c.c_ulong()
+                assert self.lib.XTranslateCoordinates(self.display, root, root, px, py,
+                                                      c.byref(c.c_int()), c.byref(c.c_int()),
+                                                      c.byref(child))
+                return child.value == (receiver.value if through else self.foreground())
+
+            until(ready, f"unexpected glass outline at {x}, {y}", timeout=3)
+            assert send("--no-cursor", "click", str(px), str(py))["status"] == "ok"
+            self.lib.XSync(self.display, False)
+            received = self.lib.XCheckWindowEvent(self.display, receiver, 4, c.byref(event))
+            assert bool(received) == through, (x, y, "underlying window received", received)
 
     def focused(self, pid, title):
         hwnd = self.foreground()
@@ -424,6 +477,11 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     else:
         until(focused, "first editor did not appear", 30)
         log(cold_focus_ms=round((time.perf_counter_ns() - start) / 1e6, 3), **resources(proc.pid))
+        margins = [(12, 60, True), (37, 33, True), (311, 19, True), (585, 87, True),
+                   (611, 60, True), (114, 104, True), (311, 60, False)]
+        receiver = desk.receiver()
+        desk.check_glass(receiver, send, margins)
+        desk.lib.XDestroyWindow(desk.display, receiver)
     gesture("text", "first-draft")
     hide(hold=True)
     # All of these calls address the same resident process. A failed
@@ -589,8 +647,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         catalog = json.loads((root / "models.json").read_text())
         catalog["providers"]["local"]["models"][0]["cache_ttl_minutes"] = 5
         (root / "models.json").write_text(json.dumps(catalog))
+        receiver = desk.receiver(alpha=True)
         proc = launch()
         until(focused, "keyboard test window did not open")
+        desk.check_glass(receiver, send, margins)
         assert control("pin", first)["pinned_session"] == first
         (root / "case sample.txt").write_text("attachment-value-842")
         gesture("press", "up")
@@ -602,6 +662,21 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         gesture("text", "-reused @case sample")
         time.sleep(.35)
         gesture("press", "enter")
+        # The thumbnail extends below the bar. Clicking its body selects
+        # the file, while the space beside it still belongs to the desktop.
+        desk.check_glass(receiver, send, [(93, 110, True), (114, 104, False), (143, 104, True)])
+        gesture("press", "backspace")
+        desk.check_glass(receiver, send, [(114, 104, True)])
+        gesture("press", "ctrl+z")
+        desk.check_glass(receiver, send, [(114, 104, False)])
+        # Releasing a captured press in the margin cancels Send. The
+        # controller must still own the unsent draft for the hotkey.
+        button_x, button_y = desk.action_center()
+        left, _, width, _ = desk.editor()
+        assert send("--no-cursor", "drag", button_x, button_y,
+                    str(left + width - 4), button_y)["status"] == "ok"
+        assert control("status")["task"] == "idle" and focused() and server.pending.empty()
+        log(glass_input="shaped and alpha", attachment_input="ok", drag_out="ok")
         gesture("press", "alt+x")
         request = next_request()
         assert "after-restart-reused" in request.text and "attachment-value-842" in request.text
@@ -655,6 +730,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert control("context")["metrics"]["context_tokens"] == 18050
         wake()
         close()
+        desk.lib.XDestroyWindow(desk.display, receiver)
         log(focus="ok", continue_button="ok", force_stop="ok", retry_command="ok")
 
         # Age only timestamps in this closed, disposable conversation.
@@ -800,6 +876,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             model = catalog["providers"]["local"]["models"][0]
             model["input"] = ["text", "audio"]
             (root / "models.json").write_text(json.dumps(catalog))
+            receiver = desk.receiver(alpha=True)
             proc = launch()
             until(focused, "voice test window did not open")
 
@@ -870,8 +947,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             gesture("press", "alt+s")
             mode("voice", "listening")
             wait_audio()
+            desk.check_glass(receiver, send, [(12, 60, True), (379, 33, True),
+                                              (208, 104, True), (208, 60, False)], width=416)
+            mode("voice", "paused")
+            gesture("press", "alt+c")
+            mode("voice", "listening")
             gesture("press", "alt+s")
             mode("text", "paused")
+            desk.check_glass(receiver, send, [(465, 60, False), (602, 60, True)])
+            desk.lib.XDestroyWindow(desk.display, receiver)
+            log(voice_hit_test="pause and restore editor width")
             control("reload", error="busy")
             gesture("press", "alt+s")
             mode("voice", "paused")

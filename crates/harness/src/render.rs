@@ -23,6 +23,7 @@ mod composition;
 mod contrast;
 #[cfg(any(test, target_os = "linux"))]
 mod offscreen;
+mod region;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -75,6 +76,7 @@ pub struct Graphics {
 
 pub struct Canvas {
     presentation: Presentation,
+    input: region::InputRegion,
     pub renderer: Renderer,
 }
 
@@ -100,6 +102,7 @@ impl Canvas {
         let cached = cached.filter(|gpu| !gpu.lost.load(Ordering::Acquire));
         let instance = cached.map_or_else(instance, |gpu| gpu.instance.clone());
         let size = window.inner_size();
+        let input = region::InputRegion::new(window.clone(), size)?;
         #[cfg(windows)]
         let composition =
             composition::Composition::attach(window.clone(), frame.scale, line.height)
@@ -125,8 +128,8 @@ impl Canvas {
             // Some software Vulkan drivers accept an ARGB surface but
             // present only to 24-bit windows. EGL surfaces can also be
             // opaque-only. Preserve the same shader and let X11 composite
-            // its pixels on these devices. A screen without a compositor
-            // also needs readback to shape the window around its contents.
+            // its pixels on these devices. On an uncomposited screen,
+            // present the resolved desktop color inside the window shape.
             let mut gpu = match cached {
                 Some(gpu) => gpu.adapter.clone(),
                 None => adapter(&instance, None).await?,
@@ -145,14 +148,16 @@ impl Canvas {
                 gpu = gl;
             }
             let info = gpu.get_info();
-            let display = x11::Display::open()?;
-            if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl || !display.alpha
+            if info.device_type == DeviceType::Cpu
+                || info.backend == Backend::Gl
+                || !input.display.alpha
             {
                 let gpu = Graphics::get(instance, gpu, TextureFormat::Bgra8Unorm, cached).await?;
                 let renderer = Renderer::new(gpu, line, bg);
-                let screen = display.attach(&window, &renderer, frame)?;
+                let screen = input.display.attach(&window, &renderer, frame)?;
                 return Ok(Self {
                     presentation: Presentation::X11(Box::new(screen)),
+                    input,
                     renderer,
                 });
             }
@@ -186,6 +191,7 @@ impl Canvas {
         let renderer = Renderer::new(gpu, line, bg);
         surface.configure(&renderer.gpu.device, &config);
         Ok(Self {
+            input,
             presentation: Presentation::Native {
                 surface,
                 #[cfg(windows)]
@@ -206,6 +212,7 @@ impl Canvas {
         frame: &mut Frame,
     ) -> Result<Self> {
         let size = window.inner_size();
+        let input = region::InputRegion::new(window.clone(), size)?;
         #[cfg(windows)]
         let composition =
             composition::Composition::attach(window.clone(), frame.scale, size.height).ok();
@@ -246,12 +253,13 @@ impl Canvas {
                 }
             }
             #[cfg(target_os = "linux")]
-            Presentation::X11(_) => Presentation::X11(Box::new(
-                x11::Display::open()?.attach(&window, &renderer, frame)?,
-            )),
+            Presentation::X11(_) => {
+                Presentation::X11(Box::new(input.display.attach(&window, &renderer, frame)?))
+            }
         };
         Ok(Self {
             presentation,
+            input,
             renderer,
         })
     }
@@ -259,6 +267,7 @@ impl Canvas {
     // Reuse the graphics device and shaders when moving across displays.
     // Only pixel-sized resources depend on DPI.
     pub fn resize(&mut self, size: PhysicalSize<u32>, line: &Line, frame: &Frame) -> Result<()> {
+        self.input.resize(size);
         self.renderer.resize_text(line);
         match &mut self.presentation {
             Presentation::Native {
@@ -282,6 +291,7 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
+        self.input.update(state)?;
         let (surface, config) = match &mut self.presentation {
             Presentation::Native {
                 surface,
@@ -291,7 +301,7 @@ impl Canvas {
             } => {
                 #[cfg(windows)]
                 if let Some(layers) = composition
-                    && state.info[0] == 0.
+                    && !state.popup()
                 {
                     layers.refract(!state.stale)?;
                 }
@@ -317,8 +327,8 @@ impl Canvas {
 }
 
 // The shader needs a separate glyph strip only for native live blur.
-// A shaped X11 window carries its silhouette in alpha and its already
-// composited color in RGB. All other surfaces use premultiplied alpha.
+// A shaped X11 window carries its already composited color in RGB.
+// All other surfaces use premultiplied alpha.
 #[derive(Clone, Copy, Default, PartialEq)]
 #[repr(i8)]
 pub enum DesktopBlend {
@@ -367,6 +377,12 @@ pub struct Frame {
 }
 
 impl Frame {
+    // The first coordinate is the content inset in popups. A zero
+    // selects the editor path in both the shader and the native region.
+    fn popup(&self) -> bool {
+        self.info[0] > 0.
+    }
+
     fn live(&self) -> bool {
         self.blend == DesktopBlend::Live
     }
@@ -840,7 +856,7 @@ impl Renderer {
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
         let height = target.height() - if f.live() { self.text.height() } else { 0 };
-        let popup = f.info[0] > 0.;
+        let popup = f.popup();
         let [text_x, text_y] = text_origin(height, f.scale, self.text.height());
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
@@ -874,7 +890,7 @@ impl Renderer {
             f.ripple,
             CARD_SIDE,
             f.info[0],
-            if f.info[0] > 0. {
+            if popup {
                 f.info[1]
             } else {
                 f.backdrop_fraction

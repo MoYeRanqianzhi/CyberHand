@@ -384,7 +384,13 @@ impl Preview {
             });
         for card in &mut self.frame.cards {
             let raised = card.selected || Some(card.id) == self.frame.hovered;
-            card.lift += (u8::from(raised) as f32 - card.lift) * 0.42;
+            let target = u8::from(raised) as f32;
+            card.lift += (target - card.lift) * 0.42;
+            // Stop changing the native outline once the remaining travel
+            // is a fraction of a pixel, including on high-DPI monitors.
+            if (target - card.lift).abs() < 0.001 {
+                card.lift = target;
+            }
         }
         self.frame.blink = if self.input.native()
             || self.input.overflow
@@ -854,8 +860,8 @@ impl Preview {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = [position.x as f32, position.y as f32];
-                self.pointing = true;
                 let target = self.target();
+                self.pointing = target != Target::Outside;
                 let hover = target == Target::Button && self.input.action() != Action::Disabled;
                 let card = match target {
                     Target::Card(id) | Target::Remove(id) => Some(id),
@@ -913,7 +919,9 @@ impl Preview {
                         CursorIcon::Pointer
                     } else if target == Target::Handle && !self.dragging {
                         CursorIcon::Grab
-                    } else if self.input.native() || target == Target::Button {
+                    } else if self.input.native()
+                        || matches!(target, Target::Button | Target::Outside)
+                    {
                         CursorIcon::Default
                     } else {
                         CursorIcon::Text
@@ -935,7 +943,8 @@ impl Preview {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
                 ..
-            } if !self.panel.settings
+            } if self.pointing
+                && !self.panel.settings
                 && match self.target() {
                     Target::Speech | Target::Segment(_) => true,
                     Target::Text if self.input.voice_ui() == input::VoiceUi::Dictating => {
@@ -959,7 +968,17 @@ impl Preview {
                 button: MouseButton::Left,
                 ..
             } => {
+                // Pointer capture can end with a release after CursorLeft
+                // and no newer coordinates. Never submit at a stale point.
+                let target = if self.pointing {
+                    self.target()
+                } else {
+                    Target::Outside
+                };
                 if state == ElementState::Pressed {
+                    if target == Target::Outside {
+                        return Ok(());
+                    }
                     // Only a row, Enter or S may apply a setting. A click
                     // back on the editor dismisses the picker, even over
                     // the primary voice button, without starting capture.
@@ -974,7 +993,6 @@ impl Preview {
                         self.ime_location();
                     }
                     self.tooltip.aim(None);
-                    let target = self.target();
                     if target == Target::Handle {
                         self.window.drag_window()?;
                         return Ok(());
@@ -993,7 +1011,6 @@ impl Preview {
                     self.dragging = false;
                     // A press begun on Send must not become a Stop if the
                     // draft was submitted by keyboard before release.
-                    let target = self.target();
                     let pressed = self.pressed.take();
                     if let (Some((Target::Card(from), _)), Target::Card(to)) = (pressed, target)
                         && self.input.reorder(from, to)

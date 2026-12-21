@@ -1,0 +1,326 @@
+//! The desktop chooses a click recipient before winit delivers a pointer
+//! event. Give it the glass silhouette, independent of animated opacity,
+//! so another application can receive the very first click in the margins.
+use super::Frame;
+use crate::placement::{Footprint, GLASS_HEIGHT, Glass, center_y};
+use anyhow::Result;
+use std::sync::Arc;
+use winit::{dpi::PhysicalSize, window::Window};
+
+pub(super) struct InputRegion {
+    window: Arc<Window>,
+    size: PhysicalSize<u32>,
+    outline: Outline,
+    #[cfg(target_os = "linux")]
+    pub(super) display: super::x11::Display,
+}
+
+impl InputRegion {
+    pub fn new(window: Arc<Window>, size: PhysicalSize<u32>) -> Result<Self> {
+        Ok(Self {
+            window,
+            size,
+            outline: Outline::default(),
+            #[cfg(target_os = "linux")]
+            display: super::x11::Display::open()?,
+        })
+    }
+
+    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.size = size;
+        self.outline = Outline::default();
+    }
+
+    pub fn update(&mut self, frame: &Frame) -> Result<()> {
+        let Some(bands) = self.outline.update(self.size, frame) else {
+            return Ok(());
+        };
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let RawWindowHandle::Win32(handle) = self.window.window_handle()?.as_raw() else {
+                anyhow::bail!("expected a Win32 window");
+            };
+            install(handle.hwnd.get() as _, bands)
+        }
+        #[cfg(target_os = "linux")]
+        self.display.shape(&self.window, frame.popup(), bands)
+    }
+}
+
+// Half-open rectangles in physical client pixels, ordered top to bottom
+// and left to right. Coalesce adjacent spans before crossing the OS boundary.
+pub(super) type Band = [i32; 4];
+
+#[derive(Default)]
+struct Outline {
+    scale: f32,
+    popup: bool,
+    cards: Vec<Footprint>,
+    bands: Vec<Band>,
+}
+
+impl Outline {
+    fn update(&mut self, size: PhysicalSize<u32>, frame: &Frame) -> Option<&[Band]> {
+        let scale = frame.scale;
+        let popup = frame.popup();
+        let cards = frame.cards.iter().map(|c| c.footprint(frame.hovered));
+        if self.scale == scale
+            && self.popup == popup
+            && self.cards.iter().copied().eq(cards.clone())
+        {
+            return None;
+        }
+        self.scale = scale;
+        self.popup = popup;
+        self.cards.clear();
+        self.cards.extend(cards);
+        let glass = Glass::new(size, scale, popup);
+        let mut bands: Vec<Band> = Vec::with_capacity(self.bands.len());
+        let center = center_y(size.height, scale);
+        for y in 0..size.height as i32 {
+            if let Some(row) = glass.row(y) {
+                if let Some(previous) = bands.last_mut()
+                    && previous[0] == row.start
+                    && previous[2] == row.end
+                {
+                    previous[3] += 1;
+                } else {
+                    bands.push([row.start, y, row.end, y + 1]);
+                }
+                continue;
+            }
+            // Every tile straddles the flat lower lip. Only the exposed
+            // portion can add pixels to the region. Keep gaps between
+            // alternating rounded corners open to the underlying window.
+            let dy = (y as f32 + 0.5 - center) / scale;
+            if dy <= GLASS_HEIGHT * 0.5 {
+                continue;
+            }
+            for tile in &self.cards {
+                if let Some(row) = tile.row(dy, scale) {
+                    if let Some(previous) = bands.last_mut()
+                        && previous[1] == y
+                        && row.start <= previous[2]
+                    {
+                        previous[2] = previous[2].max(row.end);
+                    } else {
+                        bands.push([row.start, y, row.end, y + 1]);
+                    }
+                }
+            }
+        }
+        // The end of a lift animation may move by less than one pixel.
+        // Avoid a window-position notification or X round trip in that case.
+        if self.bands == bands {
+            return None;
+        }
+        self.bands = bands;
+        Some(&self.bands)
+    }
+}
+
+#[cfg(windows)]
+fn install(hwnd: windows_sys::Win32::Foundation::HWND, bands: &[Band]) -> Result<()> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DeleteObject, ExtCreateRegion, RDH_RECTANGLES, RGNDATAHEADER, SetWindowRgn,
+    };
+    // RGNDATA starts with a header and a variable-length RECT array.
+    // Aligned storage permits a single GDI operation even at high DPI.
+    const HEADER: usize = size_of::<RGNDATAHEADER>() / size_of::<Band>();
+    const _: () = assert!(
+        size_of::<RGNDATAHEADER>() == HEADER * size_of::<Band>()
+            && align_of::<RGNDATAHEADER>() == align_of::<Band>()
+    );
+    let mut data = vec![[0; 4]; HEADER + bands.len()];
+    data[HEADER..].copy_from_slice(bands);
+    let mut bounds = windows_sys::Win32::Foundation::RECT {
+        left: i32::MAX,
+        top: i32::MAX,
+        ..Default::default()
+    };
+    for &[left, top, right, bottom] in bands {
+        bounds.left = bounds.left.min(left);
+        bounds.top = bounds.top.min(top);
+        bounds.right = bounds.right.max(right);
+        bounds.bottom = bounds.bottom.max(bottom);
+    }
+    let header = RGNDATAHEADER {
+        dwSize: size_of::<RGNDATAHEADER>() as u32,
+        iType: RDH_RECTANGLES,
+        nCount: bands.len() as u32,
+        nRgnSize: size_of_val(bands) as u32,
+        rcBound: bounds,
+    };
+    // SAFETY: The buffer is aligned, contains the complete header and
+    // sorted non-overlapping rectangles, and remains live for the call.
+    // SetWindowRgn transfers ownership to the system only on success.
+    unsafe {
+        data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
+        let rgn = ExtCreateRegion(
+            std::ptr::null(),
+            size_of_val(data.as_slice()) as u32,
+            data.as_ptr().cast(),
+        );
+        anyhow::ensure!(!rgn.is_null(), "cannot create glass window region");
+        if SetWindowRgn(hwnd, rgn, 1) == 0 {
+            DeleteObject(rgn);
+            anyhow::bail!("cannot apply glass window region");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input::{Kind, VoiceUi},
+        placement::{Card, HEIGHT, Target, VOICE_WIDTH, WIDTH, hit},
+    };
+
+    fn contains(bands: &[Band], x: i32, y: i32) -> bool {
+        bands
+            .iter()
+            .any(|&[l, t, r, b]| l <= x && x < r && t <= y && y < b)
+    }
+
+    #[test]
+    fn physical_edges_and_hit_targets_match_at_fractional_scales() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            for width in [WIDTH, VOICE_WIDTH] {
+                let size = PhysicalSize::new((width * scale) as u32, (HEIGHT * scale) as u32);
+                let mut outline = Outline::default();
+                let mut frame = Frame {
+                    scale,
+                    ..Default::default()
+                };
+                let plain = outline.update(size, &frame).unwrap().to_vec();
+                let inside =
+                    |x: f32, y: f32| contains(&plain, (scale * x) as i32, (scale * y) as i32);
+                assert!(!inside(31., 60.) && inside(32., 60.));
+                assert!(inside(width - 33., 60.) && !inside(width - 32., 60.));
+                assert!(!inside(36., 32.) && !inside(width - 37., 86.));
+                assert!(!inside(200., 27.) && inside(200., 28.));
+                assert!(inside(200., 91.) && !inside(200., 92.));
+                frame.seconds = 10.;
+                frame.blink = 1.;
+                frame.light = [17., 43., 1.];
+                assert!(outline.update(size, &frame).is_none());
+
+                for i in 0..4 {
+                    frame
+                        .cards
+                        .push(Card::new(i, i, i as u64, Kind::Photo, false));
+                }
+                for (lift, hovered) in [(0., None), (0.42, Some(0)), (1., Some(0)), (1., None)] {
+                    frame.hovered = hovered;
+                    frame.cards[0].lift = lift;
+                    outline.update(size, &frame);
+                    let bands = &outline.bands;
+                    assert!(bands.windows(2).all(|pair| {
+                        pair[0][3] <= pair[1][1]
+                            || (pair[0][1] == pair[1][1] && pair[0][2] < pair[1][0])
+                    }));
+                    // Include every pixel at the gaps between differently
+                    // tilted cards as well as both sides of their lower lip.
+                    for y in (92. * scale) as i32..(116. * scale) as i32 {
+                        let row = bands
+                            .iter()
+                            .copied()
+                            .filter(|b| b[1] <= y && y < b[3])
+                            .collect::<Vec<_>>();
+                        for x in (89. * scale) as i32..(246. * scale) as i32 {
+                            let target = hit(
+                                [x as f32, y as f32],
+                                size,
+                                scale,
+                                &frame.cards,
+                                hovered,
+                                VoiceUi::None,
+                                [0.; 2],
+                            );
+                            assert_eq!(
+                                contains(&row, x, y),
+                                matches!(target, Target::Card(_)),
+                                "scale={scale} lift={lift} hovered={hovered:?} at {x},{y}"
+                            );
+                        }
+                    }
+                }
+                frame.cards.clear();
+                assert_eq!(outline.update(size, &frame).unwrap(), plain);
+            }
+        }
+    }
+
+    #[test]
+    fn menus_notices_and_questions_have_their_own_rounded_outline() {
+        for height in [54, 258, 430] {
+            let mut outline = Outline::default();
+            let size = PhysicalSize::new(470, height);
+            let frame = Frame {
+                scale: 1.,
+                info: [1., 0.],
+                ..Default::default()
+            };
+            let bands = outline.update(size, &frame).unwrap();
+            assert!(!contains(bands, 8, 8));
+            assert!(contains(bands, 235, 7));
+            assert!(contains(bands, 7, height as i32 / 2));
+            assert!(!contains(bands, 463, height as i32 / 2));
+            assert!(!contains(bands, 235, height as i32 - 7));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preserves_the_card_overhang_until_the_attachment_is_removed() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+            },
+        };
+        let size = PhysicalSize::new(936, 192);
+        let mut outline = Outline::default();
+        let mut frame = Frame {
+            scale: 1.5,
+            ..Default::default()
+        };
+        frame.cards.push(Card::new(0, 0, 0, Kind::Photo, false));
+        // SAFETY: A private unmapped HWND never takes focus. Read back a
+        // copy of the region so that its lifetime is independent of GDI's.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                windows_sys::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                936,
+                192,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let copy = CreateRectRgn(0, 0, 0, 0);
+            assert!(!copy.is_null());
+            for attached in [true, false] {
+                let bands = outline.update(size, &frame).unwrap();
+                install(hwnd, bands).unwrap();
+                assert_ne!(GetWindowRgn(hwnd, copy), 0);
+                assert_eq!(PtInRegion(copy, 171, 156) != 0, attached);
+                assert_eq!(PtInRegion(copy, 54, 48), 0);
+                assert_ne!(PtInRegion(copy, 468, 90), 0);
+                frame.cards.clear();
+            }
+            DeleteObject(copy);
+            DestroyWindow(hwnd);
+        }
+    }
+}
