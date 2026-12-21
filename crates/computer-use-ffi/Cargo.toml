@@ -1,0 +1,37 @@
+# The native library is distributed with its C header. Keep its build
+# separate from packages published by the Rust registry workspace.
+[workspace]
+resolver = "3"
+
+[package]
+name = "cyberhand-computer-use-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[lib]
+name = "cyberhand_computer_use"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+desktop-core = { package = "cyberhand-computer-use", path = "../computer-use" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "net"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.turbojpeg-sys]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "unwind"
+strip = true

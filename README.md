@@ -6,9 +6,9 @@
 [![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-b4532a?logo=rust&logoColor=white)](#从源码构建)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-16846c)](LICENSE)
 
-**CyberHand 是为 AI Agent 打造的高性能电脑操作引擎。** 已有 Agent 可以调用 CLI 或直接嵌入 Rust 核心库。你也可以按 **Alt+X** 唤出桌面浮窗，用文字、语音或附件把任务交给内置 Agent。
+**CyberHand 是为 AI Agent 打造的高性能电脑操作引擎。** 已有 Agent 可以调用 CLI，通过 Rust 或 C 接口直接嵌入桌面核心。你也可以按 **Alt+X** 唤出桌面浮窗，用文字、语音或附件把任务交给内置 Agent。
 
-[安装与试用](#安装与试用)　[桌面浮窗](#cyberhand-harness)　[Rust 嵌入](crates/computer-use/README.md#进程内调用)　[Agent Skills](#给其他-agent-使用的-skill)　[实机绘画](#实机示例)　[性能实测](#性能实测)
+[安装与试用](#安装与试用)　[桌面浮窗](#cyberhand-harness)　[Rust 嵌入](crates/computer-use/README.md#进程内调用)　[C 和 Python 嵌入](crates/computer-use-ffi/README.md)　[Agent Skills](#给其他-agent-使用的-skill)　[实机绘画](#实机示例)　[性能实测](#性能实测)
 
 - **极简部署，功能齐全**　一个 CLI 可执行文件就能截图、操作键鼠和无障碍控件。接入模型后，还能委托任务、调度子代理、使用 MCP 和 Skill。
 - **低延迟读屏**　[双屏实测](#直接控制与常驻服务)中，从逐次启动 CLI 改为复用长连接，2560 × 1600 主屏截图的中位耗时从 111.10 ms 降至 **20.38 ms**，含 JPEG 编码和写盘。
@@ -29,6 +29,8 @@
 `cyberhand run` 预留给脚本和预先编排的多步操作，当前版本尚未开放。
 
 **嵌入 Rust 项目**时，可直接使用 [`cyberhand-computer-use`](crates/computer-use/README.md) 在进程内采集画面、操作桌面、显示光标与标签、管理会话，无需安装 CLI、启动后台服务或配置模型。
+
+**嵌入其他语言**时，可单独构建 [C 动态库与头文件](crates/computer-use-ffi/README.md)，用 [C](crates/computer-use-ffi/examples/capture.c) 或 [Python ctypes](crates/computer-use-ffi/examples/capture.py) 调用。操作返回 JSON 回执和可选的 JPEG 字节，连续采集可直接借用 BGRA 帧。用户停止和宿主取消有独立状态码。CLI 不依赖该动态库。
 
 需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。`Runtime::respond` 接收一轮的全部调用。宿主可以用 `schedule` 指定并发上限和两个操作之间的冲突条件，按模型发出调用的顺序取回结果。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。`agent` 和 HTTP 模式下的 `exec` 复用同一套循环，各自定义工具和上下文。
 

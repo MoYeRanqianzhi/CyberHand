@@ -17,6 +17,7 @@
 /.ref/
 /bin/
 /target/
+/crates/computer-use-ffi/target/
 /cyberhand
 /cyberhand.exe
 /tests/__pycache__/
