@@ -280,7 +280,22 @@ impl App {
             Voice::Native => "native",
             Voice::Dictation => "dictation",
         };
-        let recording = match self.input().device_state() {
+        // Capability and current mode differ. A native audio model also
+        // accepts typed turns. An active question owns the voice controls.
+        let input = self.input();
+        let mode = if input.native() {
+            "voice"
+        } else if input.recording() != audio::State::Off {
+            "dictation"
+        } else {
+            "text"
+        };
+        let recorder = self
+            .delivery
+            .as_ref()
+            .filter(|view| view.has_take())
+            .map_or_else(|| input.device_state(), |view| view.recording());
+        let recording = match recorder {
             audio::State::Off => "off",
             audio::State::Listening => "listening",
             audio::State::Paused => "paused",
@@ -321,8 +336,9 @@ impl App {
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
-            "voice_input":voice, "recording":recording, "speech":c.app.speech.is_some(),
-            "voice_wake":self.wake_enabled(), "wake_failed":self.voice_failed,
+            "voice_input":voice, "input_mode":mode, "recording":recording,
+            "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
+            "wake_state":self.wake_state(), "wake_failed":self.voice_failed,
             "transcribing":self.engine.dictation.is_some(),
             "shortcuts":shortcuts, "shortcut_fallback":c.wake_failed, "shortcut_conflicts":conflicts,
             "cache_ttl_minutes":c.cache_ttl_minutes(), "idle_compact":c.app.idle_compact,
@@ -400,7 +416,8 @@ impl App {
                     self.sync_tray();
                     return error("invalid_config");
                 }
-                if self.controls.wake_failed {
+                self.sync_shortcuts();
+                if self.controls.wake_failed || !self.shortcuts.unavailable.is_empty() {
                     self.sync_tray();
                     let mut reply = self.remote_status();
                     reply["status"] = json!("error");
@@ -493,6 +510,7 @@ impl App {
                 }
             }
         }
+        self.sync_shortcuts();
         self.sync_tray();
         self.remote_status()
     }
@@ -626,6 +644,9 @@ mod tests {
         assert_eq!(reply["model"], "p/m");
         assert_eq!(reply["effort"], "low");
         assert_eq!(reply["preparing"], true);
+        assert_eq!(reply["input_mode"], "text");
+        assert_eq!(reply["wake_state"], "off");
+        assert_eq!(reply["recording"], "off");
         assert!(!reply.to_string().contains("private-id"));
         assert!(!reply.to_string().contains("secret-path"));
         assert_eq!(app.control_state(Operation::Tasks)["tasks"], json!([]));

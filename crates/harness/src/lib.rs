@@ -1254,6 +1254,15 @@ impl App {
         }
     }
 
+    // Resolve native conflicts before reporting the effective bindings.
+    // A scope change is the only reason to re-register between edits.
+    fn sync_shortcuts(&mut self) {
+        let scope = self.shortcut_scope();
+        self.shortcuts.sync(&self.controls.app, scope, |keys| {
+            Self::bind(&mut self.tray, keys)
+        });
+    }
+
     // Bringing a window back is deliberately free of input side effects.
     // A focus gesture must not dismiss a question or submit a recording.
     fn focus_surface(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -2203,10 +2212,7 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() {
-            let scope = self.shortcut_scope();
-            self.shortcuts.sync(&self.controls.app, scope, |keys| {
-                Self::bind(&mut self.tray, keys)
-            });
+            self.sync_shortcuts();
             let result = self.sync_listener(events);
             self.check(events, result);
         }

@@ -453,6 +453,29 @@ impl App {
         })
     }
 
+    /// Opt-in alone does not mean the detector can currently hear audio.
+    /// Report the live connection independently from the saved preference.
+    /// A manual take temporarily owns the microphone, even while enabled.
+    pub(super) fn wake_state(&self) -> &'static str {
+        if self.voice_failed {
+            return "failed";
+        }
+        if !self.wake_enabled() {
+            return "off";
+        }
+        let Some(job) = &self.listener else {
+            return "suspended";
+        };
+        if job.target.is_some() {
+            return "capturing";
+        }
+        match job.status {
+            Status::Connecting => "connecting",
+            Status::Listening => "listening",
+            Status::Retrying => "retrying",
+        }
+    }
+
     /// The microphone belongs to the resident app. Keep a single standby
     /// stream across window and task changes, but never send a recording
     /// made in a manual editor to the wake service as well.

@@ -443,6 +443,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     previous = len(server.wake_attempts)
     until(lambda: len(server.wake_attempts) > previous, "no retry while hidden")
     assert restored() and not focused(), "retry interrupted the desktop"
+    until(lambda: control("status")["wake_state"] == "retrying", "retry not visible to CLI")
+    assert control("force-stop")["wake_state"] == "off"
+    assert json.loads(settings.read_text())["voice_wake"]["enabled"]
     wake()
     close()
     log(voice_wake="opt-in and retry while hidden")
