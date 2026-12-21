@@ -3,7 +3,7 @@
 //! the editor rectangle, excluding the editor itself. It never changes
 //! screen magnification, cursor visibility or window capture affinity.
 use super::Backdrop;
-use cyberhand_computer_use::desktop::Region;
+use cyberhand_computer_use::{cursor::Magnification, desktop::Region};
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -49,6 +49,7 @@ struct Slot {
     view: Option<Arc<View>>,
     update: Update,
     expires: Option<Instant>,
+    waiting_for_release: bool,
     quit: bool,
 }
 
@@ -115,7 +116,12 @@ impl Refresh {
         };
         let mut slot = self.slot.lock().unwrap();
         let now = Instant::now();
-        if slot.select(view, now) {
+        let changed = slot.select(view, now);
+        if slot.waiting_for_release && Magnification::in_use() {
+            return Update::Unavailable;
+        }
+        if changed || slot.waiting_for_release {
+            slot.waiting_for_release = false;
             // Control creation can take longer than a redraw. The first
             // frame already has a sample from just before mapping.
             worker.thread().unpark();
@@ -161,9 +167,20 @@ fn run(slot: Arc<Mutex<Slot>>) {
         };
         if control.is_none() {
             let Some(created) = Control::new(view.region.size) else {
-                // The scaling callback is optional on Windows. Keep the
-                // native blur and do not retry an unsupported API per frame.
-                return;
+                // A busy magnifier can make an otherwise supported scaling
+                // callback fail. Preserve system blur until the next frame
+                // after release. A permanent failure retires this sampler.
+                if !Magnification::in_use() {
+                    return;
+                }
+                let mut state = slot.lock().unwrap();
+                if state.current(&view) {
+                    state.waiting_for_release = true;
+                    state.update = Update::Unavailable;
+                    drop(state);
+                    thread::park();
+                }
+                continue;
             };
             control = Some(created);
             continue;
@@ -208,6 +225,9 @@ struct Control {
     child: HWND,
     size: [i32; 2],
     excluded: HWND,
+    // The visibility controller can outlive this window and vice versa.
+    // Drop the guard only after the callback and child have been removed.
+    _magnification: Magnification,
 }
 
 impl Control {
@@ -219,9 +239,7 @@ impl Control {
             // The dedicated thread can inherit a virtualized DPI
             // context even when the editor uses physical coordinates.
             // Establish it before creating either window on this thread.
-            if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null()
-                || MagInitialize() == 0
-            {
+            if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
                 return None;
             }
             let mut control = Self {
@@ -229,6 +247,7 @@ impl Control {
                 child: null_mut(),
                 size,
                 excluded: null_mut(),
+                _magnification: Magnification::acquire().ok()?,
             };
             control.host = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
@@ -367,7 +386,6 @@ impl Drop for Control {
             if !self.host.is_null() {
                 DestroyWindow(self.host);
             }
-            MagUninitialize();
         }
     }
 }
@@ -441,6 +459,41 @@ unsafe extern "system" fn reduce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the Windows Magnifier control on an interactive desktop"]
+    fn hidden_magnifier_survives_another_users_thread_exiting() {
+        // Exercise both initialization orders. No window is mapped, no
+        // desktop pixels are read and no system pointer changes are made.
+        for first in [false, true] {
+            let (ready, wait) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel();
+            let control = (!first).then(|| Control::new([64, 32]).expect("first magnifier"));
+            let owner = thread::spawn(move || {
+                let _guard = Magnification::acquire().unwrap();
+                ready.send(()).unwrap();
+                let _ = done.recv();
+            });
+            wait.recv().unwrap();
+            let control = control.or_else(|| Control::new([64, 32]));
+            if control.is_none() {
+                assert!(first && Magnification::in_use());
+            }
+            release.send(()).unwrap();
+            owner.join().unwrap();
+            if control.is_none() {
+                assert!(!Magnification::in_use());
+            }
+            let control =
+                control.unwrap_or_else(|| Control::new([64, 32]).expect("after worker exit"));
+            let mut matrix = MAGTRANSFORM::default();
+            // SAFETY: the guard and native child outlive this synchronous query.
+            assert_ne!(
+                unsafe { MagGetWindowTransform(control.child, &mut matrix) },
+                0
+            );
+        }
+    }
 
     #[test]
     fn late_samples_cannot_cross_moves_or_reopenings() {

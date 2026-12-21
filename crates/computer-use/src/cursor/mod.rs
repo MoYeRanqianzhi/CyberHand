@@ -5,6 +5,8 @@ pub use render::{PointerFrame, PointerPainter};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub use windows::Magnification;
+#[cfg(windows)]
 use windows::{Image, Wake, Window};
 #[cfg(target_os = "linux")]
 mod linux;
@@ -713,6 +715,13 @@ fn render_loop(
             }
             Err(Timeout) => false,
             Err(Disconnected) => {
+                // Cancellation can disconnect during capture while the
+                // overlay itself is hidden. Restore independently of the
+                // last view and return any failure through the thread join.
+                #[cfg(windows)]
+                if let Some(s) = &mut surface {
+                    s.window.restore_pointer()?;
+                }
                 if !v.connected
                     && !v.follow
                     && let Some(s) = &surface

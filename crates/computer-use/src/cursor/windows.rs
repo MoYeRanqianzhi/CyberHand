@@ -8,6 +8,7 @@ use std::{
     cell::Cell,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
+    sync::Mutex,
     time::Instant,
 };
 use tiny_skia::Pixmap;
@@ -82,18 +83,27 @@ impl Drop for Module {
 type Switch = unsafe extern "system" fn(i32) -> i32;
 type Lifecycle = unsafe extern "system" fn() -> i32;
 
-struct Pointer {
+// Each native UI thread needs its own initialization to create a control.
+// Keep a concurrent teardown out of a visibility transition. No lock
+// spans painting, waiting for an acknowledgement or sleeping on retry.
+static MAGNIFICATION_USERS: Mutex<usize> = Mutex::new(0);
+
+/// Keeps the Windows Magnification API available for a native control.
+/// Embedders using a magnifier alongside a CyberHand cursor can hold this
+/// guard until their control has been destroyed. Acquiring it has no effect
+/// on system pointer visibility, magnification or the current display.
+pub struct Magnification {
     _module: Module,
     show: Switch,
     uninitialize: Lifecycle,
-    hidden: bool,
 }
 
-impl Pointer {
-    fn new() -> Result<Self> {
+impl Magnification {
+    /// Initialize on the calling thread. Each guard owns a loader reference
+    /// and pairs its initialization with a release on that same thread.
+    pub fn acquire() -> Result<Self> {
         // SAFETY: only load the OS copy. Each export uses its Win32 ABI and
-        // BOOL is a signed 32-bit value. The module outlives every call,
-        // including uninitialization on this same native UI thread.
+        // BOOL is a signed 32-bit value. The module outlives every call.
         unsafe {
             let handle = LoadLibraryExW(
                 w!("magnification.dll"),
@@ -109,36 +119,104 @@ impl Pointer {
             let initialize: Lifecycle = std::mem::transmute(export(c"MagInitialize")?);
             let uninitialize: Lifecycle = std::mem::transmute(export(c"MagUninitialize")?);
             let show: Switch = std::mem::transmute(export(c"MagShowSystemCursor")?);
-            ensure!(
-                initialize() != 0,
-                "cannot initialize system cursor visibility"
-            );
+            let mut users = MAGNIFICATION_USERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ensure!(initialize() != 0, "cannot initialize magnification");
+            *users += 1;
             Ok(Self {
                 _module: module,
                 show,
                 uninitialize,
-                hidden: false,
             })
         }
     }
-    fn set_hidden(&mut self, hidden: bool) -> Result<()> {
-        if self.hidden != hidden {
-            ensure!(
-                unsafe { (self.show)(i32::from(!hidden)) } != 0,
-                "cannot change system cursor visibility"
-            );
-            self.hidden = hidden;
+
+    /// Some Windows builds decline to register an image callback while
+    /// another UI thread holds the API. A failed sampler can wait for a
+    /// later frame with no active users instead of retrying every frame.
+    pub fn in_use() -> bool {
+        *MAGNIFICATION_USERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            != 0
+    }
+}
+
+impl Drop for Magnification {
+    fn drop(&mut self) {
+        let mut users = MAGNIFICATION_USERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: this thread still owns its loader reference.
+        unsafe {
+            (self.uninitialize)();
         }
-        Ok(())
+        *users -= 1;
+    }
+}
+
+#[derive(Default)]
+struct Visibility {
+    restore_pending: bool,
+}
+
+impl Visibility {
+    fn set(&mut self, hide: bool, mut show: impl FnMut(bool) -> bool) -> Result<()> {
+        if self.restore_pending == hide {
+            return Ok(());
+        }
+        if hide {
+            // Arm cleanup before the native boundary. Even a reported
+            // failure must not strand a partially applied visibility change.
+            self.restore_pending = true;
+            ensure!(show(false), "cannot hide the system cursor");
+            return Ok(());
+        }
+        // A successful release is normally a single call. On a transient
+        // failure, retain the input lease through a short bounded retry.
+        // If all attempts fail, Drop still owes a final restoration.
+        for delay in [0, 1, 16] {
+            if delay != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            if show(true) {
+                self.restore_pending = false;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("cannot restore the system cursor")
+    }
+}
+
+struct Pointer {
+    api: Magnification,
+    visibility: Visibility,
+}
+
+impl Pointer {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            api: Magnification::acquire()?,
+            visibility: Visibility::default(),
+        })
+    }
+
+    fn set_hidden(&mut self, hidden: bool) -> Result<()> {
+        // SAFETY: the lease keeps the module and initialization alive
+        // through all attempts. Only the physical input owner hides it.
+        self.visibility.set(hidden, |show| {
+            let _transition = MAGNIFICATION_USERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe { (self.api.show)(i32::from(show)) != 0 }
+        })
     }
 }
 
 impl Drop for Pointer {
     fn drop(&mut self) {
         let _ = self.set_hidden(false);
-        unsafe {
-            (self.uninitialize)();
-        }
     }
 }
 
@@ -411,7 +489,16 @@ impl Window {
         }
         Ok(())
     }
+    pub fn restore_pointer(&mut self) -> Result<()> {
+        if let Some(pointer) = &mut self.pointer {
+            pointer.set_hidden(false)?;
+        }
+        Ok(())
+    }
     pub fn park(&mut self) -> Result<()> {
+        // Restore before touching the compositor. Even if cloak verification
+        // fails, a user stop must leave the real pointer available.
+        self.restore_pointer()?;
         // Avoid a full hide/show and its window-manager notifications on
         // every request. Keep the ordinary hide path for capture and for
         // desktops that cannot cloak this window. A failed verification
@@ -426,9 +513,6 @@ impl Window {
             } else {
                 self.hide(false)?;
             }
-        }
-        if let Some(pointer) = &mut self.pointer {
-            pointer.set_hidden(false)?;
         }
         Ok(())
     }
@@ -459,6 +543,29 @@ impl Drop for Window {
             DestroyWindow(self.hwnd);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn visibility_retries_only_when_a_physical_hide_was_attempted() -> Result<()> {
+    let mut visibility = Visibility::default();
+    visibility.set(false, |_| panic!("nothing to restore"))?;
+    visibility.set(true, |show| !show)?;
+    visibility.set(true, |_| panic!("already hidden"))?;
+    let mut attempts = 0;
+    visibility.set(false, |show| {
+        assert!(show);
+        attempts += 1;
+        attempts == 2
+    })?;
+    assert_eq!(attempts, 2);
+    visibility.set(false, |_| panic!("already restored"))?;
+    assert!(visibility.set(true, |_| false).is_err());
+    assert!(visibility.set(false, |_| false).is_err());
+    assert!(visibility.restore_pending);
+    visibility.set(false, |show| show)?;
+    assert!(!visibility.restore_pending);
+    Ok(())
 }
 
 #[cfg(test)]
