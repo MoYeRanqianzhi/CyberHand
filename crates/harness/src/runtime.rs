@@ -92,6 +92,9 @@ pub enum Signal {
 
 pub struct Run {
     pub id: u64,
+    // External guidance can outlive the process that assigned a local
+    // event sequence number. An opaque ID avoids reuse across restarts.
+    pub request_id: String,
     pub control: Control,
     pub admitted: bool,
     pub stopping: bool,
@@ -133,6 +136,7 @@ pub struct Engine {
     // no replacement worker starts until its predecessor has released it.
     resume_after_stop: Option<Command>,
     pub(super) preserve_draft: bool,
+    pub(super) remote_submission: Option<oneshot::Sender<serde_json::Value>>,
     pub dictation: Option<Dictation>,
     pub playback: Option<crate::speech::Playback>,
     pub(crate) sequence: u64,
@@ -213,6 +217,7 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                request_id: uuid::Uuid::new_v4().to_string(),
                 control,
                 admitted: false,
                 stopping: false,
@@ -541,6 +546,7 @@ impl App {
 
     fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
+        let keep_open = self.engine.remote_submission.is_some() && self.engine.preserve_draft;
         if !self.engine.preserve_draft {
             let input = self
                 .preview
@@ -552,7 +558,8 @@ impl App {
             v.recall = Default::default();
         }
         self.set_task(Task::Running);
-        if self.controls.available {
+        self.acknowledge_submission(true);
+        if self.controls.available && !keep_open {
             self.execute(events, Command::Hide)?;
         }
         Ok(())
@@ -622,8 +629,13 @@ impl App {
                 if !run.stopping {
                     match message.and_then(|m| run.control.steer(m)) {
                         Ok(()) => self.admitted(events)?,
+                        Err(_) if self.engine.remote_submission.is_some() => {
+                            self.acknowledge_submission(false)
+                        }
                         Err(error) => self.request_problem(events, error)?,
                     }
+                } else {
+                    self.acknowledge_submission(false);
                 }
             }
             Signal::Finished(result) => {
@@ -639,6 +651,8 @@ impl App {
                 });
                 self.engine.playback = None;
                 self.engine.preparing = false;
+                let rejected_remote = !admitted && self.engine.remote_submission.is_some();
+                self.acknowledge_submission(false);
                 if admitted {
                     let stopped = !matches!(result, Ok(false));
                     if stopped {
@@ -655,7 +669,9 @@ impl App {
                 }
                 if let Err(error) = result {
                     self.engine.resume_after_stop = None;
-                    self.request_problem(events, error)?;
+                    if !rejected_remote {
+                        self.request_problem(events, error)?;
+                    }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {
                     self.execute(events, command)?;
                 } else if let Some(request) = compact

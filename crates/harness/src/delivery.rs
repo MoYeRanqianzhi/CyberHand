@@ -382,6 +382,9 @@ pub struct Window {
     grab: f32,
     modifiers: ModifiersState,
     reply: Option<ReplyChannel>,
+    // The ID is tied to this one presentation, independent of the
+    // pinned conversation and the index of a selected row.
+    question: Option<(String, Card)>,
     voice: Voice,
     recorder: audio::Recorder,
     recording: audio::State,
@@ -573,6 +576,7 @@ impl Window {
             grab: 0.,
             modifiers: ModifiersState::empty(),
             reply: None,
+            question: None,
             voice,
             recorder: audio::Recorder::default(),
             recording: audio::State::Off,
@@ -942,6 +946,83 @@ impl Window {
 }
 
 impl App {
+    pub(super) fn pending_question(&self) -> bool {
+        self.delivery.as_ref().is_some_and(Window::waiting)
+            || self
+                .engine
+                .playback
+                .as_ref()
+                .is_some_and(|job| job.question.is_some())
+    }
+
+    /// Only an explicit query returns presentation text. Paths and draft
+    /// answers stay local, including while dictation is in progress.
+    pub(super) fn question_details(&self) -> Option<serde_json::Value> {
+        if let Some((id, card)) = self.delivery.as_ref().and_then(|v| v.question.as_ref()) {
+            return Some(serde_json::json!({
+                "status":"ok", "id":id, "title":card.title, "text":card.text,
+                "options":card.options, "table":card.table,
+                "files":card.files.len(), "image":card.image.is_some()
+            }));
+        }
+        let job = self.engine.playback.as_ref()?;
+        let (text, _) = job.question.as_ref()?;
+        Some(serde_json::json!({"status":"ok", "id":job.question_id, "text":text, "options":[]}))
+    }
+
+    pub(super) fn respond_to_question(
+        &mut self,
+        id: &str,
+        text: Option<String>,
+        choice: Option<usize>,
+        cancel: bool,
+    ) -> Result<(), &'static str> {
+        let answer = match (text, choice, cancel) {
+            (Some(text), None, false) if !text.trim().is_empty() && text.len() <= 16384 => {
+                Answer::Text(text)
+            }
+            (None, Some(n), false) if n > 0 => Answer::Choice(n - 1),
+            (None, None, true) => Answer::Cancelled,
+            _ => return Err("invalid_answer"),
+        };
+        if let Some(view) = self.delivery.as_mut().filter(|v| v.waiting()) {
+            let Some((current, card)) = view.question.as_ref() else {
+                return Err("no_question");
+            };
+            if current != id {
+                return Err("stale_question");
+            }
+            if matches!(answer, Answer::Choice(i) if i >= card.options.len()) {
+                return Err("invalid_answer");
+            }
+            if view.has_take() || view.transcription.is_some() || !view.editor.input.empty() {
+                return Err("busy");
+            }
+            view.restore_focus();
+            let channel = view.reply.take().ok_or("no_question")?;
+            self.engine.playback = None;
+            self.delivery_decision(Decision::Close)
+                .map_err(|_| "window_unavailable")?;
+            channel.send(Ok(answer)).map_err(|_| "stale_question")
+        } else {
+            let job = self
+                .engine
+                .playback
+                .as_mut()
+                .filter(|j| j.question.is_some())
+                .ok_or("no_question")?;
+            if id != job.question_id {
+                return Err("stale_question");
+            }
+            if matches!(answer, Answer::Choice(_)) {
+                return Err("invalid_answer");
+            }
+            let (_, channel) = job.question.take().ok_or("no_question")?;
+            self.engine.playback = None;
+            channel.send(Ok(answer)).map_err(|_| "stale_question")
+        }
+    }
+
     pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
         let Presentation {
             mut card,
@@ -1006,6 +1087,7 @@ impl App {
                         editor.update();
                     }
                     view.reply = Some(reply);
+                    view.question = Some((uuid::Uuid::new_v4().to_string(), card));
                 } else if let Some(job) = &mut self.engine.playback {
                     job.receipt = Some(reply);
                 } else {

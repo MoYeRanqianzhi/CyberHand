@@ -864,6 +864,55 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert not receipt["visible"] and restored()
         assert json.loads(journal.read_bytes().splitlines()[-1])["text"] == "after-handoff"
         assert server.pending.empty()
+        # Submitting a command from a separate process neither consumes a
+        # human draft nor treats slash-prefixed text as editor commands.
+        control("question", error="no_question")
+        control("send", "--draft", error="draft_unavailable")
+        control("send", "late", "--steer", "old", error="stale_request")
+        invalid = root / "unsupported.bin"
+        invalid.write_bytes(b"\x00\xff")
+        control("send", "do-not-submit", "--attach", str(invalid), error="input_rejected")
+        assert not control("status")["visible"] and server.pending.empty()
+        draft = root / "private draft.txt"
+        draft.write_text("local-only-1732")
+        assert not control("attach", str(draft))["visible"]
+        receipt = control("send", "/quit", "--attach", str(root / "case sample.txt"))
+        turn = next_request()
+        assert not receipt["visible"] and "local-only-1732" not in turn.text
+        assert "/quit" in turn.text and "attachment-value-842" in turn.text
+        control("send", "duplicate", error="busy")
+        control("send", "late", "--steer", "old", error="stale_request")
+        control("send", "correction-592", "--steer", receipt["request_id"])
+        turn.call("shell", command="echo ready")
+        turn = next_request()
+        assert "correction-592" in turn.text
+        turn.call("show", title="Delivery", text="Pick one", options=["first", "second"],
+                  wait_for_reply=True)
+        until(lambda: control("status")["waiting_for_reply"], "no remote question")
+        question = control("question")
+        assert question["options"] == ["first", "second"] and question["text"] == "Pick one"
+        assert "Pick one" not in str(control("status"))
+        control("answer", question["id"], "--choice", "3", error="invalid_answer")
+        control("answer", question["id"], "--choice", "2")
+        turn = next_request()
+        answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
+                      if m["role"] == "tool")
+        assert answer == {"status": "answered", "choice": 1, "answer": "second"}, answer
+        turn.call("show", text="Another?", wait_for_reply=True)
+        until(lambda: control("status")["waiting_for_reply"], "second question missing")
+        control("answer", question["id"], "late", error="stale_question")
+        control("answer", control("question")["id"], "remote-answer-473")
+        turn = next_request()
+        assert "remote-answer-473" in turn.text
+        turn.finish("ok")
+        settled()
+        control("send", "--draft")
+        turn = next_request()
+        assert "local-only-1732" in turn.text
+        turn.finish("ok")
+        settled()
+        control("send", "--draft", error="draft_unavailable")
+        log(remote_input="draft, send, attachments, steering, answers and stale IDs")
         wake()
         close()
         log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok",

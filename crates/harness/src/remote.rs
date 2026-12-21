@@ -1,6 +1,6 @@
 //! One authenticated local exchange per invocation. Only the UI thread
-//! changes the running instance. There is deliberately no arbitrary input,
-//! shell, audio, path or configuration patch command in this protocol.
+//! changes the running instance. A message is always literal input, never
+//! a slash command, shell invocation or configuration patch.
 use crate::{
     App, Command, Event, Setting, Shortcut, Task, audio, context::Summary, input::Voice, runtime,
 };
@@ -10,7 +10,7 @@ use cyberhand_computer_use::{ipc::LocalListener, session::Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -24,8 +24,10 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 const CHANNEL: &str = "harness";
 const MAGIC: [u8; 4] = *b"CHH1";
-const MAX_CALL: usize = 16 * 1024;
-const MAX_REPLY: usize = 256 * 1024;
+// Only UTF-8 text and path names travel in the request. Binary attachments
+// are read off the event thread by the normal bounded submission path.
+const MAX_CALL: usize = 128 * 1024;
+const MAX_REPLY: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(clap::Subcommand, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -40,6 +42,38 @@ pub enum Operation {
     Focus,
     /// Hide the editor, keeping its draft and any running task.
     Hide,
+    /// Submit literal text and files without consuming the editor's draft.
+    Send {
+        /// Pass - to read UTF-8 from stdin.
+        text: Option<String>,
+        /// Append a file. Repeat for multiple attachments.
+        #[arg(long, value_name = "FILE")]
+        attach: Vec<PathBuf>,
+        /// Instead submit the prepared text draft and its attachments.
+        #[arg(long, conflicts_with_all = ["text", "attach"])]
+        draft: bool,
+        /// Add guidance only to this running request from status.
+        #[arg(long, value_name = "REQUEST_ID")]
+        steer: Option<String>,
+    },
+    /// Insert local files at the draft caret without sending it.
+    Attach {
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
+    /// Read the current question and its one-use ID.
+    Question,
+    /// Reply to that exact question, using text, a 1-based choice or cancellation.
+    Answer {
+        id: String,
+        /// Pass - to read UTF-8 from stdin.
+        #[arg(required_unless_present_any = ["choice", "cancel"])]
+        text: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        choice: Option<usize>,
+        #[arg(long, conflicts_with_all = ["text", "choice"])]
+        cancel: bool,
+    },
     /// List available main models or select one.
     Model {
         profile: Option<String>,
@@ -81,6 +115,17 @@ fn error(code: &'static str) -> Value {
     json!({"status":"error","error":code})
 }
 
+// Resolve against the invoking process' directory. Never attach a
+// different file of the same name relative to the resident's directory.
+fn valid_paths(paths: &[PathBuf]) -> bool {
+    paths.len() <= crate::input::MAX_FILES
+        && paths.iter().all(|p| {
+            p.is_absolute()
+                && p.file_name().is_some()
+                && p.to_str().is_some_and(|s| !s.contains('\0'))
+        })
+}
+
 async fn read(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Vec<u8>> {
     let mut magic = [0; 4];
     stream.read_exact(&mut magic).await?;
@@ -113,7 +158,34 @@ async fn exchange(home: &Path, op: Operation) -> Result<Value> {
     Ok(serde_json::from_slice(&read(&mut pipe, MAX_REPLY).await?)?)
 }
 
-pub fn call(op: Operation) -> Result<()> {
+// Only the client knows its working directory and owns its stdin. Never
+// interpret a literal '-' from a wire peer as a read on the desktop process.
+fn prepare_client(op: &mut Operation) -> Result<()> {
+    if let Operation::Send { text, .. } | Operation::Answer { text, .. } = op
+        && text.as_deref() == Some("-")
+    {
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin()
+            .take(MAX_CALL as u64 + 1)
+            .read_to_string(&mut input)?;
+        ensure!(input.len() <= MAX_CALL, "input too large");
+        *text = Some(input);
+    }
+    if let Operation::Attach { files } | Operation::Send { attach: files, .. } = op {
+        for file in files {
+            *file = std::path::absolute(&*file)?;
+            ensure!(file.is_file(), "an attachment is not a regular file");
+        }
+    }
+    Ok(())
+}
+
+pub fn call(mut op: Operation) -> Result<()> {
+    if prepare_client(&mut op).is_err() {
+        println!("{}", error("invalid_input"));
+        anyhow::bail!("check stdin and local files");
+    }
     let response = runtime::runtime()?
         .block_on(async {
             let home = cyberhand_config::home()?;
@@ -265,6 +337,82 @@ impl Drop for Server {
 }
 
 impl App {
+    fn submit_remote(
+        &mut self,
+        text: Option<String>,
+        files: Vec<PathBuf>,
+        draft: bool,
+        steer: Option<String>,
+    ) -> Result<(), &'static str> {
+        use runtime::{Draft, Fragment};
+        if self.engine.preparing
+            || self.engine.dictation.is_some()
+            || self.context.busy()
+            || self.pending_question()
+            || self.input().device_state() != audio::State::Off
+        {
+            return Err("busy");
+        }
+        // A delayed start must never become guidance for an unrelated
+        // task, and a delayed correction must never start a new task.
+        match (&self.engine.run, &steer) {
+            (Some(run), Some(id)) if &run.request_id == id && run.admitted && !run.stopping => {}
+            (_, Some(_)) => return Err("stale_request"),
+            (Some(_), None) => return Err("busy"),
+            _ => {}
+        }
+        let parts = if draft {
+            let input = self.input();
+            if text.is_some()
+                || !files.is_empty()
+                || input.native()
+                || input.command().is_some()
+                || input.intent(true).is_none()
+                || self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|v| v.picker.line.is_some())
+            {
+                return Err("draft_unavailable");
+            }
+            input.fragments()
+        } else {
+            if !valid_paths(&files) {
+                return Err("invalid_input");
+            }
+            text.filter(|s| !s.trim().is_empty())
+                .into_iter()
+                .map(Fragment::Text)
+                .chain(files.into_iter().map(Fragment::File))
+                .collect()
+        };
+        if !(1..=64).contains(&parts.len()) {
+            return Err("invalid_input");
+        }
+        self.engine
+            .submit(
+                &self.controls,
+                Draft {
+                    parts,
+                    recording: None,
+                },
+                steer.is_some(),
+            )
+            .map_err(|_| "cannot_submit")?;
+        self.engine.preserve_draft = !draft;
+        Ok(())
+    }
+
+    pub(super) fn acknowledge_submission(&mut self, accepted: bool) {
+        if let Some(reply) = self.engine.remote_submission.take() {
+            let _ = reply.send(if accepted {
+                self.remote_status()
+            } else {
+                error("input_rejected")
+            });
+        }
+    }
+
     /// Project only public, effective state. Never serialize the settings,
     /// draft, user questions, file paths, wake words or provider errors.
     fn remote_status(&self) -> Value {
@@ -333,18 +481,14 @@ impl App {
             .filter(|run| !run.stopping)
             .and_then(|r| r.control.retry_status())
             .map(|(attempt, delay)| json!({"attempt":attempt,"delay_ms":delay.as_millis()}));
-        let waiting = self.delivery.as_ref().is_some_and(|d| d.waiting())
-            || self
-                .engine
-                .playback
-                .as_ref()
-                .is_some_and(|p| p.question.is_some());
+        let waiting = self.pending_question();
         let compaction = self.compaction_state();
         json!({
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some(),
             "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
+            "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
@@ -369,6 +513,50 @@ impl App {
             return;
         }
         let response = match operation {
+            Operation::Send {
+                text,
+                attach,
+                draft,
+                steer,
+            } => {
+                match self.submit_remote(text, attach, draft, steer) {
+                    // A successful spawn does not prove that attachments
+                    // or model modalities passed validation. Acknowledge
+                    // only when the agent has actually accepted the turn.
+                    Ok(()) => self.engine.remote_submission = Some(answer),
+                    Err(reason) => {
+                        let _ = answer.send(error(reason));
+                    }
+                }
+                return;
+            }
+            Operation::Attach { files } => {
+                let editing = self.preview.as_ref().is_some_and(|v| {
+                    v.picker.line.is_some()
+                        || !v.input.pending.is_empty()
+                        || v.input.command().is_some()
+                        || v.panel.settings
+                });
+                if self.engine.preparing || self.engine.dictation.is_some() || editing {
+                    Ok(error("busy"))
+                } else if files.is_empty() || !valid_paths(&files) {
+                    Ok(error("invalid_input"))
+                } else {
+                    let input = self
+                        .preview
+                        .as_mut()
+                        .map_or(&mut self.parked, |v| &mut v.input);
+                    let added = input.attach_files(files);
+                    if let Some(view) = &mut self.preview {
+                        view.update();
+                    }
+                    Ok(if added {
+                        self.remote_status()
+                    } else {
+                        error("not_attached")
+                    })
+                }
+            }
             Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
             // Hide can quit a foreground-only app. A remote caller does
             // not own the editor draft, so never fall through to that path.
@@ -391,7 +579,22 @@ impl App {
             || self.input().device_state() != audio::State::Off;
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
-            Focus | Hide => unreachable!("window actions require an event loop"),
+            Focus | Hide | Send { .. } | Attach { .. } => unreachable!("event loop action"),
+            Question => {
+                return self
+                    .question_details()
+                    .unwrap_or_else(|| error("no_question"));
+            }
+            Answer {
+                id,
+                text,
+                choice,
+                cancel,
+            } => {
+                if let Err(code) = self.respond_to_question(&id, text, choice, cancel) {
+                    return error(code);
+                }
+            }
             Status | Sessions => return self.remote_status(),
             Model { profile: None, .. } => {
                 let mut reply = self.remote_status();
@@ -540,6 +743,25 @@ mod tests {
         let cases = [
             (vec!["status"], Operation::Status),
             (vec!["show"], Operation::Focus),
+            (
+                vec!["send", "--draft"],
+                Operation::Send {
+                    text: None,
+                    attach: vec![],
+                    draft: true,
+                    steer: None,
+                },
+            ),
+            (vec!["question"], Operation::Question),
+            (
+                vec!["answer", "id", "--cancel"],
+                Operation::Answer {
+                    id: "id".into(),
+                    text: None,
+                    choice: None,
+                    cancel: true,
+                },
+            ),
             (vec!["pin", "id"], Operation::Resume { id: "id".into() }),
             (
                 vec!["model", "p/m", "--temporary"],
@@ -586,9 +808,18 @@ mod tests {
             ["--background", "reload"],
             ["effort", "--temporary"],
             ["status", "unexpected"],
+            ["answer", "id"],
         ] {
             assert!(Args::try_parse_from(std::iter::once("chh").chain(args)).is_err());
         }
+        for args in [
+            vec!["chh", "send", "--draft", "new"],
+            vec!["chh", "answer", "id", "yes", "--cancel"],
+            vec!["chh", "answer", "id", "--choice", "1", "--cancel"],
+        ] {
+            assert!(Args::try_parse_from(args).is_err());
+        }
+        assert!(!valid_paths(&["relative.jpg".into()]));
         assert!(serde_json::from_str::<Operation>(r#"{"command":"shell"}"#).is_err());
         assert!(
             serde_json::from_str::<Operation>(r#"{"command":"stop","id":null,"script":"extra"}"#)

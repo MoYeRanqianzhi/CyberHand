@@ -277,6 +277,10 @@ chh tasks
 | --- | --- |
 | `status`、`reload` | 检查实际生效的模型、思考强度、快捷键冲突、录音与唤醒状态，或重读配置 |
 | `focus`、`hide` | 聚焦当前问题、成果或输入框，或保留草稿收起输入框 |
+| `send [文字] [--attach 文件]` | 发送独立的文字、附件或两者，保留浮窗草稿。多个文件重复写 `--attach`。用 `-` 从标准输入读取文字 |
+| `attach 文件…`、`send --draft` | 在文字光标处添加文件，或明确提交当前文字草稿和附件。原声录音只能从录音界面或快捷键提交 |
+| `send --steer 请求ID 文字` | 仅向 `status` 返回的 `request_id` 追加引导，可带附件。省略 `--steer` 时，运行中的请求拒绝重复开始 |
+| `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
 | `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
 | `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近会话 ID，新建并固定会话，或切换固定会话 |
 | `tasks`、`stop [ID]`、`force-stop` | 列出任务，停止单项或整组，或强制中断 |
@@ -284,6 +288,8 @@ chh tasks
 | `context`、`usage`、`compact [重点]` | 查询上下文与用量，或请求压缩 |
 
 检查退出码和 JSON 的 `status`。`not_running` 表示没有正在运行的实例，`busy` 表示当前有任务、输入或压缩操作占用资源，`invalid_config` 表示配置未成功重载。遇到 `shortcut_conflict` 或没有收到回执时，先用 `status` 核对生效状态。停止和压缩异步执行，收到请求后可再查询进度。状态回执不含草稿、密钥或服务地址。
+
+命令行中的文字按原文发送，`/quit`、`@路径` 都不会作为本地指令解析。相对路径以调用命令的目录为准。`send` 成功表示输入已通过校验并被接收，任务仍在后台运行。收到超时后先查状态，避免重复发送。问题 ID 仅在当前提问有效，已经开始编辑或录音时保留本地回答。只有 `question` 返回提问内容，`status` 只显示是否在等待。仅向可信的本机进程开放同一桌面和用户权限。
 
 内置 Agent 的 `shell` 工具可用环境变量 `CYBERHAND_HARNESS_EXE` 定位当前程序，例如在 PowerShell 运行 `& $env:CYBERHAND_HARNESS_EXE status`。正在执行任务时不能重载自己的配置。
 

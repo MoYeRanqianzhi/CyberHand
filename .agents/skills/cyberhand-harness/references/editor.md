@@ -8,6 +8,10 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | --- | --- |
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
+| `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
+| `attach FILE...`, `send --draft` | Add files to the user's draft without sending, or explicitly submit that text draft and its files |
+| `send --steer REQUEST_ID "Update"` | Send guidance to exactly the active `request_id` from status |
+| `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
 | `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
 | `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
@@ -16,7 +20,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 
 Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
-Stop and compaction commands acknowledge receipt. Check `status` for completion. While `compacting` is true, `compaction_state` is `queued` or `running`. Look for `completed`, `unchanged`, `cancelled` or `failed` before relying on an updated summary. The journal may contain an older checkpoint even if a later attempt failed.
+Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
+
+Send, stop and compaction commands acknowledge receipt. Check `status` for completion. While `compacting` is true, `compaction_state` is `queued` or `running`. Look for `completed`, `unchanged`, `cancelled` or `failed` before relying on an updated summary. The journal may contain an older checkpoint even if a later attempt failed.
 
 ## Slash commands
 

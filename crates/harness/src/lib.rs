@@ -1124,16 +1124,7 @@ impl App {
             .menu(self.input().task, self.preview.is_some());
         // A pending question is still a running task. It shares the same
         // stop command and already has one designated answer destination.
-        if self
-            .delivery
-            .as_ref()
-            .is_some_and(delivery::Window::waiting)
-            || self
-                .engine
-                .playback
-                .as_ref()
-                .is_some_and(|p| p.question.is_some())
-        {
+        if self.pending_question() {
             menu.waiting = true;
             menu.title = format!(
                 "CyberHand    {}    {}",

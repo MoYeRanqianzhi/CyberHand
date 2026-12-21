@@ -27,6 +27,7 @@ pub struct Playback {
     // neither answer it nor create a second prompt.
     pub receipt: Option<Reply>,
     pub question: Option<(String, Reply)>,
+    pub question_id: String,
     pub finished: bool,
 }
 
@@ -68,6 +69,7 @@ impl Engine {
             stop: Some(stop),
             receipt: None,
             question: None,
+            question_id: uuid::Uuid::new_v4().to_string(),
             finished: false,
         });
         Ok(())
