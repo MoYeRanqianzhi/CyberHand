@@ -195,7 +195,7 @@ impl Peer {
              "context_window":65536,"max_tokens":8192,"cost":{"input":2,"output":4,"cache_read":1}},
             {"id":"limited","input":["text","image"]},
             {"id":"hosted","web_search":true},
-            {"id":"response","api":"openai","web_search":true,"input":["text","image","audio","video"]},
+            {"id":"response","api":"openai","web_search":true,"input":["text","image","audio","video"],"efforts":["medium","high"]},
             {"id":"messages","api":"anthropic","web_search":true,"input":["text","image","audio","video"]}
         ]}}}))?;
         this.configure(json!({"model":"local/main"}))?;
@@ -308,6 +308,40 @@ async fn end(proc: Child, success: bool) -> Result<Value> {
     let message: Value = serde_json::from_slice(&out.stdout).context("missing CLI receipt")?;
     assert_eq!(out.status.success(), success, "{message}");
     Ok(message)
+}
+
+#[tokio::test]
+async fn responses_effort_on_every_round_and_no_cross_profile_override() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/response","effort":"high"}))?;
+    for (args, level) in [
+        (vec!["configured"], "high"),
+        (vec!["--effort", "medium", "explicit"], "medium"),
+    ] {
+        let proc = peer.start(&args, None).await?;
+        let initial = peer.request().await?;
+        assert_eq!(initial.path, "/v1/responses");
+        assert_eq!(initial.body["reasoning"]["effort"], level);
+        assert!(initial.body.get("reasoning_effort").is_none());
+        initial.calls(&[("read", json!({"path":"."}))]).await?;
+        let next = peer.request().await?;
+        assert_eq!(next.body["reasoning"]["effort"], level);
+        next.handoff("done").await?;
+        let result = end(proc, true).await?;
+        assert_eq!(result["effort"], level);
+        assert!(
+            peer.history(&result)?
+                .contains(&format!(r#""effort":"{level}""#))
+        );
+    }
+    let proc = peer
+        .start(&["--model", "local/limited", "different"], None)
+        .await?;
+    let request = peer.request().await?;
+    assert!(request.body.get("reasoning_effort").is_none());
+    request.handoff("done").await?;
+    end(proc, true).await?;
+    Ok(())
 }
 
 /// Exercise a real passive keyboard listener and a local model peer. Nothing
@@ -525,7 +559,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
     };
     for profile in ["local/main", "local/response"] {
         let peer = Peer::new().await?;
-        peer.configure(json!({"model":profile}))?;
+        peer.configure(json!({"model":profile,"effort":"high"}))?;
         let home = peer.root.path();
         let conversation = Conversation::default();
         let audio = |data| Part::Audio {
@@ -552,6 +586,9 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             };
             accept.send(Ok(())).unwrap();
             let first = peer.request().await?;
+            if profile == "local/response" {
+                assert_eq!(first.body["reasoning"]["effort"], "high");
+            }
             let initial = first.prefix();
             first
                 .calls(&[
@@ -2307,7 +2344,9 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     let instructions = p.root.path().join("cyberhand/AGENTS.md");
     fs::create_dir(instructions.parent().unwrap())?;
     fs::write(&instructions, "Shared instruction snapshot")?;
-    let proc = p.start(&["--no-shell", "parent"], None).await?;
+    let proc = p
+        .start(&["--no-shell", "--effort", "high", "parent"], None)
+        .await?;
     let r = p.request().await?;
     assert!(r.has("subagent") && !r.has("shell"));
     fs::write(&instructions, "Next request only")?;
@@ -2330,6 +2369,9 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
             .unwrap(),
     );
     let second = requests.pop().unwrap();
+    assert_eq!(parent.body["reasoning_effort"], "high");
+    assert_eq!(second.body["reasoning_effort"], "high");
+    assert!(first.body.get("reasoning_effort").is_none());
     assert!(parent.system().starts_with("You are CyberHand,"));
     assert!(first.system().starts_with("You are a CyberHand subagent"));
     assert!(first.system().contains("ID: hosted\n") && second.system().contains("ID: main\n"));

@@ -216,6 +216,10 @@ struct Host {
     env: Rc<Environment>,
     log: Session,
     profile: String,
+    // The resolved value includes CLI and interactive overrides. Keep it
+    // next to the active profile so same-profile children use the same
+    // reasoning budget, independently of the provider's default.
+    effort: Option<String>,
     parent: Option<(String, String)>,
     interaction: Option<interaction::Interaction>,
     prefix: Option<conversation::Prefix>,
@@ -253,6 +257,7 @@ impl Host {
             env,
             log,
             profile,
+            effort: None,
             images,
             voice: false,
             answers: vec![],
@@ -481,7 +486,8 @@ impl Host {
         let tools = self.tools();
         self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
-        let mut meta = json!({"model":self.profile,"voice":self.voice});
+        self.effort = client.effort().map(str::to_owned);
+        let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
         if let Some((parent, call)) = &self.parent {
             meta["parent"] = json!(parent);
             meta["call_id"] = json!(call);
@@ -526,6 +532,7 @@ impl Host {
         };
         report["session"] = json!(id);
         report["model"] = json!(self.profile);
+        report["effort"] = json!(self.effort);
         report["workspace"] = json!(self.env.root);
         report["usage"] = json!(stats.usage);
         report["compactions"] = json!(stats.compactions);
@@ -898,7 +905,13 @@ async fn run_request(
         !profile.is_empty(),
         "choose a main model with agent.model or --model (see cyberhand models)"
     );
-    let effort = options.effort.or_else(|| config.agent.effort.take());
+    // An explicit model override must not inherit another profile's
+    // effort. Identical names can carry different provider semantics.
+    let effort = options.effort.or_else(|| {
+        (profile == config.agent.model)
+            .then(|| config.agent.effort.take())
+            .flatten()
+    });
     config.agent.shell &= !options.no_shell;
     let home = std::path::absolute(home)?;
     let request = message.describe(ui.is_some())?;

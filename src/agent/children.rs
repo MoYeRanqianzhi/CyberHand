@@ -201,8 +201,18 @@ impl Host {
                 .unwrap_or(&self.profile)
                 .to_owned();
             let parts = vec![Part::Text { text: task.clone() }];
-            let (client, images) =
-                super::Environment::client(&self.env.config, &self.env.home, &model, None, parts)?;
+            let effort = if model == self.profile {
+                self.effort.as_deref()
+            } else {
+                None
+            };
+            let (client, images) = super::Environment::client(
+                &self.env.config,
+                &self.env.home,
+                &model,
+                effort,
+                parts,
+            )?;
             let log = Session::open(
                 &self.env.home.join("agent").join("children"),
                 None,
