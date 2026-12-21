@@ -178,7 +178,7 @@ impl Native {
         Ok(())
     }
 
-    pub(in crate::desktop) async fn prepare(&self, pointer: bool, keyboard: bool) -> Result<()> {
+    pub(in crate::desktop) async fn prepare(&self, pointer: bool, keyboard: bool) -> Result<bool> {
         let added = if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.prepare(&mut self.client.borrow_mut(), pointer, keyboard)?
         } else {
@@ -191,7 +191,7 @@ impl Native {
             tokio::time::sleep(Duration::from_millis(16)).await;
             self.check()?;
         }
-        Ok(())
+        Ok(added)
     }
 
     fn observed(&self) -> Result<Option<Point>> {

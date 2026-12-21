@@ -925,7 +925,7 @@ impl Desktop {
         // change focus or a physical gesture can start.
         let keys = self.gesture_keys(a, modifiers)?;
         #[cfg(target_os = "linux")]
-        if let Some(n) = self.wayland()
+        let added_device = if let Some(n) = self.wayland()
             && !matches!(a, Action::Wait { .. })
         {
             // Upgrading a read-only portal session replaces its monitor
@@ -935,15 +935,19 @@ impl Desktop {
             }
             n.authorize(true).await?;
             self.native.interrupt.check()?;
-            n.prepare(
-                a.at().is_some() || matches!(a, Action::Scroll { .. }),
-                !keys.is_empty() || matches!(a, Action::Text { .. }),
-            )
-            .await?;
+            let added = n
+                .prepare(
+                    a.at().is_some() || matches!(a, Action::Scroll { .. }),
+                    !keys.is_empty() || matches!(a, Action::Text { .. }),
+                )
+                .await?;
             if matches!(a, Action::Scroll { at: None, .. }) {
                 n.prepare_scroll(self.selected.as_ref())?;
             }
-        }
+            added
+        } else {
+            false
+        };
         if let Action::Text { text } = a {
             // The backend can read the device state and text destination
             // together. Only contention needs the shared async wait.
@@ -1043,6 +1047,13 @@ impl Desktop {
             }
         }
         held.release()?;
+        #[cfg(target_os = "linux")]
+        if added_device && matches!(a, Action::Scroll { .. }) {
+            // A toolkit can defer wheel dispatch until its next frame.
+            // Removing the last pointer in the same batch invalidates
+            // that device while GTK is still dispatching the event.
+            sleep(Duration::from_millis(32)).await;
+        }
         self.native.interrupt.check()
     }
 }

@@ -1,0 +1,224 @@
+"""Exercise an isolated release executable on a private headless Sway desktop.
+
+Requires Sway, GTK 4, PyGObject, Pycairo and Pillow on the test host. Only
+the fixture has a PATH. No outside compositor or session bus is inherited.
+"""
+import argparse
+import base64
+from contextlib import contextmanager
+import io
+import math
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+from PIL import Image
+from benchmark import log, observe_idle, resources
+from resident import connection, invoke, service
+
+
+def window():
+    """Report events as delivered by GTK, independently of the CLI reply."""
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    loop = GLib.MainLoop()
+    win = Gtk.Window(title="Wayland input fixture")
+    view = Gtk.DrawingArea()
+
+    def draw(_, context, width, height):
+        for x, y, rgb in [(0, 0, (1, 0, 0)), (1, 0, (0, 1, 0)),
+                          (0, 1, (0, 0, 1)), (1, 1, (1, 1, 0))]:
+            context.set_source_rgb(*rgb)
+            context.rectangle(x * width / 2, y * height / 2, width / 2, height / 2)
+            context.fill()
+        print("size", width, height)
+
+    view.set_draw_func(draw)
+    click = Gtk.GestureClick()
+    for kind in ("pressed", "released"):
+        click.connect(kind, lambda _, n, x, y, k=kind: print(k, x, y))
+    view.add_controller(click)
+    motion = Gtk.EventControllerMotion()
+    motion.connect("enter", lambda _, x, y: print("enter", x, y))
+    view.add_controller(motion)
+    scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+    scroll.connect("scroll", lambda _, x, y: print("scroll", x, y) or True)
+    view.add_controller(scroll)
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", lambda _, key, code, mods: print(
+        "key", Gdk.keyval_to_unicode(key), int(mods & Gdk.ModifierType.CONTROL_MASK)))
+    win.add_controller(keys)
+    win.set_child(view)
+    win.fullscreen()
+    win.present()
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, lambda *_: loop.quit())
+    loop.run()
+
+
+def wait_for(observe, process):
+    end = time.monotonic() + 5
+    while not (result := observe()):
+        assert process.poll() is None, ("fixture exited", process.returncode)
+        assert time.monotonic() < end, "timed out waiting for fixture"
+        time.sleep(.01)
+    return result
+
+
+@contextmanager
+def desktop(root):
+    # Sway creates both sockets under the new private directory. The only
+    # management request sent to it is exit. Every desktop action under
+    # test, including screen reads, goes through the standalone binary.
+    config = root / "sway.conf"
+    config.write_text("xwayland disable\nswaybg_command -\ndefault_border none\n"
+                      "output HEADLESS-1 mode 1280x800 position 0 0 scale 1\n")
+    env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), XDG_SESSION_TYPE="wayland",
+               XDG_CURRENT_DESKTOP="sway", PATH=os.environ["PATH"], LANG="C.UTF-8",
+               WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="pixman",
+               WLR_LIBINPUT_NO_DEVICES="1", GTK_A11Y="none", GDK_BACKEND="wayland",
+               GSK_RENDERER="cairo", GSETTINGS_BACKEND="memory")
+    with subprocess.Popen(["sway", "-c", config], env=env, cwd=root) as compositor:
+        try:
+            def socket():
+                return next((p for p in root.glob("wayland-*") if p.is_socket()), None)
+            env["WAYLAND_DISPLAY"] = wait_for(socket, compositor).name
+            events = root / "events"
+            with events.open("w") as out, subprocess.Popen(
+                    [sys.executable, "-u", Path(__file__).resolve(), "--window"],
+                    stdin=subprocess.PIPE, stdout=out, env=env, cwd=root) as app:
+                try:
+                    def received(event):
+                        try:
+                            wait_for(lambda: event in events.read_text().splitlines(), app)
+                        except AssertionError as error:
+                            raise AssertionError((event, events.read_text())) from error
+                    received("size 1280 800")
+                    yield dict(env, CYBERHAND_HOME=str(root / "profile"), PATH=""), received
+                finally:
+                    app.stdin.close()
+                    app.wait(timeout=5)
+        finally:
+            if compositor.poll() is None:
+                ipc = next(root.glob(f"sway-ipc.*.{compositor.pid}.sock"))
+                # Sway can close the IPC socket before replying to exit.
+                # Check the process itself rather than the missing reply.
+                subprocess.run(["swaymsg", "-s", ipc, "exit"], env=env, timeout=5, capture_output=True)
+                assert compositor.wait(timeout=5) == 0
+
+
+def exercise(binary, env, received):
+    def once(*args):
+        reply = invoke(binary, env, "--once", *args)
+        assert reply["status"] == "ok" and not reply["cursor"], reply
+        return reply
+
+    def image(*args):
+        reply = once("screenshot", *args, "--base64")
+        pixels = Image.open(io.BytesIO(base64.b64decode(reply["jpeg_base64"])))
+        assert pixels.size == (reply["width"], reply["height"])
+        return pixels
+
+    assert once("list-displays")["data"]["displays"] == [
+        dict(id="HEADLESS-1", width=1280, height=800, primary=True, origin=[0, 0])]
+    # GTK can signal draw before publishing its first surface buffer.
+    deadline = time.monotonic() + 4
+    while (frame := image()).getpixel((320, 200))[0] < 240:
+        assert time.monotonic() < deadline, "missing first GTK frame"
+    for x, y, rgb in [(320, 200, (255, 0, 0)), (960, 200, (0, 255, 0)),
+                      (320, 600, (0, 0, 255)), (960, 600, (255, 255, 0))]:
+        assert max(abs(c - e) for c, e in zip(frame.getpixel((x, y)), rgb)) <= 4
+    crop = image("--region", "691", "492", "31", "17")
+    assert crop.size == (31, 17) and crop.getpixel((0, 0))[2] < 4
+    invoke(binary, env, "--once", "screenshot", "--region", "1279", "0", "2", "1",
+           "--base64", fail=True)
+
+    # A headless seat has no physical devices. Query the compositor while
+    # the virtual pointer is alive, before the single-action client exits.
+    with subprocess.Popen([binary, "use", "--once", "click", "371", "298",
+                           "--duration-ms", "600"], stdout=subprocess.PIPE, env=env) as held:
+        try:
+            received("pressed 371.0 298.0")
+        except AssertionError as error:
+            raise AssertionError(held.communicate(timeout=3)) from error
+        # The application supplies the cursor image after pointer enter.
+        # Wait for the compositor to publish it on the new headless seat.
+        time.sleep(.1)
+        assert once("pointer")["data"]["at"] == [371, 298]
+        assert held.wait(timeout=3) == 0
+    received("released 371.0 298.0")
+    once("drag", "474", "331", "722", "566")
+    received("pressed 474.0 331.0")
+    received("released 722.0 566.0")
+    once("--display", "HEADLESS-1", "scroll", "0", "1")
+    received("scroll 0.0 1.0")
+    once("press", "ctrl+a")
+    received("key 97 4")
+    once("text", "A测🙂")
+    for char in "A测🙂":
+        received(f"key {ord(char)} 0")
+    log(wayland="ok", screen=frame.size, path=env["PATH"])
+
+
+def measure(binary, env, count, idle):
+    # Use the same session and JPEG delivery on both paths. Include
+    # process startup in each --once sample. Service CPU excludes the
+    # bridge, GTK, the compositor and this test runner.
+    sid = invoke(binary, env, "--once", "wait", "0")["session"]
+
+    def series(send, pid=None):
+        for command in ("list-displays", "move", "screenshot"):
+            times = []
+            for i in range(count + 1):
+                if pid and i == 1:
+                    before = resources(pid)
+                args = {"move": [str(111 + i % 2), "222"], "screenshot": ["--base64"]}
+                start = time.perf_counter_ns()
+                reply = send("--session", sid, command, *args.get(command, []))
+                times.append((time.perf_counter_ns() - start) / 1e6)
+                assert reply["status"] == "ok" and not reply["cursor"]
+            first = times.pop(0)
+            usage = {}
+            if pid:
+                after = resources(pid)
+                usage = dict(service_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                             service=after)
+            log(mode="connect" if pid else "once", command=command, samples=count,
+                first_ms=round(first, 3), median_ms=round(statistics.median(times), 3),
+                p95_ms=round(sorted(times)[math.ceil(.95 * count) - 1], 3), **usage)
+
+    series(lambda *args: invoke(binary, env, "--once", *args))
+    with service(binary, env) as pid:
+        with connection(binary, env) as request:
+            series(request, pid)
+            time.sleep(1)
+            observe_idle(pid, idle, connected=True)
+        observe_idle(pid, idle, connected=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--samples", type=int, default=0, help="also time this many CLI calls per case")
+    parser.add_argument("--idle", type=float, default=5)
+    args = parser.parse_args()
+    if args.samples < 0 or args.idle < 0:
+        parser.error("samples and idle must be non-negative")
+    with tempfile.TemporaryDirectory(prefix="cyberhand-wayland-") as tmp:
+        root = Path(tmp)
+        binary = shutil.copy2(args.binary.resolve(), root / "cyberhand")
+        with desktop(root) as (env, received):
+            exercise(binary, env, received)
+            if args.samples:
+                measure(binary, env, args.samples, args.idle)
+
+
+if __name__ == "__main__":
+    window() if sys.argv[1:] == ["--window"] else main()
