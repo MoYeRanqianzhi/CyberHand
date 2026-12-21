@@ -1205,6 +1205,10 @@ mod tests {
         // A deterministic alternative to opening a user's microphone.
         // The fixture is raw mono S16LE at 16 kHz. Fast-forward only the
         // idle part so the decoder sees the real cadence of the phrase.
+        if std::env::var_os("CYBERHAND_TEST_WAKE_URL").is_none() {
+            eprintln!("Skipped keyword API replay. Set CYBERHAND_TEST_WAKE_URL to opt in.");
+            return Ok(());
+        }
         let mut service = example();
         service.url = std::env::var("CYBERHAND_TEST_WAKE_URL")?;
         ensure!(
