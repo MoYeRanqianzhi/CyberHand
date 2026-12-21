@@ -337,7 +337,10 @@ impl Stream {
     pub fn start(device: Option<String>) -> Result<Self> {
         let meter = Arc::<Meter>::default();
         let interval = Arc::new(Interval::new(meter.clone(), device)?);
-        let (tx, packets) = mpsc::channel(8);
+        // A standby connection can be parked during quiet periods.
+        // Bound the microphone backlog while a new handshake is in
+        // flight (two seconds plus a margin for device callbacks).
+        let (tx, packets) = mpsc::channel(64);
         let active = interval.clone();
         let worker = std::thread::Builder::new()
             .name("wake-microphone".into())

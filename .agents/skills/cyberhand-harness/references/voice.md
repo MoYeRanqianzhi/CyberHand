@@ -49,7 +49,7 @@ For OpenAI-compatible speech, add a TTS entry to the `chat` or `openai` provider
 {"id":"narrate","type":"tts","input":["text"],"output":["audio"]}
 ```
 
-**Voice wake** needs a user-provided streaming API and an explicit keyword list. Harness ships no wake model. Replace the example endpoint and phrase, then use `/reload`. Enable listening in `/settings` only with the user's consent. Standby microphone audio streams to the detector even while the editor is closed or a task is running. Use `/status` to check the connection. Turn off voice wake or quit Harness to stop listening.
+**Voice wake** needs a user-provided streaming API. Set `keywords` to a phrase or a list of up to 16 phrases. Replace the example endpoint and phrase, then use `/reload`. Enable listening in `/settings` only with the user's consent. Listening continues with the editor closed or a task running. The local filter parks idle connections and streams likely speech with a short lead and tail. Background voices and other sounds can reach the service. Use `/status` to check the listener. Disable voice wake or quit Harness to stop it.
 
 ```json
 {
@@ -68,4 +68,4 @@ Omit `turn_url` for manual submission.
 
 With `turn_url`, a completed native take goes to the current question, running task or new request. It never includes a text draft or attachments. Dictation always inserts editable text for the user to send.
 
-The detector accepts a JSON text message containing `keywords`, then 40 ms binary frames of mono 16 kHz PCM16LE. It signals a hit with `{"event":"wake","keyword":"Hey Computer"}`. The optional turn API accepts a WAV by POST and returns HTTP 200 with a JSON boolean. Only `true` ends a take. Use `voice_wake.api_key_env` for a Bearer key. Endpoints sharing the key must share a hostname.
+The detector accepts a JSON text message containing a `keywords` array, then 40 ms binary frames of mono 16 kHz PCM16LE. It signals a hit with `{"event":"wake","keyword":"Hey Computer"}`. The optional turn API accepts a WAV by POST and returns HTTP 200 with a JSON boolean. Return `true` to accept or `false` to keep listening. A service that can distinguish the addressee may instead return two booleans, `finished` and `directed_to_agent`. Completed speech directed elsewhere is discarded. Use `voice_wake.api_key_env` for a Bearer key. Endpoints sharing the key must share a hostname.

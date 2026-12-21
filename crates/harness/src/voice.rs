@@ -1,6 +1,8 @@
 //! Optional hands-free input. The resident app owns the detector, independently
 //! of any editor window or agent job. Only a matched keyword can start a take.
 //! Without a turn service the user finishes the recording in the editor.
+mod activity;
+
 use crate::{
     App,
     audio::{self, PACKET, Packet, TURN_LIMIT, WakeTake},
@@ -49,8 +51,24 @@ pub struct Service {
     pub enabled: bool,
     pub url: String,
     pub turn_url: Option<String>,
+    #[serde(deserialize_with = "keywords")]
     pub keywords: Vec<String>,
     pub api_key_env: Option<String>,
+}
+
+// A single phrase is the common case. Keep its spelling and the array
+// sent to the server identical for both forms, including internal spaces.
+fn keywords<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Words {
+        Phrase(String),
+        List(Vec<String>),
+    }
+    Ok(match Words::deserialize(d)? {
+        Words::Phrase(s) => vec![s],
+        Words::List(v) => v,
+    })
 }
 
 // All microphone services carry private audio. Parse with the same URL
@@ -168,7 +186,7 @@ impl Service {
                 let socket = timeout(Duration::from_secs(10), self.connect(key)).await??;
                 let mut stream = audio::Stream::start(microphone.clone())?;
                 notify(Signal::Status(Status::Listening))?;
-                self.detect(socket, &mut stream.packets).await?;
+                self.detect(socket, &mut stream.packets, key).await?;
                 anyhow::Ok(stream)
             }
             .await;
@@ -226,45 +244,77 @@ impl Service {
         }
     }
 
-    async fn detect(&self, mut socket: Socket, audio: &mut mpsc::Receiver<Packet>) -> Result<()> {
+    async fn detect(
+        &self,
+        initial: Socket,
+        audio: &mut mpsc::Receiver<Packet>,
+        key: Option<&str>,
+    ) -> Result<()> {
         #[derive(Deserialize)]
         struct Hit {
             event: String,
             keyword: String,
         }
+        let mut socket = Some(initial);
+        let mut activity = activity::Activity::default();
+        let mut sent = false;
+        let mut idle = 0_usize;
         loop {
             tokio::select! {
-                item = socket.next() => match item.context("wake connection ended")?? {
-                    Message::Text(text) => {
-                        let hit: Hit = serde_json::from_str(&text)?;
-                        ensure!(hit.event == "wake" && self.keywords.contains(&hit.keyword), "unexpected wake event");
-                        return Ok(());
+                biased;
+                item = async { socket.as_mut().unwrap().next().await }, if socket.is_some() => {
+                    match item.context("wake connection ended")?? {
+                        Message::Text(text) => {
+                            let hit: Hit = serde_json::from_str(&text)?;
+                            ensure!(sent && hit.event == "wake" && self.keywords.contains(&hit.keyword), "unexpected wake event");
+                            return Ok(());
+                        }
+                        Message::Ping(_) | Message::Pong(_) => {}
+                        Message::Close(Some(frame)) if frame.code == CloseCode::Policy => {
+                            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+                        }
+                        Message::Close(_) if idle > 0 => socket = None,
+                        _ => bail!("unexpected wake response"),
                     }
-                    Message::Ping(_) | Message::Pong(_) => {}
-                    Message::Close(Some(frame)) if frame.code == CloseCode::Policy => {
-                        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
-                    }
-                    _ => bail!("unexpected wake response"),
                 },
                 chunk = packet(audio) => {
-                    let pcm = chunk?;
-                    #[cfg(target_endian = "little")]
-                    let raw = bytemuck::cast_slice::<i16, u8>(&pcm[..]).to_vec();
-                    #[cfg(target_endian = "big")]
-                    let raw = pcm.iter().copied().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
-                    timeout(Duration::from_secs(2), socket.send(Message::Binary(raw.into()))).await??;
+                    let ready = activity.push(chunk?);
+                    if ready.len() == 0 {
+                        idle = idle.saturating_add(1);
+                        // Leave a short window for an in-flight detection.
+                        // Park even a never-used connection before server
+                        // idle timeouts start a cycle of reconnect attempts.
+                        if idle >= if sent { 12 } else { 125 } {
+                            socket = None;
+                        }
+                        continue;
+                    }
+                    if socket.is_none() || (sent && idle > 0) {
+                        // Never splice separate bursts across a dropped
+                        // gap. The microphone's bounded queue preserves
+                        // the onset while this fresh handshake completes.
+                        socket = Some(timeout(Duration::from_secs(2), self.connect(key)).await??);
+                    }
+                    let socket = socket.as_mut().unwrap();
+                    timeout(Duration::from_secs(2), async {
+                        for frame in ready {
+                            socket.feed(pcm_message(frame)).await?;
+                        }
+                        socket.flush().await
+                    }).await??;
+                    idle = 0;
+                    sent = true;
                 }
             }
         }
     }
 
-    async fn finished(&self, key: Option<&str>, wav: Vec<u8>) -> Result<bool> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .build()?;
+    async fn finished(
+        &self,
+        client: &reqwest::Client,
+        key: Option<&str>,
+        wav: Vec<u8>,
+    ) -> Result<Verdict> {
         let mut request = client
             .post(
                 self.turn_url
@@ -282,10 +332,10 @@ impl Service {
         );
         let mut body = Vec::new();
         while let Some(bytes) = response.chunk().await? {
-            ensure!(body.len() + bytes.len() <= 32, "invalid turn response");
+            ensure!(body.len() + bytes.len() <= 256, "invalid turn response");
             body.extend_from_slice(&bytes);
         }
-        Ok(serde_json::from_slice::<bool>(&body)?)
+        Verdict::parse(&body)
     }
 
     async fn record(
@@ -295,6 +345,15 @@ impl Service {
         take: WakeTake,
     ) -> Result<Option<Vec<u8>>> {
         let mut turn = Turn::default();
+        // Multiple pauses in one utterance share the same connection.
+        // The client is dropped together with the recording and never
+        // follows a redirect or repeats a failed audio upload.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()?;
         let mut pending = None;
         loop {
             // If speech resumes during inference, discard that decision
@@ -312,16 +371,20 @@ impl Service {
                         Step::Talking => pending = None,
                         Step::Check => {
                             let Some(wav) = take.wav(turn.end) else { return Ok(None) };
-                            pending = Some(Box::pin(self.finished(key, wav)));
+                            pending = Some(Box::pin(self.finished(&client, key, wav)));
                         }
                         Step::Quiet | Step::Discard => {}
                     }
                 }
                 done = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
                     pending = None;
-                    if done? {
-                        ensure!(!input.is_closed(), "microphone unavailable");
-                        return Ok(take.wav(turn.end));
+                    match done? {
+                        Verdict::Wait => {}
+                        Verdict::Ignore => return Ok(None),
+                        Verdict::Accept => {
+                            ensure!(!input.is_closed(), "microphone unavailable");
+                            return Ok(take.wav(turn.end));
+                        }
                     }
                 }
             }
@@ -332,10 +395,67 @@ impl Service {
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+// Give the WebSocket writer ownership of the same zeroizing samples.
+// On a big-endian host normalize them in place before exposing bytes.
+fn pcm_message(mut packet: Packet) -> Message {
+    struct Pcm(Packet);
+    impl AsRef<[u8]> for Pcm {
+        fn as_ref(&self) -> &[u8] {
+            bytemuck::cast_slice(&self.0[..])
+        }
+    }
+    for value in packet.iter_mut() {
+        *value = value.to_le();
+    }
+    Message::Binary(tokio_tungstenite::tungstenite::Bytes::from_owner(Pcm(
+        packet,
+    )))
+}
+
 async fn packet(input: &mut mpsc::Receiver<Packet>) -> Result<Packet> {
     timeout(Duration::from_secs(4), input.recv())
         .await?
         .context("microphone disconnected")
+}
+
+// A plain endpoint detector answers only the pause question. A richer
+// service can explicitly decline a completed utterance (background
+// conversation, playback or noise). A partial utterance never grants
+// permission to submit, even when its addressee is already known.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Wait,
+    Ignore,
+    Accept,
+}
+
+impl Verdict {
+    fn parse(body: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Reply {
+            End(bool),
+            Directed {
+                finished: bool,
+                directed_to_agent: bool,
+            },
+        }
+        Ok(match serde_json::from_slice(body)? {
+            Reply::End(false)
+            | Reply::Directed {
+                finished: false, ..
+            } => Self::Wait,
+            Reply::Directed {
+                directed_to_agent: false,
+                ..
+            } => Self::Ignore,
+            Reply::End(true)
+            | Reply::Directed {
+                directed_to_agent: true,
+                ..
+            } => Self::Accept,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -843,6 +963,29 @@ mod tests {
     }
 
     #[test]
+    fn single_wake_phrase_and_directed_turn_results() -> Result<()> {
+        let service: Service =
+            serde_json::from_str(r#"{"url":"ws://localhost/wake","keywords":"Cyber Hand"}"#)?;
+        service.validate()?;
+        assert_eq!(service.keywords, ["Cyber Hand"]);
+        assert!(!service.enabled);
+        assert_eq!(
+            Verdict::parse(br#"{"finished":false,"directed_to_agent":true}"#)?,
+            Verdict::Wait
+        );
+        assert_eq!(
+            Verdict::parse(br#"{"finished":true,"directed_to_agent":true}"#)?,
+            Verdict::Accept
+        );
+        assert_eq!(
+            Verdict::parse(br#"{"finished":true,"directed_to_agent":false}"#)?,
+            Verdict::Ignore
+        );
+        assert!(Verdict::parse(br#"{"finished":true}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn requires_client_words_and_secure_or_local_endpoints() {
         let mut service = example();
         assert!(service.validate().is_ok());
@@ -1029,11 +1172,16 @@ mod tests {
                 socket.send(Message::Text(hit.to_string().into())).await?;
                 anyhow::Ok(())
             });
-            let (tx, mut rx) = mpsc::channel(2);
+            let (tx, mut rx) = mpsc::channel(3);
             tx.send(Zeroizing::new([258; PACKET])).await?;
+            let speech = Zeroizing::new(std::array::from_fn(
+                |i| if i % 32 < 16 { 200 } else { -200 },
+            ));
+            tx.send(speech.clone()).await?;
+            tx.send(speech).await?;
             let socket = service.connect(None).await?;
             assert_eq!(
-                service.detect(socket, &mut rx).await.is_ok(),
+                service.detect(socket, &mut rx, None).await.is_ok(),
                 word == "Example"
             );
             peer.await??;
@@ -1041,8 +1189,116 @@ mod tests {
         Ok(())
     }
 
-    async fn next_wav(server: &TcpListener) -> Result<(tokio::net::TcpStream, usize)> {
-        let (mut stream, _) = server.accept().await?;
+    #[tokio::test]
+    #[ignore = "requires an explicit synthetic PCM fixture and loopback keyword API"]
+    async fn replay_wake_after_idle() -> Result<()> {
+        // A deterministic alternative to opening a user's microphone.
+        // The fixture is raw mono S16LE at 16 kHz. Fast-forward only the
+        // idle part so the decoder sees the real cadence of the phrase.
+        let mut service = example();
+        service.url = std::env::var("CYBERHAND_TEST_WAKE_URL")?;
+        ensure!(
+            endpoint(&service.url, true)?.1,
+            "requires a loopback service"
+        );
+        service.keywords = vec![std::env::var("CYBERHAND_TEST_WAKE_WORD")?];
+        service.validate()?;
+        let pcm = std::fs::read(std::env::var("CYBERHAND_TEST_WAKE_PCM")?)?;
+        ensure!(
+            pcm.len() <= 320_000 && pcm.len().is_multiple_of(2),
+            "invalid test PCM"
+        );
+        let mut samples = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| i16::from_le_bytes(*v));
+        let (tx, mut rx) = mpsc::channel(8);
+        let initial = service.connect(None).await?;
+        let feed = async {
+            for _ in 0..1500 {
+                tx.send(Zeroizing::new([0; PACKET])).await.unwrap();
+            }
+            let mut timer = tokio::time::interval(Duration::from_millis(40));
+            for _ in 0..pcm.len().div_ceil(PACKET * 2) + 50 {
+                timer.tick().await;
+                let frame = std::array::from_fn(|_| samples.next().unwrap_or(0));
+                tx.send(Zeroizing::new(frame)).await.unwrap();
+            }
+        };
+        tokio::select! {
+            result = service.detect(initial, &mut rx, None) => result,
+            () = feed => bail!("no match after the first phrase"),
+        }
+    }
+
+    #[tokio::test]
+    async fn long_idle_parks_transport_and_never_joins_distant_sounds() -> Result<()> {
+        use tokio_tungstenite::accept_async;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let mut service = example();
+        service.url = format!("ws://{}/wake", server.local_addr()?);
+        let (tx, mut rx) = mpsc::channel(16);
+        let peer = async {
+            // Feed 60 s of microphone samples with no wall-clock sleep.
+            // Only the initial credential check and two phrases should
+            // create connections. Neither idle interval sends more PCM.
+            let mut connections = Vec::new();
+            for peak in [0_i16, 200, 500] {
+                let mut socket = accept_async(server.accept().await?.0).await?;
+                assert!(socket.next().await.unwrap()?.is_text());
+                let mut packets = 0;
+                while let Some(Ok(Message::Binary(frame))) = socket.next().await {
+                    let high = frame
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|s| i16::from_le_bytes(*s))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        high == 0 || high == peak,
+                        "audio leaked from a previous phrase"
+                    );
+                    packets += 1;
+                    if peak == 500 && high == peak {
+                        socket
+                            .send(Message::Text(
+                                r#"{"event":"wake","keyword":"Example"}"#.into(),
+                            ))
+                            .await?;
+                        break;
+                    }
+                }
+                connections.push(packets);
+            }
+            assert_eq!(connections, [0, 34, 9]);
+            anyhow::Ok(())
+        };
+        let feed = async {
+            for peak in [200, 500] {
+                for _ in 0..750 {
+                    tx.send(Zeroizing::new([0; PACKET])).await.unwrap();
+                }
+                for _ in 0..6 {
+                    let frame = std::array::from_fn(|i| if i % 32 < 16 { peak } else { -peak });
+                    tx.send(Zeroizing::new(frame)).await.unwrap();
+                }
+            }
+        };
+        let run = async {
+            let initial = service.connect(None).await?;
+            service.detect(initial, &mut rx, None).await
+        };
+        let ((), result, checked) = timeout(Duration::from_secs(6), async {
+            tokio::join!(feed, run, peer)
+        })
+        .await?;
+        checked?;
+        result
+    }
+
+    async fn next_wav(stream: &mut tokio::net::TcpStream) -> Result<usize> {
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
             header.push(stream.read_u8().await?);
@@ -1058,7 +1314,7 @@ mod tests {
         let mut wav = vec![0; size];
         stream.read_exact(&mut wav).await?;
         assert_eq!(&wav[..4], b"RIFF");
-        Ok((stream, size))
+        Ok(size)
     }
 
     #[tokio::test]
@@ -1076,17 +1332,23 @@ mod tests {
         let accept = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue";
         let peer = async {
             phrase().await;
-            let (mut first, length) = next_wav(&server).await?;
+            let (mut first, _) = server.accept().await?;
+            let length = next_wav(&mut first).await?;
             first
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfalse")
                 .await?;
             tokio::time::sleep(Duration::from_millis(30)).await;
             phrase().await;
-            let (mut second, size) = next_wav(&server).await?;
+            // A negative decision keeps the first connection reusable.
+            let size = next_wav(&mut first).await?;
             assert!(size > length);
             phrase().await;
-            let _ = second.write_all(accept).await;
-            let (mut third, total) = next_wav(&server).await?;
+            // Speech interrupted the pending request. The client must
+            // discard its response, even if the server did finish it.
+            let _ = first.write_all(accept).await;
+            drop(first);
+            let (mut third, _) = server.accept().await?;
+            let total = next_wav(&mut third).await?;
             assert!(total > size);
             third.write_all(accept).await?;
             anyhow::Ok(total)
