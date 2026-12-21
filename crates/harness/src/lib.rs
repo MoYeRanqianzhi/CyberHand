@@ -407,8 +407,13 @@ impl Preview {
         // Ease the reflection in lens coordinates. Hit testing and text
         // selection keep using the exact physical position of the pointer.
         let size = self.window.inner_size();
+        // The pre-map sample already covers the first paint. A warm
+        // sampler could otherwise read before the editor is visible and
+        // invalidate that sample before the next frame arrives.
         #[cfg(windows)]
-        if let Some(bg) = self.lens.refresh(&self.window, size, self.frame.scale) {
+        if self.window.is_visible() == Some(true)
+            && let Some(bg) = self.lens.refresh(&self.window, size, self.frame.scale)
+        {
             self.canvas.renderer.update_background(&self.line, &bg);
         }
         let range = self.lens.fraction(size);

@@ -7,6 +7,7 @@ use cyberhand_computer_use::{cursor::Magnification, desktop::Region};
 use std::{
     cell::Cell,
     ffi::c_void,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null_mut,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -14,10 +15,11 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::Gdi::{
             GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
         },
+        System::Threading::{CreateEventW, INFINITE, SetEvent},
         UI::{HiDpi::*, Magnification::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -83,10 +85,84 @@ impl Slot {
     }
 }
 
+// A hidden top-level window still receives synchronous system broadcasts.
+// Wait on both the message queue and an auto-reset event. A notification
+// issued just before the worker enters the wait must not be lost.
+struct Shared {
+    slot: Mutex<Slot>,
+    wake: OwnedHandle,
+}
+
+impl Shared {
+    fn new() -> Option<Self> {
+        // SAFETY: This unnamed, non-inheritable event has one owner.
+        let handle = unsafe { CreateEventW(null_mut(), 0, 0, null_mut()) };
+        (!handle.is_null()).then(|| Self {
+            slot: Mutex::default(),
+            wake: unsafe { OwnedHandle::from_raw_handle(handle) },
+        })
+    }
+
+    fn notify(&self) {
+        // SAFETY: Both threads retain the owner across every event call.
+        unsafe { SetEvent(self.wake.as_raw_handle()) };
+    }
+
+    fn wait(&self, deadline: Option<Instant>) -> bool {
+        let event = self.wake.as_raw_handle();
+        loop {
+            // System messages must neither trigger a capture nor postpone
+            // one. Preserve the current frame deadline across dispatches.
+            let timeout = deadline.map_or(INFINITE, |end| {
+                end.saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .div_ceil(1_000_000) as u32
+            });
+            // SAFETY: This thread owns the message queue and retains
+            // the handle. No slot lock spans a call into a window proc.
+            let reason = unsafe {
+                MsgWaitForMultipleObjectsEx(1, &event, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            match reason {
+                WAIT_OBJECT_0 | WAIT_TIMEOUT => return true,
+                n if n == WAIT_OBJECT_0 + 1 => pump(),
+                _ => return false,
+            }
+        }
+    }
+}
+
+fn pump() {
+    // SAFETY: Only dispatch messages from the worker's own queue.
+    unsafe {
+        let mut message = MSG::default();
+        while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+
+impl Worker {
+    fn start() -> Option<Self> {
+        let shared = Arc::new(Shared::new()?);
+        let sampler = shared.clone();
+        let task = thread::Builder::new()
+            .name("glass".into())
+            .spawn(move || run(sampler))
+            .ok()?;
+        Some(Self { shared, task })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Refresh {
-    slot: Arc<Mutex<Slot>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<Worker>,
 }
 
 impl Refresh {
@@ -101,38 +177,37 @@ impl Refresh {
             scale,
         };
         let worker = match &self.worker {
-            Some(worker) if worker.is_finished() => return Update::Unavailable,
+            Some(worker) if worker.task.is_finished() => return Update::Unavailable,
             Some(worker) => worker,
             None => {
-                let slot = self.slot.clone();
-                let Ok(worker) = thread::Builder::new()
-                    .name("glass".into())
-                    .spawn(move || run(slot))
-                else {
+                let Some(worker) = Worker::start() else {
                     return Update::Unavailable;
                 };
                 self.worker.insert(worker)
             }
         };
-        let mut slot = self.slot.lock().unwrap();
+        let mut slot = worker.shared.slot.lock().unwrap();
         let now = Instant::now();
         let changed = slot.select(view, now);
         if slot.waiting_for_release && Magnification::in_use() {
             return Update::Unavailable;
         }
-        if changed || slot.waiting_for_release {
-            slot.waiting_for_release = false;
+        let notify = changed || slot.waiting_for_release;
+        slot.waiting_for_release = false;
+        let update = slot.take(now);
+        drop(slot);
+        if notify {
             // Control creation can take longer than a redraw. The first
             // frame already has a sample from just before mapping.
-            worker.thread().unpark();
+            worker.shared.notify();
         }
-        slot.take(now)
+        update
     }
 
     pub fn suspend(&mut self) {
-        *self.slot.lock().unwrap() = Slot::default();
         if let Some(worker) = &self.worker {
-            worker.thread().unpark();
+            *worker.shared.slot.lock().unwrap() = Slot::default();
+            worker.shared.notify();
         }
     }
 }
@@ -140,13 +215,14 @@ impl Refresh {
 impl Drop for Refresh {
     fn drop(&mut self) {
         if let Some(worker) = &self.worker {
-            self.slot.lock().unwrap().quit = true;
-            worker.thread().unpark();
+            worker.shared.slot.lock().unwrap().quit = true;
+            worker.shared.notify();
         }
     }
 }
 
-fn run(slot: Arc<Mutex<Slot>>) {
+fn run(shared: Arc<Shared>) {
+    let slot = &shared.slot;
     let mut control: Option<Control> = None;
     let mut previous: Option<(Arc<View>, Arc<Backdrop>)> = None;
     let mut delay = 0;
@@ -159,10 +235,19 @@ fn run(slot: Arc<Mutex<Slot>>) {
             state.view.clone()
         };
         let Some(view) = view else {
-            // No windows, pixel buffers or timer wakeups while parked.
-            control = None;
+            // Recreating a sampled Magnifier on each wake can retain a
+            // full frame per retired control in the Windows graphics stack.
+            // Park one empty control with no source, frames or timer.
+            if let Some(active) = control.as_mut()
+                && !active.suspend()
+            {
+                control = None;
+            }
             previous = None;
-            thread::park();
+            delay = 0;
+            if !shared.wait(None) {
+                return;
+            }
             continue;
         };
         if control.is_none() {
@@ -178,7 +263,9 @@ fn run(slot: Arc<Mutex<Slot>>) {
                     state.waiting_for_release = true;
                     state.update = Update::Unavailable;
                     drop(state);
-                    thread::park();
+                    if !shared.wait(None) {
+                        return;
+                    }
                 }
                 continue;
             };
@@ -216,14 +303,16 @@ fn run(slot: Arc<Mutex<Slot>>) {
         // A moving scene needs fresh silhouettes. On a static desktop
         // stop uploading and progressively reduce the read cadence.
         delay = if changed { 32 } else { (delay + 32).min(160) };
-        thread::park_timeout(Duration::from_millis(delay));
+        if !shared.wait(Some(Instant::now() + Duration::from_millis(delay))) {
+            return;
+        }
     }
 }
 
 struct Control {
     host: HWND,
     child: HWND,
-    size: [i32; 2],
+    size: Option<[i32; 2]>,
     excluded: HWND,
     // The visibility controller can outlive this window and vice versa.
     // Drop the guard only after the callback and child have been removed.
@@ -245,7 +334,7 @@ impl Control {
             let mut control = Self {
                 host: null_mut(),
                 child: null_mut(),
-                size,
+                size: Some(size),
                 excluded: null_mut(),
                 _magnification: Magnification::acquire().ok()?,
             };
@@ -291,6 +380,48 @@ impl Control {
         }
     }
 
+    fn resize(&mut self, size: [i32; 2]) -> Option<()> {
+        if self.size == Some(size) {
+            return Some(());
+        }
+        // SAFETY: Only the worker manipulates these private windows. No
+        // resize can show or activate the host. An incomplete resize must
+        // be retried even if the next view has the previous dimensions.
+        self.size = None;
+        for win in [self.host, self.child] {
+            if unsafe {
+                SetWindowPos(
+                    win,
+                    null_mut(),
+                    0,
+                    0,
+                    size[0],
+                    size[1],
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            } == 0
+            {
+                return None;
+            }
+        }
+        self.size = Some(size);
+        Some(())
+    }
+
+    fn suspend(&mut self) -> bool {
+        if self.size == Some([0, 0]) {
+            return true;
+        }
+        // SAFETY: No read is active on this thread. Empty the source and
+        // its exclusion list before parking so even a reused editor HWND
+        // must be bound again. Discard the control on any partial reset.
+        self.excluded = null_mut();
+        self.resize([0, 0]).is_some()
+            && unsafe { MagSetWindowSource(self.child, RECT::default()) } != 0
+            && unsafe { MagSetWindowFilterList(self.child, MW_FILTERMODE_EXCLUDE, 0, null_mut()) }
+                != 0
+    }
+
     fn read(&mut self, view: View) -> Option<Backdrop> {
         let hwnd = view.window as HWND;
         let [x, y] = view.region.at;
@@ -304,11 +435,7 @@ impl Control {
         // SAFETY: The event loop owns the excluded HWND. Ask Windows to
         // revalidate it on each read, never dereference it or draw into it.
         unsafe {
-            let mut message = MSG::default();
-            while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            pump();
             let mut pid = 0;
             let mut actual = RECT::default();
             if GetWindowThreadProcessId(hwnd, &mut pid) == 0
@@ -334,23 +461,7 @@ impl Control {
             {
                 return None;
             }
-            if self.size != [w, h] {
-                for win in [self.host, self.child] {
-                    if SetWindowPos(
-                        win,
-                        null_mut(),
-                        0,
-                        0,
-                        w,
-                        h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    ) == 0
-                    {
-                        return None;
-                    }
-                }
-                self.size = [w, h];
-            }
+            self.resize([w, h])?;
             if self.excluded != hwnd {
                 let mut exclude = hwnd;
                 if MagSetWindowFilterList(self.child, MW_FILTERMODE_EXCLUDE, 1, &mut exclude) == 0 {
@@ -484,7 +595,7 @@ mod tests {
             if control.is_none() {
                 assert!(!Magnification::in_use());
             }
-            let control =
+            let mut control =
                 control.unwrap_or_else(|| Control::new([64, 32]).expect("after worker exit"));
             let mut matrix = MAGTRANSFORM::default();
             // SAFETY: the guard and native child outlive this synchronous query.
@@ -492,6 +603,55 @@ mod tests {
                 unsafe { MagGetWindowTransform(control.child, &mut matrix) },
                 0
             );
+            // A parked sampler must remain reusable after another
+            // Magnification user has released its thread's guard.
+            for size in [[128, 64], [64, 32]] {
+                assert!(control.suspend());
+                assert!(control.suspend());
+                assert!(control.excluded.is_null());
+                let mut source = RECT::default();
+                // SAFETY: Both queries inspect private control state
+                // without setting a nonempty desktop source.
+                unsafe {
+                    assert_ne!(MagGetWindowSource(control.child, &mut source), 0);
+                    assert_eq!(
+                        (source.left, source.top, source.right, source.bottom),
+                        (0, 0, 0, 0)
+                    );
+                    assert_ne!(GetClientRect(control.child, &mut source), 0);
+                    assert_eq!((source.right, source.bottom), (0, 0));
+                }
+                control.resize(size).unwrap();
+                assert_ne!(unsafe { GetClientRect(control.child, &mut source) }, 0);
+                assert_eq!([source.right, source.bottom], size);
+            }
+            // A synchronous broadcast to the parked host cannot depend
+            // on the editor reopening. The sender wakes the worker only
+            // after the message has been answered or timed out.
+            assert!(control.suspend());
+            let shared = Shared::new().unwrap();
+            let host = control.host as isize;
+            thread::scope(|scope| {
+                let sender = scope.spawn(|| {
+                    // SAFETY: The scope keeps the hidden host alive.
+                    // WM_NULL carries no pointers and changes no state.
+                    let ok = unsafe {
+                        SendMessageTimeoutW(
+                            host as HWND,
+                            WM_NULL,
+                            0,
+                            0,
+                            SMTO_BLOCK,
+                            2_000,
+                            null_mut(),
+                        )
+                    };
+                    shared.notify();
+                    ok
+                });
+                assert!(shared.wait(Some(Instant::now() + Duration::from_secs(3))));
+                assert_ne!(sender.join().unwrap(), 0);
+            });
         }
     }
 
