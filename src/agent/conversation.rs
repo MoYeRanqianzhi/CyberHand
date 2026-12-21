@@ -32,7 +32,7 @@ impl Prefix {
     // Offsets alone cannot identify a receipt after an equal-length edit
     // or a restored backup. Hash the already projected records, including
     // the checkpoint and voice checksums. This needs no extra file reads.
-    fn journal(log: &Session) -> [u8; 32] {
+    pub(super) fn journal(log: &Session) -> [u8; 32] {
         let mut hash = Sha256::new();
         serde_json::to_writer(
             &mut hash,
@@ -73,6 +73,17 @@ impl Prefix {
 }
 
 impl Conversation {
+    // Between requests the same journal lease protects the projection.
+    // Keep native turns only if they describe the exact previous state.
+    pub(super) fn compacted(&self, previous: [u8; 32], log: &Session, first: u64) {
+        if let Some(prefix) = self.0.lock().unwrap().as_mut()
+            && prefix.journal == previous
+        {
+            prefix.compact(first);
+            prefix.journal = Prefix::journal(log);
+        }
+    }
+
     // Bind the volatile continuation to the exact session, model route,
     // account and prompt. Neither credentials nor the digest go to disk.
     // A process writing the journal between requests invalidates this copy.

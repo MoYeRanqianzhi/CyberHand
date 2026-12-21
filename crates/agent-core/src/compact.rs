@@ -14,6 +14,66 @@ pub(super) enum Trigger {
     Threshold,
     Overflow,
     Manual(Compact),
+    Idle,
+}
+
+/// A history-only checkpoint needs no desktop, tool dispatch, observation
+/// or synthetic user turn. The owner checks cancellation before each model
+/// call and just before the single durable append.
+pub trait Store {
+    fn check(&self) -> Result<()>;
+    fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()>;
+    fn retrying(&self, _attempt: usize, _delay: std::time::Duration) {}
+    fn observation_reserve(&self) -> u64 {
+        0
+    }
+}
+
+impl<R: Runtime> Store for R {
+    fn check(&self) -> Result<()> {
+        Runtime::check(self)
+    }
+    fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()> {
+        Runtime::checkpoint(self, checkpoint)
+    }
+    fn retrying(&self, attempt: usize, delay: std::time::Duration) {
+        Runtime::retrying(self, attempt, delay)
+    }
+    fn observation_reserve(&self) -> u64 {
+        Runtime::observation_reserve(self)
+    }
+}
+
+pub enum Request {
+    Manual(Option<String>),
+    Idle,
+}
+
+/// Compact complete records between user requests. Manual compression
+/// covers every eligible record. An idle pass preserves recent complete
+/// exchanges, even when the configured threshold is below the usual tail
+/// budget. The goal stays pinned independently in both cases.
+pub async fn history(
+    client: &Client,
+    session: &str,
+    history: History,
+    mode: Request,
+    store: &mut impl Store,
+    stats: &mut Stats,
+) -> Result<bool> {
+    store.check()?;
+    let mut transcript = Transcript::new(history, Record::new(0, ""), String::new(), 0, true);
+    let mut budget = Budget::new(client);
+    let trigger = match mode {
+        Request::Manual(focus) => Trigger::Manual(focus.map_or(Compact::Default, Compact::Focus)),
+        Request::Idle => {
+            budget.keep = budget.keep.min(transcript.estimated() / 4);
+            Trigger::Idle
+        }
+    };
+    transcript
+        .compact(client, session, store, stats, &budget, trigger)
+        .await
 }
 
 pub(super) struct Budget {
@@ -395,7 +455,7 @@ impl Transcript {
         cut.min(n.saturating_sub(self.unseen))
     }
 
-    pub async fn compact<R: Runtime>(
+    pub async fn compact<R: Store>(
         &mut self,
         client: &Client,
         session: &str,
@@ -409,6 +469,7 @@ impl Transcript {
         // these complete exchanges. Automatic recovery preserves a suffix.
         let (reason, cut) = match &trigger {
             Trigger::Manual(_) => ("manual", self.history.records.len() + self.pairs.len()),
+            Trigger::Idle => ("idle", self.cut(budget, true, 0)),
             Trigger::Overflow => (
                 "overflow",
                 self.cut(budget, true, runtime.observation_reserve()),
@@ -500,6 +561,7 @@ impl Transcript {
             let messages = sections.take(room, &mut input)?;
             let mut retries = super::Retries::default();
             loop {
+                runtime.check()?;
                 let mut usage = Usage::default();
                 let response = complete(
                     client,

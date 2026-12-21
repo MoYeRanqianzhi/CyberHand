@@ -2246,6 +2246,117 @@ async fn external_retrieval_overlaps_and_keeps_response_order() -> Result<()> {
 }
 
 #[tokio::test]
+async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            compaction::{Request as Mode, run},
+            interaction::Conversation,
+        },
+        config::Config,
+        session::Session,
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let config = Config::read(home)?;
+    let conversation = Conversation::default();
+    let proc = peer.start(&["keep the original goal"], None).await?;
+    peer.request()
+        .await?
+        .calls(&[("glob", json!({"pattern":"*"}))])
+        .await?;
+    peer.request().await?.answer(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+        "id":"final","type":"function","function":{"name":"handoff",
+        "arguments":json!({"text":"verified answer","completed":true}).to_string()}
+    }]}}],"usage":{"prompt_tokens":17000,"completion_tokens":42,"prompt_tokens_details":{"cached_tokens":4000}}})).await?;
+    let report = end(proc, true).await?;
+    assert_eq!(report["context_tokens"], 17042);
+    let id = report["session"].as_str().unwrap();
+    let before = peer.history(&report)?;
+    let tail: Value = serde_json::from_str(before.lines().last().unwrap())?;
+    let last_event = tail["id"].as_u64().unwrap();
+    assert_eq!(tail["details"]["run"]["usage"]["cached_input_tokens"], 4000);
+    assert_eq!(tail["details"]["run"]["model"], "local/main");
+    let idle = |last_event| {
+        run(
+            home,
+            &config,
+            id,
+            Mode::Idle { last_event },
+            &conversation,
+            || Ok(()),
+        )
+    };
+    assert!(!idle(last_event - 1).await?);
+    let cancelled = std::cell::Cell::new(false);
+    let attempt = run(
+        home,
+        &config,
+        id,
+        Mode::Manual(Some("remember the verified answer".into())),
+        &conversation,
+        || {
+            ensure!(!cancelled.get(), "pin changed");
+            Ok(())
+        },
+    );
+    let (result, reply) = tokio::join!(attempt, async {
+        let request = peer.request().await?;
+        assert!(request.body["tools"].is_null());
+        assert!(
+            request
+                .body
+                .to_string()
+                .contains("remember the verified answer")
+        );
+        cancelled.set(true);
+        request.say("cancelled summary").await
+    });
+    reply?;
+    assert!(result.unwrap_err().to_string().contains("pin changed"));
+    assert_eq!(peer.history(&report)?, before);
+    let (result, reply) = tokio::join!(idle(last_event), async {
+        let request = peer.request().await?;
+        assert!(request.body["tools"].is_null());
+        request.say("idle checkpoint").await
+    });
+    reply?;
+    assert!(result?);
+    assert!(!idle(last_event).await?);
+    let log = Session::open(
+        &home.join("agent"),
+        Some(id.into()),
+        false,
+        String::new(),
+        String::new(),
+    )?;
+    assert_eq!(log.compaction.as_ref().unwrap().details["reason"], "idle");
+    assert_eq!(log.history.last().unwrap().text, "verified answer");
+    drop(log);
+    let after = peer.history(&report)?;
+    assert!(after.starts_with(&before));
+    assert_eq!(after.lines().count(), before.lines().count() + 1);
+    let manual = run(home, &config, id, Mode::Manual(None), &conversation, || {
+        Ok(())
+    });
+    let (result, reply) = tokio::join!(manual, async {
+        let request = peer.request().await?;
+        let body = request.body.to_string();
+        assert!(body.contains("verified answer") && body.contains("idle checkpoint"));
+        request.say("manual checkpoint").await
+    });
+    reply?;
+    assert!(result?);
+    let proc = peer.start(&["--session", id, "resume"], None).await?;
+    let resumed = peer.request().await?;
+    let body = resumed.body.to_string();
+    assert!(body.contains("manual checkpoint") && body.contains("keep the original goal"));
+    assert!(!body.contains("cancelled summary") && !body.contains("idle checkpoint"));
+    resumed.handoff("done").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn automatic_compaction_sees_results_and_preserves_the_unseen_media() -> Result<()> {
     let peer = Peer::new().await?;
     let proc = peer.start(&["inspect"], None).await?;

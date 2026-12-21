@@ -66,6 +66,10 @@ pub struct Model {
     pub default_effort: Option<String>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// The operator's cache retention estimate for this deployment.
+    /// It never changes a model request or promises a provider cache hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_minutes: Option<u32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -185,6 +189,10 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     ensure!(
         model.max_tokens != Some(0) && model.context_window != Some(0),
         "token limits must be positive"
+    );
+    ensure!(
+        model.cache_ttl_minutes != Some(0),
+        "cache_ttl_minutes must be positive"
     );
     if let Some(c) = &model.cost {
         ensure!(

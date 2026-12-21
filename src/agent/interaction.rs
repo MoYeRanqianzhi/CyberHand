@@ -16,6 +16,21 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot, watch};
 
+/// Model accounting belongs to the receipt, never to an extra prompt
+/// message. Usage covers one request including any summaries and retries,
+/// while context_tokens measures only its most recent successful turn.
+#[derive(Clone, Default, Debug, serde::Serialize, Deserialize)]
+pub struct Metrics {
+    pub model: String,
+    pub effort: Option<String>,
+    pub context_tokens: u64,
+    pub estimated: bool,
+    pub usage: cyberhand_model_api::Usage,
+    pub compactions: usize,
+    pub retries: usize,
+    pub turns: usize,
+}
+
 /// User-visible content. File paths are checked within the session workspace
 /// before the host receives them. No network URLs or executable markup.
 #[derive(Default, Deserialize)]
@@ -83,6 +98,7 @@ struct Shared {
     // independent so a user can interrupt an already pending stop report.
     forced: watch::Sender<bool>,
     retry: Mutex<Option<(usize, Instant)>>,
+    metrics: Mutex<Option<Metrics>>,
 }
 
 // The host owns the receiver even if cancellation drops the future
@@ -97,6 +113,10 @@ struct Question {
 pub struct Control(Arc<Shared>);
 
 impl Control {
+    pub fn metrics(&self) -> Option<Metrics> {
+        self.0.metrics.lock().unwrap().clone()
+    }
+
     /// A status query can show the remaining backoff without waking the
     /// editor, posting a notification or keeping a countdown timer alive.
     pub fn retry_status(&self) -> Option<(usize, Duration)> {
@@ -154,6 +174,7 @@ impl Interaction {
             stopped: watch::channel(false).0,
             forced: watch::channel(false).0,
             retry: Mutex::default(),
+            metrics: Mutex::default(),
         });
         (
             Control(shared.clone()),
@@ -200,6 +221,11 @@ impl Interaction {
 
     pub(super) fn retrying(&self, attempt: usize, delay: Duration) {
         *self.shared.retry.lock().unwrap() = Some((attempt, Instant::now() + delay));
+    }
+
+    pub(super) fn progress(&self, metrics: &Metrics) {
+        *self.shared.retry.lock().unwrap() = None;
+        *self.shared.metrics.lock().unwrap() = Some(metrics.clone());
     }
 
     // The owner must be able to close and inspect this receiver if a

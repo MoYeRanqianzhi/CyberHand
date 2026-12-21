@@ -1,7 +1,7 @@
 //! A turn-based agent loop independent of the CLI, desktop and session store.
 //! The host owns tools, observation policy and cancellation. Dropping the run
 //! future cancels inference, including a summary in progress.
-mod compact;
+pub mod compact;
 mod schedule;
 
 pub use schedule::schedule;
@@ -144,6 +144,17 @@ pub struct TurnInfo {
     pub usage: Usage,
 }
 
+/// The most recent inference and the run's cumulative billing are different
+/// quantities. Backends without input accounting use the preflight estimate.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Progress {
+    pub context_tokens: u64,
+    pub estimated: bool,
+    pub usage: Usage,
+    pub compactions: usize,
+    pub retries: usize,
+}
+
 /// The loop never overlaps host callbacks. A host can use [schedule] in
 /// respond to run independent tools on the same executor, without spawning
 /// detached tasks that could survive cancellation.
@@ -158,6 +169,10 @@ pub trait Runtime {
     /// A notification for the host UI only. It must never alter the
     /// conversation or enter the prefix sent on the next attempt.
     fn retrying(&self, _attempt: usize, _delay: Duration) {}
+
+    /// Receipts live outside the model context. Observers may display
+    /// them without invalidating an otherwise reusable prompt prefix.
+    fn progress(&mut self, _progress: Progress) {}
 
     /// Reserve space before a potentially expensive observation. A host
     /// can return ContextOverflow if even a minimal view cannot fit.
@@ -239,7 +254,7 @@ impl Retries {
         (delay <= Duration::from_secs(60)).then_some(delay)
     }
 
-    async fn wait<R: Runtime>(
+    async fn wait<R: compact::Store>(
         &mut self,
         error: &anyhow::Error,
         runtime: &mut R,
@@ -526,6 +541,18 @@ pub async fn run<R: Runtime>(
         transcript.acknowledged();
         stats.usage.add(usage);
         runtime.check()?;
+        runtime.progress(Progress {
+            context_tokens: if usage.input_tokens == 0 {
+                input
+            } else {
+                usage.input_tokens
+            }
+            .saturating_add(usage.output_tokens),
+            estimated: usage.input_tokens == 0,
+            usage: stats.usage,
+            compactions: stats.compactions,
+            retries: stats.retries,
+        });
         runtime.citations(&batch.sources);
         let step = runtime.respond(&text, &batch.calls, usage).await?;
         match step {

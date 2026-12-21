@@ -1,0 +1,259 @@
+//! Compact a closed conversation without admitting a task, enabling tools
+//! or opening a desktop connection. Both entry points project exactly the
+//! same journal records and commit through the same accounting boundary.
+use super::{
+    Session,
+    conversation::{Conversation, Prefix},
+    voice,
+};
+use crate::config::{Config, Modality, Model};
+use anyhow::{Context as _, Result, ensure};
+use cyberhand_agent_core::{Checkpoint, History, Record, Stats, compact};
+use cyberhand_model_api::Client;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
+    let mut first_user = log.archived_goal().is_none();
+    let mut h = History {
+        goal: log
+            .archived_goal()
+            .filter(|_| {
+                !log.compaction
+                    .as_ref()
+                    .is_some_and(|e| e.details["spoken_goal"] == true)
+            })
+            .map(str::to_owned),
+        summary: log
+            .compaction
+            .as_ref()
+            .map(|e| e.text.clone())
+            .unwrap_or_default(),
+        ..History::default()
+    };
+    let mut events = log.history.iter().peekable();
+    while let Some(event) = events.next() {
+        // Either marker requires a verified recording. The display
+        // label must never stand in for a missing spoken instruction.
+        let spoken = event.details["voice"] == true || event.details.get("speech").is_some();
+        if event.role == "user" && first_user {
+            first_user = false;
+            // Text goals stay pinned. Speech is a budgeted record so
+            // even a long opening recording can eventually be folded.
+            if !spoken {
+                h.goal = Some(event.text.clone());
+                continue;
+            }
+        }
+        let mut record = match event.role.as_str() {
+            "user" | "guidance" if spoken => voice::instruction(
+                event.id,
+                if event.role == "user" {
+                    voice::REQUEST
+                } else {
+                    voice::GUIDANCE
+                },
+                voice::load(log, event, model)?,
+            ),
+            "user" => Record::new(event.id, &event.text),
+            "voice_answer" => anyhow::bail!("orphan spoken answer"),
+            _ => Record::new(event.id, format!("{}: {}", event.role, event.text)),
+        };
+        // Child starts, completions and desktop task creation can occur
+        // inside an exchange. They share its retention boundary on replay.
+        ensure!(event.role != "tools", "orphan agent tool receipt");
+        if event.role == "intent" {
+            ensure!(
+                event.details["batch_id"] == event.id,
+                "invalid agent batch boundary"
+            );
+            while let Some(extra) = events.next_if(|e| {
+                matches!(
+                    e.role.as_str(),
+                    "child_start"
+                        | "child_result"
+                        | "task_start"
+                        | "task_result"
+                        | "desktop"
+                        | "voice_answer"
+                )
+            }) {
+                if extra.role == "voice_answer" {
+                    voice::answer(
+                        &mut record.input,
+                        &extra.text,
+                        voice::load(log, extra, model)?,
+                    );
+                    continue;
+                }
+                record
+                    .text
+                    .push_str(&format!("\n{}: {}", extra.role, extra.text));
+            }
+            if let Some(end) = events.next_if(|e| e.role == "tools") {
+                ensure!(
+                    end.details["batch_id"] == event.id,
+                    "mismatched agent tool receipt"
+                );
+                record.text.push_str(&format!("\nResults: {}", end.text));
+            } else {
+                record
+                    .text
+                    .push_str("\nIncomplete exchange. Verify effects before repeating.");
+            }
+        }
+        h.records.push_back(record);
+    }
+    Ok(h)
+}
+
+pub(super) fn commit(
+    log: &mut Session,
+    request_id: u64,
+    p: Checkpoint<'_>,
+    mut details: Value,
+) -> Result<u64> {
+    // A second supplied summary may immediately replace a checkpoint
+    // that already archived the current request. Never refer back to a
+    // byte offset that is no longer in the active journal projection.
+    let request_retained = log.history.first().is_some_and(|e| e.id <= request_id);
+    let first = if p.includes_current_turn || !request_retained {
+        p.first_kept_id.unwrap_or(log.next_id())
+    } else {
+        p.first_kept_id.unwrap_or(request_id).min(request_id)
+    };
+    let spoken_goal = log
+        .compaction
+        .as_ref()
+        .is_some_and(|e| e.details["spoken_goal"] == true)
+        || (log.archived_goal().is_none()
+            && log
+                .history
+                .iter()
+                .find(|e| e.role == "user")
+                .is_some_and(|e| e.id < first && e.details.get("speech").is_some()));
+    details["first_kept_id"] = json!(first);
+    details["reason"] = json!(p.reason);
+    details["spoken_goal"] = json!(spoken_goal);
+    details["tokens_before"] = json!(p.tokens_before);
+    details["usage"] = json!(p.usage);
+    log.record_event("compaction", p.summary, details)?;
+    Ok(first)
+}
+
+/// The idle trigger is tied to the exact last completed inference. Never
+/// apply an old timer to new history, a different model or an interrupted
+/// session, even when another process released its lock in the meantime.
+pub enum Request {
+    Manual(Option<String>),
+    Idle { last_event: u64 },
+}
+
+struct Writer<'a, F> {
+    log: &'a mut Session,
+    conversation: &'a Conversation,
+    guard: F,
+}
+
+impl<F: Fn() -> Result<()>> compact::Store for Writer<'_, F> {
+    fn check(&self) -> Result<()> {
+        (self.guard)()
+    }
+
+    fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()> {
+        let previous = Prefix::journal(self.log);
+        let desktop = self
+            .log
+            .history
+            .iter()
+            .rev()
+            .chain(self.log.compaction.iter())
+            .find_map(|e| e.details["desktop"].as_str());
+        let details = json!({"desktop": desktop});
+        // A failed or cancelled summary has not consumed the in-memory
+        // prefix. Update it only after the matching journal append.
+        self.check()?;
+        let first = commit(self.log, 0, checkpoint, details)?;
+        self.conversation.compacted(previous, self.log, first);
+        Ok(())
+    }
+}
+
+/// The caller chooses the main profile in config and holds the pin stable.
+/// Dropping this future cancels outstanding requests and leaves the original
+/// projection in place. The guard can revoke consent before the final append.
+pub async fn run(
+    home: &Path,
+    config: &Config,
+    session: &str,
+    request: Request,
+    conversation: &Conversation,
+    guard: impl Fn() -> Result<()>,
+) -> Result<bool> {
+    guard()?;
+    let profile = &config.agent.model;
+    let model = config.models.get(profile).context("unknown agent model")?;
+    ensure!(
+        model.input.contains(&Modality::Text)
+            && model.output.contains(&Modality::Text)
+            && model.tools,
+        "invalid main model"
+    );
+    let mut log = Session::open(
+        &home.join("agent"),
+        Some(session.into()),
+        false,
+        String::new(),
+        String::new(),
+    )?;
+    let Some(last) = log.history.last() else {
+        return Ok(false);
+    };
+    ensure!(
+        matches!(
+            last.role.as_str(),
+            "done" | "handoff" | "failed" | "interrupted"
+        ),
+        "cannot summarize a session with an incomplete turn"
+    );
+    let mode = match request {
+        Request::Manual(focus) => compact::Request::Manual(focus),
+        Request::Idle { last_event } => {
+            if last.id != last_event
+                || !matches!(last.role.as_str(), "done" | "handoff")
+                || last.details["run"]["model"].as_str() != Some(profile.as_str())
+                || log.compaction.as_ref().is_some_and(|cp| cp.id > last.id)
+            {
+                return Ok(false);
+            }
+            compact::Request::Idle
+        }
+    };
+    let history = history(&log, model)?;
+    if history.records.is_empty() {
+        return Ok(false);
+    }
+    let client = Client::new(
+        model,
+        config
+            .agent
+            .effort
+            .as_deref()
+            .or(model.default_effort.as_deref()),
+        model.key(home)?.as_deref(),
+    )?;
+    let mut writer = Writer {
+        log: &mut log,
+        conversation,
+        guard,
+    };
+    compact::history(
+        &client,
+        session,
+        history,
+        mode,
+        &mut writer,
+        &mut Stats::default(),
+    )
+    .await
+}

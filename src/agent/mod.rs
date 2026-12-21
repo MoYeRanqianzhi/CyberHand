@@ -2,6 +2,7 @@
 //! requested desktop goal. No recording device, shell, MCP process, desktop
 //! connection or model is started merely by importing the library.
 mod children;
+pub mod compaction;
 mod conversation;
 mod desktop;
 mod files;
@@ -243,6 +244,7 @@ struct Host {
     request_id: u64,
     turns: usize,
     missing_handoff: usize,
+    metrics: interaction::Metrics,
 }
 
 impl Host {
@@ -277,106 +279,12 @@ impl Host {
             request_id: 0,
             turns: 0,
             missing_handoff: 0,
+            metrics: interaction::Metrics::default(),
         }
     }
 
     fn history(&self) -> Result<History> {
-        let model = &self.env.config.models[&self.profile];
-        let mut first_user = self.log.archived_goal().is_none();
-        let mut h = History {
-            goal: self
-                .log
-                .archived_goal()
-                .filter(|_| {
-                    !self
-                        .log
-                        .compaction
-                        .as_ref()
-                        .is_some_and(|e| e.details["spoken_goal"] == true)
-                })
-                .map(str::to_owned),
-            summary: self
-                .log
-                .compaction
-                .as_ref()
-                .map(|e| e.text.clone())
-                .unwrap_or_default(),
-            ..History::default()
-        };
-        let mut events = self.log.history.iter().peekable();
-        while let Some(event) = events.next() {
-            // Either marker requires a verified recording. The display
-            // label must never stand in for a missing spoken instruction.
-            let spoken = event.details["voice"] == true || event.details.get("speech").is_some();
-            if event.role == "user" && first_user {
-                first_user = false;
-                // Text goals stay pinned. Speech is a budgeted record so
-                // even a long opening recording can eventually be folded.
-                if !spoken {
-                    h.goal = Some(event.text.clone());
-                    continue;
-                }
-            }
-            let mut record = match event.role.as_str() {
-                "user" | "guidance" if spoken => voice::instruction(
-                    event.id,
-                    if event.role == "user" {
-                        voice::REQUEST
-                    } else {
-                        voice::GUIDANCE
-                    },
-                    voice::load(&self.log, event, model)?,
-                ),
-                "user" => Record::new(event.id, &event.text),
-                "voice_answer" => anyhow::bail!("orphan spoken answer"),
-                _ => Record::new(event.id, format!("{}: {}", event.role, event.text)),
-            };
-            // Child starts, completions and desktop task creation can occur
-            // inside an exchange. They share its retention boundary on replay.
-            ensure!(event.role != "tools", "orphan agent tool receipt");
-            if event.role == "intent" {
-                ensure!(
-                    event.details["batch_id"] == event.id,
-                    "invalid agent batch boundary"
-                );
-                while let Some(extra) = events.next_if(|e| {
-                    matches!(
-                        e.role.as_str(),
-                        "child_start"
-                            | "child_result"
-                            | "task_start"
-                            | "task_result"
-                            | "desktop"
-                            | "voice_answer"
-                    )
-                }) {
-                    if extra.role == "voice_answer" {
-                        voice::answer(
-                            &mut record.input,
-                            &extra.text,
-                            voice::load(&self.log, extra, model)?,
-                        );
-                        continue;
-                    }
-                    record
-                        .text
-                        .push_str(&format!("\n{}: {}", extra.role, extra.text));
-                }
-                if let Some(end) = events.next_if(|e| e.role == "tools") {
-                    ensure!(
-                        end.details["batch_id"] == event.id,
-                        "mismatched agent tool receipt"
-                    );
-                    record.text.push_str(&format!("\nResults: {}", end.text));
-                } else {
-                    record
-                        .text
-                        .push_str("\nIncomplete exchange. Verify effects before repeating.");
-                }
-            }
-            h.records.push_back(record);
-        }
-        Ok(h)
+        compaction::history(&self.log, &self.env.config.models[&self.profile])
     }
 
     fn recover(&mut self) -> Result<()> {
@@ -535,6 +443,8 @@ impl Host {
         report["effort"] = json!(self.effort);
         report["workspace"] = json!(self.env.root);
         report["usage"] = json!(stats.usage);
+        report["context_tokens"] = json!(self.metrics.context_tokens);
+        report["context_estimated"] = json!(self.metrics.estimated);
         report["compactions"] = json!(stats.compactions);
         if stats.retries > 0 {
             report["retries"] = json!(stats.retries);
@@ -622,8 +532,11 @@ impl Host {
             paths[0] = destination.clone();
         }
         let status = if finish.completed { "done" } else { "handoff" };
-        self.log
-            .record_event(status, &finish.text, json!({"files":paths}))?;
+        self.log.record_event(
+            status,
+            &finish.text,
+            json!({"files":paths,"run":self.metrics}),
+        )?;
         Ok(Step::Finish(
             json!({"status":status,"completed":finish.completed,"message":finish.text,"files":paths}),
         ))
@@ -653,6 +566,21 @@ impl Host {
 
 impl Runtime for Host {
     type Output = Value;
+    fn progress(&mut self, p: core::Progress) {
+        self.metrics = interaction::Metrics {
+            model: self.profile.clone(),
+            effort: self.effort.clone(),
+            context_tokens: p.context_tokens,
+            estimated: p.estimated,
+            usage: p.usage,
+            compactions: p.compactions,
+            retries: p.retries,
+            turns: self.turns + 1,
+        };
+        if let Some(ui) = &self.interaction {
+            ui.progress(&self.metrics);
+        }
+    }
     fn retrying(&self, attempt: usize, delay: std::time::Duration) {
         if let Some(ui) = &self.interaction {
             ui.retrying(attempt, delay);
@@ -824,41 +752,10 @@ impl Runtime for Host {
         );
     }
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
-        // A second supplied summary may immediately replace a checkpoint
-        // that already archived the current request. Never refer back to a
-        // byte offset that is no longer in the active journal projection.
-        let request_retained = self
-            .log
-            .history
-            .first()
-            .is_some_and(|e| e.id <= self.request_id);
-        let first = if p.includes_current_turn || !request_retained {
-            p.first_kept_id.unwrap_or(self.log.next_id())
-        } else {
-            p.first_kept_id
-                .unwrap_or(self.request_id)
-                .min(self.request_id)
-        };
-        let spoken_goal = self
-            .log
-            .compaction
-            .as_ref()
-            .is_some_and(|e| e.details["spoken_goal"] == true)
-            || (self.log.archived_goal().is_none()
-                && self
-                    .log
-                    .history
-                    .iter()
-                    .find(|e| e.role == "user")
-                    .is_some_and(|e| e.id < first && e.details.get("speech").is_some()));
-        self.log.record_event(
-            "compaction",
-            p.summary,
-            json!({"first_kept_id":first,"reason":p.reason,"spoken_goal":spoken_goal,
-            "tokens_before":p.tokens_before,"usage":p.usage,"desktop":self.desktop_id,
+        let details = json!({"desktop":self.desktop_id,
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
-            "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()}),
-        )?;
+            "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
+        let first = compaction::commit(&mut self.log, self.request_id, p, details)?;
         if let Some(prefix) = &mut self.prefix {
             prefix.compact(first);
         }

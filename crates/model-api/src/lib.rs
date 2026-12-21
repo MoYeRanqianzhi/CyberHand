@@ -197,7 +197,8 @@ pub struct Prompt<'a> {
 }
 
 /// Token counts as reported by the provider. Input includes cached input.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
