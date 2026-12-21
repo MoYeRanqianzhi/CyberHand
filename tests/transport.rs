@@ -1258,8 +1258,9 @@ fn desktop_agent(home: &Path, server: &TcpListener, cursor: bool) -> Result<Comm
     Ok(cmd)
 }
 
-/// Lose the next worker reply after a real batch was delivered. The lead
-/// must see the count even though the worker never completed its handoff.
+/// Lose the next worker reply after a real batch was delivered. Recovery
+/// may repeat that inference with its receipt, never the preceding actions.
+/// A terminal response still has to report the delivered count to the lead.
 #[tokio::test]
 #[ignore = "runs the CLI without images or physical input on an idle desktop"]
 async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
@@ -1280,8 +1281,22 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         let (pending, confirmation) = request(&server).await?;
         ensure!(confirmation["model"] == "fast");
         drop(pending);
+        let (mut retry, retried) = request(&server).await?;
+        ensure!(retried["model"] == "fast", "lost inference was not retried");
+        let receipts = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool" && m["tool_call_id"] == "w")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let delivered = receipts(&confirmation);
+        ensure!(delivered.len() == 1 && receipts(&retried) == delivered);
+        retry.write_all(b"HTTP/1.1 503 Unavailable\r\nx-should-retry: false\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         let (mut parent, next) = request(&server).await?;
-        ensure!(next["model"] == "lead", "worker was retried");
+        ensure!(next["model"] == "lead", "retried a terminal failure");
         let last = next["messages"]
             .as_array()
             .unwrap()
@@ -1317,6 +1332,15 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         .context("missing tool receipt")?;
     let saved: Value = serde_json::from_str(receipt["text"].as_str().unwrap())?;
     ensure!(saved[0]["executed"] == 2 && saved[0]["ok"] == false);
+    let desktop = result["desktop_session"]
+        .as_str()
+        .context("missing worker journal")?;
+    let actions = fs::read_to_string(home.path().join(format!("sessions/{desktop}.jsonl")))?;
+    let entries = actions
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(entries.iter().filter(|e| e["role"] == "action").count() == 2);
     Ok(())
 }
 
