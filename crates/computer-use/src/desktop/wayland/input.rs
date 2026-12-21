@@ -87,8 +87,9 @@ impl Native {
         let mut client = Client::open()?;
         let direct = if virtual_input::supported(&client) {
             client.bind::<manager::ZwlrForeignToplevelManagerV1>(3);
+            let devices = Devices::new(&client)?;
             client.sync()?;
-            Some(Devices::new(&client)?)
+            Some(devices)
         } else {
             None
         };
@@ -173,6 +174,22 @@ impl Native {
         c.index(display)?;
         if let Some(session) = self.grant() {
             session.check()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::desktop) async fn prepare(&self, pointer: bool, keyboard: bool) -> Result<()> {
+        let added = if let Some(devices) = self.direct.borrow_mut().as_mut() {
+            devices.prepare(&mut self.client.borrow_mut(), pointer, keyboard)?
+        } else {
+            false
+        };
+        if added {
+            // wl_display.sync only synchronizes our own connection.
+            // Give clients a dispatch cycle to bind the new capability.
+            // Normal seats with a mouse and keyboard never wait here.
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            self.check()?;
         }
         Ok(())
     }
@@ -460,7 +477,7 @@ impl Native {
                     "Wayland keyboard focus changed"
                 );
                 if let Some(k) = &keyboard {
-                    virtual_input::type_symbol(&mut self.client.borrow_mut(), k, index)?;
+                    k.type_symbol(&mut self.client.borrow_mut(), index)?;
                 } else {
                     let session = self.portal()?;
                     let send = |state: u32| {
@@ -472,7 +489,7 @@ impl Native {
                 tokio::task::yield_now().await;
             }
             if let Some(k) = keyboard {
-                k.destroy();
+                drop(k);
                 self.client.borrow_mut().sync()?;
             }
         }

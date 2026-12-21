@@ -935,6 +935,11 @@ impl Desktop {
             }
             n.authorize(true).await?;
             self.native.interrupt.check()?;
+            n.prepare(
+                a.at().is_some() || matches!(a, Action::Scroll { .. }),
+                !keys.is_empty() || matches!(a, Action::Text { .. }),
+            )
+            .await?;
             if matches!(a, Action::Scroll { at: None, .. }) {
                 n.prepare_scroll(self.selected.as_ref())?;
             }

@@ -11,7 +11,10 @@ use rustix::{
 use std::{fmt::Write as _, fs::File, io::Write as _, os::fd::AsFd};
 use wayland_client::{
     delegate_noop,
-    protocol::{wl_pointer, wl_seat::WlSeat},
+    protocol::{
+        wl_pointer,
+        wl_seat::{Capability, WlSeat},
+    },
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 as Keyboards,
@@ -89,6 +92,7 @@ pub(super) fn supported(client: &Client) -> bool {
 pub(super) struct Devices {
     seat: WlSeat,
     pointer: Option<Pointer>,
+    keyboards: Keyboards,
     keyboard: Option<Keyboard>,
     modifiers: u32,
 }
@@ -111,9 +115,28 @@ impl Devices {
         Ok(Self {
             seat,
             pointer: None,
+            keyboards: client
+                .bind::<Keyboards>(1)
+                .context("no Wayland virtual keyboard")?,
             keyboard: None,
             modifiers: 0,
         })
+    }
+
+    // On an empty seat the first virtual device adds a capability.
+    // Already running applications must create their wl_pointer or
+    // wl_keyboard in response before they can receive the first event.
+    pub fn prepare(&mut self, c: &mut Client, pointer: bool, keyboard: bool) -> Result<bool> {
+        let new_pointer = pointer && c.events.seat_caps & Capability::Pointer.bits() == 0;
+        let new_keyboard = keyboard && c.events.seat_caps & Capability::Keyboard.bits() == 0;
+        if new_pointer {
+            self.pointer(c)?;
+        }
+        if new_keyboard {
+            self.keyboard(c)?;
+            c.sync()?;
+        }
+        Ok(new_pointer || new_keyboard)
     }
 
     pub fn pointer(&mut self, c: &mut Client) -> Result<&Pointer> {
@@ -127,9 +150,7 @@ impl Devices {
             c.sync()?;
             if c.global::<super::CopyManager>().is_some()
                 && c.global::<super::Sources>().is_some()
-                && c.events.seat_caps
-                    & wayland_client::protocol::wl_seat::Capability::Pointer.bits()
-                    != 0
+                && c.events.seat_caps & Capability::Pointer.bits() != 0
             {
                 c.watch_pointer()?;
             }
@@ -199,18 +220,17 @@ impl Devices {
     }
 
     fn bind_keyboard(&self, c: &Client, map: &str) -> Result<Keyboard> {
-        let manager = c
-            .bind::<Keyboards>(1)
-            .context("no Wayland virtual keyboard")?;
-        let keyboard = manager.create_virtual_keyboard(&self.seat, &c.queue.handle(), ());
         let mut fd = File::from(memfd_create(c"cyberhand-keymap", MemfdFlags::CLOEXEC)?);
         fd.write_all(map.as_bytes())?;
         fd.write_all(&[0])?;
+        let keyboard = self
+            .keyboards
+            .create_virtual_keyboard(&self.seat, &c.queue.handle(), ());
         keyboard.keymap(1, fd.as_fd(), (map.len() + 1).try_into()?);
         Ok(keyboard)
     }
 
-    pub fn key(&mut self, c: &mut Client, code: u8, down: bool) -> Result<()> {
+    fn keyboard(&mut self, c: &Client) -> Result<&Keyboard> {
         if self.keyboard.is_none() {
             self.keyboard = Some(self.bind_keyboard(
                 c,
@@ -222,7 +242,11 @@ impl Devices {
             };"#,
             )?);
         }
-        let keyboard = self.keyboard.as_ref().unwrap();
+        Ok(self.keyboard.as_ref().unwrap())
+    }
+
+    pub fn key(&mut self, c: &mut Client, code: u8, down: bool) -> Result<()> {
+        let keyboard = self.keyboard(c)?.clone();
         keyboard.key(now(), code.into(), down.into());
         let mask = match code {
             42 => 1,
@@ -244,7 +268,7 @@ impl Devices {
 
     // Only hexadecimal keysyms, never unescaped user strings, enter the
     // keymap. The temporary device disappears even if the text is cancelled.
-    pub fn text_keyboard(&self, c: &Client, symbols: &[u32]) -> Result<Keyboard> {
+    pub fn text_keyboard(&self, c: &Client, symbols: &[u32]) -> Result<TextKeyboard> {
         let mut map = String::from("xkb_keymap { xkb_keycodes { minimum=8; maximum=255;");
         for i in 0..symbols.len() {
             write!(map, "<K{i}>={};", i + 9)?;
@@ -257,13 +281,28 @@ impl Devices {
             write!(map, "key <K{i}> {{ type=\"ONE_LEVEL\", [0x{sym:x}] }};")?;
         }
         map.push_str("}; };");
-        self.bind_keyboard(c, &map)
+        Ok(TextKeyboard(
+            self.bind_keyboard(c, &map)?,
+            c.connection.clone(),
+        ))
     }
 }
 
-pub(super) fn type_symbol(c: &mut Client, k: &Keyboard, index: usize) -> Result<()> {
-    let code = index as u32 + 1;
-    k.key(now(), code, 1);
-    k.key(now(), code, 0);
-    c.sync()
+// The text future can be dropped at any character boundary while its
+// parent desktop remains usable. Retire the temporary keymap then too.
+pub(super) struct TextKeyboard(Keyboard, wayland_client::Connection);
+
+impl TextKeyboard {
+    pub fn type_symbol(&self, c: &mut Client, index: usize) -> Result<()> {
+        let code = index as u32 + 1;
+        self.0.key(now(), code, 1);
+        self.0.key(now(), code, 0);
+        c.sync()
+    }
+}
+impl Drop for TextKeyboard {
+    fn drop(&mut self) {
+        self.0.destroy();
+        let _ = self.1.flush();
+    }
 }
