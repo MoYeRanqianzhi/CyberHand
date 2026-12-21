@@ -47,6 +47,7 @@ const HORIZONTAL: usize = 14;
 const MODAL: usize = 16;
 const SELECTABLE: usize = 22;
 const SELECTED: usize = 23;
+const SENSITIVE: usize = 24;
 const SHOWING: usize = 25;
 const STALE: usize = 27;
 const VERTICAL: usize = 29;
@@ -474,6 +475,90 @@ impl Backend {
         Ok(())
     }
 
+    // Insert at the current caret or replace only the selected text.
+    // Never search by title, activate a window, or write to the clipboard.
+    // A focus change, ambiguous selection or unconfirmed edit ends the
+    // operation. Retrying a delivered prefix could duplicate private text.
+    pub(super) fn insert_focused(&self, text: &str, job: &Job) -> Result<()> {
+        let target = Target::default();
+        let query = Query {
+            focused: true,
+            ..Query::default()
+        };
+        let snapshot = self.snapshot(&target, Some(query), job)?;
+        let owner = &snapshot.index.owner;
+        let [key] = &snapshot.index.keys[..] else {
+            bail!("expected one focused text field")
+        };
+        ensure!(!snapshot.truncated, "cannot verify the focused text field");
+        let (editor, info) = self.resolve(&target, owner, key, job)?;
+        ensure!(
+            info.enabled()
+                && info.supports(TEXT)
+                && info.supports(EDIT)
+                && has(&info.state, EDITABLE)
+                && !has(&info.state, READ_ONLY),
+            "the focused control cannot accept Unicode text through AT-SPI"
+        );
+        self.check_modal(owner, job)?;
+        let window = self.element(&owner.app, &owner.path)?;
+        let check = || -> Result<()> {
+            ensure!(
+                has(&states(&window)?, ACTIVE) && has(&states(&editor)?, FOCUSED),
+                "keyboard focus changed during text input"
+            );
+            job.check()
+        };
+        let count = || editor.get::<i32>(TEXT, "CharacterCount");
+        let caret = || editor.get::<i32>(TEXT, "CaretOffset");
+        let (selections,): (i32,) = editor.method_call(TEXT, "GetNSelections", ())?;
+        let (start, end) = match selections {
+            0 => {
+                let at = caret()?;
+                (at, at)
+            }
+            1 => {
+                let (a, b): (i32, i32) = editor.method_call(TEXT, "GetSelection", (0i32,))?;
+                (a.min(b), a.max(b))
+            }
+            _ => bail!("cannot type over multiple selections"),
+        };
+        let before = count()?;
+        let length = i32::try_from(text.chars().count())?;
+        let inserted = before
+            .checked_add(length)
+            .context("invalid editor character count")?;
+        ensure!(
+            0 <= start && start <= end && end <= before,
+            "invalid text selection"
+        );
+        let unconfirmed = "text input unconfirmed. Inspect the field before retrying";
+        check()?;
+        // The length on the wire is in UTF-8 bytes. All caret and
+        // selection offsets count Unicode characters instead.
+        let (ok,): (bool,) = editor
+            .method_call(EDIT, "InsertText", (end, text, text.len() as i32))
+            .map_err(|_| anyhow::anyhow!(unconfirmed))?;
+        ensure!(ok, "editor rejected text input");
+        job.confirm(|| Ok(count()? == inserted))?;
+        if start != end {
+            // Preserve the old selection if inserting failed or the
+            // application truncated the input at a field length limit.
+            check()?;
+            let (ok,): (bool,) = editor.method_call(EDIT, "DeleteText", (start, end))?;
+            ensure!(ok, "could not replace selected text");
+            job.confirm(|| Ok(count()? == inserted - (end - start)))?;
+        }
+        let next = start + length;
+        if caret()? != next {
+            check()?;
+            let (ok,): (bool,) = editor.method_call(TEXT, "SetCaretOffset", (next,))?;
+            ensure!(ok, "editor rejected the new caret position");
+            job.confirm(|| Ok(caret()? == next))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn act(
         &self,
         target: &Target,
@@ -485,7 +570,7 @@ impl Backend {
     ) -> Result<()> {
         let app = &owner.app;
         let (mut element, mut info) = self.resolve(target, owner, key, job)?;
-        ensure!(has(&info.state, ENABLED), "control disabled");
+        ensure!(info.enabled(), "control disabled");
         if let Some(preview) = preview {
             let at = if has(&info.state, SHOWING) {
                 bounds(&element).and_then(|b| cursor_point(&b, role(key.role), None))
@@ -497,7 +582,7 @@ impl Backend {
                 // A toolkit may have replaced the list or changed the
                 // destination while the cursor was being presented.
                 (element, info) = self.resolve(target, owner, key, job)?;
-                ensure!(has(&info.state, ENABLED), "control disabled");
+                ensure!(info.enabled(), "control disabled");
             }
         }
         self.check_modal(owner, job)?;
@@ -778,6 +863,11 @@ impl Info {
     fn supports(&self, interface: &str) -> bool {
         self.interfaces.iter().any(|name| name == interface)
     }
+    fn enabled(&self) -> bool {
+        // GTK 4 advertises SENSITIVE without ENABLED on actionable
+        // entries and buttons. Both state sets describe live controls.
+        has(&self.state, ENABLED) || has(&self.state, SENSITIVE)
+    }
     fn checkable(&self) -> bool {
         matches!(self.role, 7 | 8 | 44 | 45 | 62 | 130) || has(&self.state, CHECKABLE)
     }
@@ -791,7 +881,7 @@ impl Info {
         }
     }
     fn describe(&self, e: &Element<'_>, detail: bool) -> Value {
-        let mut node = json!({"role":self.role_name(), "enabled":has(&self.state, ENABLED),
+        let mut node = json!({"role":self.role_name(), "enabled":self.enabled(),
             "focusable":has(&self.state, FOCUSABLE), "focused":has(&self.state, FOCUSED),
             "offscreen":!has(&self.state,SHOWING)});
         if self.role == 40 {

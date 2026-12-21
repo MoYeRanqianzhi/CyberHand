@@ -387,6 +387,22 @@ impl Native {
 
     pub(in crate::desktop) async fn type_text(&self, text: &str) -> Result<()> {
         let target = self.keyboard_target()?;
+        // Mutter acknowledges NotifyKeyboardKeysym even when a symbol
+        // is absent from the current layout. Commit the entire string
+        // through the foreground editor before sending any keyboard events.
+        if self.direct.borrow().is_none()
+            && !text.is_ascii()
+            && std::env::var("XDG_CURRENT_DESKTOP")
+                .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("GNOME")))
+        {
+            self.portal()?.check()?;
+            return crate::access::insert_focused(
+                self.controls.interrupt.token(),
+                text_chars(text).collect(),
+            )
+            .await
+            .context("GNOME Unicode text needs a focused AT-SPI editable field");
+        }
         let mut symbols = text_chars(text).map(linux::keysym).peekable();
         while symbols.peek().is_some() {
             let chunk: Vec<_> = symbols.by_ref().take(128).collect();

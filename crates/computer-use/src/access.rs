@@ -421,6 +421,13 @@ async fn native_call<T: Send + 'static>(
     .context("accessibility timed out. Inspect the control before retrying")?
 }
 
+// Commit a whole Unicode string through a verified focused editor. Use
+// the same cancellation checks and provider budget as semantic actions.
+#[cfg(target_os = "linux")]
+pub(crate) async fn insert_focused(stop: StopToken, text: String) -> Result<()> {
+    native_call(stop, move |backend, job| backend.insert_focused(&text, job)).await
+}
+
 // Keep the resolved element on the native thread while the overlay draws.
 // A disconnected caller cannot authorize a pending operation. There is no
 // second lookup by name, cached rectangle or physical pointer fallback.

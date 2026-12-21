@@ -40,6 +40,7 @@ fn launch(home: &Path) -> Result<impl FnMut() -> io::Result<Option<String>>> {
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
         "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
         "WAYLAND_DISPLAY",
         "DISPLAY",
         "XAUTHORITY",
