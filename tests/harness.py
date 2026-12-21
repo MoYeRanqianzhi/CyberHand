@@ -5,13 +5,17 @@ Use a private Xvfb or an idle Windows desktop with no other
 Harness instance. All requests go to a disposable loopback service.
 """
 import argparse
+import base64
 from contextlib import ExitStack
 import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, Queue
+import re
 import statistics
 import subprocess
 import sys
@@ -19,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+import wave
 
 from benchmark import log, observe_idle, resources
 from resident import connection, environment, flags, service
@@ -126,6 +131,18 @@ class Xvfb:
         assert self.lib.XGetInputFocus(self.display, c.byref(window), c.byref(mode))
         return window.value
 
+    def action_center(self):
+        """Measure the editor on this private display. Only the CLI clicks."""
+        window = c.c_ulong(self.foreground())
+        root = c.c_ulong()
+        x, y, width, height, border, depth = (c.c_int() for _ in range(6))
+        assert self.lib.XGetGeometry(self.display, window, c.byref(root),
+                                    c.byref(x), c.byref(y), c.byref(width),
+                                    c.byref(height), c.byref(border), c.byref(depth))
+        scale = height.value / 128
+        assert abs(width.value - 624 * scale) <= 1
+        return str(x.value + width.value - round(65 * scale)), str(y.value + round(60 * scale))
+
     def focused(self, pid, title):
         hwnd = self.foreground()
         if hwnd <= 1 or hwnd == self.baseline:
@@ -152,8 +169,58 @@ class Xvfb:
             self.lib.XFree(name)
 
 
+class Exchange:
+    """Hold a loopback inference open until the desktop test answers it.
+
+    The real client can disconnect during an interrupt. Check that socket
+    directly instead of inferring cancellation from a fast UI transition.
+    """
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.text = json.dumps(payload["messages"])
+        self.reply = Queue()
+        self.closed = threading.Event()
+
+    def serve(self, handler):
+        handler.server.pending.put(self)
+        response = self.reply.get(timeout=30)
+        if response is None:
+            handler.connection.settimeout(10)
+            try:
+                assert not handler.connection.recv(1)
+            except ConnectionResetError:
+                pass
+            self.closed.set()
+        else:
+            handler.respond(response)
+
+    def cancel(self):
+        self.reply.put(None)
+        assert self.closed.wait(12), "client kept the cancelled model request open"
+
+    def call(self, name, **args):
+        tool = dict(type="function", id=uuid.uuid4().hex,
+                    function=dict(name=name, arguments=json.dumps(args)))
+        self.reply.put({"choices": [{"finish_reason": "tool_calls",
+                                    "message": {"tool_calls": [tool]}}],
+                        "usage": {"prompt_tokens": 18000, "completion_tokens": 50}})
+
+    def finish(self, message):
+        self.call("handoff", completed=True, text=message)
+
+    def recordings(self):
+        return [base64.b64decode(part["input_audio"]["data"], validate=True)
+                for m in self.payload["messages"] if isinstance(m.get("content"), list)
+                for part in m["content"] if part["type"] == "input_audio"]
+
+    def summarize(self, message):
+        assert not self.payload.get("tools"), "unexpected agent request during compaction"
+        self.reply.put({"choices": [{"finish_reason": "stop", "message": {"content": message}}]})
+
+
 class Question(BaseHTTPRequestHandler):
-    """Two consecutive questions and a follow-up requiring the same journal."""
+    """Exercise the journal across a restart, then hand requests to the test."""
 
     def log_message(self, *args):
         pass
@@ -168,9 +235,16 @@ class Question(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/transcribe":
+            assert b"RIFF" in body and b"WAVE" in body and b"draft" not in body
+            self.server.transcribed.set()
+            return self.respond({"text": "inserted"})
+        payload = json.loads(body)
         assert self.path == "/v1/chat/completions" and payload["model"] == "test"
         assert payload.get("reasoning_effort") == "high"
+        if hasattr(self.server, "pending"):
+            return Exchange(payload).serve(self)
         tools = {entry["function"]["name"] for entry in payload["tools"]}
         assert "show" in tools and "shell" not in tools and "speak" not in tools
         messages = payload["messages"]
@@ -205,8 +279,11 @@ class Question(BaseHTTPRequestHandler):
         self.server.requests.append(name)
         call = dict(type="function", id=str(number),
                     function=dict(name=name, arguments=json.dumps(args)))
-        result = json.dumps({"choices": [{"finish_reason": "tool_calls",
-                                         "message": {"tool_calls": [call]}}]}).encode()
+        self.respond({"choices": [{"finish_reason": "tool_calls",
+                                   "message": {"tool_calls": [call]}}]})
+
+    def respond(self, response):
+        result = json.dumps(response).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(result)))
@@ -214,7 +291,7 @@ class Question(BaseHTTPRequestHandler):
         self.wfile.write(result)
 
 
-def exercise(app, env, server, desk, send, samples, idle, cleanup):
+def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
     # No enabled flag means no connections, even across a restart.
@@ -227,10 +304,12 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     (root / "config.json").write_text('{"agent":{"model":"local/test","shell":false}}')
     title, card = "CyberHand Harness", "CyberHand show"
 
-    def control(*args, error=None):
+    def control(*args, error=None, starting=False):
         result = subprocess.run([app, *args], env=env, capture_output=True,
                                 creationflags=flags, timeout=15)
         reply = json.loads(result.stdout)
+        if starting and reply.get("error") == "not_running":
+            return None
         assert (result.returncode == 0) == (error is None), (args, reply)
         assert reply.get("error") == error, (args, reply)
         assert not any(secret in str(reply) for secret in [
@@ -432,6 +511,275 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup):
     assert server.requests == ["read", "show", "show", "handoff", "handoff"]
     log(recall="ok", questions="ok", resume="ok", pin="ok")
 
+    if isinstance(desk, Xvfb):
+        # The private desktop is the only place this test issues a click
+        # or exercises focus loss during an outstanding inference.
+        server.pending = Queue()
+
+        def next_request():
+            try:
+                request = server.pending.get(timeout=12)
+            except Empty as error:
+                raise AssertionError(("no model request", control("status"))) from error
+            assert not request.payload.get("tools") or "builtin://cyberhand-harness" in request.text
+            return request
+
+        def settled(state="idle"):
+            def ready():
+                info = control("status")
+                return info["task"] == state and not info["active"] and not info["preparing"]
+            until(ready, "worker did not settle: " + state)
+
+        (root / "config.json").write_text('{"agent":{"model":"local/test"}}')
+        catalog = json.loads((root / "models.json").read_text())
+        catalog["providers"]["local"]["models"][0]["cache_ttl_minutes"] = 5
+        (root / "models.json").write_text(json.dumps(catalog))
+        proc = launch()
+        until(focused, "keyboard test window did not open")
+        assert control("pin", first)["pinned_session"] == first
+        (root / "case sample.txt").write_text("attachment-value-842")
+        gesture("press", "up")
+        # Loading the journal and enumerating the directory each complete
+        # asynchronously. Verify the resulting message at the model edge.
+        time.sleep(.25)
+        gesture("press", "up")
+        gesture("press", "down")
+        gesture("text", "-reused @case sample")
+        time.sleep(.35)
+        gesture("press", "enter")
+        gesture("press", "alt+x")
+        request = next_request()
+        assert "after-restart-reused" in request.text and "attachment-value-842" in request.text
+        assert "@case sample" not in request.text
+        request.call("shell", command='"$CYBERHAND_HARNESS_EXE" status')
+        request = next_request()
+        receipt = next(json.loads(m["content"]) for m in reversed(request.payload["messages"])
+                       if m["role"] == "tool")
+        assert receipt["exit_code"] == 0 and json.loads(receipt["stdout"])["pid"] == proc.pid
+        request.call("shell", command="/bin/sleep 25")
+        task, = until(lambda: control("tasks")["tasks"], "foreground task missing")
+        assert not task["background"] and task["tool"] == "shell"
+        control("stop", task["id"])
+        request = next_request()
+        assert task["id"] in request.text and "cancelled" in request.text
+        assert control("tasks")["tasks"] == []
+        request.finish("cancel-checked")
+        settled()
+        log(history="ok", file_picker="ok", self_status="ok", cancel_task="ok")
+
+        wake()
+        enter("hold-open")
+        pending = next_request()
+        until(restored, "editor stayed open after admission")
+        gesture("press", "alt+z", None)
+        until(focused, "focus shortcut did not recover the input")
+        before = desk.foreground()
+        control("stop")
+        pending.cancel()
+        report = next_request()
+        assert not report.payload.get("tools")
+        until(lambda: control("status")["task"] == "stopped", "stopped button stayed stale")
+        assert focused() and desk.foreground() == before
+        # Click the button on the same window before the closing model
+        # returns. Reopening the editor would mask a stale action or hitbox.
+        assert send("--no-cursor", "click", *desk.action_center())["status"] == "ok"
+        continued = next_request()
+        report.cancel()
+        assert "Continue the stopped task" in continued.text
+        until(restored, "continue kept focus")
+        gesture("press", "ctrl+alt+x", None)
+        continued.cancel()
+        settled("stopped")
+        until(focused, "force stop did not restore the input")
+        assert server.pending.empty(), "force stop issued an extra model call"
+        enter("/retry")
+        retry = next_request()
+        assert "Continue the stopped task" in retry.text
+        retry.finish("continued-twice")
+        settled()
+        assert control("context")["metrics"]["context_tokens"] == 18050
+        wake()
+        close()
+        log(focus="ok", continue_button="ok", force_stop="ok", retry_command="ok")
+
+        # Age only timestamps in this closed, disposable conversation.
+        # Keeping byte offsets unchanged exercises the real timer, file
+        # guards and HTTP client without a multi-minute delay in every run.
+        journal = root / "agent" / "sessions" / (first + ".jsonl")
+        raw = journal.read_bytes()
+        aged = re.sub(rb'("timestamp_ms":)(\d+)',
+                      lambda m: m[1] + str(int(m[2]) - 210_000).encode(), raw)
+        assert len(aged) == len(raw) and aged != raw
+        journal.write_bytes(aged)
+        saved = json.loads(settings.read_text().replace("// keep this comment", ""))
+        policy = saved["idle_compact"] = {"before_minutes": 2}
+        settings.write_text(json.dumps(saved))
+        proc = launch("--background")
+        until(lambda: control("status", starting=True), "background launch unavailable")
+        assert not control("context")["idle_compact"]["allow_cache_ttl_under_10_minutes"]
+        policy.update(allow_cache_ttl_under_10_minutes=True, before_minutes=5)
+        settings.write_text(json.dumps(saved))
+        control("reload", error="invalid_config")
+        policy.update(before_minutes=2, min_tokens=18051)
+        settings.write_text(json.dumps(saved))
+        assert control("reload")["cache_ttl_minutes"] == 5
+        assert control("context")["metrics"]["context_tokens"] == 18050
+        assert server.pending.empty() and journal.read_bytes() == aged
+        policy.update(min_tokens=18050)
+        settings.write_text(json.dumps(saved))
+        control("reload")
+        checkpoint = next_request()
+        assert "hold-open" in checkpoint.text and control("status")["compacting"]
+        checkpoint.summarize("idle-checkpoint")
+        until(lambda: not control("status")["compacting"], "idle summary did not finish")
+        rows = journal.read_bytes()
+        assert rows.startswith(aged)
+        assert json.loads(rows.splitlines()[-1])["details"]["reason"] == "idle"
+        assert control("context")["compacted"] and restored()
+        control("reload")
+        control("compact", "keep-ids")
+        checkpoint = next_request()
+        assert "idle-checkpoint" in checkpoint.text and "keep-ids" in checkpoint.text
+        control("stop")
+        checkpoint.cancel()
+        until(lambda: not control("status")["compacting"], "summary cancellation stalled")
+        assert journal.read_bytes() == rows
+        wake()
+        enter("/compact preserve-ids")
+        manual = next_request()
+        assert "preserve-ids" in manual.text
+        manual.summarize("manual-checkpoint")
+        until(lambda: not control("status")["compacting"], "manual summary did not finish")
+        assert json.loads(journal.read_bytes().splitlines()[-1])["text"] == "manual-checkpoint"
+        assert server.pending.empty()
+        close()
+        log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok")
+
+        if virtual_mic:
+            # The private server has only a sine generator. Select its
+            # symbolic name explicitly, never the host default endpoint.
+            env["TEST_TRANSCRIPTION"] = "loopback"
+            server.transcribed = threading.Event()
+            saved = dict(model="local/test", efforts={"local/test": "high"},
+                         microphone="cyberhand_test_mic",
+                         transcription=dict(url=f"http://127.0.0.1:{server.server_port}/transcribe",
+                                            api_key_env="TEST_TRANSCRIPTION"))
+            settings.write_text(json.dumps(saved))
+            model = catalog["providers"]["local"]["models"][0]
+            model["input"] = ["text", "audio"]
+            (root / "models.json").write_text(json.dumps(catalog))
+            proc = launch()
+            until(focused, "voice test window did not open")
+
+            def mode(surface, recording):
+                def ready():
+                    status = control("status")
+                    return (status["input_mode"], status["recording"]) == (surface, recording)
+                until(ready, f"expected {surface} with {recording} microphone")
+
+            def check_tone(request):
+                with wave.open(io.BytesIO(request.recordings()[-1]), "rb") as wav:
+                    assert wav.getparams()[:3] == (1, 2, 16000)
+                    frames = wav.readframes(wav.getnframes())
+                    # A short first packet is valid. Silence or an empty
+                    # WAV cannot pass for the injected sine source.
+                    assert len(frames) > 0 and len(set(frames)) > 16
+
+            def wait_audio():
+                # Some virtual sources replay two seconds of old packets
+                # on open. The device can be listening before the first
+                # usable sample is ready. Wait for actual captured input.
+                def usable():
+                    time.sleep(.1)
+                    return control("status")["recording_ready"]
+                until(usable, "microphone never delivered a live packet", timeout=6)
+
+            assert control("status")["voice_input"] == "native"
+            gesture("text", "parked-draft")
+            gesture("press", "alt+v")
+            mode("voice", "listening")
+            wait_audio()
+            enter("/pause")
+            mode("voice", "paused")
+            enter("/resume-recording")
+            mode("voice", "listening")
+            gesture("press", "alt+space")
+            mode("voice", "paused")
+            gesture("press", "alt+c")
+            mode("voice", "listening")
+            gesture("press", "alt+r")
+            gesture("text", "@case sample")
+            wait_audio()
+            gesture("press", "enter")
+            gesture("press", "alt+x")
+            voice = next_request()
+            check_tone(voice)
+            assert "attachment-value-842" in voice.text and "parked-draft" not in voice.text
+            assert not server.transcribed.is_set()
+            voice.call("show", title="Reply", text="Choose a response", wait_for_reply=True)
+            until(lambda: focused(card), "voice question did not open")
+            gesture("press", "alt+v", card)
+            mode("text", "listening")
+            wait_audio()
+            gesture("press", "alt+x", card)
+            answer = next_request()
+            assert len(answer.recordings()) == 2
+            check_tone(answer)
+            answer.finish("voice-received")
+            settled()
+            wake()
+            mode("text", "off")
+            gesture("press", "alt+x")
+            text = next_request()
+            assert "parked-draft" in text.text
+            text.finish("text-received")
+            settled()
+            wake()
+            gesture("press", "alt+s")
+            mode("voice", "listening")
+            wait_audio()
+            gesture("press", "alt+s")
+            mode("text", "paused")
+            control("reload", error="busy")
+            gesture("press", "alt+s")
+            mode("voice", "paused")
+            gesture("press", "alt+c")
+            mode("voice", "listening")
+            assert not control("hide")["visible"]
+            until(restored, "hidden voice editor kept focus")
+            wake()
+            mode("voice", "paused")
+            gesture("press", "alt+x")
+            next_request().finish("sent-paused")
+            settled()
+            wake()
+            mode("voice", "listening")
+            gesture("press", "esc")
+            mode("voice", "off")
+            enter("/text")
+            mode("text", "off")
+            control("new")
+            model["input"] = ["text"]
+            (root / "models.json").write_text(json.dumps(catalog))
+            assert control("reload")["voice_input"] == "dictation"
+            gesture("text", "draft-!")
+            gesture("press", "left")
+            gesture("press", "alt+v")
+            mode("dictation", "listening")
+            wait_audio()
+            gesture("press", "alt+x")
+            assert server.transcribed.wait(5)
+            mode("text", "off")
+            assert server.pending.empty() and focused()
+            gesture("press", "enter")
+            text = next_request()
+            assert "draft-inserted!" in text.text and not text.recordings()
+            text.finish("dictated")
+            settled()
+            wake()
+            close()
+            log(voice="direct and dictated", paused="retained", voice_commands="ok", voice_reply="ok")
+
     assert not server.wake_attempts, "configured detector contacted without opt-in"
     detector["enabled"] = True
     settings.write_text(json.dumps(profile))
@@ -457,12 +805,17 @@ def main():
     parser.add_argument("app", type=Path)
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--idle", type=float, default=5)
+    parser.add_argument("--virtual-mic", action="store_true",
+                        help="exercise a private PulseAudio source named cyberhand_test_mic on Xvfb")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--xvfb", action="store_true")
     mode.add_argument("--interactive", action="store_true")
     args = parser.parse_args()
     if not __debug__ or args.samples < 1 or not math.isfinite(args.idle) or args.idle < 0:
         parser.error("enable assertions, use positive samples and a non-negative idle interval")
+    if args.virtual_mic and (not args.xvfb or os.getenv("PULSE_SOURCE") != "cyberhand_test_mic"
+                             or not os.getenv("PULSE_SERVER", "").startswith("unix:/")):
+        parser.error("virtual microphone test requires Xvfb and a private local test source")
     if args.xvfb and sys.platform == "linux":
         desk = Xvfb()
     elif args.interactive and sys.platform == "win32":
@@ -488,7 +841,7 @@ def main():
             driver = environment(home)
             with service(cli, driver), connection(cli, driver) as send, ExitStack() as cleanup:
                 exercise(args.app.resolve(strict=True), env, server, desk, send,
-                         args.samples, args.idle, cleanup)
+                         args.samples, args.idle, cleanup, args.virtual_mic)
         finally:
             server.shutdown()
             worker.join()

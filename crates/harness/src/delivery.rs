@@ -404,6 +404,10 @@ impl Window {
         self.recording
     }
 
+    pub(super) fn recording_ready(&self) -> bool {
+        self.recorder.snapshot().ready
+    }
+
     pub fn supports_voice(&self) -> bool {
         self.voice != Voice::Unavailable && self.transcription.is_none()
     }

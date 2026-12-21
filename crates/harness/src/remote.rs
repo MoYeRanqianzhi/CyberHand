@@ -290,11 +290,22 @@ impl App {
         } else {
             "text"
         };
-        let recorder = self
-            .delivery
-            .as_ref()
-            .filter(|view| view.has_take())
-            .map_or_else(|| input.device_state(), |view| view.recording());
+        // An open endpoint can still be negotiating the input format or
+        // draining old packets. Only accepted samples make a take usable.
+        let (recorder, ready) = if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take())
+        {
+            (view.recording(), view.recording_ready())
+        } else {
+            let editor = self
+                .preview
+                .as_ref()
+                .map(|v| &v.recorder)
+                .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
+            (
+                input.device_state(),
+                editor.is_some_and(|r| r.snapshot().ready),
+            )
+        };
         let recording = match recorder {
             audio::State::Off => "off",
             audio::State::Listening => "listening",
@@ -336,7 +347,7 @@ impl App {
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
-            "voice_input":voice, "input_mode":mode, "recording":recording,
+            "voice_input":voice, "input_mode":mode, "recording":recording, "recording_ready":ready,
             "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
             "wake_state":self.wake_state(), "wake_failed":self.voice_failed,
             "transcribing":self.engine.dictation.is_some(),
@@ -647,6 +658,7 @@ mod tests {
         assert_eq!(reply["input_mode"], "text");
         assert_eq!(reply["wake_state"], "off");
         assert_eq!(reply["recording"], "off");
+        assert_eq!(reply["recording_ready"], false);
         assert!(!reply.to_string().contains("private-id"));
         assert!(!reply.to_string().contains("secret-path"));
         assert_eq!(app.control_state(Operation::Tasks)["tasks"], json!([]));
