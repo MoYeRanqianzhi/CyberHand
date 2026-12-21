@@ -12,6 +12,7 @@ use serde_json::json;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -78,6 +79,7 @@ struct Shared {
     inbox: Mutex<Inbox>,
     ready: Notify,
     stopped: watch::Sender<bool>,
+    retry: Mutex<Option<(usize, Instant)>>,
 }
 
 // The host owns the receiver even if cancellation drops the future
@@ -92,6 +94,13 @@ struct Question {
 pub struct Control(Arc<Shared>);
 
 impl Control {
+    /// A status query can show the remaining backoff without waking the
+    /// editor, posting a notification or keeping a countdown timer alive.
+    pub fn retry_status(&self) -> Option<(usize, Duration)> {
+        let (attempt, end) = (*self.0.retry.lock().unwrap())?;
+        Some((attempt, end.checked_duration_since(Instant::now())?))
+    }
+
     /// Cancel the whole request, including child jobs and pending questions.
     pub fn stop(&self) {
         self.0.stopped.send_replace(true);
@@ -133,6 +142,7 @@ impl Interaction {
             inbox: Mutex::default(),
             ready: Notify::new(),
             stopped: watch::channel(false).0,
+            retry: Mutex::default(),
         });
         (
             Control(shared.clone()),
@@ -166,6 +176,10 @@ impl Interaction {
 
     pub(super) fn stopped(&self) -> watch::Sender<bool> {
         self.shared.stopped.clone()
+    }
+
+    pub(super) fn retrying(&self, attempt: usize, delay: Duration) {
+        *self.shared.retry.lock().unwrap() = Some((attempt, Instant::now() + delay));
     }
 
     // The owner must be able to close and inspect this receiver if a

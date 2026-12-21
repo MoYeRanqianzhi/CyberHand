@@ -20,6 +20,7 @@ struct Host {
     views: usize,
     calls: usize,
     saved: Vec<(String, Option<u64>)>,
+    delays: std::cell::RefCell<Vec<(usize, Duration)>>,
     streamed: bool,
     required_view: u64,
     reserve: u64,
@@ -27,6 +28,10 @@ struct Host {
 
 impl Runtime for Host {
     type Output = String;
+
+    fn retrying(&self, attempt: usize, delay: Duration) {
+        self.delays.borrow_mut().push((attempt, delay));
+    }
 
     fn observation_reserve(&self) -> u64 {
         self.reserve
@@ -233,7 +238,7 @@ async fn threshold_keeps_the_latest_complete_pair_and_refreshes_observation() ->
 }
 
 #[tokio::test]
-async fn only_explicit_pressure_can_retry_and_never_twice_or_after_streamed_actions() -> Result<()>
+async fn only_explicit_pressure_can_compact_and_never_twice_or_after_streamed_actions() -> Result<()>
 {
     for case in ["overflow", "twice", "quota", "streamed", "bad_summary"] {
         let (server, client, context) = setup().await?;
@@ -299,6 +304,145 @@ async fn only_explicit_pressure_can_retry_and_never_twice_or_after_streamed_acti
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_failures_preserve_the_tool_pair_and_refresh_the_observation() -> Result<()> {
+    let (server, client, context) = setup().await?;
+    let mut host = Host::default();
+    let mut stats = Stats::default();
+    let peer = async {
+        let (socket, _) = request(&server).await?;
+        reply(socket, 200, tool(1, 100)).await?;
+        let (mut socket, _) = request(&server).await?;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"discard this\"}}]}\n\n").await?;
+        drop(socket);
+        let (socket, _) = request(&server).await?;
+        reply(socket, 429, json!({"error":{"code":"rate_limit_exceeded"}})).await?;
+        let (socket, retry) = request(&server).await?;
+        let body = retry.to_string();
+        ensure!(body.contains("observation 4") && !body.contains("discard this"));
+        ensure!(body.matches("private answer").count() == 1);
+        reply(socket, 200, text("recovered")).await
+    };
+    let (answer, ()) = timeout(Duration::from_secs(8), async {
+        tokio::try_join!(run(&client, "task", context, &mut host, &mut stats), peer)
+    })
+    .await??;
+    assert_eq!(answer, "recovered");
+    assert_eq!((host.calls, stats.compactions, stats.retries), (1, 0, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_action_permanent_error_and_long_server_delay_do_not_retry() -> Result<()> {
+    for case in ["action", "quota", "delay", "invalid"] {
+        let (server, client, context) = setup().await?;
+        let mut host = Host {
+            streamed: true,
+            ..Host::default()
+        };
+        let mut stats = Stats::default();
+        let peer = async {
+            let (mut socket, _) = request(&server).await?;
+            match case {
+                "quota" => reply(socket, 429, json!({"error":{"code":"insufficient_quota"}})).await?,
+                "delay" => socket.write_all(b"HTTP/1.1 503 Test\r\nRetry-After: 3600\r\nContent-Length: 0\r\n\r\n").await?,
+                "action" => socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"gesture\"}}]}\n\n").await?,
+                _ => reply(socket, 401, json!({"error":{"message":"private"}})).await?,
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, served) = timeout(Duration::from_secs(2), async {
+            tokio::join!(run(&client, "task", context, &mut host, &mut stats), peer)
+        })
+        .await?;
+        served?;
+        assert!(result.is_err());
+        assert_eq!((host.views, stats.retries, stats.compactions), (1, 0, 0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_summary_retries_only_the_current_chunk() -> Result<()> {
+    let (server, client, mut context) = setup().await?;
+    context
+        .history
+        .records
+        .push_back(Record::new(1, "old receipt"));
+    let mut host = Host {
+        manual: Some(Compact::Default),
+        ..Host::default()
+    };
+    let mut stats = Stats::default();
+    let peer = async {
+        let (socket, _) = request(&server).await?;
+        reply(socket, 200, tool(1, 100)).await?;
+        let (socket, before) = request(&server).await?;
+        reply(socket, 503, json!({})).await?;
+        let (socket, after) = request(&server).await?;
+        ensure!(before == after && before.get("tools").is_none());
+        reply(socket, 200, text("progress")).await?;
+        let (socket, _) = request(&server).await?;
+        reply(socket, 200, text("done")).await
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(run(&client, "task", context, &mut host, &mut stats), peer)
+    })
+    .await??;
+    assert_eq!(host.saved, [("progress".into(), None)]);
+    assert_eq!(stats.retries, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_overload_stops_after_three_exponential_waits() -> Result<()> {
+    let (server, client, context) = setup().await?;
+    let mut host = Host::default();
+    let mut stats = Stats::default();
+    let peer = async {
+        for _ in 0..4 {
+            let (socket, _) = request(&server).await?;
+            reply(socket, 200, json!({"error":{"type":"overloaded_error"}})).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, served) = timeout(Duration::from_secs(13), async {
+        tokio::join!(run(&client, "task", context, &mut host, &mut stats), peer)
+    })
+    .await?;
+    served?;
+    assert!(result.unwrap_err().is::<cyberhand_model_api::Transient>());
+    assert_eq!(stats.retries, 3);
+    for (i, (attempt, delay)) in host.delays.into_inner().into_iter().enumerate() {
+        assert_eq!(attempt, i + 1);
+        assert!(((900 << i)..=(1100 << i)).contains(&delay.as_millis()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_during_retry_after_never_dispatches_a_new_request() -> Result<()> {
+    let (server, client, context) = setup().await?;
+    let mut host = Host::default();
+    let mut stats = Stats::default();
+    let peer = async {
+        let (mut socket, _) = request(&server).await?;
+        socket
+            .write_all(b"HTTP/1.1 503 Test\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = run(&client, "task", context, &mut host, &mut stats) => panic!("{result:?}"),
+        served = peer => served?,
+    }
+    assert_eq!(host.delays.into_inner(), [(1, Duration::from_secs(30))]);
+    assert_eq!(stats.retries, 0);
+    assert!(host.saved.is_empty());
     Ok(())
 }
 

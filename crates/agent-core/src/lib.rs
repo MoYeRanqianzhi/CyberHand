@@ -10,9 +10,9 @@ use anyhow::{Context as _, Result, ensure};
 use compact::{Budget, Transcript};
 use cyberhand_model_api::{
     Client, ContextOverflow, Event, Exchange, Observation, OutputLimit, Part, Prompt, Tool,
-    ToolCall, Usage,
+    ToolCall, Transient, Usage,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 /// A replay-safe description of a complete turn or tool exchange. The host
 /// chooses its stable log position and strips sensitive arguments and
@@ -155,6 +155,10 @@ pub trait Runtime {
         Ok(())
     }
 
+    /// A notification for the host UI only. It must never alter the
+    /// conversation or enter the prefix sent on the next attempt.
+    fn retrying(&self, _attempt: usize, _delay: Duration) {}
+
     /// Reserve space before a potentially expensive observation. A host
     /// can return ContextOverflow if even a minimal view cannot fit.
     fn observation_reserve(&self) -> u64 {
@@ -207,6 +211,44 @@ pub trait Runtime {
 pub struct Stats {
     pub usage: Usage,
     pub compactions: usize,
+    pub retries: usize,
+}
+
+/// The budget belongs to a single inference. A summary chunk and the
+/// next action decision each start fresh. A provider minimum longer than
+/// one minute is returned to the caller instead of retrying too early.
+#[derive(Default)]
+struct Retries(usize);
+
+impl Retries {
+    fn delay(&self, error: &anyhow::Error) -> Option<Duration> {
+        let transient = error.downcast_ref::<Transient>()?;
+        if self.0 >= 3 {
+            return None;
+        }
+        let backoff = Duration::from_millis(fastrand::u64(900..=1100) << self.0);
+        let delay = backoff.max(transient.retry_after.unwrap_or_default());
+        (delay <= Duration::from_secs(60)).then_some(delay)
+    }
+
+    async fn wait<R: Runtime>(
+        &mut self,
+        error: &anyhow::Error,
+        runtime: &mut R,
+        stats: &mut Stats,
+    ) -> Result<bool> {
+        let Some(delay) = self.delay(error) else {
+            return Ok(false);
+        };
+        runtime.check()?;
+        self.0 += 1;
+        runtime.retrying(self.0, delay);
+        // Dropping the owner cancels this timer along with the request.
+        tokio::time::sleep(delay).await;
+        runtime.check()?;
+        stats.retries += 1;
+        Ok(true)
+    }
 }
 
 /// Approximate text only when the provider has not measured it yet. UTF-8
@@ -320,6 +362,7 @@ pub async fn run<R: Runtime>(
         client.content_tokens() > 0,
     );
     let mut recovering = false;
+    let mut retries = Retries::default();
     loop {
         runtime.check()?;
         // New guidance can itself fill the context. Include it in the
@@ -397,7 +440,13 @@ pub async fn run<R: Runtime>(
             loop {
                 match stream.next().await? {
                     Event::Text(delta) => {
-                        if runtime.consume_delta(&delta).await? {
+                        // Even a failed callback may have partially delivered
+                        // an action. A host error must never authorize replay.
+                        if runtime
+                            .consume_delta(&delta)
+                            .await
+                            .inspect_err(|_| consumed = true)?
+                        {
                             consumed = true;
                         } else {
                             text.push_str(&delta);
@@ -414,6 +463,12 @@ pub async fn run<R: Runtime>(
         let (text, batch, usage) = match response {
             Ok(response) => response,
             Err(error) => {
+                // A line protocol may already have delivered a gesture.
+                // Otherwise discard partial output, take a fresh view and
+                // retain all completed exchanges and pending user input.
+                if !consumed && retries.wait(&error, runtime, stats).await? {
+                    continue;
+                }
                 let truncated = error.downcast_ref::<OutputLimit>().is_some_and(|e| {
                     stats.usage.add(e.0);
                     budget.early_cutoff(client, e.0)
@@ -442,6 +497,7 @@ pub async fn run<R: Runtime>(
             }
         };
         recovering = false;
+        retries = Retries::default();
         transcript.acknowledged();
         stats.usage.add(usage);
         runtime.check()?;

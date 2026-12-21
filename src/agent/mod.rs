@@ -529,6 +529,9 @@ impl Host {
         report["workspace"] = json!(self.env.root);
         report["usage"] = json!(stats.usage);
         report["compactions"] = json!(stats.compactions);
+        if stats.retries > 0 {
+            report["retries"] = json!(stats.retries);
+        }
         report["turns"] = json!(self.turns);
         if !self.sources.is_empty() {
             report["sources"] = json!(self.sources);
@@ -643,6 +646,11 @@ impl Host {
 
 impl Runtime for Host {
     type Output = Value;
+    fn retrying(&self, attempt: usize, delay: std::time::Duration) {
+        if let Some(ui) = &self.interaction {
+            ui.retrying(attempt, delay);
+        }
+    }
     fn check(&self) -> Result<()> {
         ensure!(!self.env.user_stopped(), "user_stop");
         Ok(())

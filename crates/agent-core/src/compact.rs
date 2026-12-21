@@ -498,20 +498,29 @@ impl Transcript {
                 .threshold()
                 .saturating_sub(estimate(&instructions) + estimate(&input) + 32);
             let messages = sections.take(room, &mut input)?;
-            let mut usage = Usage::default();
-            let response = complete(
-                client,
-                session,
-                &instructions,
-                &input,
-                &messages,
-                (budget.summary_limit() as usize * 4).min(32 << 10),
-                &mut usage,
-            )
-            .await;
-            stats.usage.add(usage);
-            billed.add(usage);
-            summary = response.context("context compaction failed")?;
+            let mut retries = super::Retries::default();
+            loop {
+                let mut usage = Usage::default();
+                let response = complete(
+                    client,
+                    session,
+                    &instructions,
+                    &input,
+                    &messages,
+                    (budget.summary_limit() as usize * 4).min(32 << 10),
+                    &mut usage,
+                )
+                .await;
+                stats.usage.add(usage);
+                billed.add(usage);
+                if let Err(error) = &response
+                    && retries.wait(error, runtime, stats).await?
+                {
+                    continue;
+                }
+                summary = response.context("context compaction failed")?;
+                break;
+            }
         }
         runtime.check()?;
         runtime.checkpoint(Checkpoint {

@@ -172,6 +172,9 @@ impl<'a> Request<'a> {
         if stats.compactions > 0 {
             out["compactions"] = json!(stats.compactions);
         }
+        if stats.retries > 0 {
+            out["retries"] = json!(stats.retries);
+        }
         drop(turn);
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
             let mut session = task.interrupt(out);

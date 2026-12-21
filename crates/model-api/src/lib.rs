@@ -4,6 +4,7 @@
 mod content;
 mod decode;
 mod request;
+mod retry;
 mod speech;
 mod stream;
 
@@ -17,6 +18,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
+pub use retry::Transient;
 use serde::Serialize;
 use serde_json::Value;
 pub use speech::Speech;
@@ -429,16 +431,8 @@ impl Client {
             .headers(self.headers(session)?)
             .json(&payload);
         drop(payload);
-        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
-        let status = response.status();
-        if status == 413
-            || (matches!(status.as_u16(), 400 | 422)
-                && stream::overflow_response(&mut response).await)
-        {
-            return Err(ContextOverflow.into());
-        }
-        ensure!(status == 200, "model endpoint returned HTTP {status}");
-        Ok(response)
+        let response = request.send().await.map_err(retry::transport)?;
+        retry::check_status(response).await
     }
 
     /// Small request/response signaling messages share the same endpoint

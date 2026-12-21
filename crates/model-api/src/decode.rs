@@ -165,13 +165,20 @@ impl Decoder {
     }
 
     pub fn consume(&mut self, v: Value, stream: bool) -> Result<()> {
-        if (!v["error"].is_null() && overflow(&v["error"]))
-            || (v["type"] == "error" && overflow(&v))
-            || (v["type"] == "response.failed" && overflow(&v["response"]["error"]))
-        {
-            return Err(ContextOverflow.into());
+        if !v["error"].is_null() || v["type"] == "error" || v["type"] == "response.failed" {
+            let error = if v["type"] == "response.failed" {
+                &v["response"]["error"]
+            } else {
+                v.get("error").filter(|e| !e.is_null()).unwrap_or(&v)
+            };
+            if overflow(error) {
+                return Err(ContextOverflow.into());
+            }
+            if super::retry::temporary_event(error) {
+                return Err(super::Transient::new("temporary model service error").into());
+            }
+            bail!("model rejected request");
         }
-        ensure!(v["error"].is_null(), "model rejected request");
         match self.api {
             Api::Chat => self.chat(&v, stream),
             Api::Openai => self.responses(v, stream),

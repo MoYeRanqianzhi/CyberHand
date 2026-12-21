@@ -1367,6 +1367,21 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if let Some((attempt, delay)) = self
+                    .engine
+                    .run
+                    .as_ref()
+                    .filter(|run| !run.stopping)
+                    .and_then(|run| run.control.retry_status())
+                {
+                    let seconds = delay.as_secs_f32().ceil();
+                    let notice = if c.chinese {
+                        format!("{seconds} 秒后第 {attempt} 次重试")
+                    } else {
+                        format!("Retry {attempt} in {seconds}s")
+                    };
+                    status = format!("{notice}    {status}");
+                }
                 if let Some(wake) = self.voice_status() {
                     status = format!("{wake}    {status}");
                 }

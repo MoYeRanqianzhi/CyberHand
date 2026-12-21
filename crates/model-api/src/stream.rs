@@ -1,41 +1,26 @@
 //! Decode transport framing independently of the provider event vocabulary.
 //! In particular, TCP chunk boundaries need not coincide with UTF-8 or CRLF.
-use super::{Api, Event, MAX_RESPONSE, decode::Decoder};
+use super::{Api, Event, MAX_RESPONSE, Transient, decode::Decoder, retry};
 use anyhow::{Context, Result, ensure};
 use reqwest::Response;
 use serde_json::Value;
 
-/// Inspect only bounded error responses from input-validation statuses.
-/// Proxies sometimes send a plain-text error instead of a JSON envelope.
-pub(super) async fn overflow_response(response: &mut Response) -> bool {
-    let mut data = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if data.len() + chunk.len() > 16 << 10 {
-            return false;
-        }
-        data.extend_from_slice(&chunk);
-    }
-    if let Ok(value) = serde_json::from_slice::<Value>(&data) {
-        super::decode::overflow(value.get("error").unwrap_or(&value))
-    } else {
-        super::decode::overflow(&Value::String(String::from_utf8_lossy(&data).into_owned()))
-    }
-}
-
 pub(super) async fn body(mut response: Response) -> Result<Value> {
     let mut data = Vec::new();
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
+    while let Some(bytes) = response.chunk().await.map_err(retry::transport)? {
         ensure!(
             data.len() + bytes.len() <= MAX_RESPONSE,
             "oversized model response"
         );
         data.extend_from_slice(&bytes);
     }
-    Ok(serde_json::from_slice(&data)?)
+    serde_json::from_slice(&data).map_err(|e| {
+        if e.is_eof() {
+            Transient::new("model response ended prematurely").into()
+        } else {
+            e.into()
+        }
+    })
 }
 
 #[derive(Default)]
@@ -123,12 +108,12 @@ impl Stream {
                 .context("missing response")?
                 .chunk()
                 .await
-                .map_err(reqwest::Error::without_url)?
-                .with_context(|| {
-                    format!(
-                        "model stream closed without {}. Actions were not retried",
+                .map_err(retry::transport)?
+                .ok_or_else(|| {
+                    Transient::new(format!(
+                        "model stream closed without {}",
                         self.decoder.completion_event()
-                    )
+                    ))
                 })?;
             // Bound even an endless sequence of tiny, individually valid
             // deltas or events that never close their content block.
