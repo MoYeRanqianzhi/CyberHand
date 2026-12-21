@@ -79,6 +79,9 @@ struct Shared {
     inbox: Mutex<Inbox>,
     ready: Notify,
     stopped: watch::Sender<bool>,
+    // A forced stop also revokes the final text-only model call. Keep it
+    // independent so a user can interrupt an already pending stop report.
+    forced: watch::Sender<bool>,
     retry: Mutex<Option<(usize, Instant)>>,
 }
 
@@ -104,6 +107,13 @@ impl Control {
     /// Cancel the whole request, including child jobs and pending questions.
     pub fn stop(&self) {
         self.0.stopped.send_replace(true);
+    }
+
+    /// Release task resources and close the request without any further
+    /// inference. The application itself stays available for recovery.
+    pub fn force_stop(&self) {
+        self.0.forced.send_replace(true);
+        self.stop();
     }
 
     /// Apply backpressure before accepting another potentially large message.
@@ -142,6 +152,7 @@ impl Interaction {
             inbox: Mutex::default(),
             ready: Notify::new(),
             stopped: watch::channel(false).0,
+            forced: watch::channel(false).0,
             retry: Mutex::default(),
         });
         (
@@ -176,6 +187,15 @@ impl Interaction {
 
     pub(super) fn stopped(&self) -> watch::Sender<bool> {
         self.shared.stopped.clone()
+    }
+
+    pub(super) async fn forced(&self) {
+        let _ = self
+            .shared
+            .forced
+            .subscribe()
+            .wait_for(|&forced| forced)
+            .await;
     }
 
     pub(super) fn retrying(&self, attempt: usize, delay: Duration) {

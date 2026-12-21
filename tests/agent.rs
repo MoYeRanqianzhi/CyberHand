@@ -344,6 +344,63 @@ async fn responses_effort_on_every_round_and_no_cross_profile_override() -> Resu
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Event, Interaction},
+        },
+        config::Config,
+    };
+    for during_report in [false, true] {
+        let peer = Peer::new().await?;
+        let home = peer.root.path();
+        let (control, ui) = Interaction::new(false, |event| {
+            if let Event::Ready { accept, .. } = event {
+                accept.send(Ok(())).unwrap();
+            }
+            Ok(())
+        });
+        let run = agent::run_interactive(
+            home.to_owned(),
+            Config::read(home)?,
+            Default::default(),
+            Message {
+                voice: false,
+                content: vec![Part::Text {
+                    text: "pending".into(),
+                }],
+            },
+            ui,
+        );
+        let stop = async {
+            let _pending = peer.request().await?;
+            let _closing = if during_report {
+                control.stop();
+                Some(peer.request().await?)
+            } else {
+                None
+            };
+            control.force_stop();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (receipt, ()) = timeout(Duration::from_secs(4), async {
+            tokio::try_join!(run, stop)
+        })
+        .await??;
+        assert_eq!(receipt["forced"], true);
+        assert_eq!(receipt["reason"], "user_stop");
+        assert!(
+            timeout(Duration::from_millis(100), peer.server.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
 /// Exercise a real passive keyboard listener and a local model peer. Nothing
 /// is typed on the desktop. The two runs deliberately share one journal.
 #[tokio::test]

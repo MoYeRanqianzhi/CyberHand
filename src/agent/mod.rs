@@ -1099,7 +1099,21 @@ async fn run_request(
         )
         .await
     };
-    match tokio::time::timeout(Duration::from_secs(10), report).await {
+    let force = async {
+        match host.interaction.as_ref() {
+            Some(ui) => ui.forced().await,
+            None => std::future::pending().await,
+        }
+    };
+    let closing = tokio::select! {
+        biased;
+        _ = force => {
+            receipt["forced"] = json!(true);
+            return Ok(receipt);
+        }
+        result = tokio::time::timeout(Duration::from_secs(10), report) => result,
+    };
+    match closing {
         Ok(Ok(message)) => receipt["message"] = json!(message),
         Ok(Err(_)) => receipt["report_error"] = json!("unavailable"),
         Err(_) => receipt["report_error"] = json!("timeout"),
