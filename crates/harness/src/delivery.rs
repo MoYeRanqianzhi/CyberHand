@@ -894,6 +894,16 @@ impl Window {
                     }
                     Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
                     _ if self.has_take() => {}
+                    Key::Character("c" | "C" | "x" | "X") if self.modifiers.control_key() => {
+                        let cut = matches!(key.logical_key.as_ref(), Key::Character("x" | "X"));
+                        if !key.repeat
+                            && self.other()
+                            && self.editor.input.copy_selection(&self.window, cut)
+                        {
+                            self.manual_reply();
+                            self.layout();
+                        }
+                    }
                     Key::Named(n @ (NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Tab)) => {
                         self.manual_reply();
                         let back = n == NamedKey::ArrowUp

@@ -399,6 +399,41 @@ impl Input {
         }
     }
 
+    // Tab reaches even offscreen attachments without disturbing the order
+    // of text and files. Arrow-based reordering still stops at both ends.
+    pub fn cycle_file(&mut self, forward: bool) -> bool {
+        let count = self.files.len();
+        if count == 0 || !self.pending.is_empty() {
+            return false;
+        }
+        let selected = self
+            .selected_file()
+            .and_then(|id| self.files.iter().position(|f| f.id == id));
+        let next = if forward {
+            selected.map_or(0, |i| (i + 1) % count)
+        } else {
+            (selected.unwrap_or(0) + count - 1) % count
+        };
+        self.select_file(self.files[next].id);
+        true
+    }
+
+    /// Only plain text can be cut. Never convert a pasted image marker
+    /// to a path, or lose files when the destination rejects a transfer.
+    pub fn copy_selection(&mut self, window: &winit::window::Window, cut: bool) -> bool {
+        if self.native() || !self.selected() || self.overflow {
+            return false;
+        }
+        let value = &self.text[self.range()];
+        if value.contains(OBJECT) || crate::clipboard::copy(window, value).is_err() {
+            return false;
+        }
+        if cut {
+            self.replace("");
+        }
+        cut
+    }
+
     pub fn undo(&mut self) {
         if let Some(old) = self.undo.pop_back() {
             self.text = old.text;
@@ -1869,6 +1904,26 @@ mod tests {
         for locale in ["en-US", "en_CN.UTF-8", "ja-JP", "C", ""] {
             assert!(!prefers_chinese(locale));
         }
+    }
+
+    #[test]
+    fn keyboard_attachment_navigation_wraps_without_reordering_or_exposing_paths() {
+        let mut input = Input::default();
+        assert!(!input.cycle_file(true));
+        input.replace("before");
+        input.attach_files(vec!["one.png".into(), "two.pdf".into()]);
+        input.replace("after");
+        let start = input.value().to_owned();
+        let first = input.files[0].id;
+        let last = input.files[1].id;
+        assert!(input.cycle_file(false));
+        assert_eq!(input.selected_file(), Some(last));
+        assert!(input.cycle_file(true));
+        assert_eq!(input.selected_file(), Some(first));
+        assert!(input.cycle_file(false));
+        assert_eq!(input.selected_file(), Some(last));
+        assert_eq!(input.value(), start);
+        assert_eq!(input.files[0].id, first);
     }
 
     #[test]

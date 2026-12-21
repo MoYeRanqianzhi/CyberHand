@@ -102,6 +102,7 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
+    pub move_origin: Option<winit::dpi::PhysicalPosition<i32>>,
 }
 
 impl Panel {

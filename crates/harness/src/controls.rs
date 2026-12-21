@@ -156,6 +156,7 @@ pub enum Command {
     Show,
     Send,
     Attach,
+    Move,
     Path(std::path::PathBuf, bool),
     History(bool),
     Recall(String),
@@ -551,6 +552,11 @@ impl Controls {
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
             ("attach", self.tr("选择文件", "Choose a file"), Attach),
+            (
+                "move",
+                self.tr("用方向键移动输入框", "Move editor with arrows"),
+                Move,
+            ),
             (
                 "history",
                 self.tr("复用历史输入", "Reuse an earlier input"),

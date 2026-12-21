@@ -596,6 +596,16 @@ impl Preview {
         }
         match event {
             WindowEvent::CloseRequested => self.request = Some(Command::Hide),
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } if self.panel.move_origin.is_some() && key.state.is_pressed() => {
+                if let Key::Named(n) = key.logical_key {
+                    self.move_editor(events, n, key.repeat);
+                }
+            }
+            WindowEvent::Ime(_) if self.panel.move_origin.is_some() => {}
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 mut inner_size_writer,
@@ -740,6 +750,15 @@ impl Preview {
                     .is_none_or(|l| l.pending.is_empty()) =>
             {
                 match key.logical_key.as_ref() {
+                    Key::Named(NamedKey::Tab)
+                        if !self.panel.active() && !self.input.files.is_empty() =>
+                    {
+                        if self.input.cycle_file(!self.modifiers.shift_key()) {
+                            self.update();
+                            self.tooltip.aim(self.input.selected_file());
+                        }
+                        return Ok(());
+                    }
                     Key::Named(NamedKey::Escape) => {
                         if key.repeat {
                             return Ok(());
@@ -794,6 +813,18 @@ impl Preview {
                             if let Some(Command::Apply(_, save)) = &mut self.request {
                                 *save = false;
                             }
+                        }
+                        return Ok(());
+                    }
+                    Key::Character("c" | "C" | "x" | "X") if self.modifiers.control_key() => {
+                        let line = self.picker.line.as_mut().unwrap_or(&mut self.input);
+                        if !key.repeat
+                            && line.copy_selection(
+                                &self.window,
+                                matches!(key.logical_key.as_ref(), Key::Character("x" | "X")),
+                            )
+                        {
+                            self.update();
                         }
                         return Ok(());
                     }
@@ -1470,6 +1501,11 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
+            Move => {
+                if let Some(view) = &mut self.preview {
+                    view.begin_move();
+                }
+            }
             Key(shortcut) => self.shortcut(events, shortcut)?,
             Voice(enabled) => {
                 if self.preview.is_none() {

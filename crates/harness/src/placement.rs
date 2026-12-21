@@ -294,6 +294,84 @@ pub struct Placement {
     pub scale: f32,
 }
 
+// Positioning is temporary, like dragging the handle. Keep all points in
+// physical coordinates until a direction needs a logical step on a screen.
+impl crate::Preview {
+    pub(super) fn begin_move(&mut self) {
+        if let Ok(origin) = self.window.outer_position() {
+            let title = if self.line.chinese {
+                "方向键移动   Shift 微调   Tab 换屏   Home 复位   Enter 确认   Esc 还原"
+            } else {
+                "Arrows move    Shift fine    Tab display    Home reset    Enter save    Esc undo"
+            };
+            self.panel = crate::palette::Panel::choices(title, vec![]);
+            self.panel.move_origin = Some(origin);
+            self.refresh = false;
+            self.window.request_redraw();
+        }
+    }
+
+    pub(super) fn move_editor(
+        &mut self,
+        events: &ActiveEventLoop,
+        key: winit::keyboard::NamedKey,
+        repeat: bool,
+    ) {
+        use winit::keyboard::NamedKey::*;
+        if matches!(key, Escape | Enter) && !repeat {
+            if let Some(original) = self.panel.move_origin.take()
+                && key == Escape
+            {
+                self.window.set_outer_position(original);
+            }
+            self.panel = Default::default();
+            self.update();
+            return;
+        }
+        let Some(mut display) = self.window.current_monitor() else {
+            return;
+        };
+        if key == Tab && !repeat {
+            let mut screens: Vec<_> = events.available_monitors().collect();
+            screens.sort_by_key(|m| (m.position().x, m.position().y));
+            let Some(i) = screens.iter().position(|m| m == &display) else {
+                return;
+            };
+            let n = screens.len();
+            let delta = if self.modifiers.shift_key() { n - 1 } else { 1 };
+            display = screens.swap_remove((i + delta) % n);
+        }
+        let next = if matches!(key, Home | Tab) && !repeat {
+            Placement::on(&display, display.scale_factor())
+                .for_mode(self.compact)
+                .position
+        } else {
+            let step = if self.modifiers.shift_key() {
+                1
+            } else {
+                (16. * self.frame.scale).round() as i32
+            };
+            let (dx, dy) = match key {
+                ArrowLeft => (-step, 0),
+                ArrowRight => (step, 0),
+                ArrowUp => (0, -step),
+                ArrowDown => (0, step),
+                _ => return,
+            };
+            let Ok(position) = self.window.outer_position() else {
+                return;
+            };
+            let [l, t, r, b] = usable(&display);
+            let size = self.window.outer_size();
+            PhysicalPosition::new(
+                (position.x + dx).clamp(l, l.max(r - size.width as i32)),
+                (position.y + dy).clamp(t, t.max(b - size.height as i32)),
+            )
+        };
+        self.window.set_outer_position(next);
+    }
+}
+
 /// Resolve physical desktop points from the pointer or a tray host.
 pub fn monitor_at(events: &ActiveEventLoop, point: Option<[i32; 2]>) -> Option<MonitorHandle> {
     events

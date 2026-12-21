@@ -38,6 +38,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
+| `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
 | `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
@@ -50,6 +51,8 @@ Alt+X opens the editor and can submit a visible draft even after focus moves els
 With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. Two Esc taps within 400 ms stop the task group by default. Ctrl+Alt+X or `/force-stop` also cancels the closing model request and pauses voice wake. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 
 ## Attach and answer
+
+Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.
 
 Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files, drop them, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
