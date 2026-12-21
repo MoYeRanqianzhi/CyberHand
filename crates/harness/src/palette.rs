@@ -5,6 +5,7 @@ use crate::{
     Preview,
     controls::{Command, Controls, Item},
     input::{Line, Task},
+    settings::Setting,
     tooltip::{Contents, Popup},
 };
 use anyhow::Result;
@@ -138,7 +139,13 @@ impl Panel {
     }
 
     pub fn models(c: &Controls) -> Self {
-        Self::choices(c.tr("主模型   /model", "Main model   /model"), c.models())
+        Self::choices(
+            c.tr(
+                "主模型    Enter 保存    S 仅本次",
+                "Model    Enter Save    S This session",
+            ),
+            c.models(),
+        )
     }
 
     pub fn efforts(c: &Controls) -> Self {
@@ -147,7 +154,10 @@ impl Panel {
             if items.is_empty() {
                 c.no_effort()
             } else {
-                c.tr("思考强度   /effort", "Reasoning effort   /effort")
+                c.tr(
+                    "思考强度    Enter 保存    S 仅本次",
+                    "Effort    Enter Save    S This session",
+                )
             },
             items,
         )
@@ -195,7 +205,10 @@ impl Panel {
                         || (name == "model" && item.hint.to_lowercase().contains(&lower))
                         || (name == "effort"
                             && item.checked.is_some()
-                            && matches!(item.command, Some(Command::Effort(_, None)))
+                            && matches!(
+                                item.command,
+                                Some(Command::Apply(Setting::Effort(_, None), _))
+                            )
                             && "default".starts_with(&lower))
                 } else {
                     match_rank(&item.label[1..], &lower).is_some()
@@ -208,7 +221,10 @@ impl Panel {
                 .rows
                 .iter()
                 .position(|i| {
-                    matches!(i.command, Some(Command::Effort(_, Some(_)))) && i.label == needle
+                    matches!(
+                        i.command,
+                        Some(Command::Apply(Setting::Effort(_, Some(_)), _))
+                    ) && i.label == needle
                 })
                 .or_else(|| {
                     panel
@@ -233,6 +249,16 @@ impl Panel {
 
     pub fn active(&self) -> bool {
         !self.title.is_empty()
+    }
+
+    /// While typing `/model s…`, S is part of the filter. It only becomes
+    /// a shortcut once the list owns navigation or the picker is standalone.
+    pub fn temporary_choice(&self) -> bool {
+        (self.navigated || self.source.is_none())
+            && matches!(
+                self.selected_item().and_then(|i| i.command.as_ref()),
+                Some(Command::Apply(Setting::Model(_) | Setting::Effort(..), _))
+            )
     }
 
     fn limit(&self) -> f32 {
@@ -521,8 +547,8 @@ impl Panel {
         let source = self.source.as_ref()?;
         let item = self.rows.get(self.selected)?;
         let text = match item.command.as_ref()? {
-            Command::Model(id) => format!("/model {id}"),
-            Command::Effort(_, value) => {
+            Command::Apply(Setting::Model(id), _) => format!("/model {id}"),
+            Command::Apply(Setting::Effort(_, value), _) => {
                 format!("/effort {}", value.as_deref().unwrap_or("default"))
             }
             _ => format!(
@@ -762,7 +788,12 @@ mod tests {
         Panel::choices(
             "Microphones",
             (0..60)
-                .map(|i| Item::new(format!("Desk {i}"), Command::Model(i.to_string())))
+                .map(|i| {
+                    Item::new(
+                        format!("Desk {i}"),
+                        Command::Apply(Setting::Model(i.to_string()), true),
+                    )
+                })
                 .collect(),
         )
     }
@@ -840,14 +871,23 @@ mod tests {
         }
         p.wheel(MouseScrollDelta::LineDelta(0., -2.), 1., Instant::now());
         p.step(true);
-        assert_eq!(p.accept(), Some(Command::Model(VISIBLE.to_string())));
+        assert_eq!(
+            p.accept(),
+            Some(Command::Apply(Setting::Model(VISIBLE.to_string()), true))
+        );
         p.step(true);
         p.step(true);
         let m = p.motion.as_ref().unwrap();
         assert_eq!(m.to, 3. * ROW);
         p.advance(m.start + Duration::from_millis(160));
         assert_eq!(p.offset, 3. * ROW);
-        assert_eq!(p.accept(), Some(Command::Model((VISIBLE + 2).to_string())));
+        assert_eq!(
+            p.accept(),
+            Some(Command::Apply(
+                Setting::Model((VISIBLE + 2).to_string()),
+                true
+            ))
+        );
     }
 
     #[test]
@@ -890,7 +930,10 @@ mod tests {
         assert!(!p.click(false, scale));
         assert!(!p.click(true, scale));
         assert!(p.click(false, scale));
-        assert_eq!(p.accept(), Some(Command::Model("1".into())));
+        assert_eq!(
+            p.accept(),
+            Some(Command::Apply(Setting::Model("1".into()), true))
+        );
         let scrolled = p.contents(&mut line, scale, 400.);
         let (y, h, _) = p.ink.as_ref().unwrap().body();
         let top = (y * content.width) as usize;

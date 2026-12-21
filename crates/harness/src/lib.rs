@@ -773,6 +773,17 @@ impl Preview {
                         }
                         return Ok(());
                     }
+                    Key::Character("s" | "S")
+                        if self.modifiers.is_empty() && self.panel.temporary_choice() =>
+                    {
+                        if !key.repeat {
+                            self.choose();
+                            if let Some(Command::Apply(_, save)) = &mut self.request {
+                                *save = false;
+                            }
+                        }
+                        return Ok(());
+                    }
                     _ if self.picker.line.is_some() => {
                         let line = self.picker.line.as_mut().unwrap();
                         if line.edit_key(&key, self.modifiers) {
@@ -1384,6 +1395,7 @@ impl App {
             self.controls.wake_failed = false;
         }
         match setting {
+            Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::VoiceWake(true) => self.set_voice_wake(true),
@@ -1575,6 +1587,18 @@ impl App {
                 self.panel(events, panel)?;
             }
             Capture(which, candidate) => self.panel(events, c.shortcuts(which, candidate))?,
+            Apply(Setting::Model(_) | Setting::Effort(..), _) | Reload => {
+                if self.engine.run.is_some() {
+                    return self.panel(
+                        events,
+                        Panel::notice(c.tr(
+                            "请先停止当前任务再切换或重载",
+                            "Stop the current task before switching or reloading",
+                        )),
+                    );
+                }
+                self.select_profile(events, cmd)?;
+            }
             Apply(setting, save) => {
                 let disabling_voice = setting == Setting::VoiceWake(false);
                 let result = self.apply(setting, save);
@@ -1645,9 +1669,7 @@ impl App {
             }
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
-            Model(_) | Effort(_, _) | New | Sessions | Pin(_) | Reload
-                if self.engine.run.is_some() =>
-            {
+            New | Sessions | Pin(_) if self.engine.run.is_some() => {
                 self.panel(
                     events,
                     Panel::notice(c.tr(
@@ -1715,73 +1737,85 @@ impl App {
             Stop => self.stop_request(),
             Continue if task == Task::Stopped => self.submit(events, None)?,
             Continue => {}
-            Model(_) | Effort(_, _) | Reload => {
-                let previous = c.app.pinned_session.clone();
-                let previous_model = c.selected.clone();
-                let destination = matches!(cmd, Model(_) | Reload);
-                let result = match cmd {
-                    Model(id) => self.controls.model(&id),
-                    Effort(id, level) => self.controls.effort(&id, level),
-                    _ => self.reload(),
-                };
-                if destination && result.is_ok() {
-                    self.engine.dictation = None;
-                    self.clear_listener();
-                    self.voice_failed = false;
-                }
-                let c = &self.controls;
-                if previous != c.app.pinned_session || previous_model != c.selected {
-                    self.preview
-                        .as_mut()
-                        .map_or(&mut self.parked, |v| &mut v.input)
-                        .discard_recording();
-                    if let Some(resources) = &mut self.resources {
-                        resources.recorder.discard();
-                    }
-                }
-                if previous != c.app.pinned_session {
-                    self.engine.conversation = Default::default();
-                    self.delivery = None;
-                    if let Some(v) = &mut self.preview {
-                        v.recall = Default::default();
-                    }
-                    self.preview
-                        .as_mut()
-                        .map_or(&mut self.parked, |v| &mut v.input)
-                        .task = Task::Idle;
-                }
-                if destination
-                    && result.is_ok()
-                    && let Some(v) = &mut self.preview
-                {
-                    v.input.set_voice(c.voice());
-                    v.recorder.select(c.app.microphone.as_deref());
-                    v.pressed = None;
-                    v.update();
-                }
-                let message = if result.is_err() {
-                    c.tr(
-                        "无法应用，请检查模型和配置",
-                        "Check model and configuration",
-                    )
-                    .to_owned()
-                } else if c.wake_failed {
-                    c.tr(
-                        "唤醒键不可用，原快捷键已保留",
-                        "Shortcut unavailable. Previous shortcut kept",
-                    )
-                    .to_owned()
-                } else {
-                    c.status(self.input().task)
-                };
-                // A selection made in the notification area while hidden
-                // must not steal focus from another application.
-                if self.preview.is_some() || result.is_err() || c.wake_failed {
-                    self.panel(events, Panel::notice(message))?;
-                }
-                self.sync_tray();
+        }
+        Ok(())
+    }
+
+    fn select_profile(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
+        let previous = self.controls.app.pinned_session.clone();
+        let previous_model = self.controls.selected.clone();
+        let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
+        let temporary = matches!(cmd, Command::Apply(_, false));
+        let result = match cmd {
+            Command::Apply(setting, save) => {
+                let home = save.then(cyberhand_config::home).transpose()?;
+                self.controls.select(&setting, home.as_deref())
+            }
+            _ => self.reload(),
+        };
+        if destination && result.is_ok() {
+            self.engine.dictation = None;
+            self.clear_listener();
+            self.voice_failed = false;
+        }
+        let c = &self.controls;
+        if previous != c.app.pinned_session || previous_model != c.selected {
+            self.preview
+                .as_mut()
+                .map_or(&mut self.parked, |v| &mut v.input)
+                .discard_recording();
+            if let Some(resources) = &mut self.resources {
+                resources.recorder.discard();
             }
         }
+        if previous != c.app.pinned_session {
+            self.engine.conversation = Default::default();
+            self.delivery = None;
+            if let Some(v) = &mut self.preview {
+                v.recall = Default::default();
+            }
+            self.preview
+                .as_mut()
+                .map_or(&mut self.parked, |v| &mut v.input)
+                .task = Task::Idle;
+        }
+        if destination
+            && result.is_ok()
+            && let Some(v) = &mut self.preview
+        {
+            v.input.set_voice(c.voice());
+            v.recorder.select(c.app.microphone.as_deref());
+            v.pressed = None;
+            v.update();
+        }
+        let message = if let Err(error) = &result {
+            eprintln!("Cannot apply profile: {error:#}");
+            c.tr(
+                "无法应用，请检查模型、配置和写入权限",
+                "Check model, configuration and write permissions",
+            )
+            .to_owned()
+        } else if c.wake_failed {
+            c.tr(
+                "唤醒键不可用，原快捷键已保留",
+                "Shortcut unavailable. Previous shortcut kept",
+            )
+            .to_owned()
+        } else if temporary {
+            format!(
+                "{}    {}",
+                c.tr("仅本次", "This session"),
+                c.status(self.input().task)
+            )
+        } else {
+            c.status(self.input().task)
+        };
+        // A selection made in the notification area while hidden
+        // must not steal focus from another application.
+        if self.preview.is_some() || result.is_err() || c.wake_failed {
+            self.panel(events, Panel::notice(message))?;
+        }
+        self.sync_tray();
         Ok(())
     }
 

@@ -17,6 +17,10 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
+    pub model: Option<String>,
+    // Absence inherits the shared setting for this profile. An explicit
+    // null requests the model default even if the CLI sets an override.
+    pub efforts: BTreeMap<String, Option<String>>,
     pub wake: Option<Wake>,
     pub attach: Option<Wake>,
     pub focus: Option<Wake>,
@@ -40,6 +44,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            model: None,
+            efforts: BTreeMap::new(),
             wake: Some(Wake::default()),
             attach: Some(Shortcut::Attach.preset()),
             focus: Some(Shortcut::Focus.preset()),
@@ -161,8 +167,6 @@ pub enum Command {
     Status,
     Models,
     Efforts,
-    Model(String),
-    Effort(String, Option<String>),
     Reload,
     Stop,
     Continue,
@@ -214,6 +218,7 @@ struct Profile {
     name: String,
     levels: Vec<String>,
     default: Option<String>,
+    level: Option<String>,
 }
 
 #[derive(Default)]
@@ -291,6 +296,13 @@ impl Controls {
                 m.tools && m.input.contains(&Modality::Text) && m.output.contains(&Modality::Text)
             })
             .map(|(id, m)| {
+                let level = app.efforts.get(&id).cloned().unwrap_or_else(|| {
+                    if id == config.agent.model {
+                        config.agent.effort.clone()
+                    } else {
+                        None
+                    }
+                });
                 (
                     id,
                     Profile {
@@ -298,6 +310,7 @@ impl Controls {
                         name: m.name,
                         levels: m.efforts,
                         default: m.default_effort,
+                        level,
                     },
                 )
             })
@@ -306,12 +319,9 @@ impl Controls {
             profiles,
             ..Default::default()
         };
-        let id = config.agent.model;
+        let id = app.model.as_deref().unwrap_or(&config.agent.model);
         if !id.is_empty() {
-            next.model(&id)?;
-            if let Some(level) = config.agent.effort {
-                next.effort(&id, Some(level))?;
-            }
+            next.select(&Setting::Model(id.to_owned()), None)?;
         }
         // A busy shortcut should not prevent loading the rest of the
         // catalog on first launch. Keep the actual active shortcut visible.
@@ -352,31 +362,41 @@ impl Controls {
         }
     }
 
-    pub fn model(&mut self, id: &str) -> Result<()> {
-        ensure!(
-            self.profiles.contains_key(id),
-            "unknown or incompatible main model"
-        );
-        if self.selected != id {
-            // Even identically spelled effort names can have different
-            // costs at another provider. Always start at its own default.
-            self.selected = id.into();
-            self.level = None;
-        }
-        Ok(())
-    }
-
-    pub fn effort(&mut self, id: &str, level: Option<String>) -> Result<()> {
+    /// A menu choice is validated against the currently loaded catalog.
+    /// Persist just that choice, so saving an effort never pins a temporary
+    /// model or a different profile's temporary reasoning level.
+    pub fn select(&mut self, setting: &Setting, save_to: Option<&Path>) -> Result<()> {
         // A native menu can outlive a reload or a switch from the keyboard.
+        let id = match setting {
+            Setting::Model(id) => id,
+            Setting::Effort(id, _) if self.selected == *id => id,
+            _ => anyhow::bail!("selection changed"),
+        };
+        let profile = self
+            .profiles
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown or incompatible main model"))?;
+        let level = match setting {
+            Setting::Effort(_, level) => {
+                ensure!(!profile.levels.is_empty(), "unsupported effort");
+                level.clone()
+            }
+            _ => profile.level.clone(),
+        };
         ensure!(
-            self.selected == id
-                && self
-                    .profiles
-                    .get(id)
-                    .is_some_and(|m| !m.levels.is_empty()
-                        && level.as_ref().is_none_or(|l| m.levels.contains(l))),
+            level.as_ref().is_none_or(|l| profile.levels.contains(l)),
             "unsupported effort"
         );
+        if let Some(home) = save_to {
+            setting.save(home)?;
+            if matches!(setting, Setting::Model(_)) {
+                self.app.model = Some(id.clone());
+            } else {
+                self.app.efforts.insert(id.clone(), level.clone());
+            }
+        }
+        self.selected.clone_from(id);
+        profile.level.clone_from(&level);
         self.level = level;
         Ok(())
     }
@@ -389,11 +409,15 @@ impl Controls {
         }
     }
 
-    fn level(&self) -> &str {
+    pub fn effective_effort(&self) -> Option<&str> {
         self.level
             .as_deref()
             .or_else(|| self.profiles.get(&self.selected)?.default.as_deref())
-            .unwrap_or(self.tr("默认", "Default"))
+    }
+
+    fn level(&self) -> &str {
+        self.effective_effort()
+            .unwrap_or(self.tr("服务商默认", "Provider default"))
     }
 
     fn task(&self, task: Task) -> &str {
@@ -427,7 +451,7 @@ impl Controls {
                 Item::choice(
                     clean(id),
                     clean(&p.name),
-                    Command::Model(id.clone()),
+                    Command::Apply(Setting::Model(id.clone()), true),
                     *id == self.selected,
                 )
             })
@@ -443,16 +467,24 @@ impl Controls {
             return vec![];
         };
         let mut items = vec![Item::choice(
-            self.tr("使用模型默认值", "Model default").into(),
+            if m.default.is_some() {
+                self.tr("使用模型默认值", "Model default")
+            } else {
+                self.tr("服务商默认", "Provider default")
+            }
+            .into(),
             m.default.clone().unwrap_or_default(),
-            Command::Effort(self.selected.clone(), None),
+            Command::Apply(Setting::Effort(self.selected.clone(), None), true),
             self.level.is_none(),
         )];
         items.extend(m.levels.iter().map(|level| {
             Item::choice(
                 clean(level),
                 String::new(),
-                Command::Effort(self.selected.clone(), Some(level.clone())),
+                Command::Apply(
+                    Setting::Effort(self.selected.clone(), Some(level.clone())),
+                    true,
+                ),
                 self.level.as_ref() == Some(level),
             )
         }));
@@ -846,9 +878,9 @@ mod tests {
         let mut controls = Controls::default();
         controls.load(root)?;
         assert!(!controls.profiles.contains_key("deepseek/asr"));
-        controls.model("local/text")?;
+        controls.select(&Setting::Model("local/text".into()), None)?;
         assert_eq!(controls.voice(), Voice::Dictation);
-        controls.model("local/native")?;
+        controls.select(&Setting::Model("local/native".into()), None)?;
         assert_eq!(controls.voice(), Voice::Native);
         for bad in [
             r#"{"model":"deepseek/tts"}"#,
@@ -865,7 +897,7 @@ mod tests {
         }
         fs::write(&app, r#"{"transcription":null}"#)?;
         controls.load(root)?;
-        controls.model("local/text")?;
+        controls.select(&Setting::Model("local/text".into()), None)?;
         assert_eq!(controls.voice(), Voice::Unavailable);
         Ok(())
     }
@@ -887,10 +919,12 @@ mod tests {
         c.load(home).unwrap();
         assert_eq!(c.voice(), Voice::Unavailable);
         for id in ["plain", "other", "output"] {
-            c.model(&format!("local/{id}")).unwrap();
+            c.select(&Setting::Model(format!("local/{id}")), None)
+                .unwrap();
             assert_eq!(c.voice(), Voice::Unavailable);
         }
-        c.model("local/voice").unwrap();
+        c.select(&Setting::Model("local/voice".into()), None)
+            .unwrap();
         assert_eq!(c.voice(), Voice::Native);
         let app = home.join("app.jsonc");
         fs::write(
@@ -901,11 +935,14 @@ mod tests {
         )
         .unwrap();
         c.load(home).unwrap();
-        c.model("local/plain").unwrap();
+        c.select(&Setting::Model("local/plain".into()), None)
+            .unwrap();
         assert_eq!(c.voice(), Voice::Dictation);
-        c.model("local/other").unwrap();
+        c.select(&Setting::Model("local/other".into()), None)
+            .unwrap();
         assert_eq!(c.voice(), Voice::Dictation);
-        c.model("local/voice").unwrap();
+        c.select(&Setting::Model("local/voice".into()), None)
+            .unwrap();
         assert_eq!(c.voice(), Voice::Native);
         fs::write(
             &app,
@@ -919,6 +956,66 @@ mod tests {
         assert_eq!(c.voice(), Voice::Unavailable);
         fs::write(home.join("app.json"), "{}").unwrap();
         assert!(c.load(home).is_err());
+    }
+
+    #[test]
+    fn saved_efforts_are_profile_specific_and_session_changes_never_leak() -> Result<()> {
+        use crate::palette::Panel;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let shared = r#"{"agent":{"model":"test/a","effort":"fast"}}"#;
+        fs::write(home.join("config.json"), shared)?;
+        fs::write(
+            home.join("models.json"),
+            r#"{"providers":{"test":{"models":[
+            {"id":"a","efforts":["fast","deep"]},
+            {"id":"gpt-6.3","efforts":["low","high"],"default_effort":"low"}
+        ]}}}"#,
+        )?;
+        let app = home.join("app.jsonc");
+        fs::write(&app, "{ // retain\n  \"glass_cursor\": false\n}")?;
+        let mut c = Controls::default();
+        c.load(home)?;
+        assert_eq!(c.effective_effort(), Some("fast"));
+        let model = Setting::Model("test/gpt-6.3".into());
+        let high = Setting::Effort("test/gpt-6.3".into(), Some("high".into()));
+        c.select(&model, None)?;
+        assert_eq!(c.effective_effort(), Some("low"));
+        c.select(&high, Some(home))?;
+        c.load(home)?;
+        assert_eq!(c.selected, "test/a");
+        assert_eq!(c.effective_effort(), Some("fast"));
+        c.select(&Setting::Effort("test/a".into(), None), Some(home))?;
+        assert!(c.status(Task::Idle).contains("Provider default"));
+        c.select(&model, Some(home))?;
+        assert_eq!(c.effective_effort(), Some("high"));
+        let saved = fs::read_to_string(&app)?;
+        assert!(saved.contains("// retain"));
+        assert!(saved.contains(r#""test/gpt-6.3": "high""#));
+        assert!(saved.contains(r#""test/a": null"#));
+        c.select(
+            &Setting::Effort("test/gpt-6.3".into(), Some("low".into())),
+            None,
+        )?;
+        c.select(&Setting::Model("test/a".into()), None)?;
+        assert!(c.effective_effort().is_none());
+        assert!(c.select(&high, Some(home)).is_err());
+        c.select(&model, None)?;
+        assert_eq!(c.effective_effort(), Some("low"));
+        assert_eq!(fs::read_to_string(&app)?, saved);
+        c.load(home)?;
+        assert_eq!(c.effective_effort(), Some("high"));
+        assert_eq!(fs::read_to_string(home.join("config.json"))?, shared);
+        let mut rows = Panel::query(&c, Task::Idle, "effort");
+        assert!(!rows.temporary_choice());
+        rows.step(false);
+        assert!(rows.temporary_choice());
+        assert!(Panel::models(&c).temporary_choice());
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "effort high").accept(),
+            Some(Command::Apply(high, true))
+        );
+        Ok(())
     }
 
     #[test]
@@ -946,17 +1043,24 @@ mod tests {
         assert!(c.selected.is_empty());
         assert!(!c.profiles.contains_key("test/generator"));
         assert!(!c.profiles.contains_key("test/none"));
-        c.model("test/a").unwrap();
+        c.select(&Setting::Model("test/a".into()), None).unwrap();
         assert_eq!(c.level(), "slow");
-        c.effort("test/a", Some("fast".into())).unwrap();
+        c.select(&Setting::Effort("test/a".into(), Some("fast".into())), None)
+            .unwrap();
         assert_eq!(
             c.menu(Task::Idle, true).items[2].children[1].checked,
             Some(true)
         );
-        c.model("test/b").unwrap();
+        c.select(&Setting::Model("test/b".into()), None).unwrap();
         assert!(c.level.is_none());
-        assert!(c.effort("test/a", Some("fast".into())).is_err());
-        assert!(c.effort("test/b", Some("slow".into())).is_err());
+        assert!(
+            c.select(&Setting::Effort("test/a".into(), Some("fast".into())), None)
+                .is_err()
+        );
+        assert!(
+            c.select(&Setting::Effort("test/b".into(), Some("slow".into())), None)
+                .is_err()
+        );
         fs::write(
             home.join("config.jsonc"),
             r#"{"agent":{"model":"test/a","effort":"fast"}}"#,

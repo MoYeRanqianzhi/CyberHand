@@ -1,5 +1,5 @@
-//! Persist one desktop setting at a time. Model selections, temporary
-//! overrides and credentials never get serialized here.
+//! Persist one desktop setting at a time. Temporary overrides and
+//! credentials never get serialized here.
 use crate::{
     audio::Inputs,
     controls::{AppSettings, Command, Controls, Item, clean},
@@ -13,6 +13,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
+    Model(String),
+    Effort(String, Option<String>),
     Glass(bool),
     VoiceWake(bool),
     Shortcut(Shortcut, Option<Wake>),
@@ -333,6 +335,8 @@ impl Setting {
         };
         let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
         let (name, value) = match self {
+            Self::Model(id) => ("model", serde_json::to_string(id)?),
+            Self::Effort(_, level) => ("efforts", serde_json::to_string(level)?),
             Self::Session { previous, id } => {
                 // An external edit while the application was running wins.
                 // Never silently point a draft at a different conversation.
@@ -359,7 +363,7 @@ impl Setting {
                         "voice service changed, reload settings"
                     );
                 }
-                ("voice_wake.enabled", enabled.to_string())
+                ("voice_wake", enabled.to_string())
             }
             Self::Microphone(id) => ("microphone", serde_json::to_string(id)?),
             Self::Shortcut(shortcut, None) => (shortcut.field(), "null".into()),
@@ -379,7 +383,13 @@ impl Setting {
                 )
             }
         };
-        update_field(&mut updated, name, &value)?;
+        let child = match self {
+            Self::Effort(profile, _) => Some(profile.as_str()),
+            Self::VoiceWake(_) => Some("enabled"),
+            _ => None,
+        };
+        let (data, _) = parse(&updated)?;
+        edit_object(&mut updated, &data, name, child, &value)?;
         parse(&updated)?.1.validate()?;
 
         // Prepare the new file beside the original. A failed edit or
@@ -438,14 +448,17 @@ fn parse(source: &str) -> Result<(Vec<u8>, AppSettings)> {
     Ok((data, settings))
 }
 
-fn update_field(source: &mut String, name: &str, value: &str) -> Result<()> {
-    let (data, _) = parse(source)?;
-    edit_object(source, &data, name, value)
-}
-
 // Offsets refer to the masked copy of the very same JSONC object.
 // Editing a nested switch cannot reserialize provider URLs or keywords.
-fn edit_object(source: &mut String, data: &[u8], name: &str, value: &str) -> Result<()> {
+// Model names often contain dots and slashes. A nested key is opaque and
+// must go through the JSON serializer, never through dotted-path parsing.
+fn edit_object(
+    source: &mut String,
+    data: &[u8],
+    name: &str,
+    child: Option<&str>,
+    value: &str,
+) -> Result<()> {
     let skip = |i: usize| {
         i + data[i..]
             .iter()
@@ -463,11 +476,11 @@ fn edit_object(source: &mut String, data: &[u8], name: &str, value: &str) -> Res
             serde_json::Deserializer::from_slice(&data[i..]).into_iter::<IgnoredAny>();
         current.next().context("missing value")??;
         let end = i + current.byte_offset();
-        if let Some((parent, child)) = name.split_once('.')
-            && field == parent
+        if let Some(child) = child
+            && field == name
         {
             let mut nested = source[i..end].to_owned();
-            edit_object(&mut nested, &data[i..end], child, value)?;
+            edit_object(&mut nested, &data[i..end], child, None, value)?;
             source.replace_range(i..end, &nested);
             return Ok(());
         }
@@ -515,7 +528,14 @@ fn edit_object(source: &mut String, data: &[u8], name: &str, value: &str) -> Res
     }
     // Inserting at the front leaves trailing comments, commas and the
     // original indentation of every existing key untouched.
-    ensure!(!name.contains('.'), "missing service configuration");
+    let nested;
+    let value = if let Some(key) = child {
+        ensure!(name == "efforts", "missing service configuration");
+        nested = format!("{{{}: {value}}}", serde_json::to_string(key)?);
+        nested.as_str()
+    } else {
+        value
+    };
     let eol = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -531,7 +551,8 @@ fn edit_object(source: &mut String, data: &[u8], name: &str, value: &str) -> Res
     } else {
         ",\r\n  "
     };
-    source.insert_str(start, &format!("{eol}  \"{name}\": {value}{suffix}"));
+    let key = serde_json::to_string(name)?;
+    source.insert_str(start, &format!("{eol}  {key}: {value}{suffix}"));
     Ok(())
 }
 
