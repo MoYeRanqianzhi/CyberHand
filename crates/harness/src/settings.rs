@@ -148,6 +148,7 @@ impl Controls {
             (Shortcut::Resume, "继续录音", "Resume recording"),
             (Shortcut::Retake, "重录", "Record again"),
             (Shortcut::Quote, "引用所选文字", "Quote selected text"),
+            (Shortcut::Snip, "截取屏幕选区", "Attach a screen region"),
         ] {
             rows.push(Item {
                 hint: self
@@ -268,7 +269,7 @@ impl Controls {
         rows.push(Item::new(
             format!(
                 "{} {}",
-                if shortcut == Shortcut::Quote {
+                if matches!(shortcut, Shortcut::Quote | Shortcut::Snip) {
                     self.tr("使用", "Use")
                 } else {
                     self.tr("恢复", "Restore")

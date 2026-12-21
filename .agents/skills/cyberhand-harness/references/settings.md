@@ -11,6 +11,7 @@ Use `/settings`, `/shortcuts` or `/mic`. Click or press Enter to save. Press S t
   "wake": {"keys": ["alt+x"], "interval_ms": 400},
   "attach": {"keys": ["alt+shift+x"], "interval_ms": 400},
   "quote": null,
+  "snip": null,
   "focus": {"keys": ["alt+z"], "interval_ms": 400},
   "force_stop": {"keys": ["ctrl+alt+x"], "interval_ms": 400},
   "toggle_input": {"keys": ["alt+s"], "interval_ms": 400},

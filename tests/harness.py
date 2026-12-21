@@ -1,6 +1,7 @@
 """Exercise the floating editor, replies, pinned sessions and background wake.
 
-The CLI sends every gesture. The observer never sets focus.
+The CLI sends every gesture. The observer never focuses Harness.
+The isolated selection fixture grants focus only to its own source window.
 Use a private Xvfb or an idle Windows desktop with no other
 Harness instance. All requests go to a disposable loopback service.
 """
@@ -17,6 +18,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -974,7 +976,52 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         desk.lib.XDestroyWindow(desk.display, receiver)
         desk.lib.XSync(desk.display, False)
         desk.baseline = previous_baseline
+        catalog["providers"]["local"]["models"][0]["input"] = ["text", "image"]
+        (root / "models.json").write_text(json.dumps(catalog))
+        control("reload")
+        control("new")
+        picker = "CyberHand snip"
+
+        def begin_snip():
+            enter("/snip")
+            try:
+                until(lambda: focused(picker), "screen picker did not focus", timeout=4)
+            except TimeoutError:
+                log(picker_status=control("status"), foreground=desk.foreground(),
+                    editor=focused(), baseline=desk.baseline)
+                raise
+            assert control("status")["snipping"]
+            control("send", "blocked", error="busy")
+
+        def check_snip(size):
+            until(focused, "screen picker did not restore editor")
+            assert server.pending.empty()
+            gesture("press", "enter")
+            request = next_request()
+            message = next(m for m in reversed(request.payload["messages"])
+                           if m["role"] == "user" and isinstance(m["content"], list)
+                           and any(p["type"] == "image_url" for p in m["content"]))
+            part, = [p for p in message["content"] if p["type"] == "image_url"]
+            source = part["image_url"]["url"]
+            assert source.startswith("data:image/png;base64,")
+            png = base64.b64decode(source.split(",")[1], validate=True)
+            assert struct.unpack(">II", png[16:24]) == size, png[:24]
+            request.finish("screen")
+            settled()
+            wake()
         wake()
+        begin_snip()
+        gesture("press", "esc", picker)
+        until(focused, "cancel did not restore the editor")
+        control("send", "--draft", error="draft_unavailable")
+        begin_snip()
+        for key in ("home", "enter", "ctrl+right", "shift+down", "enter"):
+            gesture("press", key, picker)
+        check_snip((101, 11))
+        begin_snip()
+        assert send("--no-cursor", "drag", "201", "176", "101", "81")["status"] == "ok"
+        check_snip((101, 96))
+        log(region="cancel, keyboard and reverse drag")
         close()
         log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok",
             queued_handoff="no focus change")

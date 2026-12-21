@@ -80,7 +80,7 @@ Windows 使用通知区域，Linux 使用 StatusNotifierItem 和 DBusMenu。没�
 
 ### 把当前选择加入草稿
 
-`selection.rs` 在唤出前读取前台文件视图，Windows 使用 Shell COM，X11 要求前台窗口提供 PRIMARY 本地文件 URI。不可用时保留草稿并提示拖入文件。禁止模拟复制或干扰剪贴板。继续核验多标签、文件移走、无权限、云端占位文件、拖动和正在执行时追加附件。选区截图与可编辑的文字引用仍待设计。
+`selection.rs` 通过 Windows Shell COM 或 X11 PRIMARY 本地文件 URI 获取文件选择。`/selected` 和 `/quote` 读取唤出前的应用，文字使用 UI Automation 或 PRIMARY。禁止模拟复制或干扰剪贴板。`snip.rs` 的 `/snip` 冻结用户选择的显示器，把选区插入草稿。隔离桌面回归覆盖键盘、反向拖选、取消、文字引文和实际提交的图片尺寸。继续核验多标签、文件移走、无权限、云端占位文件、混合缩放及正在执行时追加附件。
 
 ### 流光主光标
 

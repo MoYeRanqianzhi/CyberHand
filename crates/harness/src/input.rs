@@ -1620,6 +1620,35 @@ impl Line {
         }
     }
 
+    // The hidden editor lends its text atlas to a temporary picker.
+    // Use a separate buffer so the draft's font metrics never change.
+    pub fn snip_caption(&mut self, scale: f32) {
+        let caption = if self.chinese {
+            "拖选或方向键定位    Enter 选角    Tab 换屏    Esc 取消"
+        } else {
+            "Drag or use arrows    Enter mark    Tab display    Esc cancel"
+        };
+        let size = (self.width as f32 / caption.len() as f32 * 1.7).min(13. * scale);
+        let mut label = Buffer::new(&mut self.fonts, Metrics::new(size, self.height as f32));
+        label.set_size(
+            &mut self.fonts,
+            Some(self.width as f32),
+            Some(self.height as f32),
+        );
+        label.set_wrap(&mut self.fonts, Wrap::None);
+        label.set_text(
+            &mut self.fonts,
+            caption,
+            &Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+            Some(cosmic_text::Align::Center),
+        );
+        label.shape_until_scroll(&mut self.fonts, true);
+        self.mask = self
+            .popup_text(self.width, self.height, scale, [0.; 2], [(label, 0., 0.)])
+            .mask;
+    }
+
     // A narrow screen or a wide fallback typeface can require a smaller
     // font. Measure the shaped glyphs before fitting them to the slot.
     fn shape_spoken(&mut self, text: &str, size: f32, scale: f32, limit: f32) -> f32 {

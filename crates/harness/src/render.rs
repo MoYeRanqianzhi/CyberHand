@@ -291,7 +291,11 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
-        self.input.update(state)?;
+        // A region picker is a separate full-output window. The glass
+        // silhouette would pass clicks to applications behind the photo.
+        if state.info[0] >= 0. {
+            self.input.update(state)?;
+        }
         let (surface, config) = match &mut self.presentation {
             Presentation::Native {
                 surface,
@@ -491,7 +495,11 @@ impl Graphics {
                 required_features: Features::PASSTHROUGH_SHADERS,
                 // The glass pass has no compute or storage bindings.
                 // EGL devices may expose only the GLES 3.0 render limits.
-                required_limits: Limits::downlevel_webgl2_defaults(),
+                required_limits: Limits {
+                    // The frozen selection surface is one physical output.
+                    max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(8192),
+                    ..Limits::downlevel_webgl2_defaults()
+                },
                 ..Default::default()
             })
             .await?;
@@ -546,6 +554,13 @@ impl Graphics {
 }
 
 impl Renderer {
+    pub fn fits_screen(&self, width: u32, height: u32) -> bool {
+        let limits = self.gpu.device.limits();
+        width.max(height) <= limits.max_texture_dimension_2d
+            && u64::from((width * 4).next_multiple_of(256)) * u64::from(height)
+                <= limits.max_buffer_size
+    }
+
     fn new(gpu: Graphics, line: &Line, bg: &Backdrop) -> Self {
         let uniforms = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),

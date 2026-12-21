@@ -16,6 +16,7 @@ pub enum Shortcut {
     Wake,
     Attach,
     Quote,
+    Snip,
     Focus,
     ForceStop,
     ToggleInput,
@@ -26,7 +27,7 @@ pub enum Shortcut {
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Wake,
         Self::Attach,
         Self::ForceStop,
@@ -37,6 +38,7 @@ impl Shortcut {
         Self::Resume,
         Self::Retake,
         Self::Quote,
+        Self::Snip,
     ];
 
     pub fn field(self) -> &'static str {
@@ -44,6 +46,7 @@ impl Shortcut {
             Self::Wake => "wake",
             Self::Attach => "attach",
             Self::Quote => "quote",
+            Self::Snip => "snip",
             Self::ForceStop => "force_stop",
             Self::Focus => "focus",
             Self::ToggleInput => "toggle_input",
@@ -72,6 +75,10 @@ impl Shortcut {
                 chord.modifiers |= SHIFT;
                 b'Q'
             }
+            Self::Snip => {
+                chord.modifiers |= SHIFT;
+                b'S'
+            }
             Self::ToggleInput => b'S',
             Self::VoiceOnce => b'V',
             Self::Pause => b' ',
@@ -99,7 +106,8 @@ impl Scope {
             | Shortcut::Attach
             | Shortcut::Focus
             | Shortcut::ForceStop
-            | Shortcut::Quote => true,
+            | Shortcut::Quote
+            | Shortcut::Snip => true,
             Shortcut::ToggleInput | Shortcut::VoiceOnce => self != Self::Text,
             Shortcut::Pause => self == Self::Listening,
             Shortcut::Resume => self == Self::Paused,

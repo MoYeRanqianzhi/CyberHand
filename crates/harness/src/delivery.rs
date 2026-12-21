@@ -1034,6 +1034,7 @@ impl App {
     }
 
     pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
+        self.end_snip(false, None);
         let Presentation {
             mut card,
             speech,

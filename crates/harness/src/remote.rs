@@ -485,7 +485,8 @@ impl App {
         let compaction = self.compaction_state();
         json!({
             "status":"ok", "running":true, "pid":std::process::id(),
-            "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some(),
+            "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
+            "snipping":self.snip.is_some(),
             "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
@@ -511,6 +512,16 @@ impl App {
         } = request;
         if answer.is_closed() || Instant::now() >= expires {
             return;
+        }
+        if self.snip.is_some() {
+            match operation {
+                Operation::Status | Operation::Tasks | Operation::Context => {}
+                Operation::ForceStop | Operation::Stop { .. } => self.end_snip(false, None),
+                _ => {
+                    let _ = answer.send(error("busy"));
+                    return;
+                }
+            }
         }
         let response = match operation {
             Operation::Send {

@@ -18,6 +18,7 @@ mod runtime;
 mod selection;
 mod settings;
 mod show;
+mod snip;
 mod speech;
 mod thumbnail;
 mod tooltip;
@@ -1141,6 +1142,8 @@ struct App {
     delivery: Option<delivery::Window>,
     shortcuts: wake::Shortcuts,
     selecting: bool,
+    snip: Option<snip::Selection>,
+    encoding_snip: bool,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
 }
 
@@ -1353,6 +1356,7 @@ impl App {
                 return Ok(());
             }
             Shortcut::Focus => return self.focus_surface(events),
+            Shortcut::Snip => return self.begin_snip(events),
             Shortcut::Attach | Shortcut::Quote => {
                 if let Err(error) = self.select_previous(shortcut == Shortcut::Quote) {
                     eprintln!("Cannot start file selection: {error}");
@@ -1474,6 +1478,14 @@ impl App {
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
         use Command::*;
+        if self.snip.is_some() {
+            match cmd {
+                Key(Shortcut::ForceStop) | Stop | Quit | ConfirmExit | Hide => {
+                    self.end_snip(false, None)
+                }
+                _ => return Ok(()),
+            }
+        }
         self.menu = None;
         // Tray commands bypass the editor's input filter. Mutating a
         // paused take or parking its editor here could discard a failed
@@ -1946,6 +1958,15 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if let Some(snip) = &self.snip {
+            if snip.window.id() == id {
+                self.snip_event(events, event);
+                return Ok(());
+            }
+            if self.preview.as_ref().is_some_and(|v| v.window.id() == id) {
+                return Ok(());
+            }
+        }
         if let WindowEvent::KeyboardInput {
             event: key,
             is_synthetic: false,
@@ -2129,6 +2150,17 @@ impl ApplicationHandler<Event> for App {
                 self.spoken(events, id, result);
                 None
             }
+            Event::Snipped(id, result) => {
+                self.encoding_snip = false;
+                if self
+                    .snip
+                    .as_ref()
+                    .is_some_and(|s| s.window.id() == id && s.encoding())
+                {
+                    self.end_snip(true, Some(result));
+                }
+                None
+            }
             Event::Voice(id, signal) => {
                 let result = self.voice_event(events, id, signal);
                 self.check(events, result);
@@ -2286,6 +2318,7 @@ impl ApplicationHandler<Event> for App {
         .min();
         if let Some(view) = &self.preview
             && !view.occluded
+            && self.snip.is_none()
         {
             if Instant::now() >= view.next {
                 view.window.request_redraw();

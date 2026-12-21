@@ -806,9 +806,42 @@ fn details(frag: vec2f) -> vec4f {
     return coat(layer, inkColor, coverage);
 }
 
+// A frozen desktop stays at 1:1. Selection and crosshair use physical
+// pixel centers so a keyboard selection can be exactly one pixel wide.
+fn snip(p: vec2f) -> vec4f {
+    if p.y >= u.pixels.y {return vec4f(0.);}
+    let original = textureLoad(field, vec2i(p), 0).rgb;
+    let a = p - u.exhibit.xy;
+    let b = u.exhibit.zw - p;
+    let edge = min(min(a.x, b.x), min(a.y, b.y));
+    let selected = u.gesture.z > 0.;
+    let pointer = abs(p - u.gesture.xy);
+    let tint = mix(vec3f(.32,.92,1.), vec3f(.78,.66,1.), p.x / u.pixels.x);
+    var color = original * select(.61, 1., selected && edge > 0.);
+    if selected && edge < 0. && edge > -2. { color = tint; }
+    if min(pointer.x,pointer.y) < .75 && max(pointer.x,pointer.y) < 14.*u.scale {
+        color = select(vec3f(.97), vec3f(.05), luminance(original) > .55);
+    }
+    let dims = vec2f(textureDimensions(ink));
+    let top = select(22.*u.scale, u.pixels.y - dims.y - 22.*u.scale, u.gesture.y < 82.*u.scale);
+    let center = vec2f(u.pixels.x * .5, top + dims.y * .5);
+    let local = p - center;
+    let d = box(local, .5*dims + vec2f(14., 5.)*u.scale, .5*dims.y);
+    if d < 1. {
+        let glass = mix(vec3f(.08,.12,.19), original, .18);
+        color = mix(color, mix(glass, tint, .32*smoothstep(-1.8,0.,d)), 1.-smoothstep(-.6,.6,d));
+        let at = local + .5*dims;
+        if all(at >= vec2f(0.)) && all(at < dims) {
+            color = mix(color, vec3f(1.), textureLoad(ink, vec2i(at), 0).r);
+        }
+    }
+    return vec4f(color, 1.);
+}
+
 @fragment
 fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let frag = vertexIn.position;
+    if u.info.x < 0. {return snip(frag.xy);}
     if u.info.x > 0. {return details(frag.xy);}
     if vertexIn.instance != 0u {
         return attachment(frag.xy, u.items[vertexIn.instance - 1u]);

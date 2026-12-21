@@ -28,6 +28,10 @@ pub enum Event {
     Agent(u64, crate::runtime::Signal),
     Transcript(u64, anyhow::Result<String>),
     Spoken(u64, anyhow::Result<()>),
+    Snipped(
+        winit::window::WindowId,
+        anyhow::Result<std::sync::Arc<[u8]>>,
+    ),
     Voice(u64, crate::voice::Signal),
     Selection(
         crate::focus::Previous,
