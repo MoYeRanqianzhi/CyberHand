@@ -230,6 +230,17 @@ pub struct SessionWriter {
     _lock: File,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for SessionWriter {
+    fn drop(&mut self) {
+        // flock belongs to the open file description. A concurrent fork
+        // can keep a duplicate alive until exec even with CLOEXEC set.
+        // Release it when the last real writer finishes so an immediate
+        // reopen does not depend on the unrelated child's scheduling.
+        let _ = self._lock.unlock();
+    }
+}
+
 /// Only the task UUID and a byte offset survive between desktop actions.
 /// No user instruction, caption, or open file is retained by the controller.
 #[derive(Default)]
@@ -741,7 +752,9 @@ impl Session {
             explicit.unwrap_or_else(|| Uuid::new_v4().to_string())
         };
         ensure!(valid(&id), "invalid CyberHand session ID");
-        let writer = lock(&root.join(format!("{id}.lock")), "task is busy")?;
+        let writer = SessionWriter {
+            _lock: lock(&root.join(format!("{id}.lock")), "task is busy")?,
+        };
         let path = root.join(format!("{id}.jsonl"));
         let mut projection = Projection::default();
         let (log, end) = if create {
@@ -806,7 +819,7 @@ impl Session {
             failed_write: false,
             log_path: path,
             log,
-            writer: Arc::new(SessionWriter { _lock: writer }),
+            writer: Arc::new(writer),
         })
     }
 
@@ -1142,6 +1155,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&target)?, "keep");
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_temporary_descriptor_copy_cannot_extend_the_writer_lease() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let open = |id| Session::open(home.path(), id, false, String::new(), String::new());
+        let session = open(None)?;
+        let id = session.id.clone();
+        // A child between fork and exec has the same open file description
+        // as the parent. Duplicating it here makes that interval deterministic.
+        let inherited = session.writer._lock.try_clone()?;
+        let commit = session.writer_lease().upgrade().unwrap();
+        drop(session);
+        assert!(open(Some(id.clone())).is_err());
+        drop(commit);
+        let next = open(Some(id.clone()))?;
+        drop(inherited);
+        assert!(open(Some(id)).is_err());
+        drop(next);
+        Ok(())
+    }
+
     #[test]
     fn isolation_and_resume() -> Result<()> {
         let t = tempfile::tempdir()?;
