@@ -17,6 +17,10 @@ pub(crate) use windows::Native;
 pub use windows::{ScreenCapture, displays, pointer};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(target_os = "linux")]
 use linux::KeyboardTarget;

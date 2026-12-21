@@ -42,6 +42,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored"] }
 rustix = { version = "1", features = ["event", "fs", "mm", "process"] }
+# Default wayland-client uses the in-process Rust wire implementation.
+# Do not link libwayland-client or require a separate capture executable.
+wayland-client = "0.31.14"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 x11rb = { version = "0.13", features = ["xtest", "shape", "xfixes", "shm", "randr", "xkb", "xinput", "composite"] }
 
 [dev-dependencies]

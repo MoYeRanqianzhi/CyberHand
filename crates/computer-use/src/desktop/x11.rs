@@ -287,19 +287,6 @@ fn display() -> Result<(RustConnection, Window, Point)> {
     Ok((conn, root, size))
 }
 
-/// RandR 1.5 supplies an output's geometry and its stable name together.
-/// Older X servers expose just one addressable root surface.
-pub fn displays() -> Result<Vec<Display>> {
-    Observer::default().displays()
-}
-
-/// Read the pointer in root pixels and locate its monitor on the same X11
-/// connection. The query needs neither XTEST nor a keyboard mapping. A root
-/// pixel can lie in a gap between the active RandR monitors.
-pub fn pointer() -> Result<(Point, Option<Display>)> {
-    Observer::default().pointer()
-}
-
 // An observation can arrive during a drag. Its connection must neither
 // wait for the input lease nor consume events from the input connection.
 // Retain at most one socket per controller, without an idle task or timer.
@@ -658,6 +645,7 @@ impl ScreenCapture {
     }
 
     /// Bind the stream to one physical monitor in the X11 root.
+    #[cfg(test)]
     pub fn for_display(display: &Display) -> Result<Self> {
         Self::for_region(display, display.bounds())
     }
