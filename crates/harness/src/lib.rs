@@ -97,9 +97,10 @@ impl Preview {
         events: &ActiveEventLoop,
         mut input: Input,
         mut resources: Option<Resources>,
-        microphone: Option<&str>,
+        controls: &Controls,
         wake: Option<audio::WakeTake>,
     ) -> Result<Self> {
+        let microphone = controls.app.microphone.as_deref();
         // Bind the detector's live take before the first paint. Opening
         // another endpoint here would split the recording and its meter.
         let mut recorder = if let Some(take) = wake {
@@ -111,6 +112,7 @@ impl Preview {
                 .unwrap_or_default()
         };
         recorder.select(microphone);
+        recorder.online = controls.streaming_asr();
         let audio_error = recorder.set(input.device_state()).err();
         if audio_error.is_some() {
             input.cancel_voice();
@@ -346,6 +348,10 @@ impl Preview {
             self.update();
         }
         if self.input.recording() != audio::State::Off {
+            if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
+                self.input.interim(text);
+                self.update();
+            }
             let snapshot = self.recorder.snapshot();
             self.frame.bars = snapshot.bars;
             self.input.set_voice_seconds(snapshot.seconds);
@@ -447,7 +453,7 @@ impl Preview {
     fn place(&mut self, extend: bool) {
         if !self.input.native() && self.input.pending.is_empty() && !self.input.empty() {
             let x = self.mouse[0] - (placement::TEXT_INSET * self.frame.scale).round();
-            self.input.place(self.line.hit(x), extend);
+            self.input.place_displayed(self.line.hit(x), extend);
             self.update();
         }
     }
@@ -502,6 +508,7 @@ impl Preview {
             self.limit_notice();
         } else if self.input.segment(action) {
             if action == Segment::Retake {
+                self.input.interim(String::new());
                 self.recorder.discard();
             }
             self.update();
@@ -1214,6 +1221,7 @@ impl App {
             if (!v.panel.active() || v.panel.expires.is_some()) && activation.begin(&mut v.input) {
                 if let Some(take) = activation.take() {
                     v.recorder = audio::Recorder::from_wake(take, microphone);
+                    v.recorder.online = self.controls.streaming_asr();
                 }
                 v.window.set_ime_allowed(!v.input.native());
                 v.update();
@@ -1232,7 +1240,7 @@ impl App {
                 events,
                 std::mem::take(&mut self.parked),
                 self.resources.take(),
-                microphone,
+                &self.controls,
                 if started { activation.take() } else { None },
             )?;
             self.controls.chinese = v.line.chinese;
@@ -1544,7 +1552,7 @@ impl App {
                     if view.input.native() {
                         view.input.toggle_voice();
                     }
-                    view.input.recall_text(&text);
+                    view.input.insert_literal(&text);
                     view.update();
                 }
             }
@@ -1916,6 +1924,7 @@ impl App {
         {
             v.input.set_voice(c.voice());
             v.recorder.select(c.app.microphone.as_deref());
+            v.recorder.online = c.streaming_asr();
             v.pressed = None;
             v.update();
         }
@@ -2057,6 +2066,8 @@ impl App {
             && matches!(&event, WindowEvent::KeyboardInput {event:key,..} if key.state.is_pressed() && key.logical_key == Key::Named(NamedKey::Escape))
         {
             self.engine.dictation = None;
+            v.input.interim(String::new());
+            v.update();
             v.notice("已取消转写", "Dictation cancelled");
             return Ok(());
         }
@@ -2279,6 +2290,12 @@ impl ApplicationHandler<Event> for App {
         if let Some(cmd) = cmd {
             let result = self.execute(events, cmd);
             self.check(events, result);
+            // An IPC query or the next key may already be queued in
+            // this event batch. Install Resume immediately after Pause
+            // rather than waiting for the next sleep boundary.
+            if !events.exiting() {
+                self.sync_shortcuts();
+            }
         }
     }
 

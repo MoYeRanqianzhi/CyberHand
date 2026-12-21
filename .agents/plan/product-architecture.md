@@ -94,7 +94,7 @@ Windows 使用通知区域，Linux 使用 StatusNotifierItem 和 DBusMenu。没�
 
 原声指令和普通音频附件必须保持不同身份。仅 Harness 可以转写，并且只将结果插入文字框。手动录音和回答共用 16 kHz 单声道采集，波形来自实际样本。MiMo V2.6 Flash 已通过图像附件配合原声指令、浮窗提问和第二段原声回答。
 
-`transcription.rs` 负责鉴权、录音上传和结果合并，`transcription/deepseek.rs` 处理官方地址和单次 120 秒限制。Linux Release 在隔离桌面用合成语音和虚拟麦克风实测 DeepSeek 官方 ASR，识别内容插入光标处，手动提交后主模型才收到文字。回环测试覆盖两种配置、原声优先、失败、取消和撤销。后续按实际服务商能力扩展流式配置，新增字段先确认，覆盖增量修正、手动编辑、撤销和迟到响应。
+`transcription.rs` 负责鉴权、录音上传和结果合并，`transcription/deepseek.rs` 处理官方地址和单次 120 秒限制。Linux Release 在隔离桌面用合成语音和虚拟麦克风实测 DeepSeek 官方 ASR，识别内容插入光标处，手动提交后主模型才收到文字。`transcription/stream.rs` 通过自备 WebSocket 服务处理增量结果，沿用原配置。虚拟麦克风与回环服务覆盖原声优先、整段和流式转写、取消、暂停、撤销、手动发送和回答。用户所用流式识别服务的质量、长停顿与超时仍需独立验收。
 
 ### 语音唤醒与指令判断
 

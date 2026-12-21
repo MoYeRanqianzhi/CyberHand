@@ -199,6 +199,9 @@ pub struct Input {
     anchor: usize,
     pub pending: String,
     pub pending_cursor: usize,
+    // A recognizer may revise the entire hypothesis. Keep it outside
+    // committed text, attachment offsets, slash commands and undo history.
+    interim: String,
     pub hovering_files: bool,
     pub files: Vec<Rc<Attachment>>,
     pub overflow: bool,
@@ -539,17 +542,53 @@ impl Input {
         true
     }
 
+    pub fn interim(&mut self, text: String) {
+        self.interim = if text.len() <= MAX_TEXT {
+            text.replace(
+                |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+                " ",
+            )
+        } else {
+            String::new()
+        };
+    }
+
+    // IME composition always takes visual precedence. When a take is
+    // parked, its hypothesis also stays out of the text editor.
+    fn composition(&self) -> (&str, usize) {
+        if !self.pending.is_empty() {
+            (&self.pending, self.pending_cursor)
+        } else if self.parked_seconds.is_none() {
+            (&self.interim, self.interim.len())
+        } else {
+            ("", 0)
+        }
+    }
+
+    pub fn place_displayed(&mut self, byte: usize, extend: bool) {
+        let span = self.range();
+        let length = self.composition().0.len();
+        let position = if length == 0 || byte <= span.start {
+            byte
+        } else if byte < span.start + length {
+            span.start
+        } else {
+            byte - length + span.len()
+        };
+        self.place(position, extend);
+    }
+
     // Temporarily replace the selection while composing. Both layouts
     // must use byte positions in the displayed string, never in the hint.
     pub fn display_text(&self) -> (String, usize) {
         let mut line = self.text.clone();
-        if self.pending.is_empty() {
+        let (preview, cursor) = self.composition();
+        if preview.is_empty() {
             return (line, self.cursor);
         }
-        let pending = self.pending.replace(OBJECT, " ");
+        let pending = preview.replace(OBJECT, " ");
         line.replace_range(self.range(), &pending);
-        let index = self.range().start
-            + pending.floor_char_boundary(self.pending_cursor.min(pending.len()));
+        let index = self.range().start + pending.floor_char_boundary(cursor.min(pending.len()));
         (line, index)
     }
 
@@ -580,13 +619,14 @@ impl Input {
             .clamp(-margin, (width - max).max(-margin));
         let visible = |x: i32| (x - *scroll).clamp(0, visible_width) as f32;
         frame.caret = visible(cursor);
-        frame.anchor = if self.selected() && !self.overflow {
+        let composition = self.composition().0;
+        frame.anchor = if self.selected() && composition.is_empty() && !self.overflow {
             visible(pos(self.anchor))
         } else {
             frame.caret
         };
-        frame.composition = if !self.pending.is_empty() && !self.overflow {
-            [self.range().start, self.range().start + self.pending.len()].map(|i| visible(pos(i)))
+        frame.composition = if !composition.is_empty() && !self.overflow {
+            [self.range().start, self.range().start + composition.len()].map(|i| visible(pos(i)))
         } else {
             [0.; 2]
         };
@@ -695,6 +735,7 @@ impl Input {
     }
 
     pub fn cancel_voice(&mut self) -> bool {
+        self.interim.clear();
         self.voice_selection = None;
         self.mode = match self.mode {
             Mode::Speaking(_) | Mode::Paused(_) if !self.one_shot => Mode::Ready,
@@ -951,10 +992,12 @@ impl Input {
         }
     }
 
-    pub fn recall_text(&mut self, value: &str) {
+    pub fn insert_literal(&mut self, value: &str) -> bool {
         if self.insert_plain(value) {
             self.literal = true;
+            return true;
         }
+        false
     }
 
     pub fn selected(&self) -> bool {
@@ -1107,14 +1150,14 @@ impl Reply {
         }
         let offset = x - self.origin[0] as f32 + self.scroll as f32;
         let byte = self.buffer.hit(offset, 0.).map_or(0, |c| c.index);
-        self.input.place(byte, extend);
+        self.input.place_displayed(byte, extend);
     }
 
     pub fn layout(&mut self, line: &mut Line, frame: &mut Frame) -> crate::tooltip::Contents {
         use crate::show::{REPLY_X, WIDTH};
         let scale = frame.scale;
         let (mut text, index) = self.input.display_text();
-        frame.filled = !self.input.empty();
+        frame.filled = !text.is_empty();
         if !frame.filled {
             text.push_str(if line.chinese {
                 "输入其他想法"
@@ -1797,7 +1840,7 @@ impl Line {
             index = 0;
         } else if input.empty() && input.voice_ui() != VoiceUi::Dictating {
             line.push_str(input.hint(self.chinese));
-        } else if !input.pending.is_empty() {
+        } else if !input.composition().0.is_empty() {
             files.drain(input.file_range(&input.range()));
         }
         self.buffer.set_metrics(
@@ -2074,6 +2117,38 @@ mod tests {
         assert!(input.text.starts_with("Follow up"));
         input.task = Task::Stopped;
         assert_eq!(input.activate(true), Some(Action::Start));
+    }
+
+    #[test]
+    fn revisions_never_enter_undo_history_or_replace_ime_or_attachments() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Dictation);
+        input.replace("前后");
+        input.place("前".len(), false);
+        assert!(input.attach("湖畔.jpg".into()));
+        input.step(false, true);
+        assert!(input.toggle_voice());
+        input.interim("初稿".into());
+        assert_eq!(input.display_text().0, "前初稿后");
+        input.interim("改正的文字".into());
+        assert_eq!(
+            input.display_text(),
+            ("前改正的文字后".into(), "前改正的文字".len())
+        );
+        input.pending = "pin".into();
+        assert_eq!(input.display_text().0, "前pin后");
+        input.pending.clear();
+        assert!(input.cancel_voice());
+        assert_eq!(input.files.len(), 1);
+        assert_eq!(input.display_text().0, format!("前{OBJECT}后"));
+        assert!(input.insert_literal("结果"));
+        assert_eq!(input.display_text().0, "前结果后");
+        input.undo();
+        assert_eq!(input.files.len(), 1);
+        assert_eq!(input.display_text().0, format!("前{OBJECT}后"));
+        let mut plain = Input::default();
+        assert!(plain.insert_literal("/quit"));
+        assert!(plain.command().is_none());
     }
 
     #[test]

@@ -513,6 +513,10 @@ impl App {
         if answer.is_closed() || Instant::now() >= expires {
             return;
         }
+        // Native window events can change the recording state before
+        // winit reaches about_to_wait. Report a state that is already
+        // usable, including any conflicts in its newly active shortcuts.
+        self.sync_shortcuts();
         if self.snip.is_some() {
             match operation {
                 Operation::Status | Operation::Tasks | Operation::Context => {}

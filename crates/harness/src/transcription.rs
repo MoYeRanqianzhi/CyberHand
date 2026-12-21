@@ -1,7 +1,9 @@
-//! Dictation belongs to the editor. Only completed microphone takes enter
-//! this module. Draft text, attachments and the main conversation stay out
+//! Dictation belongs to the editor. Only microphone audio enters this
+//! module. Draft text, attachments and the main conversation stay out
 //! of the request, and only a complete result can become an editor change.
 mod deepseek;
+mod stream;
+pub use stream::{Live, Online};
 #[cfg(test)]
 mod tests;
 
@@ -61,7 +63,7 @@ impl Transcription {
         match self {
             Self::Model { model } => ensure!(!model.trim().is_empty(), "empty transcription model"),
             Self::Endpoint { url, api_key_env } => {
-                endpoint(url, false)?;
+                endpoint(url, self.online().is_some())?;
                 ensure!(
                     !api_key_env.trim().is_empty() && !api_key_env.contains(['=', '\0']),
                     "expected a transcription key environment variable"
@@ -78,8 +80,28 @@ impl Transcription {
         Ok(())
     }
 
-    pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String> {
+    /// A WebSocket URL is the explicit opt-in to live transmission.
+    /// HTTP services and catalog ASR entries receive completed WAVs.
+    pub fn online(&self) -> Option<Online> {
+        if let Self::Endpoint { url, api_key_env } = self
+            && Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ws" | "wss"))
+        {
+            Some(Online::new(url, api_key_env))
+        } else {
+            None
+        }
+    }
+
+    pub async fn transcribe(&self, wav: Vec<u8>, live: Option<Live>) -> Result<String> {
         let wav = Zeroizing::new(wav);
+        if let Some(live) = live {
+            return live.finish(&wav[audio::WAV_HEADER..]).await;
+        }
+        if let Some(online) = self.online() {
+            // Automatic takes only reach ASR after the turn API accepts
+            // them. An explicit retry can also replay a retained take.
+            return online.recorded(&wav[audio::WAV_HEADER..]).await;
+        }
         let (destination, key) = match self {
             Self::Model { model } => {
                 let home = cyberhand_config::home()?;

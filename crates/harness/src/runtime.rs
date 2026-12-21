@@ -244,6 +244,7 @@ impl Engine {
         &mut self,
         service: Transcription,
         take: Recording,
+        live: Option<crate::transcription::Live>,
         stop: Stop,
     ) -> Result<u64> {
         self.sequence += 1;
@@ -263,7 +264,7 @@ impl Engine {
                                 result?;
                                 Err(anyhow!("stop listener ended"))
                             },
-                            result = async { service.transcribe(take.await?).await } => result,
+                            result = async { service.transcribe(take.await?, live).await } => result,
                         }
                     })
                 });
@@ -332,10 +333,11 @@ impl App {
                 .clone()
                 .context("no transcription service")?;
             let take = view.recorder.export()?;
+            let live = view.recorder.live.take();
             view.input.pause_recording();
             view.update();
             self.engine
-                .transcribe(service, take, self.controls.stop.clone())?;
+                .transcribe(service, take, live, self.controls.stop.clone())?;
             view.notice("正在转写…", "Transcribing…");
             return Ok(());
         }
@@ -385,8 +387,10 @@ impl App {
         let Some(v) = self.preview.as_mut() else {
             return;
         };
+        v.input.interim(String::new());
+        v.update();
         if let Ok(text) = result {
-            if v.input.insert_plain(&text) {
+            if v.input.insert_literal(&text) {
                 v.input.cancel_voice();
                 v.update();
             } else {

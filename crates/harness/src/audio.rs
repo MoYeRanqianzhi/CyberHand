@@ -98,6 +98,9 @@ const HISTORY: usize = 128;
 
 struct Meter {
     samples: AtomicUsize,
+    // Only explicitly configured live dictation has an audio consumer.
+    // The PCM itself remains authoritative for retry and export.
+    dictation: Option<mpsc::Sender<(usize, Packet)>>,
     // Pack a 10 ms RMS and peak into one word. A slow renderer can skip
     // snapshots without stretching time or holding up the audio thread.
     levels: [AtomicU32; HISTORY],
@@ -107,6 +110,7 @@ impl Default for Meter {
     fn default() -> Self {
         Self {
             samples: AtomicUsize::new(0),
+            dictation: None,
             levels: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -193,6 +197,19 @@ impl Take {
         match packet {
             Some(samples) => self.pcm.extend_from_slice(&samples[..count]),
             None => self.pcm.resize(start + count, 0),
+        }
+        if let Some(sender) = &self.meter.dictation {
+            for index in start / PACKET..self.pcm.len() / PACKET {
+                // The stream checks this sequence number and the final
+                // sample count. Backpressure cannot block the audio device
+                // or cause a truncated transcript to be accepted.
+                if let Ok(slot) = sender.try_reserve() {
+                    slot.send((
+                        index,
+                        Zeroizing::new(self.pcm.as_chunks::<PACKET>().0[index]),
+                    ));
+                }
+            }
         }
         for index in start / BLOCK..self.pcm.len() / BLOCK {
             let block = &self.pcm[index * BLOCK..(index + 1) * BLOCK];
@@ -492,6 +509,8 @@ pub struct Recorder {
     meter: Option<Arc<Meter>>,
     active: Option<Arc<Interval>>,
     wake: Option<WakeTake>,
+    pub online: Option<crate::transcription::Online>,
+    pub live: Option<crate::transcription::Live>,
 }
 
 impl Recorder {
@@ -500,6 +519,8 @@ impl Recorder {
             device: device.map(str::to_owned),
             meter: Some(take.meter.clone()),
             wake: Some(take),
+            online: None,
+            live: None,
             active: None,
             inbox: None,
             worker: None,
@@ -524,6 +545,7 @@ impl Recorder {
 
     pub fn discard(&mut self) {
         self.wake = None;
+        self.live = None;
         if let Some(active) = self.active.take() {
             active.cancel();
         }
@@ -569,7 +591,16 @@ impl Recorder {
         if self.active.is_some() || self.automatic() {
             return Ok(());
         }
-        let meter = self.meter.get_or_insert_with(Arc::default);
+        if self.meter.is_none() {
+            let mut meter = Meter::default();
+            if let Some(service) = &self.online {
+                let (tx, live) = service.start()?;
+                meter.dictation = Some(tx);
+                self.live = Some(live);
+            }
+            self.meter = Some(Arc::new(meter));
+        }
+        let meter = self.meter.as_ref().unwrap();
         ensure!(
             meter.samples.load(Ordering::Acquire) < LIMIT,
             "recording limit reached"
@@ -783,6 +814,8 @@ mod tests {
         let mut recorder = Recorder {
             meter: Some(meter.clone()),
             wake: None,
+            live: None,
+            online: None,
             device: None,
             inbox: None,
             worker: None,
@@ -816,6 +849,8 @@ mod tests {
         let mut recorder = Recorder {
             device: None,
             wake: None,
+            live: None,
+            online: None,
             meter: None,
             active: None,
             worker: None,
@@ -881,6 +916,8 @@ mod tests {
         let mut recorder = Recorder {
             meter: Some(meter.clone()),
             wake: None,
+            live: None,
+            online: None,
             inbox: Some(inbox.clone()),
             device: None,
             worker: None,

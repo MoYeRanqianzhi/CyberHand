@@ -37,6 +37,8 @@ For a custom transcription service, replace the model setting with a full endpoi
 }
 ```
 
+For live dictation, use a `wss://` URL or loopback `ws://` with the same key setting. The service must implement CyberHand's streaming protocol. Manual audio starts streaming when the microphone opens. Partial text replaces the previous hypothesis at the caret. The final text is one undoable edit. Press Enter again to send. Esc cancels. Automatic wake recordings wait for the turn service before transcription. Only spoken input and replies can use this fallback.
+
 **Spoken replies** enable the agent's `speak` tool. Choose `stella` or `tide` for built-in DeepSeek TTS.
 
 ```json

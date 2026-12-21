@@ -9,6 +9,7 @@ import argparse
 import base64
 from contextlib import ExitStack
 import ctypes as c
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -336,6 +337,8 @@ class Question(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/stream":
+            return self.stream_audio()
         # Reject every upgrade before the microphone can open. The next
         # handshake proves the resident listener survived a closed editor.
         assert self.path == "/v1/wake" and self.headers["Upgrade"].lower() == "websocket"
@@ -343,6 +346,59 @@ class Question(BaseHTTPRequestHandler):
         self.send_response(503)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def stream_audio(self):
+        # Loopback fixture for the actual desktop client. Only accept the
+        # short, masked and unfragmented frames in the microphone protocol.
+        self.connection.settimeout(10)
+        assert self.headers["Authorization"] == "Bearer loopback"
+        seed = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(101)
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(seed.encode()).digest()).decode())
+        self.end_headers()
+        self.close_connection = True
+
+        def frame():
+            head = self.rfile.read(2)
+            if not head:
+                return None, None
+            tag, length = head
+            assert tag in (129, 130) and 128 <= length <= 254
+            length = length & 127
+            if length == 126:
+                length, = struct.unpack(">H", self.rfile.read(2))
+            mask = self.rfile.read(4)
+            assert length <= 1280
+            return tag, bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(length)))
+
+        def send(event, text):
+            data = json.dumps(dict(type=event, text=text)).encode()
+            self.wfile.write(bytes([129, len(data)]) + data)
+
+        tag, data = frame()
+        assert tag == 129 and json.loads(data) == dict(type="start", format="pcm_s16le",
+                                                     sample_rate=16000, channels=1)
+        total = 0
+        while True:
+            tag, data = frame()
+            if tag is None:
+                self.server.streaming.put("cancelled")
+                return
+            if tag == 129:
+                assert total and json.loads(data) == dict(type="end")
+                send("final", "spoken")
+                self.server.streaming.put("final")
+                return
+            assert data and len(data) % 2 == 0
+            total += len(data)
+            if total == 1280:
+                send("partial", "mistake")
+            if total == 2560:
+                send("partial", "corrected")
+                self.server.streaming.put("partial")
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -1080,7 +1136,11 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
                 def ready():
                     status = control("status")
                     return (status["input_mode"], status["recording"]) == (surface, recording)
-                until(ready, f"expected {surface} with {recording} microphone")
+                try:
+                    until(ready, f"expected {surface} with {recording} microphone")
+                except TimeoutError:
+                    log(audio_status=control("status"))
+                    raise
 
             def check_tone(request):
                 with wave.open(io.BytesIO(request.recordings()[-1]), "rb") as wav:
@@ -1151,6 +1211,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             gesture("press", "alt+s")
             mode("text", "paused")
             desk.check_glass(receiver, send, [(465, 60, False), (602, 60, True)])
+            mode("text", "paused")
             desk.lib.XDestroyWindow(desk.display, receiver)
             log(voice_hit_test="pause and restore editor width")
             control("reload", error="busy")
@@ -1189,6 +1250,49 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert "draft-inserted!" in text.text and not text.recordings()
             text.finish("dictated")
             settled()
+            wake()
+            server.streaming = Queue()
+            saved["transcription"]["url"] = f"ws://127.0.0.1:{server.server_port}/stream"
+            settings.write_text(json.dumps(saved))
+            assert control("reload")["voice_input"] == "dictation"
+            gesture("text", "saved-draft!")
+            gesture("press", "left")
+            gesture("press", "alt+v")
+            assert server.streaming.get(timeout=8) == "partial"
+            gesture("press", "esc")
+            assert server.streaming.get(timeout=5) == "cancelled"
+            mode("text", "off")
+            for undo in (True, False):
+                gesture("press", "alt+v")
+                assert server.streaming.get(timeout=8) == "partial"
+                gesture("press", "alt+space")
+                mode("dictation", "paused")
+                gesture("press", "alt+c")
+                mode("dictation", "listening")
+                gesture("press", "alt+x")
+                assert server.streaming.get(timeout=5) == "final"
+                mode("text", "off")
+                assert server.pending.empty() and focused()
+                if undo:
+                    gesture("press", "ctrl+z")
+            gesture("press", "enter")
+            text = next_request()
+            assert "saved-draftspoken!" in text.text and "mistake" not in text.text
+            assert "corrected" not in text.text and not text.recordings()
+            text.call("show", title="Reply", text="Answer using dictation", wait_for_reply=True)
+            until(lambda: focused(card), "dictation question did not open")
+            gesture("press", "alt+v", card)
+            assert server.streaming.get(timeout=8) == "partial"
+            gesture("press", "alt+x", card)
+            assert server.streaming.get(timeout=5) == "final"
+            mode("text", "off")
+            assert server.pending.empty()
+            gesture("press", "enter", card)
+            answer = next_request()
+            assert "spoken" in answer.text and not answer.recordings()
+            answer.finish("dictation answer")
+            settled()
+            log(streaming="live, cancel, pause, resume, undo, explicit send and reply")
             wake()
             close()
             log(voice="direct and dictated", paused="retained", voice_commands="ok", voice_reply="ok")

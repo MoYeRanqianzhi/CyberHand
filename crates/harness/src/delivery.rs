@@ -417,9 +417,10 @@ impl Window {
 
     /// A keyword without a turn service and an explicit microphone click
     /// both leave the final submit gesture to the person answering.
-    pub fn start_recording(&mut self, device: Option<&str>) {
+    pub fn start_recording(&mut self, controls: &crate::Controls) {
         self.manual_reply();
-        self.recorder.select(device);
+        self.recorder.select(controls.app.microphone.as_deref());
+        self.recorder.online = controls.streaming_asr();
         if self.recorder.set(audio::State::Listening).is_ok() {
             self.recording = audio::State::Listening;
             self.hint(Hint::Listening);
@@ -653,6 +654,7 @@ impl Window {
 
     fn end_recording(&mut self) {
         self.recording = audio::State::Off;
+        self.editor.input.interim(String::new());
         self.recorder.discard();
     }
 
@@ -667,6 +669,11 @@ impl Window {
         }
         let reset = self.copied.map(|(_, deadline)| deadline);
         if self.recording == audio::State::Listening {
+            if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
+                self.editor.input.interim(text);
+                self.selected = self.page.rows - 1;
+                self.layout();
+            }
             let status = self.recorder.snapshot();
             if status.failed {
                 self.end_recording();
@@ -941,6 +948,7 @@ impl Window {
             return false;
         }
         self.transcription = None;
+        self.editor.input.interim(String::new());
         let hint = match result {
             Ok(text) if self.editor.input.insert_plain(&text) => {
                 self.end_recording();
@@ -1152,12 +1160,12 @@ impl App {
                 Ok(())
             }
             Shortcut::Resume if view.recording == State::Paused => {
-                view.start_recording(self.controls.app.microphone.as_deref());
+                view.start_recording(&self.controls);
                 Ok(())
             }
             Shortcut::Retake if view.has_take() => {
                 view.end_recording();
-                view.start_recording(self.controls.app.microphone.as_deref());
+                view.start_recording(&self.controls);
                 Ok(())
             }
             _ => Ok(()),
@@ -1187,7 +1195,7 @@ impl App {
             Decision::Microphone if !view.has_take() => {
                 if self.engine.dictation.is_none() {
                     self.engine.playback = None;
-                    view.start_recording(self.controls.app.microphone.as_deref());
+                    view.start_recording(&self.controls);
                 }
                 return Ok(());
             }
@@ -1203,9 +1211,12 @@ impl App {
                 if view.voice == Voice::Dictation {
                     view.recording = audio::State::Paused;
                     if let Some(service) = self.controls.app.transcription.clone()
-                        && let Ok(id) =
-                            self.engine
-                                .transcribe(service, take, self.controls.stop.clone())
+                        && let Ok(id) = self.engine.transcribe(
+                            service,
+                            take,
+                            view.recorder.live.take(),
+                            self.controls.stop.clone(),
+                        )
                     {
                         view.dictating(id);
                     } else {

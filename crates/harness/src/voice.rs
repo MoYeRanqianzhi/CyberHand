@@ -96,6 +96,23 @@ pub fn endpoint(raw: &str, websocket: bool) -> Result<(reqwest::Url, bool)> {
     Ok((url, local))
 }
 
+/// Both streaming microphone endpoints accept a single authenticated
+/// connection. No proxy or redirection may forward its credential.
+pub(crate) async fn socket(raw: &str, key: Option<&str>, max: usize) -> Result<Socket> {
+    let (url, _) = endpoint(raw, true)?;
+    let mut req = url.as_str().into_client_request()?;
+    if let Some(key) = key {
+        let mut value = http::HeaderValue::from_str(&format!("Bearer {key}"))?;
+        value.set_sensitive(true);
+        req.headers_mut().insert(http::header::AUTHORIZATION, value);
+    }
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(max))
+        .max_frame_size(Some(max));
+    let (socket, _) = connect_async_with_config(req, Some(config), true).await?;
+    Ok(socket)
+}
+
 impl Service {
     pub fn validate(&self) -> Result<()> {
         let (wake, _) = endpoint(&self.url, true)?;
@@ -154,17 +171,7 @@ impl Service {
     }
 
     async fn connect(&self, key: Option<&str>) -> Result<Socket> {
-        let (url, _) = endpoint(&self.url, true)?;
-        let mut req = url.as_str().into_client_request()?;
-        if let Some(key) = key {
-            let mut value = http::HeaderValue::from_str(&format!("Bearer {key}"))?;
-            value.set_sensitive(true);
-            req.headers_mut().insert(http::header::AUTHORIZATION, value);
-        }
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(4096))
-            .max_frame_size(Some(4096));
-        let (mut socket, _) = connect_async_with_config(req, Some(config), true).await?;
+        let mut socket = socket(&self.url, key, 4096).await?;
         let words = serde_json::json!({"keywords":self.keywords});
         socket.send(Message::Text(words.to_string().into())).await?;
         Ok(socket)
@@ -392,12 +399,12 @@ impl Service {
     }
 }
 
-type Socket =
+pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 // Give the WebSocket writer ownership of the same zeroizing samples.
 // On a big-endian host normalize them in place before exposing bytes.
-fn pcm_message(mut packet: Packet) -> Message {
+pub(crate) fn pcm_message(mut packet: Packet) -> Message {
     struct Pcm(Packet);
     impl AsRef<[u8]> for Pcm {
         fn as_ref(&self) -> &[u8] {
@@ -851,7 +858,7 @@ impl App {
                         if let Some(take) = take {
                             view.start_automatic(device, take);
                         } else if self.controls.voice() != Voice::Unavailable {
-                            view.start_recording(device);
+                            view.start_recording(&self.controls);
                         }
                     }
                 }
@@ -906,9 +913,12 @@ impl App {
                 .transcription
                 .clone()
                 .context("missing transcription service")?;
-            let id = self
-                .engine
-                .transcribe(service, recording(wav), self.controls.stop.clone())?;
+            let id = self.engine.transcribe(
+                service,
+                recording(wav),
+                None,
+                self.controls.stop.clone(),
+            )?;
             if matches!(target, Target::Instruction(_) | Target::Guidance(_)) {
                 if let Some(view) = &mut self.preview {
                     view.notice("正在转写…", "Transcribing…");

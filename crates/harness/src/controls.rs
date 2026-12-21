@@ -390,6 +390,15 @@ impl Controls {
         }
     }
 
+    /// Resolve the fallback only for text dictation. A native audio
+    /// request must never be mirrored to a recognition endpoint.
+    pub fn streaming_asr(&self) -> Option<crate::transcription::Online> {
+        if self.voice() != Voice::Dictation {
+            return None;
+        }
+        self.app.transcription.as_ref()?.online()
+    }
+
     /// A menu choice is validated against the currently loaded catalog.
     /// Persist just that choice, so saving an effort never pins a temporary
     /// model or a different profile's temporary reasoning level.
@@ -950,7 +959,11 @@ mod tests {
             ("http://localhost.example/upload", false),
             ("https://user@speech.example/upload", false),
             ("https://speech.example/upload#secret", false),
-            ("wss://speech.example/upload", false),
+            ("wss://speech.example/upload", true),
+            ("ws://127.0.0.1/stream", true),
+            ("ws://speech.example/stream", false),
+            ("wss://user:secret@speech.example/stream", false),
+            ("wss://speech.example/stream#secret", false),
         ] {
             let app = AppSettings {
                 transcription: Some(Transcription::Endpoint {
