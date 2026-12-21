@@ -749,6 +749,9 @@ impl Runtime for Host {
         })
     }
     fn compacted(&mut self, changed: bool) {
+        if let Some(interaction) = &self.interaction {
+            interaction.compacted(changed);
+        }
         self.notices.push(
             if changed {
                 "Compaction committed. Continue from the checkpoint."

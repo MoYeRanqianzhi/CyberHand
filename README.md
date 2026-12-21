@@ -692,7 +692,9 @@ Harness 在同一进程的固定会话中保留最近一次压缩后仍有效的
 
 ### 固定会话的闲时压缩
 
-使用 `/context` 查看最近的上下文估算与压缩安排，`/usage` 查看请求用量。用 `/compact` 主动压缩，也可以写 `/compact 保留订单号和未处理事项`。正在运行的任务会等到当前工具操作结束后再压缩。
+使用 `/context` 查看最近的上下文估算与压缩安排，`/usage` 查看请求用量。用 `/compact` 主动压缩，也可以写 `/compact 保留订单号和未处理事项`。运行中的任务在工具完成后、下一轮推理前压缩。如果模型先正常结束任务，Harness 在后台完成已排队的压缩。停止任务会取消仍在排队的请求。
+
+`chh status` 的 `compaction_state` 表示本次压缩的进度。排队（`queued`）和执行中（`running`）时 `compacting` 为真。结束后可区分已写入摘要（`completed`）、未改动（`unchanged`）、已取消（`cancelled`）和失败（`failed`）。仅凭日志里已有摘要无法判断最近一次压缩是否成功。
 
 闲时压缩只在 Harness 中可用，默认关闭。先在 `models.json` 的模型条目中填写服务商的缓存有效期，例如 `"cache_ttl_minutes": 60`。然后在 `app.json` 中加入以下设置。空对象 `"idle_compact": {}` 使用相同的默认值。
 

@@ -350,7 +350,7 @@ async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Re
     use cyberhand::{
         agent::{
             self, Message, Part,
-            interaction::{Event, Interaction},
+            interaction::{CompactionState, Event, Interaction},
         },
         config::Config,
     };
@@ -377,6 +377,7 @@ async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Re
         );
         let stop = async {
             let _pending = peer.request().await?;
+            control.compact(Some("do not restart after stop".into()))?;
             let _closing = if during_report {
                 control.stop();
                 Some(peer.request().await?)
@@ -392,6 +393,8 @@ async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Re
         .await??;
         assert_eq!(receipt["forced"], true);
         assert_eq!(receipt["reason"], "user_stop");
+        assert_eq!(control.compaction_state(), Some(CompactionState::Cancelled));
+        assert!(control.pending_compaction().is_none());
         assert!(
             timeout(Duration::from_millis(100), peer.server.accept())
                 .await
@@ -468,7 +471,7 @@ async fn the_editor_can_cancel_a_foreground_tool_without_stopping_its_parent() -
 async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Result<()> {
     use cyberhand::agent::{
         self, Message, Part,
-        interaction::{Event, Interaction},
+        interaction::{CompactionState, Event, Interaction},
     };
     let peer = Peer::new().await?;
     let home = peer.root.path();
@@ -493,19 +496,25 @@ async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Res
     let model = async {
         let first = peer.request().await?;
         control.compact(Some("keep file names".into()))?;
+        assert_eq!(control.compaction_state(), Some(CompactionState::Queued));
+        assert!(control.pending_compaction().is_none());
         assert!(control.compact(None).is_err());
         first.calls(&[("glob", json!({"pattern":"*"}))]).await?;
         let summary = peer.request().await?;
+        assert_eq!(control.compaction_state(), Some(CompactionState::Running));
+        assert!(control.compact(None).is_err());
         assert!(summary.body["tools"].is_null());
         assert!(summary.body.to_string().contains("keep file names"));
         assert_eq!(control.metrics().unwrap().turns, 1);
         summary.say("checked workspace").await?;
         let next = peer.request().await?;
+        assert_eq!(control.compaction_state(), Some(CompactionState::Completed));
         assert!(next.body.to_string().contains("checked workspace"));
         next.handoff("done").await
     };
     let (result, _) = tokio::try_join!(run, model)?;
     assert_eq!(result["compactions"], 1);
+    assert!(control.pending_compaction().is_none());
     assert!(control.compact(None).is_err());
     assert_eq!(control.metrics().unwrap().turns, 2);
     Ok(())

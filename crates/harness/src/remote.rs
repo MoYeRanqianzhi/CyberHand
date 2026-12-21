@@ -339,6 +339,7 @@ impl App {
                 .playback
                 .as_ref()
                 .is_some_and(|p| p.question.is_some());
+        let compaction = self.compaction_state();
         json!({
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some(),
@@ -353,7 +354,8 @@ impl App {
             "transcribing":self.engine.dictation.is_some(),
             "shortcuts":shortcuts, "shortcut_fallback":c.wake_failed, "shortcut_conflicts":conflicts,
             "cache_ttl_minutes":c.cache_ttl_minutes(), "idle_compact":c.app.idle_compact,
-            "compacting":self.context.busy()
+            "compacting":compaction.is_some_and(|state| state.active()),
+            "compaction_state":compaction
         })
     }
 
@@ -514,7 +516,7 @@ impl App {
                     || self.controls.selected.is_empty()
                     || self.controls.app.pinned_session.is_none()
                     || self
-                        .start_compaction(compaction::Request::Manual(focus), None)
+                        .start_compaction(compaction::Request::Manual(focus), None, false)
                         .is_err()
                 {
                     return error("cannot_compact");

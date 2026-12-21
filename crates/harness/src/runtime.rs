@@ -9,8 +9,8 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use cyberhand::agent::{
-    self, Message, Part,
-    interaction::{self, Control, Interaction},
+    self, Message, Part, compaction,
+    interaction::{self, CompactionState, Control, Interaction},
 };
 use cyberhand_config::{Config, Stop};
 use std::{path::PathBuf, thread};
@@ -628,9 +628,15 @@ impl App {
             }
             Signal::Finished(result) => {
                 let admitted = run.admitted;
+                let state = run.control.compaction_state();
                 let compact = run.control.pending_compaction();
                 self.engine.run = None;
                 self.context.invalidate();
+                self.context.last = state.map(|state| match state {
+                    s if s.active() && result.is_err() => CompactionState::Failed,
+                    s if s.active() => CompactionState::Cancelled,
+                    s => s,
+                });
                 self.engine.playback = None;
                 self.engine.preparing = false;
                 if admitted {
@@ -655,7 +661,15 @@ impl App {
                 } else if let Some(request) = compact
                     && matches!(result, Ok(false))
                 {
-                    self.compact(events, request.focus)?;
+                    // The final response can beat the next tool boundary.
+                    // Complete the accepted request without stealing focus
+                    // from another app or overwriting an open picker.
+                    if self
+                        .start_compaction(compaction::Request::Manual(request.focus), None, false)
+                        .is_err()
+                    {
+                        self.context.last = Some(CompactionState::Failed);
+                    }
                 }
             }
         }

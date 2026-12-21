@@ -142,6 +142,26 @@ struct Inbox {
 
 pub struct Compaction {
     pub focus: Option<String>,
+    state: CompactionState,
+}
+
+/// State of the last explicit request from an interactive host. A model's
+/// own compact tool and automatic window recovery do not consume this slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionState {
+    Queued,
+    Running,
+    Completed,
+    Unchanged,
+    Cancelled,
+    Failed,
+}
+
+impl CompactionState {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
 }
 
 struct Shared {
@@ -205,15 +225,38 @@ impl Control {
         );
         let mut inbox = self.0.inbox.lock().unwrap();
         ensure!(
-            !inbox.closed && !*self.0.stopped.borrow() && inbox.compact.is_none(),
+            !inbox.closed
+                && !*self.0.stopped.borrow()
+                && !inbox.compact.as_ref().is_some_and(|c| c.state.active()),
             "request ended or compaction already queued"
         );
-        inbox.compact = Some(Compaction { focus });
+        inbox.compact = Some(Compaction {
+            focus,
+            state: CompactionState::Queued,
+        });
         Ok(())
     }
 
+    pub fn compaction_state(&self) -> Option<CompactionState> {
+        self.0
+            .inbox
+            .lock()
+            .unwrap()
+            .compact
+            .as_ref()
+            .map(|c| c.state)
+    }
+
+    /// Transfer an unconsumed request to the host only after handoff.
+    /// Interrupted or failed turns must never start a follow-up inference.
     pub fn pending_compaction(&self) -> Option<Compaction> {
-        self.0.inbox.lock().unwrap().compact.take()
+        let mut inbox = self.0.inbox.lock().unwrap();
+        if !inbox.closed || *self.0.stopped.borrow() {
+            return None;
+        }
+        inbox
+            .compact
+            .take_if(|c| c.state == CompactionState::Queued)
     }
     pub fn metrics(&self) -> Option<Metrics> {
         self.0.metrics.lock().unwrap().clone()
@@ -346,10 +389,31 @@ impl Interaction {
     }
 
     pub(super) fn take_compaction(&self) -> Option<super::Compact> {
-        self.shared.inbox.lock().unwrap().compact.take().map(|c| {
-            c.focus
-                .map_or(super::Compact::Default, super::Compact::Focus)
-        })
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        let request = inbox
+            .compact
+            .as_mut()
+            .filter(|c| c.state == CompactionState::Queued)?;
+        request.state = CompactionState::Running;
+        Some(
+            request
+                .focus
+                .take()
+                .map_or(super::Compact::Default, super::Compact::Focus),
+        )
+    }
+
+    pub(super) fn compacted(&self, changed: bool) {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        if let Some(c) = &mut inbox.compact
+            && c.state == CompactionState::Running
+        {
+            c.state = if changed {
+                CompactionState::Completed
+            } else {
+                CompactionState::Unchanged
+            };
+        }
     }
 
     // The owner must be able to close and inspect this receiver if a
@@ -369,6 +433,8 @@ impl Interaction {
     }
 
     pub(super) fn stop(&mut self) -> Option<Message> {
+        // A physical stop can reach the agent without going through Control.
+        self.shared.stopped.send_replace(true);
         let pending = self.close();
         if let Some(question) = &mut self.question {
             question.reply.close();
@@ -379,6 +445,19 @@ impl Interaction {
 
     pub(super) fn close(&self) -> Option<Message> {
         let mut inbox = self.shared.inbox.lock().unwrap();
+        // A successful handoff already closed admission in finish(). Leave
+        // its queued focus available to the host after the journal closes.
+        if !inbox.closed
+            && let Some(c) = &mut inbox.compact
+            && c.state.active()
+        {
+            c.focus = None;
+            c.state = if *self.shared.stopped.borrow() {
+                CompactionState::Cancelled
+            } else {
+                CompactionState::Failed
+            };
+        }
         inbox.closed = true;
         inbox.pending.take()
     }

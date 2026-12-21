@@ -3,7 +3,10 @@
 //! archived audio. No task, timer or device is needed outside a known window.
 use crate::{App, Command, Controls, Event, Panel, audio, controls::AppSettings, runtime};
 use anyhow::{Context, Result, ensure};
-use cyberhand::agent::{compaction, interaction::Metrics};
+use cyberhand::agent::{
+    compaction,
+    interaction::{CompactionState, Metrics},
+};
 use cyberhand_computer_use::session::Session;
 use cyberhand_config::Config;
 use serde::Deserialize;
@@ -126,7 +129,7 @@ impl Summary {
 
 struct Job {
     id: u64,
-    manual: bool,
+    notify: bool,
     cancel: watch::Sender<bool>,
     pending: Option<Command>,
 }
@@ -138,6 +141,7 @@ pub struct State {
     loading: bool,
     show_when_loaded: Option<bool>,
     pub summary: Summary,
+    pub last: Option<CompactionState>,
     job: Option<Job>,
 }
 
@@ -178,11 +182,24 @@ impl State {
         self.pin = None;
         self.loading = false;
         self.summary = Summary::default();
+        self.last = None;
         self.show_when_loaded = None;
     }
 }
 
 impl App {
+    // The interactive host owns an in-turn summary. Once its journal is
+    // released, a separate worker can complete any request still queued.
+    pub(super) fn compaction_state(&self) -> Option<CompactionState> {
+        if let Some(run) = &self.engine.run {
+            run.control.compaction_state()
+        } else if self.context.busy() {
+            Some(CompactionState::Running)
+        } else {
+            self.context.last
+        }
+    }
+
     pub fn metrics(&self) -> Option<Metrics> {
         match &self.engine.run {
             Some(run) => run.control.metrics(),
@@ -200,7 +217,11 @@ impl App {
         {
             return Ok(());
         }
-        self.context.invalidate();
+        // A successful summary invalidates cached journal metadata. Keep
+        // its completion receipt when re-reading that same conversation.
+        if self.context.pin.is_some() {
+            self.context.invalidate();
+        }
         self.context.pin = Some(pin.clone());
         let pin = pin.clone();
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
@@ -302,16 +323,21 @@ impl App {
                 }
             }
             let now = wall_ms();
-            let status = if self.context.busy() {
+            let state = self.compaction_state();
+            let status = if state == Some(CompactionState::Queued) {
+                c.tr("已排队", "Queued").into()
+            } else if state == Some(CompactionState::Running) {
                 c.tr("正在压缩", "Compacting").into()
             } else if self.engine.run.is_none() && self.context.summary.compacted {
                 c.tr("已压缩", "Compacted").into()
-            } else if let Some((_, start, _)) = self.context.summary.window(c, now) {
+            } else if self.engine.run.is_none()
+                && let Some((_, start, _)) = self.context.summary.window(c, now)
+            {
                 format!("{} s", start.saturating_sub(now).div_ceil(1000))
             } else {
                 c.tr("未安排", "Not scheduled").into()
             };
-            add("闲时压缩", "Idle compaction", status);
+            add("会话压缩", "Compaction", status);
         }
         let title = if self.engine.run.is_some() {
             c.tr("当前请求", "Current request")
@@ -345,9 +371,14 @@ impl App {
         // retries transient errors. An event loop must not retry at frame rate.
         self.context.summary.eligible = None;
         if self
-            .start_compaction(compaction::Request::Idle { last_event }, Some(expires))
+            .start_compaction(
+                compaction::Request::Idle { last_event },
+                Some(expires),
+                false,
+            )
             .is_err()
         {
+            self.context.last = Some(CompactionState::Failed);
             eprintln!("Cannot start idle compaction");
         }
         None
@@ -380,7 +411,7 @@ impl App {
             );
         }
         if self
-            .start_compaction(compaction::Request::Manual(focus), None)
+            .start_compaction(compaction::Request::Manual(focus), None, true)
             .is_err()
         {
             return self.panel(
@@ -401,6 +432,7 @@ impl App {
         &mut self,
         request: compaction::Request,
         expires: Option<u64>,
+        notify: bool,
     ) -> Result<()> {
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
         let pin = self
@@ -457,7 +489,7 @@ impl App {
         })?;
         self.context.job = Some(Job {
             id,
-            manual: expires.is_none(),
+            notify,
             cancel,
             pending: None,
         });
@@ -475,14 +507,23 @@ impl App {
         }
         let job = self.context.job.take().unwrap();
         let cancelled = *job.cancel.borrow();
-        if matches!(result, Ok(true)) {
-            self.context.invalidate();
-        }
+        // A committed append wins even if a cancellation raced the reply.
+        // A later unchanged or cancelled request must not look successful
+        // just because an older checkpoint still exists in the journal.
+        self.context.last = Some(match result {
+            Ok(true) => {
+                self.context.invalidate();
+                CompactionState::Completed
+            }
+            _ if cancelled => CompactionState::Cancelled,
+            Ok(false) => CompactionState::Unchanged,
+            Err(_) => CompactionState::Failed,
+        });
         if let Some(command) = job.pending {
             self.engine.preparing = false;
             return self.execute(events, command);
         }
-        if !cancelled && job.manual && self.preview.is_some() {
+        if !cancelled && job.notify && self.preview.is_some() {
             let c = &self.controls;
             let label = match result {
                 Ok(true) => c.tr(
@@ -511,7 +552,7 @@ mod tests {
         let mut state = State {
             job: Some(Job {
                 id: 1,
-                manual: false,
+                notify: false,
                 cancel,
                 pending: None,
             }),

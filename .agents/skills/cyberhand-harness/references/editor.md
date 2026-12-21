@@ -14,7 +14,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
 
-Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change. A stop or compaction receipt acknowledges the request. Check subsequent state for completion.
+Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+
+Stop and compaction commands acknowledge receipt. Check `status` for completion. While `compacting` is true, `compaction_state` is `queued` or `running`. Look for `completed`, `unchanged`, `cancelled` or `failed` before relying on an updated summary. The journal may contain an older checkpoint even if a later attempt failed.
 
 ## Slash commands
 

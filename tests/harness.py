@@ -630,8 +630,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         control("reload")
         checkpoint = next_request()
         assert "hold-open" in checkpoint.text and control("status")["compacting"]
+        assert control("status")["compaction_state"] == "running"
         checkpoint.summarize("idle-checkpoint")
         until(lambda: not control("status")["compacting"], "idle summary did not finish")
+        assert control("status")["compaction_state"] == "completed"
         rows = journal.read_bytes()
         assert rows.startswith(aged)
         assert json.loads(rows.splitlines()[-1])["details"]["reason"] == "idle"
@@ -643,6 +645,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         control("stop")
         checkpoint.cancel()
         until(lambda: not control("status")["compacting"], "summary cancellation stalled")
+        assert control("status")["compaction_state"] == "cancelled"
         assert journal.read_bytes() == rows
         wake()
         enter("/compact preserve-ids")
@@ -652,8 +655,29 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         until(lambda: not control("status")["compacting"], "manual summary did not finish")
         assert json.loads(journal.read_bytes().splitlines()[-1])["text"] == "manual-checkpoint"
         assert server.pending.empty()
+        # A remote summary queued while the final inference is in flight
+        # must outlive a clean handoff without opening or focusing the editor.
+        enter("finish-while-queued")
+        final = next_request()
+        until(restored, "editor stayed visible during final inference")
+        waiting = control("compact", "preserve-final")
+        assert waiting["compacting"] and waiting["compaction_state"] == "queued"
+        control("compact", "duplicate", error="busy")
+        final.finish("completed-before-summary")
+        checkpoint = next_request()
+        assert "preserve-final" in checkpoint.text and "completed-before-summary" in checkpoint.text
+        assert control("status")["compaction_state"] == "running" and restored()
+        checkpoint.summarize("after-handoff")
+        until(lambda: not control("status")["compacting"], "queued summary did not finish")
+        receipt = control("context")
+        assert receipt["compaction_state"] == "completed" and receipt["compacted"]
+        assert not receipt["visible"] and restored()
+        assert json.loads(journal.read_bytes().splitlines()[-1])["text"] == "after-handoff"
+        assert server.pending.empty()
+        wake()
         close()
-        log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok")
+        log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok",
+            queued_handoff="no focus change")
 
         if virtual_mic:
             # The private server has only a sine generator. Select its
