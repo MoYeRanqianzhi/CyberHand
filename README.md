@@ -40,7 +40,7 @@
 | --- | --- |
 | [`cyberhand-install`](.agents/skills/cyberhand-install/SKILL.md) | 选择安装方式，安装或升级 CLI、Harness 和使用指南，检查 `PATH` 和短命令冲突 |
 | [`cyberhand-cli`](.agents/skills/cyberhand-cli/SKILL.md) | 通过命令行操作桌面、接入常驻服务、委托任务、调用内置 Agent，配置模型和控制策略 |
-| [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 使用浮窗、固定会话、添加附件、回答提问，设置快捷键、麦克风和语音服务 |
+| [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 通过命令行控制常驻程序，使用浮窗、固定会话、附件和语音，设置模型与快捷键 |
 
 也可以在仓库根目录用 npm 单独安装指南，然后对 Agent 说「`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`」。
 
@@ -70,7 +70,7 @@ npm install -D --save-exact --ignore-scripts skills@1.11.0 cyberhand-cli@0.0.0-a
 npx skills sync -a universal -y
 ```
 
-运行 CLI 和 Harness 均无需安装 Skill。要在 CyberHand 内置 Agent 中加载自选 Skill，请参阅[搜索、MCP 和 Skill](#搜索mcp-和-skill)。
+运行 CLI 和 Harness 均无需安装 Skill。Harness 内的主模型可以按需读取 `builtin://cyberhand-harness/SKILL.md`，无需把整份文档放进每轮提示。配置同名本地 Skill 时优先使用本地版本。其他指南的加载方式见[搜索、MCP 和 Skill](#搜索mcp-和-skill)。
 
 ## 实机示例
 
@@ -231,31 +231,65 @@ Linux 需要 X11 和可用的 Vulkan 或 OpenGL ES 驱动。安装所用语言�
 
 1. 在[配置目录](#文件分工)设置模型和凭据。也可用 `/model` 从目录选择主模型。只打开输入框或浏览模型不会发起推理。**Shell 默认开启**，进程拥有当前用户的权限。可在 `config.json` 设置 `{"agent":{"shell":false}}`。
 2. 输入“核对这两张表的库存，遇到口径不一致先问我，最后展示差异表和报告文件”，拖入两份 CSV，按 Enter 或点击箭头。输入检查通过后，浮窗收起并把焦点交还之前的应用。如果已切到别处，程序会保留用户的选择。
-3. 执行中唤回，发送新内容可引导正在执行的任务。没有内容时点击方块、用 `/stop` 或[双击 Esc](#停止操作)停止。正在收尾时可以编辑草稿。显示“已停止”后，点三角形或用 `/continue` 继续。空白输入框按 Enter 不会停止任务。
+3. 执行中唤回，发送新内容可引导正在执行的任务。没有内容时点击方块或用 `/stop` 停止。显示“已停止”后，点三角形、用 `/continue` 或 `/retry` 继续原任务。空白输入框按 Enter 不会停止任务。需要立即中断任务和收尾推理时，按 **Ctrl+Alt+X**。
 4. 主模型用 `show` 展示结果或提问，配置语音合成后也可以用 `speak`。它自行选择交付方式。中间推理、工具回执和 `handoff` 内容不会自动弹出或播报。
 
 ### 会话和指令
 
 首次接受任务时，Harness 把主会话的完整 ID 写入 `app.json` 或 `app.jsonc` 的 `pinned_session`。以后无论从哪个目录唤醒或重启，都会继续这个会话。输入框草稿和撤销记录只在当前进程内保存。收起不会停止任务，退出会清空草稿。重启后能恢复会话历史，后台进程不会重新启动。
 
-在空白输入框键入 `/` 查看指令。用上下键逐行选择、Tab 补全、Enter 确认，或直接点击。长列表支持在输入框或列表上用滚轮、触控板连续滚动，也可以拖动右侧滚动条。以 `//` 开头或含附件的内容按普通输入处理。单按 Esc 依次关闭当前菜单、取消语音输入或收起输入框。
+在空白输入框键入 `/` 查看指令。有草稿时用 **Ctrl+/**，原声录制时按 **/** 也能输入指令，录音继续。用上下键选择、Tab 补全、Enter 确认。长列表可连续滚动。以 `//` 开头或含附件的正文按普通输入处理。按 Esc 关闭菜单、取消当前录音或收起输入框。
 
 | 指令 | 操作 |
 | --- | --- |
-| `/model`、`/effort` | 选择当前进程的主模型和思考强度。可输入 `/model 提供商/模型`、`/effort high` 或 `/effort default`。长期默认值用 `config.json` 的 `agent.model` 和 `agent.effort` |
+| `/model`、`/effort` | 选择主模型和思考强度，Enter 保存，S 仅本次。也可输入 `/model 提供商/模型`、`/effort high` 或 `/effort default` |
 | `/new` | 新建并固定主会话 |
 | `/resume`、`/pin` | 从最近 64 个主会话中选择，也可直接在指令后加完整 UUID。切换会话后自动固定 |
-| `/stop`、`/continue` | 停止整组任务，或在原会话中继续已经停止的任务 |
-| `/settings`、`/mic` | 调整流光主光标、快捷键、麦克风和已配置的语音唤醒。`/mic` 直接打开设备列表 |
+| `/tasks`、`/stop` | 查看任务，选中后按 Enter 或用 `/stop ID` 取消单项。省略 ID 停止整组任务 |
+| `/force-stop`、`/continue`、`/retry` | 强制中断，或继续已停止的任务。`/retry` 与 `/continue` 等效 |
+| `/voice`、`/text`、`/voice-once` | 切换语音或文字输入，或只说一段 |
+| `/pause`、`/resume-recording`、`/retake` | 暂停、继续或重录 |
+| `/attach`、`/history`、`/send`、`/focus` | 选择文件、复用历史文字、发送当前输入或取回焦点 |
+| `/context`、`/usage`、`/compact` | 查看上下文或用量，按需[压缩会话](#固定会话的闲时压缩) |
+| `/settings`、`/shortcuts`、`/mic` | 调整外观、快捷键、麦克风和已配置的语音唤醒。`/mic` 直接打开设备列表 |
 | `/show` | 本地试用展示浮窗、选项、自由输入和图上的指针效果。样例回答不会提交给模型 |
 | `/status`、`/reload` | 查看任务、模型、固定会话和语音唤醒状态，或重读设置并清除临时选择 |
 | `/help`、`/hide`、`/quit` | 查看指令、收起输入框、退出程序。有草稿或任务时退出需确认 |
 
-任务结束或停止后才能切换模型、会话或重读配置。手动编辑 `pinned_session` 后用 `/reload` 切换。文件中的 ID 已改变时，程序会提示重读，避免把请求交给错误的会话。CLI 的 `--continue` 仍按调用方会话或目录查找，独立于 Harness 的固定项。
+任务结束或停止收尾完成后可以切换模型、会话或重读配置。手动编辑 `pinned_session` 后用 `/reload` 切换。文件中的 ID 已改变时，程序会提示重读。CLI 的 `--continue` 仍按调用方会话或目录查找，独立于 Harness 的固定项。
+
+Harness 在 `app.json` 单独保存主模型和各模型的思考强度，例如 `{"model":"example/main","efforts":{"example/main":"high"}}`。未设置 `model` 时沿用 `config.json` 的 `agent.model`。`efforts` 中没有该模型时，只有与 CLI 主模型相同的配置会继承 `agent.effort`。`/effort default` 写入 `null`，优先使用模型的 `default_effort`，未声明则由服务商决定。
+
+### 从命令行控制常驻程序
+
+在同一用户、桌面会话和配置目录下运行 `cyberhand-harness` 或短命令 `chh`。带下列子命令时，通过本机 IPC 联系已有实例，返回 JSON。`status` 和 `reload` 都不会展开浮窗或抢走焦点。
+
+```sh
+chh status
+chh reload
+chh model
+chh effort high --temporary
+chh context
+chh tasks
+```
+
+| 子命令 | 用途 |
+| --- | --- |
+| `status`、`reload` | 检查实际生效的模型、思考强度、快捷键冲突、录音与唤醒状态，或重读配置 |
+| `focus`、`hide` | 聚焦当前问题、成果或输入框，或保留草稿收起输入框 |
+| `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
+| `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近会话 ID，新建并固定会话，或切换固定会话 |
+| `tasks`、`stop [ID]`、`force-stop` | 列出任务，停止单项或整组，或强制中断 |
+| `continue`、`retry` | 在原会话继续已停止的任务，保留未发送的草稿 |
+| `context`、`usage`、`compact [重点]` | 查询上下文与用量，或请求压缩 |
+
+检查退出码和 JSON 的 `status`。`not_running` 表示没有正在运行的实例，`busy` 表示当前有任务、输入或压缩操作占用资源，`invalid_config` 表示配置未成功重载。遇到 `shortcut_conflict` 或没有收到回执时，先用 `status` 核对生效状态。停止和压缩异步执行，收到请求后可再查询进度。状态回执不含草稿、密钥或服务地址。
+
+内置 Agent 的 `shell` 工具可用环境变量 `CYBERHAND_HARNESS_EXE` 定位当前程序，例如在 PowerShell 运行 `& $env:CYBERHAND_HARNESS_EXE status`。正在执行任务时不能重载自己的配置。
 
 ### 附件与回答
 
-- 用 **Ctrl+V** 粘贴文字、图片或文件，也可以把文件拖入输入框。按 **Alt+Shift+X** 可将前台文件管理器选中的文件加到草稿。Windows 支持资源管理器和桌面。Linux 要求前台窗口通过 X11 PRIMARY 提供本地文件 URI。若来源不支持，请拖入文件。选区快捷键不会模拟复制或改写剪贴板。
+- 输入 **@** 选择文件，或在空白输入框用上下键复用当前会话的文字。可用 **Ctrl+V** 粘贴文字、图片或文件，也可以拖入文件。按 **Alt+Shift+X** 添加前台文件管理器选中的文件。Windows 支持资源管理器和桌面。Linux 要求前台窗口通过 X11 PRIMARY 提供本地文件 URI。选区快捷键不会模拟复制或改写剪贴板。
 - 每个附件在正文光标处占一个字，可替换选区。点击下沿小图选中附件，拖到另一张卡片上调整顺序，点 × 移除。可用方向键、Shift 选区、退格、Delete 和 Ctrl+Z 编辑。正文中的长文件名会省略，悬停可查看名称、类型、大小和图片预览。相同路径只附加一次。
 - 支持只发附件。文字和原始附件按正文顺序传递，单次最多 64 段，合计 32 MiB。只在本机生成缩略图。可预览的图片格式和模型能读取的格式可能不同。发送前检查文件、大小及模型能力，失败时保留草稿。详见[附件与语音指令](#附件与语音指令)。
 - 正式的 `show` 浮窗可显示文字、图片、表格和工作目录中的文件。长内容可滚动，点击文件旁的“复制路径”可取得绝对路径。`wait_for_reply: true` 表示等待回答。选择一行或在最后一行输入自己的答案，然后点击“提交”或按 Enter。也可用麦克风回答。关闭问题会通知模型已取消。回答只属于该次提问，输入 `/quit` 也按普通文字处理。
@@ -263,18 +297,32 @@ Linux 需要 X11 和可用的 Vulkan 或 OpenGL ES 驱动。安装所用语言�
 
 ### 唤醒和外观
 
-在 `/settings` 或托盘中调整设置。鼠标点选或 Enter 保存到原来的 `app.json` 或 `app.jsonc`，保留其他字段和注释。按 S 只在本次运行生效，重启或 `/reload` 恢复文件设置。默认值如下。
+在 `/settings`、`/shortcuts` 或托盘中调整设置。鼠标点选或 Enter 保存到原来的 `app.json` 或 `app.jsonc`，保留其他字段和注释。按 S 只在本次运行生效，重启或 `/reload` 恢复文件设置。
+
+| 默认快捷键 | `app.json` 字段 | 操作 |
+| --- | --- | --- |
+| Alt+X | `wake` | 唤出输入框，在原声待说话状态开始录音。输入框可见时再次按下可提交已有输入，即使焦点已移走 |
+| Alt+Z | `focus` | 取回问题、成果浮窗或输入框的焦点，不发送内容 |
+| Ctrl+Alt+X | `force_stop` | 强制中断当前任务和收尾推理，停止播报和转写，本次暂时关闭语音唤醒 |
+| Alt+Shift+X | `attach` | 取得选中的文件 |
+| Alt+S | `toggle_input` | 切换语音和文字输入 |
+| Alt+V | `voice_once` | 单次语音输入，发送后返回文字 |
+| Alt+Space | `pause_recording` | 暂停录音 |
+| Alt+C | `resume_recording` | 继续录音 |
+| Alt+R | `retake_recording` | 录制中或暂停时重新录制 |
+
+各快捷键均可独立配置。下面的示例保留默认唤醒键和外观，关闭了添加选中文件的快捷键。
 
 ```json
 {
   "wake": { "keys": ["alt+x"], "interval_ms": 400 },
-  "attach": { "keys": ["alt+shift+x"], "interval_ms": 400 },
+  "attach": null,
   "glass_cursor": true,
   "microphone": null
 }
 ```
 
-`wake` 和 `attach` 可分别设为 `null` 关闭。每个元素是一个全局组合键，支持 1 至 32 步。字母、数字和 Space 须搭配 Ctrl、Alt、Super（Win）中的至少一个，也可加入 Shift。F1 至 F24 可以单独使用。两种快捷键不能共用组合键。系统拒绝更换时保留原键。
+任意快捷键可设为 `null` 关闭。`keys` 中每个元素是一个全局组合键，支持 1 至 32 步。字母、数字和 Space 须搭配 Ctrl、Alt、Super（Win）中的至少一个，也可加入 Shift。F1 至 F24 可以单独使用。不同操作不能共用组合键。录音控制键只在对应状态注册。系统拒绝注册时可用 `chh status` 检查 `shortcut_conflicts`。
 
 例如 `"keys": ["alt+x", "alt+x"]` 需要松开 X 再按一次，两次按下的间隔不能超过 `interval_ms`，长按不算连按。修改全局唤醒键不会改变 `config.json` 中的停止手势。
 
@@ -292,7 +340,7 @@ Harness 发起的坐标操作默认使用流光主光标。可在设置中关闭
 | 不支持音频，已配置转写 | 草稿保持可见、可编辑，右侧显示声波。点勾号或按 Enter 结束录音并转写 |
 | 不支持音频，未配置转写 | 隐藏语音入口 |
 
-原声模式下可拖入附件。点中央声波暂停，“继续”接着录，“重录”从零开始。录制中和暂停后均可发送。发送或取消后留在待说话状态，点击中央提示或按唤醒键开始下一段。按唤醒键不会覆盖已有录音。点键盘图标切回文字。未发送的文字草稿和选区会保留，原声发送时只带上附件。每段手动录音上限为 10 分钟。未发送的录音只在内存中，收起、取消、重录或切换输入方式会清除它。
+原声模式下可拖入附件。点中央声波暂停，“继续”接着录，“重录”从零开始。录制中和暂停后均可发送。发送或取消后留在待说话状态，点击中央提示或按唤醒键开始下一段。每段手动录音上限为 10 分钟。收起或切回文字会暂停并保留手动录音。未发送的录音只在内存中，取消、重录、切换到其他主模型或会话时会清除。原声发送只带上附件，保留未发送的文字草稿。转写结果插入光标处，需要另行发送。
 
 **提交的原声会写入本机会话的 JSONL 日志，压缩后仍保留。** 语音指令、运行中追加的语音引导和语音回答都能在停止任务、重启或切回文字后继续使用。恢复时会把尚未压缩的原声发给当前选择的主模型。换模型前请确认新服务可以接收这些录音。使用 `/new` 开始独立会话，详见[原声历史](#原声历史)。
 
@@ -527,7 +575,13 @@ HTTP 模式按模型的 `context_window` 自动压缩。建议填入实际部署
 
 接近上限时，CyberHand 把上一份摘要和更早的文字事件发给同一模型更新摘要。摘要请求没有工具和画面，可能产生额外费用。当前指令保留原文，切分时将同一轮的全部原生工具调用、桌面动作和回执放在一起。后续按观察模式重新获取控件树或画面。模型摘要可能遗漏细节，关键数据可写入任务笔记。
 
-服务明确报告超窗，或在接近窗口上限时提前截断输出，且本次推理尚未执行动作时，CyberHand 可压缩后再请求一次。只重试推理。已经消费实时动作行、动作可能部分送达、网络断线或摘要失败时，不自动重放。实时 JPEG 和 Skydive 的在线上下文由服务端管理。重新连接时，本地优先传入原始目标、最近摘要、尚未压缩的用户修正和异常记录，再用剩余空间补最近操作。必要信息放不下时会报错。
+服务明确报告超窗，或在接近窗口上限时提前截断输出，且本次推理尚未执行动作时，CyberHand 可压缩后再请求一次。实时 JPEG 和 Skydive 的在线上下文由服务端管理。重新连接时，本地优先传入原始目标、最近摘要、尚未压缩的用户修正和异常记录，再用剩余空间补最近操作。必要信息放不下时会报错。
+
+### 暂时性故障重试
+
+`exec` 的 HTTP 推理、内置 Agent 和摘要生成共用重试策略。遇到暂时性网络故障、限流或服务过载，每次推理初次请求后最多重试 10 次。前三次立即重试，此后依次等待约 1、2、4、8、16、32 和 60 秒。服务要求等待更长时间时遵守其下限，超过 60 秒则直接报错。停止任务可以打断等待。
+
+凭据错误、额度耗尽和不合法的工具参数不会触发自动重试。已消费实时动作行或操作可能已送达时，不会自动重放该轮。手动 `/retry` 与 `/continue` 一样，从停止的会话继续。
 
 ### 会话文件
 
@@ -628,7 +682,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 桌面操作可能在送达后才报错，例如执行模型在点击后断开连接。工具错误回执中的 `executed` 记录已确认送达的操作数，缺失时数量未知。它不能证明应用已经完成对应操作。再次提交前应先核对界面。
 
-`agent --session <UUID>`、`agent --continue` 和 `CYBERHAND_SESSION` 选择主会话。主会话保存在 `agent/sessions/`，子任务保存在 `agent/children/sessions/`。结果中的 `session` 是主会话 ID，`desktop_session` 是按需创建的桌面任务 ID，后者可以交给 `use --session` 或 `exec --session`。恢复会话不会重放已经发出的动作。原始附件不会随历史重新发送，需要再次查看时请重新附上。
+`agent --session <UUID>`、`agent --continue` 和 `CYBERHAND_SESSION` 选择主会话。主会话保存在 `agent/sessions/`，子任务保存在 `agent/children/sessions/`。结果中的 `session` 是主会话 ID，`pointers` 将使用过的指针名映射到桌面任务 ID，`desktop_session` 对应其中的 `main`。这些桌面 ID 可交给 `use --session` 或 `exec --session`。恢复会话不会重放已经发出的动作。普通附件不会随历史重新发送，需要再次查看时请重新附上。
 
 ### 连续对话与缓存
 
@@ -831,7 +885,7 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 - 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 可使用 `tts` 模型合成语音，也可使用内置的 `deepseek/asr` 转写录音。图片和视频生成接口尚未实现。
 - 可另填显示名 `name`、上下文窗口 `context_window`、输出上限 `max_tokens`，以及每百万 token 的 `cost.input`、`cost.output`、`cost.cache_read`、`cost.cache_write`。未填价格表示未知。
 - 密钥优先取 `api_key_env` 指定的环境变量。变量未设置时，可在仅本人可读的 `auth.json` 中按服务商配置，例如 `{"local":{"api_key":"在本机填写"}}`。无需认证的本机服务可同时省略这两项。不要把密钥放进 URL 或提交到仓库。
-- 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向，不自动重试桌面请求。
+- 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向。自动重试的范围见[暂时性故障重试](#暂时性故障重试)。
 
 ### 画面传输
 

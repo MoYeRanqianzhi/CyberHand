@@ -4,10 +4,8 @@
 
 ## CyberHand Harness 实机验收
 
-- [ ] [严重：双击 Esc 停止后系统光标偶发持续透明](plan/manual-testing.md#实测发现的问题)。先处理实际指针不可见的问题，单独核对停止和光标恢复。
-- [ ] [停止后及时显示“继续”按钮](plan/manual-testing.md#实测发现的问题)。应能直接继续原任务，无需重新打开浮窗。
-- [ ] [评估运行中浮窗收起后的关闭入口](plan/manual-testing.md#实测发现的问题)。保留快捷键建议，区分关闭浮窗和停止任务。
-- [ ] [高优先级：补齐 Harness 命令行控制与 skill](plan/product-architecture.md#常驻进程的命令行控制)。让外部 Agent 能直接重载配置、查询生效状态，不必展开输入框或点击托盘。
+- [ ] [严重，复测双击 Esc 后的系统指针恢复](plan/manual-testing.md#改动后待真人复测)。在 Windows 连续坐标操作中随机打断，确认真实可见性。
+- [ ] [复测继续按钮、取回焦点和强制停止](plan/manual-testing.md#改动后待真人复测)。核对浮窗打开、收起和另一个应用获得焦点的情形。
 - [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对中文输入法、跨屏缩放及大图收起后的资源释放。
 - [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘宿主重启、睡眠恢复和键盘布局变化。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。

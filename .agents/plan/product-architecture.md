@@ -28,13 +28,15 @@
 
 ### 工具与子代理
 
-`src/agent/desktop.rs` 在同一桌面会话中直接操作和委托。`tests/agent_live.py` 用真实执行模型修改独立窗口，再由主模型核对应用状态，覆盖无障碍和坐标两条路径。`tests/transport.rs` 的 `agent_stop_reaches_only_the_main_model` 验证委托中、子代理委托中和等待下一轮回复时的停止路由。
+`src/agent/desktop.rs` 按 `pointer_id` 在直接操作与委托间共享桌面会话。独立窗口使用不同命名指针时可并行执行无障碍操作。`tests/agent_live.py` 用真实执行模型修改独立窗口，再由主模型核对应用状态，覆盖无障碍和坐标两条路径。`tests/transport.rs` 的 `agent_stop_reaches_only_the_main_model` 验证委托中、子代理委托中和等待下一轮回复时的停止路由。
 
 `tests/agent.rs` 在本地协议对端验证子代理并行、补充指示、取消、回报和恢复，也检查了按需加载 Skill 和 stdio MCP 的工具隔离。真实模型已完成主任务和子任务分别核对表格的场景。后续用实际 MCP 服务核对工具分页、取消和服务端失败。配置的可执行文件拥有系统用户权限，只能使用可信服务。
 
 ### 完成与上下文压缩
 
 `crates/agent-core/src/compact.rs` 实现自动压缩、窗口溢出恢复和主动压缩。`src/agent/mod.rs` 执行独立的 `handoff` 和 `compact`。真实模型已在取得子任务结果后主动压缩、写入并读回报告，恢复会话后能直接回答核对过的总数。
+
+`crates/harness/src/context.rs` 根据固定会话末条完成回执、模型和有效推理强度安排[闲时压缩](../../README.md#固定会话的闲时压缩)。`tests/harness.py` 用回环服务核对短缓存的显式许可、提前量、阈值、取消和摘要追加。服务商的缓存保留与计费另用实际用量回执核对。
 
 用同一长任务触发多次自动压缩，让子代理在压缩期间完成，再恢复主会话。对照 JSONL 和实际成果，检查原始目标、用户后续修正、已完成步骤和未完成事项是否保留，子代理结果是否遗漏或重复处理。
 
@@ -74,9 +76,7 @@ Windows 使用通知区域，Linux 使用 StatusNotifierItem 和 DBusMenu。没�
 
 ### 常驻进程的命令行控制
 
-当前 `cyberhand-harness` 只支持启动与唤回，`cyberhand-harness` skill 也缺少直接控制运行实例的路径。改完配置后，外部 Agent 需要操作浮窗或托盘才能重载，容易打断用户，也无法凭文件内容判断常驻进程实际使用的配置。
-
-后续先让命令行向同一用户、同一桌面会话的运行实例请求重载和查询状态。由实例返回实际结果、错误和非敏感的生效状态，明确区分未运行、忙碌、配置无效和成功。重载不抢焦点、不清空草稿、不误启第二个实例。同步补齐 skill 的操作示例和结果判断，验收有无托盘、浮窗打开和收起时均无需鼠标操作。
+使用[常驻程序控制命令](../../README.md#从命令行控制常驻程序)核对生效状态。`crates/harness/src/remote.rs` 通过本机 IPC 与同一用户和桌面的实例通信。`tests/harness.py` 在隔离桌面检查重载、配置失败、模型和思考强度、任务取消和内置 Agent 自查。无托盘时也可通过 [Harness Skill](../skills/cyberhand-harness/SKILL.md) 查阅指令。
 
 ### 把当前选择加入草稿
 
