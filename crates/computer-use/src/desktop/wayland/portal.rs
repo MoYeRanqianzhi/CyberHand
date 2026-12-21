@@ -234,10 +234,24 @@ impl Session {
             .and_then(|v| v.0.as_str())
             .context("portal returned no session handle")?;
         let path = Path::new(session.to_owned()).map_err(anyhow::Error::msg)?;
+        // CreateSession already allocated a resource. Keep Close armed
+        // while selecting devices and sources, including user cancellation
+        // of the final dialog or a failure to parse the returned streams.
+        let mut session = Self {
+            bus,
+            path,
+            streams: Vec::new(),
+            control,
+            metadata: false,
+            videos: Mutex::default(),
+            revoked: AtomicBool::new(false),
+        };
+        let bus = &session.bus;
+        let path = &session.path;
         if control {
             let mut input = PropMap::new();
             option(&mut input, "types", 3u32);
-            bus.request(REMOTE, "SelectDevices", input, |o| (&path, o), &cancelled)?;
+            bus.request(REMOTE, "SelectDevices", input, |o| (path, o), &cancelled)?;
         }
         let modes: u32 = bus.proxy().get(CAST, "AvailableCursorModes").unwrap_or(1);
         let metadata = modes & 4 != 0;
@@ -245,12 +259,12 @@ impl Session {
         option(&mut screen, "types", 1u32);
         option(&mut screen, "multiple", true);
         option(&mut screen, "cursor_mode", if metadata { 4u32 } else { 1 });
-        bus.request(CAST, "SelectSources", screen, |o| (&path, o), &cancelled)?;
+        bus.request(CAST, "SelectSources", screen, |o| (path, o), &cancelled)?;
         let reply = bus.request(
             interface,
             "Start",
             PropMap::new(),
-            |o| (&path, "", o),
+            |o| (path, "", o),
             &cancelled,
         )?;
         if control {
@@ -260,18 +274,10 @@ impl Session {
                 "desktop did not grant both keyboard and pointer control"
             );
         }
-        let streams = streams(&reply)?;
-        let session = Arc::new(Self {
-            bus,
-            path,
-            streams,
-            control,
-            metadata,
-            videos: Mutex::default(),
-            revoked: AtomicBool::new(false),
-        });
+        session.streams = streams(&reply)?;
+        session.metadata = metadata;
         session.check()?;
-        Ok(session)
+        Ok(Arc::new(session))
     }
 
     // Never guess the binding from a stream's enumeration order or a

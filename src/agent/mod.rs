@@ -21,7 +21,7 @@ use anyhow::{Context as _, Result, ensure};
 use cyberhand_agent_core::{
     self as core, Checkpoint, Compact, Context, History, Record, Runtime, Stats, Step, View,
 };
-use cyberhand_computer_use::{Computer, desktop::StopToken, operator::Operator};
+use cyberhand_computer_use::{Computer, desktop::StopToken};
 use cyberhand_model_api::{Client, ToolCall, Usage};
 pub use cyberhand_model_api::{Part, UnsupportedModality};
 use serde::Deserialize;
@@ -167,7 +167,9 @@ impl Environment {
         // enters the desktop, keep a single passive listener across model
         // requests, including the gaps between physical input operations.
         self.desktop_started.notified().await;
-        Operator::listen(&self.config.stop, self.shortcut.clone()).await
+        self.computer
+            .listen(&self.config.stop, self.shortcut.clone())
+            .await
     }
 
     fn native_search(&self, profile: &str) -> bool {

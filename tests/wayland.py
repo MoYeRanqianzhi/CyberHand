@@ -31,6 +31,7 @@ def window():
 
     loop = GLib.MainLoop()
     win = Gtk.Window(title="Wayland input fixture")
+    win.set_decorated(False)
     view = Gtk.DrawingArea()
 
     def draw(_, context, width, height):
@@ -59,7 +60,21 @@ def window():
     win.set_child(view)
     win.fullscreen()
     win.present()
-    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, lambda *_: loop.quit())
+    # Show another tiled toplevel only after measuring the full output.
+    # Sway keeps keyboard focus there until a press activates the canvas.
+    other = Gtk.Window(title="Other window")
+    other.set_decorated(False)
+    other.set_child(Gtk.Entry())
+
+    def command(*_):
+        if sys.stdin.readline().strip() == "split":
+            win.unfullscreen()
+            other.present()
+            return True
+        loop.quit()
+        return False
+
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)
     loop.run()
 
 
@@ -78,7 +93,7 @@ def desktop(root):
     # management request sent to it is exit. Every desktop action under
     # test, including screen reads, goes through the standalone binary.
     config = root / "sway.conf"
-    config.write_text("xwayland disable\nswaybg_command -\ndefault_border none\n"
+    config.write_text("xwayland disable\nswaybg_command -\ndefault_border none\nfocus_follows_mouse no\n"
                       "output HEADLESS-1 mode 1280x800 position 0 0 scale 1\n")
     env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), XDG_SESSION_TYPE="wayland",
                XDG_CURRENT_DESKTOP="sway", PATH=os.environ["PATH"], LANG="C.UTF-8",
@@ -101,7 +116,12 @@ def desktop(root):
                         except AssertionError as error:
                             raise AssertionError((event, events.read_text())) from error
                     received("size 1280 800")
-                    yield dict(env, CYBERHAND_HOME=str(root / "profile"), PATH=""), received
+                    def split():
+                        app.stdin.write(b"split\n")
+                        app.stdin.flush()
+                        received("size 640 800")
+
+                    yield dict(env, CYBERHAND_HOME=str(root / "profile"), PATH=""), received, split
                 finally:
                     app.stdin.close()
                     app.wait(timeout=5)
@@ -164,7 +184,6 @@ def exercise(binary, env, received):
     once("text", "A测🙂")
     for char in "A测🙂":
         received(f"key {ord(char)} 0")
-    log(wayland="ok", screen=frame.size, path=env["PATH"])
 
 
 def measure(binary, env, count, idle):
@@ -214,10 +233,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cyberhand-wayland-") as tmp:
         root = Path(tmp)
         binary = shutil.copy2(args.binary.resolve(), root / "cyberhand")
-        with desktop(root) as (env, received):
+        with desktop(root) as (env, received, split):
             exercise(binary, env, received)
             if args.samples:
                 measure(binary, env, args.samples, args.idle)
+            split()
+            invoke(binary, env, "--once", "click", "920", "360")
+            invoke(binary, env, "--once", "stroke", "--duration-ms", "350",
+                   "131", "212", "295", "450", "398", "577")
+            received("pressed 131.0 212.0")
+            received("released 398.0 577.0")
+            log(wayland="ok", screen=(1280, 800), path=env["PATH"])
 
 
 if __name__ == "__main__":

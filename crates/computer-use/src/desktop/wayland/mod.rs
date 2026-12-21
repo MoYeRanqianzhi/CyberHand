@@ -39,7 +39,10 @@ mod virtual_input;
 pub(super) use input::Native;
 pub(crate) use input::listen;
 
-pub(crate) fn active() -> bool {
+/// Whether this process selects native Wayland for desktop operations.
+/// This checks session configuration without connecting to a display,
+/// prompting for permission or testing individual protocol capabilities.
+pub fn active() -> bool {
     match env::var("XDG_SESSION_TYPE").as_deref() {
         Ok("wayland") => true,
         Ok("x11") => false,

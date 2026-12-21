@@ -129,11 +129,31 @@ impl Computer {
     /// task releases it on completion. Semantic indicators stay independent.
     ///
     /// The host must listen for cancellation between tasks, for example
-    /// with [Operator::listen], and drop pending work before releasing the
+    /// with [Self::listen], and drop pending work before releasing the
     /// pointer. [Self::execute] remains a one-shot operation.
     pub fn with_continuous_pointer(mut self) -> Self {
         self.continuous = Some(Arc::default());
         self
+    }
+
+    /// Listen across tasks, including revocation of an idle Wayland grant.
+    /// Use a fresh token for each listener. Individual operations still
+    /// need [Operator::run_until_stopped] or [Task::perform_batch].
+    pub async fn listen(&self, stop: &config::Stop, token: desktop::StopToken) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(pointer) = &self.continuous
+            && desktop::wayland::active()
+        {
+            let result = tokio::select! {
+                closed = pointer.revoked() => closed,
+                passive = Operator::listen(stop, token.clone()) => passive,
+            };
+            if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
+                token.trigger();
+            }
+            return result;
+        }
+        Operator::listen(stop, token).await
     }
 
     /// Restore the system pointer and release a retained lease. This does
@@ -224,7 +244,9 @@ impl Computer {
                 let (mut at, output) = if desktop::wayland::active() {
                     let grant = connection
                         .as_ref()
-                        .and_then(|link| link.cursor.grant.lock().unwrap().clone());
+                        .map(|link| &link.cursor)
+                        .or(self.continuous.as_deref())
+                        .and_then(|p| p.grant.borrow().clone());
                     desktop::wayland::query_pointer(grant).await?
                 } else {
                     self.observer.borrow_mut().pointer()?
@@ -300,7 +322,7 @@ impl Computer {
             && let Backend::Coordinate(d) = &op.backend
             && let Some(native) = d.wayland()
         {
-            *link.cursor.grant.lock().unwrap() = native.grant();
+            link.cursor.grant.send_replace(native.grant());
         }
         if keep
             && !interrupted
@@ -347,9 +369,17 @@ impl Computer {
         options.validate()?;
         let visible = style.visible(options.no_cursor)?;
         // Only the compositor can place a global cursor on Wayland.
-        // Leave the compositor's native cursor visible on Wayland.
+        // Refuse a required overlay instead of silently disabling it.
         #[cfg(target_os = "linux")]
-        let visible = visible && !desktop::wayland::active();
+        let visible = if desktop::wayland::active() {
+            ensure!(
+                !style.required,
+                "cursor.required needs an overlay unavailable on Wayland"
+            );
+            false
+        } else {
+            visible
+        };
         if let Some(detail) = options.cursor_detail {
             style.detail = detail;
         }
@@ -398,13 +428,10 @@ impl Computer {
                 device.select_primary();
             }
             #[cfg(target_os = "linux")]
-            if let Some(native) = device.wayland() {
-                if let Some(previous) = previous {
-                    native.resume(previous.grant.lock().unwrap().take())?;
-                }
-                if goal.is_some() {
-                    native.authorize(true).await?;
-                }
+            if let Some(native) = device.wayland()
+                && let Some(previous) = previous
+            {
+                native.resume(previous.grant.send_replace(None))?;
             }
             let display = device.capture_display();
             describe_region(info, &display.id, display.bounds());
@@ -614,6 +641,17 @@ impl Task<'_> {
             && self.operator.ui.get_mut().visible()
         {
             return pointer.present(self, result);
+        }
+        // Only a controller explicitly scoped to one run can retain its
+        // grant. Never keep video frames, physical devices or a lease in
+        // this slot, and never carry permission across a failed task.
+        #[cfg(target_os = "linux")]
+        if result.is_ok()
+            && let Some(pointer) = self.continuation
+            && let Backend::Coordinate(device) = &self.operator.backend
+            && let Some(native) = device.wayland()
+        {
+            pointer.grant.send_replace(native.grant());
         }
         let ui = self.operator.ui.get_mut();
         // A handoff or failed operation ends the burst. Destroy its window

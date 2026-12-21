@@ -44,11 +44,31 @@ pub(crate) struct Connection {
 #[derive(Default)]
 pub(crate) struct Presentation {
     #[cfg(target_os = "linux")]
-    pub(crate) grant: Mutex<Option<Arc<crate::desktop::wayland::Session>>>,
+    pub(crate) grant: tokio::sync::watch::Sender<Option<Arc<crate::desktop::wayland::Session>>>,
     shown: Mutex<Option<Presented>>,
 }
 
 impl Presentation {
+    // Only an idle owner watches this slot. A task takes its grant out of
+    // the slot before operating and monitors the session itself. Releasing
+    // the pointer must also wake this observer and drop its reference.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn revoked(&self) -> Result<()> {
+        let mut changes = self.grant.subscribe();
+        loop {
+            let current = changes.borrow_and_update().clone();
+            let Some(session) = current else {
+                changes.changed().await?;
+                continue;
+            };
+            tokio::select! {
+                biased;
+                changed = changes.changed() => changed?,
+                closed = session.closed() => return closed,
+            }
+        }
+    }
+
     pub fn owns_pointer(&self) -> bool {
         self.shown
             .lock()
@@ -125,7 +145,7 @@ impl Presentation {
 
     pub fn release(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        self.grant.lock().unwrap().take();
+        self.grant.send_replace(None);
         let previous = self.shown.lock().unwrap().take();
         if let Some(mut presented) = previous {
             presented.ui.finish()?;
@@ -205,7 +225,9 @@ impl Connection {
     /// A plain connection with neither resource waits only for IPC input.
     pub async fn idle(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some(session) = self.cursor.grant.get_mut().unwrap().clone() {
+        let grant = self.cursor.grant.borrow().clone();
+        #[cfg(target_os = "linux")]
+        if let Some(session) = grant {
             return session.closed().await;
         }
         if self.active() {

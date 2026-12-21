@@ -317,9 +317,6 @@ impl Native {
         self.check()?;
         Ok((self.client.borrow().events.active_window, 0))
     }
-    pub(in crate::desktop) fn pointer_window(&self) -> Result<u32> {
-        Ok(self.keyboard_target()?.0)
-    }
 
     pub(in crate::desktop) fn stroke_state(
         &self,
@@ -331,7 +328,7 @@ impl Native {
             && window != 0
         {
             ensure!(
-                self.pointer_window()? == window,
+                self.keyboard_target()?.0 == window,
                 "Wayland stroke source lost focus"
             );
         }

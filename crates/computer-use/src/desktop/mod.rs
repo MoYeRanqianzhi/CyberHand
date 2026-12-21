@@ -31,6 +31,8 @@ pub use linux::{ScreenCapture, displays, pointer};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};
+#[cfg(target_os = "linux")]
+pub use wayland::active as is_wayland;
 
 pub type Point = [i32; 2];
 
@@ -573,6 +575,25 @@ impl Desktop {
     pub fn size(&self) -> Point {
         self.capture_display().size()
     }
+
+    /// Request input before opening a capture stream for a control loop.
+    /// Wayland portals can then grant both operations in a single dialog.
+    /// A read-only observer should skip this step. Individual actions
+    /// already request the permissions they need after validation.
+    pub async fn authorize_input(&self) -> Result<()> {
+        self.native.interrupt.check()?;
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.wayland() {
+            // Upgrading a read-only grant changes the monitor binding.
+            // Never use a warm reader bound to the old portal session.
+            if n.grant().is_some_and(|s| !s.control) {
+                self.screenshots.take();
+            }
+            n.authorize(true).await?;
+            self.native.interrupt.check()?;
+        }
+        Ok(())
+    }
     pub(crate) fn local_coordinates(&self) -> bool {
         self.selected.is_some()
     }
@@ -793,8 +814,19 @@ impl Desktop {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
         self.target().await?;
-        let source = self.native.pointer_window()?;
-        let hold = self.down(button)?;
+        #[cfg(windows)]
+        let (source, hold) = (self.native.pointer_window()?, self.down(button)?);
+        #[cfg(target_os = "linux")]
+        let (source, hold) = match &self.native {
+            Native::X11(native) => (native.pointer_window()?, self.down(button)?),
+            Native::Wayland(native) => {
+                // A foreign toplevel reports keyboard focus, not the window
+                // under the pointer. A press can activate a different window.
+                // Pin that focus only after the seat acknowledges the press.
+                let hold = self.down(button)?;
+                (native.keyboard_target()?.0, hold)
+            }
+        };
         let start = Instant::now();
         let mut next_window_check = 100;
         let mut previous = points[0];
@@ -928,13 +960,7 @@ impl Desktop {
         let added_device = if let Some(n) = self.wayland()
             && !matches!(a, Action::Wait { .. })
         {
-            // Upgrading a read-only portal session replaces its monitor
-            // binding. A warm worker must not keep serving the old grant.
-            if n.grant().is_some_and(|s| !s.control) {
-                self.screenshots.take();
-            }
-            n.authorize(true).await?;
-            self.native.interrupt.check()?;
+            self.authorize_input().await?;
             let added = n
                 .prepare(
                     a.at().is_some() || matches!(a, Action::Scroll { .. }),

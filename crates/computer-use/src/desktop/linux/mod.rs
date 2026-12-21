@@ -218,7 +218,6 @@ impl Native {
         fn point(&self) -> Result<Point>;
         fn state(&self) -> Result<State>;
         fn keyboard_target(&self) -> Result<KeyboardTarget>;
-        fn pointer_window(&self) -> Result<u32>;
         fn stroke_state(&self,display:&Display,source:Option<u32>) -> Result<State>;
         fn move_to(&self,at:Point) -> Result<()>;
         fn button(&self,button:Button,down:bool) -> Result<()>;
