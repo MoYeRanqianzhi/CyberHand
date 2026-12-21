@@ -79,6 +79,9 @@ pub struct Canvas {
 }
 
 enum Presentation {
+    // The editor submits these pixels in its own surface. The menu
+    // needs a text texture, but no native window or independent clock.
+    Inline,
     Native {
         surface: Surface<'static>,
         #[cfg(windows)]
@@ -121,7 +124,18 @@ impl Canvas {
             _ => adapter(&instance, Some(&surface)).await?,
         };
         #[cfg(target_os = "linux")]
-        let (surface, adapter) = {
+        let (surface, adapter) = if crate::wayland() {
+            // Wayland has a composited surface even on a software
+            // renderer. Select a device that can present to that surface
+            // without consulting X11 visuals or sampling the desktop.
+            frame.matte = true;
+            let surface = instance.create_surface(window)?;
+            let gpu = match cached {
+                Some(gpu) if gpu.adapter.is_surface_supported(&surface) => gpu.adapter.clone(),
+                _ => adapter(&instance, Some(&surface)).await?,
+            };
+            (surface, gpu)
+        } else {
             // Some software Vulkan drivers accept an ARGB surface but
             // present only to 24-bit windows. EGL surfaces can also be
             // opaque-only. Preserve the same shader and let X11 composite
@@ -215,7 +229,8 @@ impl Canvas {
         }
         // A popup samples its own desktop region, never the pixels behind
         // the input bar. Native blur needs no second screen capture.
-        let bg = if frame.live() {
+        frame.matte = crate::wayland();
+        let bg = if frame.live() || frame.matte {
             None
         } else {
             Some(Backdrop::behind(&window, frame.scale)?)
@@ -223,6 +238,7 @@ impl Canvas {
         let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
         let instance = &renderer.gpu.instance;
         let presentation = match &self.presentation {
+            Presentation::Inline => unreachable!("only a window can own a panel"),
             Presentation::Native { config, .. } => {
                 #[cfg(windows)]
                 let surface = if let Some(layers) = &composition {
@@ -261,6 +277,7 @@ impl Canvas {
     pub fn resize(&mut self, size: PhysicalSize<u32>, line: &Line, frame: &Frame) -> Result<()> {
         self.renderer.resize_text(line);
         match &mut self.presentation {
+            Presentation::Inline => unreachable!("inline panels are rebuilt on resize"),
             Presentation::Native {
                 surface,
                 config,
@@ -282,7 +299,57 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
+        self.present(state, None)
+    }
+
+    /// A Wayland toplevel has no global origin. Put transient choices and
+    /// file previews on the same surface so they cannot cover the editor,
+    /// move to a different display, or take the text field's focus.
+    pub fn inline(
+        &self,
+        size: PhysicalSize<u32>,
+        mask: &[u8],
+        photo: Option<&image::RgbaImage>,
+    ) -> Self {
+        Self {
+            presentation: Presentation::Inline,
+            renderer: self.renderer.detail(size, mask, photo, None),
+        }
+    }
+
+    pub fn panel_size(&self) -> PhysicalSize<u32> {
+        PhysicalSize::new(self.renderer.text.width(), self.renderer.text.height())
+    }
+
+    pub fn draw_editor(
+        &mut self,
+        window: &Window,
+        size: PhysicalSize<u32>,
+        state: &Frame,
+        panel: Option<&crate::tooltip::Popup>,
+    ) -> Result<()> {
+        if !crate::wayland() {
+            return self.draw(state);
+        }
+        let Presentation::Native {
+            surface, config, ..
+        } = &mut self.presentation
+        else {
+            unreachable!("Wayland requires a native editor surface")
+        };
+        let height = size.height + panel.map_or(0, |p| p.canvas.panel_size().height);
+        if config.height != height || config.width != size.width {
+            let _ = window.request_inner_size(PhysicalSize::new(size.width, height));
+            config.width = size.width;
+            config.height = height;
+            surface.configure(&self.renderer.gpu.device, config);
+        }
+        self.present(state, panel)
+    }
+
+    fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<()> {
         let (surface, config) = match &mut self.presentation {
+            Presentation::Inline => return Ok(()),
             Presentation::Native {
                 surface,
                 config,
@@ -309,8 +376,27 @@ impl Canvas {
             }
             _ => bail!("lost the desktop graphics surface"),
         };
-        let encoder = self.renderer.encode(&frame.texture, state);
-        self.renderer.gpu.queue.submit([encoder.finish()]);
+        let queue = &self.renderer.gpu.queue;
+        if let Some(panel) = panel {
+            let size = panel.canvas.panel_size();
+            let w = size.width.min(config.width);
+            let h = config.height - size.height;
+            // The textures share one uniform buffer. Submit the first
+            // draw before writing the next layer's constants.
+            let editor = self
+                .renderer
+                .encode_area(&frame.texture, state, [0, 0, config.width, h]);
+            queue.submit([editor.finish()]);
+            let menu = panel.canvas.renderer.encode_area(
+                &frame.texture,
+                &panel.frame,
+                [(config.width - w) / 2, h, w, size.height],
+            );
+            queue.submit([menu.finish()]);
+        } else {
+            let encoder = self.renderer.encode(&frame.texture, state);
+            queue.submit([encoder.finish()]);
+        }
         frame.present();
         Ok(())
     }
@@ -354,6 +440,9 @@ pub struct Frame {
     pub composition: [f32; 2],
     pub action: Action,
     pub blend: DesktopBlend,
+    // Only native windows without access to a backdrop use the tint.
+    // Offscreen rendering can supply a texture on every desktop.
+    pub matte: bool,
     pub backdrop_fraction: f32,
     pub info: [f32; 2],
     // The preview uses logical pixels relative to its own window. A
@@ -381,9 +470,9 @@ pub struct Renderer {
     photos: Texture,
 }
 
-// Eleven aligned rows followed by eight vec4s of microphone levels precede
+// Twelve aligned rows followed by eight vec4s of microphone levels precede
 // the per-attachment array in the shader.
-const PARAMS: usize = 44;
+const PARAMS: usize = 48;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
 
@@ -839,7 +928,16 @@ impl Renderer {
     }
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
-        let height = target.height() - if f.live() { self.text.height() } else { 0 };
+        self.encode_area(target, f, [0, 0, target.width(), target.height()])
+    }
+
+    fn encode_area(
+        &self,
+        target: &Texture,
+        f: &Frame,
+        [x, y, width, total]: [u32; 4],
+    ) -> CommandEncoder {
+        let height = total - if f.live() { self.text.height() } else { 0 };
         let popup = f.info[0] > 0.;
         let [text_x, text_y] = text_origin(height, f.scale, self.text.height());
         // The first four rows contain pixel coordinates and state. Send the
@@ -847,7 +945,7 @@ impl Renderer {
         // exactly the same layout as the shader.
         let mut data = [0.; FRAME_FLOATS];
         data[..PARAMS].copy_from_slice(&[
-            target.width() as f32,
+            width as f32,
             height as f32,
             f.scale,
             f.seconds,
@@ -895,6 +993,10 @@ impl Renderer {
             f.light[1],
             f.light[2],
             u8::from(f.stale) as f32,
+            x as f32,
+            y as f32,
+            u8::from(f.matte) as f32,
+            0.,
         ]);
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
@@ -910,7 +1012,11 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        load: if y == 0 {
+                            LoadOp::Clear(Color::TRANSPARENT)
+                        } else {
+                            LoadOp::Load
+                        },
                         store: StoreOp::Store,
                     },
                 })],
@@ -918,13 +1024,17 @@ impl Renderer {
             });
             pass.set_pipeline(&self.gpu.pipeline);
             pass.set_bind_group(0, &self.bindings, &[]);
+            if width != target.width() || total != target.height() {
+                pass.set_viewport(x as f32, y as f32, width as f32, total as f32, 0., 1.);
+                pass.set_scissor_rect(x, y, width, total);
+            }
             pass.draw(0..3, 0..1);
             if items > 0 {
                 // The live swap chain has an extra glyph strip below
                 // the desktop. Project card quads into just the visible
                 // window or their upper edges clip at fractional DPI.
-                pass.set_viewport(0., 0., target.width() as f32, height as f32, 0., 1.);
-                pass.set_scissor_rect(0, 0, target.width(), height);
+                pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0., 1.);
+                pass.set_scissor_rect(x, y, width, height);
                 pass.draw(0..6, 1..items + 1);
             }
         }

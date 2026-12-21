@@ -117,7 +117,11 @@ impl Showcase {
             .current_monitor()
             .context("missing result monitor")?;
         let [left, top, right, bottom] = usable(&monitor);
-        let origin = parent.window.inner_position()?;
+        let origin = if crate::wayland() {
+            PhysicalPosition::default()
+        } else {
+            parent.window.inner_position()?
+        };
         let dpi = parent.frame.scale;
         let scale = dpi
             .min((right - left) as f32 / WIDTH)

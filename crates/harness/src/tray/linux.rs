@@ -49,7 +49,12 @@ impl Tray {
         // A bare X11 session can recall a parked draft without a panel or
         // even a session bus. Never let libdbus launch a helper program.
         let mut hash = DefaultHasher::new();
-        env::var_os("DISPLAY").hash(&mut hash);
+        if crate::wayland() {
+            env::var_os("XDG_RUNTIME_DIR").hash(&mut hash);
+            env::var_os("WAYLAND_DISPLAY").hash(&mut hash);
+        } else {
+            env::var_os("DISPLAY").hash(&mut hash);
+        }
         let service = format!("org.cyberhand.Harness.x{:x}", hash.finish());
         let address = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
         let Some(mut channel) = address

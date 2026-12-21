@@ -29,6 +29,10 @@ impl Lens {
         scale: f32,
     ) -> Backdrop {
         self.moved(position);
+        if crate::wayland() {
+            self.sample = None;
+            return Backdrop::empty();
+        }
         let [w, h] = full.size;
         match Backdrop::sample(full.at, w as u32, h as u32, scale) {
             Ok(bg) => {
@@ -40,11 +44,7 @@ impl Lens {
                 // the display disappears or denies a desktop read.
                 eprintln!("Desktop refraction unavailable: {error:#}");
                 self.sample = None;
-                Backdrop {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![0; 4],
-                }
+                Backdrop::empty()
             }
         }
     }
@@ -107,9 +107,22 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    // A transparent texel satisfies the shader binding without storing
+    // desktop content when the compositor owns placement and blending.
+    fn empty() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }
+    }
+
     /// Read before mapping the window. An already visible surface would feed
     /// the lettering and the highlights back through the blur.
     pub fn behind(window: &Window, scale: f32) -> Result<Self> {
+        if crate::wayland() {
+            return Ok(Self::empty());
+        }
         let origin = window.inner_position()?;
         let size = window.inner_size();
         Self::sample([origin.x, origin.y], size.width, size.height, scale)

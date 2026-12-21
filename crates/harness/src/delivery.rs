@@ -487,7 +487,7 @@ impl Window {
         voice: Voice,
         gpu: Option<&Graphics>,
     ) -> Result<Self> {
-        let point = cyberhand::desktop::pointer().ok().map(|(p, _)| p);
+        let point = crate::placement::pointer();
         let monitor = monitor_at(events, point).context("missing result display")?;
         let [l, t, r, b] = usable(&monitor);
         let photo = card
@@ -720,7 +720,11 @@ impl Window {
         self.window.request_redraw();
     }
 
-    fn event(&mut self, event: WindowEvent) -> Result<Decision> {
+    fn event(
+        &mut self,
+        event: WindowEvent,
+        clipboard: &crate::clipboard::Clipboard,
+    ) -> Result<Decision> {
         match event {
             WindowEvent::RedrawRequested => self.canvas.draw(&self.frame)?,
             WindowEvent::CloseRequested => return Ok(Decision::Close),
@@ -812,9 +816,9 @@ impl Window {
                             if let Some((prev, _)) = self.copied.take() {
                                 self.copy_label(prev, None);
                             }
-                            let ok = self.page.files[i].to_str().is_some_and(|text| {
-                                crate::clipboard::copy(&self.window, text).is_ok()
-                            });
+                            let ok = self.page.files[i]
+                                .to_str()
+                                .is_some_and(|text| clipboard.copy(&self.window, text).is_ok());
                             self.copy_label(i, Some(ok));
                             self.copied = Some((i, Instant::now() + Duration::from_secs(2)));
                         }
@@ -982,7 +986,7 @@ impl App {
 
     pub fn delivery_event(&mut self, _events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
         let view = self.delivery.as_mut().unwrap();
-        match view.event(event)? {
+        match view.event(event, &self.clipboard)? {
             Decision::Stay => return Ok(()),
             Decision::CancelVoice => {
                 if view.transcription.take().is_some() {
@@ -1060,7 +1064,7 @@ impl App {
             Decision::Microphone => return Ok(()),
         }
         #[cfg(target_os = "linux")]
-        if view.window.has_focus() {
+        if !crate::wayland() && view.window.has_focus() {
             // The next question can also be submitted with Enter. Let
             // the event loop finish processing this window's focus loss.
             view.restore_focus();

@@ -34,7 +34,7 @@ pub struct Popup {
 #[derive(Default)]
 pub struct Tooltip {
     waiting: Option<(u64, Instant)>,
-    visible: Option<Popup>,
+    pub(super) visible: Option<Popup>,
 }
 
 impl Tooltip {
@@ -117,6 +117,10 @@ impl Popup {
     /// Menus and questions need a keyboard target. An X11 override-redirect
     /// surface has no window manager to handle an activation request.
     pub fn focus(window: &Window) -> Result<()> {
+        if crate::wayland() {
+            window.focus_window();
+            return Ok(());
+        }
         #[cfg(windows)]
         crate::focus::activate(window);
         #[cfg(target_os = "linux")]
@@ -139,7 +143,7 @@ impl Popup {
     // over the editor even when the list is wider than its text field.
     pub fn open(
         events: &ActiveEventLoop,
-        parent: &Window,
+        parent: &Arc<Window>,
         canvas: &Canvas,
         scale: f32,
         contents: Contents,
@@ -147,6 +151,20 @@ impl Popup {
         photo: Option<&image::RgbaImage>,
     ) -> Result<Self> {
         let size = PhysicalSize::new(contents.width, contents.height);
+        let mut frame = Frame {
+            scale,
+            info: contents.info,
+            ..Default::default()
+        };
+        if crate::wayland() {
+            frame.matte = true;
+            parent.request_redraw();
+            return Ok(Self {
+                window: parent.clone(),
+                canvas: canvas.inline(size, &contents.mask, photo),
+                frame,
+            });
+        }
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
         let [left, top, right, bottom] = usable(&monitor);
@@ -163,11 +181,6 @@ impl Popup {
             y.clamp(top, (bottom - size.height as i32).max(top)),
         );
         let window = Self::window(events, at, size, false, center.is_some())?;
-        let mut frame = Frame {
-            scale,
-            info: contents.info,
-            ..Default::default()
-        };
         let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
         Self::present(window, canvas, frame)
     }
