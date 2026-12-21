@@ -123,9 +123,10 @@ impl Activation {
     }
     pub fn trigger(&self) -> Result<()> {
         // Only the last dependency wakes the next node. A graph change
-        // can deactivate the target before the port is disconnected.
+        // can deactivate the target before the port is disconnected. A
+        // late notification must never wrap an already drained counter.
         let pending = self.state.atom(16);
-        if pending.fetch_sub(1, Ordering::AcqRel) == 1
+        if pending.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1)
             && self
                 .state
                 .atom(0)
