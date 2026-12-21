@@ -241,6 +241,11 @@ class Question(BaseHTTPRequestHandler):
             self.server.transcribed.set()
             return self.respond({"text": "inserted"})
         payload = json.loads(body)
+        if self.path == "/v1/responses":
+            self.server.responses.put(payload)
+            call = dict(type="function_call", call_id=uuid.uuid4().hex, name="handoff",
+                        arguments=json.dumps(dict(completed=True, text="effort checked")))
+            return self.respond(dict(status="completed", output=[call]))
         assert self.path == "/v1/chat/completions" and payload["model"] == "test"
         assert payload.get("reasoning_effort") == "high"
         if hasattr(self.server, "pending"):
@@ -444,6 +449,19 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     control("retry", error="cannot_continue")
     assert control("focus")["visible"]
     until(focused, "remote focus did not show the editor")
+    if isinstance(desk, Xvfb):
+        # Keep the draft while using the keyboard-only command line.
+        # This profile's list is Default, Low, High with High selected.
+        gesture("press", "ctrl+/")
+        enter("effort")
+        gesture("press", "up")
+        gesture("press", "s")
+        until(lambda: control("status")["effort"] == "low", "S did not apply a temporary level")
+        assert settings.read_text() == saved
+        gesture("press", "ctrl+/")
+        enter("effort high")
+        until(lambda: control("status")["effort"] == "high", "Enter did not restore high")
+        assert "keep this comment" in settings.read_text()
     assert not control("hide")["visible"]
     until(restored, "remote hide did not return focus")
     times = []
@@ -462,12 +480,49 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     # A second launch must focus the first process and preserve the draft.
     assert launch().wait(timeout=10) == 0
     until(focused, "second launch lost the editor")
-    gesture("press", "enter")
+    if isinstance(desk, Xvfb):
+        # A second editor on the same private screen acts as the competing
+        # application. Its own profile and display name isolate its IPC.
+        # It has no hotkeys and cannot receive the original question.
+        other_home = root / "second"
+        other_home.mkdir()
+        keys = control("status")["shortcuts"]
+        (other_home / "app.json").write_text(json.dumps(dict.fromkeys(keys)))
+        other_env = dict(env, CYBERHAND_HOME=str(other_home),
+                         DISPLAY=(env["DISPLAY"].split(".")[0] if "." in env["DISPLAY"]
+                                  else env["DISPLAY"] + ".0"))
+        other = subprocess.Popen([app], cwd=app.parent, env=other_env, creationflags=flags)
+
+        def compete():
+            assert other.poll() is None
+            return desk.focused(other.pid, title)
+
+        until(compete, "competing editor did not take focus")
+        assert send("--no-cursor", "press", "alt+x")["status"] == "ok"
+    else:
+        gesture("press", "enter")
     until(lambda: focused(card), "question did not obtain focus")
     assert control("status")["waiting_for_reply"]
     control("reload", error="busy")
     control("new", error="busy")
     assert focused(card)
+    if isinstance(desk, Xvfb):
+        def switch_away():
+            subprocess.run([app, "focus"], env=other_env, capture_output=True, check=True, timeout=10)
+            until(compete, "cannot return to competing editor")
+
+        switch_away()
+        assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
+        until(lambda: focused(card), "Alt+Z failed to return to the pending question")
+        assert control("status")["waiting_for_reply"]
+        switch_away()
+        for action, value in [("text", "/quit"), ("press", "enter")]:
+            assert compete() and send("--no-cursor", action, value)["status"] == "ok"
+        assert other.wait(timeout=12) == 0
+        if not focused(card):
+            assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
+            until(lambda: focused(card), "lost question after closing the competing editor")
+        log(unfocused_submit="ok", draft_commands="ok", temporary_effort="ok", question_focus="ok")
     gesture("press", "down", card)
     previous = desk.foreground()
     gesture("press", "enter", card, dismiss=True)
@@ -678,6 +733,39 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         close()
         log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok",
             queued_handoff="no focus change")
+
+        # Inspect the wire payload, independently of the cached selection
+        # in the tray, the shared CLI setting and the task receipt.
+        server.responses = Queue()
+        catalog["providers"]["local"]["models"].append(
+            dict(id="response", api="openai", efforts=["low", "medium", "high"], default_effort="low"))
+        (root / "models.json").write_text(json.dumps(catalog))
+        settings.write_text(json.dumps(dict(model="local/response", efforts={"local/response": "high"})))
+        proc = launch()
+        until(focused, "Responses editor did not open")
+
+        def verify_effort(level):
+            assert control("status")["effort"] == level
+            enter("check-" + level)
+            payload = server.responses.get(timeout=12)
+            assert payload["model"] == "response" and "reasoning_effort" not in payload
+            assert payload["reasoning"]["effort"] == level
+            settled()
+            assert control("usage")["metrics"]["effort"] == level
+            wake()
+
+        verify_effort("high")
+        control("effort", "medium", "--temporary")
+        verify_effort("medium")
+        control("reload")
+        verify_effort("high")
+        enter("/effort default")
+        until(lambda: control("status")["effort"] == "low", "default effort did not apply")
+        verify_effort("low")
+        assert json.loads(settings.read_text())["efforts"]["local/response"] is None
+        assert server.responses.empty()
+        close()
+        log(responses_effort=["high", "medium", "high", "low"])
 
         if virtual_mic:
             # The private server has only a sine generator. Select its
