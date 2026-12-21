@@ -29,6 +29,12 @@ from benchmark import log, observe_idle, resources
 from resident import connection, environment, flags, service
 
 
+# Logical editor coordinates. True means the desktop below the glass
+# should receive the pointer, including at the resting attachment slot.
+MARGINS = [(12, 60, True), (37, 33, True), (311, 19, True), (585, 87, True),
+           (611, 60, True), (114, 104, True), (311, 60, False)]
+
+
 def until(predicate, message, timeout=12):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -80,6 +86,30 @@ class Windows:
 
     def focused(self, pid, title):
         return self.visible(pid, title) == self.foreground()
+
+    @staticmethod
+    def check_glass(hwnd):
+        """Ask Windows which process owns each point without clicking other apps."""
+        from ctypes import wintypes as w
+        user = c.windll.user32
+        user.SetThreadDpiAwarenessContext.restype = user.WindowFromPoint.restype = w.HWND
+        # Ensure negative origins and mixed monitor scales are measured
+        # in the same physical desktop pixels as the editor's region.
+        previous = user.SetThreadDpiAwarenessContext(c.c_void_p(-4))
+        assert previous
+        try:
+            rect = w.RECT()
+            assert hwnd and user.GetWindowRect(w.HWND(hwnd), c.byref(rect))
+            scale = user.GetDpiForWindow(w.HWND(hwnd)) / 96
+            assert scale and abs(rect.right - rect.left - 624 * scale) <= 1
+            for x, y, through in MARGINS:
+                pt = w.POINT(rect.left + round(x * scale), rect.top + round(y * scale))
+                target = user.WindowFromPoint(pt)
+                # A private desktop without a shell may have no window
+                # beneath this pixel. The center must still hit the editor.
+                assert (target != hwnd) == through, (x, y, target, hwnd)
+        finally:
+            assert user.SetThreadDpiAwarenessContext(c.c_void_p(previous))
 
     def request_exit(self, process):
         # Only on a failed check, ask this child's hidden tray owner to
@@ -477,10 +507,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     else:
         until(focused, "first editor did not appear", 30)
         log(cold_focus_ms=round((time.perf_counter_ns() - start) / 1e6, 3), **resources(proc.pid))
-        margins = [(12, 60, True), (37, 33, True), (311, 19, True), (585, 87, True),
-                   (611, 60, True), (114, 104, True), (311, 60, False)]
         receiver = desk.receiver()
-        desk.check_glass(receiver, send, margins)
+        desk.check_glass(receiver, send, MARGINS)
         desk.lib.XDestroyWindow(desk.display, receiver)
     gesture("text", "first-draft")
     hide(hold=True)
@@ -523,9 +551,20 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     assert not control("hide")["visible"]
     until(restored, "remote hide did not return focus")
     times = []
-    for _ in range(samples):
+    for count in range(1, samples + 1):
         times.append(wake())
+        if isinstance(desk, Windows):
+            # Keep the editor visible past its first paint so the live
+            # background sampler actually runs between hide requests.
+            # Neither the dwell nor the probe is part of the wake time.
+            desk.check_glass(desk.visible(proc.pid, title))
+            time.sleep(.125)
         hide()
+        if isinstance(desk, Windows) and count in (5, samples):
+            import psutil
+            memory = psutil.Process(proc.pid).memory_info()
+            log(hidden_after_wakes=count, private_mib=round(memory.private / 2**20, 2),
+                working_set_mib=round(memory.rss / 2**20, 2))
     log(samples=samples, wake_p50_ms=round(statistics.median(times), 3),
         wake_p95_ms=round(sorted(times)[math.ceil(.95 * samples) - 1], 3))
     if idle:
@@ -650,7 +689,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         receiver = desk.receiver(alpha=True)
         proc = launch()
         until(focused, "keyboard test window did not open")
-        desk.check_glass(receiver, send, margins)
+        desk.check_glass(receiver, send, MARGINS)
         assert control("pin", first)["pinned_session"] == first
         (root / "case sample.txt").write_text("attachment-value-842")
         gesture("press", "up")
