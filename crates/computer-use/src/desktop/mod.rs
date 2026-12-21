@@ -968,7 +968,7 @@ impl Desktop {
                 )
                 .await?;
             if matches!(a, Action::Scroll { at: None, .. }) {
-                n.prepare_scroll(self.selected.as_ref())?;
+                n.observe_pointer(self.selected.as_ref())?;
             }
             added
         } else {

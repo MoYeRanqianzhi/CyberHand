@@ -272,10 +272,10 @@ impl Native {
         Ok(())
     }
 
-    // Scrolling without --at does not issue a motion. Establish cursor
-    // observation first, before any modifiers go down. Never substitute a
-    // previously requested position for the current selected output.
-    pub(in crate::desktop) fn prepare_scroll(&self, selected: Option<&Display>) -> Result<()> {
+    // Establish takeover observation for actions that do not move the
+    // pointer themselves. An untargeted scroll on a selected output
+    // additionally needs proof that the pointer is on that display.
+    pub(in crate::desktop) fn observe_pointer(&self, selected: Option<&Display>) -> Result<()> {
         self.check()?;
         if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.pointer(&mut self.client.borrow_mut())?;
@@ -507,23 +507,75 @@ impl Native {
         Ok(())
     }
 
+    fn portal_symbol(&self, session: &Session, symbol: u32) -> Result<()> {
+        if let Some(input) = session.input()? {
+            let (code, shift) = input.stroke(symbol)?;
+            let keys = if shift {
+                vec![virtual_input::code("shift")?, code]
+            } else {
+                vec![code]
+            };
+            HeldKeys::press(keys, |key, down| self.key(key, down))?.release()
+        } else {
+            let send = |state: u32| {
+                session.notify("NotifyKeyboardKeysym", |p, o| (p, o, symbol as i32, state))
+            };
+            send(1)?;
+            send(0).inspect_err(|e| ReleaseErrors::note(&self.controls.releases.key, e))
+        }
+    }
+
     pub(in crate::desktop) async fn type_text(&self, text: &str) -> Result<()> {
         let target = self.keyboard_target()?;
         // Mutter acknowledges NotifyKeyboardKeysym even when a symbol
-        // is absent from the current layout. Commit the entire string
-        // through the foreground editor before sending any keyboard events.
+        // is absent from the current layout. Prefer a single verified edit.
+        // Only a definite absence of an editable interface can fall through
+        // to keyboard composition. Never replay a possibly delivered edit.
         if self.direct.borrow().is_none()
             && !text.is_ascii()
             && std::env::var("XDG_CURRENT_DESKTOP")
                 .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("GNOME")))
         {
             self.portal()?.check()?;
-            return crate::access::insert_focused(
+            if crate::access::insert_focused(
                 self.controls.interrupt.token(),
                 text_chars(text).collect(),
             )
             .await
-            .context("GNOME Unicode text needs a focused AT-SPI editable field");
+            .context("cannot verify the focused GNOME text field")?
+            {
+                return Ok(());
+            }
+            // Editors supporting Ctrl+Shift+U take a hex code point
+            // followed by Space. Never use Enter as the terminator or
+            // turn a multiline edit into a series of form submissions.
+            ensure!(
+                !text.chars().any(char::is_control),
+                "Unicode keyboard input needs single-line text"
+            );
+            self.observe_pointer(None)?;
+            let session = self.portal()?;
+            let chord = self.resolve_keys(["ctrl", "shift", "u"].into_iter())?;
+            for ch in text.chars() {
+                ensure!(
+                    self.keyboard_target()? == target,
+                    "Wayland keyboard focus changed"
+                );
+                if ch.is_ascii() {
+                    self.portal_symbol(&session, ch as u32)?;
+                } else {
+                    HeldKeys::press(chord.clone(), |key, down| self.key(key, down))?.release()?;
+                    for digit in format!("{:x} ", ch as u32).bytes() {
+                        ensure!(
+                            self.keyboard_target()? == target,
+                            "Wayland keyboard focus changed"
+                        );
+                        self.portal_symbol(&session, digit.into())?;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            return Ok(());
         }
         let mut symbols = text_chars(text).map(linux::keysym).peekable();
         while symbols.peek().is_some() {
@@ -543,23 +595,7 @@ impl Native {
                     k.type_symbol(&mut self.client.borrow_mut(), index)?;
                 } else {
                     let session = self.portal()?;
-                    if let Some(input) = session.input()? {
-                        let (code, shift) = input.stroke(symbol)?;
-                        let keys = if shift {
-                            vec![virtual_input::code("shift")?, code]
-                        } else {
-                            vec![code]
-                        };
-                        HeldKeys::press(keys, |key, down| self.key(key, down))?.release()?;
-                    } else {
-                        let send = |state: u32| {
-                            session
-                                .notify("NotifyKeyboardKeysym", |p, o| (p, o, symbol as i32, state))
-                        };
-                        send(1)?;
-                        send(0)
-                            .inspect_err(|e| ReleaseErrors::note(&self.controls.releases.key, e))?;
-                    }
+                    self.portal_symbol(&session, symbol)?;
                 }
                 tokio::task::yield_now().await;
             }

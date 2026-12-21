@@ -222,6 +222,16 @@ impl Backend {
         job: &Job,
     ) -> Result<Snapshot> {
         let (w, owner) = self.select(target, job)?;
+        self.window_snapshot(w, owner, query, job)
+    }
+
+    fn window_snapshot(
+        &self,
+        w: Window,
+        owner: Owner,
+        query: Option<Query>,
+        job: &Job,
+    ) -> Result<Snapshot> {
         let app = &owner.app.clone();
         let mut pending = vec![(owner.path.clone(), 0)];
         let mut snapshot = Snapshot::new(w, owner, query);
@@ -479,13 +489,20 @@ impl Backend {
     // Never search by title, activate a window, or write to the clipboard.
     // A focus change, ambiguous selection or unconfirmed edit ends the
     // operation. Retrying a delivered prefix could duplicate private text.
-    pub(super) fn insert_focused(&self, text: &str, job: &Job) -> Result<()> {
+    pub(super) fn insert_focused(&self, text: &str, job: &Job) -> Result<bool> {
         let target = Target::default();
+        let windows = self.windows(job)?;
+        // Some applications publish no tree, or leave FOCUSED on a
+        // background editor. Never address such an object directly.
+        if !windows.iter().any(|(w, _)| w.active) {
+            return Ok(false);
+        }
+        let (window, owner) = target.select(windows)?;
         let query = Query {
             focused: true,
             ..Query::default()
         };
-        let snapshot = self.snapshot(&target, Some(query), job)?;
+        let snapshot = self.window_snapshot(window, owner, Some(query), job)?;
         let owner = &snapshot.index.owner;
         let [key] = &snapshot.index.keys[..] else {
             bail!("expected one focused text field")
@@ -495,7 +512,6 @@ impl Backend {
         ensure!(
             info.enabled()
                 && info.supports(TEXT)
-                && info.supports(EDIT)
                 && has(&info.state, EDITABLE)
                 && !has(&info.state, READ_ONLY),
             "the focused control cannot accept Unicode text through AT-SPI"
@@ -509,6 +525,14 @@ impl Backend {
             );
             job.check()
         };
+        if !info.supports(EDIT) {
+            check()?;
+            ensure!(
+                info.role != 40,
+                "cannot verify Unicode input in a password field"
+            );
+            return Ok(false);
+        }
         let count = || editor.get::<i32>(TEXT, "CharacterCount");
         let caret = || editor.get::<i32>(TEXT, "CaretOffset");
         let (selections,): (i32,) = editor.method_call(TEXT, "GetNSelections", ())?;
@@ -556,7 +580,7 @@ impl Backend {
             ensure!(ok, "editor rejected the new caret position");
             job.confirm(|| Ok(caret()? == next))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn act(
