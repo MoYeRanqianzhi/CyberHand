@@ -3,6 +3,8 @@
 #[cfg(windows)]
 #[path = "access/windows.rs"]
 mod native;
+#[cfg(windows)]
+pub use native::selected_text;
 #[cfg(target_os = "linux")]
 #[path = "access/linux.rs"]
 mod native;

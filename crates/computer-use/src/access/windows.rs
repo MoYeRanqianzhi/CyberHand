@@ -132,6 +132,57 @@ impl Drop for Apartment {
     }
 }
 
+/// Read the highlighted text of a foreground HWND on an MTA worker.
+/// A selection is never inferred from the control's value or clipboard.
+/// Refuse password fields, multiple ranges and providers that lose focus.
+pub fn selected_text(hwnd: isize) -> Result<String> {
+    // SAFETY: The HWND is an opaque value checked against the foreground
+    // window. All interfaces stay on this thread and drop before COM.
+    unsafe {
+        ensure!(
+            hwnd != 0 && GetForegroundWindow() as isize == hwnd,
+            "window lost focus"
+        );
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _apartment = Apartment;
+        let ui: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        ui.SetAutoSetFocus(false)?;
+        ui.SetConnectionTimeout(600)?;
+        ui.SetTransactionTimeout(700)?;
+        let focus = ui.GetFocusedElement()?;
+        ensure!(!focus.CurrentIsPassword()?.as_bool(), "protected field");
+        // Browser renderers can live in a separate process. Compare the
+        // actual UIA ancestry rather than assuming that a PID is a window.
+        let root = ui.ElementFromHandle(HWND(hwnd as _))?;
+        let walker = ui.RawViewWalker()?;
+        let mut current = focus.clone();
+        for _ in 0..64 {
+            if ui.CompareElements(&current, &root)?.as_bool() {
+                let pattern: IUIAutomationTextPattern =
+                    focus.GetCurrentPatternAs(UIA_TextPatternId)?;
+                let ranges = pattern.GetSelection()?;
+                ensure!(ranges.Length()? == 1, "select one text range");
+                let text = String::try_from(ranges.GetElement(0)?.GetText(16385)?)?;
+                ensure!(
+                    !text.trim().is_empty() && text.len() <= 16384,
+                    "invalid selection size"
+                );
+                ensure!(
+                    GetForegroundWindow() as isize == hwnd
+                        && ui
+                            .CompareElements(&focus, &ui.GetFocusedElement()?)?
+                            .as_bool()
+                        && !focus.CurrentIsPassword()?.as_bool(),
+                    "selection changed"
+                );
+                return Ok(text);
+            }
+            current = walker.GetParentElement(&current)?;
+        }
+        bail!("selection outside foreground window")
+    }
+}
+
 pub(super) struct Backend {
     automation: IUIAutomation2,
     tree: IUIAutomationCacheRequest,

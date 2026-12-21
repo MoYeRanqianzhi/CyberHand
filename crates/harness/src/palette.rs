@@ -257,7 +257,18 @@ impl Panel {
                 }
             });
             panel.rows.sort_by_key(|item| {
-                match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower).unwrap_or(4)
+                let rank = match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower)
+                    .unwrap_or(4);
+                // A longer command sharing a prefix should not displace
+                // the shorter completion. Keep catalog order for arguments.
+                (
+                    rank,
+                    if !argument && rank == 1 {
+                        item.label.len()
+                    } else {
+                        0
+                    },
+                )
             });
             panel.selected = panel
                 .rows

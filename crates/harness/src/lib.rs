@@ -1353,8 +1353,8 @@ impl App {
                 return Ok(());
             }
             Shortcut::Focus => return self.focus_surface(events),
-            Shortcut::Attach => {
-                if let Err(error) = self.select_files() {
+            Shortcut::Attach | Shortcut::Quote => {
+                if let Err(error) = self.select_previous(shortcut == Shortcut::Quote) {
                     eprintln!("Cannot start file selection: {error}");
                 }
                 return Ok(());
@@ -2134,8 +2134,8 @@ impl ApplicationHandler<Event> for App {
                 self.check(events, result);
                 None
             }
-            Event::Selection(source, start, files) => {
-                let result = self.finish_selection(events, source, start, files);
+            Event::Selection(source, start, selection) => {
+                let result = self.finish_selection(events, source, start, selection);
                 self.check(events, result);
                 None
             }

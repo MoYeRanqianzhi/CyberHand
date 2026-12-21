@@ -15,6 +15,7 @@ pub const SUPER: u8 = 8;
 pub enum Shortcut {
     Wake,
     Attach,
+    Quote,
     Focus,
     ForceStop,
     ToggleInput,
@@ -25,7 +26,7 @@ pub enum Shortcut {
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Wake,
         Self::Attach,
         Self::ForceStop,
@@ -35,12 +36,14 @@ impl Shortcut {
         Self::Pause,
         Self::Resume,
         Self::Retake,
+        Self::Quote,
     ];
 
     pub fn field(self) -> &'static str {
         match self {
             Self::Wake => "wake",
             Self::Attach => "attach",
+            Self::Quote => "quote",
             Self::ForceStop => "force_stop",
             Self::Focus => "focus",
             Self::ToggleInput => "toggle_input",
@@ -65,6 +68,10 @@ impl Shortcut {
                 chord.modifiers |= SHIFT;
                 b'X'
             }
+            Self::Quote => {
+                chord.modifiers |= SHIFT;
+                b'Q'
+            }
             Self::ToggleInput => b'S',
             Self::VoiceOnce => b'V',
             Self::Pause => b' ',
@@ -88,7 +95,11 @@ pub enum Scope {
 impl Scope {
     pub fn accepts(self, shortcut: Shortcut) -> bool {
         match shortcut {
-            Shortcut::Wake | Shortcut::Attach | Shortcut::Focus | Shortcut::ForceStop => true,
+            Shortcut::Wake
+            | Shortcut::Attach
+            | Shortcut::Focus
+            | Shortcut::ForceStop
+            | Shortcut::Quote => true,
             Shortcut::ToggleInput | Shortcut::VoiceOnce => self != Self::Text,
             Shortcut::Pause => self == Self::Listening,
             Shortcut::Resume => self == Self::Paused,

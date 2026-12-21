@@ -1,16 +1,34 @@
-//! Import the foreground file view's selection before focusing the editor.
+//! Import one selection from the foreground application into the draft.
 //! No synthetic keystroke or clipboard mutation may be part of this path.
-use crate::{App, focus::Previous, tray::Event};
+use crate::{App, clipboard::Clip, focus::Previous, tray::Event};
 use anyhow::{Context, Result};
 use std::{path::PathBuf, time::Instant};
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
-    pub fn select_files(&mut self) -> Result<()> {
-        if self.selecting || self.engine.preparing {
+    pub fn select_previous(&mut self, quote: bool) -> Result<()> {
+        if self.selecting
+            || self.engine.preparing
+            || self.engine.dictation.is_some()
+            || self.pending_question()
+        {
             return Ok(());
         }
-        let Some(source) = Previous::capture() else {
+        let editing = self.preview.as_ref().filter(|v| v.window.has_focus());
+        let target = if let Some(view) = editing {
+            // A slash command already owns focus. Return to the precise
+            // window that was active on entry, without synthesizing Copy.
+            if let Some(origin) = view.previous {
+                origin.restore(&view.window);
+            }
+            view.previous
+        } else {
+            Previous::capture()
+        };
+        let Some(source) = target else {
+            if let Some(view) = &mut self.preview {
+                view.notice("请先在应用中选择内容", "Select content in an app first");
+            }
             return Ok(());
         };
         // A shell extension can block a COM call. Only one outstanding
@@ -18,10 +36,25 @@ impl App {
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
         let start = Instant::now();
         std::thread::Builder::new()
-            .name("file-selection".into())
+            .name("desktop-selection".into())
             .spawn(move || {
-                let files = selected(source);
-                let _ = proxy.send_event(Event::Selection(source, start, files));
+                // Some window managers acknowledge activation on the next
+                // event turn. Bound this wait and never follow a new target.
+                while Previous::capture() != Some(source) && start.elapsed().as_millis() < 160 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let value = if Previous::capture() != Some(source) {
+                    Err(anyhow::anyhow!("selection window lost focus"))
+                } else if quote {
+                    #[cfg(windows)]
+                    let text = cyberhand_computer_use::access::selected_text(source.handle);
+                    #[cfg(target_os = "linux")]
+                    let text = crate::clipboard::selected_text(source.target);
+                    text.map(Clip::Text)
+                } else {
+                    selected(source).map(Clip::Files)
+                };
+                let _ = proxy.send_event(Event::Selection(source, start, value));
             })?;
         self.selecting = true;
         Ok(())
@@ -32,12 +65,14 @@ impl App {
         events: &ActiveEventLoop,
         source: Previous,
         start: Instant,
-        files: Result<Vec<PathBuf>>,
+        selection: Result<Clip>,
     ) -> Result<()> {
         self.selecting = false;
         // Ignore a delayed answer after the user switched applications,
         // edited a different draft or started submitting this one.
         if self.engine.preparing
+            || self.engine.dictation.is_some()
+            || self.pending_question()
             || start.elapsed().as_secs() >= 2
             || self.preview.as_ref().is_some_and(|v| v.changed > start)
             || Previous::capture() != Some(source)
@@ -46,12 +81,23 @@ impl App {
         }
         self.show(events)?;
         let view = self.preview.as_mut().unwrap();
-        let added = files.is_ok_and(|paths| view.input.attach_files(paths));
+        let added = match selection {
+            Ok(Clip::Files(paths)) => view.input.attach_files(paths),
+            Ok(Clip::Text(text)) if !text.trim().is_empty() && text.len() <= 16384 => {
+                // Quote marks keep slash-prefixed selections literal. The
+                // result remains editable and cannot send itself.
+                if view.input.native() {
+                    view.input.toggle_voice();
+                }
+                view.input.insert_plain(&format!("“{text}”"))
+            }
+            _ => false,
+        };
         view.update();
         if !added && !view.input.overflow {
             view.notice(
-                "没有可添加的选中文件，请拖入文件",
-                "No new selected files. Drag files here",
+                "未取得可用选区，请检查选择或手动粘贴",
+                "No usable selection. Check the selection or paste",
             );
         }
         Ok(())

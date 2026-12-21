@@ -176,6 +176,31 @@ class Xvfb:
         assert abs(width - 624 * scale) <= 1
         return str(x + width - round(65 * scale)), str(y + round(60 * scale))
 
+    def select_text(self, receiver, text):
+        """Serve PRIMARY from this test application's own window on Xvfb."""
+        x, d = self.lib, self.display
+        x.XSetSelectionOwner(d, 1, receiver, 0)
+        x.XSetInputFocus(d, receiver, 1, 0)
+        x.XSync(d, False)
+        assert self.foreground() == receiver.value
+        self.baseline = receiver.value
+
+        def serve():
+            # XSelectionRequestEvent and XSelectionEvent are Xlib records,
+            # with one native word per field in the event union.
+            event = (c.c_long * 24)()
+            if not x.XCheckTypedWindowEvent(d, receiver, 30, c.byref(event)):
+                return False
+            requestor, selection, target, prop, stamp = event[5:10]
+            assert selection == 1 and target == x.XInternAtom(d, b"UTF8_STRING", 0)
+            payload = text.encode("utf-8")
+            x.XChangeProperty(d, requestor, prop, target, 8, 0, payload, len(payload))
+            reply = (c.c_long * 24)(31, 0, 1, 0, requestor, selection, target, prop, stamp)
+            assert x.XSendEvent(d, requestor, False, 0, c.byref(reply))
+            x.XFlush(d)
+            return True
+        return serve
+
     def receiver(self, alpha=False):
         """A separate X client under the glass records actual button events."""
         x, d = self.lib, self.display
@@ -931,6 +956,24 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert "pasted-cut-me" in turn.text
         turn.finish("keyboard-clipboard")
         settled()
+        previous_baseline = desk.baseline
+        receiver = desk.receiver()
+        serve = desk.select_text(receiver, "/quit selected 7593")
+        wake()
+        enter("/quote")
+        until(serve, "application did not request PRIMARY")
+        until(focused, "editor did not return after quoting")
+        assert server.pending.empty()
+        gesture("press", "end")
+        gesture("text", "-edited")
+        gesture("press", "enter")
+        turn = next_request()
+        assert "/quit selected 7593" in turn.text and "-edited" in turn.text
+        turn.finish("selection")
+        settled()
+        desk.lib.XDestroyWindow(desk.display, receiver)
+        desk.lib.XSync(desk.display, False)
+        desk.baseline = previous_baseline
         wake()
         close()
         log(short_cache="opt-in only", threshold="inclusive", compaction="ok", cancel_summary="ok",

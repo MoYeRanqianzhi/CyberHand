@@ -24,6 +24,7 @@ pub struct AppSettings {
     pub idle_compact: Option<crate::context::IdleCompact>,
     pub wake: Option<Wake>,
     pub attach: Option<Wake>,
+    pub quote: Option<Wake>,
     pub focus: Option<Wake>,
     pub force_stop: Option<Wake>,
     pub toggle_input: Option<Wake>,
@@ -50,6 +51,7 @@ impl Default for AppSettings {
             idle_compact: None,
             wake: Some(Wake::default()),
             attach: Some(Shortcut::Attach.preset()),
+            quote: None,
             focus: Some(Shortcut::Focus.preset()),
             force_stop: Some(Shortcut::ForceStop.preset()),
             toggle_input: Some(Shortcut::ToggleInput.preset()),
@@ -79,6 +81,7 @@ impl AppSettings {
         match kind {
             Shortcut::Wake => &self.wake,
             Shortcut::Attach => &self.attach,
+            Shortcut::Quote => &self.quote,
             Shortcut::Focus => &self.focus,
             Shortcut::ForceStop => &self.force_stop,
             Shortcut::ToggleInput => &self.toggle_input,
@@ -94,6 +97,7 @@ impl AppSettings {
         let binding = match kind {
             Shortcut::Wake => &mut self.wake,
             Shortcut::Attach => &mut self.attach,
+            Shortcut::Quote => &mut self.quote,
             Shortcut::Focus => &mut self.focus,
             Shortcut::ForceStop => &mut self.force_stop,
             Shortcut::ToggleInput => &mut self.toggle_input,
@@ -552,6 +556,16 @@ impl Controls {
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
             ("attach", self.tr("选择文件", "Choose a file"), Attach),
+            (
+                "selected",
+                self.tr("附加所选文件", "Attach selected files"),
+                Key(Shortcut::Attach),
+            ),
+            (
+                "quote",
+                self.tr("引用所选文字", "Quote selected text"),
+                Key(Shortcut::Quote),
+            ),
             (
                 "move",
                 self.tr("用方向键移动输入框", "Move editor with arrows"),

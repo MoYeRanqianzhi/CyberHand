@@ -32,7 +32,7 @@ pub enum Event {
     Selection(
         crate::focus::Previous,
         std::time::Instant,
-        anyhow::Result<Vec<std::path::PathBuf>>,
+        anyhow::Result<crate::clipboard::Clip>,
     ),
     Paste(
         winit::window::WindowId,

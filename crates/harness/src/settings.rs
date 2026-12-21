@@ -147,6 +147,7 @@ impl Controls {
             (Shortcut::Pause, "暂停录音", "Pause recording"),
             (Shortcut::Resume, "继续录音", "Resume recording"),
             (Shortcut::Retake, "重录", "Record again"),
+            (Shortcut::Quote, "引用所选文字", "Quote selected text"),
         ] {
             rows.push(Item {
                 hint: self
@@ -267,7 +268,11 @@ impl Controls {
         rows.push(Item::new(
             format!(
                 "{} {}",
-                self.tr("恢复", "Restore"),
+                if shortcut == Shortcut::Quote {
+                    self.tr("使用", "Use")
+                } else {
+                    self.tr("恢复", "Restore")
+                },
                 shortcut.preset().label()
             ),
             apply(Some(shortcut.preset())),

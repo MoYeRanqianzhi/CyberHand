@@ -196,6 +196,14 @@ pub fn selected_files(window: u32) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn selected_text(window: u32) -> Result<String> {
+    match selection(true, Some(window))? {
+        Clip::Text(text) => Ok(text),
+        _ => bail!("expected a text selection"),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
     use rustix::event::{PollFd, PollFlags, poll};
     use std::time::{Duration, Instant};
@@ -271,7 +279,7 @@ fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
         "text/plain;charset=utf-8",
         "text/plain",
     ] {
-        if (source.is_some() && name != "text/uri-list")
+        if (source.is_some() && !text_only && name != "text/uri-list")
             || (text_only && matches!(name, "text/uri-list" | "image/png"))
         {
             continue;
