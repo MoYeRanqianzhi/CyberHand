@@ -25,6 +25,7 @@ use tokio::{
     io::{Interest, unix::AsyncFd},
     sync::{oneshot, watch},
 };
+use wayland_client::protocol::wl_seat::{Capability, WlSeat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1 as top, zwlr_foreign_toplevel_manager_v1 as manager,
@@ -97,12 +98,14 @@ impl Native {
         let mut client = Client::open()?;
         let direct = if virtual_input::supported(&client) {
             client.bind::<manager::ZwlrForeignToplevelManagerV1>(3);
-            let devices = Devices::new(&client)?;
-            client.sync()?;
-            Some(devices)
+            Some(Devices::new(&client)?)
         } else {
+            // A seat advertises device capabilities without a subscription
+            // to key events. Read them even on an already authorized seat.
+            client.bind::<WlSeat>(7);
             None
         };
+        client.sync()?;
         Ok(Self {
             controls: Controls::default(),
             displays: client.displays.clone(),
@@ -216,17 +219,21 @@ impl Native {
     }
 
     pub(in crate::desktop) async fn prepare(&self, pointer: bool, keyboard: bool) -> Result<bool> {
-        if pointer
-            && let Some(session) = self.grant()
-            && session.needs_mapping(&self.client.borrow())
-        {
-            tokio::task::spawn_blocking(move || session.connect_input()).await??;
-            self.check()?;
-        }
         let added = if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.prepare(&mut self.client.borrow_mut(), pointer, keyboard)?
         } else {
-            false
+            // On a headless seat the first NotifyKeyboardKeysym can
+            // create the keyboard and deliver the key in the same turn.
+            // Bind the authorized EIS device before sending the first key.
+            let session = self.portal()?;
+            let empty = keyboard
+                && self.client.borrow().events.seat_caps & Capability::Keyboard.bits() == 0;
+            let connect = session.needs_eis(&self.client.borrow(), pointer, empty);
+            if connect {
+                tokio::task::spawn_blocking(move || session.connect_input()).await??;
+                self.check()?;
+            }
+            empty && connect
         };
         if added {
             // wl_display.sync only synchronizes our own connection.
@@ -272,10 +279,9 @@ impl Native {
         Ok(())
     }
 
-    // Establish takeover observation for actions that do not move the
-    // pointer themselves. An untargeted scroll on a selected output
-    // additionally needs proof that the pointer is on that display.
-    pub(in crate::desktop) fn observe_pointer(&self, selected: Option<&Display>) -> Result<()> {
+    // An untargeted scroll on a selected output needs proof that the
+    // pointer is on that display before any wheel events are sent.
+    pub(in crate::desktop) fn prepare_scroll(&self, selected: Option<&Display>) -> Result<()> {
         self.check()?;
         if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.pointer(&mut self.client.borrow_mut())?;
@@ -507,6 +513,17 @@ impl Native {
         Ok(())
     }
 
+    // The virtual keyboard provides its own symbol map. Portal input
+    // uses the user's layout and may acknowledge a missing keysym without
+    // typing it. Reject the whole string before any prefix can be sent.
+    pub(in crate::desktop) fn validate_text(&self, text: &str) -> Result<()> {
+        ensure!(
+            self.direct.borrow().is_some() || portal_text(text),
+            "Wayland portal text supports printable ASCII, Tab and line breaks only"
+        );
+        Ok(())
+    }
+
     fn portal_symbol(&self, session: &Session, symbol: u32) -> Result<()> {
         if let Some(input) = session.input()? {
             let (code, shift) = input.stroke(symbol)?;
@@ -527,56 +544,6 @@ impl Native {
 
     pub(in crate::desktop) async fn type_text(&self, text: &str) -> Result<()> {
         let target = self.keyboard_target()?;
-        // Mutter acknowledges NotifyKeyboardKeysym even when a symbol
-        // is absent from the current layout. Prefer a single verified edit.
-        // Only a definite absence of an editable interface can fall through
-        // to keyboard composition. Never replay a possibly delivered edit.
-        if self.direct.borrow().is_none()
-            && !text.is_ascii()
-            && std::env::var("XDG_CURRENT_DESKTOP")
-                .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("GNOME")))
-        {
-            self.portal()?.check()?;
-            if crate::access::insert_focused(
-                self.controls.interrupt.token(),
-                text_chars(text).collect(),
-            )
-            .await
-            .context("cannot verify the focused GNOME text field")?
-            {
-                return Ok(());
-            }
-            // Editors supporting Ctrl+Shift+U take a hex code point
-            // followed by Space. Never use Enter as the terminator or
-            // turn a multiline edit into a series of form submissions.
-            ensure!(
-                !text.chars().any(char::is_control),
-                "Unicode keyboard input needs single-line text"
-            );
-            self.observe_pointer(None)?;
-            let session = self.portal()?;
-            let chord = self.resolve_keys(["ctrl", "shift", "u"].into_iter())?;
-            for ch in text.chars() {
-                ensure!(
-                    self.keyboard_target()? == target,
-                    "Wayland keyboard focus changed"
-                );
-                if ch.is_ascii() {
-                    self.portal_symbol(&session, ch as u32)?;
-                } else {
-                    HeldKeys::press(chord.clone(), |key, down| self.key(key, down))?.release()?;
-                    for digit in format!("{:x} ", ch as u32).bytes() {
-                        ensure!(
-                            self.keyboard_target()? == target,
-                            "Wayland keyboard focus changed"
-                        );
-                        self.portal_symbol(&session, digit.into())?;
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
-            return Ok(());
-        }
         let mut symbols = text_chars(text).map(linux::keysym).peekable();
         while symbols.peek().is_some() {
             let chunk: Vec<_> = symbols.by_ref().take(128).collect();
@@ -657,6 +624,11 @@ impl Native {
         }
         result
     }
+}
+
+fn portal_text(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\r' | b'\n'))
 }
 
 impl Session {
@@ -759,6 +731,17 @@ pub(crate) async fn listen(stop: &Stop, token: StopToken) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_text_checks_the_complete_string_before_typing() {
+        assert!(portal_text("Hello, World! 123\r\nNext\tline."));
+        assert!(portal_text(
+            &String::from_utf8((32..=126).collect()).unwrap()
+        ));
+        for suffix in ["中文", "…", "🙂", "\x1b", "\x7f"] {
+            assert!(!portal_text(&format!("{}{suffix}", "a".repeat(129))));
+        }
+    }
 
     #[test]
     fn validate_stop_names_before_opening_the_session() {

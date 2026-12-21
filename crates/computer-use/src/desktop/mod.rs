@@ -205,6 +205,9 @@ pub enum Action {
         modifiers: Vec<Modifier>,
         action: Box<Action>,
     },
+    /// Type into the focused application. Wayland portal input accepts
+    /// printable ASCII, tabs and line breaks. Native virtual keyboards
+    /// can additionally supply their own Unicode keymaps.
     Text {
         text: String,
     },
@@ -888,7 +891,7 @@ impl Desktop {
         }
         hold.release()
     }
-    /// Validate a complete chord against the active keyboard map without
+    /// Validate a chord or the backend's text repertoire without
     /// sending input. Batch callers can reject a malformed final gesture
     /// before delivering any earlier ones. Execution resolves it again.
     pub fn validate_keys(&self, action: &Action) -> Result<()> {
@@ -898,6 +901,12 @@ impl Desktop {
     }
 
     fn gesture_keys(&self, a: &Action, modifiers: &[Modifier]) -> Result<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        if let Action::Text { text } = a
+            && let Some(n) = self.wayland()
+        {
+            n.validate_text(text)?;
+        }
         match a {
             Action::Press { key } | Action::Hold { key, .. } => self
                 .native
@@ -968,7 +977,7 @@ impl Desktop {
                 )
                 .await?;
             if matches!(a, Action::Scroll { at: None, .. }) {
-                n.observe_pointer(self.selected.as_ref())?;
+                n.prepare_scroll(self.selected.as_ref())?;
             }
             added
         } else {

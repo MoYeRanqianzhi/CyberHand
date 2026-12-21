@@ -352,13 +352,14 @@ impl Session {
     }
 
     // Legacy absolute motion may be checked against logical portal
-    // bounds but interpreted as video pixels by the compositor. Select
-    // the mapped region protocol before the first event on a scaled seat.
-    pub(super) fn needs_mapping(&self, client: &Client) -> bool {
+    // bounds but interpreted as video pixels by the compositor. A new
+    // keyboard also needs EIS on an empty seat. Both changes retire all
+    // D-Bus input, so keep the pointer usable by requiring a mapping ID.
+    pub(super) fn needs_eis(&self, client: &Client, pointer: bool, new_keyboard: bool) -> bool {
         self.control
             && self.input.get().is_none()
             && client.events.outputs.iter().enumerate().any(|(i, o)| {
-                o.pixels() != o.logical_size()
+                (new_keyboard || (pointer && o.pixels() != o.logical_size()))
                     && self.stream(client, i).is_ok_and(|s| s.mapping.is_some())
             })
     }

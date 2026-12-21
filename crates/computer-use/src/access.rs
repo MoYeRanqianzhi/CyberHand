@@ -421,13 +421,6 @@ async fn native_call<T: Send + 'static>(
     .context("accessibility timed out. Inspect the control before retrying")?
 }
 
-// False means the foreground editor is not exposed through EditableText
-// and no edit was attempted. A provider error is never safe to retry.
-#[cfg(target_os = "linux")]
-pub(crate) async fn insert_focused(stop: StopToken, text: String) -> Result<bool> {
-    native_call(stop, move |backend, job| backend.insert_focused(&text, job)).await
-}
-
 // Keep the resolved element on the native thread while the overlay draws.
 // A disconnected caller cannot authorize a pending operation. There is no
 // second lookup by name, cached rectangle or physical pointer fallback.

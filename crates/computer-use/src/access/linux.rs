@@ -222,16 +222,6 @@ impl Backend {
         job: &Job,
     ) -> Result<Snapshot> {
         let (w, owner) = self.select(target, job)?;
-        self.window_snapshot(w, owner, query, job)
-    }
-
-    fn window_snapshot(
-        &self,
-        w: Window,
-        owner: Owner,
-        query: Option<Query>,
-        job: &Job,
-    ) -> Result<Snapshot> {
         let app = &owner.app.clone();
         let mut pending = vec![(owner.path.clone(), 0)];
         let mut snapshot = Snapshot::new(w, owner, query);
@@ -483,104 +473,6 @@ impl Backend {
             }
         }
         Ok(())
-    }
-
-    // Insert at the current caret or replace only the selected text.
-    // Never search by title, activate a window, or write to the clipboard.
-    // A focus change, ambiguous selection or unconfirmed edit ends the
-    // operation. Retrying a delivered prefix could duplicate private text.
-    pub(super) fn insert_focused(&self, text: &str, job: &Job) -> Result<bool> {
-        let target = Target::default();
-        let windows = self.windows(job)?;
-        // Some applications publish no tree, or leave FOCUSED on a
-        // background editor. Never address such an object directly.
-        if !windows.iter().any(|(w, _)| w.active) {
-            return Ok(false);
-        }
-        let (window, owner) = target.select(windows)?;
-        let query = Query {
-            focused: true,
-            ..Query::default()
-        };
-        let snapshot = self.window_snapshot(window, owner, Some(query), job)?;
-        let owner = &snapshot.index.owner;
-        let [key] = &snapshot.index.keys[..] else {
-            bail!("expected one focused text field")
-        };
-        ensure!(!snapshot.truncated, "cannot verify the focused text field");
-        let (editor, info) = self.resolve(&target, owner, key, job)?;
-        ensure!(
-            info.enabled()
-                && info.supports(TEXT)
-                && has(&info.state, EDITABLE)
-                && !has(&info.state, READ_ONLY),
-            "the focused control cannot accept Unicode text through AT-SPI"
-        );
-        self.check_modal(owner, job)?;
-        let window = self.element(&owner.app, &owner.path)?;
-        let check = || -> Result<()> {
-            ensure!(
-                has(&states(&window)?, ACTIVE) && has(&states(&editor)?, FOCUSED),
-                "keyboard focus changed during text input"
-            );
-            job.check()
-        };
-        if !info.supports(EDIT) {
-            check()?;
-            ensure!(
-                info.role != 40,
-                "cannot verify Unicode input in a password field"
-            );
-            return Ok(false);
-        }
-        let count = || editor.get::<i32>(TEXT, "CharacterCount");
-        let caret = || editor.get::<i32>(TEXT, "CaretOffset");
-        let (selections,): (i32,) = editor.method_call(TEXT, "GetNSelections", ())?;
-        let (start, end) = match selections {
-            0 => {
-                let at = caret()?;
-                (at, at)
-            }
-            1 => {
-                let (a, b): (i32, i32) = editor.method_call(TEXT, "GetSelection", (0i32,))?;
-                (a.min(b), a.max(b))
-            }
-            _ => bail!("cannot type over multiple selections"),
-        };
-        let before = count()?;
-        let length = i32::try_from(text.chars().count())?;
-        let inserted = before
-            .checked_add(length)
-            .context("invalid editor character count")?;
-        ensure!(
-            0 <= start && start <= end && end <= before,
-            "invalid text selection"
-        );
-        let unconfirmed = "text input unconfirmed. Inspect the field before retrying";
-        check()?;
-        // The length on the wire is in UTF-8 bytes. All caret and
-        // selection offsets count Unicode characters instead.
-        let (ok,): (bool,) = editor
-            .method_call(EDIT, "InsertText", (end, text, text.len() as i32))
-            .map_err(|_| anyhow::anyhow!(unconfirmed))?;
-        ensure!(ok, "editor rejected text input");
-        job.confirm(|| Ok(count()? == inserted))?;
-        if start != end {
-            // Preserve the old selection if inserting failed or the
-            // application truncated the input at a field length limit.
-            check()?;
-            let (ok,): (bool,) = editor.method_call(EDIT, "DeleteText", (start, end))?;
-            ensure!(ok, "could not replace selected text");
-            job.confirm(|| Ok(count()? == inserted - (end - start)))?;
-        }
-        let next = start + length;
-        if caret()? != next {
-            check()?;
-            let (ok,): (bool,) = editor.method_call(TEXT, "SetCaretOffset", (next,))?;
-            ensure!(ok, "editor rejected the new caret position");
-            job.confirm(|| Ok(caret()? == next))?;
-        }
-        Ok(true)
     }
 
     pub(super) fn act(
