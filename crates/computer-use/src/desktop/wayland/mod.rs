@@ -30,7 +30,14 @@ use wayland_protocols::{
 };
 
 mod capture;
+mod pipewire;
+mod portal;
 pub(super) use capture::Capture;
+pub(crate) use portal::Session;
+mod input;
+mod virtual_input;
+pub(super) use input::Native;
+pub(crate) use input::listen;
 
 pub(crate) fn active() -> bool {
     match env::var("XDG_SESSION_TYPE").as_deref() {
@@ -63,6 +70,7 @@ struct Events {
     synced: bool,
     changed: bool,
     live: bool,
+    active_window: u32,
     frame: capture::Frame,
 }
 

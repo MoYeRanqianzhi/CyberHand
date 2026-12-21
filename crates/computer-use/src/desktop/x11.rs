@@ -1,5 +1,5 @@
 use super::{
-    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, key_index,
+    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, linux::keysym,
     stop::Sequence, text_chars,
 };
 use crate::config::Stop;
@@ -39,8 +39,7 @@ pub(crate) struct Native {
     map_changed: Cell<bool>,
     press_marker: Cell<Atom>,
     stop: RefCell<Option<Binding>>,
-    pub(super) interrupt: StopSource,
-    pub(super) releases: ReleaseErrors,
+    pub(super) controls: super::linux::Controls,
 }
 
 struct Binding {
@@ -880,8 +879,10 @@ impl Native {
             map_changed: Cell::new(false),
             press_marker: Cell::new(x11rb::NONE),
             stop: RefCell::default(),
-            interrupt,
-            releases: ReleaseErrors::default(),
+            controls: super::linux::Controls {
+                interrupt,
+                releases: ReleaseErrors::default(),
+            },
         })
     }
 
@@ -897,7 +898,7 @@ impl Native {
         if let Some(binding) = self.stop.borrow_mut().as_mut()
             && binding.sequence.event(key, down, time)
         {
-            self.interrupt.token().trigger();
+            self.controls.interrupt.token().trigger();
         }
     }
 
@@ -928,7 +929,7 @@ impl Native {
     // of injection, even within a single poll of a multi-key gesture.
     fn before_input(&self) -> Result<()> {
         self.drain(&[])?;
-        self.interrupt.check()
+        self.controls.interrupt.check()
     }
 
     fn drain_keys(
@@ -1105,7 +1106,7 @@ impl Native {
                         expiry = None;
                     }
                 }
-                self.interrupt.check()?;
+                self.controls.interrupt.check()?;
                 std::task::ready!(fd.poll_read_ready(cx))?.clear_ready();
             }
         })
@@ -1382,7 +1383,7 @@ impl Native {
         let pressed = down.check();
         let released = up
             .and_then(|request| Ok(request.check()?))
-            .inspect_err(|e| ReleaseErrors::note(&self.releases.button, e));
+            .inspect_err(|e| ReleaseErrors::note(&self.controls.releases.button, e));
         pressed?;
         released
     }
@@ -1429,7 +1430,7 @@ impl Native {
             self.key_transition(n, true)
         } else {
             self.key_transition(n, false)
-                .inspect_err(|e| ReleaseErrors::note(&self.releases.key, e))
+                .inspect_err(|e| ReleaseErrors::note(&self.controls.releases.key, e))
         }
     }
 
@@ -1515,7 +1516,7 @@ impl Native {
                 }
                 Err(error) => {
                     if !down {
-                        ReleaseErrors::note(&self.releases.key, &error);
+                        ReleaseErrors::note(&self.controls.releases.key, &error);
                     }
                     result = result.and(Err(error));
                 }
@@ -1597,15 +1598,6 @@ impl Native {
             temporary.restore()?;
         }
         Ok(())
-    }
-}
-
-fn keysym(ch: char) -> u32 {
-    match ch {
-        '\n' => 0xff0d,
-        '\t' => 0xff09,
-        _ if ch as u32 > 255 => 0x01000000 | ch as u32,
-        _ => ch as u32,
     }
 }
 
@@ -1696,29 +1688,7 @@ impl Layout {
     }
 
     fn resolve(&self, s: &str) -> Result<u8> {
-        let sym = match s {
-            "ctrl" | "control" => 0xffe3,
-            "alt" => 0xffe9,
-            "shift" => 0xffe1,
-            "super" | "win" | "meta" => 0xffeb,
-            "enter" | "return" => 0xff0d,
-            "space" => 32,
-            "tab" => 0xff09,
-            "esc" | "escape" => 0xff1b,
-            "backspace" => 0xff08,
-            "delete" => 0xffff,
-            "insert" => 0xff63,
-            "home" => 0xff50,
-            "end" => 0xff57,
-            "left" => 0xff51,
-            "up" => 0xff52,
-            "right" => 0xff53,
-            "down" => 0xff54,
-            "pageup" => 0xff55,
-            "pagedown" => 0xff56,
-            _ if s.len() == 1 => u32::from(s.as_bytes()[0]),
-            _ => 0xffbe + u32::from(key_index(s)?),
-        };
+        let sym = super::linux::named_keysym(s)?;
         self.key(sym)
             .filter(|(_, shift)| !*shift)
             .map(|(key, _)| key)
@@ -1793,7 +1763,7 @@ impl TemporaryKeys<'_> {
         }
         let rows = std::mem::take(&mut self.rows);
         self.clear(rows)
-            .inspect_err(|e| ReleaseErrors::note(&self.native.releases.layout, e))
+            .inspect_err(|e| ReleaseErrors::note(&self.native.controls.releases.layout, e))
     }
 }
 impl Drop for TemporaryKeys<'_> {

@@ -1,7 +1,7 @@
 //! The encoder borrows a native screen surface directly. The RTC writer
 //! requests one access unit at a time, so a slow peer cannot build a queue
 //! of stale frames or force a reference frame to be discarded mid-stream.
-use crate::desktop::{Display, Point, ScreenCapture};
+use crate::desktop::{CaptureSource, Point};
 use anyhow::{Context, Result, ensure};
 use openh264::{
     OpenH264API, Timestamp,
@@ -81,18 +81,18 @@ impl Video {
 }
 
 pub(super) async fn stream(
-    display: Display,
+    source: CaptureSource,
     track: &TrackLocalStaticRTP,
     frames: &Cell<usize>,
 ) -> Result<super::Finish> {
     let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut screen = ScreenCapture::for_display(&display)?;
+        let mut screen = source.open()?;
         #[cfg(windows)]
         screen.prepare_stream();
         let mut video = Video::new(screen.size())?;
         let start = Instant::now();
-        // COM/GDI and X11 state stay on one thread. Dropping the stream
+        // Platform capture state stays on one thread. Dropping the stream
         // wakes blocking_recv immediately and cancels any unsent request.
         while let Some(reply) = work.blocking_recv() {
             if reply.is_closed() {

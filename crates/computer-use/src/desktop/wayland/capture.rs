@@ -1,11 +1,13 @@
 //! Copy the selected output into compositor-writable shared memory. A new
 //! ext session guarantees a frame even on a completely static desktop.
 //! Reuse the allocation and never attach a buffer still being written.
-use super::{Client, CopyManager, Display, Events, Point, Region, Sources};
+use super::{
+    Client, CopyManager, Display, Events, Point, Region, Sources, pipewire::Video, portal::Session,
+};
 use anyhow::{Context, Result, ensure};
 use memmap2::Mmap;
 use rustix::fs::{MemfdFlags, memfd_create};
-use std::{fs::File, os::fd::AsFd};
+use std::{fs::File, os::fd::AsFd, sync::Arc};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{
@@ -112,7 +114,17 @@ impl Drop for Buffer {
     }
 }
 
+pub(super) fn direct(c: &Client) -> bool {
+    c.global::<Sources>().is_some() && c.global::<CopyManager>().is_some()
+        || c.global::<Screencopy>().is_some()
+}
+
 enum Method {
+    Portal {
+        video: Arc<Video>,
+        session: Arc<Session>,
+        current: Arc<Vec<u8>>,
+    },
     Ext(Sources, CopyManager),
     Wlr(Screencopy),
 }
@@ -141,7 +153,10 @@ pub(in crate::desktop) struct Capture {
 }
 
 impl Capture {
-    pub(in crate::desktop) fn open(selected: Option<(&Display, Region)>) -> Result<Self> {
+    pub(in crate::desktop) fn open(
+        selected: Option<(&Display, Region)>,
+        grant: Option<Arc<Session>>,
+    ) -> Result<Self> {
         let client = Client::open()?;
         let (display, region) = selected.unwrap_or_else(|| {
             let d = client.primary();
@@ -149,13 +164,26 @@ impl Capture {
         });
         display.check_region(region)?;
         let index = client.index(display)?;
-        let method = match (client.bind::<Sources>(1), client.bind::<CopyManager>(1)) {
-            (Some(sources), Some(copy)) => Method::Ext(sources, copy),
-            _ => Method::Wlr(
-                client
-                    .bind::<Screencopy>(3)
-                    .context("Wayland compositor requires a screen cast portal")?,
-            ),
+        let method = if grant.is_some() || !direct(&client) {
+            let session = match grant {
+                Some(session) => session,
+                None => Session::open(false, || false)?,
+            };
+            let video = session.video(&client, index)?;
+            Method::Portal {
+                session,
+                video,
+                current: Arc::default(),
+            }
+        } else {
+            match (client.bind::<Sources>(1), client.bind::<CopyManager>(1)) {
+                (Some(sources), Some(copy)) => Method::Ext(sources, copy),
+                _ => Method::Wlr(
+                    client
+                        .bind::<Screencopy>(3)
+                        .context("Wayland compositor requires a screen cast portal")?,
+                ),
+            }
         };
         let shm = client
             .bind::<WlShm>(1)
@@ -194,7 +222,33 @@ impl Capture {
         let output = &c.events.outputs[self.index];
         let q = c.queue.handle();
         c.events.frame = Frame::default();
-        let pending = match &self.method {
+        let pending = match &mut self.method {
+            Method::Portal {
+                session,
+                video,
+                current,
+            } => {
+                session.check()?;
+                *current = video.frame()?;
+                // A frozen last image must never survive a revoked grant
+                // or a monitor reconfiguration during negotiation.
+                c.sync()?;
+                session.check()?;
+                return convert(
+                    current,
+                    pixels,
+                    pixels[0] as usize * 4,
+                    pixels,
+                    Region {
+                        at: offset,
+                        size: area.size,
+                    },
+                    0,
+                    false,
+                    false,
+                    &mut self.packed,
+                );
+            }
             Method::Ext(manager, copy) => {
                 let source = manager.create_source(&output.object, &q, ());
                 let session = copy.create_session(&source, Options::empty(), &q, ());
@@ -468,7 +522,7 @@ mod tests {
     fn compositor_frames() -> Result<()> {
         ensure!(std::env::var("CYBERHAND_TEST_WAYLAND").as_deref() == Ok("1"));
         for legacy in [false, true] {
-            let mut c = Capture::open(None)?;
+            let mut c = Capture::open(None, None)?;
             if legacy {
                 let Some(manager) = c.client.bind::<Screencopy>(3) else {
                     continue;

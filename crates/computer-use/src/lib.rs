@@ -279,6 +279,14 @@ impl Computer {
             Err(e) => Err(e),
         };
         let interrupted = status.as_ref().is_err_and(|e| e.is::<Takeover>());
+        #[cfg(target_os = "linux")]
+        if status.is_ok()
+            && let Some(link) = connection.as_ref()
+            && let Backend::Coordinate(d) = &op.backend
+            && let Some(native) = d.wayland()
+        {
+            *link.cursor.grant.lock().unwrap() = native.grant();
+        }
         if keep
             && !interrupted
             && (status.is_ok() || continuing)
@@ -323,6 +331,10 @@ impl Computer {
     ) -> Result<Task<'a>> {
         options.validate()?;
         let visible = style.visible(options.no_cursor)?;
+        // Only the compositor can place a global cursor on Wayland.
+        // Leave the compositor's native cursor visible on Wayland.
+        #[cfg(target_os = "linux")]
+        let visible = visible && !desktop::wayland::active();
         if let Some(detail) = options.cursor_detail {
             style.detail = detail;
         }
@@ -369,6 +381,15 @@ impl Computer {
                 device.select_display(id)?;
             } else if goal.is_some() {
                 device.select_primary();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(native) = device.wayland() {
+                if let Some(previous) = previous {
+                    native.resume(previous.grant.lock().unwrap().take())?;
+                }
+                if goal.is_some() {
+                    native.authorize(true).await?;
+                }
             }
             let display = device.capture_display();
             describe_region(info, &display.id, display.bounds());
@@ -590,7 +611,7 @@ impl Task<'_> {
         .context("cannot close agent cursor")?;
         result?;
         if let Backend::Coordinate(device) = self.operator.backend {
-            *self.owner.idle.borrow_mut() = Some(device);
+            *self.owner.idle.borrow_mut() = device.reusable();
         }
         Ok(())
     }

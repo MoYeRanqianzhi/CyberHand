@@ -43,6 +43,8 @@ pub(crate) struct Connection {
 /// never held over a native call, a renderer acknowledgement or an await.
 #[derive(Default)]
 pub(crate) struct Presentation {
+    #[cfg(target_os = "linux")]
+    pub(crate) grant: Mutex<Option<Arc<crate::desktop::wayland::Session>>>,
     shown: Mutex<Option<Presented>>,
 }
 
@@ -116,12 +118,14 @@ impl Presentation {
         // cache its device, which may have detected an invalid native state.
         result?;
         if let Backend::Coordinate(device) = task.operator.backend {
-            *task.owner.idle.borrow_mut() = Some(device);
+            *task.owner.idle.borrow_mut() = device.reusable();
         }
         Ok(())
     }
 
     pub fn release(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.grant.lock().unwrap().take();
         let previous = self.shown.lock().unwrap().take();
         if let Some(mut presented) = previous {
             presented.ui.finish()?;

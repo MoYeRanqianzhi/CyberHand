@@ -1,10 +1,14 @@
 //! Select one native protocol at the desktop boundary. Xwayland cannot
 //! observe or operate the native windows on a Wayland desktop.
-use super::{Display, Point, Region, wayland, x11};
+use super::{
+    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, key_index,
+    wayland, x11,
+};
+use crate::config::Stop;
 use anyhow::Result;
+use std::sync::Arc;
 
 pub(super) use x11::KeyboardTarget;
-pub(crate) use x11::{Native, monitor_accessibility};
 
 /// List monitors in physical desktop pixels, primary first.
 pub fn displays() -> Result<Vec<Display>> {
@@ -50,7 +54,7 @@ impl ScreenCapture {
     pub fn open() -> Result<Self> {
         if wayland::active() {
             Ok(Self(Reader::Wayland(Box::new(wayland::Capture::open(
-                None,
+                None, None,
             )?))))
         } else {
             Ok(Self(Reader::X11(Box::new(x11::ScreenCapture::open()?))))
@@ -62,9 +66,18 @@ impl ScreenCapture {
     }
     /// The rectangle is in physical desktop pixels, including its origin.
     pub fn for_region(display: &Display, region: Region) -> Result<Self> {
+        Self::bound(display, region, None)
+    }
+
+    pub(super) fn bound(
+        display: &Display,
+        region: Region,
+        grant: Option<Arc<wayland::Session>>,
+    ) -> Result<Self> {
         if wayland::active() {
             Ok(Self(Reader::Wayland(Box::new(wayland::Capture::open(
                 Some((display, region)),
+                grant,
             )?))))
         } else {
             Ok(Self(Reader::X11(Box::new(x11::ScreenCapture::for_region(
@@ -103,5 +116,152 @@ impl ScreenCapture {
             Reader::X11(c) => c.frame_at(at),
             Reader::Wayland(c) => c.frame_at(at),
         }
+    }
+}
+
+// XKB symbols have the same numeric representation on both protocols.
+pub(super) fn keysym(ch: char) -> u32 {
+    match ch {
+        '\n' => 0xff0d,
+        '\t' => 0xff09,
+        _ if ch as u32 > 255 => 0x01000000 | ch as u32,
+        _ => ch as u32,
+    }
+}
+
+pub(super) fn named_keysym(s: &str) -> Result<u32> {
+    Ok(match s {
+        "ctrl" | "control" => 0xffe3,
+        "alt" => 0xffe9,
+        "shift" => 0xffe1,
+        "super" | "win" | "meta" => 0xffeb,
+        "enter" | "return" => 0xff0d,
+        "space" => 32,
+        "tab" => 0xff09,
+        "esc" | "escape" => 0xff1b,
+        "backspace" => 0xff08,
+        "delete" => 0xffff,
+        "insert" => 0xff63,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "pageup" => 0xff55,
+        "pagedown" => 0xff56,
+        _ if s.len() == 1 => u32::from(s.as_bytes()[0]),
+        _ => 0xffbe + u32::from(key_index(s)?),
+    })
+}
+
+// Keep the stop token and cleanup errors with the connection that issued
+// the event. A release must still be possible after cancellation.
+#[derive(Default)]
+pub(crate) struct Controls {
+    pub(super) interrupt: StopSource,
+    pub(super) releases: ReleaseErrors,
+}
+
+pub(crate) enum Native {
+    X11(Box<x11::Native>),
+    Wayland(Box<wayland::Native>),
+}
+
+impl std::ops::Deref for Native {
+    type Target = Controls;
+    fn deref(&self) -> &Controls {
+        match self {
+            Self::X11(n) => &n.controls,
+            Self::Wayland(n) => &n.controls,
+        }
+    }
+}
+impl std::ops::DerefMut for Native {
+    fn deref_mut(&mut self) -> &mut Controls {
+        match self {
+            Self::X11(n) => &mut n.controls,
+            Self::Wayland(n) => &mut n.controls,
+        }
+    }
+}
+
+macro_rules! forward {
+    ($(fn $method:ident(&self $(,$param:ident:$ty:ty)*) -> $ret:ty;)+) => {
+        $(pub(super) fn $method(&self,$($param:$ty),*) -> $ret {
+            match self {
+                Self::X11(n) => n.$method($($param),*),
+                Self::Wayland(n) => n.$method($($param),*),
+            }
+        })+
+    }
+}
+impl Native {
+    pub(super) fn open() -> Result<Self> {
+        if wayland::active() {
+            Ok(Self::Wayland(Box::new(wayland::Native::open()?)))
+        } else {
+            Ok(Self::X11(Box::new(x11::Native::open()?)))
+        }
+    }
+    pub(super) fn refresh(&mut self) -> Result<Point> {
+        match self {
+            Self::X11(n) => n.refresh(),
+            Self::Wayland(_) => anyhow::bail!("open a fresh Wayland connection"),
+        }
+    }
+    forward! {
+        fn primary(&self) -> &Display;
+        fn find_display(&self,id:&str) -> Result<Option<Display>>;
+        fn contains(&self,at:Point) -> bool;
+        fn verify(&self,display:&Display) -> Result<()>;
+        fn point(&self) -> Result<Point>;
+        fn state(&self) -> Result<State>;
+        fn keyboard_target(&self) -> Result<KeyboardTarget>;
+        fn pointer_window(&self) -> Result<u32>;
+        fn stroke_state(&self,display:&Display,source:Option<u32>) -> Result<State>;
+        fn move_to(&self,at:Point) -> Result<()>;
+        fn button(&self,button:Button,down:bool) -> Result<()>;
+        fn wheel(&self,horizontal:bool,delta:i32) -> Result<()>;
+        fn key(&self,key:u8,down:bool) -> Result<()>;
+    }
+    pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
+        match self {
+            Self::X11(n) => n.resolve_keys(names),
+            Self::Wayland(n) => n.resolve_keys(names),
+        }
+    }
+    pub(super) fn publish_hold(&self, keys: &[u8]) -> Result<Option<x11::ActiveHold<'_>>> {
+        match self {
+            Self::X11(n) => n.publish_hold(keys).map(Some),
+            // A Wayland virtual keyboard is a separate device. It does not
+            // share the X server's key state or its ownership selections.
+            Self::Wayland(_) => Ok(None),
+        }
+    }
+    pub(super) async fn type_text(
+        &self,
+        text: &str,
+        expected: State,
+        wait: impl AsyncFn(State, KeyboardTarget) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::X11(n) => n.type_text(text, expected, wait).await,
+            Self::Wayland(n) => n.type_text(text).await,
+        }
+    }
+    pub(super) async fn monitor(&self, stop: &Stop) -> Result<()> {
+        match self {
+            Self::X11(n) => n.monitor(stop).await,
+            Self::Wayland(n) => n.monitor(stop).await,
+        }
+    }
+}
+
+pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Result<()> {
+    if wayland::active() {
+        wayland::listen(stop, token).await
+    } else {
+        x11::monitor_accessibility(stop, token).await
     }
 }

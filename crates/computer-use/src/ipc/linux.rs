@@ -12,11 +12,13 @@ fn address(home: &Path) -> String {
     // Two clients can share DISPLAY while only one sees a Wayland socket.
     // Keep their input guarantees separate even without XDG_SESSION_TYPE.
     let scope = format!(
-        "{}:{}:{}:{:?}",
+        "{}:{}:{}:{:?}:{:?}:{:?}",
         rustix::process::geteuid().as_raw(),
         env::var("XDG_SESSION_TYPE").unwrap_or_default(),
         env::var("DISPLAY").unwrap_or_default(),
-        env::var_os("WAYLAND_DISPLAY")
+        env::var_os("WAYLAND_DISPLAY"),
+        env::var_os("XDG_RUNTIME_DIR"),
+        env::var_os("DBUS_SESSION_BUS_ADDRESS")
     );
     format!("\0cyberhand-{}", super::key(home, &scope))
 }
