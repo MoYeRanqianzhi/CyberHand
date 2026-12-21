@@ -140,7 +140,9 @@ impl Bus {
             if self.signal(&m, &path, REQUEST, "Response") {
                 return match m.read1::<u32>()? {
                     0 => Ok(m),
-                    1 => bail!("Wayland desktop permission cancelled by user"),
+                    // A cancelled prompt is an explicit user stop. Do
+                    // not open another dialog for a buffered action.
+                    1 => Err(Takeover.into()),
                     _ => bail!("Wayland desktop permission denied for {method}"),
                 };
             }

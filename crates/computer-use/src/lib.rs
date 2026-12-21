@@ -169,6 +169,14 @@ impl Computer {
             .await
         {
             Ok(data) => data,
+            // A portal can revoke a connection just as an observation
+            // arrives, before a task exists to record the interruption.
+            Err(e) if e.is::<Takeover>() => {
+                info["status"] = json!("handoff");
+                info["reason"] = json!("user_stop");
+                info["message"] = json!(Takeover.to_string());
+                None
+            }
             Err(e) => {
                 info["status"] = json!("error");
                 info["error"] = json!(format!("{e:#}"));

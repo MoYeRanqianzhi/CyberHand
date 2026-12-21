@@ -457,11 +457,7 @@ impl Native {
                     let Some(session) = session else {
                         return std::future::pending().await;
                     };
-                    let fd = readable(session.socket().try_clone()?)?;
-                    loop {
-                        session.check()?;
-                        fd.readable().await?.clear_ready();
-                    }
+                    session.closed().await
                 };
                 let motion = async {
                     let Some((_, video)) = tracked else {
@@ -490,6 +486,18 @@ impl Native {
             token.trigger();
         }
         result
+    }
+}
+
+impl Session {
+    // The bus can queue a Closed signal while handling a synchronous
+    // reply. Drain it before sleeping, including between IPC requests.
+    pub(crate) async fn closed(&self) -> Result<()> {
+        let fd = readable(self.socket().try_clone()?)?;
+        loop {
+            self.check()?;
+            fd.readable().await?.clear_ready();
+        }
     }
 }
 

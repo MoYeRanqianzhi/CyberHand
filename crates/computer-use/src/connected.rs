@@ -200,9 +200,24 @@ impl Connection {
         operator::guarded(&token, self.listen(), work).await
     }
 
+    /// A Wayland grant has no overlay or passive keyboard listener. Its
+    /// owner must still see revocation before submitting another action.
+    /// A plain connection with neither resource waits only for IPC input.
+    pub async fn idle(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.cursor.grant.get_mut().unwrap().clone() {
+            return session.closed().await;
+        }
+        if self.active() {
+            self.listen().await
+        } else {
+            std::future::pending().await
+        }
+    }
+
     /// The same pinned future observes presses during work and while the
     /// socket is quiet. Poll it before dispatching the next request.
-    pub async fn listen(&mut self) -> Result<()> {
+    async fn listen(&mut self) -> Result<()> {
         let listener = self.listener.as_mut().expect("active stop listener");
         let result = listener.future.as_mut().await;
         // A completed future must not be polled again, including after a
