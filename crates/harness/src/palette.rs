@@ -188,6 +188,26 @@ impl Panel {
             panel.source = Some(query.into());
             return panel;
         }
+        if name == "stop" && !arg.is_empty() {
+            // A mistyped ID must never degrade to the global stop command.
+            let rows = if task == Task::Running && cyberhand_computer_use::session::valid(arg) {
+                vec![Item::new(
+                    format!("/{query}"),
+                    Command::StopTask(arg.into()),
+                )]
+            } else {
+                vec![]
+            };
+            let mut panel = Self::choices(
+                c.tr(
+                    "停止指定任务    输入完整 ID",
+                    "Stop one task    Enter the full ID",
+                ),
+                rows,
+            );
+            panel.source = Some(query.into());
+            return panel;
+        }
         // Do not enumerate journals on every key stroke. The bare command
         // opens the picker. A typed UUID must be complete, never a prefix.
         if task == Task::Stopping && matches!(name, "new" | "resume" | "pin" | "continue") {
@@ -772,6 +792,11 @@ mod tests {
             Some(Command::Continue)
         );
         assert_eq!(Panel::query(&c, Task::Running, "retry").accept(), None);
+        assert_eq!(Panel::query(&c, Task::Running, "stop typo").accept(), None);
+        assert_eq!(
+            Panel::query(&c, Task::Running, &format!("stop {id}")).accept(),
+            Some(Command::StopTask(id.to_owned()))
+        );
         assert_eq!(
             Panel::query(&c, Task::Running, "compact keep the file paths").accept(),
             Some(Command::Compact(Some("keep the file paths".into())))

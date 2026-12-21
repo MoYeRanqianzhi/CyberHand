@@ -1740,6 +1740,51 @@ impl App {
                 self.sync_tray();
             }
             Stop => self.stop_request(),
+            Tasks => {
+                let rows: Vec<_> = self
+                    .engine
+                    .run
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|run| run.control.tasks())
+                    .map(|task| {
+                        let label = if let Some(pointer) = task.pointer_id {
+                            format!("{}  {pointer}", task.tool)
+                        } else {
+                            task.tool.to_owned()
+                        };
+                        Item {
+                            hint: task.id.clone(),
+                            ..Item::new(label, StopTask(task.id))
+                        }
+                    })
+                    .collect();
+                let panel = if rows.is_empty() {
+                    Panel::notice(c.tr("没有运行中的工具任务", "No active tool tasks"))
+                } else {
+                    Panel::choices(
+                        c.tr(
+                            "任务    Enter 停止选中任务    Esc 返回",
+                            "Tasks    Enter Stop selected    Esc Back",
+                        ),
+                        rows,
+                    )
+                };
+                self.panel(events, panel)?;
+            }
+            StopTask(id) => {
+                let sent = self
+                    .engine
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.control.stop_task(&id).is_ok());
+                let notice = if sent {
+                    c.tr("已请求停止指定任务", "Task cancellation requested")
+                } else {
+                    c.tr("任务已结束或 ID 无效", "Task finished or ID unknown")
+                };
+                self.panel(events, Panel::notice(notice))?;
+            }
             Continue if task == Task::Stopped => self.submit(events, None)?,
             Continue => {}
         }

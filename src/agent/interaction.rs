@@ -10,11 +10,61 @@ use cyberhand_model_api::ToolCall;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, oneshot, watch};
+
+/// Only scheduling metadata crosses into the editor. Shell commands,
+/// prompt text, file names and credentials never appear in task lists.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TaskInfo {
+    pub id: String,
+    pub tool: &'static str,
+    pub background: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointer_id: Option<String>,
+}
+
+struct Active {
+    task: TaskInfo,
+    handle: tokio::task::AbortHandle,
+}
+
+/// Each main request owns one registry shared with its descendants.
+/// The editor can cancel their real work even while a foreground call
+/// prevents the model from issuing another tool request.
+#[derive(Default, Clone)]
+pub(super) struct Registry(Arc<Mutex<BTreeMap<String, Active>>>);
+
+pub(super) struct Registration {
+    registry: Registry,
+    id: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.registry.0.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Registry {
+    pub fn register(&self, task: TaskInfo, handle: tokio::task::AbortHandle) -> Registration {
+        let id = task.id.clone();
+        self.0
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Active { task, handle });
+        Registration {
+            registry: self.clone(),
+            id,
+        }
+    }
+}
 
 /// Model accounting belongs to the receipt, never to an extra prompt
 /// message. Usage covers one request including any summaries and retries,
@@ -95,6 +145,7 @@ pub struct Compaction {
 }
 
 struct Shared {
+    jobs: Registry,
     model: OnceLock<Model>,
     inbox: Mutex<Inbox>,
     ready: Notify,
@@ -118,6 +169,30 @@ struct Question {
 pub struct Control(Arc<Shared>);
 
 impl Control {
+    pub fn tasks(&self) -> Vec<TaskInfo> {
+        self.0
+            .jobs
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|item| !item.handle.is_finished())
+            .map(|item| item.task.clone())
+            .collect()
+    }
+
+    /// A cancellation request is not a completion receipt. The owning
+    /// agent still joins the task and records its final result exactly once.
+    pub fn stop_task(&self, id: &str) -> Result<()> {
+        let jobs = self.0.jobs.0.lock().unwrap();
+        let item = jobs
+            .get(id)
+            .filter(|item| !item.handle.is_finished())
+            .context("unknown or finished task")?;
+        item.handle.abort();
+        Ok(())
+    }
+
     /// A pending editor request never goes through model text. If the
     /// current turn finishes first, the editor may apply it to the closed
     /// session without asking the model to repeat the handoff.
@@ -195,6 +270,7 @@ impl Interaction {
         post: impl Fn(Event) -> Result<()> + Send + Sync + 'static,
     ) -> (Control, Self) {
         let shared = Arc::new(Shared {
+            jobs: Registry::default(),
             model: OnceLock::new(),
             inbox: Mutex::default(),
             ready: Notify::new(),
@@ -235,6 +311,10 @@ impl Interaction {
 
     pub(super) fn stopped(&self) -> watch::Sender<bool> {
         self.shared.stopped.clone()
+    }
+
+    pub(super) fn registry(&self) -> Registry {
+        self.shared.jobs.clone()
     }
 
     pub(super) async fn forced(&self) {

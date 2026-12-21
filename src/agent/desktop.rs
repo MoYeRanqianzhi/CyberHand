@@ -215,6 +215,6 @@ impl Host {
                 media: jpeg.map(super::files::Media::Screenshot),
             })
         };
-        self.launch(kind, background, work).await
+        Ok(self.launch(kind, background, None, work)?.result().await)
     }
 }

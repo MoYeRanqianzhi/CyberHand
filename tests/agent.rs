@@ -403,6 +403,68 @@ async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Re
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn the_editor_can_cancel_a_foreground_tool_without_stopping_its_parent() -> Result<()> {
+    use cyberhand::agent::{
+        self, Message, Part,
+        interaction::{Event, Interaction},
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let (control, ui) = Interaction::new(false, |event| {
+        if let Event::Ready { accept, .. } = event {
+            accept.send(Ok(())).unwrap();
+        }
+        Ok(())
+    });
+    let run = agent::run_interactive(
+        home.to_owned(),
+        cyberhand::config::Config::read(home)?,
+        Default::default(),
+        Message {
+            voice: false,
+            content: vec![Part::Text {
+                text: "test".into(),
+            }],
+        },
+        ui,
+    );
+    let model = async {
+        let first = peer.request().await?;
+        #[cfg(windows)]
+        let command = "Start-Sleep -Seconds 20";
+        #[cfg(unix)]
+        let command = "/bin/sleep 20";
+        first
+            .calls(&[("shell", json!({"command":command}))])
+            .await?;
+        let task = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(task) = control.tasks().pop() {
+                    break task;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(task.tool, "shell");
+        assert!(!task.background);
+        assert!(!serde_json::to_string(&task)?.contains(command));
+        assert!(control.stop_task("unrelated").is_err());
+        control.stop_task(&task.id)?;
+        let next = peer.request().await?;
+        assert_eq!(next.last()?["status"], "cancelled");
+        assert_eq!(next.last()?["id"], task.id);
+        assert!(control.stop_task(&task.id).is_err());
+        assert!(control.tasks().is_empty());
+        next.handoff("the parent is alive").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    assert_eq!(result["message"], "the parent is alive");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Result<()> {
     use cyberhand::agent::{
         self, Message, Part,

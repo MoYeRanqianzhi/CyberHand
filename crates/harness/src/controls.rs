@@ -177,6 +177,8 @@ pub enum Command {
     Efforts,
     Reload,
     Stop,
+    Tasks,
+    StopTask(String),
     Continue,
     New,
     Sessions,
@@ -630,7 +632,18 @@ impl Controls {
             ]);
         }
         match task {
-            Task::Running => items.push(("stop", self.tr("停止任务", "Stop task"), Stop)),
+            Task::Running => items.extend([
+                (
+                    "stop",
+                    self.tr("停止任务或指定 ID", "Stop all or specify an ID"),
+                    Stop,
+                ),
+                (
+                    "tasks",
+                    self.tr("查看运行中的任务", "List running tasks"),
+                    Tasks,
+                ),
+            ]),
             Task::Stopped => items.extend([
                 (
                     "continue",

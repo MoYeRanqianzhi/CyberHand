@@ -326,7 +326,7 @@ impl Host {
                     self.capacity("shell")?;
                 }
                 let work = shell::start(&env.root, args)?;
-                self.launch("shell", background, work).await
+                Ok(self.launch("shell", background, None, work)?.result().await)
             }
             "mcp" => {
                 mcp::call(

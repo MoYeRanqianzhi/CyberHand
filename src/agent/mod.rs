@@ -152,6 +152,7 @@ struct Environment {
     skills: Arc<Vec<(PathBuf, String, String)>>,
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
+    registry: Option<interaction::Registry>,
     // One physical pointer per request, including its children. Each host
     // still owns its own desktop journal and accessibility references.
     computer: Computer,
@@ -861,6 +862,7 @@ async fn run_request(
         config,
         stopped,
         desktop_started: Notify::new(),
+        registry: ui.as_ref().map(interaction::Interaction::registry),
         computer,
         shortcut: StopToken::default(),
     });

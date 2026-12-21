@@ -17,6 +17,8 @@ pub(super) struct Job {
     pub kind: &'static str,
     handle: JoinHandle<Result<Output>>,
     input: Option<mpsc::Sender<String>>,
+    pointer: Option<String>,
+    _registration: Option<super::interaction::Registration>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -28,6 +30,49 @@ fn identify(mut output: Output, kind: &str, id: &str) -> Output {
     output.data["id"] = json!(id);
     output.data["tool"] = json!(kind);
     output
+}
+
+/// Starting a task and awaiting its receipt are separate operations so
+/// independent desktop calls can start together without sharing a mutable
+/// journal across await points. Dropping a foreground future aborts its job.
+pub(super) enum Started {
+    Foreground(String, Job),
+    Background(Output),
+}
+
+impl Started {
+    pub async fn result(self) -> Output {
+        match self {
+            Self::Foreground(id, mut job) => {
+                let result = (&mut job.handle).await;
+                job.receipt(&id, result)
+            }
+            Self::Background(output) => output,
+        }
+    }
+}
+
+impl Job {
+    fn receipt(&self, id: &str, result: Result<Result<Output>, JoinError>) -> Output {
+        let mut output = match result {
+            Ok(result) => result.unwrap_or_else(failure),
+            Err(e) if e.is_cancelled() => {
+                let mut report = json!({"status":"cancelled"});
+                if matches!(self.kind, "computer_use" | "computer_exec") {
+                    report["message"] = json!(
+                        "Stopped. Some actions may already have taken effect. Inspect the target before retrying."
+                    );
+                }
+                Output::data(report)
+            }
+            Err(_) => Output::data(json!({"status":"error","error":"task failed"})),
+        };
+        output = identify(output, self.kind, id);
+        if let Some(pointer) = &self.pointer {
+            output.data["pointer_id"] = json!(pointer);
+        }
+        output
+    }
 }
 
 fn failure(error: anyhow::Error) -> Output {
@@ -52,34 +97,70 @@ impl Host {
         Ok(())
     }
 
-    /// Both paths use a fresh ID. A stale stop cannot address another call
-    /// that happens to resume the same desktop or conversational session.
-    pub(super) async fn launch(
+    fn job(
+        &self,
+        kind: &'static str,
+        id: &str,
+        handle: JoinHandle<Result<Output>>,
+        input: Option<mpsc::Sender<String>>,
+        background: bool,
+        pointer: Option<String>,
+    ) -> Job {
+        let registration = self.env.registry.as_ref().map(|registry| {
+            registry.register(
+                super::interaction::TaskInfo {
+                    id: id.into(),
+                    tool: kind,
+                    background,
+                    pointer_id: pointer.clone(),
+                    parent: self.parent.as_ref().map(|_| self.log.id.clone()),
+                },
+                handle.abort_handle(),
+            )
+        });
+        Job {
+            kind,
+            handle,
+            input,
+            pointer,
+            _registration: registration,
+        }
+    }
+
+    /// The task ID names this operation only. The reusable pointer ID
+    /// names the independent desktop journal and is never a stop handle.
+    pub(super) fn launch(
         &mut self,
         kind: &'static str,
         background: bool,
+        pointer: Option<String>,
         work: impl Future<Output = Result<Output>> + 'static,
-    ) -> Result<Output> {
+    ) -> Result<Started> {
         let id = Uuid::new_v4().to_string();
-        if !background {
-            return Ok(identify(work.await.unwrap_or_else(failure), kind, &id));
+        if background {
+            self.log.record_event(
+                "task_start",
+                &format!("{kind} task {id} started."),
+                json!({"task":id,"tool":kind}),
+            )?;
         }
-        self.log.record_event(
-            "task_start",
-            &format!("{kind} task {id} started."),
-            json!({"task":id,"tool":kind}),
-        )?;
-        self.jobs.insert(
-            id.clone(),
-            Job {
-                kind,
-                handle: tokio::task::spawn_local(work),
-                input: None,
-            },
+        let job = self.job(
+            kind,
+            &id,
+            tokio::task::spawn_local(work),
+            None,
+            background,
+            pointer,
         );
-        Ok(Output::data(
-            json!({"tool":kind,"id":id,"status":"running"}),
-        ))
+        if !background {
+            return Ok(Started::Foreground(id, job));
+        }
+        let mut receipt = json!({"tool":kind,"id":id,"status":"running"});
+        if let Some(pointer) = &job.pointer {
+            receipt["pointer_id"] = json!(pointer);
+        }
+        self.jobs.insert(id, job);
+        Ok(Started::Background(Output::data(receipt)))
     }
 
     /// A completion is claimed by exactly one of wait, stop or the next
@@ -87,20 +168,7 @@ impl Host {
     /// Command output, files, screenshots and page contents stay out of JSONL.
     fn complete(&mut self, id: &str, result: Result<Result<Output>, JoinError>) -> Result<Output> {
         let job = self.jobs.remove(id).expect("owned task");
-        let mut output = match result {
-            Ok(result) => result.unwrap_or_else(failure),
-            Err(e) if e.is_cancelled() => {
-                let mut report = json!({"status":"cancelled"});
-                if matches!(job.kind, "computer_use" | "computer_exec") {
-                    report["message"] = json!(
-                        "Stopped. Some actions may already have taken effect. Inspect the target before retrying."
-                    );
-                }
-                Output::data(report)
-            }
-            Err(_) => Output::data(json!({"status":"error","error":"task failed"})),
-        };
-        output = identify(output, job.kind, id);
+        let mut output = job.receipt(id, result);
         if job.input.is_some() {
             output.data["session"] = json!(id);
             self.log.record_event(
@@ -239,14 +307,8 @@ impl Host {
                     .await
                     .map(Output::data)
             });
-            self.jobs.insert(
-                id.clone(),
-                Job {
-                    kind: "subagent",
-                    handle,
-                    input: Some(tx),
-                },
-            );
+            let job = self.job("subagent", &id, handle, Some(tx), true, None);
+            self.jobs.insert(id.clone(), job);
             return Ok(Output::data(
                 json!({"id":id,"tool":"subagent","status":"running"}),
             ));
