@@ -2,6 +2,8 @@
 
 Run `cyberhand use [options] ACTION` once per action. Read `status` and `data` from the result.
 
+On Wayland, start with `list-displays`. Select the intended full monitor if the desktop prompts for access. GNOME and KDE use the desktop portal. wlroots compositors may expose capture and virtual input directly. The system pointer is shared, even with `cursor: false`. Check keyboard focus before typing. Use `scroll DX DY --at X Y` if pointer position is unavailable.
+
 ## Observe
 
 ```sh

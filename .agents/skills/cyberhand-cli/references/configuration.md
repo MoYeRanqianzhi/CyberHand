@@ -16,8 +16,9 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 ```
 
 - `agent` and `exec` each accept `effort`. Command flags override mode settings, which override model defaults.
-- For `use` or `exec`, set `--cursor-detail` to `pointer`, `name`, `title` or `summary`. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
-- Press `stop.keys` in order, releasing between presses. The default is two Esc taps within 400 ms.
+- On Windows and X11, set `--cursor-detail` for `use` or `exec` to `pointer`, `name`, `title` or `summary`. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
+- On Windows and X11, press `stop.keys` in order, releasing between presses. The default is two Esc taps within 400 ms.
+- Wayland shares the system pointer and has no global stop shortcut. Use Ctrl+C or end desktop sharing. `cursor.required` rejects an operation that cannot display the required overlay.
 
 ## Add profiles in `models.json`
 

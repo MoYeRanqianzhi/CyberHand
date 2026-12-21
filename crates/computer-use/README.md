@@ -37,7 +37,13 @@ cargo +stable-x86_64-pc-windows-gnu test --release --locked --target-dir target/
 
 可在新目录的 libjpeg-turbo `CMakeCache.txt` 中核对 `CMAKE_C_COMPILER` 指向 `gcc.exe`、`WITH_SIMD` 为 `ON`。上述命令只构建并测试核心库。Windows 单文件 CLI 的发布目标仍为 MSVC。
 
-Windows 需要交互式桌面，Linux 需要 X11、XTEST，停止快捷键使用 XInput 2.1，绘制光标还需要 SHAPE 和 XFixes 4。
+Windows 需要交互式桌面。Linux 的 X11 后端需要 XTEST，停止快捷键使用 XInput 2.1，绘制光标还需要 SHAPE 和 XFixes 4。
+
+Linux 可调用 `desktop::is_wayland()` 查询当前选择的后端。显式的 `XDG_SESSION_TYPE=wayland` 或 `x11` 优先，否则根据 `WAYLAND_DISPLAY` 选择。此查询不会打开显示连接或申请权限。
+
+- GNOME、KDE 等桌面通过 XDG ScreenCast、RemoteDesktop 门户和 PipeWire 授权。请选择目标显示器，单独读屏无需键鼠权限。当前支持 PipeWire ClientNode 6、激活区版本 1 和共享内存中的 32 位 RGB 帧。
+- 在支持对应协议的 wlroots 合成器上，读屏直接使用输出图像源和 `ext-image-copy-capture-v1`，或使用 `wlr-screencopy-unstable-v1`。输入使用同一座席上的虚拟指针与键盘。不具备这些协议时需要桌面门户提供对应能力。
+- Wayland 使用系统指针，不显示自绘光标或标签。`cursor.required` 要求显示浮层，开启后无法在 Wayland 启动任务。用户仍能使用物理输入设备。键盘输入前确认焦点。GNOME 的非 ASCII 文本需要能通过 AT-SPI 核验的前台可编辑文本框。
 
 ```toml
 [dependencies]
@@ -82,7 +88,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 通过 `Action::Coordinate(desktop::Action::Click { at: [x, y], button: desktop::Button::Left })` 使用坐标动作。`Response::into_result()` 只把 `status: error` 转成 `Err`，用户停止仍会返回 `Ok`。收到响应后先检查 `response.user_stopped()`，为真时丢弃剩余动作，等用户明确允许后再继续。
 
-`Computer::execute` 每次创建或恢复任务时从 `config.json` 读取 `stop`，只在 `Action::Coordinate` 和 `Action::Accessibility` 期间监听快捷键。单独截图、枚举显示器或窗口、查询指针、读取整棵控件树时不监听。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
+`Computer::execute` 每次创建或恢复任务时从 `config.json` 读取 `stop`。Windows 和 X11 只在 `Action::Coordinate` 和 `Action::Accessibility` 期间监听快捷键。单独截图、枚举显示器或窗口、查询指针、读取整棵控件树时不监听。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
+
+Wayland 没有全局停止快捷键，也无法检查所有物理按键。请提供显式取消入口。取消授权、撤销共享或在操作期间观察到指针偏离预期轨迹时，库会交还控制。指针追踪取决于光标元数据，不应当作唯一的停止手段。
 
 用户停止时，`info["status"]` 为 `handoff`，`info["reason"]` 为 `user_stop`，`info["message"]` 可直接交给上层。已经送出的动作可能稍后才生效。检查 `info["cleanup_errors"]` 中的 `release_key`、`release_button`、`restore_layout`、`hide_cursor`、`close_cursor` 和 `session`，各项只在对应清理失败时出现。若含有 `session` 错误，应停止向该日志追加内容。
 
@@ -90,9 +98,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 同一批操作需要连续控制时，先用 `Computer::begin` 取得任务，再调用 `task.perform_batch(actions, &stop, &mut info).await`。坐标操作要用 `Options.display` 选屏，或给 `begin` 传入目标以选中主屏。一次最多 32 个同类输入动作，可在末尾追加截图或控件树观察。指针位置与显示器列表需要单独查询。批次会先检查动作格式、坐标和按键，再在同一把输入锁下依次操作。此方法会结束任务，默认释放控制权，返回可选的 JPEG 字节。即使报错也要检查 `info["executed"]`，它包括已完成的观察。停止时检查 `info["reason"]`，不要重放整批操作。
 
-需要在多次 `begin` 之间持续显示坐标光标时，用 `Computer::new(home)?.with_continuous_pointer()` 创建本次运行专用的控制器。可见的坐标光标会保留物理输入锁，下一批操作沿用原窗口。各批次仍独立选择会话、屏幕和目标。宿主应在等待期间持续监听停止快捷键。任务结束或交还控制时，先取消未完成的操作，再调用 `computer.release_pointer()?` 或释放控制器。单次 `Computer::execute` 不会延长光标的生命周期。
+需要在多次 `begin` 之间持续显示坐标光标时，用 `Computer::new(home)?.with_continuous_pointer()` 创建本次运行专用的控制器。Windows 和 X11 的可见坐标光标会保留物理输入锁，下一批操作沿用原窗口。Wayland 下同一次运行的任务可以复用门户授权，等待期间释放输入锁。各批次仍独立选择会话、屏幕和目标。宿主应在等待期间持续监听停止信号。任务结束或交还控制时，先取消未完成的操作，再调用 `computer.release_pointer()?` 或释放控制器。单次 `Computer::execute` 不会延长光标的生命周期。
 
-一个宿主需要跨任务或在两次桌面调用之间监听时，可以将 `operator::Operator::listen(&stop, token.clone())` 和宿主工作一起轮询。每个监听器使用独立的 `desktop::StopToken::default()`。它无需占用桌面或维持光标。命中快捷键时令牌失效并返回 `desktop::Takeover`，宿主应取消相关任务。释放监听器后再检查一次 `token.check()`，以免漏掉与工作同时结束的停止事件。
+一个宿主需要跨任务或在两次桌面调用之间监听时，可以将 `computer.listen(&stop, token.clone())` 和宿主工作一起轮询。它也能观察连续操作之间的 Wayland 授权撤销。每个监听器使用独立的 `desktop::StopToken::default()`。它无需占用桌面或维持光标。收到停止信号时令牌失效并返回 `desktop::Takeover`，宿主应取消相关任务。释放监听器后再检查一次 `token.check()`，以免漏掉与工作同时结束的停止事件。
 
 若 `work` 的输出是 `anyhow::Result<()>`，调用 `task.finish(result, &mut info).await?`。若输出带有返回值，先保存需要的值，再传入 `result.map(|_| ())`。`finish` 将用户停止写入 `info` 并返回 `Ok(())`，因此还要检查 `info["reason"]`。若停止后需要保留会话写收尾说明，可在识别出 `desktop::Takeover` 后改用 `let session = task.interrupt(&mut info);` 释放桌面并保留会话。
 
@@ -137,7 +145,7 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 `desktop::displays()?` 返回当前显示器列表。通过 IPC 时可发送 `Action::ListDisplays` 并读取 `info["data"]["displays"]`。枚举不创建任务，也不申请物理输入锁。
 
-`desktop::pointer()?` 返回系统指针的全桌面坐标和所在的 `Option<Display>`。X11 根窗口的空隙可能没有对应屏幕。通过 `Action::Pointer` 可在其他任务操作鼠标时读取 `info["data"]["at"]`，不会启动任务。指定 `Options.display` 后返回该屏的局部坐标，指针在其他屏幕时会报错。
+`desktop::pointer()?` 返回系统指针的全桌面坐标和所在的 `Option<Display>`。Wayland 可能需要屏幕共享授权。如果合成器没有提供可见指针的位置，查询会报错。X11 根窗口的空隙可能没有对应屏幕。通过 `Action::Pointer` 可在其他任务操作鼠标时读取 `info["data"]["at"]`，不会启动任务。指定 `Options.display` 后返回该屏的局部坐标，指针在其他屏幕时会报错。
 
 默认截主屏，指针使用可跨屏的全桌面物理坐标。截图结果的 `display`、`origin`、`width` 和 `height` 描述图片在桌面中的位置。主屏原点也可能偏离 `[0, 0]`。传入 `Options { display: Some(output.id.clone()), ..Options::default() }` 可将截图和指针动作绑定到同一块屏幕，坐标从该屏左上角开始。每个请求独立选屏，恢复任务不会恢复屏幕选择。选屏不改变键盘焦点。
 
@@ -145,13 +153,13 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 局部截图使用 `Action::ScreenshotRegion(desktop::Region { at: [120, 80], size: [640, 360] })`。默认将 `at` 解释为全桌面坐标，指定 `Options.display` 时改用屏内坐标。矩形需要完整落在一块显示器上。返回的 `origin` 始终是图片左上角的全桌面坐标，`width` 和 `height` 是实际图像尺寸。使用局部截图中的点操作时，先加上截图偏移。
 
-`Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。`Action::Accessibility` 的停止监听还需要 X11、XInput 2.1 和 XFixes。无障碍操作不注入键鼠事件。
+`Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。在 X11 上，`Action::Accessibility` 的停止监听还需要 XInput 2.1 和 XFixes。无障碍操作不注入键鼠事件。
 
 从 `info["data"]["windows"]` 中取得窗口 `id`，通过 `Options.window_id` 指定快照目标。操作控件时将快照的任务 ID 传入 `Options.session`，使用 `info["data"]["nodes"]` 中的完整 `ref_id`。每个任务仅保留最新快照的引用。控件不可用或身份改变时重新观察，避免重复提交已经生效的动作。
 
 `Request::new` 根据动作自动设置 `Options.input`。按角色、名称子串或焦点过滤时，将 `access::Action::Find(access::Query { role: Some("textfield".into()), ..Default::default() })` 包在 `Action::Accessibility` 中。它会生成一批新引用。要核验一次修改，传入 `access::Action::Read { r#ref: id }`，从 `info["data"]["node"]` 读取最新属性，其他引用仍然可用。
 
-使用 `access::Action::Focus { r#ref: id }` 在前台窗口内聚焦控件。它和坐标操作共享输入锁，等待中的原生调用结束前不会提前释放锁。用 `access::Action::Select { r#ref: id }` 选择列表项，多选列表会保留已有选项。两种操作都要核验应用报告的最终状态。
+Windows 和 X11 支持使用 `access::Action::Focus { r#ref: id }` 在前台窗口内聚焦控件。Wayland 无法核验按键状态，因而会拒绝此操作。它和坐标操作共享输入锁，等待中的原生调用结束前不会提前释放锁。用 `access::Action::Select { r#ref: id }` 选择列表项，多选列表会保留已有选项。两种操作都要核验应用报告的最终状态。
 
 ### 连续读取原始帧
 
@@ -159,11 +167,13 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
 
+Wayland 的 `ScreenCapture` 保留已授权的 PipeWire 视频流或复用合成器共享内存缓冲区。门户下，`frame()` 返回最近的完整帧，同一画面可能被读取多次。读屏和输入需要共用一次授权时，在操作循环内先调用 `desktop.authorize_input().await?`，再用 `let source = desktop.capture_source().await?` 取得 `desktop::CaptureSource`。将它传给采集线程，在该线程调用 `let mut screen = source.open()?`。只读时跳过 `authorize_input`。取消申请会关闭等待中的授权请求。所有读取器和授权持有者释放后，共享会话结束。
+
 需要独立持有整屏数据时，`desktop::Desktop::pixels()` 同步返回所选显示器的 BGRA 字节，每次都返回独立的 `Vec<u8>`。连续读取时，X11 复用连接和共享内存，Windows 复用 DIB，在同一显示器上读到第四帧时按下述面积条件尝试 DXGI。采集线程与 JPEG 截图共用两个名额，空闲 500 毫秒后释放。名额用尽时直接在当前线程读取一次。只在下一帧到来前使用像素时，`ScreenCapture::frame()` 可以省去复制。
 
 在 Windows 上持续读取大图时，可在采集线程上调用一次 `screen.prepare_stream()`。区域至少有 200 万像素且覆盖所选屏幕的 75% 时，库会异步初始化 DXGI 和 D3D11。初始化期间仍可调用 `frame()`。直接借用紧密排列的映射，行尾带填充时只复制有效像素。若没有取得本次请求之后提交的新画面，或驱动不支持桌面复制，会改用 GDI 读取。此路径会在宿主中加载图形驱动，增加活动时的内存开销。只取少量截图时可以省略这一步。
 
-`ScreenCapture::for_region(&output, region)` 只分配并读取指定矩形的像素。此底层接口的 `region.at` 始终使用全桌面坐标。若已有屏内坐标，用 `output.desktop_point([x, y])?` 转换。每次读取都会核对原显示器的身份和布局。
+`ScreenCapture::for_region(&output, region)` 返回指定矩形的像素。Wayland 合成器可能提供整块输出，由库裁切。此底层接口的 `region.at` 始终使用全桌面坐标。若已有屏内坐标，用 `output.desktop_point([x, y])?` 转换。每次读取都会核对原显示器的身份和布局。
 
 用 `desktop::jpeg(data, size)?` 将一帧编码为质量 85、色度采样 4:2:0 的 JPEG。下面的命令用相同的合成图比较两种编码器的耗时、输出大小和 RGB 平均绝对误差。它无需桌面，只测编码耗时，不包括屏幕采集和 IPC。
 
@@ -245,7 +255,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Client::connect` 只有在找不到端点时才返回 `Ok(None)`。身份校验失败、消息格式不兼容或传输中断会返回错误。若后台可以握手但停止协议不兼容，`client.check_compatibility()` 会返回重启提示，`can_execute()` 为 `false`。仍可查询 PID 或调用 `client.stop()`。使用 CLI 管理服务时，先确认没有其他任务在运行，再依次执行 `cyberhand use daemon stop` 和 `cyberhand use daemon start`。
 
-默认情况下，复用 `Client` 仍会逐次释放坐标光标。要获得 CLI `use connect` 的连续显示效果，在提交动作前调用 `client.keep_cursor().await?`。首次显示光标后，等待期间仍会监听停止快捷键。查询指针、显示器、窗口和控件会保留已有光标。坐标光标始终跟随系统指针并保留物理输入锁。发送允许隐藏光标的坐标动作、切换到有目标的无障碍操作或释放 `Client` 都会让出坐标光标。
+默认情况下，复用 `Client` 仍会逐次释放坐标光标和门户授权。Wayland 的 `client.keep_cursor().await?` 允许在此连接上复用授权，不能跨连接共享。
+
+在 Windows 和 X11 上，要获得 CLI `use connect` 的连续显示效果，在提交动作前调用 `client.keep_cursor().await?`。首次显示光标后，等待期间仍会监听停止快捷键。查询指针、显示器、窗口和控件会保留已有光标。坐标光标始终跟随系统指针并保留物理输入锁。发送允许隐藏光标的坐标动作、切换到有目标的无障碍操作或释放 `Client` 都会让出坐标光标。
 
 连续显示动作摘要时，同一坐标光标最多复用两张原生位图，用来切换动作和等待提示。每张的像素及 X11 轮廓数据上限为 256 KiB，超过上限仍正常绘制，绘制后不缓存。只有标签文字、颜色、按下状态、缩放比例和标签方向都匹配时才复用。Windows 在光标线程保留 DIB，X11 在显示服务器保留图像。退出摘要模式或释放坐标光标时清掉这两张缓存。
 
@@ -261,7 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Request::new` 在调用进程中解析会话选择。默认创建新任务，设置 `Options.resume` 可按外部 Agent 对话或工作目录恢复。显式指定 `Options.session` 的任务、指针查询和显示器枚举会跳过工作目录解析。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针默认为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
 
-嵌入方可用 `Computer::with_pointer_painter` 自绘坐标指针。传入 `fn(&mut cursor::PointerFrame<'_>)`，在真实指针位置周围调用 `frame.blend([x, y], [r, g, b, a])`。坐标为相对于热点的物理像素，正方向向右和向下，颜色为未预乘的 RGBA。可用范围为热点周围半径 32 个逻辑像素的正方形，按 `frame.scale` 缩放。用 `frame.elapsed` 和 `frame.press` 绘制高光和按下反馈，静止时停止刷新。回调在光标线程运行，应避免阻塞和文件读写。
+在 Windows 和 X11 上，嵌入方可用 `Computer::with_pointer_painter` 自绘坐标指针。传入 `fn(&mut cursor::PointerFrame<'_>)`，在真实指针位置周围调用 `frame.blend([x, y], [r, g, b, a])`。坐标为相对于热点的物理像素，正方向向右和向下，颜色为未预乘的 RGBA。可用范围为热点周围半径 32 个逻辑像素的正方形，按 `frame.scale` 缩放。用 `frame.elapsed` 和 `frame.press` 绘制高光和按下反馈，静止时停止刷新。回调在光标线程运行，应避免阻塞和文件读写。
 
 核心库负责定位、标签、点击穿透、截图时隐藏和任务结束后恢复原指针。自绘只对这个控制器的坐标操作生效，遵守可见性设置。桌面无法进行透明合成时使用默认指针。
 

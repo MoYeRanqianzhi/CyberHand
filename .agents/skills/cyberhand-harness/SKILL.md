@@ -6,7 +6,7 @@ license: MIT
 
 # CyberHand Harness
 
-Start `cyberhand-harness` or launch hidden with `cyberhand-harness --background`. Press Alt+X, use the tray or launch again to open the editor. Drag its left pointer to move it.
+Start `cyberhand-harness` or launch hidden with `cyberhand-harness --background`. Use the tray or launch again to open the editor. Windows and X11 also support Alt+X. On Wayland the compositor places the window.
 
 Choose a main model with `/model`. Type a request, attach files if needed and press Enter. The editor hides while the task runs. Reopen it to steer the task or check `/status`. The same conversation stays pinned across launches.
 

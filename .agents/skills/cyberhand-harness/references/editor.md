@@ -15,10 +15,10 @@ Type `/` in an empty editor. Scroll over the editor or list, drag the scrollbar,
 
 ## Run a task
 
-Enter or the arrow sends a draft. During a task, send more content to steer it. With no content, click the square or use `/stop`. Two Esc taps within 400 ms stop the task group by default. Once stopped, click the triangle or use `/continue`. Switch models, conversations or reload when idle or stopped.
+Enter or the arrow sends a draft. During a task, send more content to steer it. With no content, click the square or use `/stop`. On Windows and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Once stopped, click the triangle or use `/continue`. Switch models, conversations or reload when idle or stopped.
 
 ## Attach and answer
 
-Drop files, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
+Paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
 Ask for a visible result when needed. The agent uses `show` for text, images, tables, files or questions and can use `speak` for audio. Scroll results or select Copy path for a file. Select an option or type in the last row, then click Submit or press Enter. Voice replies are also available. Use the wake shortcut to answer a spoken question in writing.
