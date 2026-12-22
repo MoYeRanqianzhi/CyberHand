@@ -62,9 +62,17 @@ pub(super) fn start(
             let (out, err) = tokio::try_join!(collect(stdout), collect(stderr))?;
             let status = child.wait().await?;
             group.finished();
-            Ok::<_, anyhow::Error>(Output::data(json!({
+            // A successful spawn and complete output do not imply command
+            // success. Report the native exit code to both the model and
+            // the durable receipt, without retaining the command or output.
+            let mut data = json!({
                 "status":"done","exit_code":status.code(),"stdout":out,"stderr":err
-            })))
+            });
+            if !status.success() {
+                data["status"] = json!("failed");
+                data["error"] = json!(format!("Shell command failed ({status})"));
+            }
+            Ok::<_, anyhow::Error>(Output::data(data))
         };
         match timeout_at(deadline, run).await {
             Ok(result) => result,

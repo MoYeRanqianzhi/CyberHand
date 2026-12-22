@@ -2853,6 +2853,221 @@ async fn text_and_choice_survive_stop_before_the_answer_or_the_batch_is_polled()
 }
 
 #[tokio::test]
+async fn retry_after_a_broken_stream_preserves_only_completed_effects() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["--no-shell", "create and verify"], None).await?;
+    let initial = p.request().await?;
+    let root = initial.workspace();
+    initial
+        .calls(&[("write", json!({"path":"note","content":"first"}))])
+        .await?;
+    let mut r = p.request().await?;
+    let prefix = r.prefix();
+    assert_eq!(fs::read_to_string(root.join("note"))?, "first");
+    fs::write(root.join("note"), "verified-externally")?;
+    // A complete-looking tool delta still lacks the provider's terminal
+    // acknowledgement. The transport then closes before the next event.
+    let data = json!({"choices":[{"delta":{"tool_calls":[{
+        "index":0,"id":"never","type":"function","function":{"name":"write",
+        "arguments":json!({"path":"wrong","content":"uncommitted"}).to_string()}
+    }]}}]});
+    r.stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {data}\n\n").as_bytes()).await?;
+    drop(r);
+    let r = p.request().await?;
+    assert_eq!(prefix, r.prefix());
+    assert!(!root.join("wrong").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("note"))?,
+        "verified-externally"
+    );
+    r.calls(&[("read", json!({"path":"note"}))]).await?;
+    let mut r = p.request().await?;
+    assert_eq!(r.last()?["text"], "verified-externally");
+    r.stream
+        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
+    drop(r);
+    let failure = end(proc, false).await?;
+    assert!(failure.to_string().contains("401"));
+    assert!(
+        timeout(Duration::from_millis(100), p.server.accept())
+            .await
+            .is_err()
+    );
+    let proc = p
+        .start(&["--no-shell", "--continue", "verify the file"], None)
+        .await?;
+    let r = p.request().await?;
+    let body = r.body.to_string();
+    assert!(body.contains("Run failed") && body.contains("Verify possible partial effects"));
+    assert!(!body.contains("uncommitted"));
+    r.handoff("verified").await?;
+    let history = p.history(&end(proc, true).await?)?;
+    assert_eq!(history.matches(r#""role":"intent""#).count(), 2);
+    assert_eq!(history.matches(r#""role":"failed""#).count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.join("note"))?,
+        "verified-externally"
+    );
+    assert!(!root.join("wrong").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_after_the_owner_exits_does_not_reissue_a_lost_receipt() -> Result<()> {
+    use cyberhand::{
+        agent::{self, Message, Part},
+        config::Config,
+    };
+    // Exercise a real, independently exiting host without a stop event or
+    // final model call. The parent closes the control pipe only once it
+    // has observed the file effect or checkpoint on disk.
+    const FIXTURE: &str = "CYBERHAND_TEST_DROPPED_REQUEST_HOME";
+    if let Some(home) = std::env::var_os(FIXTURE) {
+        let home = PathBuf::from(home);
+        let mut config = Config::read(&home)?;
+        config.agent.shell = false;
+        config.agent.mcp.clear();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut message = String::new();
+            if std::io::stdin().read_line(&mut message).is_ok() && message == "close\n" {
+                let _ = tx.send(());
+            }
+        });
+        let run = agent::run(
+            home,
+            config,
+            Default::default(),
+            Message {
+                voice: false,
+                content: vec![Part::Text {
+                    text: "retain-owner-goal".into(),
+                }],
+            },
+        );
+        tokio::select! {
+            result = Box::pin(run) => anyhow::bail!("unexpected handoff: {result:?}"),
+            closed = rx => closed?,
+        }
+        return Ok(());
+    }
+
+    for checkpoint in [false, true] {
+        let p = Peer::new().await?;
+        let home = p.root.path();
+        let mut host = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "recovery_after_the_owner_exits_does_not_reissue_a_lost_receipt",
+            ])
+            .env(FIXTURE, home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("CYBERHAND_HOME", home)
+            .env_remove("CYBERHAND_SESSION")
+            .current_dir(home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let first = p.request().await?;
+        let journal = first.journal();
+        let session = journal.file_stem().unwrap().to_str().unwrap();
+        let file = first.workspace().join("receipt");
+        let mut calls = vec![
+            (
+                "subagent",
+                json!({"action":"start","task":"independent-check"}),
+            ),
+            ("write", json!({"path":"receipt","content":"sent-once"})),
+        ];
+        // With the worker still waiting for its model, the final wait keeps
+        // the entire group open after the filesystem mutation succeeded.
+        if !checkpoint {
+            calls.push(("wait", json!({})));
+        }
+        first.calls(&calls).await?;
+        let mut pending = Vec::new();
+        if checkpoint {
+            let (one, two) = (p.request().await?, p.request().await?);
+            let (main, child) = if one.has("subagent") {
+                (one, two)
+            } else {
+                (two, one)
+            };
+            main.calls(&[("compact", json!({"summary":"finished write, check worker"}))])
+                .await?;
+            let next = p.request().await?;
+            assert!(
+                next.body
+                    .to_string()
+                    .contains("finished write, check worker")
+            );
+            let child_journal = child.journal();
+            child.handoff("worker-verified-682").await?;
+            timeout(Duration::from_secs(5), async {
+                while !fs::read_to_string(&child_journal)?.contains(r#""role":"done""#) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            pending.push(next);
+        } else {
+            pending.push(p.request().await?);
+        }
+        timeout(Duration::from_secs(5), async {
+            while !file.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(fs::read_to_string(&file)?, "sent-once");
+        host.stdin.take().unwrap().write_all(b"close\n").await?;
+        let out = timeout(Duration::from_secs(5), host.wait_with_output()).await??;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        drop(pending);
+        let before = fs::read_to_string(&journal)?;
+        assert_eq!(before.contains(r#""role":"tools""#), checkpoint);
+        assert!(!before.contains(r#""role":"child_result""#));
+        fs::write(&file, "confirmed-after-exit")?;
+        for _ in 0..2 {
+            let proc = p
+                .start(&["--no-shell", "--session", session, "inspect state"], None)
+                .await?;
+            let r = p.request().await?;
+            let body = r.body.to_string();
+            assert_eq!(body.matches("retain-owner-goal").count(), 1);
+            assert_eq!(body.matches("Previous run has no final handoff").count(), 1);
+            if checkpoint {
+                assert_eq!(body.matches("worker-verified-682").count(), 1);
+            } else {
+                assert!(body.contains("Incomplete exchange. Verify effects before repeating."));
+                assert_eq!(
+                    body.matches("Interrupted. Verify partial effects").count(),
+                    1
+                );
+            }
+            r.calls(&[("read", json!({"path":"receipt"}))]).await?;
+            let r = p.request().await?;
+            assert_eq!(r.last()?["text"], "confirmed-after-exit");
+            r.handoff("confirmed").await?;
+            let after = p.history(&end(proc, true).await?)?;
+            assert!(after.starts_with(&before));
+            assert_eq!(after.matches(r#""role":"child_result""#).count(), 1);
+            assert_eq!(after.matches(r#""role":"interrupted""#).count(), 1);
+            assert_eq!(after.matches("subagent, write").count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn handoff_is_exclusive_and_free_text_cannot_complete() -> Result<()> {
     let p = Peer::new().await?;
     let proc = p.start(&["hello"], None).await?;
@@ -3060,6 +3275,8 @@ async fn wait_wakes_on_any_job_and_stop_only_cancels_its_own_tree() -> Result<()
     let result = r.last()?;
     assert_eq!(result["id"], ids[1]["id"], "{result}");
     assert_eq!(result["exit_code"], 7);
+    assert_eq!(result["status"], "failed");
+    assert!(result["error"].is_string());
     assert!(
         result["stdout"]
             .as_str()
@@ -3081,6 +3298,8 @@ async fn wait_wakes_on_any_job_and_stop_only_cancels_its_own_tree() -> Result<()
     r.handoff("finished").await?;
     let history = p.history(&end(proc, true).await?)?;
     assert_eq!(history.matches("\"role\":\"task_result\"").count(), 2);
+    assert!(history.contains(r#"\"exit_code\":7"#));
+    assert!(history.contains(r#"\"ok\":false"#));
     assert!(!history.contains("private-output"));
     tokio::time::sleep(Duration::from_millis(240)).await;
     assert!(!root.join("leak").exists(), "descendant outlived stop");

@@ -13,6 +13,29 @@ use cyberhand_model_api::Client;
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// A live checkpoint can archive an entire turn, even its opening user
+/// event. Its own position then distinguishes a dropped request from a
+/// closed conversation compacted while idle. Receipts appended by recovery
+/// never start a new request or supersede a terminal event.
+pub(super) fn unfinished(log: &Session) -> bool {
+    let last = log
+        .history
+        .iter()
+        .rev()
+        .find(|e| !matches!(e.role.as_str(), "task_result" | "child_result"));
+    if log.compaction.as_ref().is_some_and(|cp| {
+        cp.details["active_request"].is_u64() && last.is_none_or(|e| e.id < cp.id)
+    }) {
+        return true;
+    }
+    last.is_some_and(|e| {
+        !matches!(
+            e.role.as_str(),
+            "done" | "handoff" | "interrupted" | "failed"
+        )
+    })
+}
+
 pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
     let mut first_user = log.archived_goal().is_none();
     let mut h = History {
@@ -205,16 +228,13 @@ pub async fn run(
         String::new(),
         String::new(),
     )?;
+    ensure!(
+        !unfinished(&log),
+        "cannot summarize a session with an incomplete turn"
+    );
     let Some(last) = log.history.last() else {
         return Ok(false);
     };
-    ensure!(
-        matches!(
-            last.role.as_str(),
-            "done" | "handoff" | "failed" | "interrupted"
-        ),
-        "cannot summarize a session with an incomplete turn"
-    );
     let mode = match request {
         Request::Manual(focus) => compact::Request::Manual(focus),
         Request::Idle { last_event } => {

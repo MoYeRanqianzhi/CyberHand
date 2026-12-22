@@ -292,20 +292,7 @@ impl Host {
     }
 
     fn recover(&mut self) -> Result<()> {
-        // A job receipt can follow a terminal record if a previous process
-        // stopped while writing recovery state. It is not a new request.
-        let unfinished = self
-            .log
-            .history
-            .iter()
-            .rev()
-            .find(|e| !matches!(e.role.as_str(), "task_result" | "child_result"))
-            .is_some_and(|e| {
-                !matches!(
-                    e.role.as_str(),
-                    "done" | "handoff" | "interrupted" | "failed"
-                )
-            });
+        let unfinished = compaction::unfinished(&self.log);
         self.recover_jobs()?;
         if unfinished {
             self.log.record(
@@ -708,6 +695,11 @@ impl Runtime for Host {
                 if let Some(pointer) = output.get("pointer_id") {
                     receipt["pointer_id"] = pointer.clone();
                 }
+                if output["tool"] == "shell"
+                    && let Some(code) = output.get("exit_code")
+                {
+                    receipt["exit_code"] = code.clone();
+                }
             }
             if matches!(
                 call.name.as_str(),
@@ -733,7 +725,11 @@ impl Runtime for Host {
                 // allocation of the original file or web response.
                 raw.shrink_to_fit();
             }
-            prompt::tool_evidence(&mut evidence, call, &raw);
+            // A wait or stop can claim a worker's entire report as its
+            // result. The durable child event below already carries it.
+            if output["tool"] != "subagent" || !output["session"].is_string() {
+                prompt::tool_evidence(&mut evidence, call, &raw);
+            }
             outputs.push(raw);
         }
         let text = serde_json::to_string(&receipts)?;
@@ -767,7 +763,7 @@ impl Runtime for Host {
         );
     }
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
-        let details = json!({"pointers":self.pointers,
+        let details = json!({"pointers":self.pointers,"active_request":self.request_id,
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
         let first = compaction::commit(&mut self.log, self.request_id, p, details)?;

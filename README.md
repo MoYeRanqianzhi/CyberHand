@@ -734,6 +734,8 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 `agent --session <UUID>`、`agent --continue` 和 `CYBERHAND_SESSION` 选择主会话。主会话保存在 `agent/sessions/`，子任务保存在 `agent/children/sessions/`。结果中的 `session` 是主会话 ID，`pointers` 将使用过的指针名映射到桌面任务 ID，`desktop_session` 对应其中的 `main`。这些桌面 ID 可交给 `use --session` 或 `exec --session`。恢复会话不会重放已经发出的动作。普通附件不会随历史重新发送，需要再次查看时请重新附上。
 
+工具开始执行前会写入调用意图。进程在执行中退出时，缺少整组回执的操作可能已经生效。恢复时先核对文件或应用状态，再决定是否重试。已经写完的子代理报告会补入主会话。Shell 命令以非零状态退出时，回执标为 `failed`，并保留 `exit_code`。命令正文和输出不写入工具日志。
+
 ### 连续对话与缓存
 
 文字和语音共用系统提示。每条新指令、工具结果和回答按顺序追加，时间、用量和临时观察放在末尾更新。这样服务端可以复用相同的请求前缀。实际命中量以服务商返回的 `cached_input_tokens` 为准，不能从请求大小推算。

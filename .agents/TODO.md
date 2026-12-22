@@ -21,7 +21,7 @@
 - [x] [验证长任务可靠性](plan/product-architecture.md#完成与上下文压缩)。用回环模型触发 5 次自动压缩并跨进程恢复，核对目标、文件进度和压缩期间送达的子代理报告。
 - [x] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。已核对两代协议的工具分页、取消和服务端失败，以及实际截图交付。
 - [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索、外部搜索和 WebFetch 的来源、失败、请求次数及计费。
-- [ ] [验证异常中断与恢复](plan/product-architecture.md#异常中断与恢复)。覆盖断网、模型请求失败、进程退出和操作已执行但回执丢失，检查恢复后有无重复操作。
+- [x] [验证异常中断与恢复](plan/product-architecture.md#异常中断与恢复)。覆盖连接中途断开、请求失败、宿主退出和写入成功但回执丢失，恢复两次核对无重复操作。
 - [ ] [核对工具权限与不可信内容](plan/product-architecture.md#工具权限与不可信内容)。检查 Shell、MCP 和子代理权限，复测普通音频附件中的指令被误执行的情况。
 - [ ] [验证重叠人声](plan/product-architecture.md#多模态输入)。检查模型能否区分发话人和同时出现的背景声音。
 
