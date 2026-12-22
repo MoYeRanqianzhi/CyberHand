@@ -228,6 +228,11 @@ impl Native {
     pub(in crate::desktop) fn contains(&self, at: Point) -> bool {
         self.displays.iter().any(|d| d.contains(at))
     }
+    // A portal grant for one screen does not permit hover on another.
+    // Unscoped global rectangles can overlap at mixed output scales.
+    pub(in crate::desktop) fn single_output(&self) -> bool {
+        self.displays.len() == 1
+    }
     pub(in crate::desktop) fn verify(&self, display: &Display) -> Result<()> {
         let mut c = self.client.borrow_mut();
         c.sync()?;

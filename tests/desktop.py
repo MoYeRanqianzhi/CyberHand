@@ -69,6 +69,9 @@ if "--secondary" in sys.argv:
                                        0, 0, 0x15)
 field = tk.Entry(window, font=("Arial", 14))
 field.place(x=20, y=20, width=430, height=50)
+hover = []
+field.bind("<Motion>", lambda e: hover.append((e.x_root, e.y_root)))
+field.bind("<Button-1>", lambda e: hover.append(("down", e.x_root, e.y_root)))
 pad = tk.Canvas(window, background="#376da0")
 pad.place(x=20, y=100, width=430, height=150)
 events = []
@@ -336,7 +339,26 @@ def exercise():
             # Check the coordinate mapping before the first button press.
             use_computer("--continue", "move", x+7, y+3)
             assert_pointer((x+7, y+3))
-            assert use_computer("--continue", "click", x, y)["session"] == task
+            # Observe real unpressed motion and the click independently of
+            # the overlay. A renderer-only animation cannot pass this check.
+            use_computer("--continue", "move", x+307, y)
+            window.update_idletasks()
+            hover.clear()
+            assert use_computer("--continue", "--smooth", "click", x, y)["session"] == task
+            window.update_idletasks()
+            assert ("down", x, y) in hover, hover
+            flight = [p[0] for p in hover[:hover.index(("down", x, y))] if x < p[0] < x+307]
+            assert len(set(flight)) >= 3 and flight == sorted(flight, reverse=True), hover
+            profile.write_text(json.dumps({"cursor": {"required": True, "smooth": True}}))
+            hover.clear()
+            use_computer("--continue", "move", x+307, y)
+            window.update_idletasks()
+            assert len({p for p in hover if x < p[0] < x+307}) >= 3, hover
+            hover.clear()
+            use_computer("--continue", "--smooth=false", "move", x, y)
+            window.update_idletasks()
+            assert not any(x < p[0] < x+307 for p in hover), hover
+            profile.write_text(json.dumps({"cursor": {"required": True, "enabled": False}}))
             active()
             assert_pointer((x, y))
             assert window.focus_get() == field

@@ -30,6 +30,10 @@ pub struct Options {
     /// Hide the agent cursor if allowed in the user configuration.
     #[arg(long)]
     pub no_cursor: bool,
+    /// Glide to coordinate targets. Use --smooth=false for instant movement.
+    #[arg(long = "smooth", alias = "smooth-pointer", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smooth_pointer: Option<bool>,
     #[arg(long, value_enum)]
     pub cursor_detail: Option<Detail>,
     /// Set and remember an accessibility cursor color in #RRGGBB format.
@@ -259,6 +263,11 @@ impl Options {
             ensure!(
                 self.app.is_none() && self.window_id.is_none(),
                 "--app and --window-id require accessibility"
+            );
+        } else {
+            ensure!(
+                self.smooth_pointer.is_none(),
+                "--smooth requires coordinate input"
             );
         }
         Ok(())

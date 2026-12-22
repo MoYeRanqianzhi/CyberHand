@@ -22,6 +22,7 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
   "resume_recording": {"keys": ["alt+c"], "interval_ms": 400},
   "retake_recording": {"keys": ["alt+r"], "interval_ms": 400},
   "glass_cursor": true,
+  "smooth_pointer": true,
   "keep_open_after_send": false,
   "auto_record_next_turn": false,
   "microphone": null
@@ -32,6 +33,7 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
 - Reopening the editor, `/new`, `/stop` and `/reload` keep the same Wayland permission. The system sharing indicator can stay visible between tasks. End sharing in the desktop or quit Harness to release it.
 - Set any shortcut to `null` to disable it. Each entry is a chord. Use `["alt+x","alt+x"]` for two taps within the interval. Keep chords distinct across actions. Recording controls are registered only when available. Check `shortcut_conflicts` in `cyberhand-harness status` if another app uses a key.
 - Set `glass_cursor` to `false` for the ordinary coordinate pointer. `microphone` takes a device ID or `null` for the system default.
+- Set `smooth_pointer` to `false` to move directly to targets. Motion is independent of pointer appearance. The setting applies to the next agent request, including its delegated desktop actions.
 - The first accepted task saves `pinned_session`. Use `/new`, `/resume` or `/pin` to change it, or set an existing main conversation UUID and reload.
 
 ## Shared model defaults

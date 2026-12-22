@@ -543,6 +543,9 @@ impl Computer {
                 Some(d) => d,
                 _ => Box::new(Desktop::open()?),
             };
+            // A resident connection is reusable across clients with
+            // different policies. Resolve the override for every request.
+            device.set_smooth_pointer(options.smooth_pointer.unwrap_or(style.smooth));
             #[cfg(windows)]
             {
                 device.isolate_capture = self.isolate_capture;

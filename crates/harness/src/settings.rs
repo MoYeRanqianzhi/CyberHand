@@ -16,6 +16,7 @@ pub enum Setting {
     Model(String),
     Effort(String, Option<String>),
     Glass(bool),
+    SmoothPointer(bool),
     KeepOpenAfterSend(bool),
     AutoRecordNextTurn(bool),
     VoiceWake(bool),
@@ -151,6 +152,11 @@ impl Controls {
                 tr("回复后自动开始录音", "Record after each reply"),
                 self.app.auto_record_next_turn,
                 Setting::AutoRecordNextTurn(!self.app.auto_record_next_turn),
+            ),
+            (
+                tr("平滑移动鼠标", "Smooth pointer movement"),
+                self.app.smooth_pointer,
+                Setting::SmoothPointer(!self.app.smooth_pointer),
             ),
         ] {
             rows.push(Item {
@@ -386,6 +392,7 @@ impl Setting {
                 ("pinned_session", serde_json::to_string(id)?)
             }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
+            Self::SmoothPointer(value) => ("smooth_pointer", value.to_string()),
             Self::KeepOpenAfterSend(value) => ("keep_open_after_send", value.to_string()),
             Self::AutoRecordNextTurn(value) => ("auto_record_next_turn", value.to_string()),
             Self::VoiceWake(enabled) => {

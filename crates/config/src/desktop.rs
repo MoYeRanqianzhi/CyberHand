@@ -19,6 +19,9 @@ pub enum Detail {
 pub struct Cursor {
     pub enabled: Option<bool>,
     pub required: bool,
+    /// Interpolate physical travel before a gesture, independently of
+    /// whether the host displays a replacement pointer.
+    pub smooth: bool,
     pub name: String,
     pub detail: Detail,
 }

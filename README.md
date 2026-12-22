@@ -317,6 +317,7 @@ chh tasks
 | `mic [设备ID]` | 省略参数返回设备列表、选中的 ID 和系统默认 ID。`mic default` 跟随系统，指定设备不在线时保留原设置 |
 | `shortcut [设置名] [组合键…]` | 列出或设置快捷键。设置名与 `app.json` 一致，如 `force_stop`。多个组合键表示按顺序触发，`--interval-ms` 默认 400。用 `off` 禁用，`default` 恢复默认 |
 | `glass-cursor on`、`glass-cursor off` | 开关坐标操作的流光主光标 |
+| `smooth-pointer on`、`smooth-pointer off` | 设置下次任务是否平滑移动系统鼠标。加 `--temporary` 只在本次运行生效 |
 | `keep-open-after-send on`、`keep-open-after-send off` | 发送文字或原声后保留浮窗或自动收起 |
 | `auto-record-next-turn on`、`auto-record-next-turn off` | 开关原声回复后的自动录音。`status` 的 `next_recording_pending` 表示正在等待本轮结束 |
 | `voice-wake on`、`voice-wake off` | 开关已配置的语音唤醒。开启后收起浮窗也会监听麦克风，只有明确需要时才开启 |
@@ -421,6 +422,8 @@ Windows 和 X11 的输入框默认位于指针所在屏幕的工作区底部居�
 系统不允许读取桌面背景时，输入框、提问和菜单仍可使用，玻璃折射效果会减弱。请求实际截图时，采集失败会返回错误。
 
 Windows 和 X11 上，Harness 发起的坐标操作默认使用流光主光标。可在设置中关闭，或设置 `"glass_cursor": false`。关闭流光或桌面无法透明合成时沿用普通坐标光标。无障碍多光标和独立 CLI 沿用[原有样式](#agent-光标)。
+
+Harness 默认平滑移动系统鼠标。在 `/settings` 关闭“平滑移动鼠标”、运行 `chh smooth-pointer off` 或在 `app.json` 设置 `"smooth_pointer": false`，下次任务就会直接定位。它和流光外观独立。
 
 ### 语音输入和转写
 
@@ -1224,6 +1227,10 @@ Wayland 使用系统指针。结果中的 `cursor: false` 表示没有额外绘�
 普通无障碍操作结束后，光标会在目标旁短暂停留约 650 毫秒。同一任务的新操作会替换上一个短时标记。`use connect` 会保留有明确位置的目标光标，直到替换、隐藏、停止或断开。单次 CLI 用短时辅助进程完成这段显示，辅助进程自行退出。常驻和嵌入模式直接在进程内绘制。
 
 默认显示光标和名称。用 `--cursor-detail pointer|name|title|summary` 选择仅指针、名称、自动标题或实时动作摘要。标题由本地规则从目标中提取类别。输入文字时摘要只显示字符数。配置 `cursor.required` 为 `true` 时始终启用，并拒绝 `--no-cursor`。
+
+独立 CLI 默认即时定位。在 `config.json` 中设置 `{"cursor":{"smooth":true}}` 开启平滑移动，或给 `use`、`exec`、`agent` 加 `--smooth` 或 `--smooth=false` 覆盖本次设置。例如 `cyberhand use --smooth click 500 300`。常驻模式和 `use connect` 也按每次请求选择。
+
+平滑移动会在点击、指定位置滚动、拖拽和落笔前移动真实鼠标，途中可触发悬停。到位后才按下按键，拖拽与画笔本身的路径和时长不变。微小校正、起点未知、路径跨屏幕空隙或起点在指定屏幕外时直接定位。Wayland 多屏需先选屏才能平滑移动。无障碍操作不受影响。
 
 ## 数据边界与测试
 

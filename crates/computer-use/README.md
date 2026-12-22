@@ -162,6 +162,8 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 `Display::contains` 接受全桌面坐标，`Display::desktop_point` 将屏内坐标转换为全桌面坐标，`Display::local_point` 执行逆向转换。两种转换均拒绝超出该屏的点。已经通过 `Options.display` 指定屏幕时，直接传入图像坐标即可。X11 缺少 RandR 1.5 时只提供根窗口这一块逻辑屏幕。
 
+在 `Options` 中传入 `smooth_pointer: Some(true)`，系统鼠标会在按键前平滑移动到目标。传入 `Some(false)` 即时定位，省略时采用 `config.json` 的 `cursor.smooth`，默认关闭。直接使用 `Desktop` 时调用 `set_smooth_pointer(true)`。移动可能触发悬停，拖拽及笔画的按下时长保持原值。起点未知、起点在指定屏幕外或直线跨过显示器间隙时直接定位。Wayland 多屏需要显式选屏。取消移动会跳过尚未开始的点击。
+
 局部截图使用 `Action::ScreenshotRegion(desktop::Region { at: [120, 80], size: [640, 360] })`。默认将 `at` 解释为全桌面坐标，指定 `Options.display` 时改用屏内坐标。矩形需要完整落在一块显示器上。返回的 `origin` 始终是图片左上角的全桌面坐标，`width` 和 `height` 是实际图像尺寸。使用局部截图中的点操作时，先加上截图偏移。
 
 `Action::ListWindows`、`Action::Snapshot` 和 `Action::Accessibility` 在进程内直接使用 Windows UI Automation 或 Linux AT-SPI。Linux 需要用户会话总线和桌面无障碍服务，D-Bus 客户端库随本包编译。在 X11 上，`Action::Accessibility` 的停止监听还需要 XInput 2.1 和 XFixes。无障碍操作不注入键鼠事件。

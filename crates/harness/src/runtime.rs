@@ -183,6 +183,7 @@ impl Engine {
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
             let effort = controls.level.clone();
+            let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
             let id = self.sequence;
@@ -217,6 +218,9 @@ impl Engine {
                             "pinned session changed, use /reload"
                         );
                         let mut config = Config::read(&home)?;
+                        // The same task policy applies to direct input,
+                        // delegated screen work and child agents.
+                        config.cursor.smooth = smooth;
                         config.agent.model = model;
                         config.agent.effort = effort;
                         let options = agent::Options {

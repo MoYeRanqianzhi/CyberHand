@@ -34,6 +34,7 @@ pub struct AppSettings {
     pub resume_recording: Option<Wake>,
     pub retake_recording: Option<Wake>,
     pub glass_cursor: bool,
+    pub smooth_pointer: bool,
     // Keeping an editor visible never grants permission to start a take.
     // Only a completed native voice turn can arm the next recording.
     pub keep_open_after_send: bool,
@@ -66,6 +67,7 @@ impl Default for AppSettings {
             resume_recording: Some(Shortcut::Resume.preset()),
             retake_recording: Some(Shortcut::Retake.preset()),
             glass_cursor: true,
+            smooth_pointer: true,
             keep_open_after_send: false,
             auto_record_next_turn: false,
             pinned_session: None,

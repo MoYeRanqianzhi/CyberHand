@@ -52,6 +52,32 @@ pub struct Region {
 pub(crate) const MAX_STROKE_POINTS: usize = 2048;
 const DRAG_MS: u64 = 96;
 
+// Unpressed travel has no required intermediate vertices. A short ease
+// in and out makes both ends legible while bounding a desktop crossing
+// to 24 timer wakes. Very small corrections need no additional delay.
+const GLIDE_STEP_MS: u64 = 8;
+
+fn glide_duration(from: Point, to: Point) -> u64 {
+    let pixels = from[0].abs_diff(to[0]).max(from[1].abs_diff(to[1]));
+    if pixels < 4 {
+        return 0;
+    }
+    let steps = (f64::from(pixels).sqrt() * 0.6).round() as u64;
+    steps.clamp(4, 24) * GLIDE_STEP_MS
+}
+
+fn glide_point(from: Point, to: Point, elapsed: u64, duration: u64) -> Point {
+    if elapsed >= duration {
+        return to;
+    }
+    let t = elapsed as f64 / duration as f64;
+    let progress = t * t * (3. - 2. * t);
+    std::array::from_fn(|i| {
+        let start = f64::from(from[i]);
+        (start + (f64::from(to[i]) - start) * progress).round() as i32
+    })
+}
+
 /// One output in physical desktop coordinates. The origin can be negative.
 /// IDs belong to the current desktop and may change after a reconnect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,6 +582,7 @@ pub struct Desktop {
     native: Native,
     expected: Cell<State>,
     selected: Option<Display>,
+    smooth_pointer: bool,
     screenshots: Cell<Option<capture::Worker>>,
     #[cfg(windows)]
     pub(crate) isolate_capture: bool,
@@ -568,6 +595,7 @@ impl Desktop {
         Ok(Self {
             native,
             selected: None,
+            smooth_pointer: false,
             screenshots: Cell::new(None),
             #[cfg(windows)]
             isolate_capture: false,
@@ -579,6 +607,16 @@ impl Desktop {
     }
     pub fn size(&self) -> Point {
         self.capture_display().size()
+    }
+
+    /// Ease physical pointer travel before pressing a button or modifier.
+    /// The default is immediate. Explicit strokes keep their own timing.
+    pub fn set_smooth_pointer(&mut self, enabled: bool) {
+        self.smooth_pointer = enabled;
+    }
+
+    pub(crate) fn smooth_pointer(&self) -> bool {
+        self.smooth_pointer
     }
 
     /// Request input before opening a capture stream for a control loop.
@@ -765,12 +803,82 @@ impl Desktop {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
+        self.move_screen(at)
+    }
+
+    fn move_screen(&self, at: Point) -> Result<()> {
         self.move_absolute(at)?;
         self.expected.set(State {
             at,
             ..self.expected.get()
         });
         Ok(())
+    }
+
+    // Both endpoints here are physical desktop pixels. A scoped action
+    // may start with the real pointer outside its monitor. Never turn
+    // that into a stream of hover events on an unobserved display, or
+    // interpolate from a compositor's unknown pointer sentinel.
+    async fn approach(&self, from: Point, target: Point) -> Result<()> {
+        let to = match &self.selected {
+            Some(display) => display.desktop_point(target)?,
+            None => target,
+        };
+        let duration = glide_duration(from, to);
+        if duration == 0 {
+            return self.move_screen(to);
+        }
+        #[cfg(target_os = "linux")]
+        if self.selected.is_none() && self.wayland().is_some_and(|n| !n.single_output()) {
+            return self.move_screen(to);
+        }
+        let primary = self.capture_display();
+        let desktop_outputs;
+        let outputs = if primary.contains(from) && primary.contains(to) {
+            std::slice::from_ref(primary)
+        } else {
+            if self.selected.is_some() {
+                return self.move_screen(to);
+            }
+            #[cfg(target_os = "linux")]
+            if self.wayland().is_some() {
+                return self.move_screen(to);
+            }
+            desktop_outputs = displays()?;
+            if !covered_segment(from, to, &desktop_outputs) {
+                return self.move_screen(to);
+            }
+            &desktop_outputs
+        };
+        let start = Instant::now();
+        let mut previous = from;
+        let mut next = GLIDE_STEP_MS;
+        loop {
+            sleep_until(start + Duration::from_millis(next)).await;
+            self.native.interrupt.check()?;
+            // A stalled backend skips expired samples instead of issuing
+            // a burst. The last sample is always the exact requested pixel.
+            let elapsed = next.max(start.elapsed().as_millis() as u64);
+            let point = glide_point(from, to, elapsed, duration);
+            if point != previous {
+                let output = outputs
+                    .iter()
+                    .find(|d| d.contains(point))
+                    .context("pointer path left the desktop")?;
+                let state = self.native.stroke_state(output, None)?;
+                if !state.matches(&self.expected.get()) {
+                    self.wait_for_input(state, self.native.keyboard_target()?)
+                        .await?;
+                    self.native.verify(output)?;
+                }
+                self.move_screen(point)?;
+                previous = point;
+            }
+            if point == to {
+                return Ok(());
+            }
+            next = (elapsed / GLIDE_STEP_MS + 1) * GLIDE_STEP_MS;
+        }
     }
     fn move_absolute(&self, at: Point) -> Result<()> {
         self.native.move_to(
@@ -1015,8 +1123,12 @@ impl Desktop {
                 .await;
         }
         if let Some(p) = a.at() {
-            self.ready().await?;
-            self.move_ready(p)?;
+            let from = self.ready().await?;
+            if self.smooth_pointer {
+                self.approach(from, p).await?;
+            } else {
+                self.move_ready(p)?;
+            }
         }
         if !keys.is_empty() {
             self.ready().await?;
@@ -1421,6 +1533,31 @@ mod tests {
                 .validate([2560, 1600])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pointer_travel_eases_both_ends_and_lands_exactly_even_when_late() {
+        assert_eq!(glide_duration([0, 0], [3, -1]), 0);
+        let from = [-1600, 700];
+        let to = [2400, -300];
+        let duration = glide_duration(from, to);
+        assert_eq!(duration, 192);
+        assert!(glide_duration(from, [-1520, 750]) < duration);
+        let path = (0..=duration)
+            .step_by(GLIDE_STEP_MS as usize)
+            .map(|t| glide_point(from, to, t, duration))
+            .collect::<Vec<_>>();
+        assert_eq!(path[0], from);
+        assert_eq!(path[12], [400, 200]);
+        assert_eq!(path[24], to);
+        assert!(
+            path.windows(2)
+                .all(|p| p[0][0] < p[1][0] && p[0][1] > p[1][1])
+        );
+        let middle = path[12][0] - path[11][0];
+        assert!(path[1][0] - from[0] < middle && to[0] - path[23][0] < middle);
+        assert_eq!(glide_point(from, to, 230, duration), to);
+        assert_eq!(glide_point([i32::MAX; 2], [i32::MIN; 2], 96, 192), [-1; 2]);
     }
 
     #[test]

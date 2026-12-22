@@ -620,6 +620,11 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     assert not control("glass-cursor", "off")["glass_cursor"]
     assert not control("reload")["glass_cursor"]
     assert control("glass-cursor", "on")["glass_cursor"]
+    assert control("status")["smooth_pointer"]
+    assert not control("smooth-pointer", "off")["smooth_pointer"]
+    assert control("smooth-pointer", "on", "--temporary")["smooth_pointer"]
+    assert not control("reload")["smooth_pointer"]
+    assert control("smooth-pointer", "on")["smooth_pointer"]
     control("shortcut", "unknown", "alt+k", error="invalid_shortcut")
     control("shortcut", "wake", "x", error="invalid_shortcut")
     control("shortcut", "wake", "alt+z", error="shortcut_conflict")

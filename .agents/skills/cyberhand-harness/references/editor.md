@@ -18,6 +18,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `mic [DEVICE_ID]` | List device IDs, select one or use `mic default` to follow the system |
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
 | `glass-cursor on`, `glass-cursor off` | Switch the Harness coordinate cursor |
+| `smooth-pointer on`, `smooth-pointer off` | Choose eased or instant pointer travel for new tasks. Use `--temporary` for this session |
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
 | `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior. Enable only at the user's request |
 | `voice-wake on`, `voice-wake off` | Enable or disable an already configured wake service. Only enable at the user's explicit request. Monitoring continues with the window hidden |

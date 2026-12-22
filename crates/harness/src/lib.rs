@@ -1568,6 +1568,7 @@ impl App {
             Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
+            Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
             Setting::VoiceWake(true) => self.set_voice_wake(true),

@@ -82,6 +82,7 @@ A user_stop handoff ends desktop control before any text-only closing report."#)
   cyberhand use --display DISPLAY5 screenshot
   cyberhand use --display DISPLAY5 --continue click 500 300
   cyberhand use --continue click 500 300
+  cyberhand use --smooth click 500 300
   cyberhand use --continue click 500 350 --modifiers ctrl+shift
   cyberhand use --continue press ctrl+s
   cyberhand use press right --duration-ms 400
@@ -161,6 +162,9 @@ struct AgentArgs {
     /// Disable the shell for this run and all its subagents.
     #[arg(long)]
     no_shell: bool,
+    /// Glide to coordinate targets. Use --smooth=false for instant movement.
+    #[arg(long = "smooth", alias = "smooth-pointer", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    smooth_pointer: Option<bool>,
     /// Export one completed workspace file to a new path, without overwriting.
     #[arg(long, value_name = "FILE")]
     output: Option<std::path::PathBuf>,
@@ -191,7 +195,10 @@ impl AgentArgs {
             no_shell: self.no_shell,
             output: self.output,
         };
-        let cfg = Config::read(&home)?;
+        let mut cfg = Config::read(&home)?;
+        if let Some(smooth) = self.smooth_pointer {
+            cfg.cursor.smooth = smooth;
+        }
         agent::run(home, cfg, options, message).await
     }
 }

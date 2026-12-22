@@ -38,6 +38,8 @@ Full screenshots default to the primary display. Pointer actions use desktop pix
 
 Append one action to `cyberhand use --session UUID`. Use the screenshot's `session` and observed positions.
 
+To glide before a coordinate gesture use `cyberhand use --smooth click 120 80`. Intermediate points can trigger hover. Use `--smooth=false` for instant targeting. Both flags also work with `exec` and `agent`. Set `cursor.smooth` in `config.json` for a persistent CLI preference. Stroke timing stays unchanged.
+
 | Action | Arguments |
 | --- | --- |
 | Move, click or double-click | `move 120 80`, `click 120 80 right`, `double 120 80` |

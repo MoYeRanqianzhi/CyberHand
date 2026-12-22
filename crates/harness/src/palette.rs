@@ -1014,7 +1014,7 @@ mod tests {
     #[test]
     fn wayland_settings_only_offer_available_actions() {
         let panel = Controls::default().settings(true);
-        assert_eq!(panel.rows.len(), 3);
+        assert_eq!(panel.rows.len(), 4);
         assert_eq!(panel.accept(), Some(Command::Microphones));
         assert_eq!(
             panel.rows[1].command,
@@ -1023,6 +1023,10 @@ mod tests {
         assert_eq!(
             panel.rows[2].command,
             Some(Command::Apply(Setting::AutoRecordNextTurn(true), true))
+        );
+        assert_eq!(
+            panel.rows[3].command,
+            Some(Command::Apply(Setting::SmoothPointer(false), true))
         );
     }
 

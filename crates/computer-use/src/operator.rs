@@ -194,7 +194,7 @@ impl Operator {
                     // An anchored click ring needs the final pointer
                     // location. Do not flash it at the previous target.
                     let mut ui = self.ui.lock().await;
-                    let preview = pulse && ui.painter.is_none();
+                    let preview = pulse && ui.painter.is_none() && !d.smooth_pointer();
                     ui.show(None, &caption, preview)?;
                 }
                 d.act(&a).await?;

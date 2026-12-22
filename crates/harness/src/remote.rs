@@ -120,6 +120,12 @@ pub enum Operation {
         #[arg(long)]
         temporary: bool,
     },
+    /// Ease physical pointer movement on the next desktop task.
+    SmoothPointer {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
     /// Keep the editor visible after sending.
     KeepOpenAfterSend {
         value: Switch,
@@ -646,6 +652,7 @@ impl App {
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
+            "smooth_pointer":c.app.smooth_pointer,
             "keep_open_after_send":c.app.keep_open_after_send, "auto_record_next_turn":c.app.auto_record_next_turn,
             "next_recording_pending":input.next_take_pending(),
             "voice_input":voice, "input_mode":mode, "recording":recording, "recording_ready":ready,
@@ -909,6 +916,10 @@ impl App {
             GlassCursor { value, temporary } => {
                 return self.control_setting(Setting::Glass(value == Switch::On), temporary);
             }
+            SmoothPointer { value, temporary } => {
+                return self
+                    .control_setting(Setting::SmoothPointer(value == Switch::On), temporary);
+            }
             KeepOpenAfterSend { value, temporary } => {
                 return self
                     .control_setting(Setting::KeepOpenAfterSend(value == Switch::On), temporary);
@@ -1122,6 +1133,13 @@ mod tests {
                 Operation::GlassCursor {
                     value: Switch::On,
                     temporary: false,
+                },
+            ),
+            (
+                vec!["smooth-pointer", "off", "--temporary"],
+                Operation::SmoothPointer {
+                    value: Switch::Off,
+                    temporary: true,
                 },
             ),
             (
