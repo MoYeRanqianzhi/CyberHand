@@ -8,7 +8,8 @@
 - [ ] [复测继续按钮、取回焦点和强制停止](plan/manual-testing.md#改动后待真人复测)。核对浮窗打开、收起和另一个应用获得焦点的情形。
 - [ ] [复测浮窗透明区域](plan/manual-testing.md#改动后待真人复测)。在不同屏幕缩放下核对点击穿透和附件边缘。
 - [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对中文输入法、跨屏缩放及大图收起后的资源释放。
-- [ ] [常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。实测托盘宿主重启、睡眠恢复和键盘布局变化。
+- [x] [Linux 常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。隔离桌面已验证托盘宿主两次重启、布局变更、快捷键冲突和布局恢复。
+- [ ] [真实桌面唤回](plan/product-architecture.md#托盘常驻与唤回)。核对 Windows 通知区重启和键盘布局变化，另测休眠后恢复。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。
 - [ ] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。核对不同文件管理器、云端占位文件和访问受限文件，完善选区截图与文字引用的交互设计。
 - [x] [流式语音转写](plan/product-architecture.md#语音输入与音频附件)。复用原有地址和认证配置，覆盖实时修正、撤销、回答与取消。自备识别服务的质量需要另行验证。

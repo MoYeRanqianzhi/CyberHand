@@ -57,7 +57,7 @@
 
 [用户说明](../../README.md#cyberhand-harness)覆盖主模型、固定会话、托盘、附件、展示、语音与权限。`crates/harness/src/lib.rs` 处理窗口、焦点和指令。`runtime.rs` 用独立线程运行主请求，窗口事件携带请求编号。首次接收任务前保存 `pinned_session`，`/new`、`/resume` 和 `/pin` 立即切换。写入时校验原值，保留 JSONC 注释。停止时先释放输入和后台任务，主模型收尾期间不能恢复或换会话。
 
-用 `cargo test --locked -p cyberhand-harness -- --include-ignored` 检查编辑与渲染。设置 `CYBERHAND_HARNESS_PREVIEW` 为新的绝对目录可导出测试图。离屏渲染不能证明合成效果、焦点或命中正确。实际验收用隔离桌面检查折射、字色、点击穿透、失焦动画和多屏缩放。
+用 `cargo test --locked -p cyberhand-harness --lib -- --include-ignored` 检查编辑与渲染。设置 `CYBERHAND_HARNESS_PREVIEW` 为新的绝对目录可导出测试图。离屏渲染不能证明合成效果、焦点或命中正确。实际验收用隔离桌面检查折射、字色、点击穿透、失焦动画和多屏缩放。
 
 切换原声和文字时应在一次原生窗口操作中同时更新位置和大小。用 Xvfb 轮询窗口几何，旧版 70 次切换里有 62 次先得到新宽度和旧位置，相差 104 像素，点击正文时能误触录音。改动后同一条件下 70 次以及 IceWM 下 24 次均未观测到中间位置。`tests/harness.py --virtual-mic` 同时检查中心、正文和透明区实际点击归属。Windows 的原生请求仍需在不同 DPI 上实测。
 
@@ -69,7 +69,9 @@
 
 Windows 使用通知区域，Linux 使用 StatusNotifierItem 和 DBusMenu。没有托盘的桌面通过快捷键、指令和重复启动完成同一组操作。`--background` 延迟图形设备初始化。收起释放编辑器窗口、交换链和局部桌面样本，保留字体与可复用图形资源。Windows 另保留一个零尺寸采样控件，清空采样区域和排除列表，停用定时采样，继续处理系统消息。首次未选主模型时提示 `/model`、`/help` 和唤出方式。
 
-[`tests/harness.py`](../../tests/harness.py) 已在 Windows 和独立 Xvfb 验证唤回、草稿、连续提问、退出、重启和固定会话切换。用外部观察者核对焦点，不让观测程序主动激活窗口。Windows 后台启动可能只能显示窗口，需区分可见和可输入。继续检查托盘宿主重启、睡眠恢复、键盘布局变更、热键冲突和双屏切换。
+[`tests/harness.py`](../../tests/harness.py) 已在 Windows 和独立 Xvfb 验证唤回、草稿、连续提问、退出、重启和固定会话切换。用外部观察者核对焦点，不让观测程序主动激活窗口。Windows 后台启动可能只能显示窗口，需区分可见和可输入。
+
+Xvfb 中复现过切换为德式布局后 Alt+Y 错误触发 Alt+Z，另在俄式布局临时缺少所有绑定字母后无法恢复。现在 XKB 变化会重新解析并注册快捷键，已验证两轮切换与冲突恢复。[`crates/harness/tests/tray.rs`](../../crates/harness/tests/tray.rs) 在私有 D-Bus 会话替换了两次 StatusNotifierWatcher，逐次核对相同进程、菜单、唤回与收起。Windows 通知区重启、系统睡眠和混合 DPI 仍需独立验收。
 
 优先打通日常任务。后续长时间观察可按 [README](../../README.md#数据边界与测试) 区分启动后从未唤回、短时收起和长时空闲。记录隐藏期间的 CPU 与内存，复查唤回是否仍然流畅，再决定字体和图形设备的保留策略。
 

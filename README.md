@@ -1140,7 +1140,7 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- sh -ec '
 '
 ```
 
-用 `cargo test --locked -p cyberhand-harness -- --include-ignored` 验证编辑、会话、设备与协议，以及有图形设备时的离屏渲染。另在隔离桌面检查实际透明度、焦点、全局唤回和音频输入。渲染测试无需发送模型请求。
+用 `cargo test --locked -p cyberhand-harness --lib -- --include-ignored` 验证编辑、会话、设备与协议，以及有图形设备时的离屏渲染。另在隔离桌面检查实际透明度、焦点、全局唤回和音频输入。渲染测试无需发送模型请求。
 
 用 [`tests/harness.py`](tests/harness.py) 验证实际窗口。先分别构建发布版 CLI 和 Harness。脚本使用临时配置，由本地 HTTP 服务模拟模型回复，无需密钥。脚本通过 CLI 输入草稿、收起唤回，连续回答一道选择题和一道自由输入题，随后重启并检查固定会话、`/new`、`/resume` 和 `/pin`。Windows 需要 Python 的 `psutil`，请在没有其他 Harness 实例的空闲测试桌面上运行，期间会切换焦点和发送按键。Linux 使用独立 Xvfb，在输入框下方放置另一个窗口，检查透明区点击穿透、附件移除和撤销，以及拖出发送键松开时的行为。
 
@@ -1150,6 +1150,8 @@ python -B tests/harness.py target/release/cyberhand.exe target/release/cyberhand
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb
+CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+  dbus-run-session -- cargo test --locked -p cyberhand-harness --test tray -- --ignored
 ```
 
 `--samples` 控制重复唤回次数，`--idle` 设置两段空闲观察的秒数。首次启动在 Windows 计时到窗口可见，在 Xvfb 计时到窗口获得焦点。快捷键唤回从长连接发起输入前的检查计时到确认焦点，分别记录后台首次唤回、连续唤回和空闲后唤回。这些时间不包括显示器实际完成刷新的等待。Xvfb 测试需要 `setxkbmap`，会在独立显示服务上切换美式、德式、俄式布局，并核对快捷键恢复。
