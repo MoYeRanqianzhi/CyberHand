@@ -97,7 +97,7 @@ impl Samples {
         let keep = self
             .hold
             .or(self.start)
-            .or_else(|| self.replayed_until.map(|_| self.origin))
+            .or_else(|| self.replayed_until.map(|_| self.origin.max(self.committed)))
             .unwrap_or(self.total.saturating_sub(4 * RATE as u64));
         while self.first() + PACKET as u64 <= keep {
             self.packets.pop_front();
@@ -121,7 +121,6 @@ impl Samples {
         // Clamp only a validated VAD lead. A stale timestamp outside
         // the retained window must never select an unrelated interval.
         self.start = Some(start.max(self.committed));
-        self.replayed_until = None;
         Ok(())
     }
 
@@ -159,6 +158,12 @@ impl Samples {
         super::write_wav_header(&mut wav, bytes);
         self.copy(start, end, &mut wav);
         self.committed = end;
+        // The detector can split a buffered interval into several turns.
+        // A commit retires only its own prefix. Keep the remaining samples
+        // until detection catches up or the normal rolling lead expires.
+        if self.replayed_until.is_some_and(|until| end >= until) {
+            self.replayed_until = None;
+        }
         Ok(wav)
     }
 
@@ -485,6 +490,33 @@ mod tests {
         let wav = s.cut(6017)?;
         assert_eq!(&wav[44..], &again[..6017 * 32]);
         assert!(s.begin(u64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_retains_later_vad_intervals_until_the_buffer_has_been_examined() -> Result<()> {
+        let mut samples = Samples::default();
+        samples.buffer();
+        for n in 0..250 {
+            samples.push(Packet::new([n; PACKET]))?;
+        }
+        let replay = samples.resume();
+        samples.begin(40)?;
+        assert_eq!(&samples.cut(800)?[44..], &replay[40 * 32..800 * 32]);
+        // The second speech start is delayed past another device tick.
+        // Its audio predates the normal four-second rolling window.
+        samples.push(Packet::new([250; PACKET]))?;
+        samples.begin(1500)?;
+        assert_eq!(&samples.cut(2000)?[44..], &replay[1500 * 32..2000 * 32]);
+        samples.push(Packet::new([251; PACKET]))?;
+        samples.buffer();
+        let tail = samples.resume();
+        assert!(tail.starts_with(&replay[2000 * 32..]));
+        assert_eq!(tail.len(), replay.len() - 2000 * 32 + 2 * 1280);
+        for _ in 0..110 {
+            samples.push(Packet::new([0; PACKET]))?;
+        }
+        assert_eq!(samples.packets.len(), 100);
         Ok(())
     }
 }
@@ -919,6 +951,9 @@ mod loopback {
                 None | Some(Err(_)) | Some(Ok(Message::Close(_)))
             ));
             tick.send(Some(4)).await?;
+            if scenario == Scenario::Preempt {
+                tick.send(Some(5)).await?;
+            }
 
             let mut summary = accept_async(server.accept().await?.0).await?;
             send(&mut summary, json!({"type":"session.created"})).await?;
@@ -989,9 +1024,16 @@ mod loopback {
             if tool || barge {
                 assert!(pcm.starts_with("BAAEAAQA"));
                 if scenario == Scenario::Preempt {
-                    turn(&mut fresh, "new", 0).await?;
-                    // No obsolete continuation may be sent after the
-                    // new speech has superseded the pending reply.
+                    // Two utterances were already captured at restore.
+                    // Neither the tool nor the earlier utterance can
+                    // launch a stale response while VAD catches up.
+                    utterance(&mut fresh, "earlier", 0).await?;
+                    assert!(
+                        timeout(Duration::from_millis(70), read(&mut fresh))
+                            .await
+                            .is_err()
+                    );
+                    turn(&mut fresh, "new", 40).await?;
                     assert!(
                         timeout(Duration::from_millis(600), read(&mut fresh))
                             .await
@@ -1062,10 +1104,10 @@ mod loopback {
         );
         assert_eq!(
             log.matches(r#""live_audio":true"#).count(),
-            if matches!(scenario, Scenario::Interrupt | Scenario::Preempt) {
-                4
-            } else {
-                3
+            match scenario {
+                Scenario::Interrupt => 4,
+                Scenario::Preempt => 5,
+                _ => 3,
             }
         );
         assert!(log.contains("continued"));

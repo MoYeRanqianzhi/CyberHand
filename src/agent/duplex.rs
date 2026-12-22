@@ -445,21 +445,23 @@ async fn upload(
     frames: &mut Screen,
     sent: &Cell<u64>,
     prefix: Vec<u8>,
-    mut resume: Option<DuplexContinuation>,
+    resume: Option<DuplexContinuation>,
 ) -> Result<()> {
     let mut samples = 0;
     for chunk in prefix.chunks(32_000) {
         tx.audio(samples, chunk).await?;
         samples += chunk.len() as u64 / 2;
     }
-    // Give the detector one silence interval to report speech queued
-    // during the checkpoint. Live uploads continue throughout. A fresh
-    // speech_started revokes the pending ticket, including after the timer.
-    let grace = if prefix.is_empty() {
-        Duration::ZERO
-    } else {
+    // Give the detector one silence interval to examine buffered speech.
+    // Several turns can arrive at once. Only the latest authorized reply
+    // can escape this window, while fresh PCM keeps flowing in parallel.
+    let mut catching_up = !prefix.is_empty();
+    let grace = if catching_up {
         Duration::from_millis(500)
+    } else {
+        Duration::ZERO
     };
+    let mut deferred = resume.map(|ticket| (ticket, vec![]));
     let release = tokio::time::sleep(grace);
     tokio::pin!(release);
     drop(prefix);
@@ -467,7 +469,12 @@ async fn upload(
     loop {
         tokio::select! {
             biased;
-            _=&mut release, if resume.is_some()=>tx.respond(resume.take().unwrap(),vec![]).await?,
+            _=&mut release, if catching_up || deferred.is_some()=>{
+                catching_up=false;
+                if let Some((ticket, outputs))=deferred.take() {
+                    tx.respond(ticket,outputs).await?;
+                }
+            }
             Some(packet)=queue.recv()=> match packet{
                 Upload::Audio(pcm)=>{
                     tx.audio(samples,pcm.as_slice()).await?;
@@ -480,6 +487,7 @@ async fn upload(
                     });
                     tx.retract(item, wav).await?
                 }
+                Upload::Results(batch,outputs) if catching_up=>deferred=Some((batch,outputs)),
                 Upload::Results(batch,outputs)=>tx.respond(batch,outputs).await?,
             },
             result=frames.changed(), if samples>=next_image=>{
