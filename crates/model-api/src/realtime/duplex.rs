@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{sync::oneshot, time::timeout};
 
-/// Only transport loss is eligible for an idle reconnect. Authentication,
-/// protocol errors, capacity limits and stalled writers must surface.
+/// A lost transport or an unconfirmed correction must be rebuilt from
+/// accepted history. Authentication and malformed model output are fatal.
 #[derive(Debug)]
 pub struct DuplexDisconnected;
 
@@ -161,6 +161,7 @@ impl DuplexInput {
     async fn send(&mut self, event: Value) -> Result<()> {
         timeout(Duration::from_secs(2), self.socket.send(envelope(event)))
             .await
+            .map_err(|_| DuplexDisconnected)
             .context("duplex upload stalled")?
             .ok()
             .context(DuplexDisconnected)
@@ -359,7 +360,10 @@ impl Turns {
                 self.speech = Some((identity(&event["item_id"])?.into(), start_ms, None));
                 self.continuation = None;
                 if let Some(g) = self.generation.take() {
-                    self.retired = Some(g.id)
+                    self.retired = Some(g.id);
+                    // If the item announcement is still in flight, the host
+                    // cannot safely delete a message by the response ID.
+                    self.playback.get_or_insert(None);
                 }
                 return Ok(Some(DuplexEvent::Speaking { start_ms }));
             }
@@ -388,7 +392,9 @@ impl Turns {
                     "duplicate duplex response"
                 );
                 if self.speech.is_some() {
-                    self.retired = Some(id.to_owned());
+                    // A previously sent request won a race with speech start.
+                    // No item ID exists yet and its audio must not be replayed.
+                    return Err(DuplexDisconnected.into());
                 } else {
                     ensure!(
                         self.deleting.is_none()

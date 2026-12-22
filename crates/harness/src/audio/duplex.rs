@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Connecting,
+    Buffering,
     Listening,
     Speaking,
     Thinking,
@@ -31,6 +32,12 @@ impl State {
             (Self::Connecting, true, false) => "Connecting mic and screen   Esc to end",
             (Self::Connecting, false, true) => "正在连接全双工语音   Esc 退出",
             (Self::Connecting, false, false) => "Connecting voice call   Esc to end",
+            (Self::Buffering, true, true) => "正在恢复通话   暂存麦克风和主屏   Esc 退出",
+            (Self::Buffering, true, false) => {
+                "Restoring call   Buffering mic and screen   Esc to end"
+            }
+            (Self::Buffering, false, true) => "正在恢复通话   暂存麦克风   Esc 退出",
+            (Self::Buffering, false, false) => "Restoring call   Buffering microphone   Esc to end",
             (Self::Listening, true, true) => "麦克风和主屏共享中   请说话   Esc 退出",
             (Self::Listening, true, false) => "Mic and screen live   Listening   Esc to end",
             (Self::Listening, false, true) => "麦克风已开启   请说话   Esc 退出",
@@ -60,6 +67,11 @@ struct Samples {
     total: u64,
     start: Option<u64>,
     committed: u64,
+    // Device coordinates never reset. Each new socket starts VAD at zero
+    // and can include samples captured before its handshake completed.
+    origin: u64,
+    hold: Option<u64>,
+    replayed_until: Option<u64>,
 }
 
 impl Samples {
@@ -74,10 +86,19 @@ impl Samples {
         }
         self.total += PACKET as u64;
         self.packets.push_back(packet);
+        // A long buffered prefix can be sent faster than real time. Keep
+        // its beginning until the peer has had a full VAD lead to react.
+        if self
+            .replayed_until
+            .is_some_and(|end| self.total > end + 4 * RATE as u64)
+        {
+            self.replayed_until = None;
+        }
         let keep = self
-            .start
-            .unwrap_or(self.total)
-            .saturating_sub(4 * RATE as u64);
+            .hold
+            .or(self.start)
+            .or_else(|| self.replayed_until.map(|_| self.origin))
+            .unwrap_or(self.total.saturating_sub(4 * RATE as u64));
         while self.first() + PACKET as u64 <= keep {
             self.packets.pop_front();
         }
@@ -89,7 +110,10 @@ impl Samples {
     }
 
     fn begin(&mut self, ms: u64) -> Result<()> {
-        let start = ms.checked_mul(16).context("invalid VAD start")?;
+        let start = ms
+            .checked_mul(16)
+            .and_then(|n| self.origin.checked_add(n))
+            .context("invalid VAD start")?;
         ensure!(
             self.start.is_none() && (self.first()..=self.total).contains(&start),
             "VAD start outside retained microphone samples"
@@ -97,12 +121,35 @@ impl Samples {
         // Clamp only a validated VAD lead. A stale timestamp outside
         // the retained window must never select an unrelated interval.
         self.start = Some(start.max(self.committed));
+        self.replayed_until = None;
         Ok(())
+    }
+
+    fn buffer(&mut self) {
+        // If speech_started has not arrived yet, the rolling lead may
+        // already contain the next word. Never resubmit a committed prefix.
+        let from = self
+            .start
+            .take()
+            .or_else(|| self.replayed_until.map(|_| self.origin))
+            .unwrap_or_else(|| self.first());
+        self.hold.get_or_insert(from.max(self.committed));
+    }
+
+    fn resume(&mut self) -> Vec<u8> {
+        self.origin = self.hold.take().expect("buffered microphone");
+        self.replayed_until = Some(self.total);
+        let mut bytes = Vec::with_capacity((self.total - self.origin) as usize * 2);
+        self.copy(self.origin, self.total, &mut bytes);
+        bytes
     }
 
     fn cut(&mut self, ms: u64) -> Result<Vec<u8>> {
         let start = self.start.take().context("missing VAD start")?;
-        let end = ms.checked_mul(16).context("invalid VAD end")?;
+        let end = ms
+            .checked_mul(16)
+            .and_then(|n| self.origin.checked_add(n))
+            .context("invalid VAD end")?;
         ensure!(
             end > start && end <= self.total && end - start <= super::LIMIT as u64,
             "invalid VAD end"
@@ -110,6 +157,12 @@ impl Samples {
         let bytes = (end - start) as usize * 2;
         let mut wav = Vec::with_capacity(super::WAV_HEADER + bytes);
         super::write_wav_header(&mut wav, bytes);
+        self.copy(start, end, &mut wav);
+        self.committed = end;
+        Ok(wav)
+    }
+
+    fn copy(&self, start: u64, end: u64, out: &mut Vec<u8>) {
         let first = self.first();
         for (i, packet) in self.packets.iter().enumerate() {
             let offset = first + (i * PACKET) as u64;
@@ -120,12 +173,10 @@ impl Samples {
             let to = ((end - offset) as usize).min(PACKET);
             if from < to {
                 for sample in &packet[from..to] {
-                    wav.extend_from_slice(&sample.to_le_bytes());
+                    out.extend_from_slice(&sample.to_le_bytes());
                 }
             }
         }
-        self.committed = end;
-        Ok(wav)
     }
 }
 
@@ -229,7 +280,17 @@ impl Device for Audio {
         self.playback = None;
         self.microphone = None;
         self.samples = Samples::default();
-        (self.notify)(State::Connecting);
+    }
+
+    fn buffer(&mut self) {
+        self.samples.buffer();
+        (self.notify)(State::Buffering);
+    }
+
+    fn resume(&mut self) -> Vec<u8> {
+        let pcm = self.samples.resume();
+        (self.notify)(State::Listening);
+        pcm
     }
 
     fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
@@ -248,7 +309,7 @@ impl Device for Audio {
             return Poll::Ready(Err(anyhow::anyhow!("microphone backlog exceeded")));
         }
         let bytes = self.samples.push(packet)?;
-        if self.samples.total == PACKET as u64 {
+        if self.samples.total == PACKET as u64 && self.samples.hold.is_none() {
             (self.notify)(State::Listening);
         }
         Poll::Ready(Ok(Some(bytes)))
@@ -395,6 +456,37 @@ mod tests {
         tokio::task::spawn_blocking(move || Speaker::new(rx, cancel, 24_000).play()).await??;
         Ok(())
     }
+
+    #[test]
+    fn recovery_starts_after_the_last_commit_and_tracks_a_new_vad_origin() -> Result<()> {
+        let mut s = Samples::default();
+        for v in [1, 2] {
+            s.push(Packet::new([v; PACKET]))?;
+        }
+        s.begin(0)?;
+        s.cut(55)?;
+        s.buffer();
+        // A checkpoint may last longer than the normal four-second lead.
+        for _ in 0..150 {
+            s.push(Packet::new([3; PACKET]))?;
+        }
+        let pcm = s.resume();
+        assert_eq!(pcm.len(), (25 + 6000) * 32);
+        assert_eq!(&pcm[..25 * 32], [2, 0].repeat(25 * 16));
+        assert_eq!(&pcm[25 * 32..], [3, 0].repeat(6000 * 16));
+        s.push(Packet::new([4; PACKET]))?;
+        s.begin(10)?;
+        // Lose the connection again in mid-speech, before a commit.
+        s.buffer();
+        let again = s.resume();
+        assert_eq!(again.len(), (15 + 6000 + 40) * 32);
+        assert_eq!(&again[..15 * 32], [2, 0].repeat(15 * 16));
+        s.begin(0)?;
+        let wav = s.cut(6017)?;
+        assert_eq!(&wav[44..], &again[..6017 * 32]);
+        assert!(s.begin(u64::MAX).is_err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -430,8 +522,19 @@ mod loopback {
         fn stop(&mut self) {
             self.samples = Samples::default();
         }
+        fn buffer(&mut self) {
+            self.samples.buffer();
+            self.signal.send("buffering").unwrap();
+        }
+        fn resume(&mut self) -> Vec<u8> {
+            self.signal.send("resumed").unwrap();
+            self.samples.resume()
+        }
         fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
             let tick = std::task::ready!(self.ticks.poll_recv(cx)).context("closed")?;
+            if tick.is_none() {
+                assert!(std::mem::take(&mut self.playing));
+            }
             Poll::Ready(
                 tick.map(|v| self.samples.push(Packet::new([v; PACKET])))
                     .transpose(),
@@ -525,6 +628,12 @@ mod loopback {
     }
 
     #[tokio::test]
+    #[ignore = "captures the primary display for a local loopback peer"]
+    async fn duplex_recovers_speech_and_screen_after_a_failed_handshake() -> Result<()> {
+        exercise(Scenario::Screen).await
+    }
+
+    #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_microphone_backlog_stops_without_splicing_samples() -> Result<()> {
         exercise(Scenario::Backlog).await
@@ -534,6 +643,7 @@ mod loopback {
     enum Scenario {
         Interrupt,
         Disconnect,
+        Screen,
         Backlog,
     }
 
@@ -553,12 +663,17 @@ mod loopback {
             accept.send(Ok(())).unwrap();
             Ok(())
         });
+        let ui = if scenario == Scenario::Screen {
+            ui.with_live_screen()
+        } else {
+            ui
+        };
         let (signal, mut observed) = mpsc::unbounded_channel();
-        let (tick, ticks) = mpsc::channel(32);
+        let (tick, ticks) = mpsc::channel(96);
         if scenario == Scenario::Backlog {
             // Release a burst before the writer can run. The reader must
             // reject a full upload queue without waiting for network I/O.
-            for _ in 0..32 {
+            for _ in 0..96 {
                 tick.try_send(Some(1))?;
             }
         }
@@ -601,12 +716,108 @@ mod loopback {
             }
             tick.send(Some(1)).await?;
             assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            if scenario == Scenario::Screen {
+                let frame = read(&mut ws).await?;
+                assert_eq!(frame["type"], "input_image_buffer.append");
+                assert!(frame["image"].as_str().unwrap().starts_with("/9j/"));
+                send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"old","audio_start_ms":10})).await?;
+                ws.close(None).await?;
+                assert_eq!(observed.recv().await, Some("buffering"));
+                tick.send(Some(2)).await?;
+                // Lose the first recovery link before negotiation. Neither
+                // the device clock nor the screen grant may reset.
+                let mut failed = accept_async(server.accept().await?.0).await?;
+                failed.close(None).await?;
+                let mut fresh = accept_async(server.accept().await?.0).await?;
+                send(&mut fresh, json!({"type":"session.created"})).await?;
+                let mut setup = read(&mut fresh).await?["session"].clone();
+                assert!(setup["turn_detection"].is_null());
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":setup}),
+                )
+                .await?;
+                let mut restored = false;
+                loop {
+                    let event = read(&mut fresh).await?;
+                    match event["type"].as_str().unwrap() {
+                        "session.update" => {
+                            setup["turn_detection"] = event["session"]["turn_detection"].clone();
+                            break;
+                        }
+                        "input_image_buffer.append" => restored |= event["image"] == frame["image"],
+                        "input_audio_buffer.append"
+                        | "input_audio_buffer.commit"
+                        | "conversation.item.create" => (),
+                        _ => panic!("unexpected screen recovery event"),
+                    }
+                }
+                assert!(restored);
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":setup}),
+                )
+                .await?;
+                assert_eq!(observed.recv().await, Some("resumed"));
+                let replay = read(&mut fresh).await?;
+                let pcm = replay["audio"].as_str().unwrap();
+                assert_eq!(pcm.len(), (70usize * 32).div_ceil(3) * 4);
+                assert!(pcm.starts_with("AQABAAEA"));
+                turn(&mut fresh, "recovered", 0).await?;
+                speech(&mut fresh, "recovered", "resumed speech", 300).await?;
+                assert_eq!(observed.recv().await, Some("playing"));
+                assert_eq!(observed.recv().await, Some("draining"));
+                tick.send(None).await?;
+                tick.send(Some(3)).await?;
+                assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.append");
+                control.stop();
+                return Ok(());
+            }
             turn(&mut ws, "a", 0).await?;
             speech(&mut ws, "a", "unheard", 42).await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
             if scenario == Scenario::Disconnect {
                 ws.close(None).await?;
+                assert_eq!(observed.recv().await, Some("cancelled"));
+                assert_eq!(observed.recv().await, Some("buffering"));
+                tick.send(Some(9)).await?;
+                let mut fresh = accept_async(server.accept().await?.0).await?;
+                send(&mut fresh, json!({"type":"session.created"})).await?;
+                let mut restored = read(&mut fresh).await?["session"].clone();
+                assert!(restored["turn_detection"].is_null());
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":restored}),
+                )
+                .await?;
+                let mut history_audio = 0;
+                loop {
+                    let event = read(&mut fresh).await?;
+                    assert!(!event.to_string().contains("unheard"));
+                    match event["type"].as_str().unwrap() {
+                        "session.update" => {
+                            restored["turn_detection"] = event["session"]["turn_detection"].clone();
+                            break;
+                        }
+                        "input_audio_buffer.commit" => history_audio += 1,
+                        "conversation.item.create" | "input_audio_buffer.append" => (),
+                        _ => panic!("unexpected history request"),
+                    }
+                }
+                assert_eq!(history_audio, 2);
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":restored}),
+                )
+                .await?;
+                assert_eq!(observed.recv().await, Some("resumed"));
+                let replay = read(&mut fresh).await?;
+                assert_eq!(replay["type"], "input_audio_buffer.append");
+                assert!(replay["audio"].as_str().unwrap().starts_with("CQAJAAkA"));
+                tick.send(Some(10)).await?;
+                assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.append");
+                control.stop();
                 return Ok(());
             }
             tick.send(Some(2)).await?;
@@ -628,7 +839,15 @@ mod loopback {
             speech(&mut ws, "after", "heard", 60000).await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
+            // This prefix reached the old socket just before the speaker
+            // drained. VAD has not acknowledged it yet.
+            for _ in 0..8 {
+                tick.send(Some(3)).await?;
+                assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            }
             tick.send(None).await?;
+            assert_eq!(observed.recv().await, Some("buffering"));
+            tick.send(Some(4)).await?;
 
             let mut summary = accept_async(server.accept().await?.0).await?;
             send(&mut summary, json!({"type":"session.created"})).await?;
@@ -679,7 +898,20 @@ mod loopback {
                 json!({"type":"session.updated","session":restored}),
             )
             .await?;
-            assert_eq!(observed.recv().await, Some("opened"));
+            assert_eq!(observed.recv().await, Some("resumed"));
+            let replay = read(&mut fresh).await?;
+            assert_eq!(replay["type"], "input_audio_buffer.append");
+            let pcm = replay["audio"].as_str().unwrap();
+            assert_eq!(pcm.len(), 9 * 1280 / 3 * 4);
+            assert!(pcm.starts_with("AwADAAMA") && pcm.ends_with("BAAEAAQA"));
+            // A fresh VAD event must select precisely the replayed tail.
+            turn(&mut fresh, "new", 320).await?;
+            speech(&mut fresh, "new", "continued", 500).await?;
+            assert_eq!(observed.recv().await, Some("playing"));
+            assert_eq!(observed.recv().await, Some("draining"));
+            tick.send(None).await?;
+            tick.send(Some(5)).await?;
+            assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.append");
             control.stop();
             anyhow::Ok(())
         };
@@ -693,7 +925,7 @@ mod loopback {
             return Ok(());
         }
         if scenario == Scenario::Disconnect {
-            assert_eq!(report.unwrap_err().to_string(), "duplex connection lost");
+            assert_eq!(report?["status"], "done");
             let path = fs::read_dir(home.path().join("agent/sessions"))?
                 .find_map(|p| {
                     p.ok()
@@ -706,6 +938,13 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
+        if scenario == Scenario::Screen {
+            let id = report["session"].as_str().unwrap();
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            assert_eq!(log.matches(r#""live_audio":true"#).count(), 1);
+            assert!(log.contains("resumed speech") && !log.contains("/9j/"));
+            return Ok(());
+        }
         assert_eq!(report["compactions"], 1);
         let id = report["session"].as_str().unwrap();
         assert_eq!(
@@ -713,7 +952,8 @@ mod loopback {
             "blue"
         );
         let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
-        assert_eq!(log.matches(r#""live_audio":true"#).count(), 3);
+        assert_eq!(log.matches(r#""live_audio":true"#).count(), 4);
+        assert!(log.contains("continued"));
         assert_eq!(log.matches(r#""playback":true"#).count(), 1);
         assert!(!log.contains("unheard") && log.contains("heard") && log.contains("interrupted"));
         Ok(())

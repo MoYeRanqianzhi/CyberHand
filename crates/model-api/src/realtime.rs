@@ -101,10 +101,14 @@ impl Session {
             connect_async_with_config(request, Some(config), true),
         )
         .await
+        .map_err(|_| DuplexDisconnected)
         .context("realtime connection timed out")?
         .map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(r) => {
                 anyhow::anyhow!("realtime HTTP {}", r.status())
+            }
+            tokio_tungstenite::tungstenite::Error::Io(_) => {
+                anyhow::Error::new(DuplexDisconnected).context("realtime connection failed")
             }
             _ => anyhow::anyhow!("realtime connection failed"),
         })?;
@@ -143,8 +147,10 @@ impl Session {
     async fn send(&mut self, event: Value) -> Result<()> {
         timeout_at(self.deadline, self.socket.send(envelope(event)))
             .await
+            .map_err(|_| DuplexDisconnected)
             .context("realtime upload timed out")?
             .ok()
+            .context(DuplexDisconnected)
             .context("realtime send failed")
     }
 
@@ -153,8 +159,10 @@ impl Session {
             let deadline = self.deadline.min(Instant::now() + Duration::from_secs(30));
             let message = timeout_at(deadline, self.socket.next())
                 .await
+                .map_err(|_| DuplexDisconnected)
                 .context("realtime read timed out")?
                 .and_then(Result::ok)
+                .context(DuplexDisconnected)
                 .context("realtime stream interrupted")?;
             self.remaining = self
                 .remaining
@@ -163,6 +171,7 @@ impl Session {
             let data = match message {
                 Message::Text(data) => data,
                 Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Close(_) => return Err(DuplexDisconnected.into()),
                 _ => bail!("unexpected end of realtime stream"),
             };
             return parse(&data);
