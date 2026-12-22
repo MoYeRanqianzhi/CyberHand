@@ -224,6 +224,7 @@ impl Preview {
                 self.picker.search();
             } else if let Some(query) = value.strip_prefix('/') {
                 let mut panel = Panel::query(controls, self.input.task, query);
+                panel.caption = crate::palette::Caption::Input;
                 panel.title = self.picker.caption();
                 self.panel = panel;
             } else {

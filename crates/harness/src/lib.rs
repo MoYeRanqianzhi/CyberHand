@@ -250,7 +250,7 @@ impl Preview {
             preview.microphone_notice();
         }
         preview.window.set_ime_allowed(!preview.input.native());
-        preview.draw()?;
+        preview.draw(events)?;
         preview.window.set_visible(true);
         preview.focus();
         Ok(preview)
@@ -383,7 +383,7 @@ impl Preview {
         self.resize(layout.size, layout.scale)
     }
 
-    fn draw(&mut self) -> Result<()> {
+    fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.picker.poll(&mut self.panel, self.line.chinese);
         if self.files_changed {
             self.update();
@@ -422,6 +422,16 @@ impl Preview {
             self.canvas.renderer.update_text(&self.line);
         }
         let now = Instant::now();
+        // Build a filtered panel before sizing the surface. Presenting
+        // just the editor for one frame would collapse and expand the
+        // inline Wayland window on every keystroke.
+        if self.panel.expires.is_some_and(|until| now >= until) {
+            self.panel = Panel::default();
+            self.refresh = true;
+        }
+        if self.panel.active() {
+            self.show_panel(events)?;
+        }
         self.frame.seconds = (now - self.opened).as_secs_f32();
         if let Some(card) = &mut self.showcase {
             card.animate(now, self.frame.seconds);
@@ -708,18 +718,9 @@ impl Preview {
                 }
             }
             WindowEvent::RedrawRequested if !self.occluded => {
-                self.draw()?;
-                if self
-                    .panel
-                    .expires
-                    .is_some_and(|until| Instant::now() >= until)
-                {
-                    self.panel = Panel::default();
-                    self.refresh = true;
-                }
-                if self.panel.active() {
-                    self.show_panel(events)?;
-                } else if self.showcase.is_none()
+                self.draw(events)?;
+                if !self.panel.active()
+                    && self.showcase.is_none()
                     && let Err(error) = self.show_details(events)
                 {
                     eprintln!("Cannot open attachment details: {error}");

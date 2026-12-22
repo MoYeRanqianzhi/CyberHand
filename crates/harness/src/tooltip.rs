@@ -17,6 +17,9 @@ use winit::{
 };
 
 const DELAY: Duration = Duration::from_millis(500);
+// Offsets from the editor origin to the facing edge of a popup, in DIPs.
+pub(super) const ABOVE: f32 = 27.;
+pub(super) const BELOW: f32 = 117.;
 
 pub struct Contents {
     pub width: u32,
@@ -174,8 +177,8 @@ impl Popup {
             |x| (TEXT_INSET * scale).round() as i32 + (x * scale).round() as i32,
         );
         let x = origin.x + anchor - size.width as i32 / 2;
-        let above = origin.y + (27. * scale).round() as i32 - size.height as i32;
-        let below = origin.y + (117. * scale).round() as i32;
+        let above = origin.y + (ABOVE * scale).round() as i32 - size.height as i32;
+        let below = origin.y + (BELOW * scale).round() as i32;
         let y = if above < top { below } else { above };
         let at = PhysicalPosition::new(
             x.clamp(left, (right - size.width as i32).max(left)),

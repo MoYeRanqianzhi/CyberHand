@@ -23,6 +23,32 @@ const VISIBLE: usize = 11;
 const BOTTOM: f32 = 14.;
 pub const MAX_HEIGHT: f32 = TOP + VISIBLE as f32 * ROW + BOTTOM;
 
+// A menu heading belongs above the list. The editable command borrows
+// the opposite edge so filtering changes only the space above the caret.
+#[derive(Default, Clone, Copy)]
+pub enum Caption {
+    #[default]
+    Heading,
+    Input,
+}
+
+impl Caption {
+    pub fn top(self) -> f32 {
+        match self {
+            Self::Heading => TOP,
+            Self::Input => BOTTOM,
+        }
+    }
+
+    pub fn height(rows: usize) -> f32 {
+        if rows == 0 {
+            ROW + 20.
+        } else {
+            TOP + rows as f32 * ROW + BOTTOM
+        }
+    }
+}
+
 // Arrow keys move the selection and reveal it. A wheel moves the list
 // under the pointer. Keep that distinction until the last animated frame
 // so a stationary mouse cannot replace a keyboard choice during travel.
@@ -55,8 +81,9 @@ struct Ink {
 
 impl Ink {
     fn body(&self) -> (u32, u32, &[u8]) {
-        let top = (TOP * self.scale).round() as u32;
-        let height = ((TOP + self.body) * self.scale).round() as u32 - top;
+        let origin = self.labels.info[0];
+        let top = (origin * self.scale).round() as u32;
+        let height = ((origin + self.body) * self.scale).round() as u32 - top;
         let y = top + self.pixel - (self.first as f32 * ROW * self.scale).round() as u32;
         let bytes = self.labels.width as usize;
         (
@@ -87,6 +114,8 @@ pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
 #[derive(Default)]
 pub struct Panel {
     pub(super) title: String,
+    pub(super) caption: Caption,
+    fixed_height: bool,
     rows: Vec<Item>,
     selected: usize,
     visible: Option<usize>,
@@ -327,7 +356,7 @@ impl Panel {
     // A Wayland compositor may keep a centered editor's top edge in
     // place as its surface grows. Limit the number of complete rows
     // below it and keep the rest reachable through the scroll area.
-    fn fit_below(&mut self, available: f32) {
+    fn fit_rows(&mut self, available: f32) {
         let rows = (((available - TOP - BOTTOM) / ROW) as usize).clamp(1, VISIBLE);
         if self.visible() != rows {
             self.visible = Some(rows);
@@ -354,7 +383,7 @@ impl Panel {
         }
         let height = (self.body() * self.body() / (self.body() + limit)).max(18.);
         [
-            TOP + height * 0.5 + (self.body() - height) * self.offset / limit,
+            self.caption.top() + height * 0.5 + (self.body() - height) * self.offset / limit,
             height * 0.5,
         ]
     }
@@ -544,7 +573,7 @@ impl Panel {
     fn drag(&mut self, y: f32, grab: f32) {
         let half = self.thumb()[1];
         self.scroll(
-            (y - TOP - half - grab) * self.limit() / (self.body() - 2. * half),
+            (y - self.caption.top() - half - grab) * self.limit() / (self.body() - 2. * half),
             Travel::Pointer,
         );
         if let Some(p) = &self.popup {
@@ -555,7 +584,7 @@ impl Panel {
     fn gutter(&self, [x, y]: [i32; 2], scale: f32) -> bool {
         self.ink.as_ref().is_some_and(|ink| {
             x as f32 / scale >= ink.width - 18.
-                && (TOP..TOP + self.body()).contains(&(y as f32 / scale))
+                && (0. ..self.body()).contains(&(y as f32 / scale - self.caption.top()))
         })
     }
 
@@ -651,7 +680,7 @@ impl Panel {
     }
 
     fn hit(&self, at: [i32; 2], scale: f32) -> Option<usize> {
-        let y = at[1] as f32 / scale - TOP;
+        let y = at[1] as f32 / scale - self.caption.top();
         if !(0. ..self.body()).contains(&y) || self.gutter(at, scale) {
             return None;
         }
@@ -712,7 +741,7 @@ impl Panel {
         // Rapid upward repeats can put the target above the viewport.
         // Keep the center outside the clip until it enters. Positive
         // coordinates would switch the shared shader to image preview.
-        -(TOP + (self.selected as f32 + 0.5) * ROW - self.offset).max(TOP - ROW * 0.5)
+        -(self.caption.top() + (self.selected as f32 + 0.5) * ROW - self.offset).max(0.5)
     }
 
     fn raster(&self, line: &mut Line, scale: f32, width: f32) -> Ink {
@@ -723,7 +752,14 @@ impl Panel {
         Ink {
             first,
             body: self.body(),
-            labels: line.command_list(scale, width, &self.title, &self.rows[first..end]),
+            labels: line.command_list(
+                scale,
+                width,
+                &self.title,
+                &self.rows[first..end],
+                self.caption,
+                if self.fixed_height { self.visible() } else { 0 },
+            ),
             scale,
             width,
             pixel: (self.offset * scale).round() as u32,
@@ -740,15 +776,18 @@ impl Panel {
         if self.rows.len() <= self.visible() {
             return ink.labels;
         }
-        // Keep the title and the bottom glass margin fixed. Only the
-        // cropped body changes, including fractions of the two edge rows.
+        // Preserve both edges of the mask so neither headings nor editable
+        // footers scroll with the cached viewport of candidate labels.
         let (top, _, body) = ink.body();
         let width = ink.labels.width;
-        let height = ((TOP + self.body() + BOTTOM) * scale).round() as u32;
+        let height = (Caption::height(self.visible()) * scale).round() as u32;
         let mut mask = vec![0; (width * height) as usize];
         let start = (top * width) as usize;
         mask[..start].copy_from_slice(&ink.labels.mask[..start]);
         mask[start..start + body.len()].copy_from_slice(body);
+        let tail = mask.len() - start - body.len();
+        mask[start + body.len()..]
+            .copy_from_slice(&ink.labels.mask[ink.labels.mask.len() - tail..]);
         let info = ink.labels.info;
         self.ink = Some(ink);
         Contents {
@@ -781,7 +820,7 @@ impl Panel {
         }
         let center = self.highlight();
         let [thumb, half] = self.thumb();
-        let bottom = TOP + self.body();
+        let bottom = self.caption.top() + self.body();
         let popup = self.popup.as_mut().unwrap();
         popup.frame.info[1] = center;
         popup.frame.gesture = [bottom, thumb, half, 0.];
@@ -808,7 +847,22 @@ impl Preview {
             && let Some(monitor) = self.window.current_monitor()
         {
             let height = monitor.size().height as f32 / self.frame.scale;
-            p.fit_below((height - crate::placement::HEIGHT) * 0.5 - 20.);
+            p.fit_rows((height - crate::placement::HEIGHT) * 0.5 - 20.);
+            p.fixed_height = matches!(p.caption, Caption::Input);
+        } else if matches!(p.caption, Caption::Input)
+            && let Some(monitor) = self.window.current_monitor()
+        {
+            // Keep the popup on the same side throughout a query, even
+            // if the editor has been dragged close to the top of a screen.
+            let [_, top, _, bottom] = crate::placement::usable(&monitor);
+            let y = self.window.inner_position()?.y;
+            let above = (y - top) as f32 / self.frame.scale + crate::tooltip::ABOVE;
+            p.fixed_height = above < Caption::height(1);
+            p.fit_rows(if p.fixed_height {
+                (bottom - y) as f32 / self.frame.scale - crate::tooltip::BELOW
+            } else {
+                above
+            });
         }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
         let popup = Popup::open(
@@ -943,7 +997,7 @@ mod tests {
     fn short_inline_menus_reveal_the_last_command_and_keep_it_on_resize() {
         let mut panel = long_picker();
         for (height, rows) in [(800., 7), (480., 2), (320., 1), (1200., VISIBLE)] {
-            panel.fit_below((height - crate::placement::HEIGHT) * 0.5 - 20.);
+            panel.fit_rows((height - crate::placement::HEIGHT) * 0.5 - 20.);
             assert_eq!(panel.visible(), rows);
             panel.scroll(ROW * 0.5, Travel::Pointer);
             panel.scroll(panel.limit(), Travel::Pointer);
@@ -1075,6 +1129,45 @@ mod tests {
         p.advance(start + Duration::from_millis(160));
         assert_eq!(p.selected, item);
         assert_eq!(p.hit(at, 1.), Some(item));
+    }
+
+    #[test]
+    fn spoken_command_caret_stays_fixed_as_candidates_filter_and_scroll() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut line = Line::new(600, scale);
+            let mut footer = None;
+            for count in [0, 1, 4, VISIBLE, 60] {
+                let mut panel = long_picker();
+                panel.rows.truncate(count);
+                panel.caption = Caption::Input;
+                panel.title = "/m│".into();
+                let view = panel.contents(&mut line, scale, 400.);
+                let tail = (TOP * scale).round() as usize * view.width as usize;
+                let ink = &view.mask[view.mask.len() - tail..];
+                assert!(ink.iter().any(|&a| a != 0));
+                assert_eq!(footer.get_or_insert_with(|| ink.to_vec()), ink);
+                let at = |y: f32| [40, (y * scale).round() as i32];
+                let end = view.height as f32 / scale;
+                assert_eq!(panel.hit(at(end - 22.), scale), None);
+                if count > 0 {
+                    let first = BOTTOM + ROW * 0.5;
+                    assert_eq!(panel.hit(at(first), scale), Some(0));
+                    assert_eq!(-panel.highlight(), first);
+                }
+                if count > VISIBLE {
+                    panel.scroll(panel.limit(), Travel::Pointer);
+                    let scrolled = panel.contents(&mut line, scale, 400.);
+                    assert_eq!(&scrolled.mask[scrolled.mask.len() - tail..], ink);
+                    assert_eq!(panel.hit(at(end - TOP - 4.), scale), Some(count - 1));
+                }
+                // Inline surfaces grow downwards. Reserve their row slots
+                // so the compositor never moves the editor as we filter.
+                panel.fixed_height = true;
+                let fixed = panel.contents(&mut line, scale, 400.);
+                assert_eq!(fixed.height, (MAX_HEIGHT * scale).round() as u32);
+                assert_eq!(&fixed.mask[fixed.mask.len() - tail..], ink);
+            }
+        }
     }
 
     #[test]

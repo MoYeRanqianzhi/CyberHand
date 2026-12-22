@@ -1566,8 +1566,17 @@ impl Line {
         width: f32,
         title: &str,
         rows: &[crate::controls::Item],
+        caption: crate::palette::Caption,
+        min_rows: usize,
     ) -> crate::tooltip::Contents {
-        use crate::palette::{ROW, TOP};
+        use crate::palette::{Caption, ROW, TOP};
+        let height = (Caption::height(rows.len().max(min_rows)) * scale).round() as u32;
+        // Snap the footer from the physical bottom edge. Rounding the
+        // changing list height first avoids a one-pixel bob at fractional DPI.
+        let title_y = match caption {
+            Caption::Heading => 10.,
+            Caption::Input => (height as f32 - (TOP * scale).round()) / scale,
+        };
         let mut lines = Vec::new();
         let mut add = |text: &str, x: f32, y: f32, size: f32, max: f32, align: Align| {
             let mut b = Buffer::new(&mut self.fonts, Metrics::new(size * scale, ROW * scale));
@@ -1587,9 +1596,9 @@ impl Line {
             b.shape_until_scroll(&mut self.fonts, true);
             lines.push((b, x, y));
         };
-        add(title, 24., 10., 12.5, width - 48., Align::Left);
+        add(title, 24., title_y, 12.5, width - 48., Align::Left);
         for (i, item) in rows.iter().enumerate() {
-            let y = TOP + i as f32 * ROW;
+            let y = caption.top() + i as f32 * ROW;
             let right = if item.hint == "›" {
                 22.
             } else if item.hint.is_empty() {
@@ -1620,16 +1629,11 @@ impl Line {
                 );
             }
         }
-        let height = if rows.is_empty() {
-            ROW + 20.
-        } else {
-            TOP + rows.len() as f32 * ROW + 14.
-        };
         self.popup_text(
             (width * scale).round() as u32,
-            (height * scale).round() as u32,
+            height,
             scale,
-            [TOP, 0.],
+            [caption.top(), 0.],
             lines,
         )
     }
