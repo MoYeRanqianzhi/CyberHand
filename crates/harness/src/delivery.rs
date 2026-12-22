@@ -4,7 +4,7 @@ use crate::{
     App, audio,
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
-    messages::{Player, Review},
+    messages::{Player, Position, Review, View},
     placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, monitor_at, usable},
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
@@ -254,19 +254,15 @@ impl Document {
 
     fn review_footer(&mut self, line: &mut Line, frame: &mut Frame, review: &Review) {
         let playing = review.player.is_some();
-        let back = if line.chinese {
-            "Esc  返回列表"
-        } else {
-            "Esc  Messages"
-        };
+        let counter = review.at.label();
         let action = match (line.chinese, review.failed, playing) {
             (_, _, _) if !review.playable => "",
-            (true, true, _) => "重试播放",
-            (true, _, true) => "停止    空格",
-            (true, _, _) => "播放    空格",
-            (false, true, _) => "Retry playback",
-            (false, _, true) => "Stop    Space",
-            (false, _, _) => "Play    Space",
+            (true, true, _) => "重试",
+            (true, _, true) => "停止",
+            (true, _, _) => "播放",
+            (false, true, _) => "Retry",
+            (false, _, true) => "Stop",
+            (false, _, _) => "Play",
         };
         frame.exhibit[0] = if !review.playable {
             -2.
@@ -275,10 +271,18 @@ impl Document {
         } else {
             -3.
         };
+        // Unavailable arrows stay in place so the timeline and playback
+        // buttons never move when a reader reaches either end.
+        frame.exhibit[3] = f32::from(review.at.neighbor(true).is_some())
+            + 2. * f32::from(review.at.neighbor(false).is_some());
         let y = self.submit - 12.;
         self.footer = Some([
-            (label(line, frame.scale, back, 13., 125., false), 42., y),
-            (label(line, frame.scale, action, 13., 110., false), 312., y),
+            (
+                label(line, frame.scale, &counter, 12., 122., false),
+                145.,
+                y,
+            ),
+            (label(line, frame.scale, action, 13., 55., false), 375., y),
         ]);
     }
 
@@ -323,8 +327,26 @@ enum Hit {
     Close,
     Submit,
     Mic,
-    Back,
+    Timeline,
+    Older,
+    Newer,
     Replay,
+}
+
+impl Review {
+    fn hit(&self, x: f32, dy: f32) -> Hit {
+        if (x - 44.).hypot(dy) <= 16. && self.at.neighbor(true).is_some() {
+            Hit::Older
+        } else if (x - 83.).hypot(dy) <= 16. {
+            Hit::Timeline
+        } else if (x - 122.).hypot(dy) <= 16. && self.at.neighbor(false).is_some() {
+            Hit::Newer
+        } else if self.playable && (x - x.clamp(348., 410.)).hypot(dy) <= 16. {
+            Hit::Replay
+        } else {
+            Hit::None
+        }
+    }
 }
 
 enum Decision {
@@ -333,7 +355,7 @@ enum Decision {
     Submit,
     Microphone,
     CancelVoice,
-    Back,
+    Browse(View),
     Replay,
 }
 
@@ -774,6 +796,16 @@ impl Window {
         self.review.is_some()
     }
 
+    pub(super) fn position(&self) -> Option<&Position> {
+        self.review.as_ref().map(|review| &review.at)
+    }
+
+    fn navigate(&self, older: bool) -> Decision {
+        self.position()
+            .and_then(|at| at.neighbor(older))
+            .map_or(Decision::Stay, |at| Decision::Browse(View::At(at)))
+    }
+
     pub(super) fn playing(&self) -> bool {
         self.review.as_ref().is_some_and(|r| r.player.is_some())
     }
@@ -1014,11 +1046,7 @@ impl Window {
                 let hit = if let Some(review) = &self.review
                     && (self.y - self.page.submit).abs() <= 16.
                 {
-                    match x {
-                        28.0..=165.0 => Hit::Back,
-                        274.0..=425.0 if review.playable => Hit::Replay,
-                        _ => Hit::None,
-                    }
+                    review.hit(x, self.y - self.page.submit)
                 } else {
                     self.page.hit([x, self.y], self.voice != Voice::Unavailable)
                 };
@@ -1028,7 +1056,9 @@ impl Window {
                         Hit::Row(i) => 10. + i as f32,
                         Hit::Close => 4.,
                         Hit::Mic => 7.,
-                        Hit::Back => 8.,
+                        Hit::Timeline => 8.,
+                        Hit::Older => 10.,
+                        Hit::Newer => 11.,
                         Hit::Replay => 9.,
                         Hit::Submit => 6.,
                         _ => 0.,
@@ -1097,7 +1127,11 @@ impl Window {
                         Hit::Mic => return Ok(Decision::Microphone),
                         Hit::Close => return Ok(Decision::Close),
                         Hit::Replay => return Ok(Decision::Replay),
-                        Hit::Back => return Ok(Decision::Back),
+                        Hit::Timeline => {
+                            return Ok(Decision::Browse(self.position().unwrap().timeline()));
+                        }
+                        Hit::Older => return Ok(self.navigate(true)),
+                        Hit::Newer => return Ok(self.navigate(false)),
                         _ => {}
                     }
                 }
@@ -1115,10 +1149,16 @@ impl Window {
                 ..
             } if key.state.is_pressed() && self.editor.input.pending.is_empty() => {
                 match key.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape | NamedKey::Backspace)
-                        if !key.repeat && self.review.is_some() =>
+                    Key::Named(n @ (NamedKey::ArrowLeft | NamedKey::ArrowRight))
+                        if self.modifiers.is_empty() && self.reviewing() =>
                     {
-                        return Ok(Decision::Back);
+                        return Ok(self.navigate(n == NamedKey::ArrowLeft));
+                    }
+                    Key::Named(NamedKey::Escape | NamedKey::Backspace | NamedKey::ArrowUp)
+                    | Key::Character("t" | "T")
+                        if !key.repeat && self.modifiers.is_empty() && self.reviewing() =>
+                    {
+                        return Ok(Decision::Browse(self.position().unwrap().timeline()));
                     }
                     Key::Named(NamedKey::Space | NamedKey::Enter)
                         if !key.repeat && self.review.as_ref().is_some_and(|r| r.playable) =>
@@ -1271,15 +1311,9 @@ impl App {
         };
         if review.player.take().is_none() {
             anyhow::ensure!(!busy && review.playable, "playback unavailable");
-            let pin = self
-                .controls
-                .app
-                .pinned_session
-                .as_deref()
-                .context("no conversation")?;
             let proxy = self.engine.proxy.clone().context("missing event loop")?;
             self.listener = None;
-            review.player = Some(Player::start(proxy, pin, &review.key)?);
+            review.player = Some(Player::start(proxy, &review.at)?);
         }
         review.failed = false;
         view.refresh_replay();
@@ -1524,14 +1558,9 @@ impl App {
             .as_mut()
             .unwrap()
             .event(event, &self.clipboard)?;
-        if matches!(decision, Decision::Back) {
-            let selected = self
-                .delivery
-                .as_ref()
-                .and_then(|v| v.review.as_ref())
-                .map(|r| r.key.clone());
-            self.delivery_decision(Decision::Close)?;
-            self.browse(events, None, selected, false, None);
+        if let Decision::Browse(target) = decision {
+            self.delivery.as_mut().unwrap().stop_replay();
+            self.browse(events, target, false, None);
             return Ok(());
         }
         self.delivery_decision(decision)
@@ -1587,7 +1616,7 @@ impl App {
     fn delivery_decision(&mut self, decision: Decision) -> Result<()> {
         let view = self.delivery.as_mut().unwrap();
         match decision {
-            Decision::Back => unreachable!("handled by the history browser"),
+            Decision::Browse(_) => unreachable!("handled by the history browser"),
             Decision::Replay => {
                 if self.toggle_replay().is_err()
                     && let Some(view) = &mut self.delivery

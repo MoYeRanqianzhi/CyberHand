@@ -10,7 +10,6 @@ use cyberhand::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
     path::Path,
     sync::{
         Arc,
@@ -25,16 +24,26 @@ use winit::{
     window::WindowId,
 };
 
-// An offset alone can refer to a different message after /new or /resume.
-fn offset(key: &str, session: &str) -> Result<u64> {
+// Foreign IDs are accepted only by an explicit all-conversations request.
+// The active pin remains the destination for new work in both scopes.
+fn locate<'a>(key: &'a str, pin: Option<&str>, all: bool) -> Result<(&'a str, u64)> {
     let (owner, id) = key.split_once(':').context("invalid message ID")?;
-    ensure!(owner == session, "message belongs to another conversation");
-    Ok(id.parse()?)
+    ensure!(cyberhand::session::valid(owner), "invalid conversation");
+    ensure!(
+        all || Some(owner) == pin,
+        "message belongs to another conversation"
+    );
+    let offset = id.parse::<u64>()?;
+    ensure!(id == offset.to_string(), "invalid message ID");
+    Ok((owner, offset))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Summary {
     id: String,
+    session_id: String,
+    #[serde(skip)]
+    offset: u64,
     timestamp_ms: u64,
     kind: &'static str,
     preview: String,
@@ -87,6 +96,8 @@ impl Summary {
         };
         Some(Self {
             id: format!("{session}:{}", entry.id),
+            session_id: session.to_owned(),
+            offset: entry.id,
             timestamp_ms: entry.timestamp_ms,
             kind,
             preview: clean(preview),
@@ -97,7 +108,13 @@ impl Summary {
         })
     }
 
-    fn item(self, zh: bool, now: u64) -> Item {
+    // Two writers can finish in the same millisecond. Use the numeric
+    // journal position as a tiebreaker, including across IPC page boundaries.
+    fn order(&self) -> (u64, &str, u64) {
+        (self.timestamp_ms, &self.session_id, self.offset)
+    }
+
+    fn item(&self, zh: bool, now: u64, at: Position) -> Item {
         let kind = match (zh, self.kind) {
             (true, "speak") => "播报",
             (true, _) => "展示",
@@ -119,13 +136,17 @@ impl Summary {
             .duration_ms
             .map(|ms| format!("{}    ", duration(ms)))
             .unwrap_or_default();
-        Item {
-            hint: format!("{duration}{age}"),
-            ..Item::new(
-                format!("{kind}    {}", self.preview),
-                Command::Message(self.id),
-            )
-        }
+        let source = if at.all {
+            format!("{}    ", &self.session_id[..8])
+        } else {
+            String::new()
+        };
+        Item::choice(
+            format!("{kind}    {source}{}", self.preview),
+            format!("{duration}{age}"),
+            Command::Messages(View::At(at)),
+            false,
+        )
     }
 }
 
@@ -134,25 +155,55 @@ fn duration(ms: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+// Keep a lightweight snapshot for the duration of a visit. Arrow keys
+// then need only one random metadata read, even in a long audio journal.
 fn list(
     store: &Path,
-    session: &str,
+    pin: Option<&str>,
+    all: bool,
     before: Option<&str>,
     limit: usize,
-) -> Result<VecDeque<Summary>> {
+) -> Result<Vec<Summary>> {
     let upper = before
-        .map(|key| offset(key, session))
-        .transpose()?
-        .unwrap_or(u64::MAX);
-    let mut rows = VecDeque::new();
-    Session::visit_records(store, session, |entry| {
-        if entry.id < upper
-            && let Some(summary) = Summary::from_entry(session, &entry)
-        {
-            rows.push_front(summary);
-            rows.truncate(limit);
+        .map(|key| -> Result<Summary> {
+            let (owner, id) = locate(key, pin, all)?;
+            let (entry, _) = Session::record_at(store, owner, id)?;
+            Summary::from_entry(owner, &entry).context("invalid message cursor")
+        })
+        .transpose()?;
+    let mut rows = Vec::<Summary>::new();
+    let newest = |rows: &mut Vec<Summary>| {
+        rows.sort_unstable_by(|a, b| b.order().cmp(&a.order()));
+        rows.truncate(limit);
+    };
+    let mut visit = |session: &str| {
+        Session::visit_records(store, session, |entry| {
+            if let Some(summary) = Summary::from_entry(session, &entry)
+                && upper
+                    .as_ref()
+                    .is_none_or(|bound| summary.order() < bound.order())
+            {
+                rows.push(summary);
+                // The desktop keeps the full timeline. A single IPC page
+                // never accumulates every message in the store.
+                if rows.len() >= limit.saturating_mul(2) {
+                    newest(&mut rows);
+                }
+            }
+        })
+    };
+    if all {
+        for session in Session::recent(store, usize::MAX)? {
+            // A different session may be moving or not yet fully written.
+            // It must not prevent reading the other conversations.
+            if visit(&session.id).is_err() {
+                eprintln!("Cannot read presentation history for {}", session.id);
+            }
         }
-    })?;
+    } else if let Some(pin) = pin {
+        visit(pin)?;
+    }
+    newest(&mut rows);
     Ok(rows)
 }
 
@@ -160,17 +211,14 @@ fn list(
 // replies, or absolute paths. Bound the response independently of the UI.
 pub(super) fn inspect(
     home: &Path,
-    session: Option<&str>,
+    pin: Option<&str>,
+    all: bool,
     key: Option<&str>,
     before: Option<&str>,
 ) -> Result<Value> {
     let store = home.join("agent");
-    let Some(session) = session else {
-        ensure!(key.is_none() && before.is_none(), "no conversation");
-        return Ok(json!({"status":"ok","messages":[],"pinned_session":null}));
-    };
     if let Some(key) = key {
-        let id = offset(key, session)?;
+        let (session, id) = locate(key, pin, all)?;
         let (entry, _) = Session::record_at(&store, session, id)?;
         let summary = Summary::from_entry(session, &entry).context("invalid message")?;
         let mut detail = serde_json::to_value(summary)?;
@@ -183,12 +231,129 @@ pub(super) fn inspect(
             detail["image"] = json!(card["image"].is_string());
             detail["files"] = json!(card["files"].as_array().map_or(0, Vec::len));
         }
-        return Ok(json!({"status":"ok","pinned_session":session,"message":detail}));
+        return Ok(json!({"status":"ok","pinned_session":pin,"message":detail}));
     }
-    let mut rows = list(&store, session, before, 65)?;
+    let mut rows = list(&store, pin, all, before, 65)?;
     let more = rows.len() > 64;
     rows.truncate(64);
-    Ok(json!({"status":"ok","pinned_session":session,"messages":rows,"more":more}))
+    Ok(json!({"status":"ok","pinned_session":pin,"messages":rows,"more":more}))
+}
+
+/// Only the selection changes while stepping through a snapshot. Never
+/// keep a decoded picture or a recording in the timeline or its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Position {
+    entries: Arc<[Summary]>,
+    index: usize,
+    pub all: bool,
+}
+
+impl Position {
+    fn current(&self) -> &Summary {
+        &self.entries[self.index]
+    }
+
+    pub fn key(&self) -> &str {
+        &self.current().id
+    }
+
+    pub fn neighbor(&self, older: bool) -> Option<Self> {
+        let index = if older {
+            self.index + 1
+        } else {
+            self.index.checked_sub(1)?
+        };
+        (index < self.entries.len()).then(|| Self {
+            index,
+            ..self.clone()
+        })
+    }
+
+    pub fn label(&self) -> String {
+        let count = self.entries.len();
+        let number = count - self.index;
+        if self.all {
+            format!("{number}/{count}    {}", &self.current().session_id[..8])
+        } else {
+            format!("{number} / {count}")
+        }
+    }
+
+    pub fn timeline(&self) -> View {
+        View::Timeline {
+            all: self.all,
+            selected: Some(self.key().to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum View {
+    Card { all: bool, key: Option<String> },
+    Timeline { all: bool, selected: Option<String> },
+    At(Position),
+}
+
+impl View {
+    pub const LATEST: Self = Self::Card {
+        all: false,
+        key: None,
+    };
+    pub const TIMELINE: Self = Self::Timeline {
+        all: false,
+        selected: None,
+    };
+
+    fn load(self, store: &Path, pin: Option<&str>, zh: bool) -> Result<Page> {
+        let at = match self {
+            Self::At(at) => at,
+            Self::Timeline { all, selected } => {
+                if let Some(key) = &selected {
+                    locate(key, pin, all)?;
+                }
+                let entries = list(store, pin, all, None, usize::MAX)?;
+                if let Some(key) = &selected {
+                    ensure!(
+                        entries.iter().any(|entry| entry.id == *key),
+                        "unknown message"
+                    );
+                }
+                return Ok(Page::Timeline {
+                    entries: entries.into(),
+                    all,
+                    selected,
+                });
+            }
+            Self::Card { all, key } => {
+                if let Some(key) = &key {
+                    locate(key, pin, all)?;
+                }
+                let entries: Arc<[Summary]> = list(store, pin, all, None, usize::MAX)?.into();
+                let index = if let Some(key) = key {
+                    entries
+                        .iter()
+                        .position(|row| row.id == key)
+                        .context("unknown message")?
+                } else if entries.is_empty() {
+                    // Keep the scope selector reachable on a fresh pin.
+                    return Ok(Page::Timeline {
+                        entries,
+                        all,
+                        selected: None,
+                    });
+                } else {
+                    0
+                };
+                Position {
+                    entries,
+                    index,
+                    all,
+                }
+            }
+        };
+        locate(at.key(), pin, at.all)?;
+        Ok(Page::Detail(Box::new(Detail::read(store, at, zh)?)))
+    }
 }
 
 struct Detail {
@@ -198,10 +363,12 @@ struct Detail {
 }
 
 impl Detail {
-    fn read(store: &Path, session: &str, key: String, zh: bool) -> Result<Self> {
-        let id = offset(&key, session)?;
+    fn read(store: &Path, at: Position, zh: bool) -> Result<Self> {
+        let session = &at.current().session_id;
+        let id = at.current().offset;
         let (entry, _) = Session::record_at(store, session, id)?;
         let summary = Summary::from_entry(session, &entry).context("unknown presentation")?;
+        ensure!(summary == *at.current(), "presentation changed");
         let mut photo = None;
         let card = if summary.kind == "show" {
             let mut card: Card = serde_json::from_value(entry.details["card"].clone())?;
@@ -249,7 +416,7 @@ impl Detail {
             card,
             photo,
             review: Review {
-                key,
+                at,
                 playable: summary.duration_ms.is_some(),
                 player: None,
                 failed: false,
@@ -259,7 +426,7 @@ impl Detail {
 }
 
 pub(super) struct Review {
-    pub key: String,
+    pub at: Position,
     pub playable: bool,
     pub player: Option<Player>,
     pub failed: bool,
@@ -268,9 +435,9 @@ pub(super) struct Review {
 pub(super) struct Player(pub Arc<AtomicBool>);
 
 impl Player {
-    pub fn start(proxy: EventLoopProxy<Event>, session: &str, key: &str) -> Result<Self> {
-        let id = offset(key, session)?;
-        let session = session.to_owned();
+    pub fn start(proxy: EventLoopProxy<Event>, at: &Position) -> Result<Self> {
+        let id = at.current().offset;
+        let session = at.current().session_id.clone();
         let stop = Arc::<AtomicBool>::default();
         let token = stop.clone();
         thread::Builder::new()
@@ -311,7 +478,11 @@ fn play(session: &str, id: u64, stop: Arc<AtomicBool>) -> Result<()> {
 }
 
 enum Page {
-    List(VecDeque<Summary>),
+    Timeline {
+        entries: Arc<[Summary]>,
+        all: bool,
+        selected: Option<String>,
+    },
     Detail(Box<Detail>),
 }
 
@@ -319,8 +490,7 @@ pub(super) struct Loaded {
     window: WindowId,
     previous: Option<WindowId>,
     changed: Instant,
-    session: String,
-    selected: Option<String>,
+    pin: Option<String>,
     play: bool,
     remote: Option<oneshot::Sender<Value>>,
     page: Result<Page>,
@@ -332,8 +502,7 @@ impl App {
     pub(super) fn browse(
         &mut self,
         events: &ActiveEventLoop,
-        key: Option<String>,
-        selected: Option<String>,
+        target: View,
         play: bool,
         remote: Option<oneshot::Sender<Value>>,
     ) {
@@ -342,8 +511,13 @@ impl App {
                 let _ = tx.send(json!({"status":"error","error":code}));
             }
         };
-        if self.loading_messages
-            || self.engine.preparing
+        // Key repeat can outpace a disk read. Keep the current selection
+        // until that read completes, without displacing its panel.
+        if self.loading_messages {
+            error(remote, "busy");
+            return;
+        }
+        if self.engine.preparing
             || self.snip.is_some()
             || self.pending_question()
             || self.engine.playback.is_some()
@@ -361,27 +535,12 @@ impl App {
             error(remote, "busy");
             return;
         }
-        if let Some(key) = &key
-            && self
-                .controls
-                .app
-                .pinned_session
-                .as_deref()
-                .is_none_or(|id| offset(key, id).is_err())
-        {
-            error(remote, "message_unavailable");
-            return;
-        }
         if self.preview.is_none() && self.show(events).is_err() {
             error(remote, "window_unavailable");
             return;
         }
         let view = self.preview.as_mut().unwrap();
-        let Some(session) = self.controls.app.pinned_session.clone() else {
-            view.notice("当前会话没有消息", "No messages in this conversation");
-            error(remote, "no_session");
-            return;
-        };
+        let pin = self.controls.app.pinned_session.clone();
         let window = view.window.id();
         let previous = self.delivery.as_ref().and_then(Window::id);
         let changed = view.changed;
@@ -392,21 +551,13 @@ impl App {
         let job = thread::Builder::new()
             .name("message-history".into())
             .spawn(move || {
-                let page = cyberhand_config::home().and_then(|home| {
-                    let store = home.join("agent");
-                    match key {
-                        Some(key) => Ok(Page::Detail(Box::new(Detail::read(
-                            &store, &session, key, zh,
-                        )?))),
-                        None => Ok(Page::List(list(&store, &session, None, usize::MAX)?)),
-                    }
-                });
+                let page = cyberhand_config::home()
+                    .and_then(|home| target.load(&home.join("agent"), pin.as_deref(), zh));
                 let _ = proxy.send_event(Event::Messages(Box::new(Loaded {
                     window,
                     previous,
                     changed,
-                    session,
-                    selected,
+                    pin,
                     play,
                     remote,
                     page,
@@ -424,8 +575,7 @@ impl App {
             window,
             previous,
             changed,
-            session,
-            selected,
+            pin,
             play,
             remote,
             page,
@@ -435,7 +585,7 @@ impl App {
                 .preview
                 .as_ref()
                 .is_none_or(|v| v.window.id() != window || v.changed != changed)
-            || self.controls.app.pinned_session.as_ref() != Some(&session)
+            || self.controls.app.pinned_session != pin
             || self.delivery.as_ref().and_then(Window::id) != previous
             || self.engine.preparing
             || self.pending_question()
@@ -446,7 +596,7 @@ impl App {
         {
             Err("busy")
         } else {
-            page.and_then(|page| self.display_page(events, page, selected, play))
+            page.and_then(|page| self.display_page(events, page, play))
                 .map_err(|_| "message_unavailable")
         };
         if let Some(tx) = remote {
@@ -461,49 +611,54 @@ impl App {
         }
     }
 
-    fn display_page(
-        &mut self,
-        events: &ActiveEventLoop,
-        page: Page,
-        selected: Option<String>,
-        play: bool,
-    ) -> Result<()> {
+    fn display_page(&mut self, events: &ActiveEventLoop, page: Page, play: bool) -> Result<()> {
         let view = self.preview.as_mut().unwrap();
         match page {
-            Page::List(list) => {
+            Page::Timeline {
+                entries,
+                all,
+                selected,
+            } => {
                 self.delivery = None;
+                view.end_picker();
                 view.focus();
-                if list.is_empty() {
-                    view.notice("当前会话没有消息", "No messages in this conversation");
-                    return Ok(());
-                }
                 let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-                let rows = list
-                    .into_iter()
-                    .map(|row| {
-                        let current = selected.as_ref() == Some(&row.id);
-                        let mut item = row.item(self.controls.chinese, now);
-                        if current {
-                            item.checked = Some(true);
-                        }
+                let rows = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let at = Position {
+                            entries: entries.clone(),
+                            index,
+                            all,
+                        };
+                        let mut item = row.item(self.controls.chinese, now, at);
+                        item.checked = Some(selected.as_ref() == Some(&row.id));
                         item
                     })
                     .collect();
-                self.panel(
-                    events,
-                    Panel::choices(
-                        self.controls.tr(
-                            "历史消息    ↑ ↓ 选择    Enter 查看",
-                            "Messages    ↑ ↓ Select    Enter View",
-                        ),
-                        rows,
-                    ),
-                )?;
+                let title = if entries.is_empty() {
+                    self.controls.tr("暂无消息", "No messages")
+                } else {
+                    self.controls.tr(
+                        "时间线    ↑ ↓ 选择    Enter 查看",
+                        "Timeline    ↑ ↓ Select    Enter View",
+                    )
+                };
+                self.panel(events, Panel::timeline(title, rows, all))?;
             }
             Page::Detail(detail) => {
                 if play && !detail.review.playable {
                     bail!("no playable audio");
                 }
+                // A new glass surface samples the desktop before mapping.
+                // Unmap the old card first or its lettering becomes part
+                // of the next card's blurred backdrop.
+                if let Some(previous) = &mut self.delivery {
+                    previous.hide()?;
+                }
+                view.end_picker();
+                view.tooltip.aim(None);
                 let card = Window::review(
                     events,
                     &detail.card,
@@ -547,7 +702,7 @@ mod tests {
                 json!({"kind":"speak", "complete":false}),
             )?;
         }
-        let inspect = |id, before| inspect(home.path(), Some(&log.id), id, before);
+        let inspect = |id, before| inspect(home.path(), Some(&log.id), false, id, before);
         let first = inspect(None, None)?;
         assert_eq!(first["more"], true);
         assert_eq!(first["messages"][0]["preview"], "speech 63");
@@ -561,7 +716,83 @@ mod tests {
         assert!(!detail.to_string().contains("private.txt"));
         assert!(inspect(Some("different:42"), None).is_err());
         assert!(inspect(None, Some("different:42")).is_err());
-        assert!(!Detail::read(&store, &log.id, key, false)?.review.playable);
+        let Page::Detail(detail) = (View::Card {
+            all: false,
+            key: Some(key),
+        })
+        .load(&store, Some(&log.id), false)?
+        else {
+            panic!("missing detail")
+        };
+        assert!(!detail.review.playable);
+        assert!(detail.review.at.neighbor(true).is_none());
+        assert_eq!(
+            detail.review.at.neighbor(false).unwrap().current().preview,
+            "speech 0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn all_conversations_page_and_navigate_without_switching_the_destination() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = home.path().join("agent");
+        let mut first = Session::open(&store, None, false, String::new(), String::new())?;
+        let mut second = Session::open(&store, None, false, String::new(), String::new())?;
+        let pin = Some(second.id.as_str());
+        assert!(matches!(View::LATEST.load(&store, pin, false)?,
+            Page::Timeline { all: false, entries, .. } if entries.is_empty()));
+        for i in 0..70 {
+            let session = if i % 2 == 0 { &mut first } else { &mut second };
+            session.record_event(
+                "presentation",
+                &format!("text {i}"),
+                json!({"kind":"speak"}),
+            )?;
+        }
+        let pin = Some(second.id.as_str());
+        let mut entries = list(&store, pin, true, None, 64)?;
+        assert_eq!(entries.len(), 64);
+        let last = entries.last().unwrap().id.clone();
+        entries.extend(list(&store, pin, true, Some(&last), 64)?);
+        assert_eq!(entries.len(), 70);
+        assert!(entries.windows(2).all(|w| w[0].order() > w[1].order()));
+        assert_eq!(list(&store, pin, false, None, 64)?.len(), 35);
+        let foreign = entries.iter().find(|e| e.session_id == first.id).unwrap();
+        let key = &foreign.id;
+        assert!(list(&store, pin, false, Some(key), 64).is_err());
+        assert!(inspect(home.path(), pin, false, Some(key), None).is_err());
+        let detail = inspect(home.path(), pin, true, Some(key), None)?;
+        assert_eq!(detail["pinned_session"], second.id);
+        assert_eq!(detail["message"]["session_id"], first.id);
+        assert!(
+            View::Timeline {
+                all: false,
+                selected: Some(key.clone())
+            }
+            .load(&store, pin, false)
+            .is_err()
+        );
+        assert!(locate(&format!("{}:01", first.id), pin, true).is_err());
+
+        let Page::Detail(newest) = (View::Card {
+            all: true,
+            key: None,
+        })
+        .load(&store, None, false)?
+        else {
+            panic!("missing all-conversation history")
+        };
+        let mut at = newest.review.at;
+        assert!(at.neighbor(false).is_none());
+        for row in entries.iter().skip(1) {
+            at = at.neighbor(true).unwrap();
+            assert_eq!(at.current(), row);
+        }
+        assert!(at.neighbor(true).is_none());
+        assert!(
+            matches!(at.timeline(), View::Timeline { all: true, selected: Some(id) } if id == at.key())
+        );
         Ok(())
     }
 

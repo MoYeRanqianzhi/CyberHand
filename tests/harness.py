@@ -823,6 +823,30 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     assert first != fresh == pin()
     assert not control("messages")["messages"]
     control("messages", message_id, error="message_unavailable")
+    assert control("messages", "--all-sessions")["messages"] == entries
+    assert control("messages", message_id, "--all-sessions")["message"] == original
+    if isinstance(desk, Xvfb):
+        # The scope selector stays usable on an empty pin. Moving through
+        # older questions must never reopen a reply or change that pin.
+        control("messages", "--timeline")
+        until(focused, "empty timeline did not focus the editor")
+        assert control("status")["timeline"] == "current"
+        gesture("press", "tab")
+        until(lambda: control("status")["timeline"] == "all", "missing cross-session timeline")
+        gesture("press", "enter")
+        until(lambda: focused(card), "newest card did not open")
+        newest = entries[0]["id"]
+        for key, expected in [("left", message_id), ("right", newest)]:
+            gesture("press", key, card)
+            until(lambda: control("status")["message_id"] == expected and focused(card),
+                  f"{key} did not navigate the message history")
+            assert not control("status")["waiting_for_reply"] and pin() == fresh
+        gesture("press", "esc", card)
+        until(lambda: control("status")["timeline"] == "all" and focused(), "lost timeline scope")
+        gesture("press", "tab")
+        until(lambda: control("status")["timeline"] == "current", "did not return to the empty pin")
+        control("hide-all")
+        until(restored, "history retained focus after hiding")
     assert control("pin", first)["pinned_session"] == first == pin()
     assert restored() and not focused()
     wake()

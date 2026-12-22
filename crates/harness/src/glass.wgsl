@@ -699,6 +699,30 @@ fn options(q: vec2f, base: vec4f, rows: f32, preview: bool) -> vec4f {
     return layer;
 }
 
+// Nodes and chevrons share the same scale as the native click regions.
+// The two endpoint bits correspond to older and newer respectively.
+fn historyNavigation(q: vec2f, base: vec4f) -> vec4f {
+    let delta = q - vec2f(83., u.gesture.y);
+    let col = clamp(round(delta.x / 39.), -1., 1.);
+    let pt = delta - vec2f(col * 39., 0.);
+    if length(pt) > 19. { return base; }
+    let isList = col == 0.;
+    let enabled = isList || (u32(u.exhibit.w) & select(1u, 2u, col > 0.)) != 0u;
+    let index = select(select(10., 11., col > 0.), 8., isList);
+    let lit = u.exhibit.y == index;
+    let lens = highlight(base, length(pt)-16., .5-pt.y/32., lit);
+    var layer = mix(base, lens, select(.4, 1., enabled));
+    var glyph = segment(vec2f(pt.x * col,abs(pt.y)),vec2f(-2.5,5.), vec2f(2.5,0.)) - 1.;
+    if isList {
+        let line = pt - vec2f(0., clamp(round(pt.y / 5.5), -1., 1.) * 5.5);
+        let node = length(line + vec2f(6.,0.)) - 1.45;
+        let bar = segment(line, vec2f(-1.9,0.), vec2f(6.5,0.)) - .86;
+        glyph = min(node, bar);
+    }
+    layer = coat(layer, vec3f(.07,.14,.31), .62*bell(glyph/1.6));
+    return coat(layer, vec3f(.89,.96,1.), inside(glyph) * select(.28,.98,enabled));
+}
+
 // The result surface sizes itself around the content. Its picture is
 // fitted as a whole and is never recolored by the sample palette.
 fn resultCard(q: vec2f, base: vec4f) -> vec4f {
@@ -736,17 +760,15 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
         layer = coat(layer,shadow,.34*inside(box(pos,vec2f(1.5,u.gesture.w),1.5)));
     }
     // History reuses the result glass and never the live answer controls.
-    // The two actions stay fixed while the document scrolls underneath.
+    // Navigation stays fixed while the document scrolls underneath.
     if u.exhibit.x <= -2. {
-        let back = q - vec2f(96., u.gesture.y);
-        layer = highlight(layer, box(back, vec2f(68.,16.),16.),
-                          clamp(.5 - back.y/32.,0.,1.), u.exhibit.y == 8.);
+        layer = historyNavigation(q, layer);
         if u.exhibit.x <= -3. {
-            let play = q - vec2f(350., u.gesture.y);
+            let play = q - vec2f(379., u.gesture.y);
             let playing = u.exhibit.x == -4.;
-            layer = highlight(layer, box(play, vec2f(75.,16.),16.),
+            layer = highlight(layer, box(play, vec2f(47.,16.),16.),
                               clamp(.5 - play.y/32.,0.,1.), playing || u.exhibit.y == 9.);
-            let point = play + vec2f(54.,0.);
+            let point = play + vec2f(24.,0.);
             let triangle = max(-point.x-3.6, .49*point.x+.87*abs(point.y)-2.85);
             let icon = select(triangle, box(point,vec2f(4.6),1.5), playing);
             layer = coat(layer,shadow,.35*bell(icon/1.6));
@@ -823,6 +845,27 @@ fn details(frag: vec2f) -> vec4f {
             let thumb = box(pt, vec2f(1.65, u.gesture.z), 1.65);
             layer = coat(layer, vec3f(.13, .19, .34), .42 * inside(thumb));
             layer = coat(layer, vec3f(.92, .96, 1.), .36 * bell((thumb + .4) / .58));
+        }
+    }
+    // The time rail follows the scroll position, while the scope switch
+    // remains outside the moving viewport even for an empty conversation.
+    if u.exhibit.x == 0. && u.gesture.w > 0. && u.info.y <= 0. {
+        let switchPoint = q - vec2f(extent.x - 96., 27.);
+        layer = highlight(layer, box(switchPoint, vec2f(74.,14.),14.),
+                          clamp(.5-switchPoint.y/28.,0.,1.), u.gesture.w == 2.);
+        let localY = q.y - u.info.x + u.exhibit.z;
+        let last = u.exhibit.w * 34.;
+        if q.y >= u.info.x && q.y < u.gesture.x && localY < last && abs(q.x-29.) < 8. {
+            let node = vec2f(q.x - 29., fract(localY/34.) * 34. - 17.);
+            let lit = abs(q.y + u.info.y) < 16.;
+            let accent = mix(vec3f(.31,.78,1.),vec3f(.69,.56,1.),clamp(q.y/extent.y,0.,1.));
+            if localY >= 17. && localY <= last - 17. {
+                layer = coat(layer, accent, .55 * inside(abs(node.x)-.7));
+            }
+            let dNode = length(node) - select(2.6,4.1,lit);
+            layer = coat(layer, vec3f(.1,.14,.32), .55*inside(dNode-1.));
+            layer = coat(layer, accent, inside(dNode));
+            layer = coat(layer, vec3f(.93,.99,1.), .9*bell((dNode+.6)/.78));
         }
     }
     if u.desktopBlend > .5 { return layer; }

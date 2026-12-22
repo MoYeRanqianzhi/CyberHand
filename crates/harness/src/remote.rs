@@ -161,14 +161,20 @@ pub enum Operation {
     },
     /// List recent main conversation IDs without prompts or file names.
     Sessions,
-    /// Read recent cards and speech or inspect one message in the pinned session.
+    /// Browse cards and speech. Only the pinned conversation is read by default.
     Messages {
         #[arg(value_name = "ID")]
         id: Option<String>,
         /// Return the previous 64 summaries before this ID.
-        #[arg(long, value_name = "ID", conflicts_with_all = ["id", "open", "play"])]
+        #[arg(long, value_name = "ID", conflicts_with_all = ["id", "open", "play", "timeline"])]
         before: Option<String>,
-        /// Open the list or a read-only message on the desktop.
+        /// Include other local conversations for this invocation without changing the pin.
+        #[arg(long)]
+        all_sessions: bool,
+        /// Open the time-ordered picker, optionally highlighting ID.
+        #[arg(long, conflicts_with_all = ["open", "play"])]
+        timeline: bool,
+        /// Open the newest message or a specified one on the desktop.
         #[arg(long)]
         open: bool,
         /// Open this speech message and play its original recording.
@@ -372,9 +378,11 @@ async fn dispatch(
         Operation::Messages {
             id,
             before,
+            all_sessions,
+            timeline: false,
             open: false,
             play: false,
-        } => Some((id.clone(), before.clone())),
+        } => Some((*all_sessions, id.clone(), before.clone())),
         _ => None,
     };
     // Only an explicit mic command can inspect endpoint identifiers.
@@ -408,13 +416,14 @@ async fn dispatch(
         .map_err(|_| anyhow::anyhow!("editor closed"))?;
     let mut response = wait.await?;
     if response["status"] == "ok"
-        && let Some((key, before)) = messages
+        && let Some((all, key, before)) = messages
     {
         let home = home.to_owned();
         return Ok(tokio::task::spawn_blocking(move || {
             crate::messages::inspect(
                 &home,
                 response["pinned_session"].as_str(),
+                all,
                 key.as_deref(),
                 before.as_deref(),
             )
@@ -684,13 +693,11 @@ impl App {
             .map(|(attempt, delay)| json!({"attempt":attempt,"delay_ms":delay.as_millis()}));
         let waiting = self.pending_question();
         let compaction = self.compaction_state();
-        json!({
+        let mut status = json!({
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
-            "viewing_message":self.delivery.as_ref().is_some_and(|v| v.reviewing() && v.visible()),
-            "replaying":self.replaying(),
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
@@ -708,7 +715,20 @@ impl App {
             "cache_ttl_minutes":c.cache_ttl_minutes(), "idle_compact":c.app.idle_compact,
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
-        })
+        });
+        // Expose enough editor state for keyboard and CLI clients to
+        // coordinate actions without returning draft or presentation text.
+        let message = self
+            .delivery
+            .as_ref()
+            .filter(|v| v.visible())
+            .and_then(|v| v.position());
+        status["viewing_message"] = json!(message.is_some());
+        status["message_id"] = json!(message.map(|at| at.key()));
+        status["timeline"] = json!(self.preview.as_ref().and_then(|v| v.panel.timeline_scope()));
+        status["replaying"] = json!(self.replaying());
+        status["attachments"] = json!(input.files.len());
+        status
     }
 
     pub(super) fn control(&mut self, events: &ActiveEventLoop, request: Request) {
@@ -749,13 +769,24 @@ impl App {
             Operation::Messages {
                 id,
                 before,
+                all_sessions: all,
+                timeline,
                 open,
                 play,
             } => {
-                if (play && id.is_none()) || (before.is_some() && (open || play || id.is_some())) {
+                use crate::messages::View;
+                if (play && id.is_none())
+                    || (timeline && (open || play))
+                    || (before.is_some() && (open || play || timeline || id.is_some()))
+                {
                     Ok(error("invalid_message"))
-                } else if open || play {
-                    self.browse(events, id, None, play, Some(answer));
+                } else if open || play || timeline {
+                    let target = if timeline {
+                        View::Timeline { all, selected: id }
+                    } else {
+                        View::Card { all, key: id }
+                    };
+                    self.browse(events, target, play, Some(answer));
                     return;
                 } else {
                     Ok(json!({"status":"ok","pinned_session":self.controls.app.pinned_session}))

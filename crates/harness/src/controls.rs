@@ -183,8 +183,7 @@ pub enum Command {
     Move,
     Path(std::path::PathBuf, bool),
     History(bool),
-    Messages,
-    Message(String),
+    Messages(crate::messages::View),
     Recall(String),
     Key(Shortcut),
     Voice(bool),
@@ -622,7 +621,12 @@ impl Controls {
             (
                 "messages",
                 self.tr("查看历史展示和播报", "Browse past cards and speech"),
-                Messages,
+                Messages(crate::messages::View::LATEST),
+            ),
+            (
+                "timeline",
+                self.tr("消息时间线", "Message timeline"),
+                Messages(crate::messages::View::TIMELINE),
             ),
             ("send", self.tr("发送当前输入", "Send draft"), Send),
             (
@@ -808,10 +812,16 @@ impl Controls {
         ];
         // Reading a conversation remains useful during a task. Only
         // changing the pin requires waiting for the active run to finish.
-        let mut conversations = vec![Item::new(
-            self.tr("查看历史展示和播报", "Browse past cards and speech"),
-            Messages,
-        )];
+        let mut conversations = vec![
+            Item::new(
+                self.tr("查看历史展示和播报", "Browse past cards and speech"),
+                Messages(crate::messages::View::LATEST),
+            ),
+            Item::new(
+                self.tr("消息时间线", "Message timeline"),
+                Messages(crate::messages::View::TIMELINE),
+            ),
+        ];
         if !task.active() {
             conversations.extend([
                 Item::new(self.tr("新建并固定", "New conversation"), New),

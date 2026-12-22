@@ -1601,7 +1601,7 @@ impl Line {
         // Snap the footer from the physical bottom edge. Rounding the
         // changing list height first avoids a one-pixel bob at fractional DPI.
         let title_y = match caption {
-            Caption::Heading => 10.,
+            Caption::Heading | Caption::Timeline { .. } => 10.,
             Caption::Input => (height as f32 - (TOP * scale).round()) / scale,
         };
         let mut lines = Vec::new();
@@ -1623,7 +1623,18 @@ impl Line {
             b.shape_until_scroll(&mut self.fonts, true);
             lines.push((b, x, y));
         };
-        add(title, 24., title_y, 12.5, width - 48., Align::Left);
+        if let Caption::Timeline { all } = caption {
+            let scope = match (self.chinese, all) {
+                (true, false) => "当前会话    Tab",
+                (true, true) => "全部会话    Tab",
+                (false, false) => "Current chat    Tab",
+                (false, true) => "All chats    Tab",
+            };
+            add(title, 24., title_y, 12.5, width - 198., Align::Left);
+            add(scope, width - 161., title_y, 12.5, 130., Align::Center);
+        } else {
+            add(title, 24., title_y, 12.5, width - 48., Align::Left);
+        }
         for (i, item) in rows.iter().enumerate() {
             let y = caption.top() + i as f32 * ROW;
             let right = if item.hint == "›" {
@@ -1634,7 +1645,7 @@ impl Line {
                 width * 0.34
             };
             let left = if item.checked.is_some() { 44. } else { 24. };
-            if item.checked == Some(true) {
+            if item.checked == Some(true) && !matches!(caption, Caption::Timeline { .. }) {
                 add("✓", 22., y, 14., 20., Align::Left);
             }
             add(

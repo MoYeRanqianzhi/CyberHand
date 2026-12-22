@@ -554,6 +554,14 @@ impl Preview {
         }
     }
 
+    fn click_choice(&mut self) {
+        if let Some(scope) = self.panel.take_scope_click() {
+            self.request = Some(scope);
+        } else {
+            self.choose();
+        }
+    }
+
     fn limit_notice(&mut self) {
         self.notice(
             "本段已满 10 分钟，请发送或重录",
@@ -645,7 +653,7 @@ impl Preview {
             WindowEvent::RedrawRequested => self.panel.redraw(&mut self.line)?,
             event => {
                 if self.panel.pointer(event, self.frame.scale) {
-                    self.choose();
+                    self.click_choice();
                     self.focus();
                 }
             }
@@ -676,7 +684,7 @@ impl Preview {
             self.hover = false;
             self.pointing = false;
             if self.panel.pointer(event, self.frame.scale) {
-                self.choose();
+                self.click_choice();
             }
             return Ok(());
         }
@@ -778,7 +786,10 @@ impl Preview {
                         self.update();
                     }
                     Key::Named(NamedKey::Enter) if plain => self.choose(),
-                    Key::Character("s" | "S") if plain => {
+                    Key::Named(NamedKey::Tab) if plain => {
+                        self.request = self.panel.switch_scope();
+                    }
+                    Key::Character("s" | "S") if plain && !self.panel.is_timeline() => {
                         self.choose();
                         if let Some(Command::Apply(_, save)) = &mut self.request {
                             *save = false;
@@ -938,6 +949,19 @@ impl Preview {
                             self.update();
                         } else if self.input.empty() {
                             self.request = Some(Command::History(false));
+                        }
+                        return Ok(());
+                    }
+                    // With no text, selection or file to move, Left can
+                    // reach the most recent model output in one gesture.
+                    Key::Named(NamedKey::ArrowLeft)
+                        if self.modifiers.is_empty()
+                            && !self.panel.active()
+                            && self.input.empty()
+                            && self.input.device_state() == audio::State::Off =>
+                    {
+                        if !key.repeat {
+                            self.request = Some(Command::Messages(messages::View::LATEST));
                         }
                         return Ok(());
                     }
@@ -1676,8 +1700,7 @@ impl App {
             }
             Path(_, _) => {}
             History(menu) => self.recall(events, menu)?,
-            Messages => self.browse(events, None, None, false, None),
-            Message(key) => self.browse(events, Some(key), None, false, None),
+            Messages(target) => self.browse(events, target, false, None),
             Recall(text) => {
                 if let Some(view) = &mut self.preview {
                     if view.input.native() {
@@ -2040,6 +2063,9 @@ impl App {
             }
             if let Some(v) = &mut self.preview {
                 v.recall = Default::default();
+                if v.panel.is_timeline() {
+                    v.end_picker();
+                }
                 v.update();
             }
         }
@@ -2081,6 +2107,9 @@ impl App {
             self.delivery = None;
             if let Some(v) = &mut self.preview {
                 v.recall = Default::default();
+                if v.panel.is_timeline() {
+                    v.end_picker();
+                }
             }
             self.preview
                 .as_mut()

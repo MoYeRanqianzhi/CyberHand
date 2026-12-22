@@ -30,12 +30,15 @@ pub enum Caption {
     #[default]
     Heading,
     Input,
+    Timeline {
+        all: bool,
+    },
 }
 
 impl Caption {
     pub fn top(self) -> f32 {
         match self {
-            Self::Heading => TOP,
+            Self::Heading | Self::Timeline { .. } => TOP,
             Self::Input => BOTTOM,
         }
     }
@@ -115,6 +118,7 @@ pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
 pub struct Panel {
     pub(super) title: String,
     pub(super) caption: Caption,
+    width: f32,
     fixed_height: bool,
     rows: Vec<Item>,
     selected: usize,
@@ -130,6 +134,7 @@ pub struct Panel {
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
     pressed: Option<usize>,
+    scope_pressed: bool,
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
@@ -158,6 +163,49 @@ impl Panel {
         };
         panel.center_selection();
         panel
+    }
+
+    // The scope switch is a fixed control above the scrolling rows.
+    // It remains reachable when the pinned conversation has no messages.
+    pub fn timeline(title: &str, rows: Vec<Item>, all: bool) -> Self {
+        Self {
+            caption: Caption::Timeline { all },
+            settings: true,
+            ..Self::choices(title, rows)
+        }
+    }
+
+    pub fn is_timeline(&self) -> bool {
+        self.timeline_scope().is_some()
+    }
+
+    pub fn timeline_scope(&self) -> Option<&'static str> {
+        match self.caption {
+            Caption::Timeline { all: true } => Some("all"),
+            Caption::Timeline { all: false } => Some("current"),
+            _ => None,
+        }
+    }
+
+    pub fn message(&self) -> Option<&crate::messages::Position> {
+        match self.selected_item()?.command.as_ref()? {
+            Command::Messages(crate::messages::View::At(at)) => Some(at),
+            _ => None,
+        }
+    }
+
+    pub fn switch_scope(&self) -> Option<Command> {
+        let Caption::Timeline { all } = self.caption else {
+            return None;
+        };
+        Some(Command::Messages(crate::messages::View::Timeline {
+            all: !all,
+            // A foreign selection cannot be carried into the pinned scope.
+            selected: self
+                .message()
+                .filter(|_| !all)
+                .map(|at| at.key().to_owned()),
+        }))
     }
 
     pub fn help(c: &Controls, task: Task) -> Self {
@@ -432,7 +480,7 @@ impl Panel {
     // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.
     pub fn present(&mut self, popup: Popup) {
-        if !self.rows.is_empty() && !crate::wayland() {
+        if (!self.rows.is_empty() || self.is_timeline()) && !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Pointer);
             if let Ok(origin) = popup.window.inner_position()
                 && let Ok(([x, y], _)) = cyberhand_computer_use::desktop::pointer()
@@ -589,6 +637,22 @@ impl Panel {
     }
 
     fn click(&mut self, pressed: bool, scale: f32) -> bool {
+        if self.is_timeline() {
+            let over = self.last_pointer.is_some_and(|[x, y]| {
+                let dx = x as f32 / scale - (self.width - 96.);
+                (dx - dx.clamp(-60., 60.)).hypot(y as f32 / scale - 27.) <= 14.
+            });
+            if pressed {
+                self.scope_pressed = over;
+                if over {
+                    self.pressed = None;
+                    return false;
+                }
+            } else if self.scope_pressed {
+                self.scope_pressed = over;
+                return over;
+            }
+        }
         if pressed {
             // Freeze the visible frame on press. A pending detent must not
             // redirect a release to the item that slides underneath it.
@@ -664,6 +728,7 @@ impl Panel {
                 self.pointed = None;
                 self.last_pointer = None;
                 self.pressed = None;
+                self.scope_pressed = false;
                 self.grab = None;
             }
             WindowEvent::MouseInput {
@@ -707,6 +772,14 @@ impl Panel {
             ),
         };
         (text != format!("/{source}")).then_some(text)
+    }
+
+    pub fn take_scope_click(&mut self) -> Option<Command> {
+        if std::mem::take(&mut self.scope_pressed) {
+            self.switch_scope()
+        } else {
+            None
+        }
     }
 
     pub fn accept(&self) -> Option<Command> {
@@ -767,6 +840,8 @@ impl Panel {
     }
 
     pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
+        self.width = width;
+        self.scope_pressed = false;
         self.pointed = None;
         self.last_pointer = None;
         self.pressed = None;
@@ -824,6 +899,11 @@ impl Panel {
         let popup = self.popup.as_mut().unwrap();
         popup.frame.info[1] = center;
         popup.frame.gesture = [bottom, thumb, half, 0.];
+        if let Caption::Timeline { all } = self.caption {
+            popup.frame.gesture[3] = if all { 2. } else { 1. };
+            popup.frame.exhibit[2] = self.offset;
+            popup.frame.exhibit[3] = self.rows.len() as f32;
+        }
         popup.redraw()
     }
 }
