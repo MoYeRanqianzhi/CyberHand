@@ -18,6 +18,8 @@ pub enum Event {
     Control(crate::remote::Request),
     Context(u64, anyhow::Result<crate::context::Summary>),
     Compacted(u64, anyhow::Result<bool>),
+    Messages(Box<crate::messages::Loaded>),
+    Replayed(std::sync::Arc<std::sync::atomic::AtomicBool>, bool),
     History(
         winit::window::WindowId,
         std::time::Instant,

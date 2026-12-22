@@ -4,6 +4,7 @@ use crate::{
     App, audio,
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
+    messages::{Player, Review},
     placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, monitor_at, usable},
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
@@ -122,6 +123,13 @@ impl Document {
         }
         for cells in &card.table {
             row(cells, 13.);
+        }
+        // Previous questions are documents. Display every original choice
+        // as wrapped text, without an editor, default answer or submit key.
+        if !wait {
+            for (index, option) in card.options.iter().enumerate() {
+                row(&[format!("{}. {option}", index + 1)], 14.);
+            }
         }
         // A short file list remains visible even at the end of a long
         // report. Larger lists scroll with the content so the rest of the
@@ -244,6 +252,36 @@ impl Document {
         (self.height * self.height / (self.limit + self.height)).max(14.)
     }
 
+    fn review_footer(&mut self, line: &mut Line, frame: &mut Frame, review: &Review) {
+        let playing = review.player.is_some();
+        let back = if line.chinese {
+            "Esc  返回列表"
+        } else {
+            "Esc  Messages"
+        };
+        let action = match (line.chinese, review.failed, playing) {
+            (_, _, _) if !review.playable => "",
+            (true, true, _) => "重试播放",
+            (true, _, true) => "停止    空格",
+            (true, _, _) => "播放    空格",
+            (false, true, _) => "Retry playback",
+            (false, _, true) => "Stop    Space",
+            (false, _, _) => "Play    Space",
+        };
+        frame.exhibit[0] = if !review.playable {
+            -2.
+        } else if playing {
+            -4.
+        } else {
+            -3.
+        };
+        let y = self.submit - 12.;
+        self.footer = Some([
+            (label(line, frame.scale, back, 13., 125., false), 42., y),
+            (label(line, frame.scale, action, 13., 110., false), 312., y),
+        ]);
+    }
+
     fn hit(&self, [x, y]: [f32; 2], voice: bool) -> Hit {
         if (x - 416.).hypot(y - 38.) <= 16. {
             return Hit::Close;
@@ -285,6 +323,8 @@ enum Hit {
     Close,
     Submit,
     Mic,
+    Back,
+    Replay,
 }
 
 enum Decision {
@@ -293,6 +333,8 @@ enum Decision {
     Submit,
     Microphone,
     CancelVoice,
+    Back,
+    Replay,
 }
 
 // Only the question owns these notices. Opening the main editor for an
@@ -385,6 +427,8 @@ pub struct Window {
     surface: Option<Surface>,
     gpu: Option<Graphics>,
     photo: Option<image::RgbaImage>,
+    bottom: f32,
+    review: Option<Review>,
     // A skip confirmation belongs to one question. Keep its ordinary
     // recording or dictation hint underneath the temporary warning.
     hint: Hint,
@@ -506,6 +550,7 @@ impl Window {
             return Ok(());
         }
         self.clear_skip();
+        self.stop_replay();
         if self.recording == audio::State::Listening {
             self.recorder.set(audio::State::Paused)?;
             self.recording = audio::State::Paused;
@@ -562,35 +607,70 @@ impl Window {
         self.surface.as_ref().map(|s| s.window.id())
     }
 
+    pub(super) fn review(
+        events: &ActiveEventLoop,
+        card: &Card,
+        photo: Option<image::RgbaImage>,
+        review: Review,
+        gpu: &Graphics,
+    ) -> Result<Self> {
+        Self::open(
+            events,
+            card,
+            false,
+            Voice::Unavailable,
+            Some(gpu),
+            true,
+            Some((review, photo)),
+        )
+    }
+
     fn open(
         events: &ActiveEventLoop,
         card: &Card,
         wait: bool,
         voice: Voice,
         gpu: Option<&Graphics>,
+        editor_visible: bool,
+        archive: Option<(Review, Option<image::RgbaImage>)>,
     ) -> Result<Self> {
         let point = crate::placement::pointer();
         let monitor = monitor_at(events, point).context("missing result display")?;
         let [l, t, r, b] = usable(&monitor);
-        let photo = card
-            .image
-            .as_deref()
-            .map(|path| thumbnail::picture(path).context("cannot preview image"))
-            .transpose()?;
+        let (review, photo) = match archive {
+            Some((review, photo)) => (Some(review), photo),
+            None => (
+                None,
+                card.image
+                    .as_deref()
+                    .map(|path| thumbnail::picture(path).context("cannot preview image"))
+                    .transpose()?,
+            ),
+        };
         let photo_height = photo.as_ref().map_or(0., |p| {
             (398. * p.height() as f32 / p.width() as f32).min(190.)
         });
         let mut scale = (monitor.scale_factor() as f32).min((r - l) as f32 / WIDTH);
         let mut line = Line::new((scale * WIDTH) as u32, scale);
-        // Results can stay open while the user drafts a follow-up. Leave
-        // room for the editor and its shadow so neither glass surface
-        // samples or obscures the other. A question already owns the input.
-        let bottom = BOTTOM_GAP + if wait { 0. } else { GLASS_HEIGHT + SHADOW };
-        let available = (b - t) as f32 / scale - bottom;
+        // A question owns reply gestures, but a retained editor still
+        // occupies its normal strip. Keep it out of the glass behind the
+        // answer controls. Notices also need room for a later follow-up.
+        let bottom = BOTTOM_GAP
+            + if editor_visible || !wait {
+                GLASS_HEIGHT + SHADOW
+            } else {
+                0.
+            };
+        let extra = if review.is_some() { 46. } else { 0. };
+        let available = (b - t) as f32 / scale - bottom - extra;
         let mut page = Document::new(&mut line, scale, card, wait, photo_height, available);
-        if page.total * scale > (b - t) as f32 {
-            scale = (b - t) as f32 / (page.total + 1.);
+        if (page.total + extra + bottom) * scale > (b - t) as f32 {
+            scale = (b - t) as f32 / (page.total + extra + bottom + 1.);
             page = Document::new(&mut line, scale, card, wait, photo_height, available);
+        }
+        if review.is_some() {
+            page.total += extra;
+            page.submit = page.total - 35.;
         }
         let mut frame = Frame {
             scale,
@@ -604,6 +684,9 @@ impl Window {
             ],
             ..Default::default()
         };
+        if let Some(review) = &review {
+            page.review_footer(&mut line, &mut frame, review);
+        }
         page.paint(&mut line, &mut frame);
         let mut editor = Reply::new(&mut line, scale);
         let last_row = page.first + (page.rows.saturating_sub(1) as f32) * ROW_STEP;
@@ -613,6 +696,8 @@ impl Window {
             surface: None,
             gpu: gpu.cloned(),
             photo,
+            bottom,
+            review,
             hint: Hint::Ready,
             skip_until: None,
             frame,
@@ -636,8 +721,9 @@ impl Window {
             blink: Instant::now(),
             copied: None,
         };
-        view.mount(events, [l, t, r, b], wait)?;
-        if wait {
+        let active = wait || view.review.is_some();
+        view.mount(events, [l, t, r, b], active)?;
+        if active {
             view.focus(events)?;
         }
         Ok(view)
@@ -650,11 +736,10 @@ impl Window {
         active: bool,
     ) -> Result<()> {
         let wait = self.page.rows > 0;
-        let bottom = BOTTOM_GAP + if wait { 0. } else { GLASS_HEIGHT + SHADOW };
         let size = PhysicalSize::new(self.line.width, self.line.height);
         let origin = PhysicalPosition::new(
             l + ((r - l - size.width as i32) / 2).max(0),
-            (b - size.height as i32 - (bottom * self.frame.scale).round() as i32).max(t),
+            (b - size.height as i32 - (self.bottom * self.frame.scale).round() as i32).max(t),
         );
         let window = Popup::window(events, origin, size, active, false)?;
         window.set_title("CyberHand show");
@@ -693,6 +778,29 @@ impl Window {
 
     fn other(&self) -> bool {
         self.selected + 1 == self.page.rows
+    }
+
+    pub(super) fn reviewing(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub(super) fn playing(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| r.player.is_some())
+    }
+
+    fn refresh_replay(&mut self) {
+        if let Some(review) = &self.review {
+            self.page
+                .review_footer(&mut self.line, &mut self.frame, review);
+            self.repaint_body();
+        }
+    }
+
+    pub(super) fn stop_replay(&mut self) {
+        if self.playing() {
+            self.review.as_mut().unwrap().player = None;
+            self.refresh_replay();
+        }
     }
 
     fn layout(&mut self) {
@@ -912,16 +1020,26 @@ impl Window {
                     self.drag_scrollbar();
                     return Ok(Decision::Stay);
                 }
-                let hit = self.page.hit(
-                    [self.x / self.frame.scale, self.y],
-                    self.voice != Voice::Unavailable,
-                );
+                let x = self.x / self.frame.scale;
+                let hit = if let Some(review) = &self.review
+                    && (self.y - self.page.submit).abs() <= 16.
+                {
+                    match x {
+                        28.0..=165.0 => Hit::Back,
+                        274.0..=425.0 if review.playable => Hit::Replay,
+                        _ => Hit::None,
+                    }
+                } else {
+                    self.page.hit([x, self.y], self.voice != Voice::Unavailable)
+                };
                 if self.hovered != hit {
                     self.hovered = hit;
                     self.frame.exhibit[1] = match hit {
                         Hit::Row(i) => 10. + i as f32,
                         Hit::Close => 4.,
                         Hit::Mic => 7.,
+                        Hit::Back => 8.,
+                        Hit::Replay => 9.,
                         Hit::Submit => 6.,
                         _ => 0.,
                     };
@@ -988,6 +1106,8 @@ impl Window {
                         }
                         Hit::Mic => return Ok(Decision::Microphone),
                         Hit::Close => return Ok(Decision::Close),
+                        Hit::Replay => return Ok(Decision::Replay),
+                        Hit::Back => return Ok(Decision::Back),
                         _ => {}
                     }
                 }
@@ -1005,6 +1125,16 @@ impl Window {
                 ..
             } if key.state.is_pressed() && self.editor.input.pending.is_empty() => {
                 match key.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape | NamedKey::Backspace)
+                        if !key.repeat && self.review.is_some() =>
+                    {
+                        return Ok(Decision::Back);
+                    }
+                    Key::Named(NamedKey::Space | NamedKey::Enter)
+                        if !key.repeat && self.review.as_ref().is_some_and(|r| r.playable) =>
+                    {
+                        return Ok(Decision::Replay);
+                    }
                     Key::Named(NamedKey::Escape) if !key.repeat => {
                         return Ok(if self.has_take() || self.transcription.is_some() {
                             Decision::CancelVoice
@@ -1101,6 +1231,52 @@ impl Window {
 }
 
 impl App {
+    pub(super) fn replaying(&self) -> bool {
+        self.delivery.as_ref().is_some_and(Window::playing)
+    }
+
+    pub(super) fn toggle_replay(&mut self) -> Result<()> {
+        let busy = self.input().device_state() != audio::State::Off
+            || self.engine.dictation.is_some()
+            || self.engine.playback.is_some();
+        let Some(view) = &mut self.delivery else {
+            return Ok(());
+        };
+        let Some(review) = &mut view.review else {
+            return Ok(());
+        };
+        if review.player.take().is_none() {
+            anyhow::ensure!(!busy && review.playable, "playback unavailable");
+            let pin = self
+                .controls
+                .app
+                .pinned_session
+                .as_deref()
+                .context("no conversation")?;
+            let proxy = self.engine.proxy.clone().context("missing event loop")?;
+            self.listener = None;
+            review.player = Some(Player::start(proxy, pin, &review.key)?);
+        }
+        review.failed = false;
+        view.refresh_replay();
+        Ok(())
+    }
+
+    pub(super) fn replayed(&mut self, token: Arc<std::sync::atomic::AtomicBool>, success: bool) {
+        if let Some(view) = &mut self.delivery
+            && let Some(review) = &mut view.review
+            && review
+                .player
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.0, &token))
+        {
+            // Completion of a superseded player must not stop the next clip.
+            review.player = None;
+            review.failed = !success;
+            view.refresh_replay();
+        }
+    }
+
     /// Closing a notice acknowledges it immediately. Only two deliberate
     /// gestures on the same visible question can discard a pending answer.
     pub(super) fn dismiss(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -1206,6 +1382,9 @@ impl App {
 
     pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
         self.end_snip(false, None);
+        if self.delivery.as_ref().is_some_and(Window::reviewing) {
+            self.delivery = None;
+        }
         let Presentation {
             mut card,
             speech,
@@ -1258,7 +1437,15 @@ impl App {
             .as_ref()
             .map(|r| &r.gpu)
             .or_else(|| self.preview.as_ref().map(|v| &v.canvas.renderer.gpu));
-        match Window::open(events, &card, wait_for_reply, self.controls.voice(), gpu) {
+        match Window::open(
+            events,
+            &card,
+            wait_for_reply,
+            self.controls.voice(),
+            gpu,
+            self.preview.is_some(),
+            None,
+        ) {
             Ok(mut view) => {
                 // Persist the exact bounded preview on the card. Reopening
                 // history never follows a file path which may have changed.
@@ -1306,12 +1493,22 @@ impl App {
         Ok(())
     }
 
-    pub fn delivery_event(&mut self, _events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+    pub fn delivery_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
         let decision = self
             .delivery
             .as_mut()
             .unwrap()
             .event(event, &self.clipboard)?;
+        if matches!(decision, Decision::Back) {
+            let selected = self
+                .delivery
+                .as_ref()
+                .and_then(|v| v.review.as_ref())
+                .map(|r| r.key.clone());
+            self.delivery_decision(Decision::Close)?;
+            self.browse(events, None, selected, false, None);
+            return Ok(());
+        }
         self.delivery_decision(decision)
     }
 
@@ -1365,6 +1562,17 @@ impl App {
     fn delivery_decision(&mut self, decision: Decision) -> Result<()> {
         let view = self.delivery.as_mut().unwrap();
         match decision {
+            Decision::Back => unreachable!("handled by the history browser"),
+            Decision::Replay => {
+                if self.toggle_replay().is_err()
+                    && let Some(view) = &mut self.delivery
+                    && let Some(review) = &mut view.review
+                {
+                    review.failed = true;
+                    view.refresh_replay();
+                }
+                return Ok(());
+            }
             Decision::Stay => return Ok(()),
             Decision::CancelVoice => {
                 if view.transcription.take().is_some() {

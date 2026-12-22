@@ -587,7 +587,9 @@ impl Drop for Interaction {
 }
 
 impl Card {
-    fn check(&mut self, root: &std::path::Path) -> Result<()> {
+    /// Validate the document without accessing any of its paths. Archived
+    /// cards must remain readable after their workspace files have moved.
+    pub fn validate_contents(&self) -> Result<()> {
         ensure!(
             !self.text.trim().is_empty()
                 || !self.title.trim().is_empty()
@@ -620,6 +622,11 @@ impl Card {
             "provide a rectangular table of up to 64 rows and 8 columns"
         );
         ensure!(self.files.len() <= 16, "too many files");
+        Ok(())
+    }
+
+    fn check(&mut self, root: &std::path::Path) -> Result<()> {
+        self.validate_contents()?;
         for path in self.files.iter_mut().chain(&mut self.image) {
             *path = files::deliverable(root, path.to_str().context("invalid file path")?)?;
         }

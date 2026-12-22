@@ -53,6 +53,8 @@ The ElevenLabs protocols use `xi-api-key` and synthesis needs a voice ID. The ot
 
 **Spoken replies** enable `speak`. Only explicit read-aloud text goes to the speech model in a separate request. Ordinary turns stay silent. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
 
+Use `/messages` for earlier narration and its original text. Harness stores the PCM sent to the output device and card previews inline in the session JSONL. Interrupted speech can have a shorter recording or text alone. Local playback works without the speech provider and adds nothing to model input. Treat the journal as private even after compaction.
+
 **Dictation** runs only when the main model cannot take native audio. Finish the recording to upload it. Harness splits long takes for `deepseek-asr` and language models into segments of up to 120 seconds. The complete transcript is one undoable edit. Press Esc to cancel a pending transcription.
 
 ## Custom dictation endpoints

@@ -9,6 +9,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `hide-all`, `dismiss` | Hide all windows while preserving pending replies, or acknowledge a notice. If `dismiss` returns `reply_required`, use `question` to inspect the pending request |
+| `messages`, `messages --before ID` | Read up to 64 card and speech summaries in reverse order. If `more` is true, use the last ID to read older messages |
+| `messages ID` | Read the original text and card metadata. Use the full message ID from the currently pinned session |
+| `messages --open`, `messages ID --open`, `messages ID --play` | Open the list, show one message or play its original speech on the desktop. Check `viewing_message` and `replaying` in `status` |
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
@@ -48,6 +51,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
+| `/messages` | Browse the pinned conversation's past cards and speech. Press Enter to view a read-only message, Space to play or stop a recording and Esc to return to the list |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
 | `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Text uses UI Automation or X11 PRIMARY with an AT-SPI fallback. Neither action sends the draft or changes the clipboard |
 | `/snip` | Freeze the display under the pointer and drag to attach a region as an in-memory PNG. For keyboard selection, move with arrows, mark each corner with Enter, switch displays with Tab or cancel with Esc. Shift moves 10 pixels and Ctrl moves 100 |

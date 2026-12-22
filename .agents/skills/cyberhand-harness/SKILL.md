@@ -16,6 +16,6 @@ Choose a main model with `/model`. Type a request, attach files if needed and pr
 
 | Goal | Read |
 | --- | --- |
-| Control a running instance, send, steer, stop, resume, attach files or answer questions | [Command line and editor](references/editor.md) |
+| Control a running instance, send, steer, stop, resume, attach files, answer questions or review model messages | [Command line and editor](references/editor.md) |
 | Set defaults, pin a conversation or change shortcuts and appearance | [Settings](references/settings.md) |
 | Send speech, dictate text, choose a microphone or enable speech services | [Voice](references/voice.md) |

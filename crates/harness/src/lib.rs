@@ -8,6 +8,7 @@ mod delivery;
 mod focus;
 mod glass;
 mod input;
+mod messages;
 mod palette;
 mod picker;
 mod placement;
@@ -1214,6 +1215,7 @@ struct App {
     clipboard: clipboard::Clipboard,
     pasting: Option<(WindowId, Instant)>,
     delivery: Option<delivery::Window>,
+    loading_messages: bool,
     shortcuts: wake::Shortcuts,
     selecting: bool,
     snip: Option<snip::Selection>,
@@ -1674,6 +1676,8 @@ impl App {
             }
             Path(_, _) => {}
             History(menu) => self.recall(events, menu)?,
+            Messages => self.browse(events, None, None, false, None),
+            Message(key) => self.browse(events, Some(key), None, false, None),
             Recall(text) => {
                 if let Some(view) = &mut self.preview {
                     if view.input.native() {
@@ -2322,6 +2326,14 @@ impl ApplicationHandler<Event> for App {
                 self.history_loaded(window, changed, id, menu, result);
                 None
             }
+            Event::Messages(loaded) => {
+                self.messages_loaded(events, *loaded);
+                None
+            }
+            Event::Replayed(token, success) => {
+                self.replayed(token, success);
+                None
+            }
             Event::Agent(id, signal) => {
                 let result = self.agent_event(events, id, signal);
                 self.check(events, result);
@@ -2492,6 +2504,13 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() {
+            // Manual microphone controls always take precedence over
+            // replay. A history clip must never enter a new voice turn.
+            if self.input().device_state() == audio::State::Listening
+                && let Some(view) = &mut self.delivery
+            {
+                view.stop_replay();
+            }
             self.sync_shortcuts();
             let result = self.sync_listener(events);
             self.check(events, result);

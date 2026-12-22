@@ -183,6 +183,8 @@ pub enum Command {
     Move,
     Path(std::path::PathBuf, bool),
     History(bool),
+    Messages,
+    Message(String),
     Recall(String),
     Key(Shortcut),
     Voice(bool),
@@ -617,6 +619,11 @@ impl Controls {
                 self.tr("复用历史输入", "Reuse an earlier input"),
                 History(true),
             ),
+            (
+                "messages",
+                self.tr("查看历史展示和播报", "Browse past cards and speech"),
+                Messages,
+            ),
             ("send", self.tr("发送当前输入", "Send draft"), Send),
             (
                 "focus",
@@ -799,17 +806,24 @@ impl Controls {
                 ..Item::default()
             },
         ];
+        // Reading a conversation remains useful during a task. Only
+        // changing the pin requires waiting for the active run to finish.
+        let mut conversations = vec![Item::new(
+            self.tr("查看历史展示和播报", "Browse past cards and speech"),
+            Messages,
+        )];
         if !task.active() {
-            items.push(Item {
-                label: self.tr("会话", "Conversations").into(),
-                children: vec![
-                    Item::new(self.tr("新建并固定", "New conversation"), New),
-                    Item::new(self.tr("恢复并固定", "Resume and pin"), Sessions),
-                    Item::new(self.tr("查看当前状态", "Show status"), Status),
-                ],
-                ..Item::default()
-            });
+            conversations.extend([
+                Item::new(self.tr("新建并固定", "New conversation"), New),
+                Item::new(self.tr("恢复并固定", "Resume and pin"), Sessions),
+            ]);
         }
+        conversations.push(Item::new(self.tr("查看当前状态", "Show status"), Status));
+        items.push(Item {
+            label: self.tr("会话", "Conversations").into(),
+            children: conversations,
+            ..Item::default()
+        });
         if visible {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
@@ -818,13 +832,10 @@ impl Controls {
                 continue;
             }
             if let Some(
-                command @ (Status | Settings | Microphones | Reload | Help | Stop
-                | CancelCompaction(_) | Continue | Quit),
+                command @ (Settings | Microphones | Reload | Help | Stop | CancelCompaction(_)
+                | Continue | Quit),
             ) = item.command
             {
-                if command == Status && !task.active() {
-                    continue;
-                }
                 let label = if command == Settings {
                     self.tr("设置", "Settings").to_owned()
                 } else {

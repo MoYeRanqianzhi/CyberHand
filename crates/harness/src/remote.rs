@@ -161,6 +161,20 @@ pub enum Operation {
     },
     /// List recent main conversation IDs without prompts or file names.
     Sessions,
+    /// Read recent cards and speech or inspect one message in the pinned session.
+    Messages {
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+        /// Return the previous 64 summaries before this ID.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["id", "open", "play"])]
+        before: Option<String>,
+        /// Open the list or a read-only message on the desktop.
+        #[arg(long)]
+        open: bool,
+        /// Open this speech message and play its original recording.
+        #[arg(long, requires = "id")]
+        play: bool,
+    },
     /// Create and pin a new conversation.
     New,
     /// Pin an existing main conversation by full ID.
@@ -354,6 +368,15 @@ async fn dispatch(
 ) -> Result<Value> {
     let sessions = operation == Operation::Sessions;
     let context = operation == Operation::Context;
+    let messages = match &operation {
+        Operation::Messages {
+            id,
+            before,
+            open: false,
+            play: false,
+        } => Some((id.clone(), before.clone())),
+        _ => None,
+    };
     // Only an explicit mic command can inspect endpoint identifiers.
     // The driver query can block and belongs off both the window thread
     // and the single-threaded IPC reactor. Following the system default
@@ -384,6 +407,21 @@ async fn dispatch(
         .send_event(Event::Control(request))
         .map_err(|_| anyhow::anyhow!("editor closed"))?;
     let mut response = wait.await?;
+    if response["status"] == "ok"
+        && let Some((key, before)) = messages
+    {
+        let home = home.to_owned();
+        return Ok(tokio::task::spawn_blocking(move || {
+            crate::messages::inspect(
+                &home,
+                response["pinned_session"].as_str(),
+                key.as_deref(),
+                before.as_deref(),
+            )
+        })
+        .await?
+        .unwrap_or_else(|_| error("message_unavailable")));
+    }
     if response["status"] == "ok"
         && let Some(inputs) = inputs
     {
@@ -651,6 +689,8 @@ impl App {
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
+            "viewing_message":self.delivery.as_ref().is_some_and(|v| v.reviewing() && v.visible()),
+            "replaying":self.replaying(),
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
@@ -696,7 +736,9 @@ impl App {
                     value: Switch::Off, ..
                 }
                 | Operation::Result { .. } => {}
-                Operation::ForceStop | Operation::Stop { .. } => self.end_snip(false, None),
+                Operation::ForceStop | Operation::Stop { .. } | Operation::HideAll => {
+                    self.end_snip(false, None)
+                }
                 _ => {
                     let _ = answer.send(error("busy"));
                     return;
@@ -704,6 +746,21 @@ impl App {
             }
         }
         let response = match operation {
+            Operation::Messages {
+                id,
+                before,
+                open,
+                play,
+            } => {
+                if (play && id.is_none()) || (before.is_some() && (open || play || id.is_some())) {
+                    Ok(error("invalid_message"))
+                } else if open || play {
+                    self.browse(events, id, None, play, Some(answer));
+                    return;
+                } else {
+                    Ok(json!({"status":"ok","pinned_session":self.controls.app.pinned_session}))
+                }
+            }
             Operation::Send {
                 text,
                 attach,
@@ -812,7 +869,14 @@ impl App {
             || self.input().device_state() != audio::State::Off;
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
-            Focus | Hide | HideAll | Dismiss | Quit | Send { .. } | Attach { .. } => {
+            Focus
+            | Hide
+            | HideAll
+            | Dismiss
+            | Quit
+            | Send { .. }
+            | Attach { .. }
+            | Messages { .. } => {
                 unreachable!("event loop action")
             }
             Result { id } => {

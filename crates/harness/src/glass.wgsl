@@ -735,6 +735,24 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
         let pos = q - vec2f(436., u.exhibit.z);
         layer = coat(layer,shadow,.34*inside(box(pos,vec2f(1.5,u.gesture.w),1.5)));
     }
+    // History reuses the result glass and never the live answer controls.
+    // The two actions stay fixed while the document scrolls underneath.
+    if u.exhibit.x <= -2. {
+        let back = q - vec2f(96., u.gesture.y);
+        layer = highlight(layer, box(back, vec2f(68.,16.),16.),
+                          clamp(.5 - back.y/32.,0.,1.), u.exhibit.y == 8.);
+        if u.exhibit.x <= -3. {
+            let play = q - vec2f(350., u.gesture.y);
+            let playing = u.exhibit.x == -4.;
+            layer = highlight(layer, box(play, vec2f(75.,16.),16.),
+                              clamp(.5 - play.y/32.,0.,1.), playing || u.exhibit.y == 9.);
+            let point = play + vec2f(54.,0.);
+            let triangle = max(-point.x-3.6, .49*point.x+.87*abs(point.y)-2.85);
+            let icon = select(triangle, box(point,vec2f(4.6),1.5), playing);
+            layer = coat(layer,shadow,.35*bell(icon/1.6));
+            layer = coat(layer,select(vec3f(.23,.49,.88),vec3f(.95,.39,.5),playing),inside(icon));
+        }
+    }
     return layer;
 }
 

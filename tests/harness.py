@@ -418,6 +418,16 @@ class Question(BaseHTTPRequestHandler):
             self.server.transcribed.set()
             return self.respond({"text": "inserted"})
         payload = json.loads(body)
+        if self.path == "/v1/audio/speech":
+            assert payload["input"] == "Read the original"
+            self.server.narrations.append(payload["input"])
+            pcm = self.server.pcm
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/pcm")
+            self.send_header("Content-Length", str(len(pcm)))
+            self.end_headers()
+            self.wfile.write(pcm)
+            return
         if self.path == "/v1/responses":
             self.server.responses.put(payload)
             call = dict(type="function_call", call_id=uuid.uuid4().hex, name="handoff",
@@ -794,9 +804,18 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     until(restored, "question kept focus")
     until(lambda: not control("status")["active"], "worker did not release the session")
     assert control("usage")["metrics"]["effort"] == "high"
+    entries = control("messages")["messages"]
+    assert [row["preview"] for row in entries] == ["New chat", "Inventory"]
+    message_id = entries[-1]["id"]
+    original = control("messages", message_id)["message"]
+    assert original["text"] == "Select the item" and original["options"] == ["A", "B"]
+    assert control("messages", "--before", entries[0]["id"])["messages"] == entries[1:]
+    assert "Select the item" not in str(control("status"))
     assert first in control("sessions")["sessions"]
     fresh = control("new")["pinned_session"]
     assert first != fresh == pin()
+    assert not control("messages")["messages"]
+    control("messages", message_id, error="message_unavailable")
     assert control("pin", first)["pinned_session"] == first == pin()
     assert restored() and not focused()
     wake()
@@ -813,6 +832,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     enter("after-restart")
     complete(2)
     assert pin() == first
+    assert control("messages", message_id)["message"] == original
     until(restored, "submission kept focus")
     wake()
     second = switch("/new")
@@ -1581,7 +1601,56 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             answer.finish("dictation answer")
             settled()
             log(streaming="live, cancel, pause, resume, undo, explicit send and reply")
-            wake()
+            # Send a real PCM stream to the private output device, then
+            # remove the profile from Harness. Replaying after a restart
+            # must work offline without adding audio to the next request.
+            server.narrations = []
+            server.pcm = struct.pack("<24000h", *(int(7000 * math.sin(math.tau * i / 48))
+                                                   for i in range(24000)))
+            saved["speech"] = dict(model="local/say", voice="test")
+            settings.write_text(json.dumps(saved))
+            catalog["providers"]["local"]["models"].append(
+                dict(id="say", type="tts", api="openai-tts", input=["text"], output=["audio"]))
+            (root / "models.json").write_text(json.dumps(catalog))
+            assert control("reload")["speech"]
+            sid = control("new")["pinned_session"]
+            control("send", "read it")
+            next_request().call("speak", text="Read the original")
+            narrated = next_request()
+            assert "delivered" in narrated.text and not narrated.recordings()
+            narrated.finish("done")
+            settled()
+            saved.pop("speech")
+            saved["pinned_session"] = sid
+            settings.write_text(json.dumps(saved))
+            assert control("quit")["quitting"]
+            assert proc.wait(timeout=10) == 0
+            proc = launch("--background")
+            until(lambda: control("status", starting=True), "history instance did not start")
+            assert not control("status")["speech"]
+            speech, = control("messages")["messages"]
+            assert speech["kind"] == "speak" and speech["complete"] and speech["duration_ms"] == 1000
+            assert control("messages", speech["id"])["message"]["text"] == "Read the original"
+            journal = root / "agent" / "sessions" / (sid + ".jsonl")
+            original_log = journal.read_bytes()
+            record = next(e for e in map(json.loads, original_log.splitlines())
+                          if e.get("role") == "presentation")
+            assert base64.b64decode(record["base64"], validate=True) == server.pcm
+            assert control("messages", speech["id"], "--play")["replaying"]
+            until(lambda: focused(card), "replay card did not open")
+            until(lambda: not control("status")["replaying"], "replay did not finish")
+            gesture("press", "space", card)
+            until(lambda: control("status")["replaying"], "space did not replay")
+            gesture("press", "alt+h", card)
+            until(lambda: not control("status")["visible"], "history editor did not hide")
+            assert not control("status")["replaying"] and not control("status")["show_visible"]
+            assert control("focus")["viewing_message"]
+            assert not control("dismiss")["viewing_message"]
+            assert server.narrations == ["Read the original"] and server.pending.empty()
+            assert journal.read_bytes() == original_log
+            log(messages="offline speech, original text, exact PCM, hide and replay")
+            control("focus")
+            until(focused, "editor did not return after replay")
             close()
             log(voice="direct and dictated", paused="retained", voice_commands="ok", voice_reply="ok")
 
