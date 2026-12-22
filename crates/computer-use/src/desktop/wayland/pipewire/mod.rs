@@ -177,7 +177,7 @@ fn set_format(wire: &mut Wire, mut args: Fields<'_>) -> Result<Option<Format>> {
 
 mod buffers;
 use buffers::{Activation, Area, Buffer, Memory};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use std::{
     collections::HashMap,
     net::Shutdown,
@@ -192,68 +192,72 @@ use std::{
 #[derive(Default)]
 struct Image {
     ready: bool,
+    refreshing: bool,
     pixels: Option<Arc<Vec<u8>>>,
     error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Cursor {
-    #[default]
-    Unknown,
-    Leaving,
-    Visible(Point),
-}
-
-impl Cursor {
-    fn position(self) -> Option<Point> {
-        match self {
-            Self::Visible(at) => Some(at),
-            Self::Unknown | Self::Leaving => None,
-        }
-    }
-}
-
-#[derive(Default)]
 struct Latest {
     image: Mutex<Image>,
     changed: Condvar,
-    pointer: tokio::sync::watch::Sender<Cursor>,
+    pointer: tokio::sync::watch::Sender<Option<Point>>,
+    refresh: OwnedFd,
 }
 
 impl Latest {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            image: Mutex::default(),
+            changed: Condvar::new(),
+            pointer: tokio::sync::watch::channel(None).0,
+            refresh: eventfd(0, EventfdFlags::CLOEXEC)?,
+        })
+    }
+
     // A zero cursor ID carries no usable position. In particular, after
     // leaving an output the old x/y can still be present in the buffer.
     // Publish loss of evidence even on a cursor-only update, without
     // waking an observer again for every identical video frame.
     fn update_pointer(&self, at: Option<Point>) {
-        self.pointer.send_if_modified(|old| {
-            let next = match (*old, at) {
-                (Cursor::Leaving, Some(_)) => return false,
-                (_, None) => Cursor::Unknown,
-                (_, Some(point)) => Cursor::Visible(point),
-            };
-            std::mem::replace(old, next) != next
-        });
+        self.pointer
+            .send_if_modified(|old| std::mem::replace(old, at) != at);
+    }
+}
+
+// A long-lived video can be static indefinitely. Its last cursor can
+// also precede a queued leave from a different device. Cycling this input
+// node asks the producer for a new sample without replacing the granted
+// stream, its image, or the reader used by an ongoing capture. Only a
+// buffer after both command acknowledgements completes the request.
+#[derive(PartialEq)]
+enum Refresh {
+    Idle,
+    AwaitPause,
+    AwaitStart,
+    AwaitBuffer,
+}
+
+impl Refresh {
+    fn command(&mut self, command: u32) {
+        match (&*self, command) {
+            (Self::AwaitPause, 1) => *self = Self::AwaitStart,
+            (Self::AwaitStart, 2) => *self = Self::AwaitBuffer,
+            _ => (),
+        }
     }
 
-    // A frame already queued before a cross-output move can arrive
-    // after its input acknowledgement. Keep that stream unconfirmed
-    // until the producer has reported the intervening cursor loss.
-    // Serialize both transitions through the same watch write lock.
-    fn leaving(&self) {
-        self.pointer.send_if_modified(|old| {
-            if matches!(old, Cursor::Visible(_)) {
-                *old = Cursor::Leaving;
-                true
-            } else {
-                false
-            }
-        });
+    fn received(&mut self, latest: &Latest) {
+        if *self == Self::AwaitBuffer {
+            *self = Self::Idle;
+            latest.image.lock().unwrap().refreshing = false;
+            latest.changed.notify_all();
+        }
     }
 }
 
 struct Node {
     wire: Wire,
+    refresh: Refresh,
     memory: Memory,
     own: Option<u32>,
     activation: Option<Activation>,
@@ -271,6 +275,7 @@ impl Node {
     fn new(wire: Wire, size: Point, cursor_only: bool) -> Self {
         Self {
             wire,
+            refresh: Refresh::Idle,
             memory: Memory::new(),
             own: None,
             activation: None,
@@ -341,11 +346,15 @@ impl Node {
             }
             (NODE, 4) => {
                 let mut command = args.typed(OBJECT)?;
-                if command.word()? == 0x30002 && command.word()? == 2 {
-                    self.activation
-                        .as_ref()
-                        .context("missing PipeWire transport")?
-                        .start();
+                if command.word()? == 0x30002 {
+                    let command = command.word()?;
+                    self.refresh.command(command);
+                    if command == 2 {
+                        self.activation
+                            .as_ref()
+                            .context("missing PipeWire transport")?
+                            .start();
+                    }
                 }
             }
             (NODE, 7..=9) => {
@@ -454,6 +463,7 @@ impl Node {
                     latest.changed.notify_all();
                 }
             }
+            self.refresh.received(latest);
         }
         activation.finish();
         for (&id, peer) in &self.targets {
@@ -468,6 +478,7 @@ impl Node {
         loop {
             let mut fds = [
                 PollFd::new(&self.wire.socket, PollFlags::IN),
+                PollFd::new(&latest.refresh, PollFlags::IN),
                 self.activation.as_ref().map_or_else(
                     || PollFd::new(&self.wire.socket, PollFlags::empty()),
                     |a| PollFd::new(&a.signal, PollFlags::IN),
@@ -484,6 +495,15 @@ impl Node {
             if !fds[0].revents().is_empty() {
                 self.message()?;
             } else if !fds[1].revents().is_empty() {
+                rustix::io::read(&latest.refresh, &mut [0; 8])?;
+                self.refresh = Refresh::AwaitPause;
+                // Send both changes together. Neither cancellation nor a
+                // slow acknowledgement can strand a paused video stream.
+                for active in [0, 1] {
+                    self.wire
+                        .send(NODE, 4, |b| b.pod(BOOL, |b| b.word(active)))?;
+                }
+            } else if !fds[2].revents().is_empty() {
                 self.process(latest)?;
             }
         }
@@ -501,7 +521,7 @@ impl Video {
         let wire = connect(fd, stream)?;
         let socket = wire.socket.try_clone()?;
         let mut node = Node::new(wire, size, cursor_only);
-        let latest = Arc::new(Latest::default());
+        let latest = Arc::new(Latest::new()?);
         let shared = latest.clone();
         let worker = thread::Builder::new()
             .name("cyberhand-pipewire".into())
@@ -509,7 +529,7 @@ impl Video {
                 if let Err(error) = node.run(&shared) {
                     shared.image.lock().unwrap().error = Some(format!("{error:#}"));
                     shared.changed.notify_all();
-                    shared.pointer.send_replace(Cursor::Unknown);
+                    shared.pointer.send_replace(None);
                 }
             })?;
         Ok(Self {
@@ -519,31 +539,41 @@ impl Video {
         })
     }
 
-    fn first(&self) -> Result<std::sync::MutexGuard<'_, Image>> {
+    fn sample(&self, fresh_pointer: bool) -> Result<std::sync::MutexGuard<'_, Image>> {
+        let mut image = self.latest.image.lock().unwrap();
+        if fresh_pointer && image.ready && image.error.is_none() {
+            // Only the worker writes to the native socket. The eventfd
+            // wakes its existing poll even if no screen pixels change.
+            ensure!(
+                !image.refreshing,
+                "Wayland pointer confirmation in progress"
+            );
+            rustix::io::write(&self.latest.refresh, &1u64.to_ne_bytes())?;
+            image.refreshing = true;
+        }
+        let waiting = |i: &Image| !i.ready || (fresh_pointer && i.refreshing);
         let (image, _) = self
             .latest
             .changed
-            .wait_timeout_while(
-                self.latest.image.lock().unwrap(),
-                Duration::from_secs(4),
-                |i| !i.ready && i.error.is_none(),
-            )
+            .wait_timeout_while(image, Duration::from_secs(4), |i| {
+                waiting(i) && i.error.is_none()
+            })
             .unwrap();
         if let Some(error) = &image.error {
             bail!("PipeWire: {error}")
         }
         ensure!(
-            image.ready,
+            !waiting(&image),
             "timed out waiting for a PipeWire monitor frame"
         );
         Ok(image)
     }
-    pub fn initial_pointer(&self) -> Result<Option<Point>> {
-        drop(self.first()?);
+    pub fn sample_pointer(&self, fresh: bool) -> Result<Option<Point>> {
+        drop(self.sample(fresh)?);
         Ok(self.pointer())
     }
     pub fn frame(&self) -> Result<Arc<Vec<u8>>> {
-        self.first()?
+        self.sample(false)?
             .pixels
             .clone()
             .context("this PipeWire stream has only cursor metadata")
@@ -556,12 +586,9 @@ impl Video {
         Ok(())
     }
     pub fn pointer(&self) -> Option<Point> {
-        self.latest.pointer.borrow().position()
+        *self.latest.pointer.borrow()
     }
-    pub fn forget_pointer(&self) {
-        self.latest.leaving();
-    }
-    pub fn positions(&self) -> tokio::sync::watch::Receiver<Cursor> {
+    pub fn positions(&self) -> tokio::sync::watch::Receiver<Option<Point>> {
         self.latest.pointer.subscribe()
     }
 }
@@ -582,38 +609,65 @@ mod tests {
 
     #[test]
     fn a_live_reader_forgets_the_pointer_when_it_leaves() {
-        let latest = Latest::default();
+        let latest = Latest::new().unwrap();
         let mut positions = latest.pointer.subscribe();
         let at = Some([377, 242]);
         latest.update_pointer(at);
-        assert_eq!(positions.borrow_and_update().position(), at);
+        assert_eq!(*positions.borrow_and_update(), at);
         latest.update_pointer(at);
         assert!(!positions.has_changed().unwrap());
         latest.update_pointer(None);
         assert!(positions.has_changed().unwrap());
-        assert_eq!(positions.borrow_and_update().position(), None);
-        assert_eq!(latest.pointer.subscribe().borrow().position(), None);
+        assert_eq!(*positions.borrow_and_update(), None);
+        assert_eq!(*latest.pointer.subscribe().borrow(), None);
         latest.update_pointer(None);
         assert!(!positions.has_changed().unwrap());
         latest.update_pointer(at);
-        assert_eq!(positions.borrow().position(), at);
+        assert_eq!(*positions.borrow(), at);
     }
 
     #[test]
-    fn queued_frames_cannot_restore_a_departing_pointer() {
-        let latest = Latest::default();
-        latest.update_pointer(Some([377, 242]));
-        latest.leaving();
-        for at in [[377, 242], [378, 242]] {
-            latest.update_pointer(Some(at));
-            assert_eq!(latest.pointer.borrow().position(), None);
+    fn queued_frames_cannot_confirm_a_pointer_before_restart() -> Result<()> {
+        let (socket, _peer) = UnixStream::pair()?;
+        let latest = Arc::new(Latest::new()?);
+        let video = Video {
+            latest: latest.clone(),
+            socket,
+            worker: None,
+        };
+        {
+            let mut image = latest.image.lock().unwrap();
+            image.ready = true;
+            image.pixels = Some(Arc::new(vec![1, 2, 3, 0]));
         }
-        latest.update_pointer(None);
-        // A leave can also arrive before acknowledgement. Do not
-        // suppress a real re-entry while waiting for a second leave.
-        latest.leaving();
         latest.update_pointer(Some([377, 242]));
-        assert_eq!(latest.pointer.borrow().position(), Some([377, 242]));
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| video.sample_pointer(true));
+            let mut fds = [PollFd::new(&latest.refresh, PollFlags::IN)];
+            assert_eq!(
+                poll(&mut fds, Some(&Duration::from_secs(2).try_into()?))?,
+                1
+            );
+            rustix::io::read(&latest.refresh, &mut [0; 8])?;
+
+            // An ongoing capture can still read the image. A second
+            // query cannot borrow the first query's earlier observation.
+            assert_eq!(*video.frame()?, [1, 2, 3, 0]);
+            assert!(video.sample_pointer(true).is_err());
+            let mut refresh = Refresh::AwaitPause;
+            for command in [2, 1, 1] {
+                refresh.command(command);
+                latest.update_pointer(Some([377, 242]));
+                refresh.received(&latest);
+                assert!(latest.image.lock().unwrap().refreshing);
+            }
+            refresh.command(2);
+            assert!(latest.image.lock().unwrap().refreshing);
+            latest.update_pointer(None);
+            refresh.received(&latest);
+            assert_eq!(pending.join().unwrap()?, None);
+            Ok(())
+        })
     }
 
     #[test]

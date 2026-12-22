@@ -632,7 +632,7 @@ fn read_pointer(
             continue;
         }
         let video = session.video(&client, i, true)?;
-        if let Some(at) = video.initial_pointer()? {
+        if let Some(at) = video.sample_pointer(true)? {
             client.sync()?;
             session.check()?;
             let display = &client.displays[i];

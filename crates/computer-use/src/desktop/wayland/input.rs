@@ -279,24 +279,27 @@ impl Native {
     // Cursor metadata belongs to a particular output. Read the initial
     // state before sending motion, so an old sample cannot acknowledge a
     // new target. Keep that stream only for the duration of the task.
-    fn track(&self, session: &Session, c: &Client, index: usize) -> Result<()> {
-        if session.metadata
-            && self
-                .tracking
-                .borrow()
-                .as_ref()
-                .is_none_or(|(i, _)| *i != index)
-        {
-            let video = session.video(c, index, true)?;
-            let last = video
-                .initial_pointer()?
-                .and_then(|p| self.displays[index].desktop_point(p).ok());
-            self.motion.replace(Motion {
-                last,
-                ..Motion::default()
-            });
-            self.tracking.send_replace(Some((index, video)));
+    fn track(&self, session: &Session, c: &Client, index: usize, fresh: bool) -> Result<()> {
+        if !session.metadata {
+            return Ok(());
         }
+        if let Some((i, video)) = &*self.tracking.borrow()
+            && *i == index
+        {
+            if fresh {
+                video.sample_pointer(true)?;
+            }
+            return Ok(());
+        }
+        let video = session.video(c, index, true)?;
+        let last = video
+            .sample_pointer(fresh)?
+            .and_then(|p| self.displays[index].desktop_point(p).ok());
+        self.motion.replace(Motion {
+            last,
+            ..Motion::default()
+        });
+        self.tracking.send_replace(Some((index, video)));
         Ok(())
     }
 
@@ -310,11 +313,11 @@ impl Native {
             let session = self.portal()?;
             let c = self.client.borrow();
             if let Some(display) = selected {
-                self.track(&session, &c, c.index(display)?)?;
+                self.track(&session, &c, c.index(display)?, true)?;
             } else if session.metadata && self.tracking.borrow().is_none() {
                 for i in 0..self.displays.len() {
                     if session.stream(&c, i).is_ok() {
-                        self.track(&session, &c, i)?;
+                        self.track(&session, &c, i, false)?;
                         if self.observed()?.is_some() {
                             break;
                         }
@@ -450,7 +453,7 @@ impl Native {
         } else {
             let session = self.portal()?;
             let stream = session.stream(&c, index)?;
-            self.track(&session, &c, index)?;
+            self.track(&session, &c, index, false)?;
             if let Some(input) = session.input()? {
                 let id = stream
                     .mapping
@@ -466,7 +469,6 @@ impl Native {
                     (p, o, stream.node, coord(0), coord(1))
                 })?;
             }
-            session.moved_to(stream);
         }
         let output = &c.events.outputs[index];
         let tolerance = (0..2)
