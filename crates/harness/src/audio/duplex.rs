@@ -573,7 +573,7 @@ mod loopback {
             ws.next().await.context("closed")??.to_text()?,
         )?)
     }
-    async fn turn(ws: &mut Peer, id: &str, start: u64) -> Result<()> {
+    async fn utterance(ws: &mut Peer, id: &str, start: u64) -> Result<()> {
         send(
             ws,
             json!({"type":"input_audio_buffer.speech_started","item_id":id,"audio_start_ms":start}),
@@ -600,6 +600,10 @@ mod loopback {
             assert_eq!(correction["type"], "conversation.item.create");
             assert_eq!(correction["item"]["content"][1]["audio"], "FQAWABcA");
         }
+        Ok(())
+    }
+    async fn turn(ws: &mut Peer, id: &str, start: u64) -> Result<()> {
+        utterance(ws, id, start).await?;
         assert_eq!(read(ws).await?["type"], "response.create");
         send(ws, json!({"type":"response.created","response":{"id":id}})).await
     }
@@ -623,6 +627,24 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_checks_budget_before_continuing_an_executed_tool() -> Result<()> {
+        exercise(Scenario::ToolBudget).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_barge_in_at_high_pressure_preserves_the_new_utterance() -> Result<()> {
+        exercise(Scenario::BargeBudget).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_speech_during_checkpoint_supersedes_the_planned_tool_reply() -> Result<()> {
+        exercise(Scenario::Preempt).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_disconnect_during_playback_does_not_replay_the_request() -> Result<()> {
         exercise(Scenario::Disconnect).await
     }
@@ -642,6 +664,9 @@ mod loopback {
     #[derive(PartialEq)]
     enum Scenario {
         Interrupt,
+        ToolBudget,
+        BargeBudget,
+        Preempt,
         Disconnect,
         Screen,
         Backlog,
@@ -774,7 +799,9 @@ mod loopback {
                 return Ok(());
             }
             turn(&mut ws, "a", 0).await?;
-            speech(&mut ws, "a", "unheard", 42).await?;
+            let barge = scenario == Scenario::BargeBudget;
+            let tool = matches!(scenario, Scenario::ToolBudget | Scenario::Preempt);
+            speech(&mut ws, "a", "unheard", if barge { 55000 } else { 42 }).await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
             if scenario == Scenario::Disconnect {
@@ -822,31 +849,60 @@ mod loopback {
             }
             tick.send(Some(2)).await?;
             assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
-            turn(&mut ws, "b", 40).await?;
+            if barge {
+                // No response may be requested on this socket. Compaction
+                // closes it instead of applying a stale correction there.
+                send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"b","audio_start_ms":40})).await?;
+                let deletion = read(&mut ws).await?;
+                assert_eq!(deletion["type"], "conversation.item.delete");
+                send(
+                    &mut ws,
+                    json!({"type":"conversation.item.deleted","item_id":"item-a"}),
+                )
+                .await?;
+                assert_eq!(read(&mut ws).await?["type"], "conversation.item.create");
+                send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":"b","audio_end_ms":80})).await?;
+                send(
+                    &mut ws,
+                    json!({"type":"input_audio_buffer.committed","item_id":"b"}),
+                )
+                .await?;
+            } else {
+                turn(&mut ws, "b", 40).await?;
+            }
             assert_eq!(observed.recv().await, Some("cancelled"));
-            send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed",
+            if !barge {
+                send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed",
+                "usage":{"input_tokens":if tool {65000} else {500},"output_tokens":256},
                 "output":[{"type":"function_call","status":"completed","call_id":"file","name":"write",
                     "arguments":json!({"path":"note.txt","content":"blue"}).to_string()}]}})).await?;
-            let result = read(&mut ws).await?;
-            assert_eq!(result["item"]["type"], "function_call_output");
-            assert_eq!(result["item"]["call_id"], "file");
-            assert_eq!(read(&mut ws).await?["type"], "response.create");
-            send(
-                &mut ws,
-                json!({"type":"response.created","response":{"id":"after"}}),
-            )
-            .await?;
-            speech(&mut ws, "after", "heard", 60000).await?;
-            assert_eq!(observed.recv().await, Some("playing"));
-            assert_eq!(observed.recv().await, Some("draining"));
-            // This prefix reached the old socket just before the speaker
-            // drained. VAD has not acknowledged it yet.
-            for _ in 0..8 {
-                tick.send(Some(3)).await?;
-                assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
             }
-            tick.send(None).await?;
+            if !tool && !barge {
+                let result = read(&mut ws).await?;
+                assert_eq!(result["item"]["type"], "function_call_output");
+                assert_eq!(result["item"]["call_id"], "file");
+                assert_eq!(read(&mut ws).await?["type"], "response.create");
+                send(
+                    &mut ws,
+                    json!({"type":"response.created","response":{"id":"after"}}),
+                )
+                .await?;
+                speech(&mut ws, "after", "heard", 60000).await?;
+                assert_eq!(observed.recv().await, Some("playing"));
+                assert_eq!(observed.recv().await, Some("draining"));
+                // This prefix reached the old socket just before the speaker
+                // drained. VAD has not acknowledged it yet.
+                for _ in 0..8 {
+                    tick.send(Some(3)).await?;
+                    assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+                }
+                tick.send(None).await?;
+            }
             assert_eq!(observed.recv().await, Some("buffering"));
+            assert!(matches!(
+                ws.next().await,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+            ));
             tick.send(Some(4)).await?;
 
             let mut summary = accept_async(server.accept().await?.0).await?;
@@ -883,15 +939,28 @@ mod loopback {
             )
             .await?;
             let mut checkpoint = false;
+            let mut evidence = false;
+            let mut active = 0;
             loop {
                 let event = read(&mut fresh).await?;
                 if event["type"] == "session.update" {
                     restored["turn_detection"] = event["session"]["turn_detection"].clone();
                     break;
                 }
-                assert_eq!(event["type"], "conversation.item.create");
+                match event["type"].as_str().unwrap() {
+                    "conversation.item.create" => {
+                        evidence |= event.to_string().contains("note.txt")
+                    }
+                    "input_audio_buffer.append" => {
+                        assert!(event["audio"].as_str().unwrap().starts_with("AgACAAIA"))
+                    }
+                    "input_audio_buffer.commit" => active += 1,
+                    _ => panic!("unexpected resumed item"),
+                }
                 checkpoint |= event.to_string().contains("Saved the note.");
             }
+            assert_eq!(evidence, tool);
+            assert_eq!(active, usize::from(barge || tool));
             assert!(checkpoint);
             send(
                 &mut fresh,
@@ -902,10 +971,31 @@ mod loopback {
             let replay = read(&mut fresh).await?;
             assert_eq!(replay["type"], "input_audio_buffer.append");
             let pcm = replay["audio"].as_str().unwrap();
-            assert_eq!(pcm.len(), 9 * 1280 / 3 * 4);
-            assert!(pcm.starts_with("AwADAAMA") && pcm.ends_with("BAAEAAQA"));
-            // A fresh VAD event must select precisely the replayed tail.
-            turn(&mut fresh, "new", 320).await?;
+            if tool || barge {
+                assert!(pcm.starts_with("BAAEAAQA"));
+                if scenario == Scenario::Preempt {
+                    turn(&mut fresh, "new", 0).await?;
+                    // No obsolete continuation may be sent after the
+                    // new speech has superseded the pending reply.
+                    assert!(
+                        timeout(Duration::from_millis(600), read(&mut fresh))
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    assert_eq!(read(&mut fresh).await?["type"], "response.create");
+                    send(
+                        &mut fresh,
+                        json!({"type":"response.created","response":{"id":"new"}}),
+                    )
+                    .await?;
+                }
+            } else {
+                assert_eq!(pcm.len(), 9 * 1280 / 3 * 4);
+                assert!(pcm.starts_with("AwADAAMA") && pcm.ends_with("BAAEAAQA"));
+                // A fresh VAD event must select precisely the replayed tail.
+                turn(&mut fresh, "new", 320).await?;
+            }
             speech(&mut fresh, "new", "continued", 500).await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
@@ -947,15 +1037,29 @@ mod loopback {
         }
         assert_eq!(report["compactions"], 1);
         let id = report["session"].as_str().unwrap();
-        assert_eq!(
-            fs::read_to_string(home.path().join(format!("agent/workspaces/{id}/note.txt")))?,
-            "blue"
-        );
+        let barge = scenario == Scenario::BargeBudget;
+        if !barge {
+            assert_eq!(
+                fs::read_to_string(home.path().join(format!("agent/workspaces/{id}/note.txt")))?,
+                "blue"
+            );
+        }
         let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
-        assert_eq!(log.matches(r#""live_audio":true"#).count(), 4);
+        assert_eq!(
+            log.matches(r#""role":"intent""#).count(),
+            usize::from(!barge)
+        );
+        assert_eq!(
+            log.matches(r#""live_audio":true"#).count(),
+            if matches!(scenario, Scenario::Interrupt | Scenario::Preempt) {
+                4
+            } else {
+                3
+            }
+        );
         assert!(log.contains("continued"));
         assert_eq!(log.matches(r#""playback":true"#).count(), 1);
-        assert!(!log.contains("unheard") && log.contains("heard") && log.contains("interrupted"));
+        assert!(!log.contains("unheard") && log.contains("interrupted"));
         Ok(())
     }
 }

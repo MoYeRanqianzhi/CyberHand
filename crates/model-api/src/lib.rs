@@ -14,8 +14,9 @@ pub use content::{Part, UnsupportedModality};
 use cyberhand_config::{LanguageApi as Api, Modality, Model, Route};
 pub use decode::MAX_CALLS;
 pub use realtime::{
-    DuplexContinuation, DuplexDisconnected, DuplexEvent, DuplexInput, DuplexOutput, DuplexRemoval,
-    LiveAudio, LiveBatch, LiveObservation, LiveScreen, Microphone, REALTIME_FRAME_BYTES,
+    DuplexCheckpoint, DuplexContinuation, DuplexDisconnected, DuplexEvent, DuplexInput,
+    DuplexOutput, DuplexRemoval, LiveAudio, LiveBatch, LiveObservation, LiveScreen, Microphone,
+    REALTIME_FRAME_BYTES,
 };
 pub use request::image_url;
 use reqwest::{

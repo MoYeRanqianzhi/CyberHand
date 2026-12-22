@@ -13,7 +13,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
 /// A lost transport or an unconfirmed correction must be rebuilt from
@@ -52,19 +52,26 @@ pub enum DuplexEvent {
 /// A confirmed utterance or a completed tool batch can authorize one
 /// reply. Speech start invalidates queued and partially sent continuations.
 pub struct DuplexContinuation {
+    owner: Arc<str>,
     calls: Vec<String>,
     ready: oneshot::Sender<()>,
 }
+
+/// A single unsent response issued before a planned socket rotation.
+/// Neither a cancelled continuation nor one sent over the wire qualifies.
+pub struct DuplexCheckpoint(Arc<str>);
 
 /// Identity comes from an assistant message on this connection. The
 /// acknowledgement belongs to that exact item, even if VAD has already
 /// committed the next user utterance in the meantime.
 pub struct DuplexRemoval {
+    owner: Arc<str>,
     id: String,
     confirmed: oneshot::Receiver<()>,
 }
 
 pub struct DuplexInput {
+    owner: Arc<str>,
     socket: SplitSink<Socket, Message>,
     screen: bool,
     samples: u64,
@@ -142,8 +149,12 @@ impl Client {
             }
         }
         let (tx, rx) = s.socket.split();
+        // Pointer identity binds the two halves of this socket. Only an
+        // explicitly transferred, unsent continuation can cross sockets.
+        let owner: Arc<str> = task.into();
         Ok((
             DuplexInput {
+                owner: owner.clone(),
                 socket: tx,
                 screen,
                 samples: 0,
@@ -151,7 +162,11 @@ impl Client {
             },
             DuplexOutput {
                 socket: rx,
-                turns: Turns::default(),
+                turns: Turns {
+                    owner,
+                    restored: !history.is_empty(),
+                    ..Default::default()
+                },
             },
         ))
     }
@@ -205,6 +220,10 @@ impl DuplexInput {
     /// Its input_audio field is only valid on a user-role item. Keep the
     /// provenance label in the same item and never use the live VAD buffer.
     pub async fn retract(&mut self, item: DuplexRemoval, played: Option<&[u8]>) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&item.owner, &self.owner),
+            "unrelated duplex deletion"
+        );
         self.send(json!({"type":"conversation.item.delete","item_id":item.id}))
             .await?;
         timeout(Duration::from_secs(2), item.confirmed)
@@ -230,6 +249,10 @@ impl DuplexInput {
     /// Release a reply only if the associated speech or tool batch is
     /// still current. An initial speech commit takes no tool results.
     pub async fn respond(&mut self, batch: DuplexContinuation, outputs: Vec<String>) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&batch.owner, &self.owner),
+            "unrelated duplex request"
+        );
         ensure!(outputs.len() == batch.calls.len(), "invalid tool results");
         for (id, output) in batch.calls.into_iter().zip(outputs) {
             if batch.ready.is_closed() {
@@ -247,6 +270,29 @@ impl DuplexInput {
 }
 
 impl DuplexOutput {
+    pub fn checkpoint(&mut self, prior: DuplexContinuation) -> Result<DuplexCheckpoint> {
+        ensure!(
+            Arc::ptr_eq(&prior.owner, &self.turns.owner) && !prior.ready.is_closed(),
+            "expired duplex continuation"
+        );
+        self.turns.continuation = None;
+        Ok(DuplexCheckpoint(prior.owner))
+    }
+
+    /// Move one unsent reply across a planned checkpoint. The old socket
+    /// must already be gone. Its tool IDs are invalid on the new socket,
+    /// whose restored history carries the completed results as evidence.
+    pub fn resume(&mut self, prior: DuplexCheckpoint) -> Result<DuplexContinuation> {
+        ensure!(
+            self.turns.restored
+                && !Arc::ptr_eq(&prior.0, &self.turns.owner)
+                && prior.0 == self.turns.owner,
+            "unrelated duplex checkpoint"
+        );
+        self.turns.restored = false;
+        Ok(self.turns.authorize(vec![]))
+    }
+
     /// Forget the item identity only after the speaker queue has drained.
     pub fn delivered(&mut self) {
         self.turns.playback = None;
@@ -265,7 +311,11 @@ impl DuplexOutput {
             "overlapping duplex corrections"
         );
         self.turns.deleting = Some((id.clone(), tx));
-        Ok(Some(DuplexRemoval { id, confirmed }))
+        Ok(Some(DuplexRemoval {
+            owner: self.turns.owner.clone(),
+            id,
+            confirmed,
+        }))
     }
 
     /// Quiet microphones may generate no application events for minutes.
@@ -294,6 +344,8 @@ impl DuplexOutput {
 
 #[derive(Default)]
 struct Turns {
+    owner: Arc<str>,
+    restored: bool,
     speech: Option<(String, u64, Option<u64>)>,
     generation: Option<Generation>,
     // A cancellation can precede speech_started or arrive after a new
@@ -323,7 +375,11 @@ impl Turns {
     fn authorize(&mut self, calls: Vec<String>) -> DuplexContinuation {
         let (ready, rx) = oneshot::channel();
         self.continuation = Some(rx);
-        DuplexContinuation { calls, ready }
+        DuplexContinuation {
+            owner: self.owner.clone(),
+            calls,
+            ready,
+        }
     }
 
     fn message(&mut self, id: &Value) -> Result<()> {
@@ -353,6 +409,7 @@ impl Turns {
                 let _ = ack.send(());
             }
             "input_audio_buffer.speech_started" => {
+                self.restored = false;
                 ensure!(self.speech.is_none(), "overlapping speech intervals");
                 let start_ms = event["audio_start_ms"]
                     .as_u64()
