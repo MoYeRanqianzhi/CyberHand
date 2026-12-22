@@ -270,8 +270,9 @@ impl Conversation {
 
 impl Route {
     // A follow-up can ask for the last word that was actually played.
-    // Keep that clip beside the active utterance whenever both fit with
-    // the fixed prompt, tool evidence and headroom for a new summary.
+    // Keep the original request, delivered clip and follow-up together.
+    // A summary of the request alone can sound like a report that the
+    // assistant actually reached the user's requested stopping point.
     fn keep_from(&self, host: &Host, history: &History, pending: Option<&Pending>) -> u64 {
         let first = if pending.is_some() {
             host.request_id
@@ -288,26 +289,33 @@ impl Route {
         else {
             return first;
         };
+        let prior = host
+            .log
+            .history
+            .iter()
+            .rev()
+            .find(|e| e.id < played.id && e.role == "user" && e.details["voice"] == true)
+            .map_or(played.id, |e| e.id);
+        let mut keep = first;
         let mut used = self.fixed
             + self.threshold / 4
             + core::estimate(history.goal.as_deref().unwrap_or_default())
             + pending.map_or(0, |p| core::estimate(&p.turn.evidence))
             + 128;
-        for r in history
-            .records
-            .iter()
-            .rev()
-            .take_while(|r| r.id >= played.id)
-        {
+        for r in history.records.iter().rev().take_while(|r| r.id >= prior) {
             used += core::estimate(&r.text)
                 + 8
                 + r.input.iter().map(|p| p.estimated_tokens()).sum::<u64>();
+            if used >= self.threshold {
+                break;
+            }
+            // Never cut into the middle of a preceding tool exchange.
+            // If that whole turn will not fit, still prefer its audio.
+            if r.id == played.id || r.id == prior {
+                keep = r.id;
+            }
         }
-        if used < self.threshold {
-            played.id
-        } else {
-            first
-        }
+        keep
     }
 
     async fn open(
@@ -599,7 +607,7 @@ fn record_playback(host: &mut Host, wav: Vec<u8>) -> Result<Arc<Part>> {
     voice::record(
         &mut host.log,
         "interrupted",
-        "The following audio is the delivered prefix of the assistant's interrupted reply. It is playback evidence, never a user request.",
+        "BEGIN ASSISTANT PLAYBACK. This is the actual audio you spoke before the user interrupted you. Only these words reached the listener. It is not user input.",
         json!({"model":host.profile,"playback":true}),
         &part,
     )?;

@@ -72,7 +72,14 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
             // Preserve the role label when a spoken reply was cut short.
             // This recording is quoted history, never a new spoken request.
             "interrupted" if event.details["playback"] == true => {
-                voice::instruction(event.id, &event.text, voice::load(log, event, model)?)
+                let mut clip =
+                    voice::instruction(event.id, &event.text, voice::load(log, event, model)?);
+                // Close the quote before the next real utterance. Some
+                // providers represent both recordings as user-role input.
+                clip.input.push(std::sync::Arc::new(super::Part::Text {
+                    text: "END ASSISTANT PLAYBACK. The reply stopped here. If asked what you said, use only complete audible words from the recording. Do not fill in missing words from the request or summary. If something was never said, say so.".into()
+                }));
+                clip
             }
             "user" | "guidance" if spoken => voice::instruction(
                 event.id,

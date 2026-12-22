@@ -783,10 +783,33 @@ mod loopback {
             samples: Samples::default(),
             playing: false,
         };
+        // Leave an older exchange to summarize while retaining the
+        // interrupted request and both recordings around the barge-in.
+        let seeded = matches!(
+            scenario,
+            Scenario::BargeBudget
+                | Scenario::ToolBudget
+                | Scenario::Preempt
+                | Scenario::Overflow
+                | Scenario::RepeatedOverflow
+        );
+        let mut options = cyberhand::agent::Options::default();
+        if seeded {
+            let mut log = cyberhand::session::Session::open(
+                &home.path().join("agent"),
+                None,
+                false,
+                String::new(),
+                String::new(),
+            )?;
+            log.record("user", "Earlier question")?;
+            log.record("done", "Earlier reply")?;
+            options.session = Some(log.id.clone());
+        }
         let run = duplex::run(
             home.path().into(),
             config,
-            Default::default(),
+            options,
             ui,
             "Tina".into(),
             Box::new(device),
@@ -794,7 +817,22 @@ mod loopback {
         let serve = async {
             let mut ws = accept_async(server.accept().await?.0).await?;
             send(&mut ws, json!({"type":"session.created"})).await?;
-            let s = read(&mut ws).await?["session"].clone();
+            let mut s = read(&mut ws).await?["session"].clone();
+            if seeded {
+                assert!(s["turn_detection"].is_null());
+                send(&mut ws, json!({"type":"session.updated","session":s})).await?;
+                let mut earlier = false;
+                loop {
+                    let event = read(&mut ws).await?;
+                    if event["type"] == "session.update" {
+                        s["turn_detection"] = event["session"]["turn_detection"].clone();
+                        break;
+                    }
+                    assert_eq!(event["type"], "conversation.item.create");
+                    earlier |= event.to_string().contains("Earlier reply");
+                }
+                assert!(earlier);
+            }
             assert_eq!(s["turn_detection"]["type"], "server_vad");
             assert_eq!(s["turn_detection"]["create_response"], false);
             let direct = s["tools"]
@@ -1107,8 +1145,8 @@ mod loopback {
                 if event["type"] == "response.create" {
                     break;
                 }
-                if barge || tool {
-                    assert_ne!(event["audio"], "FQAWABcA");
+                if seeded {
+                    assert_ne!(event["type"], "input_audio_buffer.append");
                 }
                 assert_ne!(event["type"], "input_image_buffer.append");
             }
@@ -1131,6 +1169,7 @@ mod loopback {
             let mut checkpoint = false;
             let mut evidence = false;
             let mut active = 0;
+            let mut ended = false;
             loop {
                 let event = read(&mut fresh).await?;
                 if event["type"] == "session.update" {
@@ -1139,12 +1178,19 @@ mod loopback {
                 }
                 match event["type"].as_str().unwrap() {
                     "conversation.item.create" => {
-                        evidence |= event.to_string().contains("note.txt")
+                        evidence |= event.to_string().contains("note.txt");
+                        if event.to_string().contains("END ASSISTANT PLAYBACK") {
+                            assert_eq!(active, 2);
+                            ended = true;
+                        }
                     }
                     "input_audio_buffer.append" => {
                         if active == 0 {
+                            assert!(event["audio"].as_str().unwrap().starts_with("AQABAAEA"));
+                        } else if active == 1 {
                             assert_eq!(event["audio"], "FQAWABcA");
                         } else {
+                            assert!(ended);
                             assert!(event["audio"].as_str().unwrap().starts_with("AgACAAIA"));
                         }
                     }
@@ -1154,7 +1200,7 @@ mod loopback {
                 checkpoint |= event.to_string().contains("Saved the note.");
             }
             assert_eq!(evidence, tool);
-            assert_eq!(active, if barge || tool { 2 } else { 0 });
+            assert_eq!(active, if seeded { 3 } else { 0 });
             assert!(checkpoint);
             send(
                 &mut fresh,
