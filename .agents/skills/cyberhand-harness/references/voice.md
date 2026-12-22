@@ -16,15 +16,42 @@ Switching to text or hiding the editor pauses a manual recording. Return to voic
 
 Spoken requests, guidance and replies stay in the pinned conversation across tools, stops and restarts. The unencrypted JSONL in `agent/sessions/` keeps the original audio even after compaction. Resuming sends active speech to the selected model. The agent can retrieve a specific archived recording on request. Use `/model` to select a compatible model or `/new` for an independent conversation.
 
-## Optional services
+## Select speech models
 
-Merge the desired sections into `app.json`. All are off by default. Use HTTPS or WSS for remote services. Both built-in DeepSeek services use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
+Merge the desired sections into `app.json`. Dictation, spoken replies and voice wake are off by default. Use HTTPS or WSS for remote services. Run `cyberhand-harness reload` after editing.
 
-**Dictation** can use the built-in DeepSeek ASR service. Finish recording to transcribe. Harness splits recordings longer than 120 seconds, then inserts the combined text as one undoable edit. Press Esc to cancel a pending transcription.
+Choose profiles from `cyberhand models`. The same Omni profile can run the main conversation and speak. A main model also needs text input, text output and tools.
 
 ```json
-{"transcription":{"model":"deepseek/asr"}}
+{
+  "model": "gateway/omni",
+  "speech": {"model": "gateway/omni", "voice": "coral"},
+  "transcription": {"model": "gateway/listen"}
+}
 ```
+
+For a custom service, add the relevant entries to the provider's `models` array in [settings](settings.md). Replace IDs and voice with values the deployment accepts. Set `api` per model to override the provider default. Names do not select a protocol.
+
+```json
+[
+  {"id":"omni","type":"omni","api":"openai-completions","input":["text","audio"],"output":["text","audio"]},
+  {"id":"listen","type":"asr","api":"openai-asr","input":["audio"],"output":["text"]},
+  {"id":"narrate","type":"tts","api":"openai-tts","input":["text"],"output":["audio"]}
+]
+```
+
+| Role | Select a compatible profile |
+| --- | --- |
+| Dictation | Audio in, text out. Use `openai-asr`, `deepseek-asr`, `elevenlabs-asr`, or a `chat` or `omni` model with `openai-completions` or `openai-responses` |
+| Spoken replies | Text in, audio out. Use `openai-tts`, `deepseek-tts`, `elevenlabs-tts`, or a `chat` or `omni` model with `openai-completions` |
+
+The ElevenLabs protocols use `xi-api-key` and synthesis needs a voice ID. The other speech protocols use Bearer authentication. The built-in `deepseek/asr` and `deepseek/tts` profiles use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
+
+**Spoken replies** enable `speak`. Only explicit read-aloud text goes to the speech model in a separate request. Ordinary turns stay silent. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
+
+**Dictation** runs only when the main model cannot take native audio. Finish the recording to upload it. Harness splits long takes for `deepseek-asr` and language models into segments of up to 120 seconds. The complete transcript is one undoable edit. Press Esc to cancel a pending transcription.
+
+## Custom dictation endpoints
 
 For a custom transcription service, replace the model setting with a full endpoint and its own key variable. The service receives a WAV recording in the multipart `file` field and returns JSON with a `text` field.
 
@@ -39,17 +66,7 @@ For a custom transcription service, replace the model setting with a full endpoi
 
 For live dictation, use a `wss://` URL or loopback `ws://` with the same key setting. The service must implement CyberHand's streaming protocol. Manual audio starts streaming when the microphone opens. Partial text replaces the previous hypothesis at the caret. The final text is one undoable edit. Press Enter again to send. Esc cancels. Automatic wake recordings wait for the turn service before transcription. Only spoken input and replies can use this fallback.
 
-**Spoken replies** enable the agent's `speak` tool. Choose `stella` or `tide` for built-in DeepSeek TTS.
-
-```json
-{"speech":{"model":"deepseek/tts","voice":"stella"}}
-```
-
-For OpenAI-compatible speech, add a TTS entry to the provider's `models` array in `models.json`. Select `provider/narrate` and a supported voice in `app.json`.
-
-```json
-{"id":"narrate","type":"tts","api":"openai-tts","input":["text"],"output":["audio"]}
-```
+## Voice wake
 
 **Voice wake** needs a user-provided streaming API. Set `keywords` to a phrase or a list of up to 16 phrases. Replace the example endpoint and phrase, then use `/reload`. Enable listening in `/settings` only with the user's consent. Listening continues with the editor closed or a task running. The local filter parks idle connections and streams likely speech with a short lead and tail. Background voices and other sounds can reach the service. Use `/status` to check the listener. Disable voice wake or quit Harness to stop it.
 

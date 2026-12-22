@@ -43,6 +43,8 @@ Use the service root and actual deployment IDs. Choose `openai-completions` for 
 
 Set `type` (default `chat`) and list `text`, `image`, `audio` or `video` independently in `input` and `output`. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
 
+Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.
+
 If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 
 For continuous video set `"supports_skydive":true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.

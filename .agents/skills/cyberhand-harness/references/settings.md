@@ -58,6 +58,8 @@ For a custom profile, set the API root, supported inputs, outputs and effort lev
 }
 ```
 
+Set each model's `api` to override the provider default. Use the [voice guide](voice.md) to choose a dedicated ASR or TTS service or reuse an Omni deployment for speech. Input and output capabilities are independent.
+
 ## Idle compaction
 
 Set `cache_ttl_minutes` on the model only if its cache lifetime is known. Idle compaction is off until you add `idle_compact` to `app.json`. Use `{}` for the following defaults.

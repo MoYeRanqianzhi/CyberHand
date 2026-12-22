@@ -432,15 +432,66 @@ Windows 和 X11 上，Harness 发起的坐标操作默认使用流光主光标�
 
 **提交的原声会写入本机会话的 JSONL 日志，压缩后仍保留。** 语音指令、运行中追加的语音引导和语音回答都能在停止任务、重启或切回文字后继续使用。恢复时会把尚未压缩的原声发给当前选择的主模型。换模型前请确认新服务可以接收这些录音。使用 `/new` 开始独立会话，详见[原声历史](#原声历史)。
 
-转写默认关闭，仅由 Harness 提供。在 `app.json` 中选择以下一种写法，省略 `transcription` 或设为 `null` 即可关闭。
+#### 选择转写和播报模型
 
-**内置 [DeepSeek 语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/)** 与语音合成共用 `DEEPSEEK_API_KEY` 或本机 `auth.json` 的 `deepseek` 凭据，无需修改 `models.json`。
+Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription.model` 和 `speech.model` 选择。**同一个 Omni 模型可以既做主模型，又负责朗读。** 主模型能直接听懂录音时，Harness 跳过转写。普通推理和工具回执保持静音，只有 `speak` 会请求音频。
+
+例如，在 `models.json` 中为同一个网关配置一个 Omni 模型和两个专用语音模型。替换实际地址、模型 ID 和密钥变量名。每个模型可覆盖服务商的默认 `api`。
 
 ```json
-{"transcription":{"model":"deepseek/asr"}}
+{
+  "providers": {
+    "gateway": {
+      "base_url": "https://models.example.com/v1",
+      "api_key_env": "GATEWAY_KEY",
+      "api": "openai-completions",
+      "models": [
+        {"id":"omni","type":"omni","tools":true,"input":["text","audio"],"output":["text","audio"]},
+        {"id":"listen","type":"asr","api":"openai-asr","input":["audio"],"output":["text"]},
+        {"id":"narrate","type":"tts","api":"openai-tts","input":["text"],"output":["audio"]}
+      ]
+    }
+  }
+}
 ```
 
-录音结束后才开始识别。DeepSeek 每次最多接收 120 秒音频。更长的录音会在接近上限时优先从声音较轻的位置切分，依次上传，全部成功后一次插入。整段结果可以一次撤销。
+在 `app.json` 中选择同一个模型对话和朗读。示例音色需换成该部署提供的名称或 ID。切换到不支持音频输入的主模型后，`gateway/listen` 才会收到听写录音。
+
+```json
+{
+  "model": "gateway/omni",
+  "speech": {"model": "gateway/omni", "voice": "coral"},
+  "transcription": {"model": "gateway/listen"}
+}
+```
+
+也可以将 `speech.model` 改成 `gateway/narrate` 使用专用合成服务，或将 `transcription.model` 改成 `gateway/omni` 让它为其他主模型转写。转写需要音频输入和文字输出，播报需要文字输入和音频输出。两项能力独立检查。只做听写或播报的模型无需支持工具。
+
+| 模型 `type` | 兼容协议 `api` | 追加到 `base_url` 的路径 | 用途与请求字段 |
+| --- | --- | --- | --- |
+| `chat` 或 `omni` | `openai-completions` | `/chat/completions` | 听写用 `input_audio`，播报用 `modalities` 和 `audio` |
+| `chat` 或 `omni` | `openai-responses` | `/responses` | 支持 `input_audio.audio_url` 的部署可听写，暂不支持播报 |
+| `asr` | `openai-asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
+| `asr` | `deepseek-asr` | `/tools/asr` | 只上传 `file` |
+| `asr` | `elevenlabs-asr` | `/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
+| `tts` | `openai-tts` | `/audio/speech` | 发送 `input`、`model`、`voice`，请求 PCM |
+| `tts` | `deepseek-tts` | `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
+| `tts` | `elevenlabs-tts` | `/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
+
+服务商名称和模型 ID 不决定协议。ElevenLabs 兼容协议使用 `xi-api-key`，表中其他协议使用 Bearer。远端服务须使用 HTTPS。本机回环服务可以使用 HTTP。修改后执行 `chh reload`。
+
+也可直接使用预置的 [DeepSeek 语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/) 和[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。在 `app.json` 中按需保留以下两项，设置 `DEEPSEEK_API_KEY` 或本机 `auth.json` 的 `deepseek` 凭据即可。
+
+```json
+{
+  "transcription": {"model":"deepseek/asr"},
+  "speech": {"model":"deepseek/tts","voice":"stella"}
+}
+```
+
+#### 整段和流式转写
+
+选择模型时，录音结束后才上传。Harness 对 `deepseek-asr` 和语言模型听写按每段最多 120 秒处理，其他文件接口每次最多 10 分钟。长录音优先在接近上限的低音量位置切分，依次上传。全部成功后一次插入，可以一次撤销。省略 `transcription` 或设为 `null` 即可关闭。
 
 **自定义接口**使用完整地址和存放密钥的环境变量名。请替换示例地址，并为该服务指定自己的密钥。此写法不读取 `auth.json`，不能同时指定 `model`。
 
@@ -461,20 +512,17 @@ Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `f
 2. 随后逐帧发送小端 PCM 二进制数据，每帧 40 毫秒，最后一帧可以更短。服务可多次回复 `{"type":"partial","text":"当前整段假设"}`，后一次完整替换前一次。临时结果在光标处显示，也可移动光标或继续编辑。
 3. 停止录音时发送 `{"type":"end"}`，服务返回 `{"type":"final","text":"最终文字"}`。最终结果可用 Ctrl+Z 一次撤销。取消录音直接断开。断线或丢帧时不会接受残缺结果，保留的录音可由用户再次提交转写。
 
-两种写法都只把录音交给识别服务。结果插入当前光标处或替换选区，**不会自动发送**。识别期间按 Esc 可取消，取消或失败时保留草稿。语音回答遵循相同规则。音频附件只作为附件处理，主模型不支持时提示并保留原输入，附件不会交给转写服务。
+转写只提交录音，不携带草稿、会话或附件。结果插入当前光标处或替换选区，**不会自动发送**。识别期间按 Esc 可取消，取消或失败时保留草稿。语音回答遵循相同规则。音频附件只作为附件处理，主模型不支持时提示并保留原输入，附件不会交给转写服务。
 
 ### 语音播报和语音唤醒
 
 两项默认都关闭。把需要的字段合并到同一个 `app.json` 中。远端转写、语音合成和唤醒服务须使用 HTTPS 或 WSS，本机回环地址可用 HTTP 或 WS。
 
-**语音播报**让主模型可以调用 `speak`。Harness 只提交需要朗读的文字，边接收边播放。可以要求“请用语音回答”。语音提问无法播放时会显示文字问题。
+**语音播报**让主模型可以调用 `speak`。按[语音模型配置](#选择转写和播报模型)选择模型和音色，然后可以要求“请用语音回答”。语音提问无法播放时会显示文字问题。省略 `speech` 或设为 `null` 可关闭播报。
 
-```json
-{ "speech": { "model": "deepseek/tts", "voice": "stella" } }
-```
+每次播报独立请求，只提交需要朗读的内容。Omni 模型还会收到一条照读指令，不会收到原会话或工具。它可能改写内容，需逐字朗读时优先选择专用合成模型。Chat Completions 播报请求 `audio.format: "pcm16"`，读取流式 `delta.audio.data` 或整包 `message.audio.data` 中的 Base64 音频。文字和推理片段不会播放。
 
-- 内置 `deepseek/tts` 调用 [DeepSeek 语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。设置 `DEEPSEEK_API_KEY` 或在本机 `auth.json` 中添加 `"deepseek":{"api_key":"在本机填写"}`。音色可选 `stella`（海星，女声）或 `tide`（暗潮，男声）。无需修改主模型或 `models.json`。
-- 使用 OpenAI 兼容服务时，在 `models.json` 对应的服务商下添加 `{"id":"narrate","type":"tts","api":"openai-tts","input":["text"],"output":["audio"]}`，再将 `speech.model` 设为对应的 `服务商/narrate`，填写服务支持的 `speech.voice`。接口为 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。返回值应为 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM。
+支持裸 16 位小端 PCM 和 PCM16 WAV。裸音频默认 24 kHz 单声道，可通过响应头 `audio/pcm; rate=16000; channels=1` 等声明参数。WAV 按文件头播放。采样率范围为 8 至 96 kHz，双声道混合为单声道。单次最多播放 10 分钟。
 
 **语音唤醒会持续监听麦克风，把疑似人声连同前后短暂的背景音发给指定的唤醒 API。** 本地按频段估算底噪，跳过部分静音、稳定嗡鸣和孤立敲击。背景对话、音乐、旁人的声音仍可能上传，请只在信任该服务时开启。一直有声时每小时约 115 MB 原始音频，另有网络协议开销。使用同机回环地址时，音频在本机传输。
 
@@ -1003,11 +1051,12 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
         { "id": "judge", "type": "decision", "input": ["text", "image"], "output": ["text"] },
         { "id": "paint", "type": "image", "input": ["text", "image"], "output": ["image"] },
         { "id": "speak", "type": "tts", "api": "openai-tts", "input": ["text"], "output": ["audio"] },
+        { "id": "listen", "type": "asr", "api": "openai-asr", "input": ["audio"], "output": ["text"] },
         { "id": "film", "type": "video", "input": ["text", "image"], "output": ["video", "audio"] },
         {
           "id": "omni",
           "type": "omni",
-          "api": "openai-responses",
+          "api": "openai-completions",
           "input": ["text", "image", "audio", "video"],
           "output": ["text", "image", "audio", "video"]
         }
@@ -1028,7 +1077,7 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 | `anthropic-messages` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
-- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 可使用 `tts` 模型合成语音，也可使用内置的 `deepseek/asr` 转写录音。图片和视频生成接口尚未实现。
+- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。
 - 可另填显示名 `name`、上下文窗口 `context_window`、输出上限 `max_tokens`，以及每百万 token 的 `cost.input`、`cost.output`、`cost.cache_read`、`cost.cache_write`。未填价格表示未知。
 - 密钥优先取 `api_key_env` 指定的环境变量。变量未设置时，可在仅本人可读的 `auth.json` 中按服务商配置，例如 `{"local":{"api_key":"在本机填写"}}`。无需认证的本机服务可同时省略这两项。不要把密钥放进 URL 或提交到仓库。
 - 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向。自动重试的范围见[暂时性故障重试](#暂时性故障重试)。
