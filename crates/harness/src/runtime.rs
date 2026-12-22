@@ -12,7 +12,7 @@ use cyberhand::agent::{
     self, Message, Part, compaction,
     interaction::{self, CompactionState, Control, Interaction},
 };
-use cyberhand_config::{Config, Stop};
+use cyberhand_config::{Config, Modality, Stop};
 use std::{path::PathBuf, thread};
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
@@ -240,9 +240,11 @@ impl Engine {
                         let mut config = Config::read(&home)?;
                         let ui = if let Some(endpoint) = endpoint {
                             ensure!(
-                                config.models.get(&model).is_some_and(|m| m
-                                    .supports_desktop_video()
-                                    && m.base_url == endpoint),
+                                config
+                                    .models
+                                    .get(&model)
+                                    .is_some_and(|m| m.supports_input(Modality::LiveVideo)
+                                        && m.base_url == endpoint),
                                 "desktop video destination changed, use /reload"
                             );
                             ui.with_desktop_video()

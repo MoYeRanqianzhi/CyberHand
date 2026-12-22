@@ -345,7 +345,7 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
-                        video_endpoint: m.supports_desktop_video().then_some(m.base_url),
+                        video_endpoint: m.supports_input(Modality::LiveVideo).then_some(m.base_url),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
                         name: m.name,

@@ -2,7 +2,7 @@
 //! boundaries. No credentials, devices or cloud account are required.
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cyberhand_config::Model;
+use cyberhand_config::{Modality, Model};
 use cyberhand_model_api::{
     Client, Event, Exchange, Part, Prompt, Speech, Tool, speech::Transcriber,
 };
@@ -25,7 +25,7 @@ async fn fixture() -> Result<(TcpListener, Model)> {
     let model = serde_json::from_value(
         json!({"id":"region/omni&v","type":"omni","api":"qwen-realtime",
         "base_url":format!("ws://{}/gateway/realtime",server.local_addr()?),"tools":true,
-        "input":["text","image","audio","video"],"output":["text","audio"]}),
+        "input":["text","image","audio","live_video"],"output":["text","live_audio"]}),
     )?;
     Ok((server, model))
 }
@@ -90,6 +90,38 @@ fn clip() -> Vec<u8> {
     let mut wav=b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0".to_vec();
     wav.extend([1, 2, 3, 4]);
     wav
+}
+
+#[tokio::test]
+async fn live_media_and_file_capabilities_are_independent() -> Result<()> {
+    use Modality::*;
+    let (_, mut model) = fixture().await?;
+    assert!(model.supports_input(LiveVideo));
+    assert_eq!(Part::supported_input(&model), [Text, Image, Audio]);
+    assert!(Part::check_input(&model, 0, LiveVideo, "video/mp4").is_err());
+    assert!(Part::check_input(&model, 0, Video, "video/mp4").is_err());
+    Speech::validate(&model, "Tina")?;
+
+    // A live output says nothing about microphone access. A recording
+    // still needs audio input, even on a full-duplex wire protocol.
+    model.input = vec![Text, LiveAudio, Video];
+    assert!(!model.supports_input(LiveAudio));
+    assert!(Transcriber::new(&model).is_err());
+    assert!(Part::check_input(&model, 0, Audio, "audio/wav").is_err());
+    assert!(Client::new(&model, None, None)?.tool_video("s").is_err());
+    model.output = vec![Text, Audio];
+    assert!(Speech::validate(&model, "Tina").is_err());
+
+    // File-capable protocols keep their regular input and speech tokens.
+    model.api = cyberhand_config::Api::Language(cyberhand_config::LanguageApi::OpenaiCompletions);
+    model.base_url = "https://example.invalid/v1".into();
+    model.input.push(LiveVideo);
+    assert!(!model.supports_input(LiveVideo));
+    Part::check_input(&model, 0, Video, "video/mp4")?;
+    Speech::validate(&model, "Tina")?;
+    model.output = vec![Text, LiveAudio];
+    assert!(Speech::validate(&model, "Tina").is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -350,8 +382,8 @@ async fn desktop_video_is_ordered_task_scoped_and_cancelled_with_the_turn() -> R
 async fn desktop_video_requires_a_declared_capability_and_stops_on_capture_failure() -> Result<()> {
     let (server, mut m) = fixture().await?;
     let mut client = Client::new(&m, None, Some("test"))?;
-    m.input
-        .retain(|kind| *kind != cyberhand_config::Modality::Video);
+    m.input.retain(|kind| *kind != Modality::LiveVideo);
+    m.input.push(Modality::Video);
     assert!(Client::new(&m, None, None)?.desktop_video("s").is_err());
     let mut video = client.desktop_video("s")?;
     let prompt = Prompt {
@@ -480,7 +512,7 @@ async fn foreground_video_survives_a_summary_and_retry_but_stays_out_of_other_tu
 #[tokio::test]
 async fn reject_insecure_routes_and_unrepresentable_media_offline() -> Result<()> {
     let (_, mut m) = fixture().await?;
-    assert!(!m.supports_input(cyberhand_config::Modality::Video));
+    assert!(!m.supports_input(Modality::Video));
     assert!(
         Part::validate(
             &[Part::Audio {

@@ -421,7 +421,7 @@ impl Media {
             Modality::Image => Part::Image { mime, data },
             Modality::Audio => Part::Audio { mime, data },
             Modality::Video => Part::Video { mime, data },
-            Modality::Text => unreachable!(),
+            Modality::Text | Modality::LiveAudio | Modality::LiveVideo => unreachable!(),
         })
     }
 }
@@ -483,6 +483,10 @@ pub(super) fn read(
         .cloned()
         .map(serde_json::from_value)
         .transpose()?;
+    ensure!(
+        !matches!(hint, Some(Modality::LiveAudio | Modality::LiveVideo)),
+        "live streams cannot be read as files"
+    );
     let mime = Part::file_mime(&path, hint);
     if mime == "text/plain" {
         return page(file, args);

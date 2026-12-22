@@ -860,7 +860,7 @@ mod tests {
             home.path().join("models.json"),
             r#"{"providers":{"local":{
             "api":"qwen-realtime","base_url":"ws://localhost:1234/test",
-            "models":[{"id":"live","input":["text","video"]},{"id":"still","input":["text","image"]}]
+            "models":[{"id":"live","input":["text","live_video"]},{"id":"still","input":["text","image","video"]}]
         }}}"#,
         )?;
         let mut c = Controls::default();

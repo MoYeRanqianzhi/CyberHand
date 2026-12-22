@@ -39,11 +39,11 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 }
 ```
 
-For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search.
+For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech. Video files are unsupported.
 
 Use the service root and actual deployment IDs. Choose `openai-completions` for Chat Completions, `openai-responses` for Responses or `anthropic-messages` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
-Set `type` (default `chat`) and list `text`, `image`, `audio` or `video` independently in `input` and `output`. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
+Set `type` (default `chat`) and declare supported modalities independently in `input` and `output`. Use `text`, `image`, `audio` or `video` for messages and files. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
 
 Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.
 

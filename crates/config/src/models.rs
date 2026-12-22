@@ -85,12 +85,16 @@ impl<'de> Deserialize<'de> for Api {
 /// Input and output are independent. In particular, an image, speech or
 /// video generator need not list text among its output modalities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Modality {
     Text,
     Image,
     Audio,
     Video,
+    /// Timed desktop frames on a live connection, separate from video files.
+    LiveVideo,
+    /// Streamed speech output. A completed recording is still an Audio input.
+    LiveAudio,
 }
 
 /// Optional prices per million tokens. Missing prices are unknown, not zero.
@@ -179,13 +183,6 @@ struct Provider {
 }
 
 impl Model {
-    /// A timed sequence of frames is a separate opt-in from attaching a
-    /// video file. Qwen's streaming API cannot ingest an MP4 attachment.
-    pub fn supports_desktop_video(&self) -> bool {
-        self.api == Api::Language(LanguageApi::QwenRealtime)
-            && self.input.contains(&Modality::Video)
-    }
-
     /// Narrow the protocol once at the boundary so language request and
     /// event codecs never need catch-all branches for audio-only services.
     pub fn language_api(&self) -> Result<LanguageApi> {
@@ -203,6 +200,10 @@ impl Model {
                 Modality::Text | Modality::Image => true,
                 Modality::Audio => self.api != Api::Language(LanguageApi::AnthropicMessages),
                 Modality::Video => self.api == Api::Language(LanguageApi::OpenaiCompletions),
+                Modality::LiveVideo => self.api == Api::Language(LanguageApi::QwenRealtime),
+                // Sending a completed take in chunks does not provide a
+                // live microphone. No catalog protocol opens one on input.
+                Modality::LiveAudio => false,
             }
     }
 }

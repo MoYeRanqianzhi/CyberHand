@@ -473,7 +473,7 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 | --- | --- | --- | --- |
 | `chat` 或 `omni` | `openai-completions` | `/chat/completions` | 听写用 `input_audio`，播报用 `modalities` 和 `audio` |
 | `chat` 或 `omni` | `openai-responses` | `/responses` | 支持 `input_audio.audio_url` 的部署可听写，暂不支持播报 |
-| `chat` 或 `omni` | `qwen-realtime` | 完整 WebSocket 地址 | 听写和原声输入使用 16 kHz 单声道 PCM16，播报接收 24 kHz 单声道 PCM16 |
+| `chat` 或 `omni` | `qwen-realtime` | 完整 WebSocket 地址 | `audio` 输入用于听写和原声录音，`live_audio` 输出用于流式播报 |
 | `asr` | `openai-asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
 | `asr` | `deepseek-asr` | `/tools/asr` | 只上传 `file` |
 | `asr` | `elevenlabs-asr` | `/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
@@ -507,8 +507,8 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
         "id": "qwen3.8-omni-flash-realtime",
         "type": "omni",
         "tools": true,
-        "input": ["text", "image", "audio", "video"],
-        "output": ["text", "audio"]
+        "input": ["text", "image", "audio", "live_video"],
+        "output": ["text", "live_audio"]
       }]
     }
   }
@@ -525,7 +525,15 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 }
 ```
 
-重新加载配置后，用普通文字请求即可测试播报。录音在提交后整段发送。音频附件使用标准 44 字节头的 16 kHz 单声道 PCM16 WAV，图片附件使用不超过 180 KiB 的 JPEG 或 PNG。此协议的 `video` 声明只启用实时桌面帧，无法上传 MP4 等视频文件。只需语音时可以移除 `video`。
+重新加载配置后，可用普通文字请求测试播报。千问实时接口的三项能力独立配置。
+
+| 配置位置 | 值 | 用途 |
+| --- | --- | --- |
+| `input` | `audio` | 提交后上传完整录音，用于原声输入和听写。音频附件使用标准 44 字节头的 16 kHz 单声道 PCM16 WAV |
+| `output` | `live_audio` | 调用 `speak` 时边接收边播放 24 kHz 单声道 PCM16。普通推理保持静音 |
+| `input` | `live_video` | 允许按下表实时共享桌面。只需语音时可省略 |
+
+图片附件使用不超过 180 KiB 的 JPEG 或 PNG。千问实时接口无法上传 MP4 等视频文件，`video` 也不会启用桌面共享。边录边转写使用[自定义 WebSocket 接口](#整段和流式转写)。
 
 | 需要看到的画面 | 操作方式 | 共享范围 |
 | --- | --- | --- |

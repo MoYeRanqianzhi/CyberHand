@@ -113,13 +113,16 @@ impl Part {
         }
     }
 
-    /// A declared input is usable only if the selected protocol represents it.
+    /// Only message parts can be attached or replayed from history. Live
+    /// streams have their own lifetimes and never authorize a file upload.
     pub fn supported_input(model: &Model) -> Vec<Modality> {
         model
             .input
             .iter()
             .copied()
-            .filter(|m| model.supports_input(*m))
+            .filter(|m| {
+                !matches!(m, Modality::LiveVideo | Modality::LiveAudio) && model.supports_input(*m)
+            })
             .collect()
     }
 
@@ -151,6 +154,7 @@ impl Part {
                         && matches!(mime, "audio/ogg" | "audio/webm" | "audio/mp4"))
             }
             Modality::Video => matches!(mime, "video/mp4" | "video/webm" | "video/quicktime"),
+            Modality::LiveVideo | Modality::LiveAudio => unreachable!(),
         };
         ensure!(valid, "unsupported content format at content[{index}]");
         Ok(())

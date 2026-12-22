@@ -134,10 +134,23 @@ impl Speech {
     }
 
     fn resolve(model: &Model, voice: &str, text: &str) -> Result<Playback> {
+        // The catalog distinguishes a live response from an audio file.
+        // Qwen still requires its own "audio" token on the WebSocket.
         ensure!(
-            model.input.contains(&Modality::Text) && model.output.contains(&Modality::Audio),
-            "speech requires text input and audio output"
+            model.input.contains(&Modality::Text),
+            "speech requires text input"
         );
+        if model.api == Api::Language(LanguageApi::QwenRealtime) {
+            ensure!(
+                model.output.contains(&Modality::LiveAudio),
+                "qwen-realtime speech requires live_audio output"
+            );
+        } else {
+            ensure!(
+                model.output.contains(&Modality::Audio),
+                "speech requires audio output"
+            );
+        }
         ensure!(
             !voice.trim().is_empty() && voice.len() <= 256 && !voice.contains(char::is_control),
             "invalid speech voice"

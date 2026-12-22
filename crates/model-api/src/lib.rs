@@ -11,7 +11,7 @@ mod stream;
 
 use anyhow::{Context, Result, ensure};
 pub use content::{Part, UnsupportedModality};
-use cyberhand_config::{LanguageApi as Api, Model, Route};
+use cyberhand_config::{LanguageApi as Api, Modality, Model, Route};
 pub use decode::MAX_CALLS;
 pub use realtime::{DesktopVideo, REALTIME_FRAME_BYTES, ToolVideo, VideoBatch};
 pub use request::image_url;
@@ -387,8 +387,8 @@ impl Client {
             session_header,
             api,
             model: model.id.clone(),
-            audio_output: model.output.contains(&cyberhand_config::Modality::Audio),
-            video_capable: model.supports_desktop_video(),
+            audio_output: model.output.contains(&Modality::Audio),
+            video_capable: model.supports_input(Modality::LiveVideo),
             video: None,
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,

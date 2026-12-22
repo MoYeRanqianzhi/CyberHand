@@ -30,6 +30,8 @@ fn modalities(list: &[Modality]) -> String {
             Modality::Text => "text",
             Modality::Audio => "audio",
             Modality::Video => "video",
+            Modality::LiveVideo => "live_video",
+            Modality::LiveAudio => "live_audio",
             Modality::Image => "image",
         })
         .collect::<Vec<_>>()

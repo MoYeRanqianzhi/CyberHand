@@ -113,6 +113,7 @@ pub fn read_attachment(
         Modality::Image => Part::Image { mime, data },
         Modality::Audio => Part::Audio { mime, data },
         Modality::Video => Part::Video { mime, data },
+        Modality::LiveAudio | Modality::LiveVideo => unreachable!(),
     })
 }
 
@@ -948,7 +949,7 @@ async fn run_request(
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
-    if video.is_none() && env.config.models[&profile].supports_desktop_video() {
+    if video.is_none() && env.config.models[&profile].supports_input(Modality::LiveVideo) {
         host.tool_video = Some(client.tool_video(&id)?);
     }
     host.output = output;
