@@ -18,10 +18,10 @@ pub(super) const LIVE: &str = "live";
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
 /// and even an in-flight native read has no path to the next request.
-struct Reader(mpsc::Sender<oneshot::Sender<Result<Vec<u8>>>>);
+pub(super) struct Reader(mpsc::Sender<oneshot::Sender<Result<Vec<u8>>>>);
 
 impl Reader {
-    fn new(source: cyberhand_computer_use::desktop::CaptureSource) -> Self {
+    pub(super) fn new(source: cyberhand_computer_use::desktop::CaptureSource) -> Self {
         let (request, mut work) = mpsc::channel::<oneshot::Sender<Result<Vec<u8>>>>(1);
         tokio::task::spawn_blocking(move || {
             let mut screen = match source.open() {
@@ -50,7 +50,7 @@ impl Reader {
         Self(request)
     }
 
-    async fn capture(&self) -> Result<Vec<u8>> {
+    pub(super) async fn capture(&self) -> Result<Vec<u8>> {
         let (give, take) = oneshot::channel();
         self.0
             .send(give)

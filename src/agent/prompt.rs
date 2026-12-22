@@ -115,7 +115,6 @@ impl Setup<'_> {
         user_instructions: Option<&str>,
         skills: &[(PathBuf, String, String)],
     ) -> String {
-        let model = &self.config.models[self.profile];
         let mut prompt = if self.child {
             CHILD.to_owned()
         } else if let Some(speech) = self.speech {
@@ -129,6 +128,20 @@ impl Setup<'_> {
         } else {
             format!("{MAIN}\n\n{CLI_HANDOFF}")
         };
+        self.describe(&mut prompt, client, root, log, user_instructions, skills);
+        prompt
+    }
+
+    pub(super) fn describe(
+        &self,
+        prompt: &mut String,
+        client: &Client,
+        root: &Path,
+        log: &Path,
+        user_instructions: Option<&str>,
+        skills: &[(PathBuf, String, String)],
+    ) {
+        let model = &self.config.models[self.profile];
         write!(
             prompt,
             "\n\n<model>\nName: {}\nID: {}\nProvider: {}\n",
@@ -209,7 +222,6 @@ impl Setup<'_> {
             }
             prompt.push_str("</mcp_servers>");
         }
-        prompt
     }
 }
 

@@ -5,6 +5,7 @@ mod children;
 pub mod compaction;
 mod conversation;
 mod desktop;
+pub mod duplex;
 mod files;
 pub mod interaction;
 mod mcp;
@@ -862,7 +863,7 @@ pub async fn run(
     options: Options,
     message: Message,
 ) -> Result<Value> {
-    run_request(home, config, options, message, None).await
+    run_request(home, config, options, message, None, None).await
 }
 
 /// An interactive host owns its conversation selection, task control and
@@ -878,7 +879,7 @@ pub async fn run_interactive(
         !options.resume,
         "interactive sessions require an explicit ID or a new conversation"
     );
-    run_request(home, config, options, message, Some(ui)).await
+    run_request(home, config, options, message, Some(ui), None).await
 }
 
 async fn run_request(
@@ -887,6 +888,7 @@ async fn run_request(
     options: Options,
     message: Message,
     ui: Option<interaction::Interaction>,
+    duplex: Option<duplex::Conversation>,
 ) -> Result<Value> {
     let profile = options.model.unwrap_or_else(|| config.agent.model.clone());
     ensure!(
@@ -907,8 +909,33 @@ async fn run_request(
         .content
         .iter()
         .any(|p| matches!(p, Part::Text { .. }));
-    let (mut client, images) =
-        Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?;
+    // A voice call has no synthetic opening message. The first user
+    // record is admitted only on an actual server-confirmed utterance.
+    let (mut client, images) = if duplex.is_some() {
+        let model = config
+            .models
+            .get(&profile)
+            .context("unknown duplex model")?;
+        ensure!(
+            model.tools
+                && !model.web_search
+                && model.input.contains(&Modality::Text)
+                && model.output.contains(&Modality::Text),
+            "unsupported duplex model"
+        );
+        (
+            Client::new(
+                model,
+                effort.as_deref().or(model.default_effort.as_deref()),
+                model.key(&home)?.as_deref(),
+            )?,
+            // The live display stream is independent of attachment input.
+            // Reject screenshot requests before executing any batch action.
+            false,
+        )
+    } else {
+        Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?
+    };
     ensure!(
         ui.is_some() || message.voice || has_text,
         "attachments require a text instruction; for a spoken request use --voice or JSON voice=true"
@@ -938,8 +965,10 @@ async fn run_request(
     let id = log.id.clone();
     // Admission validates the transport before hiding the draft. Only the
     // main client receives this capability, never a child or a stop report.
+    let is_duplex = duplex.is_some();
     let live_screen = ui
         .as_ref()
+        .filter(|_| !is_duplex)
         .and_then(|ui| ui.live_screen.as_ref())
         .map(|_| client.live_screen(&id))
         .transpose()?;
@@ -975,7 +1004,10 @@ async fn run_request(
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
-    if live_screen.is_none() && env.config.models[&profile].supports_input(Modality::LiveVideo) {
+    if !is_duplex
+        && live_screen.is_none()
+        && env.config.models[&profile].supports_input(Modality::LiveVideo)
+    {
         host.live_observation = Some(client.live_observation(&id)?);
     }
     host.output = output;
@@ -1010,6 +1042,11 @@ async fn run_request(
             let history = host.history()?;
             host.check()?;
             if let Some(ui) = &host.interaction {
+                // The call has its own speech boundaries. Do not admit
+                // out-of-band drafts or queue manual task compactions.
+                if is_duplex {
+                    ui.close();
+                }
                 let mut admission = ui.start(&env.config.models[&profile], &id)?;
                 tokio::select! {
                     biased;
@@ -1018,13 +1055,20 @@ async fn run_request(
                         // Close first to give a concurrent sender exactly
                         // one outcome, then journal only accepted input.
                         admission.close();
-                        if matches!(admission.try_recv(), Ok(Ok(()))) {
+                        if !is_duplex && matches!(admission.try_recv(), Ok(Ok(()))) {
                             host.admit(&client, request, history)?;
                         }
                         return result;
                     }
                     accepted = &mut admission => accepted.context("editor closed")??,
                 }
+            }
+            if let Some(call) = duplex {
+                return tokio::select! {
+                    biased;
+                    result = stop => result,
+                    result = Box::pin(call.drive(&mut host, client, history)) => result,
+                };
             }
             let context = host.admit(&client, request, history)?;
             tokio::select! {
@@ -1049,6 +1093,19 @@ async fn run_request(
     }
     let had_jobs = !host.jobs.is_empty();
     host.jobs.clear();
+    if is_duplex {
+        // Ending a call is an ordinary completion. Never generate a
+        // closing report on a second connection after microphone release.
+        env.mcp_retirement.drain().await;
+        restored?;
+        if host.request_id != 0 && compaction::unfinished(&host.log) {
+            host.log.record("interrupted","Call ended before completion. Verify partial effects before repeating any actions.")?;
+        }
+        return Ok(
+            json!({"status":"done","completed":true,"session":id,"model":profile,
+            "usage":host.metrics.usage,"turns":host.metrics.turns,"compactions":host.metrics.compactions}),
+        );
+    }
     let pending = host.interaction.as_mut().and_then(|ui| ui.stop());
     env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
