@@ -300,6 +300,7 @@ enum Decision {
 enum Hint {
     Ready,
     Listening,
+    Live,
     Paused,
     Full,
     NoSamples,
@@ -316,6 +317,7 @@ impl Hint {
         let (zh, en) = match self {
             Self::Ready => ("Esc  取消", "Esc  Cancel"),
             Self::Listening => ("正在录音，Esc 取消录音", "Recording… Esc to cancel"),
+            Self::Live => ("正在实时传音，Esc 取消", "Live audio… Esc to cancel"),
             Self::Paused => ("已暂停，Enter 提交", "Paused. Enter to submit"),
             Self::Full => (
                 "已达录音上限，Esc 取消录音",
@@ -417,10 +419,11 @@ impl Window {
 
     /// A keyword without a turn service and an explicit microphone click
     /// both leave the final submit gesture to the person answering.
-    pub fn start_recording(&mut self, controls: &crate::Controls) {
+    pub fn start_recording(&mut self, controls: &crate::Controls, defer: bool) {
         self.manual_reply();
-        self.recorder.select(controls.app.microphone.as_deref());
-        self.recorder.online = controls.streaming_asr();
+        self.recorder.configure(controls, false);
+        self.recorder.defer |= defer;
+        self.editor.input.live_audio = false;
         if self.recorder.set(audio::State::Listening).is_ok() {
             self.recording = audio::State::Listening;
             self.hint(Hint::Listening);
@@ -432,14 +435,19 @@ impl Window {
     /// Keep the answer bound to this window, including when a spoken
     /// question has only just become visible. A timeout leaves it eligible
     /// for the next keyword until the user actually chooses an answer.
-    pub fn start_automatic(&mut self, device: Option<&str>, take: audio::WakeTake) {
-        self.recorder = audio::Recorder::from_wake(take, device);
+    pub fn start_automatic(&mut self, controls: &crate::Controls, take: audio::WakeTake) {
+        self.recorder = audio::Recorder::from_wake(take, controls.app.microphone.as_deref());
+        self.recorder.configure(controls, false);
         self.recording = audio::State::Listening;
         self.hint(Hint::Listening);
     }
 
     pub fn automatic(&self) -> bool {
         self.recorder.automatic()
+    }
+
+    pub fn live_audio(&self) -> bool {
+        self.recorder.live_audio()
     }
 
     pub fn end_automatic(&mut self) {
@@ -463,10 +471,10 @@ impl Window {
         self.manual_reply = true;
     }
 
-    pub fn answer_voice(&mut self, wav: Vec<u8>) {
+    pub fn answer_voice(&mut self, answer: Answer) {
         self.restore_focus();
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send(Ok(Answer::Voice(wav)));
+            let _ = reply.send(Ok(answer));
         }
     }
 
@@ -669,6 +677,11 @@ impl Window {
         }
         let reset = self.copied.map(|(_, deadline)| deadline);
         if self.recording == audio::State::Listening {
+            let live = self.recorder.live_audio();
+            if self.editor.input.live_audio != live {
+                self.editor.input.live_audio = live;
+                self.hint(if live { Hint::Live } else { Hint::Listening });
+            }
             if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
                 self.editor.input.interim(text);
                 self.selected = self.page.rows - 1;
@@ -1171,12 +1184,12 @@ impl App {
                 Ok(())
             }
             Shortcut::Resume if view.recording == State::Paused => {
-                view.start_recording(&self.controls);
+                view.start_recording(&self.controls, self.engine.sharing_desktop());
                 Ok(())
             }
             Shortcut::Retake if view.has_take() => {
                 view.end_recording();
-                view.start_recording(&self.controls);
+                view.start_recording(&self.controls, self.engine.sharing_desktop());
                 Ok(())
             }
             _ => Ok(()),
@@ -1206,7 +1219,7 @@ impl App {
             Decision::Microphone if !view.has_take() => {
                 if self.engine.dictation.is_none() {
                     self.engine.playback = None;
-                    view.start_recording(&self.controls);
+                    view.start_recording(&self.controls, self.engine.sharing_desktop());
                 }
                 return Ok(());
             }
@@ -1215,11 +1228,11 @@ impl App {
                     return Ok(());
                 }
                 view.manual_reply();
-                let Ok(take) = view.recorder.export() else {
-                    view.hint(Hint::NoSamples);
-                    return Ok(());
-                };
                 if view.voice == Voice::Dictation {
+                    let Ok(take) = view.recorder.export() else {
+                        view.hint(Hint::NoSamples);
+                        return Ok(());
+                    };
                     view.recording = audio::State::Paused;
                     if let Some(service) = self.controls.app.transcription.clone()
                         && let Ok(id) = self.engine.transcribe(
@@ -1235,17 +1248,17 @@ impl App {
                     }
                     return Ok(());
                 }
+                let Ok(take) = view.recorder.submit() else {
+                    view.hint(Hint::NoSamples);
+                    return Ok(());
+                };
                 view.end_recording();
                 view.restore_focus();
                 if let Some(reply) = view.reply.take() {
                     std::thread::Builder::new()
                         .name("spoken-answer".into())
                         .spawn(move || {
-                            let result = take
-                                .blocking_recv()
-                                .context("microphone unavailable")
-                                .map(Answer::Voice);
-                            let _ = reply.send(result);
+                            let _ = reply.send(take.answer());
                         })?;
                 }
             }

@@ -243,6 +243,7 @@ struct Profile {
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
     live_screen_endpoint: Option<String>,
+    live_audio: Option<crate::audio::Route>,
     ttl: Option<u32>,
     window: Option<u64>,
     name: String,
@@ -345,6 +346,15 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        live_audio: m.supports_input(Modality::LiveAudio).then(|| {
+                            crate::audio::Route {
+                                home: home.to_owned(),
+                                endpoint: m.base_url.clone(),
+                                profile: format!("{}/{}", m.provider, m.id),
+                                speech: app.speech.is_some(),
+                                session: None,
+                            }
+                        }),
                         live_screen_endpoint: m
                             .supports_input(Modality::LiveVideo)
                             .then_some(m.base_url),
@@ -397,13 +407,25 @@ impl Controls {
     // The recording is a spoken instruction only when the main model can
     // consume it directly. A transcription never grants attachment support.
     pub fn voice(&self) -> Voice {
-        if self.profiles.get(&self.selected).is_some_and(|m| m.audio) {
+        if self
+            .profiles
+            .get(&self.selected)
+            .is_some_and(|m| m.audio || m.live_audio.is_some())
+        {
             Voice::Native
         } else if self.transcription {
             Voice::Dictation
         } else {
             Voice::Unavailable
         }
+    }
+
+    /// Pin changes take effect independently of model selection. Snapshot
+    /// both together when binding the recorder to the current editor.
+    pub fn live_audio(&self) -> Option<crate::audio::Route> {
+        let mut route = self.profiles.get(&self.selected)?.live_audio.clone()?;
+        route.session.clone_from(&self.app.pinned_session);
+        Some(route)
     }
 
     /// Resolve the fallback only for text dictation. A native audio

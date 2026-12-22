@@ -114,6 +114,8 @@ impl Preview {
         mut resources: Option<Resources>,
         controls: &Controls,
         wake: Option<audio::WakeTake>,
+        keyword: bool,
+        sharing: bool,
     ) -> Result<Self> {
         let microphone = controls.app.microphone.as_deref();
         // Bind the detector's live take before the first paint. Opening
@@ -126,8 +128,8 @@ impl Preview {
                 .map(|r| std::mem::take(&mut r.recorder))
                 .unwrap_or_default()
         };
-        recorder.select(microphone);
-        recorder.online = controls.streaming_asr();
+        recorder.configure(controls, sharing);
+        recorder.defer |= keyword;
         let audio_error = recorder.set(input.device_state()).err();
         if audio_error.is_some() {
             input.cancel_voice();
@@ -389,6 +391,11 @@ impl Preview {
             self.update();
         }
         if self.input.recording() != audio::State::Off {
+            let live = self.recorder.live_audio();
+            if self.input.live_audio != live {
+                self.input.live_audio = live;
+                self.update();
+            }
             if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
                 self.input.interim(text);
                 self.update();
@@ -1283,6 +1290,8 @@ impl App {
             activation
         };
         let microphone = self.controls.app.microphone.as_deref();
+        let keyword = matches!(activation, Activation::Keyword(_));
+        let sharing = self.engine.sharing_desktop();
         if let Some(v) = &mut self.preview {
             if matches!(activation, Activation::Keyword(_)) {
                 // No stale picker, click release or preview can compete
@@ -1300,8 +1309,9 @@ impl App {
             if (!v.panel.active() || v.panel.expires.is_some()) && activation.begin(&mut v.input) {
                 if let Some(take) = activation.take() {
                     v.recorder = audio::Recorder::from_wake(take, microphone);
-                    v.recorder.online = self.controls.streaming_asr();
+                    v.recorder.configure(&self.controls, sharing);
                 }
+                v.recorder.defer |= keyword;
                 v.window.set_ime_allowed(!v.input.native());
                 v.update();
             }
@@ -1321,6 +1331,8 @@ impl App {
                 self.resources.take(),
                 &self.controls,
                 if started { activation.take() } else { None },
+                started && keyword,
+                sharing,
             )?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
@@ -2003,6 +2015,7 @@ impl App {
             }
             if let Some(v) = &mut self.preview {
                 v.recall = Default::default();
+                v.recorder.configure(c, self.engine.sharing_desktop());
                 v.update();
             }
         }
@@ -2012,6 +2025,7 @@ impl App {
     fn change_profile(&mut self, cmd: Command) -> Result<()> {
         let previous = self.controls.app.pinned_session.clone();
         let previous_model = self.controls.selected.clone();
+        let previous_live = self.controls.live_audio();
         let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
         let result = match cmd {
             Command::Apply(setting, save) => {
@@ -2029,7 +2043,10 @@ impl App {
         if result.is_ok() {
             self.context.invalidate();
         }
-        if previous != c.app.pinned_session || previous_model != c.selected {
+        if previous != c.app.pinned_session
+            || previous_model != c.selected
+            || previous_live != c.live_audio()
+        {
             self.preview
                 .as_mut()
                 .map_or(&mut self.parked, |v| &mut v.input)
@@ -2053,8 +2070,7 @@ impl App {
         if destination && result.is_ok() {
             if let Some(v) = &mut self.preview {
                 v.input.set_voice(c.voice());
-                v.recorder.select(c.app.microphone.as_deref());
-                v.recorder.online = c.streaming_asr();
+                v.recorder.configure(c, self.engine.sharing_desktop());
                 v.pressed = None;
                 v.update();
             } else {

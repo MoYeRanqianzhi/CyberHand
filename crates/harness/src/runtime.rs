@@ -2,7 +2,7 @@
 //! runtime, native handles and task control. The only path back to a window
 //! carries a monotonically increasing request number.
 use crate::{
-    audio::Recording,
+    audio::{Recording, Spoken},
     controls::{AppSettings, Controls},
     transcription::Transcription,
     tray::Event,
@@ -27,7 +27,7 @@ pub enum Fragment {
 
 pub struct Draft {
     pub parts: Vec<Fragment>,
-    pub recording: Option<Recording>,
+    pub recording: Option<Spoken>,
 }
 
 impl Draft {
@@ -38,14 +38,11 @@ impl Draft {
         let mut remaining = 32usize << 20;
         let voice = self.recording.is_some();
         if let Some(take) = self.recording {
-            let data = take.blocking_recv().context("recording unavailable")?;
+            let part = take.part()?;
             remaining = remaining
-                .checked_sub(data.len())
+                .checked_sub(part.byte_len())
                 .context("recording too large")?;
-            content.push(Part::Audio {
-                mime: "audio/wav".into(),
-                data,
-            });
+            content.push(part);
         }
         ensure!(
             (1..=64).contains(&(content.len() + self.parts.len())),
@@ -392,7 +389,7 @@ impl App {
         if action.is_some() {
             let view = self.preview.as_mut().context("missing input")?;
             if view.input.voice_seconds().is_some() {
-                recording = Some(view.recorder.export()?);
+                recording = Some(view.recorder.submit()?);
                 view.input.pause_recording();
                 view.update();
             }
@@ -501,6 +498,8 @@ impl App {
     fn set_task(&mut self, task: Task) {
         if let Some(v) = self.preview.as_mut() {
             v.input.task = task;
+            v.recorder
+                .configure(&self.controls, self.engine.sharing_desktop());
             v.update();
             // A command typed while the worker was closing can become
             // available now. Refresh its menu without submitting it.
@@ -775,7 +774,7 @@ mod tests {
         let (tx, recording) = oneshot::channel();
         tx.send(b"speech".to_vec()).unwrap();
         let message = Draft {
-            recording: Some(recording),
+            recording: Some(Spoken::recorded(recording, None)),
             parts: vec![
                 Fragment::File(path),
                 Fragment::Image(b"image".as_slice().into()),
@@ -796,7 +795,7 @@ mod tests {
         drop(tx);
         assert!(
             Draft {
-                recording: Some(rx),
+                recording: Some(Spoken::recorded(rx, None)),
                 parts: vec![Fragment::Text("test".into())],
             }
             .load()

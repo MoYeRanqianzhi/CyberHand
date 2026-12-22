@@ -595,20 +595,21 @@ impl App {
         };
         // An open endpoint can still be negotiating the input format or
         // draining old packets. Only accepted samples make a take usable.
-        let (recorder, ready) = if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take())
-        {
-            (view.recording(), view.recording_ready())
-        } else {
-            let editor = self
-                .preview
-                .as_ref()
-                .map(|v| &v.recorder)
-                .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
-            (
-                input.device_state(),
-                editor.is_some_and(|r| r.snapshot().ready),
-            )
-        };
+        let (recorder, ready, live_audio) =
+            if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take()) {
+                (view.recording(), view.recording_ready(), view.live_audio())
+            } else {
+                let editor = self
+                    .preview
+                    .as_ref()
+                    .map(|v| &v.recorder)
+                    .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
+                (
+                    input.device_state(),
+                    editor.is_some_and(|r| r.snapshot().ready),
+                    editor.is_some_and(audio::Recorder::live_audio),
+                )
+            };
         let recording = match recorder {
             audio::State::Off => "off",
             audio::State::Listening => "listening",
@@ -645,6 +646,7 @@ impl App {
             "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
             "live_screen":self.engine.sharing_desktop() && !waiting,
+            "live_audio":live_audio,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
