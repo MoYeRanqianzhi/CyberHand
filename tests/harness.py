@@ -636,6 +636,30 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert control("status")["shortcuts"]["wake"] is None
         assert control("reload")["shortcuts"]["wake"] == "Alt+K  →  Alt+K"
         assert control("shortcut", "wake", "default")["shortcuts"]["wake"] == "Alt+X"
+        # An XKB group change need not modify any keymap rows. Switch
+        # through a layout without Latin letters to exercise losing every
+        # configured chord and to synchronize with the native grab thread.
+        def group(index):
+            assert desk.lib.XkbLockGroup(desk.display, 0x100, index)
+            desk.lib.XSync(desk.display, False)
+
+        subprocess.run(["setxkbmap", "-layout", "us,de,ru"], check=True)
+        try:
+            for index in (1, 0):
+                group(2)
+                until(lambda: "focus" in control("status")["shortcut_conflicts"],
+                      "unavailable key remained bound")
+                group(index)
+                until(lambda: not control("status")["shortcut_conflicts"], "hotkeys did not return")
+                gesture("press", "alt+y", None)
+                assert not control("status")["visible"], "Alt+Y invoked Alt+Z on the old layout"
+                gesture("press", "alt+z", None)
+                until(focused, "Alt+Z did not follow the active layout")
+                hide()
+        finally:
+            group(0)
+            subprocess.run(["setxkbmap", "-layout", "us"], check=True)
+        log(shortcuts="double tap, conflict, live XKB groups and recovery")
     assert restored() and not focused() and "keep this comment" in settings.read_text()
     assert "local/test" in control("model")["models"]
     assert control("model", "local/other", "--temporary")["model"] == "local/other"

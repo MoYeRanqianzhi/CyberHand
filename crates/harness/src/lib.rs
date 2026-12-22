@@ -2246,6 +2246,15 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             #[cfg(target_os = "linux")]
+            Event::KeyboardChanged => {
+                // Never complete a multi-press shortcut with one press
+                // from each of two different keyboard layouts.
+                self.shortcuts = wake::Shortcuts::default();
+                self.sync_shortcuts();
+                self.sync_tray();
+                None
+            }
+            #[cfg(target_os = "linux")]
             Event::WakeLost => {
                 self.controls.wake_failed = true;
                 for kind in Shortcut::ALL {

@@ -45,6 +45,8 @@ pub enum Event {
     Invoke(Command),
     Shortcut(crate::wake::Chord, u32),
     #[cfg(target_os = "linux")]
+    KeyboardChanged,
+    #[cfg(target_os = "linux")]
     WakeLost,
     #[cfg(target_os = "linux")]
     RecallLost,

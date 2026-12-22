@@ -1256,38 +1256,8 @@ impl Native {
             }
         }
         if group != 0 {
-            // Core GetKeyboardMapping flattens alternate groups together
-            // with extra levels. XKB keeps the real width of each key.
-            let map = xkb::get_map(
-                &self.conn,
-                xkb::ID::USE_CORE_KBD.into(),
-                xkb::MapPart::KEY_SYMS,
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            )?
-            .reply()?;
-            for (i, row) in map
-                .map
-                .syms_rtrn
-                .context("missing XKB symbols")?
-                .iter()
-                .enumerate()
-            {
-                layout.insert(map.first_key_sym + i as u8, group_symbols(row, group));
+            for (code, levels) in x11_key_symbols(&self.conn, group)? {
+                layout.insert(code, &levels);
             }
         }
         Ok((layout, map.keysyms))
@@ -1619,6 +1589,53 @@ fn keysym(ch: char) -> u32 {
         _ if ch as u32 > 255 => 0x01000000 | ch as u32,
         _ => ch as u32,
     }
+}
+
+/// Return the unshifted and shifted keysyms for each X11 keycode in one
+/// XKB group. The connection must have negotiated XKB. Zero means that
+/// level is unassigned. Refresh after a group or keyboard map change.
+///
+/// Core GetKeyboardMapping flattens alternate groups together with extra
+/// levels. XKB keeps each key's actual width and out-of-range group policy.
+pub fn x11_key_symbols(
+    conn: &RustConnection,
+    group: u8,
+) -> Result<impl Iterator<Item = (u8, [u32; 2])> + use<>> {
+    let map = xkb::get_map(
+        conn,
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::MapPart::KEY_SYMS,
+        Default::default(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        Default::default(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )?
+    .reply()?;
+    let first = map.first_key_sym;
+    let rows = map.map.syms_rtrn.context("missing XKB symbols")?;
+    ensure!(
+        rows.len() + usize::from(first) <= 256,
+        "invalid XKB keycode range"
+    );
+    Ok(rows.into_iter().enumerate().map(move |(index, row)| {
+        let levels = group_symbols(&row, group);
+        (
+            first + index as u8,
+            std::array::from_fn(|i| levels.get(i).copied().unwrap_or_default()),
+        )
+    }))
 }
 
 // A key with fewer groups than the desktop can wrap, clamp, or redirect an

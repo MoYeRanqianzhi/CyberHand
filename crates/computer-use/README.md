@@ -41,6 +41,8 @@ cargo +stable-x86_64-pc-windows-gnu test --release --locked --target-dir target/
 
 Windows 需要交互式桌面，Linux 需要 X11、XTEST，停止快捷键使用 XInput 2.1，绘制光标还需要 SHAPE 和 XFixes 4。
 
+X11 宿主在已启用 XKB 的 `x11rb` 连接上，可用 `desktop::x11_key_symbols(&connection, group)?` 读取指定布局组的按键。每项包含一个键码以及普通、Shift 两级的键符号，0 代表未分配。订阅新的键盘、键位映射和活动组变化后再刷新，避免热键沿用旧布局。
+
 ```toml
 [dependencies]
 cyberhand-computer-use = { path = "crates/computer-use" }

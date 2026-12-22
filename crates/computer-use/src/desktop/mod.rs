@@ -23,7 +23,7 @@ use linux::KeyboardTarget;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
-pub use linux::{ScreenCapture, displays, pointer};
+pub use linux::{ScreenCapture, displays, pointer, x11_key_symbols};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};

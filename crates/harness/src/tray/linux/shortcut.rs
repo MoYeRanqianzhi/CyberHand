@@ -13,7 +13,7 @@ use x11rb::{
     connection::Connection,
     protocol::{
         Event as XEvent, xkb,
-        xproto::{ConnectionExt, GrabMode},
+        xproto::{ConnectionExt, GrabMode, Mapping},
     },
     rust_connection::RustConnection,
 };
@@ -44,6 +44,23 @@ impl Listener {
         )?
         .reply()?;
         ensure!(flags.value.contains(bit), "X11 lacks detectable repeat");
+        // Switching the active group does not replace any keymap rows.
+        // Subscribe before resolving the initial binding to avoid missing
+        // either a group switch or a hardware keyboard replacement.
+        let parts = xkb::MapPart::KEY_SYMS | xkb::MapPart::MODIFIER_MAP;
+        xkb::select_events(
+            &conn,
+            xkb::ID::USE_CORE_KBD.into(),
+            Default::default(),
+            xkb::EventType::MAP_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY,
+            parts,
+            parts,
+            &xkb::SelectEventsAux::default().state_notify(xkb::SelectEventsAuxStateNotify {
+                affect_state: xkb::StatePart::GROUP_STATE,
+                state_details: xkb::StatePart::GROUP_STATE,
+            }),
+        )?
+        .check()?;
         let (signal, read) = UnixStream::pair()?;
         let (change, requests) = mpsc::channel();
         thread::Builder::new().name("wake".into()).spawn(move || {
@@ -72,10 +89,14 @@ fn resolve(conn: &RustConnection, keys: &[Chord]) -> Result<Grabs> {
     }
     let setup = conn.setup();
     let first = setup.min_keycode;
-    let map = conn
-        .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
-        .reply()?;
-    let mods = conn.get_modifier_mapping()?.reply()?;
+    let map = conn.get_keyboard_mapping(first, setup.max_keycode - first + 1)?;
+    let mods = conn.get_modifier_mapping()?;
+    let group = xkb::get_state(conn, xkb::ID::USE_CORE_KBD.into())?
+        .reply()?
+        .group
+        .into();
+    let map = map.reply()?;
+    let mods = mods.reply()?;
     let width = usize::from(map.keysyms_per_keycode);
     let per_mod = usize::from(mods.keycodes_per_modifier());
     ensure!(width > 0 && per_mod > 0, "empty keyboard map");
@@ -98,17 +119,30 @@ fn resolve(conn: &RustConnection, keys: &[Chord]) -> Result<Grabs> {
             }
         }
     }
+    // Resolve the same letters as physical input. A German Z is at the
+    // US Y key even when both groups share one server-side keymap.
+    let mut plain = [0; 256];
+    if group == 0 {
+        for (slot, row) in plain[usize::from(first)..]
+            .iter_mut()
+            .zip(map.keysyms.chunks_exact(width))
+        {
+            *slot = row[0];
+        }
+    } else {
+        for (code, levels) in cyberhand_computer_use::desktop::x11_key_symbols(conn, group)? {
+            plain[usize::from(code)] = levels[0];
+        }
+    }
     for &chord in keys {
         let symbol = match chord.key {
             n if n >= 0x70 => 0xffbe + u32::from(n - 0x70),
             n => u32::from(n.to_ascii_lowercase()),
         };
-        let offset = map
-            .keysyms
-            .chunks_exact(width)
-            .position(|row| row[0] == symbol)
-            .context("wake key unavailable in this layout")?;
-        let code = first + offset as u8;
+        let code = plain
+            .iter()
+            .rposition(|&s| s == symbol)
+            .context("wake key unavailable in this layout")? as u8;
         let mut required = 0;
         for (bit, mask) in [ALT, CTRL, SHIFT, SUPER].into_iter().zip(masks) {
             if chord.modifiers & bit != 0 {
@@ -169,12 +203,29 @@ fn listen(
 ) -> Result<()> {
     let mut active = Grabs::new();
     let mut held = None;
+    let mut changing = false;
     loop {
         // Synchronous registration replies can also pull queued input
         // into x11rb. Always drain that queue before waiting on the fd.
         while let Some(event) = conn.poll_for_event()? {
             match event {
-                XEvent::KeyPress(e) if held.is_none() => {
+                XEvent::XkbMapNotify(_)
+                | XEvent::XkbNewKeyboardNotify(_)
+                | XEvent::XkbStateNotify(_)
+                | XEvent::MappingNotify(x11rb::protocol::xproto::MappingNotifyEvent {
+                    request: Mapping::KEYBOARD | Mapping::MODIFIER,
+                    ..
+                }) => {
+                    // Coalesce a burst of map updates. Old grabs can still
+                    // deliver buffered events until the UI rebinds them.
+                    if !changing {
+                        changing = true;
+                        if proxy.send_event(Event::KeyboardChanged).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                XEvent::KeyPress(e) if held.is_none() && !changing => {
                     let key = (e.detail, u16::from(e.state) & 0xff);
                     if let Some(&chord) = active.get(&key) {
                         held = Some(e.detail);
@@ -203,6 +254,7 @@ fn listen(
             }
             let (keys, tx) = requests.recv()?;
             let _ = tx.send(replace(&conn, root, &mut active, &keys));
+            changing = false;
         }
     }
 }

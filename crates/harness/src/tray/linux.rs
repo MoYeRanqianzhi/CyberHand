@@ -133,16 +133,14 @@ impl Tray {
     }
 
     pub fn bind(&mut self, keys: &[crate::wake::Chord]) -> Result<()> {
-        if keys.is_empty() {
-            if let Some(mut listener) = self.listener.take() {
-                listener.bind(&[])?;
-            }
-        } else if let Some(listener) = &mut self.listener {
+        // A layout may temporarily have no key matching any gesture.
+        // Release all grabs but keep the passive layout subscription so
+        // returning to the original layout can restore the shortcuts.
+        if self.listener.is_none() && !keys.is_empty() {
+            self.listener = Some(shortcut::Listener::new(self.proxy.clone())?);
+        }
+        if let Some(listener) = &mut self.listener {
             listener.bind(keys)?;
-        } else {
-            let mut listener = shortcut::Listener::new(self.proxy.clone())?;
-            listener.bind(keys)?;
-            self.listener = Some(listener);
         }
         Ok(())
     }
