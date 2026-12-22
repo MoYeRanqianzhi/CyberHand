@@ -227,7 +227,7 @@ cargo run --release --locked -p cyberhand-harness
 
 要在登录后保持隐藏，用 `cyberhand-harness --background` 启动。后台待命不创建绘图设备。按 **Alt+X**、单击托盘图标或再次启动程序即可唤出。Windows 从后台进程启动时，系统可能保留原应用的键盘焦点。此时点击输入框或按唤醒键即可输入。
 
-Linux 需要 X11 和可用的 Vulkan 或 OpenGL ES 驱动。安装所用语言的字体，中文界面需要中文字体。Linux 通过 StatusNotifierItem 注册托盘，桌面面板可用 DBusMenu 自行绘制菜单。没有托盘也能用快捷键和指令。
+Linux 需要 X11、XKB 键盘库和可用的 Vulkan 或 OpenGL ES 驱动。精简的 Debian 或 Ubuntu 桌面可能需要补装 `libxkbcommon-x11-0`。安装所用语言的字体，中文界面需要中文字体。Linux 通过 StatusNotifierItem 注册托盘，桌面面板可用 DBusMenu 自行绘制菜单。没有托盘也能用快捷键和指令。
 
 ### 第一个任务
 
