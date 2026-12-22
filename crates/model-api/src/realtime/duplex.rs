@@ -60,7 +60,7 @@ pub struct DuplexContinuation {
     ready: oneshot::Sender<()>,
 }
 
-/// A single unsent response issued before a planned socket rotation.
+/// A single unsent response issued before a socket rotation.
 /// Neither a cancelled continuation nor one sent over the wire qualifies.
 pub struct DuplexCheckpoint(Arc<str>);
 
@@ -282,7 +282,15 @@ impl DuplexOutput {
         Ok(DuplexCheckpoint(prior.owner))
     }
 
-    /// Move one unsent reply across a planned checkpoint. The old socket
+    /// Reclaim a queued reply when a connection fails before the writer
+    /// can request generation. Closing the receiver first races atomically
+    /// with the send immediately before response.create. If the send won,
+    /// even a failed WebSocket write has an ambiguous outcome.
+    pub fn reclaim_unsent(&mut self) -> Option<DuplexCheckpoint> {
+        (self.turns.retire() == Some(false)).then(|| DuplexCheckpoint(self.turns.owner.clone()))
+    }
+
+    /// Move one unsent reply across a checkpoint. The old socket
     /// must already be gone. Its tool IDs are invalid on the new socket,
     /// whose restored history carries the completed results as evidence.
     pub fn resume(&mut self, prior: DuplexCheckpoint) -> Result<DuplexContinuation> {
@@ -375,6 +383,15 @@ fn identity(value: &Value) -> Result<&str> {
 }
 
 impl Turns {
+    // None means there was no outstanding grant. The receiver's close
+    // and try_recv pair distinguishes a revoked grant from a writer that
+    // already crossed the send boundary, even across separate executors.
+    fn retire(&mut self) -> Option<bool> {
+        let mut ready = self.continuation.take()?;
+        ready.close();
+        Some(ready.try_recv().is_ok())
+    }
+
     fn authorize(&mut self, calls: Vec<String>) -> DuplexContinuation {
         let (ready, rx) = oneshot::channel();
         self.continuation = Some(rx);
@@ -418,7 +435,12 @@ impl Turns {
                     .as_u64()
                     .context("missing speech start")?;
                 self.speech = Some((identity(&event["item_id"])?.into(), start_ms, None));
-                self.continuation = None;
+                if self.retire() == Some(true) {
+                    // An earlier response.create has left the writer but
+                    // has no response ID yet. The next commit must never
+                    // lend that stale response its authorization.
+                    self.playback.get_or_insert(None);
+                }
                 if let Some(g) = self.generation.take() {
                     self.retired = Some(g.id);
                     // If the item announcement is still in flight, the host
@@ -457,11 +479,7 @@ impl Turns {
                     return Err(DuplexDisconnected.into());
                 } else {
                     ensure!(
-                        self.deleting.is_none()
-                            && self
-                                .continuation
-                                .take()
-                                .is_some_and(|mut c| c.try_recv().is_ok()),
+                        self.deleting.is_none() && self.retire() == Some(true),
                         "unsolicited duplex response"
                     );
                     self.generation = Some(Generation {
@@ -580,5 +598,37 @@ impl Turns {
             _ => {}
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_revokes_an_unsent_reply_or_retires_the_unidentified_response() -> Result<()> {
+        for sent in [false, true] {
+            let mut turns = Turns::default();
+            let ticket = turns.authorize(vec![]);
+            let pending = if sent {
+                ticket.ready.send(()).unwrap();
+                None
+            } else {
+                Some(ticket)
+            };
+            let event = turns.receive(json!({
+                "type":"input_audio_buffer.speech_started","item_id":"new","audio_start_ms":50
+            }))?;
+            assert!(matches!(
+                event,
+                Some(DuplexEvent::Speaking { start_ms: 50 })
+            ));
+            assert_eq!(turns.playback, sent.then_some(None));
+            if let Some(old) = pending {
+                assert!(old.ready.send(()).is_err());
+            }
+            assert!(turns.retire().is_none());
+        }
+        Ok(())
     }
 }

@@ -689,6 +689,12 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_missing_deletion_ack_preserves_only_the_unsent_reply() -> Result<()> {
+        exercise(Scenario::Unconfirmed).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_hangup_retains_the_played_prefix_without_a_closing_request() -> Result<()> {
         exercise(Scenario::Hangup).await
     }
@@ -713,6 +719,7 @@ mod loopback {
         BargeBudget,
         Preempt,
         Disconnect,
+        Unconfirmed,
         Hangup,
         Screen,
         Backlog,
@@ -858,8 +865,22 @@ mod loopback {
                 ));
                 return Ok(());
             }
-            if scenario == Scenario::Disconnect {
-                ws.close(None).await?;
+            if matches!(scenario, Scenario::Disconnect | Scenario::Unconfirmed) {
+                let unsent = scenario == Scenario::Unconfirmed;
+                if unsent {
+                    // The new utterance is already in the local journal,
+                    // but the peer never confirms removal of the old reply.
+                    tick.send(Some(2)).await?;
+                    assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+                    utterance(&mut ws, "retry", 40).await?;
+                    assert_eq!(read(&mut ws).await?["type"], "conversation.item.delete");
+                    assert!(matches!(
+                        ws.next().await,
+                        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                    ));
+                } else {
+                    ws.close(None).await?;
+                }
                 assert_eq!(observed.recv().await, Some("cancelled"));
                 assert_eq!(observed.recv().await, Some("buffering"));
                 tick.send(Some(9)).await?;
@@ -886,7 +907,7 @@ mod loopback {
                         _ => panic!("unexpected history request"),
                     }
                 }
-                assert_eq!(history_audio, 2);
+                assert_eq!(history_audio, if unsent { 3 } else { 2 });
                 send(
                     &mut fresh,
                     json!({"type":"session.updated","session":restored}),
@@ -896,6 +917,24 @@ mod loopback {
                 let replay = read(&mut fresh).await?;
                 assert_eq!(replay["type"], "input_audio_buffer.append");
                 assert!(replay["audio"].as_str().unwrap().starts_with("CQAJAAkA"));
+                if unsent {
+                    assert_eq!(read(&mut fresh).await?["type"], "response.create");
+                    send(
+                        &mut fresh,
+                        json!({"type":"response.created","response":{"id":"late"}}),
+                    )
+                    .await?;
+                    speech(&mut fresh, "late", "answered after recovery", 500).await?;
+                    assert_eq!(observed.recv().await, Some("playing"));
+                    assert_eq!(observed.recv().await, Some("draining"));
+                    tick.send(None).await?;
+                } else {
+                    assert!(
+                        timeout(Duration::from_millis(600), read(&mut fresh))
+                            .await
+                            .is_err()
+                    );
+                }
                 tick.send(Some(10)).await?;
                 assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.append");
                 control.stop();
@@ -1128,13 +1167,20 @@ mod loopback {
             );
             return Ok(());
         }
-        if matches!(scenario, Scenario::Disconnect | Scenario::Hangup) {
+        if matches!(
+            scenario,
+            Scenario::Disconnect | Scenario::Hangup | Scenario::Unconfirmed
+        ) {
             assert_eq!(report["status"], "done");
             let id = report["session"].as_str().unwrap();
             let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
             assert_eq!(log.matches(r#""playback":true"#).count(), 1);
             assert_eq!(log.matches(r#""role":"interrupted""#).count(), 1);
             assert!(!log.contains("unheard"));
+            assert_eq!(
+                log.contains("answered after recovery"),
+                scenario == Scenario::Unconfirmed
+            );
             return Ok(());
         }
         if scenario == Scenario::Screen {
