@@ -253,7 +253,8 @@ class Xvfb:
                 return child.value == (receiver.value if through else self.foreground())
 
             until(ready, f"unexpected glass outline at {x}, {y}", timeout=3)
-            assert send("--no-cursor", "click", str(px), str(py))["status"] == "ok"
+            receipt = send("--no-cursor", "click", str(px), str(py))
+            assert receipt["status"] == "ok", (x, y, receipt)
             self.lib.XSync(self.display, False)
             received = self.lib.XCheckWindowEvent(self.display, receiver, 4, c.byref(event))
             assert bool(received) == through, (x, y, "underlying window received", received)
@@ -351,7 +352,7 @@ class Question(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def stream_audio(self):
+    def audio_socket(self):
         # Loopback fixture for the actual desktop client. Only accept the
         # short, masked and unfragmented frames in the microphone protocol.
         self.connection.settimeout(10)
@@ -377,6 +378,11 @@ class Question(BaseHTTPRequestHandler):
             mask = self.rfile.read(4)
             assert length <= 1280
             return tag, bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(length)))
+
+        return frame
+
+    def stream_audio(self):
+        frame = self.audio_socket()
 
         def send(event, text):
             data = json.dumps(dict(type=event, text=text)).encode()

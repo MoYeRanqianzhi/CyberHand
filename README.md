@@ -1146,6 +1146,21 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py targ
 
 `--samples` 控制重复唤回次数，`--idle` 设置两段空闲观察的秒数。首次启动在 Windows 计时到窗口可见，在 Xvfb 计时到窗口获得焦点。快捷键唤回从长连接发起输入前的检查计时到确认焦点，分别记录后台首次唤回、连续唤回和空闲后唤回。这些时间不包括显示器实际完成刷新的等待。
 
+要测量持续监听的 CPU、内存和实际上传量，可用 [待命测试](tests/harness_standby.py)。在普通用户的独立测试环境执行下列命令。私有音频服务只接收测试脚本生成的信号，回环接口分别返回闲聊和有效指令两种判定。测试核对实际送入模型的录音，不衡量语音识别准确率。
+
+```sh
+(
+  export PULSE_RUNTIME_PATH="$(mktemp -d)"
+  export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+  export PULSE_SOURCE=cyberhand_test_mic
+  pulseaudio -n --daemonize=yes --use-pid-file=no --exit-idle-time=30 \
+    --load="module-native-protocol-unix socket=$PULSE_RUNTIME_PATH/native" \
+    --load="module-pipe-source source_name=$PULSE_SOURCE file=$PULSE_RUNTIME_PATH/mic.pcm format=s16le rate=16000 channels=1" &&
+  xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- \
+    python3 -B tests/harness_standby.py target/release/cyberhand-harness --seconds 1800
+)
+```
+
 在 Windows 上可加 `--samples 100` 检查重复唤回时的内存变化。每次唤回后，脚本查询系统判定的点击目标，核对玻璃中心和透明留白，再保留浮窗 125 毫秒让实时背景刷新。这两步都在计时结束后执行。对比第 5 次和最后一次收起时的私有提交量与工作集，可以分辨持续增长与首次使用图形设备的开销。
 
 在安装了 `Microsoft Huihui Desktop` 中文语音的 Windows 上，可将相同的测试环境变量指向提供 `mimo-v2.6-flash` 的 Chat 接口，运行 `python tests/agent_live.py target/release/cyberhand.exe --live --voice`。测试脚本用系统语音离线合成随机编号，通过文件和 JSON Base64 分别发送语音指令，核对模型写入和读回的文件，再恢复会话询问另一段普通录音中的编号。测试会向模型发送合成音频，无需麦克风。
