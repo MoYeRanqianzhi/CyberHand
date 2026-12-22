@@ -277,11 +277,7 @@ impl Document {
             + 2. * f32::from(review.at.neighbor(false).is_some());
         let y = self.submit - 12.;
         self.footer = Some([
-            (
-                label(line, frame.scale, &counter, 12., 122., false),
-                145.,
-                y,
-            ),
+            (label(line, frame.scale, &counter, 12., 99., false), 145., y),
             (label(line, frame.scale, action, 13., 55., false), 375., y),
         ]);
     }
@@ -330,6 +326,7 @@ enum Hit {
     Timeline,
     Older,
     Newer,
+    Attach,
     Replay,
 }
 
@@ -341,6 +338,8 @@ impl Review {
             Hit::Timeline
         } else if (x - 122.).hypot(dy) <= 16. && self.at.neighbor(false).is_some() {
             Hit::Newer
+        } else if (x - x.clamp(267., 308.)).hypot(dy) <= 16. {
+            Hit::Attach
         } else if self.playable && (x - x.clamp(348., 410.)).hypot(dy) <= 16. {
             Hit::Replay
         } else {
@@ -688,6 +687,16 @@ impl Window {
         if review.is_some() {
             page.total += extra;
             page.submit = page.total - 35.;
+            let (title, x) = if line.chinese {
+                ("引用", 282.)
+            } else {
+                ("Quote", 277.)
+            };
+            page.fixed.push((
+                label(&mut line, scale, title, 13., 45., false),
+                x,
+                page.submit - 12.,
+            ));
         }
         let mut frame = Frame {
             scale,
@@ -1059,6 +1068,7 @@ impl Window {
                         Hit::Timeline => 8.,
                         Hit::Older => 10.,
                         Hit::Newer => 11.,
+                        Hit::Attach => 12.,
                         Hit::Replay => 9.,
                         Hit::Submit => 6.,
                         _ => 0.,
@@ -1129,6 +1139,9 @@ impl Window {
                         Hit::Replay => return Ok(Decision::Replay),
                         Hit::Timeline => {
                             return Ok(Decision::Browse(self.position().unwrap().timeline()));
+                        }
+                        Hit::Attach => {
+                            return Ok(Decision::Browse(self.position().unwrap().attachment()));
                         }
                         Hit::Older => return Ok(self.navigate(true)),
                         Hit::Newer => return Ok(self.navigate(false)),

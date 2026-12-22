@@ -2,7 +2,7 @@
 //! read and a fixed number of GPU slots bound the cost of a large drop.
 //! The window thread never waits for a file, a decoder or a worker exit.
 use crate::{
-    input::{Attachment, Kind},
+    input::{Attachment, Kind, Source},
     placement::{Card, MAX_CARDS},
 };
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits, imageops};
@@ -228,8 +228,7 @@ impl Thumbnails {
             let Some(file) = files.iter().find(|f| f.id == card.id) else {
                 continue;
             };
-            let path = file.path.clone();
-            let png = file.png.clone();
+            let source = file.source.clone();
             let kind = file.kind;
             let (tx, rx) = mpsc::channel();
             let tx = Arc::new(tx);
@@ -237,15 +236,23 @@ impl Thumbnails {
             if thread::Builder::new()
                 .name("thumbnail".into())
                 .spawn(move || {
-                    let result = if let Some(png) = png {
-                        let mut info = Info {
-                            bytes: Some(png.len() as u64),
-                            ..Default::default()
-                        };
-                        let tile = decode(png, &mut info);
-                        Decoded { info, tile }
-                    } else {
-                        inspect(&path, kind).unwrap_or_default()
+                    let result = match source {
+                        Source::File(path) => inspect(&path, kind).unwrap_or_default(),
+                        Source::Clipboard(png) => {
+                            let mut info = Info {
+                                bytes: Some(png.len() as u64),
+                                ..Default::default()
+                            };
+                            let tile = decode(png, &mut info);
+                            Decoded { info, tile }
+                        }
+                        Source::Message(quote) => {
+                            // Only the bounded snapshot can supply pixels.
+                            // An archived workspace path may now point elsewhere.
+                            let mut info = Info::default();
+                            let tile = quote.png.as_ref().and_then(|png| decode(png, &mut info));
+                            Decoded { info, tile }
+                        }
                     };
                     let _ = tx.send(result);
                 })

@@ -11,7 +11,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
     FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
-use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
+use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use winit::{
     event::{Ime, KeyEvent},
@@ -37,14 +37,38 @@ pub enum Kind {
     Photo,
     Audio,
     Video,
+    Reference,
+}
+
+// A display name is never a path. Clips and quoted messages cannot
+// accidentally read a file with the same name as their label.
+#[derive(Clone)]
+pub(super) enum Source {
+    File(PathBuf),
+    Clipboard(Arc<[u8]>),
+    Message(Arc<crate::messages::Reference>),
+}
+
+impl Source {
+    fn path(&self) -> Option<&PathBuf> {
+        match self {
+            Self::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::File(_) => 0,
+            Self::Clipboard(image) => image.len(),
+            Self::Message(quote) => quote.text.len() + quote.png.as_ref().map_or(0, |p| p.len()),
+        }
+    }
 }
 
 pub struct Attachment {
     pub id: u64,
-    pub path: PathBuf,
-    // Pasted pixels have no filesystem origin. The label is cosmetic and
-    // is never used to read a coincidentally named local file.
-    pub png: Option<std::sync::Arc<[u8]>>,
+    pub(super) source: Source,
     pub kind: Kind,
     label: String,
 }
@@ -72,8 +96,7 @@ impl Attachment {
         );
         Some(Self {
             id,
-            path,
-            png: None,
+            source: Source::File(path),
             kind,
             label,
         })
@@ -236,8 +259,10 @@ impl Input {
                 .files
                 .iter()
                 .enumerate()
-                .any(|(i, f)| !replaced.contains(&i) && f.png.is_none() && f.path == path)
-                || additions.iter().any(|file| file.path == path)
+                .any(|(i, f)| !replaced.contains(&i) && f.source.path() == Some(&path))
+                || additions
+                    .iter()
+                    .any(|file| file.source.path() == Some(&path))
             {
                 continue;
             }
@@ -257,37 +282,58 @@ impl Input {
         true
     }
 
-    pub fn paste_image(&mut self, png: std::sync::Arc<[u8]>) -> bool {
-        // A series of large clipboard images must not accumulate in undo
-        // history once removed. Small path-only snapshots remain cheap.
-        let used: usize = self
-            .files
-            .iter()
-            .filter_map(|f| f.png.as_ref())
-            .map(|p| p.len())
-            .sum();
-        if used + png.len() > 32 << 20 {
+    pub fn paste_image(&mut self, png: Arc<[u8]>) -> bool {
+        self.attach_memory(Attachment {
+            id: self.next_id,
+            label: format!("Clipboard-{}.png", self.next_id + 1),
+            source: Source::Clipboard(png),
+            kind: Kind::Photo,
+        })
+    }
+
+    pub(super) fn attach_message(&mut self, quote: crate::messages::Reference) -> bool {
+        let replaced = self.file_range(&self.attachment_range());
+        if self.files.iter().enumerate().any(|(i, file)| {
+            !replaced.contains(&i)
+                && matches!(&file.source, Source::Message(previous) if previous.id == quote.id)
+        }) {
             return false;
         }
-        let mut file = Attachment::new(
-            self.next_id,
-            format!("Clipboard-{}.png", self.next_id + 1).into(),
-        )
-        .unwrap();
-        file.png = Some(png);
-        if self.files.len() >= MAX_FILES
-            && (self.native() || self.file_range(&self.range()).is_empty())
-        {
+        self.attach_memory(Attachment {
+            id: self.next_id,
+            label: quote.preview.clone(),
+            source: Source::Message(Arc::new(quote)),
+            kind: Kind::Reference,
+        })
+    }
+
+    // Share the memory budget with pasted images. Keep removed data
+    // undoable until the next insertion, without retaining a succession
+    // of large, unrelated snapshots in the undo stack.
+    fn attach_memory(&mut self, file: Attachment) -> bool {
+        let insert = self.attachment_range();
+        let replaced = self.file_range(&insert);
+        if self.files.len() - replaced.len() >= MAX_FILES {
             self.overflow = true;
             return false;
         }
+        let used: usize = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !replaced.contains(i))
+            .map(|(_, f)| f.source.retained_bytes())
+            .sum();
+        if used + file.source.retained_bytes() > 32 << 20 {
+            return false;
+        }
         self.undo.retain(|snapshot| {
-            snapshot
-                .files
-                .iter()
-                .all(|f| f.png.is_none() || self.files.iter().any(|current| current.id == f.id))
+            snapshot.files.iter().all(|f| {
+                f.source.path().is_some() || self.files.iter().any(|current| current.id == f.id)
+            })
         });
-        self.insert_files(self.attachment_range(), vec![Rc::new(file)]);
+        self.hovering_files = false;
+        self.insert_files(insert, vec![Rc::new(file)]);
         true
     }
 
@@ -875,8 +921,9 @@ impl Input {
         }
     }
 
-    /// Only paths and text leave the editor for preflight. The voice
-    /// strip shares the files but never sends the parked text or selection.
+    /// A reference is one editing unit. Its text and picture expand at
+    /// that exact position for preflight, including in a spoken turn.
+    /// Parked text is never part of a voice instruction.
     pub fn fragments(&self) -> Vec<crate::runtime::Fragment> {
         use crate::runtime::Fragment;
         let mut parts = Vec::new();
@@ -886,11 +933,16 @@ impl Input {
             if !self.native() && !text.trim().is_empty() {
                 parts.push(Fragment::Text(text.to_owned()));
             }
-            parts.push(if let Some(bytes) = &file.png {
-                Fragment::Image(bytes.clone())
-            } else {
-                Fragment::File(file.path.clone())
-            });
+            match &file.source {
+                Source::File(path) => parts.push(Fragment::File(path.clone())),
+                Source::Clipboard(bytes) => parts.push(Fragment::Image(bytes.clone())),
+                Source::Message(quote) => {
+                    parts.push(Fragment::Document(quote.text.clone()));
+                    if let Some(png) = &quote.png {
+                        parts.push(Fragment::Image(png.clone()));
+                    }
+                }
+            }
         }
         let last = chunks.next().unwrap();
         if !self.native() && !last.trim().is_empty() {
@@ -1433,7 +1485,15 @@ impl Line {
         scale: f32,
     ) -> crate::tooltip::Contents {
         let mut fields = Vec::new();
-        if let Some((_, ext)) = file.label.rsplit_once('.')
+        if let Source::Message(quote) = &file.source {
+            let kind = match (self.chinese, quote.speech) {
+                (true, true) => "播报原文",
+                (true, false) => "历史展示",
+                (false, true) => "Speech transcript",
+                (false, false) => "Past card",
+            };
+            fields.push(format!("{kind}    {}", &quote.id[..8]));
+        } else if let Some((_, ext)) = file.label.rsplit_once('.')
             && !ext.is_empty()
             && ext.len() <= 12
         {
@@ -2667,6 +2727,61 @@ mod tests {
     }
 
     #[test]
+    fn references_are_single_editable_objects_even_with_an_image_or_parked_text() {
+        use crate::runtime::Fragment;
+        let quote = |id: &str| crate::messages::Reference {
+            id: id.into(),
+            speech: false,
+            preview: "image.png".into(),
+            text: "quoted card".into(),
+            png: Some(b"snapshot".as_slice().into()),
+        };
+        let mut input = Input::default();
+        input.replace("a中b");
+        input.place(1, false);
+        input.step(true, true);
+        assert!(input.attach_message(quote("00000000:1")));
+        let id = input.files[0].id;
+        assert_eq!(input.text, format!("a{OBJECT}b"));
+        assert!(!input.attach_message(quote("00000000:1")));
+        assert!(matches!(&input.fragments()[..],
+            [Fragment::Text(a), Fragment::Document(text), Fragment::Image(bytes), Fragment::Text(b)]
+            if a == "a" && text.as_ref() == "quoted card" && bytes.as_ref() == b"snapshot" && b == "b"
+        ));
+        // Same label, distinct origins. Reordering keeps both parts of
+        // the card together and deleting it leaves the real file alone.
+        assert!(input.attach("image.png".into()));
+        assert!(input.reorder(id, input.files[1].id));
+        assert!(matches!(
+            &input.fragments()[..],
+            [
+                Fragment::Text(_),
+                Fragment::File(_),
+                Fragment::Document(_),
+                Fragment::Image(_),
+                Fragment::Text(_)
+            ]
+        ));
+        input.remove_file(id);
+        assert_eq!(input.files.len(), 1);
+        for _ in 0..4 {
+            input.undo();
+        }
+        assert_eq!(input.text, "a中b");
+        assert_eq!(&input.text[input.range()], "中");
+        input.set_voice(Voice::Native);
+        assert!(input.toggle_voice());
+        assert!(input.attach_message(quote("00000000:2")));
+        assert!(matches!(
+            &input.fragments()[..],
+            [Fragment::Document(_), Fragment::Image(_)]
+        ));
+        assert_eq!(input.activate(true), Some(Action::Send));
+        assert_eq!(input.text, "a中b");
+        assert!(input.files.is_empty());
+    }
+
+    #[test]
     fn file_selection_preserves_order_deduplicates_and_undoes_atomically() {
         let mut input = Input::default();
         input.replace("leftABCright");
@@ -2675,7 +2790,11 @@ mod tests {
         let paths = ["a/b 1.png", "b/中.jpg", "a/b 1.png", "b/b 1.png"].map(PathBuf::from);
         assert!(input.attach_files(paths.to_vec()));
         assert_eq!(
-            input.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            input
+                .files
+                .iter()
+                .filter_map(|f| f.source.path())
+                .collect::<Vec<_>>(),
             [&paths[0], &paths[1], &paths[3]]
         );
         assert_eq!(input.text, format!("left{}right", OBJECT.repeat(3)));
@@ -2716,7 +2835,10 @@ mod tests {
         assert!(input.files.is_empty());
         assert_eq!(input.text, "改做成明信片");
         input.undo();
-        assert_eq!(input.files[0].path, PathBuf::from("a/湖畔.jpg"));
+        assert_eq!(
+            input.files[0].source.path(),
+            Some(&PathBuf::from("a/湖畔.jpg"))
+        );
         input.remove_file(input.files[0].id);
         assert_eq!(input.text, "把做成明信片");
         input.replace(OBJECT);

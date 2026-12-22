@@ -408,6 +408,16 @@ fn waveform(p: vec2f, base: vec4f) -> vec4f {
     return coat(layer, mix(tint, vec3f(1.), shine), inside(d));
 }
 
+// Two opening quotation marks link the history action, inline chip and
+// tilted tile even when the preview contains no picture.
+fn quoteMark(p: vec2f) -> f32 {
+    let q = p - vec2f(select(-6.,6.,p.x > 0.), 0.);
+    let bowl = length(q - vec2f(0., 3.6)) - 4.6;
+    let curve = segment(q, vec2f(-2.3, 2.), vec2f(-1.4,-3.2)) - 2.;
+    let tip = segment(q, vec2f(-1.4,-3.2), vec2f(3.3,-8.)) - 1.9;
+    return min(bowl, min(curve,tip));
+}
+
 // Tile and inline glyphs use the same 40-unit drawing grid. The small
 // icons omit fine details that would collapse below one physical pixel.
 fn artwork(p: vec2f, kind: f32, small: bool) -> vec3f {
@@ -440,6 +450,11 @@ fn artwork(p: vec2f, kind: f32, small: bool) -> vec3f {
         let left = length(v - vec2f(-5.6, min(v.y, 8.)));
         let outside = max(-p.x - 5.6, v.y + (p.x - 7.8) * (8. / 13.4));
         symbolD = sign(outside) * min(side, left) - 1.4;
+    } else if kind == 4. {
+        high = vec3f(.49, .95, 1.);
+        mid = vec3f(.27, .52, .96);
+        low = vec3f(.54, .31, .91);
+        symbolD = quoteMark(p);
     } else if small {
         let row = clamp(round(p.y / 8.), -1., 1.);
         symbolD = length(vec2f(p.x - clamp(p.x, -10., select(10., 3., row > 0.)), p.y - row * 8.)) - 1.6;
@@ -763,6 +778,12 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
     // Navigation stays fixed while the document scrolls underneath.
     if u.exhibit.x <= -2. {
         layer = historyNavigation(q, layer);
+        let quote = q - vec2f(287.5, u.gesture.y);
+        layer = highlight(layer, box(quote, vec2f(36.5,16.),16.),
+                          clamp(.5 - quote.y/32.,0.,1.), u.exhibit.y == 12.);
+        let mark = quoteMark((quote + vec2f(20.5,0.)) / .58) * .58;
+        layer = coat(layer, shadow, .42*bell(mark/1.6));
+        layer = coat(layer, vec3f(.57,.75,1.), inside(mark));
         if u.exhibit.x <= -3. {
             let play = q - vec2f(379., u.gesture.y);
             let playing = u.exhibit.x == -4.;

@@ -21,6 +21,7 @@ pub const CONTINUE: &str = "Continue the stopped task. Verify any partial effect
 
 pub enum Fragment {
     Text(String),
+    Document(std::sync::Arc<str>),
     File(PathBuf),
     Image(std::sync::Arc<[u8]>),
 }
@@ -54,6 +55,9 @@ impl Draft {
         for item in self.parts {
             let part = match item {
                 Fragment::Text(text) => Part::Text { text },
+                Fragment::Document(text) => Part::Document {
+                    text: text.to_string(),
+                },
                 Fragment::File(path) => agent::read_attachment(&path, None, None, remaining)
                     .with_context(|| {
                         format!(

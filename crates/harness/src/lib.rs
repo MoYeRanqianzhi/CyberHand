@@ -1493,6 +1493,9 @@ impl App {
             Shortcut::Focus => return self.focus_surface(events),
             Shortcut::Dismiss => return self.dismiss(),
             Shortcut::Snip => return self.begin_snip(events),
+            // One configurable attachment gesture follows keyboard focus.
+            // A background card must never steal a file-manager selection.
+            Shortcut::Attach if self.attach_focused_message(events) => return Ok(()),
             Shortcut::Attach | Shortcut::Quote => {
                 if let Err(error) = self.select_previous(shortcut == Shortcut::Quote) {
                     eprintln!("Cannot start file selection: {error}");

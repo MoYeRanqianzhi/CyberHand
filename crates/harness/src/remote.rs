@@ -166,7 +166,7 @@ pub enum Operation {
         #[arg(value_name = "ID")]
         id: Option<String>,
         /// Return the previous 64 summaries before this ID.
-        #[arg(long, value_name = "ID", conflicts_with_all = ["id", "open", "play", "timeline"])]
+        #[arg(long, value_name = "ID", conflicts_with_all = ["id", "open", "play", "timeline", "attach"])]
         before: Option<String>,
         /// Include other local conversations for this invocation without changing the pin.
         #[arg(long)]
@@ -174,6 +174,9 @@ pub enum Operation {
         /// Open the time-ordered picker, optionally highlighting ID.
         #[arg(long, conflicts_with_all = ["open", "play"])]
         timeline: bool,
+        /// Insert this message as one attachment in the editor without sending.
+        #[arg(long, requires = "id", conflicts_with_all = ["timeline", "open", "play"])]
+        attach: bool,
         /// Open the newest message or a specified one on the desktop.
         #[arg(long)]
         open: bool,
@@ -380,6 +383,7 @@ async fn dispatch(
             before,
             all_sessions,
             timeline: false,
+            attach: false,
             open: false,
             play: false,
         } => Some((*all_sessions, id.clone(), before.clone())),
@@ -771,17 +775,24 @@ impl App {
                 before,
                 all_sessions: all,
                 timeline,
+                attach,
                 open,
                 play,
             } => {
                 use crate::messages::View;
-                if (play && id.is_none())
+                if ((play || attach) && id.is_none())
+                    || (attach && (open || play || timeline))
                     || (timeline && (open || play))
                     || (before.is_some() && (open || play || timeline || id.is_some()))
                 {
                     Ok(error("invalid_message"))
-                } else if open || play || timeline {
-                    let target = if timeline {
+                } else if open || play || timeline || attach {
+                    let target = if attach {
+                        View::Attach {
+                            all,
+                            key: id.unwrap(),
+                        }
+                    } else if timeline {
                         View::Timeline { all, selected: id }
                     } else {
                         View::Card { all, key: id }
@@ -1189,6 +1200,18 @@ mod tests {
         let cases = [
             (vec!["status"], Operation::Status),
             (vec!["show"], Operation::Focus),
+            (
+                vec!["messages", "id", "--attach", "--all-sessions"],
+                Operation::Messages {
+                    id: Some("id".into()),
+                    before: None,
+                    all_sessions: true,
+                    timeline: false,
+                    open: false,
+                    play: false,
+                    attach: true,
+                },
+            ),
             (vec!["quit"], Operation::Quit),
             (vec!["result", "id"], Operation::Result { id: "id".into() }),
             (
@@ -1354,6 +1377,9 @@ mod tests {
             vec!["chh", "shortcut", "wake", "--interval-ms", "30"],
             vec!["chh", "glass-cursor", "yes"],
             vec!["chh", "send", "--draft", "new"],
+            vec!["chh", "messages", "--attach"],
+            vec!["chh", "messages", "id", "--attach", "--play"],
+            vec!["chh", "messages", "id", "--attach", "--timeline"],
             vec!["chh", "answer", "id", "yes", "--cancel"],
             vec!["chh", "answer", "id", "--choice", "1", "--cancel"],
         ] {

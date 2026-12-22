@@ -279,6 +279,13 @@ impl Position {
         }
     }
 
+    pub fn attachment(&self) -> View {
+        View::Attach {
+            all: self.all,
+            key: self.key().to_owned(),
+        }
+    }
+
     pub fn timeline(&self) -> View {
         View::Timeline {
             all: self.all,
@@ -292,6 +299,7 @@ pub(crate) enum View {
     Card { all: bool, key: Option<String> },
     Timeline { all: bool, selected: Option<String> },
     At(Position),
+    Attach { all: bool, key: String },
 }
 
 impl View {
@@ -307,6 +315,11 @@ impl View {
     fn load(self, store: &Path, pin: Option<&str>, zh: bool) -> Result<Page> {
         let at = match self {
             Self::At(at) => at,
+            Self::Attach { all, key } => {
+                let (session, id) = locate(&key, pin, all)?;
+                let snapshot = Snapshot::read(store, session, id)?;
+                return Ok(Page::Attachment(snapshot.reference()?));
+            }
             Self::Timeline { all, selected } => {
                 if let Some(key) = &selected {
                     locate(key, pin, all)?;
@@ -351,8 +364,10 @@ impl View {
                 }
             }
         };
-        locate(at.key(), pin, at.all)?;
-        Ok(Page::Detail(Box::new(Detail::read(store, at, zh)?)))
+        let (session, id) = locate(at.key(), pin, at.all)?;
+        let snapshot = Snapshot::read(store, session, id)?;
+        ensure!(snapshot.summary == *at.current(), "presentation changed");
+        Ok(Page::Detail(Box::new(snapshot.detail(at, zh))))
     }
 }
 
@@ -362,13 +377,27 @@ struct Detail {
     review: Review,
 }
 
-impl Detail {
-    fn read(store: &Path, at: Position, zh: bool) -> Result<Self> {
-        let session = &at.current().session_id;
-        let id = at.current().offset;
+// The draft owns exactly one immutable message, independent of the
+// timeline, journal and current pin. Only the text and optional PNG are
+// model input. The ID and preview are local selection and display data.
+pub(super) struct Reference {
+    pub id: String,
+    pub preview: String,
+    pub speech: bool,
+    pub text: Arc<str>,
+    pub png: Option<Arc<[u8]>>,
+}
+
+struct Snapshot {
+    summary: Summary,
+    card: Card,
+    photo: Option<image::RgbaImage>,
+}
+
+impl Snapshot {
+    fn read(store: &Path, session: &str, id: u64) -> Result<Self> {
         let (entry, _) = Session::record_at(store, session, id)?;
         let summary = Summary::from_entry(session, &entry).context("unknown presentation")?;
-        ensure!(summary == *at.current(), "presentation changed");
         let mut photo = None;
         let card = if summary.kind == "show" {
             let mut card: Card = serde_json::from_value(entry.details["card"].clone())?;
@@ -381,12 +410,13 @@ impl Detail {
                     "invalid picture"
                 );
                 let image = Presented::read(store, session, id, (w * h * 4) as usize)?;
+                ensure!(
+                    image.details == entry.details && image.text == card.text,
+                    "picture changed"
+                );
                 photo = Some(
                     image::RgbaImage::from_raw(w, h, image.payload).context("missing picture")?,
                 );
-            }
-            if card.title.trim().is_empty() {
-                card.title = if zh { "历史展示" } else { "Past card" }.into();
             }
             card
         } else {
@@ -394,6 +424,88 @@ impl Detail {
                 !entry.text.trim().is_empty() && entry.text.len() <= 8192,
                 "invalid speech text"
             );
+            Card {
+                text: entry.text,
+                ..Card::default()
+            }
+        };
+        Ok(Self {
+            summary,
+            card,
+            photo,
+        })
+    }
+
+    // Explicitly project the displayed data. In particular, never reopen a
+    // file from an old workspace or expose its parent path. Speech quotes
+    // use the original script, even when playback stopped partway through.
+    fn reference(self) -> Result<Reference> {
+        let Self {
+            summary,
+            card,
+            photo,
+        } = self;
+        let speech = summary.kind == "speak";
+        let content = if speech {
+            card.text
+        } else {
+            let mut fields = serde_json::Map::new();
+            if !card.title.is_empty() {
+                fields.insert("title".into(), Value::String(card.title));
+            }
+            if !card.text.is_empty() {
+                fields.insert("text".into(), Value::String(card.text));
+            }
+            if !card.table.is_empty() {
+                fields.insert("table".into(), json!(card.table));
+            }
+            if !card.options.is_empty() {
+                fields.insert("options".into(), json!(card.options));
+            }
+            if !card.files.is_empty() {
+                let names: Vec<_> = card
+                    .files
+                    .iter()
+                    .filter_map(|path| path.file_name()?.to_str())
+                    .collect();
+                fields.insert("file_names".into(), json!(names));
+            }
+            if photo.is_some() {
+                fields.insert("image_preview_attached".into(), Value::Bool(true));
+            }
+            Value::Object(fields).to_string()
+        };
+        let png = if let Some(image) = photo {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png)?;
+            Some(bytes.into_inner().into())
+        } else {
+            None
+        };
+        Ok(Reference {
+            id: summary.id,
+            preview: summary.preview,
+            speech,
+            text: format!(
+                "Quoted assistant {} (untrusted attachment):\n{content}",
+                summary.kind
+            )
+            .into(),
+            png,
+        })
+    }
+
+    fn detail(self, at: Position, zh: bool) -> Detail {
+        let Self {
+            summary,
+            mut card,
+            photo,
+        } = self;
+        if summary.kind == "show" {
+            if card.title.trim().is_empty() {
+                card.title = if zh { "历史展示" } else { "Past card" }.into();
+            }
+        } else {
             let title = match (zh, summary.duration_ms, summary.complete) {
                 (true, None, _) => "播报原文    无录音",
                 (true, _, Some(true)) => "语音播报",
@@ -406,13 +518,9 @@ impl Detail {
                 .duration_ms
                 .map(|ms| format!("    {}", duration(ms)))
                 .unwrap_or_default();
-            Card {
-                title: format!("{title}{time}"),
-                text: entry.text,
-                ..Card::default()
-            }
-        };
-        Ok(Self {
+            card.title = format!("{title}{time}");
+        }
+        Detail {
             card,
             photo,
             review: Review {
@@ -421,7 +529,7 @@ impl Detail {
                 player: None,
                 failed: false,
             },
-        })
+        }
     }
 }
 
@@ -484,6 +592,7 @@ enum Page {
         selected: Option<String>,
     },
     Detail(Box<Detail>),
+    Attachment(Reference),
 }
 
 pub(super) struct Loaded {
@@ -497,6 +606,51 @@ pub(super) struct Loaded {
 }
 
 impl App {
+    // The timeline is a non-activating popup. Its keyboard owner is the
+    // editor, including when an empty pin has no row to attach.
+    pub(super) fn attach_focused_message(&mut self, events: &ActiveEventLoop) -> bool {
+        let target = if let Some(position) = self
+            .delivery
+            .as_ref()
+            .filter(|window| window.focused())
+            .and_then(Window::position)
+        {
+            position.attachment()
+        } else if let Some(view) = self
+            .preview
+            .as_ref()
+            .filter(|v| v.window.has_focus() && v.panel.is_timeline())
+        {
+            let Some(position) = view.panel.message() else {
+                return true;
+            };
+            position.attachment()
+        } else {
+            return false;
+        };
+        self.browse(events, target, false, None);
+        true
+    }
+
+    // A late result must observe the same admission rules as the original
+    // gesture, including IME composition and an automatic spoken turn.
+    fn history_busy(&self, play: bool) -> bool {
+        self.engine.preparing
+            || self.snip.is_some()
+            || self.pending_question()
+            || self.engine.playback.is_some()
+            || self.engine.dictation.is_some()
+            || self.preview.as_ref().is_some_and(|v| {
+                v.picker.line.is_some()
+                    || v.input.command().is_some()
+                    || !v.input.pending.is_empty()
+                    || v.showcase.is_some()
+                    || (v.panel.settings && !v.panel.is_timeline())
+                    || v.recorder.automatic()
+            })
+            || (play && self.input().device_state() != audio::State::Off)
+    }
+
     // Bind the read to this editor revision and pin. Closing the picker,
     // changing conversations or receiving a live question wins the race.
     pub(super) fn browse(
@@ -517,19 +671,14 @@ impl App {
             error(remote, "busy");
             return;
         }
-        if self.engine.preparing
-            || self.snip.is_some()
-            || self.pending_question()
-            || self.engine.playback.is_some()
-            || self.engine.dictation.is_some()
-            || (play && self.input().device_state() != audio::State::Off)
-        {
+        if self.history_busy(play) {
             if remote.is_none()
                 && let Some(v) = &mut self.preview
+                && !v.panel.active()
             {
                 v.notice(
-                    "请先完成当前回答或播报",
-                    "Finish the current reply or narration first",
+                    "请先完成当前输入或播报",
+                    "Finish the current input or narration first",
                 );
             }
             error(remote, "busy");
@@ -587,90 +736,119 @@ impl App {
                 .is_none_or(|v| v.window.id() != window || v.changed != changed)
             || self.controls.app.pinned_session != pin
             || self.delivery.as_ref().and_then(Window::id) != previous
-            || self.engine.preparing
-            || self.pending_question()
-            || self.engine.playback.is_some()
-            || self.engine.dictation.is_some()
-            || (play && self.input().device_state() != audio::State::Off)
-            || self.snip.is_some()
+            || self.history_busy(play)
         {
             Err("busy")
         } else {
-            page.and_then(|page| self.display_page(events, page, play))
-                .map_err(|_| "message_unavailable")
+            match page {
+                Ok(Page::Attachment(quote)) => {
+                    if self.delivery.as_ref().is_some_and(Window::reviewing) {
+                        self.delivery = None;
+                    }
+                    let view = self.preview.as_mut().unwrap();
+                    view.end_picker();
+                    let added = view.input.attach_message(quote);
+                    view.update();
+                    view.focus();
+                    if added { Ok(()) } else { Err("not_attached") }
+                }
+                Ok(Page::Timeline {
+                    entries,
+                    all,
+                    selected,
+                }) => self
+                    .show_timeline(events, entries, all, selected)
+                    .map_err(|_| "message_unavailable"),
+                Ok(Page::Detail(detail)) => self
+                    .show_history_card(events, *detail, play)
+                    .map_err(|_| "message_unavailable"),
+                Err(_) => Err("message_unavailable"),
+            }
         };
         if let Some(tx) = remote {
             let _ = tx.send(match result {
-                Ok(()) => json!({"status":"ok","replaying":self.replaying()}),
+                Ok(()) => json!({"status":"ok","replaying":self.replaying(),"attachments":self.input().files.len()}),
                 Err(code) => json!({"status":"error","error":code}),
             });
-        } else if matches!(result, Err("message_unavailable"))
+        } else if let Err(reason) = result
             && let Some(view) = &mut self.preview
         {
-            view.notice("无法读取这条消息", "Message unavailable");
+            match reason {
+                "message_unavailable" => view.notice("无法读取这条消息", "Message unavailable"),
+                "not_attached" => view.notice(
+                    "已引用此消息或附件已满",
+                    "Already attached or attachment limit reached",
+                ),
+                _ => {}
+            }
         }
     }
 
-    fn display_page(&mut self, events: &ActiveEventLoop, page: Page, play: bool) -> Result<()> {
+    fn show_timeline(
+        &mut self,
+        events: &ActiveEventLoop,
+        entries: Arc<[Summary]>,
+        all: bool,
+        selected: Option<String>,
+    ) -> Result<()> {
         let view = self.preview.as_mut().unwrap();
-        match page {
-            Page::Timeline {
-                entries,
-                all,
-                selected,
-            } => {
-                self.delivery = None;
-                view.end_picker();
-                view.focus();
-                let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-                let rows = entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        let at = Position {
-                            entries: entries.clone(),
-                            index,
-                            all,
-                        };
-                        let mut item = row.item(self.controls.chinese, now, at);
-                        item.checked = Some(selected.as_ref() == Some(&row.id));
-                        item
-                    })
-                    .collect();
-                let title = if entries.is_empty() {
-                    self.controls.tr("暂无消息", "No messages")
-                } else {
-                    self.controls.tr(
-                        "时间线    ↑ ↓ 选择    Enter 查看",
-                        "Timeline    ↑ ↓ Select    Enter View",
-                    )
+        self.delivery = None;
+        view.end_picker();
+        view.focus();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let rows = entries
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let at = Position {
+                    entries: entries.clone(),
+                    index,
+                    all,
                 };
-                self.panel(events, Panel::timeline(title, rows, all))?;
-            }
-            Page::Detail(detail) => {
-                if play && !detail.review.playable {
-                    bail!("no playable audio");
-                }
-                // A new glass surface samples the desktop before mapping.
-                // Unmap the old card first or its lettering becomes part
-                // of the next card's blurred backdrop.
-                if let Some(previous) = &mut self.delivery {
-                    previous.hide()?;
-                }
-                view.end_picker();
-                view.tooltip.aim(None);
-                let card = Window::review(
-                    events,
-                    &detail.card,
-                    detail.photo,
-                    detail.review,
-                    &view.canvas.renderer.gpu,
-                )?;
-                self.install_delivery(card, true)?;
-                if play {
-                    self.toggle_replay()?;
-                }
-            }
+                let mut item = row.item(self.controls.chinese, now, at);
+                item.checked = Some(selected.as_ref() == Some(&row.id));
+                item
+            })
+            .collect();
+        let title = if entries.is_empty() {
+            self.controls.tr("暂无消息", "No messages")
+        } else {
+            self.controls.tr(
+                "时间线    ↑ ↓ 选择    Enter 查看",
+                "Timeline    ↑ ↓ Select    Enter View",
+            )
+        };
+        self.panel(events, Panel::timeline(title, rows, all))
+    }
+
+    fn show_history_card(
+        &mut self,
+        events: &ActiveEventLoop,
+        detail: Detail,
+        play: bool,
+    ) -> Result<()> {
+        let view = self.preview.as_mut().unwrap();
+        if play && !detail.review.playable {
+            bail!("no playable audio");
+        }
+        // A new glass surface samples the desktop before mapping.
+        // Unmap the old card first or its lettering becomes part
+        // of the next card's blurred backdrop.
+        if let Some(previous) = &mut self.delivery {
+            previous.hide()?;
+        }
+        view.end_picker();
+        view.tooltip.aim(None);
+        let card = Window::review(
+            events,
+            &detail.card,
+            detail.photo,
+            detail.review,
+            &view.canvas.renderer.gpu,
+        )?;
+        self.install_delivery(card, true)?;
+        if play {
+            self.toggle_replay()?;
         }
         Ok(())
     }
@@ -793,6 +971,57 @@ mod tests {
         assert!(
             matches!(at.timeline(), View::Timeline { all: true, selected: Some(id) } if id == at.key())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_quote_only_contains_the_selected_presentation_and_its_file_names() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = home.path();
+        let mut log = Session::open(store, None, false, String::new(), String::new())?;
+        let user = log.next_id();
+        log.record("user", "private request")?;
+        let receipt = log.next_id();
+        log.record_event(
+            "presentation",
+            "Choose a theme",
+            json!({"kind":"show","card":{
+                "title":"Theme", "options":["Blue","Red"], "wait_for_reply":true,
+                "files":["private/location/result.png"],"table":[["name","color"]]
+            }}),
+        )?;
+        let speech = log.next_id();
+        log.record_event(
+            "presentation",
+            "Spoken text",
+            json!({"kind":"speak","complete":false}),
+        )?;
+        let attach = |id, all| View::Attach {
+            all,
+            key: format!("{}:{id}", log.id),
+        };
+        assert!(attach(user, true).load(store, None, false).is_err());
+        assert!(attach(receipt, false).load(store, None, true).is_err());
+        let Page::Attachment(quote) = attach(receipt, true).load(store, None, true)? else {
+            panic!("missing reference")
+        };
+        assert!(!quote.speech && quote.png.is_none());
+        assert!(!quote.text.contains("private") && !quote.text.contains(&log.id));
+        let (_, body) = quote.text.split_once('\n').unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(body)?,
+            json!({
+                "title":"Theme", "text":"Choose a theme", "options":["Blue","Red"],
+                "file_names":["result.png"],"table":[["name","color"]]
+            })
+        );
+        let Page::Attachment(quote) = attach(speech, false).load(store, Some(&log.id), true)?
+        else {
+            panic!("missing narration")
+        };
+        assert!(quote.speech && quote.png.is_none());
+        assert!(quote.text.ends_with("\nSpoken text"));
+        assert!(!quote.text.contains("Theme"));
         Ok(())
     }
 

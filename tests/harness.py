@@ -828,6 +828,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     if isinstance(desk, Xvfb):
         # The scope selector stays usable on an empty pin. Moving through
         # older questions must never reopen a reply or change that pin.
+        control("shortcut", "attach", "default", "--temporary")
+        control("messages", message_id, "--attach", error="message_unavailable")
         control("messages", "--timeline")
         until(focused, "empty timeline did not focus the editor")
         assert control("status")["timeline"] == "current"
@@ -845,6 +847,32 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         until(lambda: control("status")["timeline"] == "all" and focused(), "lost timeline scope")
         gesture("press", "tab")
         until(lambda: control("status")["timeline"] == "current", "did not return to the empty pin")
+        gesture("press", "alt+shift+x")
+        assert control("status")["attachments"] == 0
+        gesture("press", "esc")
+        gesture("text", "ac")
+        gesture("press", "left")
+        gesture("press", "ctrl+/")
+        enter("timeline")
+        until(lambda: control("status")["timeline"] == "current", "draft command lost the timeline")
+        gesture("press", "tab")
+        until(lambda: control("status")["timeline"] == "all", "missing history while editing")
+        gesture("press", "down")
+        gesture("press", "alt+shift+x")
+        until(lambda: control("status")["attachments"] == 1 and focused(), "timeline did not attach")
+        assert control("status")["timeline"] is None and pin() == fresh
+        control("messages", message_id, "--all-sessions", "--attach", error="not_attached")
+        gesture("press", "ctrl+z")
+        until(lambda: control("status")["attachments"] == 0, "quote did not undo in one edit")
+        control("shortcut", "attach", "alt+shift+k", "--temporary")
+        control("messages", message_id, "--open", "--all-sessions")
+        until(lambda: focused(card), "missing old question")
+        gesture("press", "alt+shift+k", card)
+        until(lambda: control("status")["attachments"] == 1 and focused(), "custom shortcut failed")
+        assert not control("status")["show_visible"] and not control("status")["active"]
+        gesture("press", "ctrl+a")
+        gesture("press", "backspace")
+        control("shortcut", "attach", "off", "--temporary")
         control("hide-all")
         until(restored, "history retained focus after hiding")
     assert control("pin", first)["pinned_session"] == first == pin()
@@ -1265,10 +1293,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         control("hide")
         until(restored, "selection source did not regain focus")
         control("shortcut", "attach", "default", "--temporary")
+        # An unfocused history window must never override the foreground
+        # file selection, even though both use the same global shortcut.
+        control("messages", message_id, "--all-sessions", "--open")
+        until(lambda: focused(card), "history did not take focus")
         serve = desk.selection(receiver, uris, b"text/uri-list")
         gesture("press", "alt+shift+x", None)
         until(serve, "selection shortcut did not request files")
         until(focused, "editor did not return after attaching files")
+        assert control("status")["attachments"] == 2
+        control("dismiss")
         # The draft must survive a moved or unreadable attachment. A
         # partial turn would give the model misleading evidence.
         displaced = right.rename(root / "moved.txt")
@@ -1703,6 +1737,20 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert server.narrations == ["Read the original"] * 2 and server.pending.empty()
             assert journal.read_bytes() == original_log
             log(messages="interrupted speech, offline replay, original text, exact PCM and hide")
+            # Explicit quotation carries the script alone into the new
+            # request. Neither an old turn nor the playback samples follow.
+            new_pin = control("new")["pinned_session"]
+            assert control("messages", speech["id"], "--all-sessions", "--attach")["attachments"] == 1
+            until(focused, "quotation did not reveal the draft")
+            assert server.pending.empty() and not control("status")["active"]
+            control("send", "--draft")
+            quotation = next_request()
+            assert "Read the original" in quotation.text and not quotation.recordings()
+            assert sid not in quotation.text and control("status")["pinned_session"] == new_pin
+            quotation.finish("quoted")
+            settled()
+            assert journal.read_bytes() == original_log
+            log(attachments="history focus, shared shortcut, undo, cross-session speech transcript")
             control("focus")
             until(focused, "editor did not return after replay")
             close()

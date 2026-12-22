@@ -137,7 +137,7 @@ impl Controls {
                     .as_ref()
                     .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
                 ..Item::new(
-                    tr("附加所选文件", "Attach selected files"),
+                    tr("附加所选文件或历史消息", "Attach files or past messages"),
                     Command::Capture(Shortcut::Attach, None),
                 )
             },
