@@ -278,7 +278,11 @@ mod tests {
         let path = temp.path().join("offline.png");
         image::RgbaImage::new(2, 2).save(&path)?;
         assert!(picture(&path).is_some());
-        let wide = path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let wide = path
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>();
         // SAFETY: The buffer includes a terminator and remains alive
         // across the synchronous attribute update.
         unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) }?;
