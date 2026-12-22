@@ -105,9 +105,9 @@ fn tools(host: &Host) -> Vec<Tool> {
 
 // Reconstruct only the journal projection, once per connection. Its
 // speech parts use manual commits until the live VAD clock is armed.
-fn previous(history: History, pending: Option<&Pending>) -> Vec<Exchange> {
+fn previous(history: &History, pending: Option<&Pending>) -> Vec<Exchange> {
     let mut parts = vec![];
-    if let Some(goal) = history.goal {
+    if let Some(goal) = &history.goal {
         parts.push(Arc::new(Part::Text {
             text: format!("Previous conversation goal: {goal}"),
         }));
@@ -117,9 +117,11 @@ fn previous(history: History, pending: Option<&Pending>) -> Vec<Exchange> {
             text: format!("Previous checkpoint: {}", history.summary),
         }));
     }
-    for record in history.records {
-        parts.push(Arc::new(Part::Text { text: record.text }));
-        parts.extend(record.input);
+    for record in &history.records {
+        parts.push(Arc::new(Part::Text {
+            text: record.text.clone(),
+        }));
+        parts.extend(record.input.iter().cloned());
     }
     if parts.is_empty() {
         return vec![];
@@ -266,6 +268,47 @@ impl Conversation {
 }
 
 impl Route {
+    // A follow-up can ask for the last word that was actually played.
+    // Keep that clip beside the active utterance whenever both fit with
+    // the fixed prompt, tool evidence and headroom for a new summary.
+    fn keep_from(&self, host: &Host, history: &History, pending: Option<&Pending>) -> u64 {
+        let first = if pending.is_some() {
+            host.request_id
+        } else {
+            host.log.next_id()
+        };
+        let Some(played) = host
+            .log
+            .history
+            .iter()
+            .rev()
+            .find(|e| e.id < first)
+            .filter(|e| e.role == "interrupted" && e.details["playback"] == true)
+        else {
+            return first;
+        };
+        let mut used = self.fixed
+            + self.threshold / 4
+            + core::estimate(history.goal.as_deref().unwrap_or_default())
+            + pending.map_or(0, |p| core::estimate(&p.turn.evidence))
+            + 128;
+        for r in history
+            .records
+            .iter()
+            .rev()
+            .take_while(|r| r.id >= played.id)
+        {
+            used += core::estimate(&r.text)
+                + 8
+                + r.input.iter().map(|p| p.estimated_tokens()).sum::<u64>();
+        }
+        if used < self.threshold {
+            played.id
+        } else {
+            first
+        }
+    }
+
     async fn open(
         &self,
         host: &mut Host,
@@ -275,7 +318,7 @@ impl Route {
         pending: Option<&Pending>,
     ) -> Result<Link> {
         host.check()?;
-        let mut messages = previous(history, pending);
+        let mut messages = previous(&history, pending);
         let size = |items: &[Exchange]| {
             self.fixed + items.iter().map(Exchange::estimated_tokens).sum::<u64>()
         };
@@ -286,10 +329,8 @@ impl Route {
             // Leave the active request and its receipts verbatim. A first
             // turn may have no older records to summarize. Rotating still
             // frees the remote video buffer and prior tool output.
-            let mut earlier = host.history()?;
-            if pending.is_some() {
-                earlier.records.retain(|r| r.id < host.request_id);
-            } else {
+            let first = self.keep_from(host, &history, pending);
+            if pending.is_none() {
                 // An idle rotation archives only completed turns. It
                 // must not leave an active request for recovery to retry.
                 host.request_id = 0;
@@ -297,15 +338,15 @@ impl Route {
             let changed = core::compact::history(
                 &self.client,
                 &host.log.id.clone(),
-                earlier,
-                core::compact::Request::Manual(None),
+                history,
+                core::compact::Request::Before(first),
                 host,
                 &mut stats,
             )
             .await?;
             host.metrics.compactions += usize::from(changed);
             host.metrics.usage.add(stats.usage);
-            messages = previous(host.history()?, pending);
+            messages = previous(&host.history()?, pending);
         }
         // Only a new main socket can see retained frames, never the
         // summarizer. Restore them before arming the live microphone clock.

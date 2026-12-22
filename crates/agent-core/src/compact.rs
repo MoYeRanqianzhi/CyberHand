@@ -13,6 +13,7 @@ Use short sections for Goal, Constraints, Progress, Decisions, and Next steps. O
 pub(super) enum Trigger {
     Threshold,
     Overflow,
+    Before(u64),
     Manual(Compact),
     Idle,
 }
@@ -46,6 +47,10 @@ impl<R: Runtime> Store for R {
 
 pub enum Request {
     Manual(Option<String>),
+    /// Compact only records strictly before this journal ID. Preserve
+    /// the newer speech and receipts in their original order, including
+    /// the first retained ID in the checkpoint written by the store.
+    Before(u64),
     Idle,
 }
 
@@ -66,6 +71,7 @@ pub async fn history(
     let mut budget = Budget::new(client);
     let trigger = match mode {
         Request::Manual(focus) => Trigger::Manual(focus.map_or(Compact::Default, Compact::Focus)),
+        Request::Before(id) => Trigger::Before(id),
         Request::Idle => {
             budget.keep = budget.keep.min(transcript.estimated() / 4);
             Trigger::Idle
@@ -493,6 +499,14 @@ impl Transcript {
             .saturating_add(client.live_screen_tokens());
         let (reason, cut) = match &trigger {
             Trigger::Manual(_) => ("manual", self.history.records.len() + self.pairs.len()),
+            Trigger::Before(id) => (
+                "threshold",
+                self.history
+                    .records
+                    .iter()
+                    .take_while(|r| r.id < *id)
+                    .count(),
+            ),
             Trigger::Idle => ("idle", self.cut(budget, true, 0)),
             Trigger::Overflow => ("overflow", self.cut(budget, true, observation)),
             Trigger::Threshold => ("threshold", self.cut(budget, false, observation)),

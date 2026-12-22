@@ -1052,6 +1052,9 @@ mod loopback {
                 if event["type"] == "response.create" {
                     break;
                 }
+                if barge || tool {
+                    assert_ne!(event["audio"], "FQAWABcA");
+                }
                 assert_ne!(event["type"], "input_image_buffer.append");
             }
             send(
@@ -1084,7 +1087,11 @@ mod loopback {
                         evidence |= event.to_string().contains("note.txt")
                     }
                     "input_audio_buffer.append" => {
-                        assert!(event["audio"].as_str().unwrap().starts_with("AgACAAIA"))
+                        if active == 0 {
+                            assert_eq!(event["audio"], "FQAWABcA");
+                        } else {
+                            assert!(event["audio"].as_str().unwrap().starts_with("AgACAAIA"));
+                        }
                     }
                     "input_audio_buffer.commit" => active += 1,
                     _ => panic!("unexpected resumed item"),
@@ -1092,7 +1099,7 @@ mod loopback {
                 checkpoint |= event.to_string().contains("Saved the note.");
             }
             assert_eq!(evidence, tool);
-            assert_eq!(active, usize::from(barge || tool));
+            assert_eq!(active, if barge || tool { 2 } else { 0 });
             assert!(checkpoint);
             send(
                 &mut fresh,
