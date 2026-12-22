@@ -265,6 +265,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 使用绝对路径指定本地状态目录。目录中的 `config.json` 可配置 `cursor.name`、`cursor.detail`、`cursor.enabled` 和 `cursor.required`。颜色、任务、光标标记都在该目录下。物理输入锁由同一用户的进程共享。保留光标期间仍会逐次释放任务日志的写锁，空闲时不采集屏幕。
 
+独立任务用 `Computer::execute` 或 `execute_cancellable` 只截图，且光标策略允许实际关闭光标时，可同时持有共享读锁。显示坐标光标、输入、焦点变更、同一任务日志的写入仍然独占。多步 `begin` 会预留输入能力。不同进程同时取图可用 `cyberhand use --no-cursor screenshot`，先结束仍在持有系统指针的操作。
+
 `Request::new` 在调用进程中解析会话选择。默认创建新任务，设置 `Options.resume` 可按外部 Agent 对话或工作目录恢复。显式指定 `Options.session` 的任务、指针查询和显示器枚举会跳过工作目录解析。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针默认为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
 
 嵌入方可用 `Computer::with_pointer_painter` 自绘坐标指针。传入 `fn(&mut cursor::PointerFrame<'_>)`，在真实指针位置周围调用 `frame.blend([x, y], [r, g, b, a])`。坐标为相对于热点的物理像素，正方向向右和向下，颜色为未预乘的 RGBA。可用范围为热点周围半径 32 个逻辑像素的正方形，按 `frame.scale` 缩放。用 `frame.elapsed` 和 `frame.press` 绘制高光和按下反馈，静止时停止刷新。回调在光标线程运行，应避免阻塞和文件读写。

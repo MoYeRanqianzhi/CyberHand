@@ -1069,12 +1069,27 @@ fn write_record(file: &mut File, record: &impl Serialize) -> Result<u64> {
 }
 
 pub fn coordinate_lock() -> Result<File> {
+    let f = desktop_lock_file()?;
+    f.try_lock().context("coordinate input is busy")?;
+    Ok(f)
+}
+
+/// Independent captures may read at once while excluding a physical
+/// cursor owner, input injection and keyboard focus changes. The session
+/// writer remains exclusive even when the desktop lease is shared.
+pub(crate) fn observation_lock() -> Result<File> {
+    let f = desktop_lock_file()?;
+    f.try_lock_shared().context("coordinate input is busy")?;
+    Ok(f)
+}
+
+fn desktop_lock_file() -> Result<File> {
     // Use the user's cache, independent of the selectable session store.
     let dir: PathBuf = dirs::cache_dir()
         .context("missing user cache directory")?
         .join("cyberhand");
     let path = dir.join("desktop.lock");
-    let acquire = || lock(&path, "coordinate input is busy");
+    let acquire = || private_file(&path, false);
     match acquire() {
         Err(error)
             if error
@@ -1091,6 +1106,54 @@ pub fn coordinate_lock() -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an idle desktop and the shared physical input lease"]
+    async fn concurrent_observers_cannot_inject_input_or_change_the_pointer() -> Result<()> {
+        use crate::{Action, Computer, Options, Request, desktop};
+
+        let home = tempfile::tempdir()?;
+        let pc = Computer::new(home.path().into())?;
+        let observe = || {
+            Action::ScreenshotRegion(desktop::Region {
+                at: [0, 0],
+                size: [8, 8],
+            })
+        };
+        let request = |action, no_cursor| {
+            Request::for_caller(
+                action,
+                Options {
+                    no_cursor,
+                    ..Options::default()
+                },
+                String::new(),
+            )
+        };
+        let first = observation_lock()?;
+        let frame = pc.execute(request(observe(), true)?).await.into_result()?;
+        assert!(frame.jpeg.is_some());
+        assert!(coordinate_lock().is_err());
+        let visible = pc.execute(request(observe(), false)?).await;
+        assert!(
+            visible.info["error"]
+                .as_str()
+                .unwrap()
+                .contains("coordinate input is busy")
+        );
+        let input = Action::Coordinate(desktop::Action::Wait { ms: 0 });
+        let hidden = pc.execute(request(input, true)?).await;
+        assert!(
+            hidden.info["error"]
+                .as_str()
+                .unwrap()
+                .contains("coordinate input is busy")
+        );
+        drop(first);
+        let _writer = coordinate_lock()?;
+        assert!(observation_lock().is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_log_append_cannot_turn_a_stop_into_a_retryable_error() -> Result<()> {

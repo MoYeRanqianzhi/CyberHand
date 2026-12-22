@@ -80,6 +80,13 @@ impl Response {
     }
 }
 
+// A single observation can share a read lease. A task exposed to a host
+// can issue arbitrary later input even if its first action is a screenshot.
+enum Work<'a> {
+    Single(&'a Action),
+    Task(Option<&'a str>),
+}
+
 /// By default a controller owns no physical input lease while idle. Only a
 /// cleanly completed operation can return a native connection to the cache.
 pub struct Computer {
@@ -265,7 +272,14 @@ impl Computer {
             None
         };
         let mut task = self
-            .begin_with_cursor(&options, origin, settings.cursor, None, info, previous)
+            .begin_with_cursor(
+                &options,
+                origin,
+                settings.cursor,
+                Work::Single(&action),
+                info,
+                previous,
+            )
             .await?;
         let watch = matches!(action, Action::Coordinate(_) | Action::Accessibility(_));
         let op = &mut task.operator;
@@ -358,7 +372,7 @@ impl Computer {
             .as_deref()
             .filter(|_| options.input == Input::Coordinate);
         let mut task = self
-            .begin_with_cursor(options, origin, style, goal, info, pointer)
+            .begin_with_cursor(options, origin, style, Work::Task(goal), info, pointer)
             .await?;
         task.continuation = pointer;
         Ok(task)
@@ -369,12 +383,17 @@ impl Computer {
         options: &Options,
         origin: Origin,
         mut style: Cursor,
-        goal: Option<&str>,
+        work: Work<'_>,
         info: &mut Value,
         previous: Option<&connected::Presentation>,
     ) -> Result<Task<'a>> {
         options.validate()?;
         let visible = style.visible(options.no_cursor)?;
+        let (goal, shared) = match work {
+            Work::Task(goal) => (goal, false),
+            Work::Single(Action::Screenshot | Action::ScreenshotRegion(_)) => (None, !visible),
+            Work::Single(_) => (None, false),
+        };
         if let Some(detail) = options.cursor_detail {
             style.detail = detail;
         }
@@ -384,9 +403,15 @@ impl Computer {
             .as_deref()
             .map(cursor::parse_color)
             .transpose()?;
-        // Avoid an unlock/relock gap even on the final hidden action.
+        // A visible capture presents the physical pointer after reading
+        // pixels and must own it exclusively. Never downgrade an inherited
+        // lease, even on the final hidden action of a connection.
         let mut lease = if physical && !previous.as_ref().is_some_and(|link| link.owns_pointer()) {
-            Some(session::coordinate_lock()?)
+            Some(if shared {
+                session::observation_lock()?
+            } else {
+                session::coordinate_lock()?
+            })
         } else {
             None
         };
