@@ -226,13 +226,17 @@ class Xvfb:
         x.XSync(d, False)
         return window
 
-    def check_glass(self, receiver, send, points, width=624):
+    def check_glass(self, receiver, send, points, width=624, center=None):
         def layout():
             left, top, physical, scale = self.editor()
             if abs(physical - width * scale) <= 1:
                 return left, top, scale
 
         left, top, scale = until(layout, "editor did not finish resizing")
+        if center is not None:
+            # The native resize must already include the position. A
+            # second move would retarget the first click by 104 pixels.
+            assert abs(left + round(width * scale) // 2 - center) <= 1, (left, width, center)
         event = (c.c_long * 24)()  # XEvent
         for x, y, through in points:
             px, py = left + round(scale * x), top + round(scale * y)
@@ -1209,17 +1213,19 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             text.finish("text-received")
             settled()
             wake()
+            left, _, width, _ = desk.editor()
+            center = left + width // 2
             gesture("press", "alt+s")
             mode("voice", "listening")
             wait_audio()
             desk.check_glass(receiver, send, [(12, 60, True), (379, 33, True),
-                                              (208, 104, True), (208, 60, False)], width=416)
+                                              (208, 104, True), (208, 60, False)], width=416, center=center)
             mode("voice", "paused")
             gesture("press", "alt+c")
             mode("voice", "listening")
             gesture("press", "alt+s")
             mode("text", "paused")
-            desk.check_glass(receiver, send, [(465, 60, False), (602, 60, True)])
+            desk.check_glass(receiver, send, [(465, 60, False), (602, 60, True)], center=center)
             mode("text", "paused")
             desk.lib.XDestroyWindow(desk.display, receiver)
             log(voice_hit_test="pause and restore editor width")

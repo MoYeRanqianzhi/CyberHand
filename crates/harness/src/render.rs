@@ -92,6 +92,47 @@ enum Presentation {
 }
 
 impl Canvas {
+    /// Both editor modes share one center. Resizing first would briefly
+    /// leave the wider editor's submit button under a text click. Submit
+    /// one native geometry request without changing focus or stacking.
+    pub fn place_editor(
+        &self,
+        window: &Window,
+        layout: &crate::placement::Placement,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.input.display.place_editor(window, layout)
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+            };
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
+                anyhow::bail!("expected a Win32 window");
+            };
+            // SAFETY: The calling UI thread owns this undecorated HWND.
+            // Client and window bounds coincide in physical pixels.
+            let ok = unsafe {
+                SetWindowPos(
+                    raw.hwnd.get() as _,
+                    std::ptr::null_mut(),
+                    layout.position.x,
+                    layout.position.y,
+                    layout.size.width as i32,
+                    layout.size.height as i32,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+    }
+
     pub async fn new(
         window: Arc<Window>,
         line: &Line,

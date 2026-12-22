@@ -52,6 +52,38 @@ impl Display {
         })
     }
 
+    pub fn place_editor(
+        &self,
+        window: &Window,
+        layout: &crate::placement::Placement,
+    ) -> Result<()> {
+        use x11rb::{properties::WmSizeHints, protocol::xproto::ConfigureWindowAux};
+        let id = crate::placement::x11_id(window)?;
+        let size = layout.size;
+        let conn = self.conn.as_ref();
+        // The window is fixed-size in each mode. Preserve the toolkit's
+        // remaining hints, including gravity, when updating both limits.
+        // A window manager can reject the request if the old limits remain.
+        if self.managed {
+            let mut hints = WmSizeHints::get_normal_hints(conn, id)?
+                .reply()?
+                .unwrap_or_default();
+            hints.min_size = Some((size.width as i32, size.height as i32));
+            hints.max_size = hints.min_size;
+            hints.set_normal_hints(conn, id)?.check()?;
+        }
+        conn.configure_window(
+            id,
+            &ConfigureWindowAux::new()
+                .x(layout.position.x)
+                .y(layout.position.y)
+                .width(size.width)
+                .height(size.height),
+        )?
+        .check()?;
+        Ok(())
+    }
+
     pub fn shape(&self, window: &Window, popup: bool, bands: &[Band]) -> Result<()> {
         // Reparenting window managers can keep a rectangular frame above
         // the desktop even when its client has an empty input margin. They

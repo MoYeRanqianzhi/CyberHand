@@ -336,8 +336,7 @@ impl Preview {
             self.window.inner_size().width,
             bounds,
         );
-        let _ = self.window.request_inner_size(layout.size);
-        self.window.set_outer_position(layout.position);
+        self.canvas.place_editor(&self.window, &layout)?;
         self.lens.moved(layout.position);
         self.resize(layout.size, layout.scale)
     }
