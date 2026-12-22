@@ -552,7 +552,7 @@ impl Window {
         );
         let window = Popup::window(events, origin, size, wait, false)?;
         window.set_title("CyberHand show");
-        let bg = Backdrop::behind(&window, scale)?;
+        let bg = Backdrop::behind(&window, scale);
         let mut canvas =
             pollster::block_on(Canvas::new(window.clone(), &line, &bg, &mut frame, gpu))?;
         if let Some(photo) = &photo {

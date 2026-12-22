@@ -36,15 +36,8 @@ impl Lens {
                 bg
             }
             Err(error) => {
-                // The compositor and editing controls can still run if
-                // the display disappears or denies a desktop read.
-                eprintln!("Desktop refraction unavailable: {error:#}");
                 self.sample = None;
-                Backdrop {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![0; 4],
-                }
+                Backdrop::unavailable(error)
             }
         }
     }
@@ -107,12 +100,28 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    // A window may be drawable even when desktop reads are denied. Use
+    // the shader's neutral luminance for contrast and never reuse pixels
+    // from another window. The GPU still needs a nonempty texture.
+    fn unavailable(error: anyhow::Error) -> Self {
+        eprintln!("Desktop refraction unavailable: {error:#}");
+        Self {
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 128, 255],
+        }
+    }
+
     /// Read before mapping the window. An already visible surface would feed
-    /// the lettering and the highlights back through the blur.
-    pub fn behind(window: &Window, scale: f32) -> Result<Self> {
-        let origin = window.inner_position()?;
+    /// the lettering and the highlights back through the blur. Only this
+    /// decorative layer is optional, independent of any image on the card.
+    pub fn behind(window: &Window, scale: f32) -> Self {
         let size = window.inner_size();
-        Self::sample([origin.x, origin.y], size.width, size.height, scale)
+        window
+            .inner_position()
+            .map_err(anyhow::Error::from)
+            .and_then(|p| Self::sample([p.x, p.y], size.width, size.height, scale))
+            .unwrap_or_else(Self::unavailable)
     }
 
     // The central voice strip may expand into the full text editor.

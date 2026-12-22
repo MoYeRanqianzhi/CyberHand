@@ -90,7 +90,7 @@ impl TrayMenu {
         } else {
             // A hidden editor still owns a compiled pipeline, but no
             // backdrop or glyph mask suitable for use by the tray.
-            let bg = crate::glass::Backdrop::behind(&window, self.scale)?;
+            let bg = crate::glass::Backdrop::behind(&window, self.scale);
             self.line.width = contents.width;
             self.line.height = contents.height;
             self.line.mask = contents.mask;

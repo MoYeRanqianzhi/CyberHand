@@ -266,7 +266,7 @@ impl Canvas {
         let bg = if frame.live() {
             None
         } else {
-            Some(Backdrop::behind(&window, frame.scale)?)
+            Some(Backdrop::behind(&window, frame.scale))
         };
         let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
         let instance = &renderer.gpu.instance;
