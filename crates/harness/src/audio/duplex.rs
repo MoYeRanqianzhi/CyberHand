@@ -671,6 +671,13 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_retries_a_rejected_reply_once_without_repeating_the_tool() -> Result<()> {
+        exercise(Scenario::Overflow).await?;
+        exercise(Scenario::RepeatedOverflow).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_barge_in_at_high_pressure_preserves_the_new_utterance() -> Result<()> {
         exercise(Scenario::BargeBudget).await
     }
@@ -716,6 +723,8 @@ mod loopback {
         Interrupt,
         Preamble,
         ToolBudget,
+        Overflow,
+        RepeatedOverflow,
         BargeBudget,
         Preempt,
         Disconnect,
@@ -853,7 +862,8 @@ mod loopback {
             }
             turn(&mut ws, "a", 0).await?;
             let barge = scenario == Scenario::BargeBudget;
-            let tool = matches!(scenario, Scenario::ToolBudget | Scenario::Preempt);
+            let overflow = matches!(scenario, Scenario::Overflow | Scenario::RepeatedOverflow);
+            let tool = overflow || matches!(scenario, Scenario::ToolBudget | Scenario::Preempt);
             speech(&mut ws, "a", "unheard", if barge { 55000 } else { 42 }).await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
@@ -980,7 +990,7 @@ mod loopback {
                 output.push(json!({"type":"function_call","status":"completed","call_id":"file","name":"write",
                     "arguments":json!({"path":"note.txt","content":"blue"}).to_string()}));
                 send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed",
-                    "usage":{"input_tokens":if tool {65000} else {500},"output_tokens":256},"output":output}})).await?;
+                    "usage":{"input_tokens":if tool && !overflow {65000} else {500},"output_tokens":256},"output":output}})).await?;
             }
             if preamble {
                 assert_eq!(observed.recv().await, Some("playing"));
@@ -1005,6 +1015,17 @@ mod loopback {
                     return Ok(());
                 }
                 tick.send(None).await?;
+            }
+            if overflow {
+                let result = read(&mut ws).await?;
+                assert_eq!(result["item"]["type"], "function_call_output");
+                assert_eq!(result["item"]["call_id"], "file");
+                assert_eq!(read(&mut ws).await?["type"], "response.create");
+                send(
+                    &mut ws,
+                    json!({"type":"error","error":{"code":"context_length_exceeded"}}),
+                )
+                .await?;
             }
             if !tool && !barge {
                 let result = read(&mut ws).await?;
@@ -1130,6 +1151,18 @@ mod loopback {
                     );
                 } else {
                     assert_eq!(read(&mut fresh).await?["type"], "response.create");
+                    if scenario == Scenario::RepeatedOverflow {
+                        send(
+                            &mut fresh,
+                            json!({"type":"error","error":{"code":"context_length_exceeded"}}),
+                        )
+                        .await?;
+                        assert!(matches!(
+                            fresh.next().await,
+                            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                        ));
+                        return Ok(());
+                    }
                     send(
                         &mut fresh,
                         json!({"type":"response.created","response":{"id":"new"}}),
@@ -1158,6 +1191,13 @@ mod loopback {
         served?;
         if scenario == Scenario::Backlog {
             assert_eq!(report.unwrap_err().to_string(), "duplex upload fell behind");
+            return Ok(());
+        }
+        if scenario == Scenario::RepeatedOverflow {
+            assert_eq!(
+                report.unwrap_err().to_string(),
+                "duplex context full after compaction"
+            );
             return Ok(());
         }
         let report = report?;

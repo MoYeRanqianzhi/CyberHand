@@ -158,6 +158,7 @@ struct Pending {
 struct Turn {
     chain: usize,
     evidence: String,
+    overflowed: bool,
 }
 
 impl Turn {
@@ -690,6 +691,18 @@ impl Call<'_> {
                 DuplexEvent::Speaking { .. } | DuplexEvent::Interrupted => {
                     self.interrupt(host, event)?;
                 }
+                DuplexEvent::ContextFull(ticket) => {
+                    // The provider can tokenize audio and frames more
+                    // heavily than the estimate. Only an explicit refusal
+                    // before output allows one retry of this same reply.
+                    let mut turn = self
+                        .turn
+                        .take()
+                        .context("missing rejected duplex request")?;
+                    ensure!(!turn.overflowed, "duplex context full after compaction");
+                    turn.overflowed = true;
+                    return Ok(Some(Pending { ticket, turn }));
+                }
                 DuplexEvent::Committed { end_ms, reply } => {
                     let wav = self.device.commit(end_ms)?;
                     let model = &host.env.config.models[&host.profile];
@@ -778,6 +791,7 @@ impl Call<'_> {
                         host.log.record("assistant", &transcript)?;
                     }
                     let batch = continuation.context("missing duplex tool continuation")?;
+                    turn.overflowed = false;
                     turn.chain += 1;
                     ensure!(turn.chain <= 256, "duplex tool turn limit reached");
                     let (result, evidence) = tokio::select! {

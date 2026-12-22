@@ -41,6 +41,10 @@ pub enum DuplexEvent {
     },
     Audio(Vec<u8>),
     Interrupted,
+    /// An explicit context rejection before any audio or tool delivery
+    /// permits a smaller request on a fresh socket. No transport failure
+    /// or unconfirmed cancellation can authorize this retry.
+    ContextFull(DuplexCheckpoint),
     Completed {
         /// A spoken preamble may accompany a tool batch, even if the
         /// provider omitted its transcript. It still owns the renderer.
@@ -60,8 +64,8 @@ pub struct DuplexContinuation {
     ready: oneshot::Sender<()>,
 }
 
-/// A single unsent response issued before a socket rotation.
-/// Neither a cancelled continuation nor one sent over the wire qualifies.
+/// A single outstanding reply, either unsent or explicitly rejected for
+/// exceeded context before delivery. Ambiguous writes never qualify.
 pub struct DuplexCheckpoint(Arc<str>);
 
 /// Identity comes from an assistant message on this connection. The
@@ -290,7 +294,7 @@ impl DuplexOutput {
         (self.turns.retire() == Some(false)).then(|| DuplexCheckpoint(self.turns.owner.clone()))
     }
 
-    /// Move one unsent reply across a checkpoint. The old socket
+    /// Move one outstanding reply across a checkpoint. The old socket
     /// must already be gone. Its tool IDs are invalid on the new socket,
     /// whose restored history carries the completed results as evidence.
     pub fn resume(&mut self, prior: DuplexCheckpoint) -> Result<DuplexContinuation> {
@@ -342,7 +346,11 @@ impl DuplexOutput {
             match packet {
                 Message::Ping(_) | Message::Pong(_) => continue,
                 Message::Text(data) => {
-                    if let Some(event) = self.turns.receive(parse(&data)?)? {
+                    let parsed = match parse(&data) {
+                        Err(e) if e.is::<crate::ContextOverflow>() => return self.turns.overflow(),
+                        other => other?,
+                    };
+                    if let Some(event) = self.turns.receive(parsed)? {
                         return Ok(event);
                     }
                 }
@@ -383,6 +391,21 @@ fn identity(value: &Value) -> Result<&str> {
 }
 
 impl Turns {
+    fn overflow(&mut self) -> Result<DuplexEvent> {
+        // Never use a background buffer error, a correction or a partial
+        // delivery as a grant to repeat an accepted request.
+        if self.playback.is_none()
+            && self.deleting.is_none()
+            && self.speech.is_none()
+            && (self.generation.take().is_some() || self.retire() == Some(true))
+        {
+            return Ok(DuplexEvent::ContextFull(DuplexCheckpoint(
+                self.owner.clone(),
+            )));
+        }
+        Err(crate::ContextOverflow.into())
+    }
+
     // None means there was no outstanding grant. The receiver's close
     // and try_recv pair distinguishes a revoked grant from a writer that
     // already crossed the send boundary, even across separate executors.
@@ -490,7 +513,7 @@ impl Turns {
                 }
             }
             _ if kind.starts_with("response.") => {
-                let id = identity(if kind == "response.done" {
+                let id = identity(if matches!(kind, "response.done" | "response.failed") {
                     &event["response"]["id"]
                 } else {
                     &event["response_id"]
@@ -503,6 +526,13 @@ impl Turns {
                     .as_mut()
                     .context("missing duplex response")?;
                 ensure!(g.id == id, "unrelated duplex response");
+                if (kind == "response.failed"
+                    || kind == "response.done" && event["response"]["status"] == "failed")
+                    && (crate::decode::overflow(&event["response"]["error"])
+                        || crate::decode::overflow(&event["response"]["status_details"]["error"]))
+                {
+                    return self.overflow().map(Some);
+                }
                 match kind {
                     "response.output_item.added" if event["item"]["type"] == "message" => {
                         ensure!(
@@ -604,6 +634,27 @@ impl Turns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_rejection_requires_an_outstanding_reply_without_audio() -> Result<()> {
+        let mut turns = Turns::default();
+        assert!(turns.overflow().is_err());
+        let ticket = turns.authorize(vec![]);
+        ticket.ready.send(()).unwrap();
+        turns.receive(json!({"type":"response.created","response":{"id":"r"}}))?;
+        let rejected = json!({"type":"response.failed","response":{"id":"r","error":{"code":"context_length_exceeded"}}});
+        assert!(matches!(
+            turns.receive(rejected.clone())?,
+            Some(DuplexEvent::ContextFull(_))
+        ));
+        assert!(turns.overflow().is_err());
+        let ticket = turns.authorize(vec![]);
+        ticket.ready.send(()).unwrap();
+        turns.receive(json!({"type":"response.created","response":{"id":"r"}}))?;
+        turns.receive(json!({"type":"response.audio.delta","response_id":"r","delta":"AQI=","item_id":"playing"}))?;
+        assert!(turns.receive(rejected).is_err());
+        Ok(())
+    }
 
     #[test]
     fn speech_revokes_an_unsent_reply_or_retires_the_unidentified_response() -> Result<()> {
