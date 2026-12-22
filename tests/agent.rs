@@ -2350,7 +2350,7 @@ async fn hosted_search_uses_only_the_selected_protocol() -> Result<()> {
             "local/messages" => {
                 assert_eq!(r.path, "/v1/messages");
                 assert!(r.has("web_search"));
-                r.answer(json!({"stop_reason":"tool_use","content":[{"type":"server_tool_use","id":"srv","name":"web_search","input":{"query":"x"}},
+                r.answer(json!({"stop_reason":"tool_use","usage":{"server_tool_use":{"web_search_requests":2}},"content":[{"type":"server_tool_use","id":"srv","name":"web_search","input":{"query":"x"}},
                     {"type":"web_search_tool_result","tool_use_id":"srv","content":[{"url":url}]},
                     {"type":"tool_use","name":"handoff","id":"final","input":args}]})).await?;
             }
@@ -2363,6 +2363,12 @@ async fn hosted_search_uses_only_the_selected_protocol() -> Result<()> {
         }
         let result = end(child, true).await?;
         assert_eq!(result["sources"], json!([url]));
+        // A citation does not imply a billable request. Only one peer
+        // explicitly reported a counter, independent of the URL count.
+        assert_eq!(
+            result["usage"]["web_search_requests"].as_u64(),
+            (profile == "local/messages").then_some(2)
+        );
         assert_eq!(result["message"], "verified");
     }
     Ok(())

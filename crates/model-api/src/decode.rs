@@ -214,6 +214,18 @@ impl Decoder {
         self.finish()
     }
 
+    fn server_usage(&mut self, usage: &Value) {
+        // Usage events are cumulative within a turn. A later partial
+        // event may omit a counter reported by an earlier event.
+        let tools = &usage["server_tool_use"];
+        if let Some(n) = tools["web_search_requests"].as_u64() {
+            self.usage.web_search_requests = n;
+        }
+        if let Some(n) = tools["web_fetch_requests"].as_u64() {
+            self.usage.web_fetch_requests = n;
+        }
+    }
+
     fn chat(&mut self, v: &Value, stream: bool) -> Result<()> {
         let usage = &v["usage"];
         if usage.is_object() {
@@ -225,7 +237,9 @@ impl Decoder {
                     .as_u64()
                     .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
                     .unwrap_or_default(),
+                ..self.usage
             };
+            self.server_usage(usage);
         }
         let choices = v["choices"].as_array().context("missing model choices")?;
         if stream && choices.is_empty() && usage.is_object() {
@@ -251,6 +265,13 @@ impl Decoder {
         let msg = &choice[if stream { "delta" } else { "message" }];
         ensure!(msg.is_object(), "missing model reply");
         self.sources(&msg["annotations"]);
+        // The server already performed these operations. Keep provenance
+        // from its results, never reissue them as local function calls.
+        for call in msg["server_tool_calls"].as_array().into_iter().flatten() {
+            if call["type"] == "deepseek_web_search" {
+                self.sources(&call["results"]);
+            }
+        }
         if !msg["content"].is_null() {
             self.text(&msg["content"])?;
         }
@@ -339,7 +360,9 @@ impl Decoder {
             cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .unwrap_or_default(),
+            ..Default::default()
         };
+        self.server_usage(usage);
         if v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens" {
             return Err(OutputLimit(self.usage).into());
         }
@@ -406,6 +429,7 @@ impl Decoder {
     }
 
     fn message_usage(&mut self, v: &Value) {
+        self.server_usage(v);
         // Delta usage is cumulative, but providers omit unchanged fields.
         // Recompute the inclusive input sum without losing cached tokens.
         if let Some(n) = v["input_tokens"].as_u64() {
@@ -558,6 +582,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_hosted_search_counts_once_and_keeps_only_source_urls() -> Result<()> {
+        for stream in [false, true] {
+            let mut decoder = Decoder::new(Api::Chat);
+            let msg = json!({
+                "server_tool_calls":[{"type":"deepseek_web_search","id":"search","results":[
+                    {"url":"https://example.org/a","snippet":"not a local command"},
+                    {"url":"https://example.org/b"}]}],
+                "annotations":[{"url":"https://example.org/a"}],
+                "tool_calls":[{"index":0,"id":"done","type":"function",
+                    "function":{"name":"handoff","arguments":"{}"}}]
+            });
+            let usage = json!({"prompt_tokens":12,"completion_tokens":4,
+                "server_tool_use":{"web_search_requests":3,"web_fetch_requests":1}});
+            if stream {
+                decoder.consume(
+                    json!({"choices":[{"delta":msg, "finish_reason":"tool_calls"}]}),
+                    true,
+                )?;
+                decoder.consume(json!({"choices":[],"usage":usage}), true)?;
+                decoder.chat_done()?;
+            } else {
+                decoder.consume(
+                    json!({"choices":[{"message":msg,"finish_reason":"tool_calls"}],"usage":usage}),
+                    false,
+                )?;
+            }
+            let Some(Event::Done { batch, usage }) = decoder.queue.pop_front() else {
+                panic!()
+            };
+            assert_eq!(batch.calls.len(), 1);
+            assert_eq!(batch.calls[0].name, "handoff");
+            assert_eq!(
+                batch.sources,
+                ["https://example.org/a", "https://example.org/b"]
+            );
+            assert_eq!(
+                (usage.web_search_requests, usage.web_fetch_requests),
+                (3, 1)
+            );
+            let mut sum = usage;
+            sum.add(usage);
+            assert_eq!((sum.web_search_requests, sum.web_fetch_requests), (6, 2));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hosted_search_does_not_turn_into_a_local_function() -> Result<()> {
         let mut decoder = Decoder::new(Api::Anthropic);
         for part in [
@@ -646,7 +717,8 @@ mod tests {
                 input_tokens: 8100,
                 cached_input_tokens: 7900,
                 cache_write_tokens: 100,
-                output_tokens: 3
+                output_tokens: 3,
+                ..Default::default()
             }
         );
     }

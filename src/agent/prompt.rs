@@ -182,7 +182,17 @@ impl Host {
             writeln!(text, "Cache writes: {} tokens", u.cache_write_tokens).unwrap();
         }
         if let Some(cost) = model.cost.as_ref().and_then(|price| cost(price, u)) {
-            writeln!(text, "Total cost: ${cost:.6} (estimated)").unwrap();
+            // The model catalog prices tokens. A hosted search can have
+            // a separate price that cannot be inferred from token usage.
+            if u.web_search_requests > 0 || u.web_fetch_requests > 0 {
+                writeln!(
+                    text,
+                    "Estimated token cost: ${cost:.6} (excludes hosted tools)"
+                )
+                .unwrap();
+            } else {
+                writeln!(text, "Total cost: ${cost:.6} (estimated)").unwrap();
+            }
         }
         // Active IDs remain actionable even across a model-written summary.
         for (id, job) in &self.jobs {

@@ -53,6 +53,7 @@ fn usage(response: &Value) -> Usage {
         cached_input_tokens: usage["input_token_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or_default(),
+        ..Default::default()
     }
 }
 

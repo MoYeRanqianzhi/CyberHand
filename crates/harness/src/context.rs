@@ -326,6 +326,16 @@ impl App {
             };
             add("缓存命中", "Cached input", hits);
             add("写入缓存", "Cache writes", number(u.cache_write_tokens));
+            if u.web_search_requests > 0 {
+                add(
+                    "服务端搜索",
+                    "Hosted searches",
+                    number(u.web_search_requests),
+                );
+            }
+            if u.web_fetch_requests > 0 {
+                add("服务端抓取", "Hosted fetches", number(u.web_fetch_requests));
+            }
             add("推理轮数", "Turns", m.turns.to_string());
             add("重试", "Retries", m.retries.to_string());
             add("压缩", "Compactions", m.compactions.to_string());

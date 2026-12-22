@@ -223,6 +223,44 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn native_chat_search_follows_the_configured_endpoint() -> Result<()> {
+        let mut model: Model = serde_json::from_value(json!({
+            "id":"deepseek-v4.1-flash", "type":"chat","tools":true,
+            "base_url":"https://api.deepseek.com/v1", "input":["text"], "output":["text"]
+        }))?;
+        let tools = [Tool {
+            name: "handoff".into(),
+            description: "Finish".into(),
+            parameters: json!({"type":"object"}),
+        }];
+        let mut prompt = Prompt {
+            instructions: "System",
+            user: "Question",
+            history: &[],
+            exchanges: &VecDeque::new(),
+            observation: None,
+            tools: &tools,
+        };
+        let question = || {
+            vec![Part::Text {
+                text: "Question".into(),
+            }]
+        };
+        let direct = Client::for_agent(&model, None, None, question(), true)?;
+        let body = direct.payload(&prompt, None)?;
+        assert_eq!(body["tools"][1], json!({"type":"deepseek_web_search"}));
+        assert!(body.get("web_search_options").is_none());
+        model.base_url = "https://api.deepseek.com.example.org/v1".into();
+        let gateway = Client::for_agent(&model, None, None, question(), true)?;
+        let body = gateway.payload(&prompt, None)?;
+        assert!(body["web_search_options"].is_object());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        prompt.tools = &[];
+        assert!(direct.payload(&prompt, None)?.get("tools").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn verify_modalities_before_encoding_and_omit_media_from_summaries() -> Result<()> {
         // Start with a known vision profile, independent of catalog ordering.
         let model = &mut serde_json::from_value::<Model>(json!({

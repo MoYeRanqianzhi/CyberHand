@@ -782,7 +782,9 @@ Agent 可先用 `read` 查看当前会话日志。文本视图省略音频正文
 
 ### 搜索、MCP 和 Skill
 
-在 `models.json` 的具体模型上设置 `"web_search": true` 可启用该部署的服务端搜索。主模型和子代理分别按自身配置选择。仅在未声明该能力且设置了 `agent.search` 时才提供外部 `websearch`。原生搜索失败不会自动改向另一家服务发送查询。返回的 `sources` 汇总本次任务中主模型和已返回的子代理从服务和网页工具获得的网址，去重后最多 128 条。
+在 `models.json` 的具体模型上设置 `"web_search": true` 可启用该部署的服务端搜索。Chat 直连 `api.deepseek.com` 使用 `deepseek_web_search`，其他 Chat 地址使用 `web_search_options`。主模型和子代理分别按自身配置选择。仅在未声明该能力且设置了 `agent.search` 时才提供外部 `websearch`。原生搜索失败不会自动改向另一家服务发送查询。
+
+返回的 `sources` 汇总本次任务中主模型和已返回的子代理从服务和网页工具获得的网址，去重后最多 128 条。`usage.web_search_requests` 和 `usage.web_fetch_requests` 只统计主模型服务端明确上报的调用，未上报或为零时省略。子代理和独立的网页工具另计。网址数量不能推算费用，实际费用以各服务商账单为准。
 
 `webfetch` 可直接打开网址。默认只获取公开 HTTP(S) 地址的文本内容，逐次检查重定向，响应上限 2 MiB。设置 `agent.fetch` 后，网址交给指定服务读取。`search` 和 `fetch` 分别使用兼容 DeepSeek 的 `POST /search` 和 `POST /fetch` 接口，各自指定 API 根地址和密钥环境变量，不会借用模型凭据。
 

@@ -192,6 +192,15 @@ impl Client {
             // Provider-hosted calls are executed during inference. They have
             // no local function handler, including during transcript replay.
             match self.api {
+                // A model name can also appear behind an OpenAI-compatible
+                // gateway. Only the actual DeepSeek endpoint opts into its
+                // server tool wire format. External fetch stays independent.
+                Api::Chat if self.endpoint.host_str() == Some("api.deepseek.com") => {
+                    body["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"deepseek_web_search"}));
+                }
                 Api::Chat => body["web_search_options"] = json!({}),
                 Api::Openai => {
                     body["tools"]

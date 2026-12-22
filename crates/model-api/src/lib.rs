@@ -196,7 +196,7 @@ pub struct Prompt<'a> {
     pub tools: &'a [Tool],
 }
 
-/// Token counts as reported by the provider. Input includes cached input.
+/// Counts as reported by the provider. Input includes cached input.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Usage {
@@ -204,13 +204,19 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
     /// Cache creation is included in input_tokens and may have a separate price.
-    #[serde(skip_serializing_if = "no_writes")]
+    #[serde(skip_serializing_if = "zero")]
     pub cache_write_tokens: u64,
+    /// Only explicitly metered server tools. Neither citations nor function
+    /// calls tell us how many searches the provider actually performed.
+    #[serde(skip_serializing_if = "zero")]
+    pub web_search_requests: u64,
+    #[serde(skip_serializing_if = "zero")]
+    pub web_fetch_requests: u64,
 }
 
-// Keep the original usage receipt for protocols without cache-write billing.
-fn no_writes(tokens: &u64) -> bool {
-    *tokens == 0
+// Omit optional counters when the provider has no usage to report.
+fn zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl Usage {
@@ -223,6 +229,12 @@ impl Usage {
         self.cached_input_tokens = self
             .cached_input_tokens
             .saturating_add(other.cached_input_tokens);
+        self.web_search_requests = self
+            .web_search_requests
+            .saturating_add(other.web_search_requests);
+        self.web_fetch_requests = self
+            .web_fetch_requests
+            .saturating_add(other.web_fetch_requests);
     }
 }
 

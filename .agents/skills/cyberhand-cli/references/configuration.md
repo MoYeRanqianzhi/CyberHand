@@ -59,4 +59,6 @@ For continuous video set `"supports_skydive":true`, include `video` in `input` a
 }
 ```
 
-Point `skills` to a skill directory or its parent. Relative paths start at the configuration home. MCP uses stdio. Set `"web_search":true` on a capable model for native search. External services use DeepSeek-compatible `/search` and `/fetch` endpoints. Omit `fetch` for direct public web reads.
+Point `skills` to a skill directory or its parent. Relative paths start at the configuration home. MCP uses stdio.
+
+Set `"web_search":true` on a capable model for hosted search. Direct DeepSeek Chat uses `deepseek_web_search`. Other Chat gateways must support `web_search_options`. With hosted search off, configure `agent.search` to expose `websearch`. Use separate credentials for DeepSeek-compatible `/search` and `/fetch` services. The DeepSeek base URL for those endpoints is `https://api.deepseek.com/v1/tools`. Omit `fetch` for direct public web reads. The main model's optional usage counters exclude independent services and child agents.
