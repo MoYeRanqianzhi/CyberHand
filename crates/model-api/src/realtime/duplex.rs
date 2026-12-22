@@ -594,6 +594,16 @@ impl Turns {
                     return self.overflow().map(Some);
                 }
                 match kind {
+                    // A tool can be announced alongside a spoken preamble
+                    // long before response.done. Deleting the message alone
+                    // would leave a dangling call in the provider's history.
+                    "response.output_item.added" | "response.output_item.done"
+                        if event["item"]["type"] == "function_call" =>
+                    {
+                        self.pending_tools = true;
+                    }
+                    "response.function_call_arguments.delta"
+                    | "response.function_call_arguments.done" => self.pending_tools = true,
                     "response.output_item.added" if event["item"]["type"] == "message" => {
                         ensure!(
                             event["item"]["role"] == "assistant",
@@ -624,8 +634,12 @@ impl Turns {
                         let response = &mut event["response"];
                         if response["status"] == "cancelled" {
                             if let Some(items) = response["output"].as_array() {
-                                for item in items.iter().filter(|i| i["type"] == "message") {
-                                    self.message(&item["id"])?;
+                                for item in items {
+                                    match item["type"].as_str() {
+                                        Some("message") => self.message(&item["id"])?,
+                                        Some("function_call") => self.pending_tools = true,
+                                        _ => {}
+                                    }
                                 }
                             }
                             return Ok(Some(DuplexEvent::Interrupted));
@@ -713,6 +727,41 @@ mod tests {
         turns.receive(json!({"type":"response.created","response":{"id":"r"}}))?;
         turns.receive(json!({"type":"response.audio.delta","response_id":"r","delta":"AQI=","item_id":"playing"}))?;
         assert!(turns.receive(rejected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_streaming_tool_requires_restore_in_either_event_order() -> Result<()> {
+        for partial in [
+            Some(
+                json!({"type":"response.output_item.added","response_id":"r","item":{"type":"function_call"}}),
+            ),
+            Some(
+                json!({"type":"response.function_call_arguments.delta","response_id":"r","delta":"{"}),
+            ),
+            None,
+        ] {
+            let mut turns = Turns::default();
+            let reply = turns.authorize(vec![]);
+            reply.ready.send(()).unwrap();
+            turns.receive(json!({"type":"response.created","response":{"id":"r"}}))?;
+            turns.receive(json!({"type":"response.audio.delta","response_id":"r","item_id":"a","delta":"AQI="}))?;
+            let interrupted = if let Some(chunk) = partial {
+                assert!(turns.receive(chunk)?.is_none());
+                turns.receive(json!({"type":"input_audio_buffer.speech_started","item_id":"b","audio_start_ms":40}))?
+            } else {
+                turns.receive(
+                    json!({"type":"response.done","response":{"id":"r","status":"cancelled",
+                    "output":[{"type":"message","id":"a"},{"type":"function_call"}]}}),
+                )?
+            };
+            assert!(matches!(
+                interrupted,
+                Some(DuplexEvent::Speaking { .. } | DuplexEvent::Interrupted)
+            ));
+            assert_eq!(turns.playback, Some(Some("a".into())));
+            assert!(turns.pending_tools && turns.continuation.is_none());
+        }
         Ok(())
     }
 
