@@ -186,6 +186,21 @@ impl Computer {
         Ok(Some(grant))
     }
 
+    /// Bind a read-only video source to the primary monitor using the host's
+    /// existing desktop permission. No pointer reservation, input device or
+    /// desktop journal is needed. Open the reader on its capture thread.
+    pub async fn primary_capture_source(&self) -> Result<desktop::CaptureSource> {
+        let desktop = Desktop::open()?;
+        #[cfg(target_os = "linux")]
+        if let Some(grant) = self.host_grant().await? {
+            desktop
+                .wayland()
+                .context("Wayland desktop changed")?
+                .bind(grant)?;
+        }
+        desktop.capture_source().await
+    }
+
     /// Listen across tasks, including revocation of an idle Wayland grant.
     /// Use a fresh token for each listener. Individual operations still
     /// need [Operator::run_until_stopped] or [Task::perform_batch].

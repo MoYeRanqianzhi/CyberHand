@@ -74,6 +74,10 @@ pub enum Operation {
         /// Add guidance only to this running request from status.
         #[arg(long, value_name = "REQUEST_ID")]
         steer: Option<String>,
+        /// Stream the primary screen to the selected model for this task only.
+        #[arg(long, conflicts_with = "steer")]
+        #[serde(default)]
+        live_screen: bool,
     },
     /// Insert local files at the draft caret without sending it.
     Attach {
@@ -551,14 +555,24 @@ impl Drop for Server {
 }
 
 impl App {
-    fn submit_remote(
+    pub(super) fn submit_message(
         &mut self,
         text: Option<String>,
         files: Vec<PathBuf>,
         draft: bool,
         steer: Option<String>,
+        live_screen: bool,
     ) -> Result<(), &'static str> {
-        use runtime::{Draft, Fragment};
+        use runtime::{Draft, Fragment, Submission};
+        let mode = match (steer.is_some(), live_screen) {
+            (true, true) => return Err("invalid_input"),
+            (true, false) => Submission::Steer,
+            (false, true) if self.controls.live_screen_endpoint().is_none() => {
+                return Err("unsupported_live_screen");
+            }
+            (false, true) => Submission::LiveScreen,
+            (false, false) => Submission::Start,
+        };
         if self.engine.preparing
             || self.engine.dictation.is_some()
             || self.context.busy()
@@ -610,7 +624,7 @@ impl App {
                     parts,
                     recording: None,
                 },
-                steer.is_some(),
+                mode,
             )
             .map_err(|_| "cannot_submit")?;
         self.engine.preserve_draft = !draft;
@@ -654,20 +668,21 @@ impl App {
         };
         // An open endpoint can still be negotiating the input format or
         // draining old packets. Only accepted samples make a take usable.
-        let (recorder, ready) = if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take())
-        {
-            (view.recording(), view.recording_ready())
-        } else {
-            let editor = self
-                .preview
-                .as_ref()
-                .map(|v| &v.recorder)
-                .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
-            (
-                input.device_state(),
-                editor.is_some_and(|r| r.snapshot().ready),
-            )
-        };
+        let (recorder, ready, live_audio) =
+            if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take()) {
+                (view.recording(), view.recording_ready(), view.live_audio())
+            } else {
+                let editor = self
+                    .preview
+                    .as_ref()
+                    .map(|v| &v.recorder)
+                    .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
+                (
+                    input.device_state(),
+                    editor.is_some_and(|r| r.snapshot().ready),
+                    editor.is_some_and(audio::Recorder::live_audio),
+                )
+            };
         let recording = match recorder {
             audio::State::Off => "off",
             audio::State::Listening => "listening",
@@ -697,6 +712,12 @@ impl App {
             .map(|(attempt, delay)| json!({"attempt":attempt,"delay_ms":delay.as_millis()}));
         let waiting = self.pending_question();
         let compaction = self.compaction_state();
+        let duplex = self.engine.duplex();
+        // These indicators describe capture for sharing. Buffering still
+        // collects samples and any authorized frames for later upload.
+        // A network outage must never make the microphone look disabled.
+        let calling = duplex.is_some_and(|s| s != audio::duplex::State::Connecting)
+            && self.engine.run.as_ref().is_some_and(|run| !run.stopping);
         let mut status = json!({
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
@@ -704,14 +725,14 @@ impl App {
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
+            "live_screen":self.engine.sharing_desktop() && !waiting && (duplex.is_none() || calling),
+            "live_audio":live_audio || calling, "duplex":duplex,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
-            "smooth_pointer":c.app.smooth_pointer,
-            "keep_open_after_send":c.app.keep_open_after_send, "auto_record_next_turn":c.app.auto_record_next_turn,
-            "next_recording_pending":input.next_take_pending(),
-            "voice_input":voice, "input_mode":mode, "recording":recording, "recording_ready":ready,
+            "voice_input":voice, "input_mode":if duplex.is_some() {"duplex"}else{mode},
+            "recording":if calling {"listening"}else{recording}, "recording_ready":ready,
             "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
             "wake_state":self.wake_state(), "wake_failed":self.voice_failed,
             "transcribing":self.engine.dictation.is_some(),
@@ -732,6 +753,10 @@ impl App {
         status["timeline"] = json!(self.preview.as_ref().and_then(|v| v.panel.timeline_scope()));
         status["replaying"] = json!(self.replaying());
         status["attachments"] = json!(input.files.len());
+        status["smooth_pointer"] = json!(c.app.smooth_pointer);
+        status["keep_open_after_send"] = json!(c.app.keep_open_after_send);
+        status["auto_record_next_turn"] = json!(c.app.auto_record_next_turn);
+        status["next_recording_pending"] = json!(input.next_take_pending());
         status
     }
 
@@ -808,8 +833,9 @@ impl App {
                 attach,
                 draft,
                 steer,
+                live_screen,
             } => {
-                match self.submit_remote(text, attach, draft, steer) {
+                match self.submit_message(text, attach, draft, steer, live_screen) {
                     // A successful spawn does not prove that attachments
                     // or model modalities passed validation. Acknowledge
                     // only when the agent has actually accepted the turn.
@@ -828,7 +854,8 @@ impl App {
                         || v.panel.settings
                         || (focus && v.showcase.is_some())
                 });
-                if self.engine.preparing
+                if self.engine.duplex().is_some()
+                    || self.engine.preparing
                     || self.engine.dictation.is_some()
                     || editing
                     || (focus && self.pending_question())
@@ -1235,9 +1262,20 @@ mod tests {
                     attach: vec![],
                     draft: true,
                     steer: None,
+                    live_screen: false,
                 },
             ),
             (vec!["question"], Operation::Question),
+            (
+                vec!["send", "--live-screen", "look"],
+                Operation::Send {
+                    text: Some("look".into()),
+                    attach: vec![],
+                    draft: false,
+                    steer: None,
+                    live_screen: true,
+                },
+            ),
             (
                 vec!["mic"],
                 Operation::Mic {
@@ -1377,6 +1415,8 @@ mod tests {
             vec!["chh", "shortcut", "wake", "--interval-ms", "30"],
             vec!["chh", "glass-cursor", "yes"],
             vec!["chh", "send", "--draft", "new"],
+            vec!["chh", "send", "--desktop-video", "look"],
+            vec!["chh", "send", "--live-screen", "--steer", "id", "new"],
             vec!["chh", "messages", "--attach"],
             vec!["chh", "messages", "id", "--attach", "--play"],
             vec!["chh", "messages", "id", "--attach", "--timeline"],

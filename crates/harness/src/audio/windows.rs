@@ -115,6 +115,27 @@ fn endpoint(devices: &IMMDeviceEnumerator, selected: Option<&str>) -> Result<IMM
     }
 }
 
+/// Use the endpoint's communications processing when available. An
+/// endpoint without acoustic echo cancellation can still use a headset.
+fn communications(client: &IAudioClient) -> Result<()> {
+    use windows::Win32::Media::Audio::{
+        AudioCategory_Communications, AudioClientProperties, IAudioClient2,
+    };
+    let properties = AudioClientProperties {
+        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+        eCategory: AudioCategory_Communications,
+        ..Default::default()
+    };
+    // SAFETY: The client has not been initialized yet. WASAPI copies the
+    // complete value synchronously on the owning COM thread.
+    unsafe {
+        client
+            .cast::<IAudioClient2>()?
+            .SetClientProperties(&properties)?;
+    }
+    Ok(())
+}
+
 pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -134,29 +155,68 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = endpoint(&devices, interval.device.as_deref())?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        if interval.communications {
+            communications(&client)?;
+        }
         if interval.stopped() {
             return Ok(());
         }
+        // Give the shared capture engine room for short scheduling delays.
+        // The event period remains device-driven. A minimum-size buffer
+        // can repeatedly reset WASAPI's resampler and return short packets.
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
                 | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            0,
+            1_000_000,
             0,
             &format,
             None,
         )?;
         client.SetEventHandle(packet.raw())?;
         let source: IAudioCaptureClient = client.GetService()?;
+        // The capture position counts native device frames even when the
+        // engine converts the returned samples to our 16 kHz format.
+        let device_rate = if interval.communications {
+            let mix = client.GetMixFormat()?;
+            let rate = (*mix).nSamplesPerSec;
+            CoTaskMemFree(Some(mix.cast()));
+            ensure!(rate != 0, "missing microphone clock");
+            Some(rate)
+        } else {
+            None
+        };
         if interval.stopped() {
             return Ok(());
         }
         client.Start()?;
-        let result = drain(interval, take, &source, &packet);
+        let result = drain(interval, take, &source, &packet, device_rate);
         client.Stop()?;
         result
     }
+}
+
+// Some drivers mark a glitch even when the next packet starts at the
+// expected position. Allow a single converted sample of rounding at the
+// boundary. Never splice non-contiguous device intervals into one phrase.
+fn contiguous(previous: (u64, u32), position: u64, rate: u32) -> bool {
+    let (start, frames) = previous;
+    let Some(elapsed) = position.checked_sub(start) else {
+        return false;
+    };
+    elapsed
+        .saturating_mul(RATE as u64)
+        .abs_diff(u64::from(frames) * u64::from(rate))
+        <= u64::from(rate)
+}
+
+#[test]
+fn duplex_checks_glitches_against_the_native_clock() {
+    assert!(contiguous((70119, 160), 70560, 44100));
+    assert!(contiguous((0, 160), 481, 48000));
+    assert!(!contiguous((0, 160), 882, 44100));
+    assert!(!contiguous((441, 160), 0, 44100));
 }
 
 fn drain(
@@ -164,8 +224,10 @@ fn drain(
     take: &mut Take,
     source: &IAudioCaptureClient,
     packet: &Event,
+    device_rate: Option<u32>,
 ) -> Result<()> {
     let handles = [interval.stop.raw(), packet.raw()];
+    let mut previous = None;
     while !interval.stopped() && !take.full() {
         // SAFETY: Both events outlive the wait. The stop event has priority
         // even if the device has data ready at the same instant.
@@ -183,10 +245,31 @@ fn drain(
             while !interval.stopped() && !take.full() && source.GetNextPacketSize()? != 0 {
                 let mut data = std::ptr::null_mut();
                 let (mut frames, mut flags) = (0, 0);
-                source.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let mut position = 0;
+                source.GetBuffer(
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    Some(&mut position),
+                    None,
+                )?;
                 if frames == 0 {
                     break;
                 }
+                // The first buffer has no predecessor to compare. A
+                // timestamp error makes a reported glitch unverifiable.
+                use windows::Win32::Media::Audio::{
+                    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
+                };
+                if let (Some(rate), Some(last)) = (device_rate, previous)
+                    && flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0
+                    && (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
+                        || !contiguous(last, position, rate))
+                {
+                    source.ReleaseBuffer(frames)?;
+                    anyhow::bail!("discontinuous microphone stream")
+                }
+                previous = Some((position, frames));
                 let pcm = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0)
                     .then(|| std::slice::from_raw_parts(data.cast::<i16>(), frames as usize));
                 if !interval.stopped() {
@@ -228,6 +311,9 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        if audio.communications {
+            communications(&client)?;
+        }
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -241,10 +327,19 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
         client.SetEventHandle(ready.raw())?;
         let sink: IAudioRenderClient = client.GetService()?;
         let capacity = client.GetBufferSize()?;
+        let mut submitted = 0usize;
         client.Start()?;
         let mut progress = Instant::now();
         while !audio.stopped() {
             let padding = client.GetCurrentPadding()?;
+            if let Some(rendered) = &audio.rendered {
+                // Shared-mode padding counts unconsumed frames in the
+                // client format, including frames waiting for resampling.
+                rendered.store(
+                    submitted.saturating_sub(padding as usize),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             let mut free = capacity.saturating_sub(padding);
             while free > 0 && !audio.stopped() {
                 let slice = audio.available();
@@ -256,6 +351,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
                 let bytes = frames as usize * 2;
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, bytes);
                 sink.ReleaseBuffer(frames, 0)?;
+                submitted += frames as usize;
                 free -= frames;
                 audio.consumed(bytes);
             }

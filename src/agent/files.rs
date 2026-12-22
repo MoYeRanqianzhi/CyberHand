@@ -389,7 +389,11 @@ impl Media {
         (kind, mime)
     }
 
-    pub(super) async fn load(self, remaining: usize) -> Result<Part> {
+    pub(super) async fn load(
+        self,
+        remaining: usize,
+        live: Option<(String, String)>,
+    ) -> Result<Part> {
         let bytes = match &self {
             Self::File { bytes, .. } => *bytes,
             Self::Screenshot(data) | Self::Remote { data, .. } => data.len() as u64,
@@ -414,14 +418,14 @@ impl Media {
             }
             Self::Screenshot(data) | Self::Remote { data, .. } => data,
             Self::Speech(clip) => {
-                return tokio::task::spawn_blocking(move || clip.decode()).await?;
+                return tokio::task::spawn_blocking(move || clip.decode(live)).await?;
             }
         };
         Ok(match kind {
             Modality::Image => Part::Image { mime, data },
             Modality::Audio => Part::Audio { mime, data },
             Modality::Video => Part::Video { mime, data },
-            Modality::Text => unreachable!(),
+            Modality::Text | Modality::LiveAudio | Modality::LiveVideo => unreachable!(),
         })
     }
 }
@@ -483,6 +487,10 @@ pub(super) fn read(
         .cloned()
         .map(serde_json::from_value)
         .transpose()?;
+    ensure!(
+        !matches!(hint, Some(Modality::LiveAudio | Modality::LiveVideo)),
+        "live streams cannot be read as files"
+    );
     let mime = Part::file_mime(&path, hint);
     if mime == "text/plain" {
         return page(file, args);

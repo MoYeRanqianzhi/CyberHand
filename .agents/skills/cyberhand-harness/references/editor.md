@@ -6,7 +6,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 
 | Arguments | Effect |
 | --- | --- |
-| `status`, `reload` | Inspect effective settings or reload without focusing the editor |
+| `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for sharing with the main model. During a call, sharing includes audio buffered for upload |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `hide-all`, `dismiss` | Hide all windows while preserving pending replies, or acknowledge a notice. If `dismiss` returns `reply_required`, use `question` to inspect the pending request |
 | `messages`, `messages --before ID` | Read up to 64 card and speech summaries in reverse order. If `more` is true, use the last ID to read older messages |
@@ -17,6 +17,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
 | `send --steer REQUEST_ID "Update"` | Send guidance to exactly the active `request_id` from status |
+| `send --live-screen "Request"` | Share the entire primary screen for one new task. Requires a Qwen Realtime deployment with `live_video` input. Use only when requested. The editor equivalent is `/live Request`. Check `live_screen` in status. Sharing pauses for questions and ends on stop or completion |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
 | `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
@@ -50,6 +51,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
 | `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
+| `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
 | `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |

@@ -51,14 +51,8 @@ fn resolve(items: Vec<Item>, voice: bool) -> Result<Message> {
             }
             Item::Inline(part) => part,
         };
-        let len = match &part {
-            Part::Text { text } | Part::Document { text } => text.len(),
-            Part::Image { data, .. } | Part::Audio { data, .. } | Part::Video { data, .. } => {
-                data.len()
-            }
-        };
         remaining = remaining
-            .checked_sub(len)
+            .checked_sub(part.byte_len())
             .context("message exceeds 32 MiB")?;
         content.push(part);
     }

@@ -26,6 +26,7 @@ pub enum LanguageApi {
     OpenaiCompletions,
     OpenaiResponses,
     AnthropicMessages,
+    QwenRealtime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -84,12 +85,16 @@ impl<'de> Deserialize<'de> for Api {
 /// Input and output are independent. In particular, an image, speech or
 /// video generator need not list text among its output modalities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Modality {
     Text,
     Image,
     Audio,
     Video,
+    /// Timed desktop frames on a live connection, separate from video files.
+    LiveVideo,
+    /// A live microphone or streamed speech, independent of audio files.
+    LiveAudio,
 }
 
 /// Optional prices per million tokens. Missing prices are unknown, not zero.
@@ -197,6 +202,9 @@ impl Model {
                 Modality::Text | Modality::Image => true,
                 Modality::Audio => self.api != Api::Language(LanguageApi::AnthropicMessages),
                 Modality::Video => self.api == Api::Language(LanguageApi::OpenaiCompletions),
+                Modality::LiveVideo | Modality::LiveAudio => {
+                    self.api == Api::Language(LanguageApi::QwenRealtime)
+                }
             }
     }
 }
@@ -264,6 +272,14 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
         model.default_effort = recommended_effort(&model);
     }
     model.provider = provider.into();
+    // Realtime accepts completed recordings, still frames and local function
+    // definitions. Server search and reasoning levels have no wire fields.
+    if model.api == Api::Language(LanguageApi::QwenRealtime) {
+        ensure!(
+            !model.web_search && model.efforts.is_empty(),
+            "qwen-realtime does not support hosted search or effort"
+        );
+    }
     // Recognition and synthesis are opt-in. In particular, inheriting a
     // conversational API must never silently route a microphone upload.
     match (model.kind.as_str(), model.api) {

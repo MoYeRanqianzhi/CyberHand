@@ -202,6 +202,7 @@ impl Decoder {
             bail!("model rejected request");
         }
         match self.api {
+            Api::QwenRealtime => self.realtime(v),
             Api::OpenaiCompletions => self.chat(&v, stream),
             Api::OpenaiResponses => self.responses(v, stream),
             Api::AnthropicMessages => self.messages(v, stream),
@@ -212,6 +213,7 @@ impl Decoder {
     /// entire turn separately from any individual function or text block.
     pub fn completion_event(&self) -> &'static str {
         match self.api {
+            Api::QwenRealtime => "response.done",
             Api::OpenaiCompletions => "[DONE]",
             Api::OpenaiResponses => "response.completed",
             Api::AnthropicMessages => "message_stop",
@@ -349,6 +351,46 @@ impl Decoder {
             self.chat_done()?;
         }
         Ok(())
+    }
+
+    // Arguments and individual completed items are only previews. The final
+    // Realtime envelope repeats the authoritative batch in Responses order.
+    fn realtime(&mut self, mut event: Value) -> Result<()> {
+        match event["type"].as_str() {
+            Some("response.text.delta") => self.text(&event["delta"]),
+            Some("response.done") => {
+                let mut response = event["response"].take();
+                let items = response["output"]
+                    .as_array_mut()
+                    .context("missing realtime output")?;
+                ensure!(!items.is_empty(), "empty realtime output");
+                for item in items {
+                    ensure!(
+                        item["status"] == "completed" && standalone_reply(item),
+                        "invalid realtime output"
+                    );
+                    match item["type"].as_str() {
+                        Some("function_call") if !self.text_only => {}
+                        Some("message") => {
+                            ensure!(item["role"] == "assistant", "invalid realtime role");
+                            for part in item["content"]
+                                .as_array_mut()
+                                .context("missing realtime content")?
+                            {
+                                ensure!(part["type"] == "text", "expected realtime text");
+                                part["type"] = json!("output_text");
+                            }
+                        }
+                        _ => bail!("unexpected realtime output"),
+                    }
+                }
+                self.responses(response, false)
+            }
+            Some("response.refusal.delta" | "response.refusal.done" | "response.audio.delta") => {
+                bail!("expected a complete text reply")
+            }
+            _ => Ok(()),
+        }
     }
 
     fn responses(&mut self, mut v: Value, stream: bool) -> Result<()> {

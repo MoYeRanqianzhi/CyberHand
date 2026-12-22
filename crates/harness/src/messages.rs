@@ -636,6 +636,7 @@ impl App {
     // gesture, including IME composition and an automatic spoken turn.
     fn history_busy(&self, play: bool) -> bool {
         self.engine.preparing
+            || self.engine.duplex().is_some()
             || self.snip.is_some()
             || self.pending_question()
             || self.engine.playback.is_some()

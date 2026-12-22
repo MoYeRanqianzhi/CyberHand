@@ -618,6 +618,7 @@ impl App {
 
     fn monitor_microphone(&self) -> bool {
         self.wake_enabled()
+            && self.engine.duplex().is_none()
             && !self.replaying()
             && !self.voice_failed
             && (self.input().recording() != audio::State::Listening || self.editor_automatic())
@@ -855,11 +856,10 @@ impl App {
                     Target::Card(_) => {
                         self.focus_delivery(events)?;
                         let view = self.delivery.as_mut().unwrap();
-                        let device = self.controls.app.microphone.as_deref();
                         if let Some(take) = take {
-                            view.start_automatic(device, take);
+                            view.start_automatic(&self.controls, take);
                         } else if self.controls.voice() != Voice::Unavailable {
-                            view.start_recording(&self.controls);
+                            view.start_recording(&self.controls, true);
                         }
                     }
                 }
@@ -929,6 +929,7 @@ impl App {
             }
             return Ok(());
         }
+        let spoken = audio::Spoken::recorded(recording(wav), self.controls.live_audio().as_ref());
         match target {
             Target::Instruction(_) | Target::Guidance(_) => {
                 // The speech is independent of any open or parked draft.
@@ -938,15 +939,19 @@ impl App {
                     &self.controls,
                     Draft {
                         parts: vec![],
-                        recording: Some(recording(wav)),
+                        recording: Some(spoken),
                     },
-                    matches!(target, Target::Guidance(_)),
+                    if matches!(target, Target::Guidance(_)) {
+                        crate::runtime::Submission::Steer
+                    } else {
+                        crate::runtime::Submission::Start
+                    },
                 )?;
                 self.engine.preserve_draft = true;
             }
             Target::Card(_) => {
                 if let Some(mut view) = self.delivery.take() {
-                    view.answer_voice(wav);
+                    view.answer_voice(spoken.answer()?);
                 }
             }
         }

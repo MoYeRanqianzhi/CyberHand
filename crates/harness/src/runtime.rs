@@ -2,7 +2,7 @@
 //! runtime, native handles and task control. The only path back to a window
 //! carries a monotonically increasing request number.
 use crate::{
-    audio::Recording,
+    audio::{Recording, Spoken},
     controls::{AppSettings, Controls},
     transcription::Transcription,
     tray::Event,
@@ -12,7 +12,7 @@ use cyberhand::agent::{
     self, Message, Part, compaction,
     interaction::{self, CompactionState, Control, Interaction},
 };
-use cyberhand_config::{Config, Stop};
+use cyberhand_config::{Config, Modality, Stop};
 use std::{path::PathBuf, thread};
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
@@ -28,7 +28,7 @@ pub enum Fragment {
 
 pub struct Draft {
     pub parts: Vec<Fragment>,
-    pub recording: Option<Recording>,
+    pub recording: Option<Spoken>,
 }
 
 impl Draft {
@@ -39,14 +39,11 @@ impl Draft {
         let mut remaining = 32usize << 20;
         let voice = self.recording.is_some();
         if let Some(take) = self.recording {
-            let data = take.blocking_recv().context("recording unavailable")?;
+            let part = take.part()?;
             remaining = remaining
-                .checked_sub(data.len())
+                .checked_sub(part.byte_len())
                 .context("recording too large")?;
-            content.push(Part::Audio {
-                mime: "audio/wav".into(),
-                data,
-            });
+            content.push(part);
         }
         ensure!(
             (1..=64).contains(&(content.len() + self.parts.len())),
@@ -73,14 +70,8 @@ impl Draft {
                     }
                 }
             };
-            let size = match &part {
-                Part::Text { text } | Part::Document { text } => text.len(),
-                Part::Image { data, .. } | Part::Audio { data, .. } | Part::Video { data, .. } => {
-                    data.len()
-                }
-            };
             remaining = remaining
-                .checked_sub(size)
+                .checked_sub(part.byte_len())
                 .context("message exceeds 32 MiB")?;
             content.push(part);
         }
@@ -89,6 +80,7 @@ impl Draft {
 }
 
 pub enum Signal {
+    Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
     Guidance(Result<Message>),
     Finished(Result<serde_json::Value>),
@@ -96,6 +88,8 @@ pub enum Signal {
 
 pub struct Run {
     pub id: u64,
+    pub live_screen: bool,
+    pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
     pub request_id: String,
@@ -163,16 +157,37 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+// Live screen sharing is an attribute of one submission. Neither continued
+// tasks nor spoken wake-ups inherit it from the conversation or model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Submission {
+    Start,
+    Steer,
+    LiveScreen,
+    Duplex(bool),
+}
+
 impl Engine {
+    pub fn duplex(&self) -> Option<crate::audio::duplex::State> {
+        self.run.as_ref()?.duplex
+    }
+
+    pub fn sharing_desktop(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.live_screen && run.admitted && !run.stopping)
+    }
+
     fn proxy(&self) -> Result<EventLoopProxy<Event>> {
         self.proxy.clone().context("missing desktop event loop")
     }
 
-    pub fn submit(&mut self, controls: &Controls, draft: Draft, steer: bool) -> Result<()> {
+    pub fn submit(&mut self, controls: &Controls, draft: Draft, mode: Submission) -> Result<()> {
         ensure!(!self.preparing, "submission already pending");
+        ensure!(self.duplex().is_none(), "voice call active");
         let proxy = self.proxy()?;
         let voice = draft.recording.is_some();
-        if steer {
+        if mode == Submission::Steer {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
             let id = run.id;
@@ -186,6 +201,24 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
+            let duplex = if matches!(mode, Submission::Duplex(_)) {
+                let (speech, route) = controls.duplex().context("invalid duplex profile")?;
+                Some((speech.voice.clone(), route, controls.app.microphone.clone()))
+            } else {
+                None
+            };
+            let phase = duplex
+                .as_ref()
+                .map(|_| crate::audio::duplex::State::Connecting);
+            let live_screen = matches!(mode, Submission::LiveScreen | Submission::Duplex(true));
+            let endpoint = live_screen
+                .then(|| {
+                    controls
+                        .live_screen_endpoint()
+                        .context("model does not support live screen sharing")
+                        .map(str::to_owned)
+                })
+                .transpose()?;
             let effort = controls.level.clone();
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
@@ -222,6 +255,19 @@ impl Engine {
                             "pinned session changed, use /reload"
                         );
                         let mut config = Config::read(&home)?;
+                        let ui = if let Some(endpoint) = endpoint {
+                            ensure!(
+                                config
+                                    .models
+                                    .get(&model)
+                                    .is_some_and(|m| m.supports_input(Modality::LiveVideo)
+                                        && m.base_url == endpoint),
+                                "screen sharing destination changed, use /reload"
+                            );
+                            ui.with_live_screen()
+                        } else {
+                            ui
+                        };
                         // The same task policy applies to direct input,
                         // delegated screen work and child agents.
                         config.cursor.smooth = smooth;
@@ -231,6 +277,35 @@ impl Engine {
                             session,
                             ..Default::default()
                         };
+                        if let Some((voice, route, mic)) = duplex {
+                            ensure!(
+                                home == route.home
+                                    && config.agent.model == route.profile
+                                    && config.models.get(&route.profile).is_some_and(|m| m
+                                        .base_url
+                                        == route.endpoint
+                                        && m.supports_input(Modality::LiveAudio)
+                                        && m.output.contains(&Modality::LiveAudio))
+                                    && app.speech.as_ref().is_some_and(|v| v.model
+                                        == route.profile
+                                        && v.voice == voice),
+                                "voice destination changed, use /reload"
+                            );
+                            let signal = proxy.clone();
+                            let audio = crate::audio::duplex::Audio::new(mic, move |state| {
+                                let _ = signal.send_event(Event::Agent(id, Signal::Duplex(state)));
+                            });
+                            return runtime()?
+                                .block_on(agent::duplex::run(
+                                    home,
+                                    config,
+                                    options,
+                                    ui,
+                                    voice,
+                                    Box::new(audio),
+                                ))
+                                .map(super::remote::public_result);
+                        }
                         let input = draft.load()?;
                         runtime()?
                             .block_on(agent::run_interactive(home, config, options, input, ui))
@@ -242,6 +317,8 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                live_screen,
+                duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 control,
                 admitted: false,
@@ -314,6 +391,37 @@ use crate::{
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
+    pub(super) fn call(&mut self, screen: bool) -> Result<()> {
+        ensure!(
+            self.preview.is_some()
+                && self.input().empty()
+                && !self.input().native()
+                && self.input().device_state() == crate::audio::State::Off
+                && !self.context.busy()
+                && !self.pending_question()
+                && !self.replaying()
+                && self.engine.dictation.is_none()
+                && !self.selecting
+                && self.pasting.is_none()
+                && !self.encoding_snip,
+            "editor busy"
+        );
+        self.clear_listener();
+        self.engine.submit(
+            &self.controls,
+            Draft {
+                parts: vec![],
+                recording: None,
+            },
+            Submission::Duplex(screen),
+        )?;
+        self.engine.preserve_draft = true;
+        let v = self.preview.as_mut().unwrap();
+        v.input.duplex = Some((crate::audio::duplex::State::Connecting, screen));
+        v.update();
+        Ok(())
+    }
+
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
         if let Err(error) = self.enqueue(action) {
             self.request_problem(events, error)?;
@@ -372,7 +480,7 @@ impl App {
         if action.is_some() {
             let view = self.preview.as_mut().context("missing input")?;
             if view.input.voice_seconds().is_some() {
-                recording = Some(view.recorder.export()?);
+                recording = Some(view.recorder.submit()?);
                 view.input.pause_recording();
                 view.update();
             }
@@ -388,7 +496,11 @@ impl App {
         self.engine.submit(
             &self.controls,
             Draft { parts, recording },
-            action == Some(Action::Steer),
+            if action == Some(Action::Steer) {
+                Submission::Steer
+            } else {
+                Submission::Start
+            },
         )?;
         self.engine.preserve_draft = resume;
         Ok(())
@@ -478,6 +590,8 @@ impl App {
     fn set_task(&mut self, task: Task) {
         if let Some(v) = self.preview.as_mut() {
             v.input.task = task;
+            v.recorder
+                .configure(&self.controls, self.engine.sharing_desktop());
             v.update();
             // A command typed while the worker was closing can become
             // available now. Refresh its menu without submitting it.
@@ -577,7 +691,8 @@ impl App {
 
     fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
-        let keep_open = self.controls.app.keep_open_after_send
+        let keep_open = self.engine.duplex().is_some()
+            || self.controls.app.keep_open_after_send
             || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
         if !self.engine.preserve_draft {
             self.input_mut().activate(false);
@@ -633,6 +748,16 @@ impl App {
             return Ok(());
         };
         match signal {
+            Signal::Duplex(state) => {
+                if run.stopping || run.duplex.is_none() {
+                    return Ok(());
+                }
+                run.duplex = Some(state);
+                if let Some(v) = &mut self.preview {
+                    v.input.duplex = Some((state, run.live_screen));
+                    v.update();
+                }
+            }
             Signal::Interaction(interaction::Event::Ready { session, accept }) => {
                 if run.stopping || accept.is_closed() {
                     return Ok(());
@@ -704,10 +829,19 @@ impl App {
             }
             Signal::Finished(result) => {
                 let admitted = run.admitted;
+                let duplex = run.duplex.is_some();
+                if duplex {
+                    self.parked.duplex = None;
+                    if let Some(v) = &mut self.preview {
+                        v.input.duplex = None;
+                        v.update();
+                    }
+                }
                 // The agent waits for speak's playback receipt. A
                 // cancelled receipt, an in-flight edit or a stop racing
                 // the final handoff must never open the microphone.
-                let can_record = admitted
+                let can_record = !duplex
+                    && admitted
                     && !run.stopping
                     && !self.engine.preparing
                     && self.engine.playback.is_none()
@@ -755,7 +889,11 @@ impl App {
                         }
                         self.delivery = None;
                     }
-                    self.set_task(if stopped { Task::Stopped } else { Task::Idle });
+                    self.set_task(if stopped && !duplex {
+                        Task::Stopped
+                    } else {
+                        Task::Idle
+                    });
                 }
                 if let Err(error) = result {
                     self.engine.resume_after_stop = None;
@@ -798,7 +936,7 @@ mod tests {
         let (tx, recording) = oneshot::channel();
         tx.send(b"speech".to_vec()).unwrap();
         let message = Draft {
-            recording: Some(recording),
+            recording: Some(Spoken::recorded(recording, None)),
             parts: vec![
                 Fragment::File(path),
                 Fragment::Image(b"image".as_slice().into()),
@@ -819,7 +957,7 @@ mod tests {
         drop(tx);
         assert!(
             Draft {
-                recording: Some(rx),
+                recording: Some(Spoken::recorded(rx, None)),
                 parts: vec![Fragment::Text("test".into())],
             }
             .load()

@@ -210,6 +210,8 @@ struct Snapshot {
 #[derive(Default)]
 pub struct Input {
     pub task: Task,
+    pub live_audio: bool,
+    pub duplex: Option<(crate::audio::duplex::State, bool)>,
     voice: Voice,
     mode: Mode,
     // A native recording can be parked while editing text. The recorder
@@ -1029,6 +1031,9 @@ impl Input {
     }
 
     fn hint(&self, chinese: bool) -> &'static str {
+        if let Some((phase, screen)) = self.duplex {
+            return phase.label(screen, chinese);
+        }
         if self.hovering_files {
             return if chinese {
                 "松开以添加附件"
@@ -1833,7 +1838,12 @@ impl Line {
         } else if input.hovering_files {
             input.hint(self.chinese).into()
         } else if let Some(seconds) = frame.voice_seconds {
-            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+            let label = if input.live_audio && frame.voice == VoiceUi::Speaking {
+                if self.chinese { "实时 " } else { "Live " }
+            } else {
+                ""
+            };
+            format!("{label}{:02}:{:02}", seconds / 60, seconds % 60)
         } else if input.next_take_pending() {
             if self.chinese {
                 "回复后自动录音"
