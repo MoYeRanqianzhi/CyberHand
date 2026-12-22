@@ -15,7 +15,7 @@ fn timings(name: &str, mut samples: Vec<f64>) {
     let median = (samples[(n - 1) / 2] + samples[n / 2]) / 2.;
     println!(
         "Rust {name} n {n} p50/p95 (ms) {median:.4} {:.4}",
-        samples[95 * n / 100]
+        samples[(95 * n).div_ceil(100) - 1]
     );
 }
 

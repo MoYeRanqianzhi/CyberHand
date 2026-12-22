@@ -7,6 +7,7 @@ stop path, and AT-SPI on a private test desktop with GTK and D-Bus.
 import argparse
 import ctypes as c
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -61,7 +62,7 @@ def controller(lib, home):
 
 def timings(label, values):
     print(label, "n", len(values), "p50/p95 (ms)", round(statistics.median(values), 4),
-          round(sorted(values)[int(.95 * len(values))], 4))
+          round(sorted(values)[math.ceil(.95 * len(values)) - 1], 4))
 
 
 def exercise(lib, home, targets):

@@ -1,7 +1,8 @@
 """Check read-only stdio capture from one external caller or a shared host.
 
-Only observes a 64 x 48 region per display. Use --xvfb exclusively on a fresh
-1600 x 900 Xvfb desktop with no window manager. Requires Pillow to verify pixels.
+Only observes a 64 x 48 region per display with cursor rendering disabled.
+Use --xvfb exclusively on a fresh 1600 x 900 Xvfb desktop with no window
+manager. Requires Pillow to verify pixels, and psutil for --idle on Windows.
 No image bytes are printed or sent over the network.
 """
 import argparse
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import io
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -18,13 +20,18 @@ import tempfile
 import time
 
 from PIL import Image
+from benchmark import observe_idle
 from resident import environment, flags, invoke
 
 
 @contextmanager
 def bridge(binary, env, work):
-    with subprocess.Popen([binary, "mcp"], cwd=work, env=env, stdin=subprocess.PIPE,
+    with subprocess.Popen([binary, "mcp", "--no-cursor"], cwd=work, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, creationflags=flags) as p:
+        # A new executable can spend much longer inside process creation
+        # than the same path on its next launch. Report that part separately.
+        spawned = time.perf_counter()
+
         def write(message):
             data = message if isinstance(message, bytes) else json.dumps(message).encode()
             p.stdin.write(data + b"\n")
@@ -52,7 +59,7 @@ def bridge(binary, env, work):
             return reply["result"]
 
         try:
-            yield call, write, read
+            yield call, write, read, p.pid, spawned
         finally:
             p.stdin.close()
             assert p.wait(timeout=12) == 0
@@ -66,6 +73,7 @@ def decode(data, color=None):
     assert meta["type"] == "text"
     info = json.loads(meta["text"])
     assert info["status"] == "ok" and "path" not in info and "jpeg_base64" not in info
+    assert info["cursor"] is False
     jpeg = base64.b64decode(image["data"], validate=True)
     pixels = Image.open(io.BytesIO(jpeg))
     assert pixels.format == "JPEG" and pixels.size == (info["width"], info["height"]) == (64, 48)
@@ -74,11 +82,12 @@ def decode(data, color=None):
     return info
 
 
-def observe(binary, env, work, targets, samples):
+def observe(binary, env, work, targets, samples, idle):
+    launch_env = dict(env, CODEX_THREAD_ID="launcher", CYBERHAND_SESSION="not-a-task")
     start = time.perf_counter()
-    with bridge(binary, dict(env, CODEX_THREAD_ID="launcher", CYBERHAND_SESSION="not-a-task"),
-                work) as (call, write, read):
+    with bridge(binary, launch_env, work) as (call, write, read, pid, spawned):
         call(1, "tools/list", code=-32002)
+        ready = time.perf_counter()
         init = call(2, "initialize", protocolVersion="2025-11-25", capabilities={},
                     clientInfo=dict(name="codex-mcp-client", version="1"))
         assert init["protocolVersion"] == "2025-11-25"
@@ -88,12 +97,18 @@ def observe(binary, env, work, targets, samples):
         tools = call(4, "tools/list")["tools"]
         assert {t["name"] for t in tools} == {"screenshot", "list_displays"}
         assert all(t["annotations"]["readOnlyHint"] for t in tools)
+        catalog = time.perf_counter()
         reply = call("outputs", name="list_displays")
+        enumerated = time.perf_counter()
         displays = json.loads(reply["content"][0]["text"])["data"]["displays"]
         assert displays and not list(work.parent.rglob("*.jsonl"))
         if targets:
             assert {tuple(d["origin"]) for d in displays} == set(targets)
-        print("Process start, handshake, catalog and displays ms", round(1000*(time.perf_counter()-start), 2))
+        # The first reply rejects a pre-initialization request. Measure the
+        # actual handshake and native display discovery after that boundary.
+        print("Popen, first reply, handshake + catalog, displays (ms)",
+              *(round((b - a) * 1000, 3) for a, b in (
+                  (start, spawned), (spawned, ready), (ready, catalog), (catalog, enumerated))))
         region = [0, 0, 64, 48]
 
         def snap(i, caller, **args):
@@ -142,6 +157,9 @@ def observe(binary, env, work, targets, samples):
             timings.append((time.perf_counter_ns()-start) / 1e6)
             assert info["session"] == a
         stats("MCP current call", timings)
+        if idle:
+            observe_idle(pid, idle, connected=True)
+            assert decode(snap("after-idle", "a", session=a))["session"] == a
     assert not list(work.parent.rglob("*.jpg"))
     assert not any("base64" in p.read_text(encoding="utf-8") for p in work.parent.rglob("*.jsonl"))
 
@@ -160,7 +178,7 @@ def observe(binary, env, work, targets, samples):
     for name, task in zip(ids, tasks):
         assert simple(dict(env, **{name:"same"}), "--continue")["session"] == task
 
-    with bridge(binary, dict(env, PI_SESSION_ID="same", CODEX_THREAD_ID="outer"), work) as (call, _, _):
+    with bridge(binary, dict(env, PI_SESSION_ID="same", CODEX_THREAD_ID="outer"), work) as (call, *_):
         meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientInfo":{"name":"pi","version":"1"},
                 "io.modelcontextprotocol/clientCapabilities":{}}
@@ -182,8 +200,9 @@ def observe(binary, env, work, targets, samples):
         for _ in range(samples):
             start = time.perf_counter_ns()
             switches = [] if path else ["--base64"]
-            result = invoke(binary, env, "--once", "--session", a, "screenshot", "--region",
+            result = invoke(binary, env, "--once", "--no-cursor", "--session", a, "screenshot", "--region",
                             *map(str, region), *switches, cwd=work)
+            assert result["cursor"] is False and result["session"] == a
             image = Path(result["path"]).read_bytes() if path else base64.b64decode(result["jpeg_base64"])
             assert Image.open(io.BytesIO(image)).size == (64, 48)
             times.append((time.perf_counter_ns()-start) / 1e6)
@@ -192,17 +211,21 @@ def observe(binary, env, work, targets, samples):
 
 def stats(label, values):
     print(label, "n", len(values), "p50/p95 (ms)", round(statistics.median(values), 3),
-          round(sorted(values)[int(.95 * len(values))], 3))
+          round(sorted(values)[math.ceil(.95 * len(values)) - 1], 3))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument("--idle", type=float, default=0,
+                        help="observe the connected server for this many seconds, then take another screenshot")
     parser.add_argument("--xvfb", action="store_true", help="create two outputs on a private 1600x900 Xvfb")
     args = parser.parse_args()
     if args.samples <= 0:
         parser.error("choose a positive sample count")
+    if not math.isfinite(args.idle) or args.idle < 0:
+        parser.error("choose a non-negative idle duration")
     targets = {}
     if args.xvfb:
         if os.name == "nt" or not os.environ.get("DISPLAY", "").startswith(":"):
@@ -215,7 +238,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory) / "work"
         work.mkdir()
-        observe(args.binary.resolve(), environment(Path(directory)), work, targets, args.samples)
+        observe(args.binary.resolve(), environment(Path(directory)), work, targets, args.samples, args.idle)
 
 
 if __name__ == "__main__":
