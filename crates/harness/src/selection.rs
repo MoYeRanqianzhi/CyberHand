@@ -97,8 +97,8 @@ impl App {
         view.update();
         if !added && !view.input.overflow {
             view.notice(
-                "未取得可用选区，请检查选择或手动粘贴",
-                "No usable selection. Check the selection or paste",
+                "未取得可用选区，可用 Ctrl+V 粘贴或 @ 选文件",
+                "No usable selection. Paste with Ctrl+V or pick files with @",
             );
         }
         Ok(())

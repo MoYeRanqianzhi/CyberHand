@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod native;
+#[cfg(target_os = "linux")]
+pub use native::x11_display;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;

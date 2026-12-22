@@ -10,7 +10,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
-| `attach FILE...`, `send --draft` | Add files to the user's draft without sending, or explicitly submit that text draft and its files |
+| `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
 | `send --steer REQUEST_ID "Update"` | Send guidance to exactly the active `request_id` from status |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
@@ -63,6 +63,8 @@ With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` 
 Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.
 
 Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files, drop them, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
+
+On X11, direct file selection requires the active view to offer local file URIs through PRIMARY. For Thunar and PCManFM, use a file manager action with `cyberhand-harness attach --focus -- %F` or copy and paste explicitly. Pass each file as a separate argument.
 
 Files are read for submission in draft order. If any file moved or became unreadable, the message stays unsent. Restore or replace the missing item before sending the draft again. Submitting a cloud placeholder can make the OS download it.
 

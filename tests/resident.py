@@ -149,6 +149,14 @@ def exercise(binary):
                 # must never inherit another session's input assumptions.
                 other_session = dict(env, WAYLAND_DISPLAY="private-test-socket")
                 assert not invoke(binary, other_session, "daemon", "status")["running"]
+                # File managers may append the optional screen number
+                # when launching a client on the very same X display.
+                display = env["DISPLAY"].removesuffix(".0")
+                if display.rsplit(":", 1)[-1].isdigit():
+                    same = dict(env, DISPLAY=display + ".0")
+                    separate = dict(env, DISPLAY=display + ".1")
+                    assert invoke(binary, same, "daemon", "status") == invoke(binary, env, "daemon", "status")
+                    assert not invoke(binary, separate, "daemon", "status")["running"]
             assert invoke(binary, client, "--once", "--session", sid, "screenshot")["execution"] == "once"
             b = invoke(binary, client, "--continue", "screenshot")
             assert b["session"] == sid and b["execution"] == "daemon"

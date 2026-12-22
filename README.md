@@ -283,7 +283,7 @@ chh tasks
 | `focus`、`hide` | 聚焦当前问题、成果或输入框，或保留草稿收起输入框 |
 | `quit` | 退出空闲实例。有草稿、录音、未完成任务或压缩时拒绝退出 |
 | `send [文字] [--attach 文件]` | 发送独立的文字、附件或两者，保留浮窗草稿。多个文件重复写 `--attach`。用 `-` 从标准输入读取文字 |
-| `attach 文件…`、`send --draft` | 在文字光标处添加文件，或明确提交当前文字草稿和附件。原声录音只能从录音界面或快捷键提交 |
+| `attach [--focus] 文件…`、`send --draft` | 在光标处添加文件。加 `--focus` 同时打开草稿，不开麦、不发送。`send --draft` 明确提交文字草稿和附件，原声录音从录音界面或快捷键提交 |
 | `send --steer 请求ID 文字` | 仅向 `status` 返回的 `request_id` 追加引导，可带附件。省略 `--steer` 时，运行中的请求拒绝重复开始 |
 | `result 请求ID` | 按 `send` 返回的 `request_id` 取最终结果。运行时 `active: true`，结束后检查 `result.status`、`message`、`files` 和 `sources`。下一条请求被接收、切换会话或退出后旧 ID 失效 |
 | `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
@@ -316,6 +316,42 @@ chh tasks
 - 支持只发附件。文字和原始附件按正文顺序传递，单次最多 64 段，合计 32 MiB。不同目录的同名文件可以同时添加。Windows 下，标记为离线或按需下载的图片只显示图标。主动发送时程序才会读取这类文件，系统可能下载其内容。发送前检查文件、大小及模型能力。文件移走、无权读取或超限时，整条消息不发送，草稿保留。详见[附件与语音指令](#附件与语音指令)。
 - 正式的 `show` 浮窗可显示文字、图片、表格和工作目录中的文件。长内容可滚动，点击文件旁的“复制路径”可取得绝对路径。`wait_for_reply: true` 表示等待回答。选择一行或在最后一行输入自己的答案，然后点击“提交”或按 Enter。也可用麦克风回答。关闭问题会通知模型已取消。回答只属于该次提问，输入 `/quit` 也按普通文字处理。
 - 同一组相邻的 `show` 和 `speak` 共享一次回答。纯语音提问可以用唤醒键打开文字回答。停止任务会取消等待、录音、播报和在途转写，迟到的结果不会交给后续任务。
+
+#### 从 Linux 文件管理器附加文件
+
+部分文件管理器没有通过 X11 PRIMARY 共享文件选择。可以手动复制后在输入框粘贴，也可以用文件管理器的自定义操作直接交给常驻的 Harness。下面两个菜单都能用 Shift+F10 和方向键操作。文件管理器把 `%F` 展开成独立的本地路径参数，不经过 Shell。选择文件后会打开草稿，确认内容后按 Enter 发送。
+
+<details>
+<summary>添加 Thunar 或 PCManFM 菜单项</summary>
+
+请先启动 Harness，并确保文件管理器能找到 `cyberhand-harness`，需要时把 `Exec` 中的程序名换成绝对路径。若已设置 `XDG_DATA_HOME`，用它替代下方的 `~/.local/share`。
+
+Thunar 使用“发送到”菜单。将以下内容保存为 `~/.local/share/Thunar/sendto/cyberhand.desktop`。
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=CyberHand
+Exec=cyberhand-harness attach --focus -- %F
+Icon=mail-attachment
+Terminal=false
+```
+
+PCManFM 使用 libfm 的文件操作菜单。将以下内容保存为 `~/.local/share/file-manager/actions/cyberhand.desktop`。如果没有出现菜单，请确认文件管理器已启用操作模块，在 Debian 上对应 `libfm-modules`。
+
+```ini
+[Desktop Entry]
+Type=Action
+Name=CyberHand
+Icon=mail-attachment
+Profiles=files;
+
+[X-Action-Profile files]
+Exec=cyberhand-harness attach --focus -- %F
+MimeTypes=all/allfiles;
+```
+
+</details>
 
 ### 唤醒和外观
 

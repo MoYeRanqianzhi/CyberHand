@@ -73,6 +73,9 @@ pub enum Operation {
     },
     /// Insert local files at the draft caret without sending it.
     Attach {
+        /// Also show the editor, without starting a recording.
+        #[arg(long)]
+        focus: bool,
         #[arg(required = true, value_name = "FILE")]
         files: Vec<PathBuf>,
     },
@@ -271,7 +274,7 @@ fn prepare_client(op: &mut Operation) -> Result<()> {
         ensure!(input.len() <= MAX_CALL, "input too large");
         *text = Some(input);
     }
-    if let Operation::Attach { files } | Operation::Send { attach: files, .. } = op {
+    if let Operation::Attach { files, .. } | Operation::Send { attach: files, .. } = op {
         for file in files {
             *file = std::path::absolute(&*file)?;
             ensure!(file.is_file(), "an attachment is not a regular file");
@@ -689,17 +692,27 @@ impl App {
                 }
                 return;
             }
-            Operation::Attach { files } => {
+            Operation::Attach { files, focus } => {
                 let editing = self.preview.as_ref().is_some_and(|v| {
                     v.picker.line.is_some()
                         || !v.input.pending.is_empty()
                         || v.input.command().is_some()
                         || v.panel.settings
+                        || (focus && v.showcase.is_some())
                 });
-                if self.engine.preparing || self.engine.dictation.is_some() || editing {
+                if self.engine.preparing
+                    || self.engine.dictation.is_some()
+                    || editing
+                    || (focus && self.pending_question())
+                {
                     Ok(error("busy"))
                 } else if files.is_empty() || !valid_paths(&files) {
                     Ok(error("invalid_input"))
+                } else if focus && self.show(events).is_err() {
+                    // File managers pass the exact selection as separate
+                    // arguments. Reveal before inserting so a failed
+                    // activation never silently appends files to a draft.
+                    Ok(error("window_unavailable"))
                 } else {
                     let input = self
                         .preview
@@ -1033,6 +1046,20 @@ mod tests {
             (vec!["show"], Operation::Focus),
             (vec!["quit"], Operation::Quit),
             (vec!["result", "id"], Operation::Result { id: "id".into() }),
+            (
+                vec!["attach", "--focus", "--", "-notes", "two words"],
+                Operation::Attach {
+                    focus: true,
+                    files: vec!["-notes".into(), "two words".into()],
+                },
+            ),
+            (
+                vec!["attach", "sample.png"],
+                Operation::Attach {
+                    focus: false,
+                    files: vec!["sample.png".into()],
+                },
+            ),
             (
                 vec!["send", "--draft"],
                 Operation::Send {

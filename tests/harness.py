@@ -721,26 +721,27 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         log(after_idle_wake_ms=round(wake(), 3), **resources(proc.pid))
         hide()
     # A second launch must focus the first process and preserve the draft.
-    assert launch().wait(timeout=10) == 0
+    if isinstance(desk, Xvfb):
+        # GTK launchers may spell :N as :N.0. Both the tray activation
+        # and explicit control channel must find the original instance.
+        explicit_screen = dict(env, DISPLAY=env["DISPLAY"].removesuffix(".0") + ".0")
+        subprocess.run([app], env=explicit_screen, check=True, timeout=10)
+        state = subprocess.check_output([app, "status"], env=explicit_screen, timeout=12)
+        assert json.loads(state)["pid"] == proc.pid
+    else:
+        assert launch().wait(timeout=10) == 0
     until(focused, "second launch lost the editor")
     if isinstance(desk, Xvfb):
-        # A second editor on the same private screen acts as the competing
-        # application. Its own profile and display name isolate its IPC.
-        # It has no hotkeys and cannot receive the original question.
-        other_home = root / "second"
-        other_home.mkdir()
-        keys = control("status")["shortcuts"]
-        (other_home / "app.json").write_text(json.dumps(dict.fromkeys(keys)))
-        other_env = dict(env, CYBERHAND_HOME=str(other_home),
-                         DISPLAY=(env["DISPLAY"].split(".")[0] if "." in env["DISPLAY"]
-                                  else env["DISPLAY"] + ".0"))
-        other = subprocess.Popen([app], cwd=app.parent, env=other_env, creationflags=flags)
+        # Simulate another X client taking focus on this unmanaged
+        # display. Only the test application's own window can claim it.
+        other = desk.receiver()
 
-        def compete():
-            assert other.poll() is None
-            return desk.focused(other.pid, title)
+        def switch_away():
+            desk.lib.XSetInputFocus(desk.display, other, 1, 0)
+            desk.lib.XSync(desk.display, False)
+            assert desk.foreground() == other.value
 
-        until(compete, "competing editor did not take focus")
+        switch_away()
         assert send("--no-cursor", "press", "alt+x")["status"] == "ok"
     else:
         gesture("press", "enter")
@@ -750,18 +751,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     control("new", error="busy")
     assert focused(card)
     if isinstance(desk, Xvfb):
-        def switch_away():
-            subprocess.run([app, "focus"], env=other_env, capture_output=True, check=True, timeout=10)
-            until(compete, "cannot return to competing editor")
-
         switch_away()
         assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
         until(lambda: focused(card), "Alt+Z failed to return to the pending question")
         assert control("status")["waiting_for_reply"]
         switch_away()
-        for action, value in [("text", "/quit"), ("press", "enter")]:
-            assert compete() and send("--no-cursor", action, value)["status"] == "ok"
-        assert other.wait(timeout=12) == 0
+        desk.lib.XDestroyWindow(desk.display, other)
+        desk.lib.XSync(desk.display, False)
         if not focused(card):
             assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
             until(lambda: focused(card), "lost question after closing the competing editor")
@@ -1048,6 +1044,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         until(lambda: control("status")["waiting_for_reply"], "no remote question")
         question = control("question")
         assert question["options"] == ["first", "second"] and question["text"] == "Pick one"
+        control("attach", "--focus", "--", str(draft), error="busy")
+        assert control("question")["id"] == question["id"]
         assert "Pick one" not in str(control("status"))
         control("answer", question["id"], "--choice", "3", error="invalid_answer")
         control("answer", question["id"], "--choice", "2")
@@ -1073,6 +1071,20 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         turn.finish("ok")
         settled()
         control("send", "--draft", error="draft_unavailable")
+        # A file manager can hand off several paths in one native action.
+        # Opening the draft must never submit it or turn on a microphone.
+        extra = root / "-文件 #5.txt"
+        extra.write_text("second-item-941")
+        state = control("attach", "--focus", "--", str(extra), str(draft))
+        assert state["visible"] and state["recording"] == "off" and server.pending.empty()
+        until(focused, "file attachment did not reveal the editor")
+        gesture("press", "enter")
+        turn = next_request()
+        parts = turn.payload["messages"][-2]["content"]
+        assert len(parts) == 2 and "second-item-941" in parts[0]["text"]
+        assert "local-only-1732" in parts[1]["text"]
+        turn.finish("file manager")
+        settled()
         log(remote_input="draft, send, attachments, steering, answers and stale IDs")
 
         # Nothing edits the line between an attachment arriving while
