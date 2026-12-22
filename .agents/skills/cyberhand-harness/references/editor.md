@@ -10,8 +10,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `hide-all`, `dismiss` | Hide all windows while preserving pending replies, or acknowledge a notice. If `dismiss` returns `reply_required`, use `question` to inspect the pending request |
 | `messages`, `messages --before ID` | Read up to 64 card and speech summaries in reverse order. If `more` is true, use the last ID to read older messages |
-| `messages ID` | Read the original text and card metadata. Use the full message ID from the currently pinned session |
-| `messages --open`, `messages ID --open`, `messages ID --play` | Open the list, show one message or play its original speech on the desktop. Check `viewing_message` and `replaying` in `status` |
+| `messages ID` | Read text and card metadata with a full ID. Each `messages` command defaults to the pin. Add `--all-sessions` to include other local conversations without switching the pin |
+| `messages --timeline`, `messages [ID] --open`, `messages ID --play` | Open the timeline, show a specific or the latest message, or play its recording. Check `timeline`, `message_id` and `replaying` in `status` |
+| `messages ID --attach` | Insert a quote into the visible draft without sending. Check the `attachments` count. Include `--all-sessions` again for a foreign ID |
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
@@ -51,7 +52,8 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
-| `/messages` | Browse the pinned conversation's past cards and speech. Press Enter to view a read-only message, Space to play or stop a recording and Esc to return to the list |
+| `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |
+| `/timeline` | Use Up and Down to select a message and Enter to view it. Tab switches between the pin and all local conversations |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
 | `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Text uses UI Automation or X11 PRIMARY with an AT-SPI fallback. Neither action sends the draft or changes the clipboard |
 | `/snip` | Freeze the display under the pointer and drag to attach a region as an in-memory PNG. For keyboard selection, move with arrows, mark each corner with Enter, switch displays with Tab or cancel with Esc. Shift moves 10 pixels and Ctrl moves 100 |
@@ -74,6 +76,8 @@ With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` 
 Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.
 
 Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files or paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
+
+Press Left in an empty editor to see the latest model message. Click the list icon between the arrows for the timeline. Click **Quote** on a past message or use the same `attach` shortcut while a card or timeline row has focus. A quote behaves like one file in the draft, including while recording. On submission a card contributes its text, table, choices and file names, plus one image part for any saved preview. Attach the actual files separately if needed. A speech quote contributes only its script.
 
 On X11, direct file selection requires the active view to offer local file URIs through PRIMARY. For Thunar and PCManFM, use a file manager action with `cyberhand-harness attach --focus -- %F` or copy and paste explicitly. Pass each file as a separate argument.
 
