@@ -532,26 +532,8 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::output;
     use super::*;
-    use std::os::unix::net::UnixStream;
-    use wayland_client::{Connection, Proxy, protocol::wl_output::WlOutput};
-
-    fn output(name: &str, global: u32, origin: Point, mode: Point) -> Output {
-        // Only registry identity and geometry are used for a binding.
-        // An inert proxy keeps these tests independent of a live desktop.
-        let connection = Connection::from_socket(UnixStream::pair().unwrap().0).unwrap();
-        Output {
-            object: WlOutput::inert(connection.backend().downgrade()),
-            global,
-            name: name.into(),
-            origin,
-            mode,
-            logical: None,
-            scale: 1,
-            transform: 0,
-            cursor: None,
-        }
-    }
 
     fn response(entries: Vec<(u32, PropMap)>) -> Message {
         let mut result = PropMap::new();

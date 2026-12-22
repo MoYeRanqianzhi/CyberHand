@@ -218,9 +218,14 @@ impl Native {
         fn state(&self) -> Result<State>;
         fn keyboard_target(&self) -> Result<KeyboardTarget>;
         fn stroke_state(&self,display:&Display,source:Option<u32>) -> Result<State>;
-        fn move_to(&self,at:Point) -> Result<()>;
         fn button(&self,button:Button,down:bool) -> Result<()>;
         fn key(&self,key:u8,down:bool) -> Result<()>;
+    }
+    pub(super) fn move_to(&self, at: Point, selected: Option<&Display>) -> Result<()> {
+        match self {
+            Self::X11(n) => n.move_to(at),
+            Self::Wayland(n) => n.move_to(at, selected),
+        }
     }
     pub(super) fn wheel(
         &self,

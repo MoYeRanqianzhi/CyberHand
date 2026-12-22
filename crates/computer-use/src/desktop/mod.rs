@@ -763,12 +763,19 @@ impl Desktop {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
-        self.native.move_to(at)?;
+        self.move_absolute(at)?;
         self.expected.set(State {
             at,
             ..self.expected.get()
         });
         Ok(())
+    }
+    fn move_absolute(&self, at: Point) -> Result<()> {
+        self.native.move_to(
+            at,
+            #[cfg(target_os = "linux")]
+            self.selected.as_ref(),
+        )
     }
     // A user can move between a targeted move and the next button press,
     // especially between the halves of a double click. Never click wherever
@@ -790,7 +797,7 @@ impl Desktop {
             if let Some(display) = &self.selected {
                 self.native.verify(display)?;
             }
-            self.native.move_to(at)?;
+            self.move_absolute(at)?;
             ensure!(self.native.point()? == at, "cannot reach pointer target");
         }
         Ok(())
@@ -920,13 +927,17 @@ impl Desktop {
         self.native.interrupt.check()?;
         let (a, modifiers) = a.gesture()?;
         let endpoints;
-        let path: &[Point] = match a {
+        let (path, duration): (&[Point], u64) = match a {
             Action::Drag { at, to, .. } => {
                 endpoints = [*at, *to];
-                &endpoints
+                (&endpoints, DRAG_MS)
             }
-            Action::Stroke { points, .. } => points,
-            _ => &[],
+            Action::Stroke {
+                points,
+                duration_ms,
+                ..
+            } => (points, *duration_ms),
+            _ => (&[], 0),
         };
         let desktop_outputs;
         let mut outputs = std::slice::from_ref(self.capture_display());
@@ -969,6 +980,14 @@ impl Desktop {
         let added_device = if let Some(n) = self.wayland()
             && !matches!(a, Action::Wait { .. })
         {
+            if let Some(at) = a.at() {
+                let targets = if path.is_empty() {
+                    std::slice::from_ref(&at)
+                } else {
+                    path
+                };
+                n.validate_path(targets, duration, self.selected.as_ref())?;
+            }
             self.authorize_input().await?;
             let added = n
                 .prepare(
@@ -1075,15 +1094,8 @@ impl Desktop {
                     self.down(*button)?.release()?;
                 }
             }
-            Action::Drag { button, .. } => {
-                self.stroke(path, DRAG_MS, *button, outputs).await?;
-            }
-            Action::Stroke {
-                duration_ms,
-                button,
-                ..
-            } => {
-                self.stroke(path, *duration_ms, *button, outputs).await?;
+            Action::Drag { button, .. } | Action::Stroke { button, .. } => {
+                self.stroke(path, duration, *button, outputs).await?;
             }
         }
         held.release()?;

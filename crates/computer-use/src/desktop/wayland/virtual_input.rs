@@ -1,7 +1,7 @@
 //! Wayland virtual devices live on this connection. They send events to
 //! the existing seat and do not grab the user's devices or change the
 //! keymap of a physical keyboard.
-use super::{Client, Events, Point};
+use super::{Client, Events, Output, Point};
 use crate::desktop::linux;
 use anyhow::{Context, Result, ensure};
 use rustix::{
@@ -33,6 +33,34 @@ delegate_noop!(Events: ignore Pointer);
 fn now() -> u32 {
     let ts = clock_gettime(ClockId::Monotonic);
     (ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000) as u32
+}
+
+// The virtual pointer addresses the whole compositor layout. Even a
+// correctly selected image cannot disambiguate a logical point shared by
+// two outputs. Test the actual 24.8 coordinates sent to the compositor,
+// preserving fractions on scaled outputs and signed desktop origins.
+pub(super) fn logical_position(outputs: &[Output], index: usize, local: Point) -> Result<[i64; 2]> {
+    let o = &outputs[index];
+    let mut position = [0; 2];
+    for axis in 0..2 {
+        let scaled = i64::from(local[axis]) * i64::from(o.logical_size()[axis]);
+        let offset = scaled.checked_mul(256).context("invalid Wayland extent")?
+            / i64::from(o.pixels()[axis]);
+        position[axis] = i64::from(o.origin[axis]) * 256 + offset;
+    }
+    for (i, other) in outputs.iter().enumerate() {
+        if i != index {
+            let overlaps = (0..2).all(|axis| {
+                let delta = position[axis] - i64::from(other.origin[axis]) * 256;
+                (0..i64::from(other.logical_size()[axis]) * 256).contains(&delta)
+            });
+            ensure!(
+                !overlaps,
+                "Wayland pointer target overlaps multiple logical outputs"
+            );
+        }
+    }
+    Ok(position)
 }
 
 // Translate the shared XKB names to Linux input codes. Chords describe
@@ -159,7 +187,7 @@ impl Devices {
     }
 
     pub fn motion(&mut self, c: &mut Client, index: usize, local: Point) -> Result<()> {
-        let o = &c.events.outputs[index];
+        let logical = logical_position(&c.events.outputs, index, local)?;
         let mut pos = [0; 2];
         let mut extent = [0; 2];
         for axis in 0..2 {
@@ -177,12 +205,7 @@ impl Devices {
                 .map(|o| i64::from(o.origin[axis]) + i64::from(o.logical_size()[axis]))
                 .max()
                 .unwrap();
-            // Keep fractional positions until the compositor translates
-            // to surface coordinates, including on a negative-origin output.
-            let origin = i64::from(o.origin[axis]) - min;
-            let offset = i64::from(local[axis]) * i64::from(o.logical_size()[axis]) * 256
-                / i64::from(o.pixels()[axis]);
-            pos[axis] = (origin * 256 + offset).try_into()?;
+            pos[axis] = (logical[axis] - min * 256).try_into()?;
             extent[axis] = ((max - min) * 256).try_into()?;
         }
         let pointer = self.pointer(c)?;

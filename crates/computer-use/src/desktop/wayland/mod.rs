@@ -658,6 +658,22 @@ mod tests {
     use super::*;
     use crate::{Computer, Options, operator::Backend};
 
+    pub(super) fn output(name: &str, global: u32, origin: Point, mode: Point) -> Output {
+        // An inert proxy keeps these tests independent of a live desktop.
+        let connection = Connection::from_socket(UnixStream::pair().unwrap().0).unwrap();
+        Output {
+            object: wl_output::WlOutput::inert(connection.backend().downgrade()),
+            global,
+            name: name.into(),
+            origin,
+            mode,
+            logical: None,
+            scale: 1,
+            transform: 0,
+            cursor: None,
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_one_waiter_does_not_restart_or_cancel_consent() {
         let (send, decision) = watch::channel(Decision::Pending);

@@ -10,7 +10,7 @@ use crate::{
     desktop::{
         Button, HeldKeys, ReleaseErrors, State, StopToken, Takeover,
         linux::{self, Controls, KeyboardTarget},
-        resolve_keys, text_chars,
+        resolve_keys, stroke_path, text_chars,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -35,6 +35,26 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 // stays internal, outside every selectable rectangle, until the first
 // observed or explicitly targeted position. It is never a pointer reply.
 const UNKNOWN: Point = [i32::MIN; 2];
+
+// The same desktop pixel can address different local pixels on scaled
+// outputs. Keep the explicit display through the translation, and never
+// let registry order break a tie for an unscoped desktop coordinate.
+fn motion_target(
+    displays: &[Display],
+    at: Point,
+    selected: Option<&Display>,
+) -> Result<(usize, Point)> {
+    let mut matches = displays
+        .iter()
+        .enumerate()
+        .filter(|&(_, d)| selected.map_or_else(|| d.contains(at), |target| d == target));
+    let (index, display) = matches.next().context("outside the Wayland desktop")?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous Wayland desktop point. Select a display"
+    );
+    Ok((index, display.local_point(at)?))
+}
 
 // Cursor metadata travels separately from input acknowledgements and can
 // coalesce several points of a stroke. Accept a bounded prefix of our own
@@ -395,15 +415,35 @@ impl Native {
         self.state()
     }
 
-    pub(in crate::desktop) fn move_to(&self, at: Point) -> Result<()> {
+    // Validate the same timed samples that will be injected. A path with
+    // two reachable endpoints can cross an ambiguous output in between.
+    // Resolve even a single move before binding a new pointer, since that
+    // alone can deliver an enter event to a previously focused surface.
+    pub(in crate::desktop) fn validate_path(
+        &self,
+        path: &[Point],
+        duration: u64,
+        selected: Option<&Display>,
+    ) -> Result<()> {
+        if self.displays.len() == 1 {
+            return Ok(());
+        }
+        let direct = self.direct.borrow().is_some();
+        let c = self.client.borrow();
+        for p in std::iter::once(path[0]).chain(stroke_path(path, duration).map(|(p, _)| p)) {
+            let at = selected.map_or(Ok(p), |d| d.desktop_point(p))?;
+            let (index, local) = motion_target(&self.displays, at, selected)?;
+            if direct {
+                virtual_input::logical_position(&c.events.outputs, index, local)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::desktop) fn move_to(&self, at: Point, selected: Option<&Display>) -> Result<()> {
         self.check()?;
-        let index = self
-            .displays
-            .iter()
-            .position(|d| d.contains(at))
-            .context("outside the Wayland desktop")?;
+        let (index, local) = motion_target(&self.displays, at, selected)?;
         let display = &self.displays[index];
-        let local = display.local_point(at)?;
         let mut c = self.client.borrow_mut();
         if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.motion(&mut c, index, local)?;
@@ -748,6 +788,48 @@ pub(crate) async fn listen(stop: &Stop, token: StopToken) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_output_disambiguates_overlapping_desktop_pixels() -> Result<()> {
+        use super::super::tests::output;
+
+        let mut a = output("A", 10, [0, 0], [1280, 800]);
+        a.scale = 2;
+        let b = output("B", 11, [600, 0], [1280, 800]);
+        let mut outputs = [a, b];
+        for _ in 0..2 {
+            let displays = outputs.each_ref().map(|o| Display {
+                id: o.name.clone(),
+                origin: o.origin,
+                width: o.mode[0],
+                height: o.mode[1],
+                primary: o.name == "A",
+            });
+            let at = [820, 310];
+            assert!(motion_target(&displays, at, None).is_err());
+            for (i, display) in displays.iter().enumerate() {
+                let (index, local) = motion_target(&displays, at, Some(display))?;
+                assert_eq!(index, i);
+                let logical = virtual_input::logical_position(&outputs, index, local)?;
+                if display.primary {
+                    assert_eq!(local, [820, 310]);
+                    assert_eq!(logical, [410 * 256, 155 * 256]);
+                    // The last half pixel before the shared logical area
+                    // is still reachable. Its right neighbor is ambiguous.
+                    assert!(virtual_input::logical_position(&outputs, i, [1199, 310]).is_ok());
+                    assert!(virtual_input::logical_position(&outputs, i, [1200, 310]).is_err());
+                } else {
+                    assert_eq!(local, [220, 310]);
+                    assert_eq!(logical, [820 * 256, 310 * 256]);
+                    assert!(virtual_input::logical_position(&outputs, i, [39, 310]).is_err());
+                    assert!(virtual_input::logical_position(&outputs, i, [40, 310]).is_ok());
+                    assert!(motion_target(&displays, [10, 10], Some(display)).is_err());
+                }
+            }
+            outputs.reverse();
+        }
+        Ok(())
+    }
 
     #[test]
     fn portal_text_checks_the_complete_string_before_typing() {
