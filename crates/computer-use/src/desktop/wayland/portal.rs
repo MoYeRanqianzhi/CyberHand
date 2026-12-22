@@ -1,6 +1,6 @@
 //! ScreenCast and RemoteDesktop share one authorized session, never a
 //! persistent permission or the unrestricted system PipeWire connection.
-use super::{Client, Point, eis, pipewire::Video};
+use super::{Client, Output, Point, eis, pipewire::Video};
 use crate::desktop::Takeover;
 use anyhow::{Context, Result, bail, ensure};
 use dbus::{
@@ -150,19 +150,69 @@ impl Bus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Stream {
     pub node: u32,
     pub serial: Option<u64>,
-    pub origin: Option<Point>,
-    pub size: Option<Point>,
     pub mapping: Option<String>,
+    output: String,
+    global: u32,
+    origin: Point,
+    logical: Point,
+    pixels: Point,
+    transform: u32,
+}
+
+// Portal positions refer to the logical layout at Start. Use that layout
+// exactly once. The EIS mapping ID is opaque and need not be a connector
+// name, and neither enumeration order nor resolution identifies a monitor.
+fn shared_output(
+    outputs: &[Output],
+    origin: Option<Point>,
+    size: Option<Point>,
+) -> Result<&Output> {
+    ensure!(
+        origin.is_some() || outputs.len() == 1,
+        "missing portal monitor position"
+    );
+    let mut matches = outputs.iter().filter(|o| {
+        origin.is_none_or(|p| p == o.origin) && size.is_none_or(|s| s == o.logical_size())
+    });
+    let output = matches
+        .next()
+        .context("portal monitor does not match the Wayland layout")?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous portal monitor position"
+    );
+    Ok(output)
+}
+
+fn stream_for<'a>(streams: &'a [Stream], output: &Output) -> Result<&'a Stream> {
+    let stream = streams
+        .iter()
+        .find(|s| s.output == output.name)
+        .context("selected Wayland monitor was not shared")?;
+    // A connector name can be reused after hotplug. A registry global
+    // identifies the advertised output across connections to this
+    // compositor, unlike the connection-local wl_output object ID.
+    // PipeWire node numbers can also be recycled if a layout change
+    // destroys the producer. Only a serial can pin a moved stream.
+    ensure!(
+        stream.global == output.global
+            && stream.pixels == output.pixels()
+            && stream.logical == output.logical_size()
+            && stream.transform == output.transform
+            && (stream.origin == output.origin || stream.serial.is_some()),
+        "shared Wayland monitor changed. Share the display again"
+    );
+    Ok(stream)
 }
 
 // DBus represents the streams as a nested array inside a variant. Decode
 // that variant with its actual signature rather than relying on the crate's
 // dynamically chosen representation of structs and empty dictionaries.
-fn streams(reply: &Message) -> Result<Vec<Stream>> {
+fn streams(reply: &Message, outputs: &[Output]) -> Result<Vec<Stream>> {
     let mut args = reply.iter_init();
     args.next();
     let mut entries = args
@@ -175,7 +225,7 @@ fn streams(reply: &Message) -> Result<Vec<Stream>> {
                 (1..=128).contains(&values.len()),
                 "no monitor shared with CyberHand"
             );
-            return values
+            let shared = values
                 .into_iter()
                 .map(|(node, props)| {
                     ensure!(
@@ -196,17 +246,36 @@ fn streams(reply: &Message) -> Result<Vec<Stream>> {
                         };
                         Ok(Some([number()?, number()?]))
                     };
+                    let output = shared_output(outputs, pair("position")?, pair("size")?)?;
                     Ok(Stream {
                         node,
                         serial: prop_cast::<u64>(&props, "pipewire-serial").copied(),
-                        origin: pair("position")?,
-                        size: pair("size")?,
+                        output: output.name.clone(),
+                        global: output.global,
+                        origin: output.origin,
+                        logical: output.logical_size(),
+                        pixels: output.pixels(),
+                        transform: output.transform,
                         mapping: prop_cast::<String>(&props, "mapping_id")
                             .filter(|id| !id.is_empty())
                             .cloned(),
                     })
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
+            for (i, stream) in shared.iter().enumerate() {
+                // Capture, legacy absolute motion and EIS identify a
+                // target by different keys. None may alias another screen.
+                ensure!(
+                    shared[..i].iter().all(|s| {
+                        s.global != stream.global
+                            && s.node != stream.node
+                            && (s.serial.is_none() || s.serial != stream.serial)
+                            && (s.mapping.is_none() || s.mapping != stream.mapping)
+                    }),
+                    "ambiguous portal screen selection"
+                );
+            }
+            return Ok(shared);
         }
         if !entries.next() {
             break;
@@ -268,6 +337,10 @@ impl Session {
         option(&mut screen, "multiple", true);
         option(&mut screen, "cursor_mode", if metadata { 4u32 } else { 1 });
         bus.request(CAST, "SelectSources", screen, |o| (path, o), &cancelled)?;
+        // Keep a registry subscription across the dialog. A fresh
+        // snapshot taken after Start could already show the next layout.
+        // Reject a concurrent reconfiguration before publishing the grant.
+        let mut desktop = Client::open()?;
         let reply = bus.request(
             interface,
             "Start",
@@ -282,31 +355,15 @@ impl Session {
                 "desktop did not grant both keyboard and pointer control"
             );
         }
-        session.streams = streams(&reply)?;
+        desktop.sync()?;
+        session.streams = streams(&reply, &desktop.events.outputs)?;
         session.metadata = metadata;
         session.check()?;
         Ok(Arc::new(session))
     }
 
-    // Never guess the binding from a stream's enumeration order or a
-    // matching resolution alone. Mirrored and unidentified outputs must
-    // be unambiguous, even on a desktop that shares just one monitor.
     pub(super) fn stream(&self, client: &Client, index: usize) -> Result<&Stream> {
-        let mut selected = None;
-        for stream in &self.streams {
-            if stream.origin.is_none() && client.displays.len() != 1 {
-                continue;
-            }
-            let mut matches = client.events.outputs.iter().enumerate().filter(|(_, o)| {
-                stream.origin.is_none_or(|p| p == o.origin)
-                    && stream.size.is_none_or(|s| s == o.logical_size())
-            });
-            if matches.next().is_some_and(|(i, _)| i == index) && matches.next().is_none() {
-                ensure!(selected.is_none(), "ambiguous portal screen selection");
-                selected = Some(stream);
-            }
-        }
-        selected.context("selected Wayland monitor was not shared or could not be identified")
+        stream_for(&self.streams, &client.events.outputs[index])
     }
 
     // Sharing lives only inside the grant. When the last reader drops,
@@ -476,26 +533,113 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::{Connection, Proxy, protocol::wl_output::WlOutput};
+
+    fn output(name: &str, global: u32, origin: Point, mode: Point) -> Output {
+        // Only registry identity and geometry are used for a binding.
+        // An inert proxy keeps these tests independent of a live desktop.
+        let connection = Connection::from_socket(UnixStream::pair().unwrap().0).unwrap();
+        Output {
+            object: WlOutput::inert(connection.backend().downgrade()),
+            global,
+            name: name.into(),
+            origin,
+            mode,
+            logical: None,
+            scale: 1,
+            transform: 0,
+            cursor: None,
+        }
+    }
+
+    fn response(entries: Vec<(u32, PropMap)>) -> Message {
+        let mut result = PropMap::new();
+        option(&mut result, "streams", entries);
+        Message::new_signal(OBJECT, REQUEST, "Response")
+            .unwrap()
+            .append2(0u32, result)
+    }
 
     #[test]
     fn stream_identity_includes_negative_logical_origin_and_serial() -> Result<()> {
+        let mut monitor = output("DP-1", 20, [-1536, 20], [1920, 1080]);
+        monitor.logical = Some([1536, 864]);
         let mut props = PropMap::new();
         option(&mut props, "size", (1536i32, 864i32));
         option(&mut props, "position", (-1536i32, 20i32));
         option(&mut props, "pipewire-serial", u64::from(u32::MAX) + 1);
         option(&mut props, "source_type", 1u32);
         option(&mut props, "mapping_id", "output-a".to_owned());
-        let mut result = PropMap::new();
-        option(&mut result, "streams", vec![(57u32, props)]);
-        let response = Message::new_signal(OBJECT, REQUEST, "Response")
-            .unwrap()
-            .append2(0u32, result);
-        let stream = streams(&response)?.pop().unwrap();
+        let stream = streams(&response(vec![(57, props)]), &[monitor])?
+            .pop()
+            .unwrap();
         assert_eq!(stream.node, 57);
         assert_eq!(stream.mapping.as_deref(), Some("output-a"));
         assert_eq!(stream.serial, Some(1 << 32));
-        assert_eq!(stream.origin, Some([-1536, 20]));
-        assert_eq!(stream.size, Some([1536, 864]));
+        assert_eq!(stream.output, "DP-1");
+        assert_eq!(stream.origin, [-1536, 20]);
+        assert_eq!(stream.logical, [1536, 864]);
+        assert_eq!(stream.pixels, [1920, 1080]);
+        Ok(())
+    }
+
+    #[test]
+    fn one_grant_tracks_equal_sized_outputs_across_a_swap() -> Result<()> {
+        let mut outputs = [
+            output("red", 20, [0, 0], [1280, 800]),
+            output("blue", 21, [1280, 0], [1280, 800]),
+        ];
+        let source = |x: i32, serial: u64, mapping: &str| {
+            let mut props = PropMap::new();
+            option(&mut props, "position", (x, 0i32));
+            option(&mut props, "size", (1280i32, 800i32));
+            option(&mut props, "pipewire-serial", serial);
+            option(&mut props, "mapping_id", mapping.to_owned());
+            props
+        };
+        let reply = response(vec![(45, source(1280, 47, "b")), (43, source(0, 45, "a"))]);
+        let shared = streams(&reply, &outputs)?;
+        for (node, serial, mapping) in [(43, 47, "b"), (45, 45, "b"), (45, 47, "a")] {
+            let alias = response(vec![
+                (43, source(0, 45, "a")),
+                (node, source(1280, serial, mapping)),
+            ]);
+            assert!(streams(&alias, &outputs).is_err());
+        }
+        assert_eq!(stream_for(&shared, &outputs[0])?.node, 43);
+        outputs[0].origin = [1280, 0];
+        outputs[1].origin = [0, 0];
+        outputs.swap(0, 1);
+        for (o, node, serial, mapping) in [(&outputs[0], 45, 47, "b"), (&outputs[1], 43, 45, "a")] {
+            let stream = stream_for(&shared, o)?;
+            assert_eq!(
+                (stream.node, stream.serial, stream.mapping.as_deref()),
+                (node, Some(serial), Some(mapping))
+            );
+        }
+        outputs[1].global += 10;
+        assert!(stream_for(&shared, &outputs[1]).is_err());
+        outputs[0].transform = 2;
+        assert!(stream_for(&shared, &outputs[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unidentified_stream_cannot_follow_an_old_origin() -> Result<()> {
+        let mut a = output("A", 20, [0, 0], [1280, 800]);
+        let b = output("B", 21, [0, 0], [1280, 800]);
+        let reply = response(vec![(43, PropMap::new())]);
+        let shared = streams(&reply, std::slice::from_ref(&a))?;
+        assert!(stream_for(&shared, &b).is_err());
+        a.origin = [1280, 0];
+        assert!(stream_for(&shared, &a).is_err());
+        let mut outputs = [a, b];
+        assert!(streams(&reply, &outputs).is_err());
+        outputs[0].origin = [0, 0];
+        assert!(shared_output(&outputs, Some([0, 0]), Some([1280, 800])).is_err());
+        let duplicate = response(vec![(43, PropMap::new()), (44, PropMap::new())]);
+        assert!(streams(&duplicate, &outputs[..1]).is_err());
         Ok(())
     }
 }

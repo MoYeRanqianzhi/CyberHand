@@ -209,6 +209,7 @@ struct Events {
 // mapping if xdg-output supplied the compositor's actual rectangle.
 struct Output {
     object: wl_output::WlOutput,
+    global: u32,
     name: String,
     mode: Point,
     origin: Point,
@@ -270,6 +271,7 @@ impl Client {
             }
             client.events.outputs.push(Output {
                 object,
+                global: *name,
                 name: format!("wl-{name}"),
                 mode: [0, 0],
                 origin: [0, 0],
