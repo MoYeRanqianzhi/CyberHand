@@ -159,7 +159,14 @@ async fn native_computer_loopback() -> Result<()> {
                     "unexpected screenshot"
                 );
                 let messages = body["messages"].as_array().context("missing prompt")?;
-                if i > 0 {
+                if i > 0 && scenario == "text" {
+                    ensure!(
+                        messages.last().unwrap()["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("No function was called")
+                    );
+                } else if i > 0 {
                     let result: Value = serde_json::from_str(
                         messages.last().unwrap()["content"].as_str().unwrap(),
                     )?;
@@ -222,7 +229,9 @@ async fn native_computer_loopback() -> Result<()> {
                     json!({"choices":[{"message":message,"finish_reason":stop}]}),
                 )
                 .await?;
-                if scenario == "text" || (scenario != "complete" && i > 0) {
+                if (scenario == "text" && i == 2)
+                    || (matches!(scenario, "chord" | "invalid") && i > 0)
+                {
                     break;
                 }
             }
@@ -342,6 +351,86 @@ fn model_batch(api: &str, text: &str, calls: &[(&str, &str, Value)], input: u64)
             "usage":{"prompt_tokens":input,"completion_tokens":10}})
         }
     }
+}
+
+/// A completed text turn may contain plausible JSON, but only the native
+/// computer call has an effect. A separate handoff ends the delegation.
+#[tokio::test]
+#[ignore = "requires an idle desktop, sends no images or physical input"]
+async fn execution_narration_after_delivery_is_corrected_without_replay() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    for api in ["chat", "openai", "anthropic"] {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let models = json!({"providers":{"lab":{"api":api,"base_url":format!("http://{}/v1",server.local_addr()?),
+            "models":[{"id":"test","input":["text","image"]}]}}});
+        fs::write(home.path().join("models.json"), models.to_string())?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
+        )?;
+        let peer = async {
+            for i in 0..4 {
+                let (mut socket, body) = request(&server).await?;
+                let data = body.to_string();
+                ensure!(!data.contains("data:image"));
+                if i != 0 {
+                    ensure!(
+                        data.matches("only-delivery").count() == 2,
+                        "missing or duplicate receipt"
+                    );
+                    ensure!(data.matches("No function was called").count() == i - 1);
+                }
+                let answer = match i {
+                    0 => model_turn(
+                        api,
+                        "",
+                        Some((
+                            "only-delivery",
+                            "computer",
+                            json!({"actions":[{"type":"wait","ms":1}]}),
+                        )),
+                        10,
+                    ),
+                    1 | 2 => model_turn(
+                        api,
+                        "private-narration\n{\"type\":\"wait\",\"ms\":1}",
+                        None,
+                        10,
+                    ),
+                    _ => model_turn(
+                        api,
+                        "",
+                        Some((
+                            "final",
+                            "handoff",
+                            json!({"completed":true,"text":"verified"}),
+                        )),
+                        10,
+                    ),
+                };
+                respond(&mut socket, answer).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(execute(home.path(), &[]), peer)
+        })
+        .await??;
+        ensure!(
+            result["status"] == "done"
+                && result["actions"] == 1
+                && result["usage"]["input_tokens"] == 40,
+            "{result}"
+        );
+        let id = result["session"].as_str().unwrap();
+        let log = fs::read_to_string(home.path().join(format!("sessions/{id}.jsonl")))?;
+        ensure!(
+            !log.contains("private-narration")
+                && log.matches("No function was called").count() == 2
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

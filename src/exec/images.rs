@@ -393,6 +393,7 @@ struct Driver<'a, 'b> {
     request_id: u64,
     first_event: u64,
     rejected_batches: u8,
+    missing_call: u8,
 }
 
 // Keep the observation valid JSON even on a small window. Prefer the
@@ -510,10 +511,29 @@ impl Runtime for Driver<'_, '_> {
         usage: Usage,
     ) -> Result<Step<Finish>> {
         let turn = &mut self.turn;
-        ensure!(
-            turn.request.line_actions || !calls.is_empty(),
-            "expected a function call or handoff"
-        );
+        if !turn.request.line_actions && calls.is_empty() {
+            // A model can describe a verified result in prose, even if a
+            // previous call actually changed the desktop. Request the missing
+            // function in a new turn, keeping the original delivery receipts.
+            // Never interpret prose as input or archive it with the reminder.
+            const REMINDER: &str = "No function was called this turn. Use handoff with completed and text to report the result. If more work is necessary, use the supplied functions. Do not repeat delivered actions.";
+            self.missing_call += 1;
+            turn.session
+                .record_event("rejected", REMINDER, json!({"usage":usage}))?;
+            ensure!(
+                self.missing_call <= 2,
+                "missing function call or handoff after repeated reminders"
+            );
+            self.requested = false;
+            let start = self.first_event;
+            self.first_event = turn.session.next_id();
+            return Ok(Step::Continue {
+                outputs: vec![REMINDER.into()],
+                record: Record::new(start, REMINDER),
+                one_shot: false,
+            });
+        }
+        self.missing_call = 0;
         let mut reply = std::mem::take(&mut self.reply);
         let start = self.first_event;
         reply.finish(turn).await?;
@@ -639,6 +659,7 @@ async fn rounds(
         requested: false,
         reply: Reply::default(),
         rejected_batches: 0,
+        missing_call: 0,
     };
     agent::run(&req.client, &session, context, &mut driver, stats).await
 }
