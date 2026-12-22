@@ -775,6 +775,19 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     # the asking model verbatim without changing the editor's session.
     gesture("press", "up", card)
     gesture("text", "/new", card)
+    # Hiding must keep the very same reply channel and the unsent
+    # answer. Pressing D once, even before hiding, cannot cancel it.
+    if isinstance(desk, Xvfb):
+        ident = control("question")["id"]
+        gesture("press", "alt+d", card)
+        until(lambda: control("status")["confirming_skip"], "missing skip warning")
+        gesture("press", "alt+h", card)
+        until(lambda: not control("status")["show_visible"], "question remained visible")
+        assert control("question")["id"] == ident
+        assert not control("status")["confirming_skip"]
+        assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
+        until(lambda: focused(card), "hidden question did not return")
+        assert control("question")["id"] == ident
     gesture("press", "enter", card)
     complete(1)
     first = pin()
@@ -1064,6 +1077,29 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         control("answer", control("question")["id"], "remote-answer-473")
         turn = next_request()
         assert "remote-answer-473" in turn.text
+        turn.call("show", text="Skip this?", options=["one", "two"], wait_for_reply=True)
+        until(lambda: focused(card), "skip question missing")
+        control("dismiss", error="reply_required")
+        gesture("press", "alt+d", card)
+        until(lambda: control("status")["confirming_skip"], "question dismissed too soon")
+        gesture("press", "down", card)
+        until(lambda: not control("status")["confirming_skip"], "selection did not cancel skip")
+        gesture("press", "alt+d", card)
+        until(lambda: control("status")["confirming_skip"], "second skip warning missing")
+        gesture("press", "alt+d", card)
+        turn = next_request()
+        answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
+                      if m["role"] == "tool")
+        assert answer == {"status": "cancelled"}, answer
+        turn.call("show", title="Notice", text="Read me", wait_for_reply=False)
+        turn = next_request()
+        assert control("status")["show_visible"]
+        assert not control("hide-all")["show_visible"]
+        assert control("focus")["show_visible"]
+        until(lambda: focused(card), "notice did not return")
+        gesture("press", "alt+d", card)
+        until(lambda: not control("status")["show_visible"], "notice required a second dismissal")
+        log(dismiss="ok", hide_all="ok", skip_question="ok")
         turn.finish("answer-581")
         settled()
         final = control("result", receipt["request_id"])

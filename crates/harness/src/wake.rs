@@ -1,5 +1,6 @@
 //! A wake gesture is a sequence of registered desktop shortcuts. No raw
 //! keyboard stream, draft or timer is needed while the editor sleeps.
+use crate::audio::State;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer};
 use std::{fmt, str::FromStr};
@@ -18,6 +19,8 @@ pub enum Shortcut {
     Quote,
     Snip,
     Focus,
+    Dismiss,
+    HideAll,
     ForceStop,
     ToggleInput,
     VoiceOnce,
@@ -27,11 +30,13 @@ pub enum Shortcut {
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Wake,
         Self::Attach,
         Self::ForceStop,
         Self::Focus,
+        Self::Dismiss,
+        Self::HideAll,
         Self::ToggleInput,
         Self::VoiceOnce,
         Self::Pause,
@@ -49,6 +54,8 @@ impl Shortcut {
             Self::Snip => "snip",
             Self::ForceStop => "force_stop",
             Self::Focus => "focus",
+            Self::Dismiss => "dismiss",
+            Self::HideAll => "hide_all",
             Self::ToggleInput => "toggle_input",
             Self::VoiceOnce => "voice_once",
             Self::Pause => "pause_recording",
@@ -63,6 +70,8 @@ impl Shortcut {
         chord.key = match self {
             Self::Wake => b'X',
             Self::Focus => b'Z',
+            Self::Dismiss => b'D',
+            Self::HideAll => b'H',
             Self::ForceStop => {
                 chord.modifiers |= CTRL;
                 b'X'
@@ -89,14 +98,14 @@ impl Shortcut {
     }
 }
 
-/// Only reserve the transport keys while there is a take to control.
-/// In particular Alt+Space belongs to the desktop the rest of the time.
+/// Reserve contextual keys only while they have a target. This leaves
+/// Alt+D available to a browser and Alt+Space to the desktop otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Text,
-    Voice,
-    Listening,
-    Paused,
+pub struct Scope {
+    pub recording: State,
+    pub voice: bool,
+    pub dismiss: bool,
+    pub hide: bool,
 }
 
 impl Scope {
@@ -108,10 +117,14 @@ impl Scope {
             | Shortcut::ForceStop
             | Shortcut::Quote
             | Shortcut::Snip => true,
-            Shortcut::ToggleInput | Shortcut::VoiceOnce => self != Self::Text,
-            Shortcut::Pause => self == Self::Listening,
-            Shortcut::Resume => self == Self::Paused,
-            Shortcut::Retake => matches!(self, Self::Listening | Self::Paused),
+            Shortcut::Dismiss => self.dismiss,
+            Shortcut::HideAll => self.hide,
+            Shortcut::ToggleInput | Shortcut::VoiceOnce => {
+                self.voice || self.recording != State::Off
+            }
+            Shortcut::Pause => self.recording == State::Listening,
+            Shortcut::Resume => self.recording == State::Paused,
+            Shortcut::Retake => self.recording != State::Off,
         }
     }
 }
@@ -360,7 +373,13 @@ mod tests {
         let mut state = Shortcuts::default();
         let mut active = vec![];
         let busy = Shortcut::Pause.preset().keys[0];
-        state.sync(&app, Scope::Listening, |keys| {
+        let listening = Scope {
+            recording: State::Listening,
+            voice: true,
+            dismiss: true,
+            hide: true,
+        };
+        state.sync(&app, listening, |keys| {
             ensure!(!keys.contains(&busy), "busy");
             active = keys.to_vec();
             Ok(())
@@ -371,18 +390,29 @@ mod tests {
             Shortcut::ForceStop,
             Shortcut::Retake,
             Shortcut::Focus,
+            Shortcut::Dismiss,
+            Shortcut::HideAll,
         ] {
             let chord = key.preset().keys[0];
             assert!(active.contains(&chord));
-            assert_eq!(state.press(&app, Scope::Listening, chord, 50), Some(key));
+            assert_eq!(state.press(&app, listening, chord, 50), Some(key));
         }
-        state.sync(&app, Scope::Listening, |_| panic!("idle re-registration"));
-        state.sync(&app, Scope::Text, |keys| {
+        state.sync(&app, listening, |_| panic!("idle re-registration"));
+        let hidden = Scope {
+            recording: State::Off,
+            voice: false,
+            dismiss: false,
+            hide: false,
+        };
+        state.sync(&app, hidden, |keys| {
             active = keys.to_vec();
             Ok(())
         });
         assert!(!active.contains(&Shortcut::Retake.preset().keys[0]));
         assert!(!active.contains(&Shortcut::ToggleInput.preset().keys[0]));
+        assert!(!active.contains(&Shortcut::Dismiss.preset().keys[0]));
+        assert!(!active.contains(&Shortcut::HideAll.preset().keys[0]));
+        assert!(active.contains(&Shortcut::Focus.preset().keys[0]));
         assert!(state.unavailable.is_empty());
     }
 

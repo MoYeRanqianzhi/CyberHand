@@ -1386,12 +1386,25 @@ impl App {
                 self.controls.voice() != input::Voice::Unavailable,
             )
         };
-        match state {
-            audio::State::Listening => Scope::Listening,
-            audio::State::Paused => Scope::Paused,
-            audio::State::Off if voice => Scope::Voice,
-            audio::State::Off => Scope::Text,
+        let dismiss = self.show_visible();
+        Scope {
+            recording: state,
+            voice,
+            dismiss,
+            hide: self.controls.available
+                && (dismiss
+                    || self.preview.is_some()
+                    || self.menu.is_some()
+                    || self.input().next_take_pending()),
         }
+    }
+
+    fn show_visible(&self) -> bool {
+        self.delivery.as_ref().is_some_and(|view| view.visible())
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|view| view.showcase.is_some())
     }
 
     // Resolve native conflicts before reporting the effective bindings.
@@ -1407,10 +1420,13 @@ impl App {
     // A focus gesture must not dismiss a question or submit a recording.
     fn focus_surface(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.reveal_spoken_question(events)?;
-        if let Some(window) = &self.delivery
-            && (window.waiting() || self.preview.is_none() || !window.focused())
+        if let Some(window) = &mut self.delivery
+            && (!window.visible()
+                || window.waiting()
+                || self.preview.is_none()
+                || !window.focused())
         {
-            return window.focus();
+            return window.focus(events);
         }
         if let Some(view) = &self.preview {
             if let Some(card) = &view.showcase {
@@ -1449,6 +1465,7 @@ impl App {
                 return Ok(());
             }
             Shortcut::Focus => return self.focus_surface(events),
+            Shortcut::Dismiss => return self.dismiss(events),
             Shortcut::Snip => return self.begin_snip(events),
             Shortcut::Attach | Shortcut::Quote => {
                 if let Err(error) = self.select_previous(shortcut == Shortcut::Quote) {
@@ -1461,7 +1478,7 @@ impl App {
         }
         self.reveal_spoken_question(events)?;
         if self.delivery.as_ref().is_some_and(|v| v.waiting()) {
-            return self.answer_shortcut(shortcut);
+            return self.answer_shortcut(events, shortcut);
         }
         if shortcut == Shortcut::Wake {
             if self.preview.as_ref().is_some_and(|view| {
@@ -1593,7 +1610,7 @@ impl App {
         use Command::*;
         if self.snip.is_some() {
             match cmd {
-                Key(Shortcut::ForceStop) | Stop | Quit | ConfirmExit | Hide => {
+                Key(Shortcut::ForceStop | Shortcut::HideAll) | Stop | Quit | ConfirmExit | Hide => {
                     self.end_snip(false, None)
                 }
                 _ => return Ok(()),
@@ -1607,7 +1624,10 @@ impl App {
             && !matches!(
                 cmd,
                 Show | Stop
-                    | Key(Shortcut::ForceStop | Shortcut::Focus)
+                    | Key(Shortcut::ForceStop
+                        | Shortcut::Focus
+                        | Shortcut::HideAll
+                        | Shortcut::Dismiss)
                     | ConfirmExit
                     | Apply(
                         Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false),
@@ -1634,7 +1654,6 @@ impl App {
                     view.begin_move();
                 }
             }
-            Key(shortcut) => self.shortcut(events, shortcut)?,
             Voice(enabled) => {
                 if self.preview.is_none() {
                     self.show(events)?;
@@ -1664,7 +1683,16 @@ impl App {
                     view.update();
                 }
             }
-            Hide if c.available => {
+            Hide | Key(Shortcut::HideAll) if c.available => {
+                if matches!(cmd, Key(Shortcut::HideAll)) {
+                    // A submission can be reading attachments while the
+                    // user hides everything. Do not rearm on admission.
+                    self.engine.submitting_voice = false;
+                    self.cancel_spoken_turn();
+                    if let Some(view) = &mut self.delivery {
+                        view.hide()?;
+                    }
+                }
                 // A manual dismissal also cancels a scheduled return
                 // when the editor was already hidden after submission.
                 self.input_mut().disarm_next_take();
@@ -1719,6 +1747,8 @@ impl App {
                 }
                 self.sync_tray();
             }
+            Key(Shortcut::HideAll) => {}
+            Key(shortcut) => self.shortcut(events, shortcut)?,
             Hide | Quit if task != Task::Idle || !self.input().empty() => {
                 if let Some(v) = &mut self.preview
                     && v.input.cancel_voice()
@@ -2132,7 +2162,7 @@ impl App {
             let reply = self
                 .delivery
                 .as_ref()
-                .is_some_and(|view| view.id() == id && view.can_paste());
+                .is_some_and(|view| view.id() == Some(id) && view.can_paste());
             if reply || editor.is_some() {
                 self.pasting = Some((id, editor.map_or_else(Instant::now, |v| v.changed)));
                 if reply && let Some(view) = &mut self.delivery {
@@ -2149,7 +2179,11 @@ impl App {
                 return Ok(());
             }
         }
-        if self.delivery.as_ref().is_some_and(|view| view.id() == id) {
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|view| view.id() == Some(id))
+        {
             return self.delivery_event(events, event);
         }
         if let Some(menu) = &mut self.menu
@@ -2327,7 +2361,7 @@ impl ApplicationHandler<Event> for App {
                     && id == target
                     && !self.engine.preparing
                 {
-                    if let Some(view) = self.delivery.as_mut().filter(|v| v.id() == id) {
+                    if let Some(view) = self.delivery.as_mut().filter(|v| v.id() == Some(id)) {
                         if let Ok(clipboard::Clip::Text(text)) = result {
                             view.paste(&text);
                         }

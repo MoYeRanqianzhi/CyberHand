@@ -50,6 +50,10 @@ pub enum Operation {
     Focus,
     /// Hide the editor, keeping its draft and any running task.
     Hide,
+    /// Hide every window without answering or dismissing a pending question.
+    HideAll,
+    /// Acknowledge a visible notice. Use answer ID --cancel to skip a question.
+    Dismiss,
     /// Exit an idle instance. Refuse to discard drafts, recordings or tasks.
     Quit,
     /// Read the final answer and files for the most recently admitted request.
@@ -646,7 +650,8 @@ impl App {
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
-            "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
+            "show_visible":self.show_visible(), "waiting_for_reply":waiting,
+            "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
@@ -754,6 +759,12 @@ impl App {
                 }
             }
             Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
+            Operation::Dismiss if self.pending_question() => Ok(error("reply_required")),
+            Operation::Dismiss => self.dismiss(events).map(|_| self.remote_status()),
+            Operation::HideAll if !self.controls.available => Ok(error("cannot_hide")),
+            Operation::HideAll => self
+                .execute(events, Command::Key(Shortcut::HideAll))
+                .map(|_| self.remote_status()),
             Operation::Quit => {
                 let input = self.input();
                 if self.engine.preparing
@@ -801,7 +812,9 @@ impl App {
             || self.input().device_state() != audio::State::Off;
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
-            Focus | Hide | Quit | Send { .. } | Attach { .. } => unreachable!("event loop action"),
+            Focus | Hide | HideAll | Dismiss | Quit | Send { .. } | Attach { .. } => {
+                unreachable!("event loop action")
+            }
             Result { id } => {
                 if self
                     .engine

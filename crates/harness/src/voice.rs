@@ -642,7 +642,7 @@ impl App {
                 Target::Card(id) => self
                     .delivery
                     .as_ref()
-                    .is_some_and(|view| view.id() == id && view.automatic()),
+                    .is_some_and(|view| view.id() == Some(id) && view.automatic()),
             }
     }
 
@@ -697,7 +697,7 @@ impl App {
                 return None;
             }
             if let Some(view) = self.delivery.as_ref().filter(|view| view.waiting()) {
-                return view.accepts_voice().then(|| Target::Card(view.id()));
+                return view.id().filter(|_| view.accepts_voice()).map(Target::Card);
             }
             return Some(Target::Guidance(run.id));
         }
@@ -853,7 +853,7 @@ impl App {
                     }
                     Target::Card(_) => {
                         let view = self.delivery.as_mut().unwrap();
-                        view.focus()?;
+                        view.focus(events)?;
                         let device = self.controls.app.microphone.as_deref();
                         if let Some(take) = take {
                             view.start_automatic(device, take);

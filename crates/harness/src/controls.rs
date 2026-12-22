@@ -27,6 +27,8 @@ pub struct AppSettings {
     pub quote: Option<Wake>,
     pub snip: Option<Wake>,
     pub focus: Option<Wake>,
+    pub dismiss: Option<Wake>,
+    pub hide_all: Option<Wake>,
     pub force_stop: Option<Wake>,
     pub toggle_input: Option<Wake>,
     pub voice_once: Option<Wake>,
@@ -60,6 +62,8 @@ impl Default for AppSettings {
             quote: None,
             snip: None,
             focus: Some(Shortcut::Focus.preset()),
+            dismiss: Some(Shortcut::Dismiss.preset()),
+            hide_all: Some(Shortcut::HideAll.preset()),
             force_stop: Some(Shortcut::ForceStop.preset()),
             toggle_input: Some(Shortcut::ToggleInput.preset()),
             voice_once: Some(Shortcut::VoiceOnce.preset()),
@@ -94,6 +98,8 @@ impl AppSettings {
             Shortcut::Quote => &self.quote,
             Shortcut::Snip => &self.snip,
             Shortcut::Focus => &self.focus,
+            Shortcut::Dismiss => &self.dismiss,
+            Shortcut::HideAll => &self.hide_all,
             Shortcut::ForceStop => &self.force_stop,
             Shortcut::ToggleInput => &self.toggle_input,
             Shortcut::VoiceOnce => &self.voice_once,
@@ -111,6 +117,8 @@ impl AppSettings {
             Shortcut::Quote => &mut self.quote,
             Shortcut::Snip => &mut self.snip,
             Shortcut::Focus => &mut self.focus,
+            Shortcut::Dismiss => &mut self.dismiss,
+            Shortcut::HideAll => &mut self.hide_all,
             Shortcut::ForceStop => &mut self.force_stop,
             Shortcut::ToggleInput => &mut self.toggle_input,
             Shortcut::VoiceOnce => &mut self.voice_once,
@@ -616,6 +624,11 @@ impl Controls {
                 Key(Shortcut::Focus),
             ),
             (
+                "dismiss",
+                self.tr("关闭展示窗口", "Dismiss the result"),
+                Key(Shortcut::Dismiss),
+            ),
+            (
                 "force-stop",
                 self.tr("强制停止所有任务", "Stop all tasks immediately"),
                 Key(Shortcut::ForceStop),
@@ -743,6 +756,11 @@ impl Controls {
         }
         if self.available {
             items.push(("hide", self.tr("收起输入框", "Hide input"), Hide));
+            items.push((
+                "hide-all",
+                self.tr("收起所有窗口", "Hide all windows"),
+                Key(Shortcut::HideAll),
+            ));
         }
         items.extend([
             ("help", self.tr("查看指令", "List commands"), Help),

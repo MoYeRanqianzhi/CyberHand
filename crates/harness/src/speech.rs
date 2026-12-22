@@ -163,7 +163,7 @@ impl App {
             && view.waiting()
         {
             view.manual_reply();
-            return view.focus();
+            return view.focus(events);
         }
         self.reveal(
             events,

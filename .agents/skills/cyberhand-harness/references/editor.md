@@ -8,6 +8,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | --- | --- |
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
+| `hide-all`, `dismiss` | Hide all windows while preserving pending replies, or acknowledge a notice. If `dismiss` returns `reply_required`, use `question` to inspect the pending request |
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
@@ -54,10 +55,13 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
 | `/hide`, `/quit` | Hide with the draft intact or exit and discard it |
+| `/hide-all`, `/dismiss` | Put away every window or dismiss the current result |
 
 ## Run a task
 
 On Windows and X11, Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores focus to the question, result or editor without sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
+
+Alt+H hides all windows, pauses manual recording and keeps the draft and question. Alt+D closes a notification. On a question it shows a warning. Press it again within three seconds to skip. Editing the reply or hiding the question clears the warning.
 
 With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 

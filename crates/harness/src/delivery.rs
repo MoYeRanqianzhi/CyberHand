@@ -297,8 +297,10 @@ enum Decision {
 
 // Only the question owns these notices. Opening the main editor for an
 // audio error would move focus and give the user a different draft.
+#[derive(Clone, Copy)]
 enum Hint {
     Ready,
+    ConfirmSkip,
     Listening,
     Paused,
     Full,
@@ -315,6 +317,10 @@ impl Hint {
     fn footer(self, line: &mut Line, scale: f32, submit: f32, insert: bool) -> [Label; 2] {
         let (zh, en) = match self {
             Self::Ready => ("Esc  取消", "Esc  Cancel"),
+            Self::ConfirmSkip => (
+                "需要回答，再按一次跳过",
+                "Reply needed. Press again to skip",
+            ),
             Self::Listening => ("正在录音，Esc 取消录音", "Recording… Esc to cancel"),
             Self::Paused => ("已暂停，Enter 提交", "Paused. Enter to submit"),
             Self::Full => (
@@ -366,12 +372,25 @@ impl Hint {
     }
 }
 
+// The desktop surface is disposable. A hidden question retains its draft,
+// reply channel and decoded illustration without a native window or frame
+// clock. In particular, Wayland cannot hide a mapped window via set_visible.
+struct Surface {
+    window: Arc<winit::window::Window>,
+    canvas: Canvas,
+}
+
 pub struct Window {
     previous: Option<crate::focus::Previous>,
-    window: Arc<winit::window::Window>,
+    surface: Option<Surface>,
+    gpu: Option<Graphics>,
+    photo: Option<image::RgbaImage>,
+    // A skip confirmation belongs to one question. Keep its ordinary
+    // recording or dictation hint underneath the temporary warning.
+    hint: Hint,
+    skip_until: Option<Instant>,
     frame: Frame,
     line: Line,
-    canvas: Canvas,
     page: Document,
     editor: Reply,
     selected: usize,
@@ -450,7 +469,8 @@ impl Window {
     }
 
     pub fn accepts_voice(&self) -> bool {
-        self.waiting()
+        self.visible()
+            && self.waiting()
             && !self.manual_reply
             && (!self.has_take() || self.automatic())
             && self.transcription.is_none()
@@ -460,6 +480,7 @@ impl Window {
     // Once the user starts interacting with the answer, keep that choice
     // even if they erase their text or move back to the first option.
     pub fn manual_reply(&mut self) {
+        self.clear_skip();
         self.manual_reply = true;
     }
 
@@ -470,22 +491,61 @@ impl Window {
         }
     }
 
-    pub fn focus(&self) -> Result<()> {
-        Popup::focus(&self.window)
+    pub fn visible(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    pub fn confirming_skip(&self) -> bool {
+        self.skip_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    // Keep the reply channel, selected row and editor intact. Dropping
+    // this window would send a cancellation to the model.
+    pub fn hide(&mut self) -> Result<()> {
+        if !self.visible() {
+            return Ok(());
+        }
+        self.clear_skip();
+        if self.recording == audio::State::Listening {
+            self.recorder.set(audio::State::Paused)?;
+            self.recording = audio::State::Paused;
+            self.hint(Hint::Paused);
+        }
+        self.restore_focus();
+        if let Some(surface) = self.surface.take() {
+            surface.window.set_visible(false);
+            self.gpu = Some(surface.canvas.renderer.gpu.clone());
+        }
+        self.pressed = Hit::None;
+        self.hovered = Hit::None;
+        self.frame.exhibit[1] = 0.;
+        self.modifiers = ModifiersState::empty();
+        self.editor.input.pending.clear();
+        Ok(())
+    }
+
+    pub fn focus(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if !self.visible() {
+            let monitor = monitor_at(events, crate::placement::pointer())
+                .context("missing result display")?;
+            self.mount(events, usable(&monitor), true)?;
+        }
+        Popup::focus(&self.surface.as_ref().unwrap().window)
     }
 
     pub fn focused(&self) -> bool {
-        self.window.has_focus()
+        self.surface.as_ref().is_some_and(|s| s.window.has_focus())
     }
 
     fn restore_focus(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            previous.restore(&self.window);
+        if let (Some(previous), Some(surface)) = (self.previous.take(), &self.surface) {
+            previous.restore(&surface.window);
         }
     }
 
     pub fn can_paste(&self) -> bool {
-        self.modifiers.control_key()
+        self.visible()
+            && self.modifiers.control_key()
             && !self.has_take()
             && self.editor.input.pending.is_empty()
             && self.page.rows > 0
@@ -498,8 +558,8 @@ impl Window {
         }
     }
 
-    pub fn id(&self) -> WindowId {
-        self.window.id()
+    pub fn id(&self) -> Option<WindowId> {
+        self.surface.as_ref().map(|s| s.window.id())
     }
 
     fn open(
@@ -545,28 +605,18 @@ impl Window {
             ..Default::default()
         };
         page.paint(&mut line, &mut frame);
-        let size = PhysicalSize::new(line.width, line.height);
-        let origin = PhysicalPosition::new(
-            l + ((r - l - line.width as i32) / 2).max(0),
-            (b - line.height as i32 - (bottom * scale).round() as i32).max(t),
-        );
-        let window = Popup::window(events, origin, size, wait, false)?;
-        window.set_title("CyberHand show");
-        let bg = Backdrop::behind(&window, scale);
-        let mut canvas =
-            pollster::block_on(Canvas::new(window.clone(), &line, &bg, &mut frame, gpu))?;
-        if let Some(photo) = &photo {
-            canvas.renderer = canvas.renderer.detail(size, &line.mask, Some(photo), None);
-        }
         let mut editor = Reply::new(&mut line, scale);
         let last_row = page.first + (page.rows.saturating_sub(1) as f32) * ROW_STEP;
         editor.origin[1] = ((last_row - 13.) * scale).round() as u32;
         let mut view = Self {
-            previous: wait.then(crate::focus::Previous::capture).flatten(),
-            window,
+            previous: None,
+            surface: None,
+            gpu: gpu.cloned(),
+            photo,
+            hint: Hint::Ready,
+            skip_until: None,
             frame,
             line,
-            canvas,
             page,
             editor,
             selected: 0,
@@ -586,16 +636,59 @@ impl Window {
             blink: Instant::now(),
             copied: None,
         };
+        view.mount(events, [l, t, r, b], wait)?;
         if wait {
-            view.layout();
-        }
-        view.canvas.draw(&view.frame)?;
-        view.window.set_ime_allowed(wait);
-        view.window.set_visible(true);
-        if wait {
-            Popup::focus(&view.window)?;
+            view.focus(events)?;
         }
         Ok(view)
+    }
+
+    fn mount(
+        &mut self,
+        events: &ActiveEventLoop,
+        [l, t, r, b]: [i32; 4],
+        active: bool,
+    ) -> Result<()> {
+        let wait = self.page.rows > 0;
+        let bottom = BOTTOM_GAP + if wait { 0. } else { GLASS_HEIGHT + SHADOW };
+        let size = PhysicalSize::new(self.line.width, self.line.height);
+        let origin = PhysicalPosition::new(
+            l + ((r - l - size.width as i32) / 2).max(0),
+            (b - size.height as i32 - (bottom * self.frame.scale).round() as i32).max(t),
+        );
+        let window = Popup::window(events, origin, size, active, false)?;
+        window.set_title("CyberHand show");
+        let bg = Backdrop::behind(&window, self.frame.scale);
+        self.frame.blend = Default::default();
+        let mut canvas = pollster::block_on(Canvas::new(
+            window.clone(),
+            &self.line,
+            &bg,
+            &mut self.frame,
+            self.gpu.as_ref(),
+        ))?;
+        if let Some(photo) = &self.photo {
+            canvas.renderer = canvas
+                .renderer
+                .detail(size, &self.line.mask, Some(photo), None);
+        }
+        self.gpu = None;
+        self.previous = active.then(crate::focus::Previous::capture).flatten();
+        self.surface = Some(Surface {
+            window: window.clone(),
+            canvas,
+        });
+        if wait {
+            self.layout();
+        }
+        let surface = self.surface.as_mut().unwrap();
+        if let Err(error) = surface.canvas.draw(&self.frame) {
+            self.surface = None;
+            return Err(error);
+        }
+        window.set_ime_allowed(wait);
+        window.set_visible(true);
+        Ok(())
     }
 
     fn other(&self) -> bool {
@@ -603,17 +696,22 @@ impl Window {
     }
 
     fn layout(&mut self) {
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
         let ink = self.editor.layout(&mut self.line, &mut self.frame);
-        self.canvas
+        surface
+            .canvas
             .renderer
             .update_ink(self.editor.origin, ink.width, ink.height, &ink.mask);
-        self.window.set_ime_cursor_area(
+        surface.window.set_ime_cursor_area(
             PhysicalPosition::new(
                 self.frame.caret.round() as i32,
                 self.editor.origin[1] as i32,
             ),
             PhysicalSize::new(1, ink.height),
         );
+        surface.window.request_redraw();
         self.frame.hover = (self.selected + 1) as f32;
         self.frame.action = if self.transcription.is_none()
             && (self.has_take() || !self.other() || self.editor.answer().is_some())
@@ -629,10 +727,21 @@ impl Window {
         };
         self.blink = Instant::now();
         self.frame.blink = f32::from(self.other());
-        self.window.request_redraw();
     }
 
     fn hint(&mut self, hint: Hint) {
+        self.hint = hint;
+        self.skip_until = None;
+        self.footer(hint);
+    }
+
+    fn clear_skip(&mut self) {
+        if self.skip_until.take().is_some() {
+            self.footer(self.hint);
+        }
+    }
+
+    fn footer(&mut self, hint: Hint) {
         let insert = self.has_take() && self.voice == Voice::Dictation;
         self.page.footer =
             Some(hint.footer(&mut self.line, self.frame.scale, self.page.submit, insert));
@@ -661,13 +770,24 @@ impl Window {
     // A hidden editor has no frame clock. Only a focused free-text answer
     // needs a short periodic wakeup to blink its caret.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        if !self.visible() {
+            return None;
+        }
+        if self.skip_until.is_some_and(|expiry| now >= expiry) {
+            self.clear_skip();
+        }
         if let Some((i, deadline)) = self.copied
             && deadline <= now
         {
             self.copied = None;
             self.copy_label(i, None);
         }
-        let reset = self.copied.map(|(_, deadline)| deadline);
+        let reset = self
+            .copied
+            .map(|(_, deadline)| deadline)
+            .into_iter()
+            .chain(self.skip_until)
+            .min();
         if self.recording == audio::State::Listening {
             if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
                 self.editor.input.interim(text);
@@ -686,12 +806,12 @@ impl Window {
                 return Some(now + Duration::from_millis(100));
             }
         }
-        if self.page.rows == 0 || !self.other() || !self.window.has_focus() {
+        if self.page.rows == 0 || !self.other() || !self.focused() {
             return reset;
         }
         if now >= self.blink {
             self.frame.blink = 1. - self.frame.blink;
-            self.window.request_redraw();
+            self.surface.as_ref().unwrap().window.request_redraw();
             self.blink = now + Duration::from_millis(530);
         }
         Some(reset.map_or(self.blink, |d| d.min(self.blink)))
@@ -720,9 +840,11 @@ impl Window {
         if let Some((prev, _)) = self.copied.take() {
             self.copy_label(prev, None);
         }
-        let ok = self.page.files[index]
-            .to_str()
-            .is_some_and(|text| clipboard.copy(&self.window, text).is_ok());
+        let ok = self.page.files[index].to_str().is_some_and(|text| {
+            clipboard
+                .copy(&self.surface.as_ref().unwrap().window, text)
+                .is_ok()
+        });
         self.copy_label(index, Some(ok));
         self.copied = Some((index, Instant::now() + Duration::from_secs(2)));
     }
@@ -753,11 +875,14 @@ impl Window {
 
     fn repaint_body(&mut self) {
         self.page.paint(&mut self.line, &mut self.frame);
-        self.canvas.renderer.update_text(&self.line);
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
+        surface.canvas.renderer.update_text(&self.line);
+        surface.window.request_redraw();
         if self.page.rows > 0 {
             self.layout();
         }
-        self.window.request_redraw();
     }
 
     fn event(
@@ -765,14 +890,19 @@ impl Window {
         event: WindowEvent,
         clipboard: &crate::clipboard::Clipboard,
     ) -> Result<Decision> {
+        let Some(surface) = &self.surface else {
+            return Ok(Decision::Stay);
+        };
         match event {
-            WindowEvent::RedrawRequested => self.canvas.draw(&self.frame)?,
+            WindowEvent::RedrawRequested => {
+                self.surface.as_mut().unwrap().canvas.draw(&self.frame)?
+            }
             WindowEvent::CloseRequested => return Ok(Decision::Close),
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.pressed = Hit::None;
                 self.frame.blink = 0.;
-                self.window.request_redraw();
+                surface.window.request_redraw();
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -795,12 +925,12 @@ impl Window {
                         Hit::Submit => 6.,
                         _ => 0.,
                     };
-                    self.window.set_cursor(match hit {
+                    surface.window.set_cursor(match hit {
                         Hit::Row(i) if i + 1 == self.page.rows => CursorIcon::Text,
                         Hit::None => CursorIcon::Default,
                         _ => CursorIcon::Pointer,
                     });
-                    self.window.request_redraw();
+                    surface.window.request_redraw();
                 }
                 if self.pressed == Hit::Row(self.selected) && self.other() {
                     self.editor.place(self.x, true);
@@ -811,7 +941,7 @@ impl Window {
                 self.hovered = Hit::None;
                 self.pressed = Hit::None;
                 self.frame.exhibit[1] = 0.;
-                self.window.request_redraw();
+                surface.window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => self.scroll(match delta {
                 MouseScrollDelta::LineDelta(_, dy) => -dy * 36.,
@@ -912,7 +1042,7 @@ impl Window {
                             && self
                                 .editor
                                 .input
-                                .copy_selection(clipboard, &self.window, cut)
+                                .copy_selection(clipboard, &surface.window, cut)
                         {
                             self.manual_reply();
                             self.layout();
@@ -971,6 +1101,32 @@ impl Window {
 }
 
 impl App {
+    /// Closing a notice acknowledges it immediately. Only two deliberate
+    /// gestures on the same visible question can discard a pending answer.
+    pub(super) fn dismiss(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if self.delivery.as_ref().is_some_and(|v| v.automatic()) {
+            self.cancel_spoken_turn();
+        }
+        if let Some(view) = self.delivery.as_mut().filter(|v| v.visible()) {
+            if view.waiting() && !view.confirming_skip() {
+                view.focus(events)?;
+                view.manual_reply();
+                view.skip_until = Some(Instant::now() + Duration::from_secs(3));
+                view.footer(Hint::ConfirmSkip);
+                return Ok(());
+            }
+            return self.delivery_decision(Decision::Close);
+        }
+        if let Some(preview) = &mut self.preview
+            && preview.showcase.take().is_some()
+        {
+            preview.focus();
+            preview.ime_location();
+            preview.window.request_redraw();
+        }
+        Ok(())
+    }
+
     pub(super) fn pending_question(&self) -> bool {
         self.delivery.as_ref().is_some_and(Window::waiting)
             || self
@@ -1142,24 +1298,28 @@ impl App {
 
     // A focused editor and an answer can coexist. Global recording keys
     // belong to the outstanding question until its reply has been delivered.
-    pub fn answer_shortcut(&mut self, key: crate::Shortcut) -> Result<()> {
+    pub fn answer_shortcut(
+        &mut self,
+        events: &ActiveEventLoop,
+        key: crate::Shortcut,
+    ) -> Result<()> {
         use crate::Shortcut;
         use audio::State;
         let voice = self.input().native();
         let Some(view) = self.delivery.as_mut().filter(|v| v.waiting()) else {
             return Ok(());
         };
-        if !view.supports_voice() {
-            return view.focus();
+        if !view.visible() || !view.supports_voice() {
+            return view.focus(events);
         }
         match key {
             Shortcut::Wake if view.has_take() => self.delivery_decision(Decision::Submit),
-            Shortcut::Wake if !voice => view.focus(),
+            Shortcut::Wake if !voice => view.focus(events),
             Shortcut::ToggleInput if view.has_take() => {
                 self.delivery_decision(Decision::CancelVoice)
             }
             Shortcut::VoiceOnce | Shortcut::ToggleInput | Shortcut::Wake if !view.has_take() => {
-                view.focus()?;
+                view.focus(events)?;
                 self.delivery_decision(Decision::Microphone)
             }
             Shortcut::Pause if view.recording == State::Listening => {
@@ -1269,12 +1429,13 @@ impl App {
             Decision::Microphone => return Ok(()),
         }
         #[cfg(target_os = "linux")]
-        if !crate::wayland() && view.window.has_focus() {
+        if !crate::wayland() && view.focused() {
             // The next question can also be submitted with Enter. Let
             // the event loop finish processing this window's focus loss.
             view.restore_focus();
-            view.window.set_visible(false);
-            self.unmapping = Some(view.window.clone());
+            let surface = view.surface.as_ref().unwrap();
+            surface.window.set_visible(false);
+            self.unmapping = Some(surface.window.clone());
         }
         self.delivery = None;
         self.sync_tray();

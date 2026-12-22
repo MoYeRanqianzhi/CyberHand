@@ -142,7 +142,7 @@ pub struct Engine {
     pub(super) preserve_draft: bool,
     // A hidden editor may still be in voice mode while an independent
     // text request arrives over IPC. Track the actual submitted medium.
-    submitting_voice: bool,
+    pub(super) submitting_voice: bool,
     pub(super) remote_submission: Option<oneshot::Sender<serde_json::Value>>,
     // A request ID is valid for one admitted turn. Keep just its final
     // report so a command-line caller can poll after the worker exits.
