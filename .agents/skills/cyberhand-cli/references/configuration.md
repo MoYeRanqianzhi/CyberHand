@@ -39,7 +39,7 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 }
 ```
 
-For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech. Video files are unsupported.
+For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and files, `live_audio` lets Harness send microphone audio before submission and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech independently. Video files are unsupported.
 
 Use the service root and actual deployment IDs. Choose `openai-completions` for Chat Completions, `openai-responses` for Responses or `anthropic-messages` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 

@@ -10,7 +10,7 @@ Read `status`, `message`, `sources`, `workspace` and `files`. Check `model`, `ef
 ## Input
 
 - Use `@path` for attachments, `"@path with spaces"` for a quoted argument and `@@` for a literal at sign.
-- For a spoken instruction use `cyberhand agent --voice request.wav`. To analyze audio, attach it to a question.
+- For a spoken instruction use `cyberhand agent --voice request.wav`. To analyze audio, attach it to a question. Both require `audio` input. Harness uses `live_audio` for its live microphone.
 - Pipe an ordered message to `cyberhand agent --json` on stdin.
 
 ```json

@@ -45,7 +45,11 @@ For a custom service, add the relevant entries to the provider's `models` array 
 | Dictation | Audio in, text out. Use `openai-asr`, `deepseek-asr`, `elevenlabs-asr`, or a `chat` or `omni` model with `openai-completions`, `openai-responses` or `qwen-realtime` |
 | Spoken replies | Text in, `live_audio` out for `qwen-realtime`. Use `audio` out for `openai-tts`, `deepseek-tts`, `elevenlabs-tts` or `openai-completions` |
 
-For Qwen Realtime, use the complete WSS endpoint without a query string. The client appends the model ID. A profile such as `qwen3.8-omni-flash-realtime` can use `Tina` if the deployment provides it. Declare `audio` in `input` for completed 16 kHz mono PCM16 WAV recordings and `live_audio` in `output` for 24 kHz streamed speech. Add `live_video` to `input` only for live desktop frames. This protocol cannot upload video files.
+For Qwen Realtime, use the complete WSS endpoint without a query string. The client appends the model ID. A profile such as `qwen3.8-omni-flash-realtime` can use `Tina` if the deployment provides it. Declare `audio` in `input` for completed 16 kHz mono PCM16 WAV recordings, attachments and dictation. Use `live_audio` in `output` for 24 kHz streamed speech. Add `live_video` to `input` only for live desktop frames. This protocol cannot upload video files.
+
+**Live microphone** requires `live_audio` in the main model's `input`. Manual recording then sends the agent instructions, tool definitions and 40 ms microphone packets before submission. The Live label and `status.live_audio` indicate active transmission. Send commits the recording and starts inference. History and attachments wait for submission. This applies to spoken requests, guidance and answers. Wake recordings wait for acceptance or a manual send. During a task started with `/live`, speech waits for submission because the display uses the same buffer.
+
+Esc, retake and pause close the connection. Previously uploaded samples cannot be recalled. Resume resends the earlier samples. Sending a paused take, a connection loss or a change to the inference budget can require a complete upload. To keep manual recordings local until Send, use only `audio` for audio input.
 
 The ElevenLabs protocols use `xi-api-key` and synthesis needs a voice ID. The other speech protocols use Bearer authentication. The built-in `deepseek/asr` and `deepseek/tts` profiles use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
 

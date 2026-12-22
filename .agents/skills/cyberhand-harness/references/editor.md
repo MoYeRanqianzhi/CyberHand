@@ -6,7 +6,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 
 | Arguments | Effect |
 | --- | --- |
-| `status`, `reload` | Inspect effective settings or reload without focusing the editor |
+| `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for active transmission to the main model |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
