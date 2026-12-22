@@ -499,15 +499,21 @@ impl Runtime for Driver<'_, '_> {
             }
             _ => Arc::new(turn.operator.capture().await?),
         };
-        let frame = if turn.request.client.api() == crate::config::LanguageApi::QwenRealtime
-            && frame.len() > cyberhand_model_api::REALTIME_FRAME_BYTES
-        {
-            Arc::new(
-                tokio::task::spawn_blocking(move || {
-                    crate::desktop::jpeg_preview(&frame, cyberhand_model_api::REALTIME_FRAME_BYTES)
+        let frame = if turn.request.client.api() == crate::config::LanguageApi::QwenRealtime {
+            // Even a small JPEG can exceed the display resolution limit.
+            // Reuse the shared allocation when no conversion is needed.
+            tokio::task::spawn_blocking(move || {
+                use std::borrow::Cow;
+                let preview = crate::desktop::jpeg_preview(
+                    &frame,
+                    cyberhand_model_api::REALTIME_FRAME_BYTES,
+                )?;
+                anyhow::Ok(match preview {
+                    Cow::Borrowed(_) => frame,
+                    Cow::Owned(scaled) => Arc::new(scaled),
                 })
-                .await??,
-            )
+            })
+            .await??
         } else {
             frame
         };

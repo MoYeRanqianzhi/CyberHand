@@ -62,10 +62,12 @@ impl Reader {
 }
 
 fn preview(jpeg: Vec<u8>) -> Result<Vec<u8>> {
-    if jpeg.len() <= REALTIME_FRAME_BYTES {
-        return Ok(jpeg);
-    }
-    cyberhand_computer_use::desktop::jpeg_preview(&jpeg, REALTIME_FRAME_BYTES)
+    Ok(
+        match cyberhand_computer_use::desktop::jpeg_preview(&jpeg, REALTIME_FRAME_BYTES)? {
+            std::borrow::Cow::Borrowed(_) => jpeg,
+            std::borrow::Cow::Owned(scaled) => scaled,
+        },
+    )
 }
 
 pub(super) async fn stream_screen(
