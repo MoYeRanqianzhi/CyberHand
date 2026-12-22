@@ -1,7 +1,7 @@
 //! Standalone audio requests to a multimodal Chat Completions model.
 //! No agent history, tool schema or transient assistant text enters speech.
 use super::{Auth, Output, Synthesis, Target};
-use crate::stream::Sse;
+use crate::{decode::standalone_reply, stream::Sse};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_config::{Modality, Model};
@@ -141,10 +141,7 @@ fn decode(data: &[u8], stream: bool, bytes: &mut Vec<u8>) -> Result<bool> {
     ensure!(choices.len() == 1, "expected one speech choice");
     let choice = &choices[0];
     let message = &choice[if stream { "delta" } else { "message" }];
-    ensure!(
-        message["refusal"].is_null() && message["tool_calls"].is_null(),
-        "unexpected speech completion"
-    );
+    ensure!(standalone_reply(message), "unexpected speech completion");
     let stop = &choice["finish_reason"];
     ensure!(
         stop.is_null() || stop == "stop",

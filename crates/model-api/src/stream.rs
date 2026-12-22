@@ -86,7 +86,10 @@ pub struct Stream {
 
 impl Stream {
     pub(super) async fn new(api: Api, response: Response) -> Result<Self> {
-        let mut decoder = Decoder::new(api);
+        Self::with_decoder(Decoder::new(api), response).await
+    }
+
+    pub(super) async fn with_decoder(mut decoder: Decoder, response: Response) -> Result<Self> {
         let response = if response
             .headers()
             .get("content-type")

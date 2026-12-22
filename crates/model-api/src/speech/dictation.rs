@@ -1,7 +1,7 @@
 //! A multimodal model can transcribe a completed take without receiving
 //! the conversation, tools, attachments or text already in the editor.
 use super::{Auth, MAX_TRANSCRIPT, Target, Transcriber, recognition::Input};
-use crate::{Event, Stream, content};
+use crate::{Event, Stream, content, decode::Decoder};
 use anyhow::{Result, bail, ensure};
 use cyberhand_config::{LanguageApi, Model};
 use reqwest::Response;
@@ -54,7 +54,7 @@ pub(super) fn body(api: LanguageApi, id: &str, wav: &[u8]) -> Value {
 /// Discard all metadata, including reasoning, and fail the entire take
 /// if the model asks for an action or terminates before the final event.
 pub(super) async fn text(api: LanguageApi, response: Response) -> Result<String> {
-    let mut stream = Stream::new(api, response).await?;
+    let mut stream = Stream::with_decoder(Decoder::text_only(api), response).await?;
     let mut text = String::new();
     loop {
         match stream.next().await? {
@@ -65,10 +65,7 @@ pub(super) async fn text(api: LanguageApi, response: Response) -> Result<String>
                 );
                 text.push_str(&delta);
             }
-            Event::Done { batch, .. } => {
-                ensure!(batch.calls.is_empty(), "unexpected transcription tool call");
-                return Ok(text);
-            }
+            Event::Done { .. } => return Ok(text),
         }
     }
 }

@@ -10,6 +10,17 @@ use std::collections::{HashSet, VecDeque};
 /// large stream index. Bound both the decoder and downstream fan-out.
 pub const MAX_CALLS: usize = u64::BITS as usize;
 
+/// A gateway may include empty tool arrays in every delta. Only accept
+/// a message for direct delivery when it contains no refusal or action.
+pub(super) fn standalone_reply(message: &Value) -> bool {
+    message["refusal"].is_null()
+        && message["function_call"].is_null()
+        && ["tool_calls", "server_tool_calls"].iter().all(|key| {
+            let value = &message[*key];
+            value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+        })
+}
+
 /// Inspect the error envelope only. A successful completion may itself
 /// quote a provider error, and a rate limit must never start compaction.
 pub(super) fn overflow(error: &Value) -> bool {
@@ -50,6 +61,9 @@ pub(super) fn overflow(error: &Value) -> bool {
 
 pub(super) struct Decoder {
     api: Api,
+    // For an exact text result a refusal or action invalidates even
+    // previously received prose. A conversational turn can handle both.
+    text_only: bool,
     pub queue: VecDeque<Event>,
     pub finished: bool,
     usage: Usage,
@@ -79,6 +93,7 @@ impl Decoder {
     pub fn new(api: Api) -> Self {
         Self {
             api,
+            text_only: false,
             queue: VecDeque::new(),
             finished: false,
             usage: Usage::default(),
@@ -91,6 +106,13 @@ impl Decoder {
             block_index: 0,
             partial: String::new(),
             stop: None,
+        }
+    }
+
+    pub fn text_only(api: Api) -> Self {
+        Self {
+            text_only: true,
+            ..Self::new(api)
         }
     }
 
@@ -267,6 +289,15 @@ impl Decoder {
         }
         let msg = &choice[if stream { "delta" } else { "message" }];
         ensure!(msg.is_object(), "missing model reply");
+        if self.text_only {
+            // A complete JSON message has no following [DONE] event to
+            // distinguish a finished answer from an interrupted one.
+            ensure!(
+                (stream || (choice["finish_reason"] == "stop" && msg["content"].is_string()))
+                    && standalone_reply(msg),
+                "expected a complete text reply"
+            );
+        }
         self.sources(&msg["annotations"]);
         // The server already performed these operations. Keep provenance
         // from its results, never reissue them as local function calls.
@@ -323,6 +354,9 @@ impl Decoder {
     fn responses(&mut self, mut v: Value, stream: bool) -> Result<()> {
         if stream {
             match v["type"].as_str() {
+                Some("response.refusal.delta" | "response.refusal.done") if self.text_only => {
+                    bail!("expected a complete text reply")
+                }
                 Some("response.output_text.delta") => return self.text(&v["delta"]),
                 Some("response.output_text.annotation.added") => {
                     self.source(&v["annotation"]);
@@ -393,6 +427,13 @@ impl Decoder {
         };
         let need_text = self.text_bytes == 0;
         for mut item in items {
+            if self.text_only {
+                ensure!(
+                    matches!(item["type"].as_str(), Some("message" | "reasoning"))
+                        && (item["status"].is_null() || item["status"] == "completed"),
+                    "expected a complete text reply"
+                );
+            }
             match item["type"].as_str() {
                 Some("function_call") => {
                     ensure!(
@@ -411,6 +452,10 @@ impl Decoder {
                         .as_array()
                         .context("invalid message content")?
                     {
+                        ensure!(
+                            !self.text_only || part["type"] == "output_text",
+                            "expected a complete text reply"
+                        );
                         self.sources(&part["annotations"]);
                         if need_text && part["type"] == "output_text" {
                             self.text(&part["text"])?;

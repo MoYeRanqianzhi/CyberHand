@@ -140,8 +140,11 @@ async fn omni_dictation_sends_only_audio_and_rejects_incomplete_or_invalid_text(
     let clip = wav(16_000, 1, &[42, 0, 8]);
     let service = Transcriber::new(&model(&server, "omni", "openai-completions")?)?;
     for response in [
-        json!({"choices":[{"message":{"content":"heard"},"finish_reason":"stop"}]}),
+        json!({"choices":[{"message":{"content":"heard","tool_calls":[]},"finish_reason":"stop"}]}),
         json!({"choices":[{"message":{"content":"private"},"finish_reason":"length"}]}),
+        json!({"choices":[{"message":{"content":"private"}}]}),
+        json!({"choices":[{"message":{"content":"private","refusal":"declined"},"finish_reason":"stop"}]}),
+        json!({"choices":[{"message":{"content":"private","tool_calls":[{"type":"function"}]},"finish_reason":"stop"}]}),
         json!({"choices":[]}),
         json!(null),
     ] {
@@ -167,11 +170,43 @@ async fn omni_dictation_sends_only_audio_and_rejects_incomplete_or_invalid_text(
         };
         let (text, reply) = tokio::join!(service.transcribe(None, &clip), peer);
         reply?;
-        if response["choices"][0]["finish_reason"] == "stop" {
+        if response["choices"][0]["message"]["content"] == "heard" {
             assert_eq!(text?, "heard");
         } else {
             assert!(!text.unwrap_err().to_string().contains("private"));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_after_a_partial_transcript_cannot_commit_an_edit() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let clip = wav(16_000, 1, &[4, 5]);
+    for (api, delta, refusal, end) in [
+        (
+            "openai-completions",
+            json!({"choices":[{"delta":{"content":"partial"}}]}),
+            json!({"choices":[{"delta":{"refusal":"private"},"finish_reason":"stop"}]}),
+            "[DONE]".to_string(),
+        ),
+        (
+            "openai-responses",
+            json!({"type":"response.output_text.delta","delta":"partial"}),
+            json!({"type":"response.refusal.delta","delta":"private"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}).to_string(),
+        ),
+    ] {
+        let service = Transcriber::new(&model(&server, "omni", api)?)?;
+        let peer = async {
+            let (mut socket, _, _) = read_request(&server).await?;
+            let body = format!("data: {delta}\n\ndata: {refusal}\n\ndata: {end}\n\n");
+            respond(&mut socket, "text/event-stream", body.as_bytes()).await
+        };
+        let (text, sent) = tokio::join!(service.transcribe(None, &clip), peer);
+        sent?;
+        let err = text.unwrap_err().to_string();
+        assert!(!err.contains("private") && !err.contains("partial"));
     }
     Ok(())
 }
