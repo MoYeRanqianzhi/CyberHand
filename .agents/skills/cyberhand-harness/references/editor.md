@@ -18,13 +18,15 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `mic [DEVICE_ID]` | List device IDs, select one or use `mic default` to follow the system |
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
 | `glass-cursor on`, `glass-cursor off` | Switch the Harness coordinate cursor |
+| `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding until reload or exit |
+| `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior until reload or exit. Enable only at the user's request |
 | `voice-wake on`, `voice-wake off` | Enable or disable an already configured wake service. Only enable at the user's explicit request. Monitoring continues with the window hidden |
 | `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
 
-Settings changes save by default. Add `--temporary` to any of the six settings commands to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+Model, effort, mic, shortcut, glass cursor and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 
@@ -32,7 +34,7 @@ Send, stop and compaction commands acknowledge receipt. Check `status` for compl
 
 ## Slash commands
 
-Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` to enter a command while recording. Navigate with arrows or scroll, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text.
+Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` to enter a command while recording. The command line stays below the suggestions as you filter them. Navigate with arrows or scroll, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text.
 
 | Command | Action |
 | --- | --- |

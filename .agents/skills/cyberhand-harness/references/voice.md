@@ -10,6 +10,10 @@ Choose a device with `/mic` or right-click the voice control.
 
 Native speech takes priority. It sends the recording and attachments, preserving the text draft. Audio attachments go directly to the model and never through transcription.
 
+For continuous conversation, open `/settings` and choose **Record after each reply**. After a native speech request finishes successfully and playback ends, the editor reopens if needed and starts a fresh take. The user still sends it manually. This option is independent of **Keep open after sending** and does not apply to dictation or one-shot speech.
+
+While waiting, `chh status` reports `next_recording_pending` as true and `recording` as `off`. Hiding the editor manually, switching to text, stopping the task or turning off this option cancels the pending take. Starting a take by hand takes precedence.
+
 Use Alt+S to switch input modes or Alt+V to speak once and return to text. Alt+Space pauses, Alt+C resumes and Alt+R starts over, even mid-sentence. Type `/` for a command without leaving a recording. Alt+X can finish a take while another window has focus. Dictation still requires a separate send.
 
 Switching to text or hiding the editor pauses a manual recording. Return to voice to resume it. Esc cancels the current take. Changing the model or pinned conversation discards unsent audio.
