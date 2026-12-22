@@ -43,6 +43,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
 | `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
+| `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |

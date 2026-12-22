@@ -53,9 +53,21 @@ Esc, retake and pause close the connection. Previously uploaded samples cannot b
 
 The ElevenLabs protocols use `xi-api-key` and synthesis needs a voice ID. The other speech protocols use Bearer authentication. The built-in `deepseek/asr` and `deepseek/tts` profiles use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
 
-**Spoken replies** enable `speak`. Only explicit read-aloud text goes to the speech model in a separate request. Ordinary turns stay silent. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
+**Spoken replies** enable `speak`. In ordinary tasks only explicit read-aloud text goes to the speech model in a separate request. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
 
 **Dictation** runs only when the main model cannot take native audio. Finish the recording to upload it. Harness splits long takes for `deepseek-asr` and language models into segments of up to 120 seconds. The complete transcript is one undoable edit. Press Esc to cancel a pending transcription.
+
+## Full-duplex calls
+
+Select the same `qwen-realtime` profile for the main model and `speech.model`. Declare `live_audio` in both `input` and `output`, and set `speech.voice` to a supported voice. Dictation and voice wake are optional.
+
+Only start a call at the user's explicit request. Enter the complete command in an idle text editor and press Enter. Use `/duplex` for microphone audio alone. Use `/duplex --live-screen` only with separate permission to share the entire primary screen. It requires `live_video` input and sends about one frame per second. Neither setting carries over to the next task.
+
+Wait for Listening. The server detects about 500 ms of silence before answering. Speak during playback to interrupt. The microphone stays open during replies and foreground tools. An interruption can leave partial effects, so check before repeating an action. Independent screenshot attachments and background jobs are unavailable during calls. Use a headset if the microphone picks up speaker audio.
+
+Press Esc in the editor, click Stop, hide the editor or run `cyberhand-harness stop` to hang up. In `status`, check `live_audio` and `live_screen` for each stream. The `duplex` field shows `connecting`, `listening`, `speaking` (user speech), `thinking` or `playing`. It returns to null after the call.
+
+The service receives instructions, tools, active history and continuous room audio. Each accepted utterance is saved in the unencrypted conversation log. Frames stay out of the log. A provider may retain generated speech after a local interruption. Capture pauses for history compaction at 75% of the context window and for one reconnect attempt after an idle disconnect. Wait for Listening before resuming. Replaying history can incur charges. A disconnect during a turn ends the call.
 
 ## Custom dictation endpoints
 
