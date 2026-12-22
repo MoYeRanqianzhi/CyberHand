@@ -1018,11 +1018,11 @@ mod tests {
         assert_eq!(panel.accept(), Some(Command::Microphones));
         assert_eq!(
             panel.rows[1].command,
-            Some(Command::KeepOpenAfterSend(true))
+            Some(Command::Apply(Setting::KeepOpenAfterSend(true), true))
         );
         assert_eq!(
             panel.rows[2].command,
-            Some(Command::AutoRecordNextTurn(true))
+            Some(Command::Apply(Setting::AutoRecordNextTurn(true), true))
         );
     }
 

@@ -1233,7 +1233,7 @@ impl App {
     }
 
     fn set_auto_record(&mut self, enabled: bool) {
-        self.controls.auto_record_next_turn = enabled;
+        self.controls.app.auto_record_next_turn = enabled;
         // Enabling never starts the device by itself. Disabling takes
         // effect immediately, including while a reply is still pending.
         if !enabled
@@ -1523,8 +1523,10 @@ impl App {
     fn apply(&mut self, setting: Setting, save: bool) -> Result<(), SettingsError> {
         // Withdrawing microphone consent takes effect before any disk I/O.
         // A failed write must never keep the current listener running.
-        if setting == Setting::VoiceWake(false) {
-            self.set_voice_wake(false);
+        match setting {
+            Setting::VoiceWake(false) => self.set_voice_wake(false),
+            Setting::AutoRecordNextTurn(false) => self.set_auto_record(false),
+            _ => {}
         }
         let app = &self.controls.app;
         let mut requested = None;
@@ -1566,8 +1568,10 @@ impl App {
             Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
+            Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
+            Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
             Setting::VoiceWake(true) => self.set_voice_wake(true),
-            Setting::VoiceWake(false) => {}
+            Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false) => {}
             Setting::Shortcut(kind, wake) => self.controls.app.set_shortcut(kind, wake),
             Setting::Microphone(device) => {
                 // Change the active interval only after a requested save
@@ -1604,7 +1608,10 @@ impl App {
                 Show | Stop
                     | Key(Shortcut::ForceStop | Shortcut::Focus)
                     | ConfirmExit
-                    | Apply(Setting::VoiceWake(false), _)
+                    | Apply(
+                        Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false),
+                        _
+                    )
             )
         {
             if let Some(v) = &mut self.preview {
@@ -1627,32 +1634,6 @@ impl App {
                 }
             }
             Key(shortcut) => self.shortcut(events, shortcut)?,
-            KeepOpenAfterSend(enabled) => {
-                self.controls.keep_open_after_send = enabled;
-                let message = if enabled {
-                    self.controls
-                        .tr("本次发送后保留浮窗", "Keep open after sending this session")
-                } else {
-                    self.controls
-                        .tr("本次发送后收起浮窗", "Hide after sending this session")
-                };
-                self.panel(events, Panel::notice(message))?;
-            }
-            AutoRecordNextTurn(enabled) => {
-                self.set_auto_record(enabled);
-                let message = if enabled {
-                    self.controls.tr(
-                        "本次已开启回复后自动录音",
-                        "Auto-record on for this session",
-                    )
-                } else {
-                    self.controls.tr(
-                        "本次已关闭回复后自动录音",
-                        "Auto-record off for this session",
-                    )
-                };
-                self.panel(events, Panel::notice(message))?;
-            }
             Voice(enabled) => {
                 if self.preview.is_none() {
                     self.show(events)?;
@@ -1815,7 +1796,10 @@ impl App {
                 self.select_profile(events, cmd)?;
             }
             Apply(setting, save) => {
-                let disabling_voice = setting == Setting::VoiceWake(false);
+                let disabling_mic = matches!(
+                    setting,
+                    Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false)
+                );
                 let result = self.apply(setting, save);
                 let c = &self.controls;
                 let message = match result {
@@ -1823,10 +1807,10 @@ impl App {
                     Ok(()) => c.tr("仅本次运行生效", "Applied for this session"),
                     Err(SettingsError::Save(e)) => {
                         eprintln!("Cannot save settings: {e:#}");
-                        if disabling_voice {
+                        if disabling_mic {
                             c.tr(
-                                "本次已关闭语音唤醒，保存失败，请检查配置",
-                                "Voice wake off for now. Could not save settings",
+                                "本次已关闭此选项，保存失败，请检查配置",
+                                "Option off for now. Could not save settings",
                             )
                         } else {
                             c.tr(

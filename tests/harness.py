@@ -1348,9 +1348,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert "cyberhand_test_mic" == json.loads(settings.read_text())["microphone"]
             control("mic", "cyberhand_test_mic")
             control("voice-wake", "on", error="voice_wake_unconfigured")
+            # Saving one switch must not persist any temporary choices.
+            assert control("keep-open-after-send", "on", "--temporary")["keep_open_after_send"]
+            assert control("auto-record-next-turn", "on")["auto_record_next_turn"]
+            prefs = json.loads(settings.read_text())
+            assert prefs["auto_record_next_turn"] and "keep_open_after_send" not in prefs
+            assert not control("auto-record-next-turn", "off", "--temporary")["auto_record_next_turn"]
+            reloaded_prefs = control("reload")
+            assert reloaded_prefs["auto_record_next_turn"] and not reloaded_prefs["keep_open_after_send"]
             # One-shot speech must return to the parked text even when
             # normal spoken requests would start another take.
-            assert control("auto-record-next-turn", "on")["auto_record_next_turn"]
             gesture("text", "parked-draft")
             gesture("press", "alt+v")
             mode("voice", "listening")
@@ -1431,6 +1438,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             mode("voice", "listening")
             wait_audio()
             assert control("keep-open-after-send", "on")["keep_open_after_send"]
+            assert json.loads(settings.read_text())["keep_open_after_send"]
             editor = desk.foreground()
             gesture("press", "enter")
             spoken = next_request()

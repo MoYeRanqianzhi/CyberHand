@@ -34,6 +34,10 @@ pub struct AppSettings {
     pub resume_recording: Option<Wake>,
     pub retake_recording: Option<Wake>,
     pub glass_cursor: bool,
+    // Keeping an editor visible never grants permission to start a take.
+    // Only a completed native voice turn can arm the next recording.
+    pub keep_open_after_send: bool,
+    pub auto_record_next_turn: bool,
     // An explicit main journal is independent of the CLI's caller and directory.
     pub pinned_session: Option<String>,
     // A missing ID follows the default input at the start of each
@@ -62,6 +66,8 @@ impl Default for AppSettings {
             resume_recording: Some(Shortcut::Resume.preset()),
             retake_recording: Some(Shortcut::Retake.preset()),
             glass_cursor: true,
+            keep_open_after_send: false,
+            auto_record_next_turn: false,
             pinned_session: None,
             microphone: None,
             transcription: None,
@@ -170,8 +176,6 @@ pub enum Command {
     Recall(String),
     Key(Shortcut),
     Voice(bool),
-    KeepOpenAfterSend(bool),
-    AutoRecordNextTurn(bool),
     Submit(Action),
     Hide,
     Help,
@@ -253,8 +257,6 @@ pub struct Controls {
     pub level: Option<String>,
     pub stop: cyberhand_config::Stop,
     pub app: AppSettings,
-    pub keep_open_after_send: bool,
-    pub auto_record_next_turn: bool,
     // A summary between turns leaves both the draft and the agent's
     // continue button usable. Its menu action targets that worker alone.
     pub summary_job: Option<u64>,
@@ -381,8 +383,6 @@ impl Controls {
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
-        self.keep_open_after_send = false;
-        self.auto_record_next_turn = false;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;

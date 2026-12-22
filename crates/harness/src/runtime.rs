@@ -569,7 +569,7 @@ impl App {
 
     fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
-        let keep_open = self.controls.keep_open_after_send
+        let keep_open = self.controls.app.keep_open_after_send
             || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
         if !self.engine.preserve_draft {
             self.input_mut().activate(false);
@@ -582,7 +582,7 @@ impl App {
         }
         // Arm after automatic dismissal. A later explicit hide, mode
         // switch, stop or new take must permanently cancel this return.
-        if self.engine.submitting_voice && self.controls.auto_record_next_turn {
+        if self.engine.submitting_voice && self.controls.app.auto_record_next_turn {
             self.input_mut().arm_next_take();
         }
         self.set_task(Task::Running);
@@ -594,7 +594,7 @@ impl App {
     // Reveal a hidden editor before opening the microphone. An existing
     // editor can start a take without reclaiming keyboard focus.
     fn record_next_turn(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if !self.controls.auto_record_next_turn
+        if !self.controls.app.auto_record_next_turn
             || self.controls.voice() != crate::input::Voice::Native
             || self.input().task != Task::Idle
             || self.engine.dictation.is_some()

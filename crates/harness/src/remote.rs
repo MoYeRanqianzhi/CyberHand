@@ -120,10 +120,18 @@ pub enum Operation {
         #[arg(long)]
         temporary: bool,
     },
-    /// Keep the editor visible after sending until reload or exit.
-    KeepOpenAfterSend { value: Switch },
-    /// After a spoken turn, record the next take when the reply finishes. Applies until reload or exit.
-    AutoRecordNextTurn { value: Switch },
+    /// Keep the editor visible after sending.
+    KeepOpenAfterSend {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
+    /// After a spoken turn, record the next take when the reply finishes.
+    AutoRecordNextTurn {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
     /// Turn configured voice wake on or off. Enabling starts microphone monitoring even when hidden.
     VoiceWake {
         value: Switch,
@@ -638,7 +646,7 @@ impl App {
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
-            "keep_open_after_send":c.keep_open_after_send, "auto_record_next_turn":c.auto_record_next_turn,
+            "keep_open_after_send":c.app.keep_open_after_send, "auto_record_next_turn":c.app.auto_record_next_turn,
             "next_recording_pending":input.next_take_pending(),
             "voice_input":voice, "input_mode":mode, "recording":recording, "recording_ready":ready,
             "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
@@ -670,6 +678,9 @@ impl App {
                 | Operation::Tasks
                 | Operation::Context
                 | Operation::VoiceWake {
+                    value: Switch::Off, ..
+                }
+                | Operation::AutoRecordNextTurn {
                     value: Switch::Off, ..
                 }
                 | Operation::Result { .. } => {}
@@ -897,8 +908,14 @@ impl App {
             GlassCursor { value, temporary } => {
                 return self.control_setting(Setting::Glass(value == Switch::On), temporary);
             }
-            KeepOpenAfterSend { value } => self.controls.keep_open_after_send = value == Switch::On,
-            AutoRecordNextTurn { value } => self.set_auto_record(value == Switch::On),
+            KeepOpenAfterSend { value, temporary } => {
+                return self
+                    .control_setting(Setting::KeepOpenAfterSend(value == Switch::On), temporary);
+            }
+            AutoRecordNextTurn { value, temporary } => {
+                return self
+                    .control_setting(Setting::AutoRecordNextTurn(value == Switch::On), temporary);
+            }
             VoiceWake { value, temporary } => {
                 if self.controls.app.voice_wake.is_none() {
                     return error("voice_wake_unconfigured");
@@ -1108,11 +1125,17 @@ mod tests {
             ),
             (
                 vec!["keep-open-after-send", "on"],
-                Operation::KeepOpenAfterSend { value: Switch::On },
+                Operation::KeepOpenAfterSend {
+                    value: Switch::On,
+                    temporary: false,
+                },
             ),
             (
-                vec!["auto-record-next-turn", "off"],
-                Operation::AutoRecordNextTurn { value: Switch::Off },
+                vec!["auto-record-next-turn", "off", "--temporary"],
+                Operation::AutoRecordNextTurn {
+                    value: Switch::Off,
+                    temporary: true,
+                },
             ),
             (
                 vec!["shortcuts"],

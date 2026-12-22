@@ -16,6 +16,8 @@ pub enum Setting {
     Model(String),
     Effort(String, Option<String>),
     Glass(bool),
+    KeepOpenAfterSend(bool),
+    AutoRecordNextTurn(bool),
     VoiceWake(bool),
     Shortcut(Shortcut, Option<Wake>),
     Microphone(Option<String>),
@@ -139,25 +141,25 @@ impl Controls {
                 )
             },
         ];
-        for (label, enabled, action) in [
+        for (label, enabled, setting) in [
             (
                 tr("发送后保留浮窗", "Keep open after sending"),
-                self.keep_open_after_send,
-                Command::KeepOpenAfterSend(!self.keep_open_after_send),
+                self.app.keep_open_after_send,
+                Setting::KeepOpenAfterSend(!self.app.keep_open_after_send),
             ),
             (
                 tr("回复后自动开始录音", "Record after each reply"),
-                self.auto_record_next_turn,
-                Command::AutoRecordNextTurn(!self.auto_record_next_turn),
+                self.app.auto_record_next_turn,
+                Setting::AutoRecordNextTurn(!self.app.auto_record_next_turn),
             ),
         ] {
             rows.push(Item {
                 hint: match enabled {
-                    true => tr("开启  仅本次", "On  This session"),
-                    false => tr("关闭  仅本次", "Off  This session"),
+                    true => tr("开启", "On"),
+                    false => tr("关闭", "Off"),
                 }
                 .into(),
-                ..Item::new(label, action)
+                ..Item::new(label, Command::Apply(setting, true))
             });
         }
         for (kind, zh, en) in [
@@ -205,8 +207,8 @@ impl Controls {
         }
         let mut panel = Panel::choices(
             tr(
-                "设置     Enter 确认     S 仅本次",
-                "Settings     Enter Apply     S This session",
+                "设置     Enter 保存     S 仅本次",
+                "Settings     Enter Save     S This session",
             ),
             rows,
         );
@@ -384,6 +386,8 @@ impl Setting {
                 ("pinned_session", serde_json::to_string(id)?)
             }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
+            Self::KeepOpenAfterSend(value) => ("keep_open_after_send", value.to_string()),
+            Self::AutoRecordNextTurn(value) => ("auto_record_next_turn", value.to_string()),
             Self::VoiceWake(enabled) => {
                 // Consent applies only to the endpoints the user selected.
                 // Never enable a replacement service edited on disk while
@@ -750,6 +754,29 @@ mod tests {
             parse(&fs::read_to_string(path)?)?.1.wake,
             Some(Wake::default())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_input_settings_are_independent_and_opt_in() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        fs::write(
+            &path,
+            "{ // retain this comment\n  \"glass_cursor\": false,\n}",
+        )?;
+        let read = || cyberhand_config::read_jsonc::<AppSettings>(home.path(), "app");
+        let initial = read()?;
+        assert!(!initial.keep_open_after_send && !initial.auto_record_next_turn);
+        Setting::KeepOpenAfterSend(true).save(home.path())?;
+        let open = read()?;
+        assert!(open.keep_open_after_send && !open.auto_record_next_turn);
+        Setting::AutoRecordNextTurn(true).save(home.path())?;
+        Setting::KeepOpenAfterSend(false).save(home.path())?;
+        let record = read()?;
+        assert!(!record.keep_open_after_send && record.auto_record_next_turn);
+        assert!(!record.glass_cursor);
+        assert!(fs::read_to_string(path)?.contains("// retain this comment"));
         Ok(())
     }
 
