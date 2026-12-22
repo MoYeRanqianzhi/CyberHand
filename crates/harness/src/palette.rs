@@ -1014,8 +1014,16 @@ mod tests {
     #[test]
     fn wayland_settings_only_offer_available_actions() {
         let panel = Controls::default().settings(true);
-        assert_eq!(panel.rows.len(), 1);
+        assert_eq!(panel.rows.len(), 3);
         assert_eq!(panel.accept(), Some(Command::Microphones));
+        assert_eq!(
+            panel.rows[1].command,
+            Some(Command::KeepOpenAfterSend(true))
+        );
+        assert_eq!(
+            panel.rows[2].command,
+            Some(Command::AutoRecordNextTurn(true))
+        );
     }
 
     #[test]

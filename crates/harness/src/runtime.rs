@@ -140,6 +140,9 @@ pub struct Engine {
     // no replacement worker starts until its predecessor has released it.
     resume_after_stop: Option<Command>,
     pub(super) preserve_draft: bool,
+    // A hidden editor may still be in voice mode while an independent
+    // text request arrives over IPC. Track the actual submitted medium.
+    submitting_voice: bool,
     pub(super) remote_submission: Option<oneshot::Sender<serde_json::Value>>,
     // A request ID is valid for one admitted turn. Keep just its final
     // report so a command-line caller can poll after the worker exits.
@@ -164,6 +167,7 @@ impl Engine {
     pub fn submit(&mut self, controls: &Controls, draft: Draft, steer: bool) -> Result<()> {
         ensure!(!self.preparing, "submission already pending");
         let proxy = self.proxy()?;
+        let voice = draft.recording.is_some();
         if steer {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
@@ -237,6 +241,7 @@ impl Engine {
                 worker: Some(worker),
             });
         }
+        self.submitting_voice = voice;
         self.preparing = true;
         Ok(())
     }
@@ -421,6 +426,7 @@ impl App {
     }
 
     pub fn stop_request(&mut self) {
+        self.input_mut().disarm_next_take();
         if self.context.stop() {
             self.engine.preparing = false;
         }
@@ -563,21 +569,53 @@ impl App {
 
     fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
-        let keep_open = self.engine.remote_submission.is_some() && self.engine.preserve_draft;
+        let keep_open = self.controls.keep_open_after_send
+            || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
         if !self.engine.preserve_draft {
-            let input = self
-                .preview
-                .as_mut()
-                .map_or(&mut self.parked, |v| &mut v.input);
-            input.activate(false);
+            self.input_mut().activate(false);
         }
         if let Some(v) = &mut self.preview {
             v.recall = Default::default();
         }
-        self.set_task(Task::Running);
-        self.acknowledge_submission(true);
         if self.controls.available && !keep_open {
             self.execute(events, Command::Hide)?;
+        }
+        // Arm after automatic dismissal. A later explicit hide, mode
+        // switch, stop or new take must permanently cancel this return.
+        if self.engine.submitting_voice && self.controls.auto_record_next_turn {
+            self.input_mut().arm_next_take();
+        }
+        self.set_task(Task::Running);
+        self.acknowledge_submission(true);
+        Ok(())
+    }
+
+    // Use ordinary recording controls, including explicit submission.
+    // Reveal a hidden editor before opening the microphone. An existing
+    // editor can start a take without reclaiming keyboard focus.
+    fn record_next_turn(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if !self.controls.auto_record_next_turn
+            || self.controls.voice() != crate::input::Voice::Native
+            || self.input().task != Task::Idle
+            || self.engine.dictation.is_some()
+            || self.pending_question()
+            || self.snip.is_some()
+            || self.encoding_snip
+            || self.selecting
+            || self.pasting.is_some()
+            || self.menu.is_some()
+        {
+            return Ok(());
+        }
+        if self.preview.is_none() {
+            self.show(events)?;
+        }
+        if let Some(view) = &mut self.preview
+            && view.picker.line.is_none()
+            && view.showcase.is_none()
+            && (!view.panel.active() || view.panel.expires.is_some())
+        {
+            view.segment(crate::input::Segment::Begin);
         }
         Ok(())
     }
@@ -658,6 +696,16 @@ impl App {
             }
             Signal::Finished(result) => {
                 let admitted = run.admitted;
+                // The agent waits for speak's playback receipt. A
+                // cancelled receipt, an in-flight edit or a stop racing
+                // the final handoff must never open the microphone.
+                let can_record = admitted
+                    && !run.stopping
+                    && !self.engine.preparing
+                    && self.engine.playback.is_none()
+                    && result.as_ref().is_ok_and(|report| {
+                        report["status"] == "done" && report["completed"] == true
+                    });
                 let state = run.control.compaction_state();
                 let compact = run.control.pending_compaction();
                 let result = result.map(|report| {
@@ -676,6 +724,7 @@ impl App {
                     ));
                 }
                 self.engine.run = None;
+                let next_take = self.input_mut().disarm_next_take() && can_record;
                 self.context.invalidate();
                 self.context.last = state.map(|state| match state {
                     s if s.active() && result.is_err() => CompactionState::Failed,
@@ -706,7 +755,7 @@ impl App {
                         self.request_problem(events, error)?;
                     }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {
-                    self.execute(events, command)?;
+                    return self.execute(events, command);
                 } else if let Some(request) = compact
                     && matches!(result, Ok(false))
                 {
@@ -719,6 +768,9 @@ impl App {
                     {
                         self.context.last = Some(CompactionState::Failed);
                     }
+                }
+                if next_take {
+                    self.record_next_turn(events)?;
                 }
             }
         }

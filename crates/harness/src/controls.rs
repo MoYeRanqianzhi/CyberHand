@@ -170,6 +170,8 @@ pub enum Command {
     Recall(String),
     Key(Shortcut),
     Voice(bool),
+    KeepOpenAfterSend(bool),
+    AutoRecordNextTurn(bool),
     Submit(Action),
     Hide,
     Help,
@@ -251,6 +253,8 @@ pub struct Controls {
     pub level: Option<String>,
     pub stop: cyberhand_config::Stop,
     pub app: AppSettings,
+    pub keep_open_after_send: bool,
+    pub auto_record_next_turn: bool,
     // A summary between turns leaves both the draft and the agent's
     // continue button usable. Its menu action targets that worker alone.
     pub summary_job: Option<u64>,
@@ -377,6 +381,8 @@ impl Controls {
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
+        self.keep_open_after_send = false;
+        self.auto_record_next_turn = false;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
@@ -623,8 +629,8 @@ impl Controls {
             (
                 "settings",
                 self.tr(
-                    "外观、麦克风和唤醒键",
-                    "Appearance, microphone and shortcut",
+                    "输入、外观、麦克风和快捷键",
+                    "Input, appearance and shortcuts",
                 ),
                 Settings,
             ),

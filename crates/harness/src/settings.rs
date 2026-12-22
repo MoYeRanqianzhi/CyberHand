@@ -139,6 +139,27 @@ impl Controls {
                 )
             },
         ];
+        for (label, enabled, action) in [
+            (
+                tr("发送后保留浮窗", "Keep open after sending"),
+                self.keep_open_after_send,
+                Command::KeepOpenAfterSend(!self.keep_open_after_send),
+            ),
+            (
+                tr("回复后自动开始录音", "Record after each reply"),
+                self.auto_record_next_turn,
+                Command::AutoRecordNextTurn(!self.auto_record_next_turn),
+            ),
+        ] {
+            rows.push(Item {
+                hint: match enabled {
+                    true => tr("开启  仅本次", "On  This session"),
+                    false => tr("关闭  仅本次", "Off  This session"),
+                }
+                .into(),
+                ..Item::new(label, action)
+            });
+        }
         for (kind, zh, en) in [
             (Shortcut::Focus, "恢复焦点", "Restore focus"),
             (Shortcut::ForceStop, "强制停止任务", "Emergency stop"),
@@ -184,8 +205,8 @@ impl Controls {
         }
         let mut panel = Panel::choices(
             tr(
-                "设置     Enter 保存     S 仅本次",
-                "Settings     Enter Save     S This session",
+                "设置     Enter 确认     S 仅本次",
+                "Settings     Enter Apply     S This session",
             ),
             rows,
         );

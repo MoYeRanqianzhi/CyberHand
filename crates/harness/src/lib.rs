@@ -1226,6 +1226,24 @@ impl App {
         self.preview.as_ref().map_or(&self.parked, |v| &v.input)
     }
 
+    fn input_mut(&mut self) -> &mut Input {
+        self.preview
+            .as_mut()
+            .map_or(&mut self.parked, |v| &mut v.input)
+    }
+
+    fn set_auto_record(&mut self, enabled: bool) {
+        self.controls.auto_record_next_turn = enabled;
+        // Enabling never starts the device by itself. Disabling takes
+        // effect immediately, including while a reply is still pending.
+        if !enabled
+            && self.input_mut().disarm_next_take()
+            && let Some(view) = &mut self.preview
+        {
+            view.update();
+        }
+    }
+
     fn tray_menu(&self) -> controls::Menu {
         let mut menu = self
             .controls
@@ -1609,6 +1627,32 @@ impl App {
                 }
             }
             Key(shortcut) => self.shortcut(events, shortcut)?,
+            KeepOpenAfterSend(enabled) => {
+                self.controls.keep_open_after_send = enabled;
+                let message = if enabled {
+                    self.controls
+                        .tr("本次发送后保留浮窗", "Keep open after sending this session")
+                } else {
+                    self.controls
+                        .tr("本次发送后收起浮窗", "Hide after sending this session")
+                };
+                self.panel(events, Panel::notice(message))?;
+            }
+            AutoRecordNextTurn(enabled) => {
+                self.set_auto_record(enabled);
+                let message = if enabled {
+                    self.controls.tr(
+                        "本次已开启回复后自动录音",
+                        "Auto-record on for this session",
+                    )
+                } else {
+                    self.controls.tr(
+                        "本次已关闭回复后自动录音",
+                        "Auto-record off for this session",
+                    )
+                };
+                self.panel(events, Panel::notice(message))?;
+            }
             Voice(enabled) => {
                 if self.preview.is_none() {
                     self.show(events)?;
@@ -1639,6 +1683,9 @@ impl App {
                 }
             }
             Hide if c.available => {
+                // A manual dismissal also cancels a scheduled return
+                // when the editor was already hidden after submission.
+                self.input_mut().disarm_next_take();
                 if self
                     .preview
                     .as_ref()

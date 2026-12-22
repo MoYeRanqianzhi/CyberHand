@@ -574,9 +574,9 @@ impl Recorder {
         Ok(())
     }
 
-    // Only explicit recording gestures start a worker. One worker serializes
-    // endpoints across hide/wake cycles and sleeps with no device while idle.
-    // A paused take owns PCM, never a live endpoint.
+    // Only a live take needs a device. Waiting for the next reply leaves
+    // the worker asleep, and a paused take retains only its PCM. A single
+    // worker serializes endpoint changes across hide and wake cycles.
     pub fn set(&mut self, state: State) -> Result<()> {
         if state == State::Off {
             self.discard();

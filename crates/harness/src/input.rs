@@ -131,6 +131,9 @@ enum Mode {
     Dictating,
     DictationPaused,
     Ready,
+    // This is still a silent ready strip. Any manual mode change
+    // supersedes the invitation to record after the current reply.
+    AwaitingReply,
     Speaking(u64),
     Paused(u64),
 }
@@ -678,7 +681,31 @@ impl Input {
     }
 
     pub fn native(&self) -> bool {
-        matches!(self.mode, Mode::Ready | Mode::Speaking(_) | Mode::Paused(_))
+        self.ready() || matches!(self.mode, Mode::Speaking(_) | Mode::Paused(_))
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self.mode, Mode::Ready | Mode::AwaitingReply)
+    }
+
+    // Only an admitted native turn can arm the strip. One-shot voice
+    // has already returned to text, and a paused take owns its samples.
+    pub fn arm_next_take(&mut self) {
+        if self.mode == Mode::Ready {
+            self.mode = Mode::AwaitingReply;
+        }
+    }
+
+    pub fn next_take_pending(&self) -> bool {
+        self.mode == Mode::AwaitingReply
+    }
+
+    pub fn disarm_next_take(&mut self) -> bool {
+        if !self.next_take_pending() {
+            return false;
+        }
+        self.mode = Mode::Ready;
+        true
     }
 
     pub fn voice_seconds(&self) -> Option<u64> {
@@ -692,7 +719,7 @@ impl Input {
         match self.mode {
             Mode::Speaking(_) | Mode::Dictating => crate::audio::State::Listening,
             Mode::Paused(_) | Mode::DictationPaused => crate::audio::State::Paused,
-            Mode::Text | Mode::Ready => crate::audio::State::Off,
+            Mode::Text | Mode::Ready | Mode::AwaitingReply => crate::audio::State::Off,
         }
     }
 
@@ -727,7 +754,7 @@ impl Input {
             return false;
         }
         self.mode = match (self.mode, action) {
-            (Mode::Ready, Segment::Begin)
+            (Mode::Ready | Mode::AwaitingReply, Segment::Begin)
             | (Mode::Speaking(_) | Mode::Paused(_), Segment::Retake) => Mode::Speaking(0),
             (Mode::Speaking(seconds), Segment::Pause) => Mode::Paused(seconds),
             (Mode::Paused(seconds), Segment::Resume) => Mode::Speaking(seconds),
@@ -756,6 +783,7 @@ impl Input {
     /// Even two destinations with the same audio capability must not
     /// share a take. The text editor can hide a suspended voice draft.
     pub fn discard_recording(&mut self) {
+        self.disarm_next_take();
         self.cancel_voice();
         self.parked_seconds = None;
     }
@@ -788,7 +816,7 @@ impl Input {
     /// the entire line, including its selection. An existing recording or
     /// unfinished IME composition always retains ownership of the editor.
     pub fn begin_speech(&mut self) -> bool {
-        if !matches!(self.mode, Mode::Ready | Mode::Text)
+        if !(self.ready() || self.mode == Mode::Text)
             || !self.pending.is_empty()
             || self.hovering_files
             || self.overflow
@@ -809,7 +837,7 @@ impl Input {
 
     pub fn voice_ui(&self) -> VoiceUi {
         match self.mode {
-            Mode::Ready => VoiceUi::Ready,
+            Mode::Ready | Mode::AwaitingReply => VoiceUi::Ready,
             Mode::Speaking(_) => VoiceUi::Speaking,
             Mode::Paused(_) => VoiceUi::Paused,
             Mode::Dictating | Mode::DictationPaused => VoiceUi::Dictating,
@@ -833,7 +861,7 @@ impl Input {
         let draft = match self.mode {
             Mode::Dictating | Mode::DictationPaused => return Action::Transcribe,
             Mode::Speaking(_) | Mode::Paused(_) => true,
-            Mode::Ready => false,
+            Mode::Ready | Mode::AwaitingReply => false,
             Mode::Text => self.has_draft() || !self.pending.is_empty(),
         };
         match (self.task, draft) {
@@ -878,8 +906,7 @@ impl Input {
         if self.hovering_files
             || self.overflow
             || !self.pending.is_empty()
-            || (enter
-                && (self.mode == Mode::Ready || (self.mode == Mode::Text && !self.has_draft())))
+            || (enter && (self.ready() || (self.mode == Mode::Text && !self.has_draft())))
         {
             return None;
         }
@@ -889,7 +916,7 @@ impl Input {
     // Consume the submitted snapshot only after the worker accepts it.
     pub fn activate(&mut self, enter: bool) -> Option<Action> {
         let action = self.intent(enter)?;
-        if self.mode == Mode::Ready {
+        if self.ready() {
             // Stopping or resuming the task is independent of the next
             // voice turn. Keep its files and the parked editor intact.
             match self.task {
@@ -1736,6 +1763,13 @@ impl Line {
             input.hint(self.chinese).into()
         } else if let Some(seconds) = frame.voice_seconds {
             format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        } else if input.next_take_pending() {
+            if self.chinese {
+                "回复后自动录音"
+            } else {
+                "Mic on after reply"
+            }
+            .into()
         } else if self.chinese {
             "点击说话".into()
         } else {
@@ -2243,7 +2277,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_begin_gesture_starts_the_next_spoken_turn() {
+    fn a_spoken_turn_waits_for_an_explicit_begin_by_default() {
         let mut input = Input::default();
         input.set_voice(Voice::Native);
         assert!(!input.segment(Segment::Begin));
@@ -2271,6 +2305,41 @@ mod tests {
         assert_eq!(input.activate(true), Some(Action::Steer));
         assert_eq!(input.voice_ui(), VoiceUi::Ready);
         assert!(input.files.is_empty());
+    }
+
+    #[test]
+    fn a_pending_follow_up_is_silent_and_cannot_replace_a_manual_take() {
+        use crate::audio::State;
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        input.replace("draft");
+        assert!(input.voice_once());
+        input.activate(true);
+        input.arm_next_take();
+        assert!(!input.disarm_next_take());
+        assert_eq!(input.value(), "draft");
+        assert!(input.toggle_voice());
+        input.activate(true);
+        input.arm_next_take();
+        assert!(input.next_take_pending());
+        assert_eq!(input.device_state(), State::Off);
+        assert_eq!(input.intent(true), None);
+        assert_eq!(input.action(), Action::Stop);
+        assert!(input.disarm_next_take());
+        assert!(!input.next_take_pending());
+
+        input.arm_next_take();
+        assert!(input.segment(Segment::Begin));
+        input.set_voice_seconds(7);
+        input.pause_recording();
+        assert!(!input.disarm_next_take());
+        assert_eq!(input.voice_seconds(), Some(7));
+        assert!(input.cancel_voice());
+        assert!(!input.disarm_next_take());
+        input.arm_next_take();
+        assert!(input.toggle_voice());
+        assert!(!input.disarm_next_take());
+        assert_eq!(input.value(), "draft");
     }
 
     #[test]

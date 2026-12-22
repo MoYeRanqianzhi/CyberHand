@@ -1335,7 +1335,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
                     return control("status")["recording_ready"]
                 until(usable, "microphone never delivered a live packet", timeout=6)
 
-            assert control("status")["voice_input"] == "native"
+            defaults = control("status")
+            assert defaults["voice_input"] == "native"
+            assert not defaults["keep_open_after_send"] and not defaults["auto_record_next_turn"]
             devices = control("mic")
             assert devices["microphone"] == "cyberhand_test_mic"
             assert [d["id"] for d in devices["microphones"]] == ["cyberhand_test_mic"]
@@ -1346,6 +1348,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert "cyberhand_test_mic" == json.loads(settings.read_text())["microphone"]
             control("mic", "cyberhand_test_mic")
             control("voice-wake", "on", error="voice_wake_unconfigured")
+            # One-shot speech must return to the parked text even when
+            # normal spoken requests would start another take.
+            assert control("auto-record-next-turn", "on")["auto_record_next_turn"]
             gesture("text", "parked-draft")
             gesture("press", "alt+v")
             mode("voice", "listening")
@@ -1380,6 +1385,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             check_tone(answer)
             answer.finish("voice-received")
             settled()
+            assert not control("status")["visible"]
             wake()
             mode("text", "off")
             gesture("press", "alt+x")
@@ -1413,13 +1419,48 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             until(restored, "hidden voice editor kept focus")
             wake()
             mode("voice", "paused")
+            assert control("status")["auto_record_next_turn"]
             gesture("press", "alt+x")
-            next_request().finish("sent-paused")
+            paused = next_request()
+            mode("voice", "off")
+            pending = control("status")
+            assert not pending["visible"] and pending["next_recording_pending"]
+            paused.finish("sent-paused")
             settled()
-            wake()
+            until(focused, "automatic follow-up did not reveal the voice editor")
             mode("voice", "listening")
+            wait_audio()
+            assert control("keep-open-after-send", "on")["keep_open_after_send"]
+            editor = desk.foreground()
+            gesture("press", "enter")
+            spoken = next_request()
+            check_tone(spoken)
+            mode("voice", "off")
+            pending = control("status")
+            assert pending["visible"] and pending["next_recording_pending"]
+            assert desk.foreground() == editor
+            spoken.finish("second-turn")
+            settled()
+            mode("voice", "listening")
+            wait_audio()
+            assert desk.foreground() == editor and server.pending.empty()
             gesture("press", "esc")
             mode("voice", "off")
+            gesture("press", "alt+x")
+            wait_audio()
+            gesture("press", "enter")
+            spoken = next_request()
+            cancelled = control("hide")
+            assert not cancelled["visible"] and not cancelled["next_recording_pending"]
+            spoken.finish("manually-hidden")
+            settled()
+            assert not control("status")["visible"]
+            mode("voice", "off")
+            assert not control("keep-open-after-send", "off")["keep_open_after_send"]
+            assert not control("auto-record-next-turn", "off")["auto_record_next_turn"]
+            log(continuous_voice="hidden return, retained editor and manual cancellation")
+            control("focus")
+            until(focused, "could not focus the silent voice editor")
             hide()
             assert control("status")["input_mode"] == "voice"
             control("new")
