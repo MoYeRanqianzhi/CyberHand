@@ -92,7 +92,7 @@ jobs:
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY" --daemon
           cargo test --locked --workspace -- --ignored --test-threads=1 \
-            --skip reject_moved_or_replaced_monitor_without_resize
+            --skip reject_moved_or_replaced_monitor_without_resize --skip desktop::wayland::
           TESTS
           # Keep the RandR layout created by the pixel fixture alive while
           # decoding a real H.264 frame from each output over loopback.
@@ -121,6 +121,15 @@ jobs:
           TESTS
           xvfb-run -a -s "-noreset -screen 0 1281x801x24 -extension MIT-SHM" \
             cargo test --locked --test transport video_and_jpeg_loopback -- --ignored
+      - name: Exercise the Wayland library on an isolated Sway desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends sway gir1.2-gtk-4.0 python3-gi-cairo python3-pil
+          # Cargo supplies the exact test executable and filters to the runner.
+          # Only the test process inside the private desktop opts into input.
+          cargo test --locked -p cyberhand-computer-use --lib \
+            --config "target.'cfg(unix)'.runner = ['/usr/bin/python3', '-B', '$PWD/tests/wayland.py', '--library-tests']" \
+            desktop::wayland:: -- --ignored --test-threads=1
 
   msrv:
     name: Minimum Rust version

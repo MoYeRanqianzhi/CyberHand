@@ -34,13 +34,19 @@ def window():
     win.set_decorated(False)
     view = Gtk.DrawingArea()
 
+    def painted(_, clock, width, height):
+        # The drawing callback runs before GTK commits the surface. Wait
+        # for the next frame clock tick before allowing a first capture.
+        print("size", width, height)
+        return GLib.SOURCE_REMOVE
+
     def draw(_, context, width, height):
         for x, y, rgb in [(0, 0, (1, 0, 0)), (1, 0, (0, 1, 0)),
                           (0, 1, (0, 0, 1)), (1, 1, (1, 1, 0))]:
             context.set_source_rgb(*rgb)
             context.rectangle(x * width / 2, y * height / 2, width / 2, height / 2)
             context.fill()
-        print("size", width, height)
+        view.add_tick_callback(painted, width, height)
 
     view.set_draw_func(draw)
     click = Gtk.GestureClick()
@@ -91,7 +97,7 @@ def wait_for(observe, process):
 def desktop(root):
     # Sway creates both sockets under the new private directory. The only
     # management request sent to it is exit. Every desktop action under
-    # test, including screen reads, goes through the standalone binary.
+    # test goes through the CLI or the in-process Rust library.
     config = root / "sway.conf"
     config.write_text("xwayland disable\nswaybg_command -\ndefault_border none\nfocus_follows_mouse no\n"
                       "output HEADLESS-1 mode 1280x800 position 0 0 scale 1\n")
@@ -223,6 +229,14 @@ def measure(binary, env, count, idle):
 
 
 def main():
+    if sys.argv[1:2] == ["--library-tests"]:
+        # Cargo runs this script from the package directory. Preserve its
+        # test selection, with no host bus, display or executable search path.
+        with tempfile.TemporaryDirectory(prefix="cyberhand-wayland-") as tmp:
+            with desktop(Path(tmp)) as (env, _, _):
+                subprocess.run(sys.argv[2:], env=dict(env, CYBERHAND_TEST_WAYLAND="1"), check=True)
+        return
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--samples", type=int, default=0, help="also time this many CLI calls per case")
