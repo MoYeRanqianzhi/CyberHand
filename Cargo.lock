@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "cyberhand-cli",
  "cyberhand-harness",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-agent-core"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "cyberhand-config",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-cli"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-computer-use"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-config"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-harness"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-model-api"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
