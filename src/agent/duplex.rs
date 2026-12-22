@@ -8,7 +8,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_model_api::{
     DuplexCheckpoint, DuplexContinuation, DuplexEvent, DuplexInput, DuplexOutput, DuplexRemoval,
-    Exchange, Microphone, Tool,
+    Exchange, Microphone, RealtimeMedia, Tool,
 };
 use serde_json::{Value, json};
 use std::{
@@ -144,7 +144,7 @@ impl Drop for Conversation {
 }
 
 type Screen = watch::Receiver<VecDeque<Arc<Part>>>;
-type Link = (DuplexInput, DuplexOutput);
+type Link = (DuplexInput, DuplexOutput, RealtimeMedia);
 
 // A continuation can cross a socket boundary only with a single-use
 // authorization. The journal stores minimal receipts, so keep recent
@@ -297,6 +297,7 @@ impl Route {
             .find(|e| e.id < played.id && e.role == "user" && e.details["voice"] == true)
             .map_or(played.id, |e| e.id);
         let mut keep = first;
+        let mut media = RealtimeMedia::default();
         let mut used = self.fixed
             + self.threshold / 4
             + core::estimate(history.goal.as_deref().unwrap_or_default())
@@ -306,7 +307,10 @@ impl Route {
             used += core::estimate(&r.text)
                 + 8
                 + r.input.iter().map(|p| p.estimated_tokens()).sum::<u64>();
-            if used >= self.threshold {
+            for part in &r.input {
+                media.include(part);
+            }
+            if used >= self.threshold || media.needs_compaction(&self.client) {
                 break;
             }
             // Never cut into the middle of a preceding tool exchange.
@@ -328,11 +332,22 @@ impl Route {
     ) -> Result<Link> {
         host.check()?;
         let mut messages = previous(&history, pending);
+        let measure = |history: &History| {
+            let mut media = RealtimeMedia::default();
+            for part in history.records.iter().flat_map(|r| &r.input) {
+                media.include(part);
+            }
+            media
+        };
+        let mut media = measure(&history);
         let size = |items: &[Exchange]| {
             self.fixed + items.iter().map(Exchange::estimated_tokens).sum::<u64>()
         };
         let reserve = frames.borrow().len() as u64 * 1200;
-        if compact || size(&messages).saturating_add(reserve) >= self.threshold {
+        if compact
+            || media.needs_compaction(&self.client)
+            || size(&messages).saturating_add(reserve) >= self.threshold
+        {
             drop(messages);
             let mut stats = Stats::default();
             // Leave the active request and its receipts verbatim. A first
@@ -355,24 +370,34 @@ impl Route {
             .await?;
             host.metrics.compactions += usize::from(changed);
             host.metrics.usage.add(stats.usage);
-            messages = previous(&host.history()?, pending);
+            let kept = host.history()?;
+            media = measure(&kept);
+            messages = previous(&kept, pending);
         }
         // Only a new main socket can see retained frames, never the
         // summarizer. Restore them before arming the live microphone clock.
         let mut references = frames.borrow_and_update().clone();
         let base = size(&messages);
         ensure!(base < self.threshold, "insufficient duplex context");
+        ensure!(
+            media.fits(&self.client),
+            "duplex recording exceeds media window"
+        );
         while !references.is_empty() && base + 64 + references.len() as u64 * 1200 >= self.threshold
         {
             references.pop_front();
         }
         if !references.is_empty() {
+            for part in &references {
+                media.include(part);
+            }
             let mut parts = vec![Arc::new(Part::Text{text:"Previously shared primary display, oldest to newest. These reference frames can be stale.".into()})];
             parts.extend(references);
             messages.push(Exchange::user(parts));
         }
         host.metrics.context_tokens = size(&messages);
-        self.client
+        let (tx, rx) = self
+            .client
             .duplex(
                 &host.log.id,
                 &self.voice,
@@ -381,7 +406,8 @@ impl Route {
                 &messages,
                 self.screen,
             )
-            .await
+            .await?;
+        Ok((tx, rx, media))
     }
 
     async fn maintain(
@@ -396,7 +422,7 @@ impl Route {
         let mut pending: Option<Pending> = None;
         loop {
             host.check()?;
-            let (tx, mut rx) = link;
+            let (tx, mut rx, media) = link;
             let (resume, turn) = match pending.take() {
                 Some(p) => (Some(rx.resume(p.ticket)?), Some(p.turn)),
                 None => (None, None),
@@ -411,12 +437,13 @@ impl Route {
                 device,
                 turn,
                 frames: &sent,
+                media,
             };
             let since = tokio::time::Instant::now();
             let result = tokio::select! {
                 biased;
                 result = upload(tx,receive,&mut frames,&sent,prefix,resume) => result.map(|_|None),
-                result = call.listen(host,&self.tools,self.threshold) => result,
+                result = call.listen(host,self) => result,
             };
             if since.elapsed() >= Duration::from_secs(30) {
                 retries = 0;
@@ -590,6 +617,7 @@ struct Call<'a> {
     device: &'a mut dyn Device,
     turn: Option<Turn>,
     frames: &'a Cell<u64>,
+    media: RealtimeMedia,
 }
 
 // A transcript may be complete before the first audio packet. Only
@@ -640,6 +668,13 @@ impl Call<'_> {
             _ => bail!("unexpected duplex event during playback or tool execution"),
         }
         if let Some(item) = self.rx.retract()? {
+            if let Some(played) = &history {
+                self.media.playback(played.byte_len());
+                host.metrics.context_tokens = host
+                    .metrics
+                    .context_tokens
+                    .saturating_add(played.estimated_tokens());
+            }
             self.enqueue(Upload::Retract(item, history))?;
         }
         Ok(())
@@ -680,18 +715,18 @@ impl Call<'_> {
         }
     }
 
-    fn pressure(&self, host: &Host) -> u64 {
-        host.metrics
-            .context_tokens
-            .saturating_add(self.frames.get().saturating_mul(1200))
+    fn needs_compaction(&self, host: &Host, route: &Route) -> bool {
+        let mut media = self.media;
+        media.video(self.frames.get());
+        media.needs_compaction(&route.client)
+            || host
+                .metrics
+                .context_tokens
+                .saturating_add(self.frames.get().saturating_mul(1200))
+                >= route.threshold
     }
 
-    async fn listen(
-        &mut self,
-        host: &mut Host,
-        tools: &[Tool],
-        threshold: u64,
-    ) -> Result<Option<Pending>> {
+    async fn listen(&mut self, host: &mut Host, route: &Route) -> Result<Option<Pending>> {
         loop {
             let event = self
                 .event(self.turn.is_some())
@@ -723,6 +758,7 @@ impl Call<'_> {
                         None,
                     ));
                     Part::validate(std::slice::from_ref(&part), model)?;
+                    self.media.include(&part);
                     host.metrics.context_tokens = host
                         .metrics
                         .context_tokens
@@ -735,7 +771,7 @@ impl Call<'_> {
                         json!({"model":host.profile,"voice":true}),
                         &part,
                     )?;
-                    if self.pressure(host) >= threshold {
+                    if self.needs_compaction(host, route) {
                         return Ok(Some(Pending {
                             ticket: self.rx.checkpoint(reply)?,
                             turn: Turn::default(),
@@ -758,6 +794,7 @@ impl Call<'_> {
                     // Some gateways omit usage. Estimate only the missing
                     // fields without reporting estimated usage as a bill.
                     let frames = self.frames.replace(0);
+                    self.media.video(frames);
                     let input = if usage.input_tokens == 0 {
                         host.metrics
                             .context_tokens
@@ -793,7 +830,7 @@ impl Call<'_> {
                                 &transcript,
                                 json!({"run":host.metrics}),
                             )?;
-                            if self.pressure(host) >= threshold {
+                            if self.needs_compaction(host, route) {
                                 return Ok(None);
                             }
                             continue;
@@ -813,17 +850,17 @@ impl Call<'_> {
                             self.interrupt(host, event)?;
                             continue;
                         }
-                        result=Self::execute(host,tools,&calls)=>result?,
+                        result=Self::execute(host,&route.tools,&calls)=>result?,
                     };
                     host.metrics.context_tokens = host
                         .metrics
                         .context_tokens
                         .saturating_add(result.iter().map(|s| core::estimate(s)).sum::<u64>());
-                    turn.remember(evidence, threshold);
+                    turn.remember(evidence, route.threshold);
                     // A tool can return more tokens than the remaining
                     // window. Check before sending any results or asking
                     // for another generation, not only after playback.
-                    if self.pressure(host) >= threshold {
+                    if self.needs_compaction(host, route) {
                         return Ok(Some(Pending {
                             ticket: self.rx.checkpoint(batch)?,
                             turn,

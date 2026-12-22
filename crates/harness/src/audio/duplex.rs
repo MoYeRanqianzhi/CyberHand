@@ -693,6 +693,12 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_compacts_many_short_turns_even_at_low_reported_token_usage() -> Result<()> {
+        exercise(Scenario::MediaBudget).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_speech_during_checkpoint_supersedes_the_planned_tool_reply() -> Result<()> {
         exercise(Scenario::Preempt).await
     }
@@ -737,6 +743,7 @@ mod loopback {
         Overflow,
         RepeatedOverflow,
         BargeBudget,
+        MediaBudget,
         Preempt,
         Disconnect,
         Unconfirmed,
@@ -814,8 +821,16 @@ mod loopback {
             "Tina".into(),
             Box::new(device),
         );
+        let barge = matches!(scenario, Scenario::BargeBudget | Scenario::MediaBudget);
+        let earlier = if scenario == Scenario::MediaBudget {
+            72
+        } else {
+            0
+        };
         let serve = async {
-            let mut ws = accept_async(server.accept().await?.0).await?;
+            let stream = server.accept().await?.0;
+            stream.set_nodelay(true)?;
+            let mut ws = accept_async(stream).await?;
             send(&mut ws, json!({"type":"session.created"})).await?;
             let mut s = read(&mut ws).await?["session"].clone();
             if seeded {
@@ -911,11 +926,33 @@ mod loopback {
                 control.stop();
                 return Ok(());
             }
-            turn(&mut ws, "a", 0).await?;
-            let barge = scenario == Scenario::BargeBudget;
+            // With low reported usage, the 73rd request, its interrupted
+            // playback and the next question reach the audio turn limit.
+            for n in 0..earlier {
+                let id = format!("early-{n}");
+                turn(&mut ws, &id, n * 40).await?;
+                speech(&mut ws, &id, &format!("early reply {n}."), 42).await?;
+                assert_eq!(observed.recv().await, Some("playing"));
+                assert_eq!(observed.recv().await, Some("draining"));
+                tick.send(None).await?;
+                tick.send(Some(1)).await?;
+                assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            }
+            let offset = earlier * 40;
+            turn(&mut ws, "a", offset).await?;
             let overflow = matches!(scenario, Scenario::Overflow | Scenario::RepeatedOverflow);
             let tool = overflow || matches!(scenario, Scenario::ToolBudget | Scenario::Preempt);
-            speech(&mut ws, "a", "unheard", if barge { 55000 } else { 42 }).await?;
+            speech(
+                &mut ws,
+                "a",
+                "unheard",
+                if scenario == Scenario::BargeBudget {
+                    55000
+                } else {
+                    42
+                },
+            )
+            .await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
             if scenario == Scenario::Hangup {
@@ -1030,7 +1067,7 @@ mod loopback {
             if barge {
                 // No response may be requested on this socket. Compaction
                 // closes it instead of applying a stale correction there.
-                send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"b","audio_start_ms":40})).await?;
+                send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"b","audio_start_ms":offset+40})).await?;
                 let deletion = read(&mut ws).await?;
                 assert_eq!(deletion["type"], "conversation.item.delete");
                 send(
@@ -1039,7 +1076,7 @@ mod loopback {
                 )
                 .await?;
                 confirm_playback(&mut ws).await?;
-                send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":"b","audio_end_ms":80})).await?;
+                send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":"b","audio_end_ms":offset+80})).await?;
                 send(
                     &mut ws,
                     json!({"type":"input_audio_buffer.committed","item_id":"b"}),
@@ -1130,33 +1167,60 @@ mod loopback {
                 tick.send(Some(5)).await?;
             }
 
-            let mut summary = accept_async(server.accept().await?.0).await?;
-            send(&mut summary, json!({"type":"session.created"})).await?;
-            let setup = read(&mut summary).await?["session"].clone();
-            assert!(setup["turn_detection"].is_null() && setup["tools"].is_null());
-            assert_eq!(setup["modalities"], json!(["text"]));
-            send(
-                &mut summary,
-                json!({"type":"session.updated","session":setup}),
-            )
-            .await?;
+            // A small token window can require several summaries,
+            // even though the peer billed only a few tokens per turn.
+            let mut summarized = 0;
+            let mut replies = 0;
             loop {
-                let event = read(&mut summary).await?;
-                if event["type"] == "response.create" {
+                let mut summary = accept_async(server.accept().await?.0).await?;
+                send(&mut summary, json!({"type":"session.created"})).await?;
+                let setup = read(&mut summary).await?["session"].clone();
+                assert!(setup["turn_detection"].is_null() && setup["tools"].is_null());
+                assert_eq!(setup["modalities"], json!(["text"]));
+                send(
+                    &mut summary,
+                    json!({"type":"session.updated","session":setup}),
+                )
+                .await?;
+                let before = summarized;
+                let mut previous = false;
+                loop {
+                    let event = read(&mut summary).await?;
+                    if event["type"] == "response.create" {
+                        break;
+                    }
+                    if seeded {
+                        assert_ne!(event["type"], "input_audio_buffer.append");
+                    }
+                    if event["type"] == "input_audio_buffer.commit" {
+                        summarized += 1;
+                    }
+                    if let Some(text) = event["item"]["content"][0]["text"].as_str() {
+                        previous |= text.contains("Saved the note.");
+                        if text.contains("early reply ") {
+                            assert!(text.contains(&format!("early reply {replies}.")));
+                            replies += 1;
+                        }
+                    }
+                    assert_ne!(event["type"], "input_image_buffer.append");
+                }
+                assert_eq!(previous, before != 0);
+                send(
+                    &mut summary,
+                    json!({"type":"response.created","response":{"id":"sum"}}),
+                )
+                .await?;
+                send(&mut summary,json!({"type":"response.done","response":{"id":"sum","status":"completed",
+                "output":[{"type":"message","status":"completed","role":"assistant","content":[{"type":"text","text":"Saved the note."}]}]}})).await?;
+                if summarized >= earlier {
                     break;
                 }
-                if seeded {
-                    assert_ne!(event["type"], "input_audio_buffer.append");
-                }
-                assert_ne!(event["type"], "input_image_buffer.append");
+                assert!(summarized > before);
             }
-            send(
-                &mut summary,
-                json!({"type":"response.created","response":{"id":"sum"}}),
-            )
-            .await?;
-            send(&mut summary,json!({"type":"response.done","response":{"id":"sum","status":"completed",
-                "output":[{"type":"message","status":"completed","role":"assistant","content":[{"type":"text","text":"Saved the note."}]}]}})).await?;
+            if barge {
+                assert_eq!(summarized, earlier);
+                assert_eq!(replies, earlier);
+            }
             let mut fresh = accept_async(server.accept().await?.0).await?;
             send(&mut fresh, json!({"type":"session.created"})).await?;
             let mut restored = read(&mut fresh).await?["session"].clone();
@@ -1200,7 +1264,7 @@ mod loopback {
                 checkpoint |= event.to_string().contains("Saved the note.");
             }
             assert_eq!(evidence, tool);
-            assert_eq!(active, if seeded { 3 } else { 0 });
+            assert_eq!(active, if barge || tool { 3 } else { 0 });
             assert!(checkpoint);
             send(
                 &mut fresh,
@@ -1326,7 +1390,6 @@ mod loopback {
         }
         assert_eq!(report["compactions"], 1);
         let id = report["session"].as_str().unwrap();
-        let barge = scenario == Scenario::BargeBudget;
         if !barge {
             assert_eq!(
                 fs::read_to_string(home.path().join(format!("agent/workspaces/{id}/note.txt")))?,
@@ -1340,11 +1403,12 @@ mod loopback {
         );
         assert_eq!(
             log.matches(r#""live_audio":true"#).count(),
-            match scenario {
-                Scenario::Interrupt => 4,
-                Scenario::Preempt => 5,
-                _ => 3,
-            }
+            earlier as usize
+                + match scenario {
+                    Scenario::Interrupt => 4,
+                    Scenario::Preempt => 5,
+                    _ => 3,
+                }
         );
         assert!(log.contains("continued"));
         assert_eq!(

@@ -16,7 +16,7 @@ pub use decode::MAX_CALLS;
 pub use realtime::{
     DuplexCheckpoint, DuplexContinuation, DuplexDisconnected, DuplexEvent, DuplexInput,
     DuplexOutput, DuplexRemoval, LiveAudio, LiveBatch, LiveObservation, LiveScreen, Microphone,
-    REALTIME_FRAME_BYTES,
+    REALTIME_FRAME_BYTES, RealtimeMedia,
 };
 pub use request::image_url;
 use reqwest::{

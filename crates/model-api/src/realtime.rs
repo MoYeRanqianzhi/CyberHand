@@ -33,6 +33,81 @@ mod video;
 pub(super) use video::ScreenRequest;
 pub use video::{LiveBatch, LiveObservation, LiveScreen, REALTIME_FRAME_BYTES};
 
+/// Qwen evicts old media independently of the text context. Count accepted
+/// microphone turns and PCM duration even if the last reported token usage
+/// is small. This estimate describes one connection, never billing.
+#[derive(Clone, Copy, Default)]
+pub struct RealtimeMedia {
+    audio_turns: usize,
+    pcm_bytes: usize,
+    video_turns: usize,
+    frames: u64,
+}
+
+impl RealtimeMedia {
+    /// History recordings use one manual commit each, including audio
+    /// from an interrupted reply. Still frames have separate video clocks.
+    pub fn include(&mut self, part: &Part) {
+        match part {
+            Part::Audio { .. } | Part::Microphone(_) => {
+                self.audio_turns += 1;
+                self.pcm_bytes += part.byte_len().saturating_sub(44);
+            }
+            Part::Image { .. } => self.video(1),
+            _ => {}
+        }
+    }
+
+    /// A correction on the existing connection uses one item per chunk
+    /// rather than committing the microphone buffer during a barge-in.
+    pub fn playback(&mut self, wav_bytes: usize) {
+        let bytes = wav_bytes.saturating_sub(44);
+        self.audio_turns += bytes.div_ceil(duplex::EVIDENCE_BYTES);
+        self.pcm_bytes += bytes;
+    }
+
+    /// The live display sends at most one frame per second. A turn may
+    /// contain many frames or no video at all.
+    pub fn video(&mut self, frames: u64) {
+        self.video_turns += usize::from(frames > 0);
+        self.frames += frames;
+    }
+
+    // Qwen Omni Realtime's documented history limits are independent
+    // of context_window. The 3.5 Flash profile has a smaller allowance.
+    fn within(self, client: &Client, reserve: bool) -> bool {
+        if client.api != Api::QwenRealtime {
+            return true;
+        }
+        let (audio, seconds, frames) = if client.model.starts_with("qwen3.5-omni-flash-realtime") {
+            (80, 480, 120)
+        } else {
+            (100, 600, 240)
+        };
+        let allowed = |used: u64, limit: u64| {
+            if reserve {
+                used < (limit * 3).div_ceil(4)
+            } else {
+                used <= limit
+            }
+        };
+        allowed(self.audio_turns as u64, audio)
+            && allowed(self.pcm_bytes as u64, seconds * 32_000)
+            && allowed(self.video_turns as u64, 50)
+            && allowed(self.frames, frames)
+    }
+
+    /// A one-shot summary can use the full media window.
+    pub fn fits(self, client: &Client) -> bool {
+        self.within(client, false)
+    }
+
+    /// A live connection needs room for another utterance and its reply.
+    pub fn needs_compaction(self, client: &Client) -> bool {
+        !self.within(client, true)
+    }
+}
+
 /// Keep the configured WebSocket host and gateway path intact. Only the
 /// model is a query parameter. The key travels in the upgrade header.
 pub(super) fn endpoint(model: &Model) -> Result<(Url, bool)> {

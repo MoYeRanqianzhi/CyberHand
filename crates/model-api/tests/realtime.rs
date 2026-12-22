@@ -93,6 +93,63 @@ fn clip() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn duplex_media_can_expire_before_the_token_window() -> Result<()> {
+    use cyberhand_model_api::RealtimeMedia;
+    let (_, mut model) = fixture().await?;
+    for (name, turns, seconds, frames) in [
+        ("qwen3.8-omni-flash-realtime", 100, 600, 240),
+        ("qwen3.5-omni-flash-realtime", 80, 480, 120),
+    ] {
+        model.id = name.into();
+        let client = Client::new(&model, None, None)?;
+        let short = Part::Audio {
+            mime: "audio/wav".into(),
+            data: clip(),
+        };
+        let mut clips = RealtimeMedia::default();
+        for n in 1..=turns + 1 {
+            clips.include(&short);
+            assert_eq!(clips.needs_compaction(&client), n >= turns * 3 / 4);
+            assert_eq!(clips.fits(&client), n <= turns);
+        }
+        // Restoration commits one long item. Inline playback correction
+        // splits the same recording into events of five seconds or less.
+        let mut duration = RealtimeMedia::default();
+        let long = Part::Audio {
+            mime: "audio/wav".into(),
+            data: vec![0; 44 + seconds * 32_000 / 4],
+        };
+        for n in 1..=4 {
+            duration.include(&long);
+            assert_eq!(duration.needs_compaction(&client), n >= 3);
+            assert!(duration.fits(&client));
+        }
+        duration.include(&short);
+        assert!(!duration.fits(&client));
+        let mut chunks = RealtimeMedia::default();
+        chunks.playback(44 + (turns * 3 / 4 - 1) * 160_000 + 2);
+        assert!(chunks.needs_compaction(&client));
+
+        let mut video = RealtimeMedia::default();
+        video.video(frames * 3 / 4 - 1);
+        assert!(!video.needs_compaction(&client));
+        video.video(1);
+        assert!(video.needs_compaction(&client));
+        video.video(frames / 4);
+        assert!(video.fits(&client));
+        video.video(1);
+        assert!(!video.fits(&client));
+        let mut calls = RealtimeMedia::default();
+        for n in 1..=51 {
+            calls.video(1);
+            assert_eq!(calls.needs_compaction(&client), n >= 38);
+            assert_eq!(calls.fits(&client), n <= 50);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_media_and_file_capabilities_are_independent() -> Result<()> {
     use Modality::*;
     let (_, mut model) = fixture().await?;
