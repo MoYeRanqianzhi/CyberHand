@@ -814,6 +814,11 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
                 let content = &evidence["item"]["content"];
                 assert!(content[0]["text"].as_str().unwrap().contains("assistant"));
                 assert_eq!(content[1]["audio"], STANDARD.encode(&clip()[44..]));
+                send(
+                    &mut ws,
+                    json!({"type":"conversation.item.created","item":evidence["item"]}),
+                )
+                .await?;
             }
             send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":id,"audio_end_ms":ms+40})).await?;
             send(

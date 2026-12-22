@@ -59,12 +59,17 @@ fn envelope(mut event: Value) -> Message {
     Message::Text(event.to_string().into())
 }
 
-fn parse(data: &str) -> Result<Value> {
+fn parse(data: &str, correcting: bool) -> Result<Value> {
     let event: Value = serde_json::from_str(data)
         .ok()
         .context("invalid realtime event")?;
     ensure!(event["type"].is_string(), "missing realtime event type");
     if event["type"] == "error" || !event["error"].is_null() {
+        // A rejected history repair leaves the old connection ambiguous.
+        // Restore the journal on a fresh socket before any new generation.
+        if correcting {
+            return Err(DuplexDisconnected.into());
+        }
         if super::decode::overflow(&event["error"]) {
             return Err(super::ContextOverflow.into());
         }
@@ -105,6 +110,11 @@ impl Session {
         .map_err(|_| DuplexDisconnected)
         .context("realtime connection timed out")?
         .map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(r)
+                if matches!(r.status().as_u16(), 408 | 502..=504) =>
+            {
+                anyhow::Error::new(DuplexDisconnected).context("realtime gateway unavailable")
+            }
             tokio_tungstenite::tungstenite::Error::Http(r) => {
                 anyhow::anyhow!("realtime HTTP {}", r.status())
             }
@@ -175,7 +185,7 @@ impl Session {
                 Message::Close(_) => return Err(DuplexDisconnected.into()),
                 _ => bail!("unexpected end of realtime stream"),
             };
-            return parse(&data);
+            return parse(&data, false);
         }
     }
 

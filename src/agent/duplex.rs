@@ -654,7 +654,9 @@ impl Call<'_> {
         tokio::pin!(deadline);
         loop {
             tokio::select! {
-                _=&mut deadline, if responding=>bail!("duplex response stalled"),
+                // A peer can stop reading without closing its socket.
+                // Discard ambiguous generations exactly as on a wire loss.
+                _=&mut deadline, if responding=>return Err(cyberhand_model_api::DuplexDisconnected.into()),
                 event=self.rx.next()=>match event? {
                     DuplexEvent::Audio(pcm)=>{
                         deadline.as_mut().reset(tokio::time::Instant::now() + timeout);

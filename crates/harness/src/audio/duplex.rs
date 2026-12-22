@@ -605,6 +605,17 @@ mod loopback {
             ws.next().await.context("closed")??.to_text()?,
         )?)
     }
+
+    async fn confirm_playback(ws: &mut Peer) -> Result<()> {
+        let correction = read(ws).await?;
+        assert_eq!(correction["type"], "conversation.item.create");
+        assert_eq!(correction["item"]["content"][1]["audio"], "FQAWABcA");
+        send(
+            ws,
+            json!({"type":"conversation.item.created","item":correction["item"]}),
+        )
+        .await
+    }
     async fn utterance(ws: &mut Peer, id: &str, start: u64) -> Result<()> {
         send(
             ws,
@@ -628,9 +639,7 @@ mod loopback {
                 json!({"type":"conversation.item.deleted","item_id":"item-a"}),
             )
             .await?;
-            let correction = read(ws).await?;
-            assert_eq!(correction["type"], "conversation.item.create");
-            assert_eq!(correction["item"]["content"][1]["audio"], "FQAWABcA");
+            confirm_playback(ws).await?;
         }
         Ok(())
     }
@@ -697,7 +706,9 @@ mod loopback {
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_missing_deletion_ack_preserves_only_the_unsent_reply() -> Result<()> {
-        exercise(Scenario::Unconfirmed).await
+        exercise(Scenario::Unconfirmed).await?;
+        exercise(Scenario::Rejected).await?;
+        exercise(Scenario::WrongEcho).await
     }
 
     #[tokio::test]
@@ -729,6 +740,8 @@ mod loopback {
         Preempt,
         Disconnect,
         Unconfirmed,
+        Rejected,
+        WrongEcho,
         Hangup,
         Screen,
         Backlog,
@@ -875,8 +888,11 @@ mod loopback {
                 ));
                 return Ok(());
             }
-            if matches!(scenario, Scenario::Disconnect | Scenario::Unconfirmed) {
-                let unsent = scenario == Scenario::Unconfirmed;
+            let unsent = matches!(
+                scenario,
+                Scenario::Unconfirmed | Scenario::Rejected | Scenario::WrongEcho
+            );
+            if scenario == Scenario::Disconnect || unsent {
                 if unsent {
                     // The new utterance is already in the local journal,
                     // but the peer never confirms removal of the old reply.
@@ -884,6 +900,27 @@ mod loopback {
                     assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
                     utterance(&mut ws, "retry", 40).await?;
                     assert_eq!(read(&mut ws).await?["type"], "conversation.item.delete");
+                    if scenario == Scenario::Rejected {
+                        send(
+                            &mut ws,
+                            json!({"type":"error","error":{"code":"invalid_item"}}),
+                        )
+                        .await?;
+                    } else if scenario == Scenario::WrongEcho {
+                        send(
+                            &mut ws,
+                            json!({"type":"conversation.item.deleted","item_id":"item-a"}),
+                        )
+                        .await?;
+                        let mut correction = read(&mut ws).await?["item"].take();
+                        assert_eq!(correction["content"][1]["audio"], "FQAWABcA");
+                        correction["content"][1]["audio"] = json!("AAAA");
+                        send(
+                            &mut ws,
+                            json!({"type":"conversation.item.created","item":correction}),
+                        )
+                        .await?;
+                    }
                     assert!(matches!(
                         ws.next().await,
                         None | Some(Err(_)) | Some(Ok(Message::Close(_)))
@@ -963,7 +1000,7 @@ mod loopback {
                     json!({"type":"conversation.item.deleted","item_id":"item-a"}),
                 )
                 .await?;
-                assert_eq!(read(&mut ws).await?["type"], "conversation.item.create");
+                confirm_playback(&mut ws).await?;
                 send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":"b","audio_end_ms":80})).await?;
                 send(
                     &mut ws,
@@ -1007,10 +1044,7 @@ mod loopback {
                         json!({"type":"conversation.item.deleted","item_id":"item-b"}),
                     )
                     .await?;
-                    assert_eq!(
-                        read(&mut ws).await?["item"]["content"][1]["audio"],
-                        "FQAWABcA"
-                    );
+                    confirm_playback(&mut ws).await?;
                     control.stop();
                     return Ok(());
                 }
@@ -1216,7 +1250,11 @@ mod loopback {
         }
         if matches!(
             scenario,
-            Scenario::Disconnect | Scenario::Hangup | Scenario::Unconfirmed
+            Scenario::Disconnect
+                | Scenario::Hangup
+                | Scenario::Unconfirmed
+                | Scenario::Rejected
+                | Scenario::WrongEcho
         ) {
             assert_eq!(report["status"], "done");
             let id = report["session"].as_str().unwrap();
@@ -1226,7 +1264,10 @@ mod loopback {
             assert!(!log.contains("unheard"));
             assert_eq!(
                 log.contains("answered after recovery"),
-                scenario == Scenario::Unconfirmed
+                matches!(
+                    scenario,
+                    Scenario::Unconfirmed | Scenario::Rejected | Scenario::WrongEcho
+                )
             );
             return Ok(());
         }
