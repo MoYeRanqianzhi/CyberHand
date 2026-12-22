@@ -2,8 +2,8 @@
 //! independently select an endpoint, authentication and audio representation.
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cyberhand_config::{Config, Model};
-use cyberhand_model_api::speech::Transcriber;
+use cyberhand_config::{Config, Modality, Model};
+use cyberhand_model_api::{Speech, speech::Transcriber};
 use serde_json::{Value, json};
 use std::fs;
 use tokio::{
@@ -115,6 +115,10 @@ async fn selected_asr_protocol_owns_path_auth_and_model_field() -> Result<()> {
             }
             let form = String::from_utf8_lossy(&body);
             assert!(form.contains("name=\"file\"; filename=\"voice.wav\""));
+            assert_eq!(
+                form.contains("name=\"timestamps_granularity\"\r\n\r\nnone\r\n"),
+                api == "elevenlabs-asr"
+            );
             assert!(body.windows(clip.len()).any(|part| part == clip));
             if field.is_empty() {
                 assert!(!form.contains("team/audio"));
@@ -146,6 +150,8 @@ async fn omni_dictation_sends_only_audio_and_rejects_incomplete_or_invalid_text(
             assert!(headers.starts_with("post /gateway/v1/chat/completions "));
             let req: Value = serde_json::from_slice(&body)?;
             assert!(req.get("tools").is_none() && req.get("audio").is_none());
+            assert_eq!(req["modalities"], json!(["text"]));
+            assert_eq!(req["stream"], true);
             assert_eq!(req["model"], "team/audio");
             assert_eq!(req["messages"].as_array().unwrap().len(), 2);
             assert_eq!(
@@ -166,6 +172,306 @@ async fn omni_dictation_sends_only_audio_and_rejects_incomplete_or_invalid_text(
         } else {
             assert!(!text.unwrap_err().to_string().contains("private"));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dictation_uses_the_declared_audio_schema_and_discards_incomplete_streams() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let clip = wav(16_000, 1, &[1, 2]);
+    for api in ["openai-responses", "openai-completions"] {
+        let deployment = model(&server, "omni", api)?;
+        let service = Transcriber::new(&deployment)?;
+        if api == "openai-responses" {
+            assert!(Speech::validate(&deployment, "voice").is_err());
+        }
+        for complete in [true, false] {
+            let peer = async {
+                let (mut socket, headers, body) = read_request(&server).await?;
+                let req: Value = serde_json::from_slice(&body)?;
+                assert_eq!(req["stream"], true);
+                assert!(req.get("tools").is_none() && req.get("audio").is_none());
+                let (delta, end) = if api == "openai-responses" {
+                    assert!(headers.starts_with("post /gateway/v1/responses "));
+                    assert_eq!(req["store"], false);
+                    assert_eq!(
+                        req["input"][0]["content"][0],
+                        json!({
+                            "type":"input_audio","audio_url":format!("data:audio/wav;base64,{}", STANDARD.encode(&clip))
+                        })
+                    );
+                    (
+                        json!({"type":"response.output_text.delta","delta":"你好"}),
+                        json!({"type":"response.completed","response":{"status":"completed"}})
+                            .to_string(),
+                    )
+                } else {
+                    assert!(headers.starts_with("post /gateway/v1/chat/completions "));
+                    assert_eq!(
+                        req["messages"][1]["content"][0]["input_audio"]["data"],
+                        STANDARD.encode(&clip)
+                    );
+                    (
+                        json!({"choices":[{"delta":{"content":"你好","reasoning_content":"ignored"}}]}),
+                        "[DONE]".to_owned(),
+                    )
+                };
+                let mut sse = format!("data: {delta}\n\n");
+                if complete {
+                    sse.push_str(&format!("data: {end}\n\n"));
+                }
+                respond(&mut socket, "text/event-stream", sse.as_bytes()).await
+            };
+            let (result, sent) = tokio::join!(service.transcribe(None, &clip), peer);
+            sent?;
+            if complete {
+                assert_eq!(result?, "你好");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_recording_is_rejected_before_opening_a_connection() -> Result<()> {
+    let service = Transcriber::file_endpoint("http://localhost:1/listen")?;
+    let mut extra = wav(16_000, 1, &[1, 2]);
+    extra.extend_from_slice(b"extra data");
+    for clip in [
+        extra,
+        wav(8_000, 1, &[1]),
+        wav(16_000, 2, &[1, 2]),
+        wav(16_000, 1, &[]),
+    ] {
+        let err = service.transcribe(None, &clip).await.unwrap_err();
+        assert_eq!(err.to_string(), "invalid transcription recording");
+    }
+    Ok(())
+}
+
+async fn collect(mut stream: Speech) -> Result<Vec<u8>> {
+    let mut result = Vec::new();
+    while let Some(bytes) = stream.next_pcm().await? {
+        assert!(!bytes.is_empty() && bytes.len().is_multiple_of(2));
+        result.extend(bytes);
+    }
+    Ok(result)
+}
+
+#[tokio::test]
+async fn elevenlabs_uses_its_own_header_and_a_single_voice_segment() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let deployment = model(&server, "tts", "elevenlabs-tts")?;
+    for invalid in [".", "../voices", "key?other=1", "%2f"] {
+        assert!(Speech::validate(&deployment, invalid).is_err());
+    }
+    let peer = async {
+        let (mut socket, headers, body) = read_request(&server).await?;
+        assert!(
+            headers
+                .starts_with("post /gateway/v1/text-to-speech/v_1/stream?output_format=pcm_24000 ")
+        );
+        assert!(headers.contains("xi-api-key: fixture\r\n"));
+        assert!(!headers.contains("authorization:"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"model_id":"team/audio","text":"hello"})
+        );
+        respond(
+            &mut socket,
+            "audio/pcm; rate=16000; channels=2",
+            &[20, 0, 30, 0],
+        )
+        .await
+    };
+    let (stream, ()) = tokio::try_join!(
+        Speech::start(&deployment, Some("fixture"), "V_1", "hello"),
+        peer
+    )?;
+    assert_eq!(stream.sample_rate(), 16000);
+    assert_eq!(collect(stream).await?, [25, 0]);
+    Ok(())
+}
+
+async fn chunk(socket: &mut TcpStream, data: &[u8]) -> Result<()> {
+    socket
+        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await?;
+    socket.write_all(data).await?;
+    socket.write_all(b"\r\n").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_wave_keeps_sample_rate_skips_chunks_and_never_plays_metadata() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let deployment = model(&server, "tts", "openai-tts")?;
+    let mut data = wav(44_100, 2, &[i16::MIN, i16::MIN, 60, 120]);
+    data.splice(36..36, b"JUNK\x03\0\0\0abc\0".iter().copied());
+    data.extend(b"LIST\x04\0\0\0meta");
+    let len = (data.len() - 8) as u32;
+    data[4..8].copy_from_slice(&len.to_le_bytes());
+    let peer = async {
+        let (mut socket, _, _) = read_request(&server).await?;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+        for block in data[..61].chunks(3) {
+            chunk(&mut socket, block).await?;
+        }
+        anyhow::Ok(socket)
+    };
+    let (mut audio, mut socket) =
+        tokio::try_join!(Speech::start(&deployment, None, "voice", "hello"), peer)?;
+    assert_eq!(audio.sample_rate(), 44_100);
+    // One sample is ready with three bytes of a stereo frame still missing.
+    assert_eq!(audio.next_pcm().await?.unwrap(), i16::MIN.to_le_bytes());
+    chunk(&mut socket, &data[61..]).await?;
+    chunk(&mut socket, &[]).await?;
+    assert_eq!(collect(audio).await?, 90i16.to_le_bytes());
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_or_truncated_wave_never_reports_success() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let deployment = model(&server, "tts", "openai-tts")?;
+    let mut truncated = wav(16_000, 1, &[1, 2]);
+    truncated.pop();
+    let mut invalid = wav(16_000, 1, &[1, 2]);
+    invalid[20] = 3; // IEEE float is not PCM16.
+    let mut metadata = wav(16_000, 1, &[1, 2]);
+    metadata[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    for data in [
+        truncated,
+        invalid,
+        metadata,
+        wav(1, 1, &[1]),
+        wav(16_000, 3, &[1, 2, 3]),
+    ] {
+        let peer = async {
+            let (mut socket, _, _) = read_request(&server).await?;
+            respond(&mut socket, "audio/wav", &data).await
+        };
+        let play =
+            async { collect(Speech::start(&deployment, None, "voice", "hello").await?).await };
+        let (result, sent) = tokio::join!(play, peer);
+        sent?;
+        assert!(result.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn omni_speech_reads_only_audio_and_requires_success() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let deployment = model(&server, "omni", "openai-completions")?;
+    for stream in [true, false] {
+        let peer = async {
+            let (mut socket, headers, body) = read_request(&server).await?;
+            assert!(headers.starts_with("post /gateway/v1/chat/completions "));
+            let req = serde_json::from_slice::<Value>(&body)?;
+            assert_eq!(req["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                req["messages"][1],
+                json!({"role":"user","content":"exact phrase"})
+            );
+            assert_eq!(req["modalities"], json!(["text", "audio"]));
+            assert_eq!(req["audio"], json!({"voice":"coral","format":"pcm16"}));
+            assert!(req.get("tools").is_none());
+            if stream {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+                let data = json!({"choices":[{"delta":{"audio":{"data":STANDARD.encode([1,2,3]),"transcript":"ignored"}}}]});
+                for block in format!("data: {data}\r\n\r\n").as_bytes().chunks(7) {
+                    chunk(&mut socket, block).await?;
+                }
+            } else {
+                let message = json!({"choices":[{"message":{"audio":{"data":STANDARD.encode([1,2,3,4])}},"finish_reason":"stop"}]});
+                respond(
+                    &mut socket,
+                    "application/json",
+                    &serde_json::to_vec(&message)?,
+                )
+                .await?;
+            }
+            anyhow::Ok(socket)
+        };
+        let (mut audio, mut socket) = tokio::try_join!(
+            Speech::start(&deployment, None, "coral", "exact phrase"),
+            peer
+        )?;
+        if stream {
+            assert_eq!(audio.next_pcm().await?.unwrap(), [1, 2]);
+            let data = json!({"choices":[{"delta":{"audio":{"data":STANDARD.encode([4])}},"finish_reason":"stop"}]});
+            chunk(
+                &mut socket,
+                format!("data: {data}\n\ndata: [DONE]\n\n").as_bytes(),
+            )
+            .await?;
+            chunk(&mut socket, &[]).await?;
+            assert_eq!(collect(audio).await?, [3, 4]);
+        } else {
+            assert_eq!(collect(audio).await?, [1, 2, 3, 4]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn audio_only_chat_can_stream_a_wave_of_unknown_length() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut deployment = model(&server, "chat", "openai-completions")?;
+    deployment.output = vec![Modality::Audio];
+    let peer = async {
+        let (mut socket, _, body) = read_request(&server).await?;
+        let req: Value = serde_json::from_slice(&body)?;
+        assert_eq!(req["modalities"], json!(["audio"]));
+        let mut wave = wav(22_050, 1, &[42, 52]);
+        wave[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        wave[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        let transcript =
+            json!({"choices":[{"delta":{"audio":{"data":null,"transcript":"ignored"}}}]});
+        let mut sse = format!("data: {transcript}\n\n");
+        for part in wave.chunks(3) {
+            let delta = json!({"choices":[{"delta":{"audio":{"data":STANDARD.encode(part)}}}]});
+            sse.push_str(&format!("data: {delta}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        respond(&mut socket, "text/event-stream", sse.as_bytes()).await
+    };
+    let (audio, ()) =
+        tokio::try_join!(Speech::start(&deployment, None, "voice", "say this"), peer)?;
+    assert_eq!(audio.sample_rate(), 22_050);
+    assert_eq!(collect(audio).await?, [42, 0, 52, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn omni_interrupted_audio_fails_without_retry_or_disclosing_content() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let deployment = model(&server, "omni", "openai-completions")?;
+    for data in [
+        json!({"choices":[{"delta":{"audio":{"data":"private!"}}}]}),
+        json!({"choices":[{"delta":{"audio":{"data":"AQI="}}}]}),
+        json!({"choices":[{"delta":{"content":"private"},"finish_reason":"stop"}]}),
+        json!({"choices":[{"delta":{"audio":{"data":"AQI="}},"finish_reason":"length"}]}),
+        json!({"error":{"message":"private"}}),
+    ] {
+        let peer = async {
+            let (mut socket, _, _) = read_request(&server).await?;
+            respond(
+                &mut socket,
+                "text/event-stream",
+                format!("data: {data}\n\n").as_bytes(),
+            )
+            .await
+        };
+        let play =
+            async { collect(Speech::start(&deployment, None, "voice", "private").await?).await };
+        let (result, sent) = tokio::join!(play, peer);
+        sent?;
+        assert!(!format!("{:#}", result.unwrap_err()).contains("private"));
     }
     Ok(())
 }

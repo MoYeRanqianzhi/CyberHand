@@ -208,7 +208,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
         Media::Audio::{IAudioRenderClient, eRender},
         System::Threading::WaitForSingleObject,
     };
-    let rate = cyberhand::model_api::Speech::RATE;
+    let rate = audio.rate;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: 1,

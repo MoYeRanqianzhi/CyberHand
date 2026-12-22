@@ -24,13 +24,30 @@ pub(super) async fn body(mut response: Response) -> Result<Value> {
 }
 
 #[derive(Default)]
-struct Sse {
+pub(super) struct Sse {
     line: Vec<u8>,
     data: String,
 }
 
 impl Sse {
     fn feed(&mut self, chunk: &[u8], decoder: &mut Decoder) -> Result<()> {
+        self.events(chunk, |data| {
+            if data.trim() == "[DONE]" {
+                decoder.chat_done()?;
+            } else {
+                decoder.consume(serde_json::from_str(data)?, true)?;
+            }
+            Ok(decoder.finished)
+        })
+    }
+
+    /// Only frame SSE here. Language and audio streams have independent
+    /// limits, payload vocabularies and completion conditions.
+    pub(super) fn events(
+        &mut self,
+        chunk: &[u8],
+        mut event: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<()> {
         for fragment in chunk.split_inclusive(|b| *b == b'\n') {
             ensure!(
                 self.line.len() + self.data.len() + fragment.len() <= MAX_RESPONSE,
@@ -47,13 +64,10 @@ impl Sse {
                 }
                 self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
             } else if field.is_empty() && !self.data.is_empty() {
-                if self.data.trim() == "[DONE]" {
-                    decoder.chat_done()?;
-                } else {
-                    decoder.consume(serde_json::from_str(&self.data)?, true)?;
-                }
+                let finished = event(&self.data)?;
                 self.data.clear();
-                if decoder.finished {
+                if finished {
+                    self.line.clear();
                     break;
                 }
             }

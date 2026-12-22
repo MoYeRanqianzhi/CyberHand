@@ -37,6 +37,7 @@ pub use platform::inputs;
 /// Empty means a temporary underrun until the sender closes. A stop drops
 /// buffered data immediately instead of playing the rest of the queue.
 pub struct Speaker {
+    rate: u32,
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     block: Vec<u8>,
     offset: usize,
@@ -45,8 +46,13 @@ pub struct Speaker {
 }
 
 impl Speaker {
-    pub fn new(receiver: tokio::sync::mpsc::Receiver<Vec<u8>>, cancel: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        cancel: Arc<AtomicBool>,
+        rate: u32,
+    ) -> Self {
         Self {
+            rate,
             receiver,
             cancel,
             block: Vec::new(),
@@ -758,7 +764,7 @@ mod tests {
     fn playback_queue_distinguishes_a_network_gap_from_end_of_stream() {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut sound = Speaker::new(rx, cancel.clone());
+        let mut sound = Speaker::new(rx, cancel.clone(), 24_000);
         assert!(sound.available().is_empty() && !sound.ended);
         tx.try_send(vec![1, 2, 3, 4]).unwrap();
         assert_eq!(sound.available(), [1, 2, 3, 4]);

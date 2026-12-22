@@ -185,17 +185,22 @@ impl Part {
                 json!({"type":if api == Api::OpenaiResponses {"input_text"} else {"text"}, "text":text})
             }
             Self::Image { mime, data } => image(api, mime, data),
-            Self::Audio { mime, data } if api == Api::OpenaiCompletions => {
-                json!({"type":"input_audio","input_audio":{
-                "format":if mime == "audio/wav" {"wav"} else {"mp3"}, "data": STANDARD.encode(data)}})
-            }
-            Self::Audio { mime, data } => {
-                json!({"type":"input_audio","audio_url":url(if mime == "audio/mp3" {"audio/mpeg"} else {mime},data)})
-            }
+            Self::Audio { mime, data } => audio(api, mime, data),
             Self::Video { mime, data } => {
                 json!({"type":"video_url","video_url":{"url":url(mime,data)}})
             }
         }
+    }
+}
+
+/// Native messages and dictation use the same input schema. Borrow the
+/// recording so a long take need not be copied to build a Part.
+pub(super) fn audio(api: Api, mime: &str, data: &[u8]) -> Value {
+    if api == Api::OpenaiCompletions {
+        json!({"type":"input_audio","input_audio":{
+            "format":if mime == "audio/wav" {"wav"} else {"mp3"}, "data": STANDARD.encode(data)}})
+    } else {
+        json!({"type":"input_audio","audio_url":url(if mime == "audio/mp3" {"audio/mpeg"} else {mime},data)})
     }
 }
 
@@ -281,6 +286,7 @@ mod tests {
             2
         );
         model.input = vec![Text, Image, Audio, Video];
+        model.output = vec![Text, Audio];
         for api in [
             Api::OpenaiResponses,
             Api::OpenaiCompletions,
@@ -318,6 +324,14 @@ mod tests {
                 tools: &tools,
             };
             let body = client.payload(&p, None)?;
+            // Allowing audio as an output never authorizes automatically
+            // speaking tool calls, reasoning, or summaries.
+            assert!(body.get("audio").is_none());
+            if api == Api::OpenaiCompletions {
+                assert_eq!(body["modalities"], json!(["text"]));
+            } else {
+                assert!(body.get("modalities").is_none());
+            }
             let values = match api {
                 Api::OpenaiResponses => &body["input"][1],
                 Api::OpenaiCompletions => &body["messages"][2],

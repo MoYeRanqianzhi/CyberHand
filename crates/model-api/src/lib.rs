@@ -252,6 +252,9 @@ pub struct Client {
     session_header: Option<HeaderName>,
     api: Api,
     model: String,
+    // Normal inference and optional speech have separate destinations for
+    // their results, even when both use the same multimodal deployment.
+    audio_output: bool,
     effort: Option<String>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
@@ -373,6 +376,7 @@ impl Client {
             session_header,
             api,
             model: model.id.clone(),
+            audio_output: model.output.contains(&cyberhand_config::Modality::Audio),
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
             context_window: model.context_window,

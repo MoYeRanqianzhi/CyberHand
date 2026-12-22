@@ -92,20 +92,25 @@ async fn synthesize(speech: &Speech, text: &str, cancelled: Arc<AtomicBool>) -> 
     .await?;
     // Backpressure the HTTP reader at 320 ms of queued speech. The player
     // consumes 40 ms blocks independently of HTTP chunk boundaries.
+    let rate = stream.sample_rate();
+    let packet_bytes = 2 * (rate as usize / 25);
     let (tx, rx) = mpsc::channel(8);
-    let speaker = Speaker::new(rx, cancelled.clone());
+    let speaker = Speaker::new(rx, cancelled.clone(), rate);
     let play = tokio::task::spawn_blocking(move || speaker.play());
     let pump = async {
-        let mut packet = Vec::with_capacity(1920);
+        let mut packet = Vec::with_capacity(packet_bytes);
         while let Some(bytes) = stream.next_pcm().await? {
             let mut input = bytes.as_slice();
             while !input.is_empty() {
-                let count = input.len().min(1920 - packet.len());
+                let count = input.len().min(packet_bytes - packet.len());
                 packet.extend_from_slice(&input[..count]);
                 input = &input[count..];
-                if packet.len() == 1920 {
-                    tx.send(std::mem::replace(&mut packet, Vec::with_capacity(1920)))
-                        .await?;
+                if packet.len() == packet_bytes {
+                    tx.send(std::mem::replace(
+                        &mut packet,
+                        Vec::with_capacity(packet_bytes),
+                    ))
+                    .await?;
                 }
             }
         }

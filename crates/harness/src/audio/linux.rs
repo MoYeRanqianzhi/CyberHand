@@ -515,7 +515,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
             return Ok(());
         }
     }
-    let rate = cyberhand::model_api::Speech::RATE;
+    let rate = audio.rate;
     let spec = SampleSpec {
         format: 3,
         rate,

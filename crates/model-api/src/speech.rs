@@ -1,14 +1,17 @@
 //! Stateless speech protocols. The host decides which recordings or text to
 //! send, how to keep a draft, and when to open playback or cancel a request.
+mod completions;
 mod deepseek;
+mod dictation;
 mod elevenlabs;
 mod openai;
+mod pcm;
 mod recognition;
 pub use recognition::{MAX_TRANSCRIPT, Transcriber};
 
 use super::destination;
 use anyhow::{Result, ensure};
-use cyberhand_config::{Api, Modality, Model, TtsApi};
+use cyberhand_config::{Api, LanguageApi, Modality, Model, TtsApi};
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue, redirect::Policy};
 use std::time::Duration;
 
@@ -32,12 +35,13 @@ impl Target {
         Ok(Self { url, local, auth })
     }
 
-    fn client(&self, timeout: Duration) -> Result<Client> {
+    fn client(&self, timeout: Duration, read_timeout: Duration) -> Result<Client> {
         // A replay could double bill or disclose audio to another host.
         let mut http = Client::builder()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(read_timeout)
             .timeout(timeout);
         if self.local {
             http = http.no_proxy();
@@ -60,73 +64,91 @@ impl Target {
     }
 }
 
-/// A synthesis adapter describes the wire format only. All adapters return
-/// the same raw PCM so the HTTP limits and playback queue stay independent
-/// of the provider. Voice inventories belong to the deployment.
-struct Adapter {
-    path: &'static str,
-    content_types: &'static [&'static str],
-    body: fn(&Model, &str, &str) -> serde_json::Value,
+/// The adapter owns URL construction, authentication and the request schema.
+/// Playback and response framing do not need to know the provider identity.
+struct Synthesis {
+    target: Target,
+    body: serde_json::Value,
+    output: Output,
 }
 
-/// Each block ends on a whole sample even when a network packet splits
-/// the two bytes of that sample.
+enum Output {
+    Binary,
+    Completions,
+}
+
+enum Source {
+    Binary(Response),
+    Completions(completions::Audio),
+}
+
+impl Source {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Binary(response) => Ok(response
+                .chunk()
+                .await
+                .map_err(reqwest::Error::without_url)?
+                .map(|bytes| bytes.to_vec())),
+            Self::Completions(audio) => audio.next().await,
+        }
+    }
+}
+
+/// Stream of signed little-endian mono PCM16. Read sample_rate before
+/// opening a device. Dropping the stream cancels transport immediately.
 pub struct Speech {
-    response: Response,
-    total: usize,
-    partial: Option<u8>,
+    source: Source,
+    pcm: pcm::Pcm,
 }
 
 impl Speech {
+    /// Default for raw PCM with no explicit rate.
     pub const RATE: u32 = 24_000;
-    const LIMIT: usize = Self::RATE as usize * 2 * 600;
 
-    pub fn validate(model: &Model, voice: &str) -> Result<()> {
-        Self::resolve(model, voice).map(|_| ())
+    pub fn sample_rate(&self) -> u32 {
+        self.pcm.rate()
     }
 
-    fn resolve(model: &Model, voice: &str) -> Result<(&'static Adapter, Url, bool)> {
+    pub fn validate(model: &Model, voice: &str) -> Result<()> {
+        Self::resolve(model, voice, "").map(|_| ())
+    }
+
+    fn resolve(model: &Model, voice: &str, text: &str) -> Result<Synthesis> {
         ensure!(
-            model.kind == "tts"
-                && model.input.contains(&Modality::Text)
-                && model.output.contains(&Modality::Audio),
-            "speech requires a text-to-audio tts model"
+            model.input.contains(&Modality::Text) && model.output.contains(&Modality::Audio),
+            "speech requires text input and audio output"
         );
         ensure!(
             !voice.trim().is_empty() && voice.len() <= 256 && !voice.contains(char::is_control),
             "invalid speech voice"
         );
-        let adapter = match model.api {
-            Api::Tts(TtsApi::Deepseek) => &deepseek::ADAPTER,
-            Api::Tts(TtsApi::Openai) => &openai::ADAPTER,
+        match (model.kind.as_str(), model.api) {
+            ("tts", Api::Tts(api)) => match api {
+                TtsApi::Deepseek => deepseek::synthesis(model, voice, text),
+                TtsApi::Openai => openai::synthesis(model, voice, text),
+                TtsApi::Elevenlabs => elevenlabs::synthesis(model, voice, text),
+            },
+            ("chat" | "omni", Api::Language(LanguageApi::OpenaiCompletions)) => {
+                completions::synthesis(model, voice, text)
+            }
             _ => anyhow::bail!("unsupported synthesis API"),
-        };
-        let (url, local) = destination(&model.base_url, Some(adapter.path), false)?;
-        Ok((adapter, url, local))
+        }
     }
 
     pub async fn start(model: &Model, key: Option<&str>, voice: &str, text: &str) -> Result<Self> {
-        let (adapter, url, local) = Self::resolve(model, voice)?;
         ensure!(
             !text.trim().is_empty() && text.len() <= 8192,
             "invalid speech text"
         );
-        let mut http = Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(630));
-        if local {
-            http = http.no_proxy();
-        }
-        let mut request = http
-            .build()?
-            .post(url)
-            .json(&(adapter.body)(model, voice, text));
-        if let Some(token) = key {
-            request = request.bearer_auth(token);
-        }
+        let Synthesis {
+            target,
+            body,
+            output,
+        } = Self::resolve(model, voice, text)?;
+        let client = target.client(Duration::from_secs(630), Duration::from_secs(30))?;
+        let request = target.post(&client, key)?.json(&body);
+        drop(body);
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         ensure!(
             response.status() == reqwest::StatusCode::OK,
@@ -138,56 +160,36 @@ impl Speech {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim();
-        ensure!(
-            adapter
-                .content_types
-                .iter()
-                .any(|t| mime.eq_ignore_ascii_case(t)),
-            "expected raw speech PCM"
-        );
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|n| n <= Self::LIMIT as u64),
-            "speech too long"
-        );
-        Ok(Self {
-            response,
-            total: 0,
-            partial: None,
-        })
+            .to_owned();
+        let (mut source, mime, length) = match output {
+            Output::Binary => {
+                let length = response.content_length();
+                (Source::Binary(response), mime, length)
+            }
+            Output::Completions => {
+                // HTTP framing describes the JSON envelope, not the audio.
+                let audio = completions::Audio::new(response, &mime)?;
+                (
+                    Source::Completions(audio),
+                    "application/octet-stream".into(),
+                    None,
+                )
+            }
+        };
+        let pcm = pcm::Pcm::open(&mut source, &mime, length).await?;
+        Ok(Self { source, pcm })
     }
 
-    /// Dropping the stream immediately cancels the remaining response.
+    /// Never return a partial sample, even across network packet boundaries.
     pub async fn next_pcm(&mut self) -> Result<Option<Vec<u8>>> {
-        while let Some(chunk) = self
-            .response
-            .chunk()
-            .await
-            .map_err(reqwest::Error::without_url)?
+        let block = self.pcm.next(&mut self.source).await?;
+        if block.is_none()
+            && let Source::Completions(audio) = &mut self.source
         {
-            self.total += chunk.len();
-            ensure!(self.total <= Self::LIMIT, "speech too long");
-            let mut block = Vec::with_capacity(chunk.len() + 1);
-            if let Some(byte) = self.partial.take() {
-                block.push(byte);
-            }
-            block.extend_from_slice(&chunk);
-            if !block.len().is_multiple_of(2) {
-                self.partial = block.pop();
-            }
-            if !block.is_empty() {
-                return Ok(Some(block));
-            }
+            // A WAV length can end before its enclosing stream. Require a
+            // clean terminal event even when every advertised sample arrived.
+            while audio.next().await?.is_some() {}
         }
-        ensure!(
-            self.total > 0 && self.partial.is_none(),
-            "empty or incomplete speech PCM"
-        );
-        Ok(None)
+        Ok(block)
     }
 }

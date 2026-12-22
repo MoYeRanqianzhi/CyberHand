@@ -159,6 +159,11 @@ impl Client {
             Api::OpenaiCompletions => {
                 body["messages"] = Value::Array(items);
                 body["stream_options"] = json!({"include_usage":true});
+                // An Omni endpoint can default to speaking its replies.
+                // Request no audio for the tool loop, summaries or retries.
+                if self.audio_output {
+                    body["modalities"] = json!(["text"]);
+                }
                 if let Some(level) = self.effort() {
                     body["reasoning_effort"] = json!(level);
                 }

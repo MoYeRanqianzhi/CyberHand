@@ -226,7 +226,7 @@ if __name__ == "__main__":
     if sys.platform not in ("linux", "win32"):
         raise SystemExit("No isolated fixture for this platform")
     if args.voice and (sys.platform != "win32" or args.api != "openai-completions"):
-        parser.error("--voice requires Windows and --api openai-responses-completions")
+        parser.error("--voice requires Windows and --api openai-completions")
     if sys.platform == "linux" and "CYBERHAND_LIVE_XVFB" not in os.environ:
         env = dict(os.environ, CYBERHAND_LIVE_XVFB="1")
         for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):

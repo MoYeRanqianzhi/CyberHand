@@ -1,6 +1,6 @@
 //! DeepSeek's tools endpoint selects a voice without a model parameter.
 //! Its default is a WAV container, so request headerless PCM explicitly.
-use super::{Adapter, Auth, Target, Transcriber, recognition::Input};
+use super::{Auth, Synthesis, Target, Transcriber, recognition::Input};
 use anyhow::Result;
 use cyberhand_config::Model;
 use serde_json::json;
@@ -12,8 +12,12 @@ pub(super) fn recognition(model: &Model) -> Result<Transcriber> {
     Ok(Transcriber::with(target, Input::Multipart(vec![]), 120))
 }
 
-pub(super) const ADAPTER: Adapter = Adapter {
-    path: "tools/tts",
-    content_types: &["audio/pcm"],
-    body: |_, voice, text| json!({"text": text, "voice_id": voice, "format": "pcm"}),
-};
+pub(super) fn synthesis(model: &Model, voice: &str, text: &str) -> Result<Synthesis> {
+    let target = Target::new(&model.base_url, "tools/tts", Auth::Bearer)?;
+    let body = json!({"text":text,"voice_id":voice,"format":"pcm"});
+    Ok(Synthesis {
+        target,
+        body,
+        output: super::Output::Binary,
+    })
+}

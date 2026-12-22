@@ -318,7 +318,12 @@ impl Controls {
             .models
             .into_iter()
             .filter(|(_, m)| {
-                m.tools && m.input.contains(&Modality::Text) && m.output.contains(&Modality::Text)
+                // An audio service cannot run a tool loop, even if a
+                // shared catalog gives it extra modalities and tools.
+                m.language_api().is_ok()
+                    && m.tools
+                    && m.input.contains(&Modality::Text)
+                    && m.output.contains(&Modality::Text)
             })
             .map(|(id, m)| {
                 let level = app.efforts.get(&id).cloned().unwrap_or_else(|| {
@@ -921,6 +926,54 @@ mod tests {
         }
         assert_eq!(controls.app.speech.as_ref().unwrap().voice, "tide");
         assert!(!controls.profiles.contains_key("deepseek/tts"));
+        Ok(())
+    }
+
+    #[test]
+    fn gateway_speech_uses_each_direction_independently_of_the_main_model() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"gateway":{"base_url":"http://127.0.0.1:9/v1",
+                "api":"openai-completions","models":[
+                    {"id":"main","api":"anthropic-messages"},
+                    {"id":"both","type":"omni","input":["text","audio"],"output":["text","audio"]},
+                    {"id":"hear","input":["audio","text"]},
+                    {"id":"talk","output":["text","audio"]},
+                    {"id":"listen","type":"asr","api":"openai-asr","input":["audio","text"],"tools":true},
+                    {"id":"read","type":"tts","api":"elevenlabs-tts","output":["audio","text"],"tools":true}
+                ]}}}"#,
+        )?;
+        // All three roles can share one deployment. Resolution is offline
+        // and must not inspect the key store or send the take twice.
+        fs::write(root.join("auth.json"), "not a credential file")?;
+        let mut controls = Controls::default();
+        let mut load = |main: &str, say: &str, hear: &str| -> Result<Voice> {
+            let app = serde_json::json!({
+                "model":format!("gateway/{main}"),
+                "speech":{"model":format!("gateway/{say}"),"voice":"demo"},
+                "transcription":{"model":format!("gateway/{hear}")}
+            });
+            fs::write(root.join("app.json"), app.to_string())?;
+            controls.load(root)?;
+            Ok(controls.voice())
+        };
+        assert_eq!(load("both", "both", "both")?, Voice::Native);
+        assert_eq!(load("main", "both", "both")?, Voice::Dictation);
+        assert_eq!(load("main", "talk", "hear")?, Voice::Dictation);
+        assert_eq!(load("both", "read", "listen")?, Voice::Native);
+        for (main, say, hear) in [
+            ("read", "read", "listen"),
+            ("listen", "read", "listen"),
+            ("main", "hear", "listen"),
+            ("main", "talk", "talk"),
+        ] {
+            assert!(load(main, say, hear).is_err());
+        }
+        assert_eq!(controls.selected, "gateway/both");
+        assert_eq!(controls.voice(), Voice::Native);
+        assert_eq!(controls.app.speech.as_ref().unwrap().model, "gateway/read");
         Ok(())
     }
 

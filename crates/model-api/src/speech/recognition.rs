@@ -1,6 +1,6 @@
 //! One complete WAV per request. Segmentation, activation and insertion of
 //! the returned text are controlled by the recording application.
-use super::{Auth, Target, deepseek, elevenlabs, openai};
+use super::{Auth, Target, deepseek, dictation, elevenlabs, openai};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_config::{Api, AsrApi, LanguageApi, Modality, Model};
 use reqwest::{Client, RequestBuilder, Url};
@@ -14,11 +14,11 @@ pub const MAX_TRANSCRIPT: usize = 128 << 10;
 /// form fields or use their ordinary chat audio input for dictation.
 pub(super) enum Input {
     Multipart(Vec<(&'static str, String)>),
-    Completions(String),
+    Language { id: String, api: LanguageApi },
 }
 
 pub struct Transcriber {
-    pub(super) target: Target,
+    target: Target,
     input: Input,
     max_seconds: usize,
     // Validation must stay offline. Reuse the pool only within one take.
@@ -45,9 +45,7 @@ impl Transcriber {
                 AsrApi::Deepseek => deepseek::recognition(model),
                 AsrApi::Elevenlabs => elevenlabs::recognition(model),
             },
-            ("chat" | "omni", Api::Language(LanguageApi::OpenaiCompletions)) => {
-                openai::dictation(model)
-            }
+            ("chat" | "omni", Api::Language(api)) => dictation::recognition(model, api),
             _ => bail!("unsupported transcription API"),
         }
     }
@@ -85,7 +83,8 @@ impl Transcriber {
         self.max_seconds
     }
 
-    /// Accept one 16 kHz mono PCM16 WAV. The size bound includes its header.
+    /// Accept one canonical 16 kHz mono PCM16 WAV with a 44-byte header.
+    /// Exact lengths exclude trailing metadata and bound the take by time.
     /// Dropping this future cancels the request without submitting it again.
     pub async fn transcribe(&self, key: Option<&str>, wav: &[u8]) -> Result<String> {
         ensure!(
@@ -94,21 +93,29 @@ impl Transcriber {
         );
         ensure!(
             wav.len() > 44
+                && wav.len().is_multiple_of(2)
                 && wav.len() <= 44 + 32_000 * self.max_seconds
                 && wav.starts_with(b"RIFF")
-                && &wav[8..12] == b"WAVE",
+                && wav[4..8] == ((wav.len() - 8) as u32).to_le_bytes()
+                && &wav[8..24] == b"WAVEfmt \x10\0\0\0\x01\0\x01\0"
+                && wav[24..28] == 16_000u32.to_le_bytes()
+                && wav[28..32] == 32_000u32.to_le_bytes()
+                && &wav[32..40] == b"\x02\0\x10\0data"
+                && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes(),
             "invalid transcription recording"
         );
         let client = if let Some(client) = self.client.get() {
             client
         } else {
-            let client = self.target.client(Duration::from_secs(60))?;
+            let client = self
+                .target
+                .client(Duration::from_secs(60), Duration::from_secs(60))?;
             self.client.get_or_init(|| client)
         };
         let request = self.target.post(client, key)?;
         let request = match &self.input {
             Input::Multipart(fields) => multipart(request, fields, wav),
-            Input::Completions(id) => request.json(&openai::dictation_body(id, wav)),
+            Input::Language { id, api } => request.json(&dictation::body(*api, id, wav)),
         };
         let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
         ensure!(
@@ -116,6 +123,9 @@ impl Transcriber {
             "transcription HTTP {}",
             response.status()
         );
+        if let Input::Language { api, .. } = self.input {
+            return dictation::text(api, response).await;
+        }
         ensure!(
             response
                 .content_length()
@@ -134,19 +144,14 @@ impl Transcriber {
             );
             data.extend_from_slice(&chunk);
         }
-        match self.input {
-            Input::Multipart(_) => {
-                #[derive(Deserialize)]
-                struct Transcript {
-                    text: String,
-                }
-                let transcript = serde_json::from_slice::<Transcript>(&data)
-                    .ok()
-                    .context("invalid transcription response")?;
-                Ok(transcript.text)
-            }
-            Input::Completions(_) => openai::dictation_text(&data),
+        #[derive(Deserialize)]
+        struct Transcript {
+            text: String,
         }
+        let transcript = serde_json::from_slice::<Transcript>(&data)
+            .ok()
+            .context("invalid transcription response")?;
+        Ok(transcript.text)
     }
 }
 
