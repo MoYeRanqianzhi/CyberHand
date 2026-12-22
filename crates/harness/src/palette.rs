@@ -170,6 +170,29 @@ impl Panel {
         let (name, arg) = query
             .split_once(char::is_whitespace)
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        // Only a fully typed command with a nonempty instruction can
+        // authorize sharing. Fuzzy selection only completes the prefix.
+        if name == "video" && !arg.is_empty() {
+            let mut panel = if !task.active() && c.video_endpoint().is_some() {
+                Self::choices(
+                    c.tr(
+                        "Enter 发送并持续分享主屏，仅本次任务",
+                        "Enter to share primary screen for this task",
+                    ),
+                    vec![Item::new(format!("/{query}"), Command::Video(arg.into()))],
+                )
+            } else {
+                Self::choices(
+                    c.tr(
+                        "请在空闲时选择支持实时视频的模型",
+                        "Choose a live video model while idle",
+                    ),
+                    vec![],
+                )
+            };
+            panel.source = Some(query.into());
+            return panel;
+        }
         if name == "compact" && !arg.is_empty() {
             let mut panel = if arg.len() > 4096 {
                 Self::choices(
@@ -829,6 +852,34 @@ impl Preview {
 mod tests {
     use super::*;
     use crate::input::Input;
+
+    #[test]
+    fn live_screen_requires_a_full_instruction_and_an_idle_video_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{
+            "api":"qwen-realtime","base_url":"ws://localhost:1234/test",
+            "models":[{"id":"live","input":["text","video"]},{"id":"still","input":["text","image"]}]
+        }}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        c.select(&Setting::Model("local/live".into()), None)?;
+        assert_eq!(Panel::query(&c, Task::Idle, "vid").accept(), None);
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "video").accept(),
+            Some(Command::Video(String::new()))
+        );
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "video  描述变化").accept(),
+            Some(Command::Video("描述变化".into()))
+        );
+        assert_eq!(Panel::query(&c, Task::Running, "video go").accept(), None);
+        c.select(&Setting::Model("local/still".into()), None)?;
+        assert_eq!(Panel::query(&c, Task::Idle, "video go").accept(), None);
+        Ok(())
+    }
 
     #[test]
     fn incomplete_names_never_trigger_exit_or_task_changes() {

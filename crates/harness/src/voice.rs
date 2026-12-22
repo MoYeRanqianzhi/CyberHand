@@ -939,7 +939,11 @@ impl App {
                         parts: vec![],
                         recording: Some(recording(wav)),
                     },
-                    matches!(target, Target::Guidance(_)),
+                    if matches!(target, Target::Guidance(_)) {
+                        crate::runtime::Submission::Steer
+                    } else {
+                        crate::runtime::Submission::Start
+                    },
                 )?;
                 self.engine.preserve_draft = true;
             }

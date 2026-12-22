@@ -163,6 +163,7 @@ impl AppSettings {
 pub enum Command {
     Show,
     Send,
+    Video(String),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -235,6 +236,9 @@ pub struct Menu {
 
 struct Profile {
     audio: bool,
+    // Keep the exact route seen at selection time private. A config edit
+    // between selection and admission must not redirect a live display.
+    video_endpoint: Option<String>,
     ttl: Option<u32>,
     window: Option<u64>,
     name: String,
@@ -337,6 +341,7 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        video_endpoint: m.supports_desktop_video().then_some(m.base_url),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
                         name: m.name,
@@ -458,6 +463,10 @@ impl Controls {
         self.level
             .as_deref()
             .or_else(|| self.profiles.get(&self.selected)?.default.as_deref())
+    }
+
+    pub fn video_endpoint(&self) -> Option<&str> {
+        self.profiles.get(&self.selected)?.video_endpoint.as_deref()
     }
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {
@@ -721,6 +730,13 @@ impl Controls {
             ));
         }
         if !task.active() {
+            if self.video_endpoint().is_some() {
+                items.push((
+                    "video",
+                    self.tr("本次任务持续分享主屏", "Share primary screen for one task"),
+                    Video(String::new()),
+                ));
+            }
             items.extend([
                 ("new", self.tr("新建并固定会话", "New conversation"), New),
                 (

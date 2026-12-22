@@ -3,12 +3,48 @@
 //! of the execution model's context and out of the desktop resume index.
 use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::{Action, Options, Request, access, desktop::Region};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
+
+/// The capture reader is thread-affine. A slow connection never creates
+/// a backlog of old frames. Dropping the request closes the worker queue,
+/// and even an in-flight native read has no path to the next request.
+pub(super) async fn stream_video(
+    computer: &cyberhand_computer_use::Computer,
+    video: &mut cyberhand_model_api::DesktopVideo,
+) -> Result<()> {
+    let source = computer.primary_capture_source().await?;
+    let (request, mut work) = mpsc::channel::<oneshot::Sender<Result<Vec<u8>>>>(1);
+    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut screen = source.open()?;
+        let size = screen.size();
+        while let Some(reply) = work.blocking_recv() {
+            if reply.is_closed() {
+                break;
+            }
+            let frame = screen
+                .frame()
+                .and_then(|pixels| cyberhand_computer_use::desktop::jpeg(pixels, size));
+            if reply.send(frame).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+    tokio::select! {
+        biased;
+        result = worker => result?,
+        result = video.run(async || {
+            let (give, take) = oneshot::channel();
+            request.send(give).await.ok().context("video reader ended")?;
+            take.await.context("video capture cancelled")?
+        }) => result,
+    }
+}
 
 const MAIN: &str = "main";
 // A pointer owns a persistent journal, not just an in-flight job. Reuse

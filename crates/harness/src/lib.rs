@@ -529,7 +529,15 @@ impl Preview {
                 self.pick_path(path, folder);
                 return;
             }
-            if self.picker.line.is_some() {
+            if let Command::Video(text) = &cmd {
+                // Keep the instruction editable until the worker accepts
+                // it. A menu choice alone only fills in the command name.
+                if text.is_empty() {
+                    self.set_query("/video ");
+                    self.update();
+                    return;
+                }
+            } else if self.picker.line.is_some() {
                 self.end_picker();
             } else if self.panel.source.is_some() {
                 self.input.set_command("");
@@ -1239,6 +1247,11 @@ impl App {
                 controls::clean(&self.controls.selected)
             );
             menu.items[0].label = self.controls.tr("回答问题", "Answer question").into();
+        } else if self.engine.sharing_desktop() {
+            menu.title.push_str(
+                self.controls
+                    .tr("    共享主屏", "    Sharing primary screen"),
+            );
         }
         if let Some(status) = self.voice_status() {
             // The detector can stay connected while a request is running.
@@ -1602,6 +1615,24 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
+            Video(text) => {
+                if self
+                    .submit_message(Some(text), vec![], false, None, true)
+                    .is_ok()
+                {
+                    // A slash command can also live above an unrelated
+                    // draft. Only consume the editor if it held the command.
+                    self.engine.preserve_draft = self.input().command().is_none();
+                    if let Some(view) = &mut self.preview {
+                        view.end_picker();
+                    }
+                } else if let Some(view) = &mut self.preview {
+                    view.notice(
+                        "无法开始桌面共享，请检查模型和任务状态",
+                        "Cannot share screen. Check model and task state",
+                    );
+                }
+            }
             Move => {
                 if let Some(view) = &mut self.preview {
                     view.begin_move();
@@ -1800,6 +1831,9 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if self.engine.sharing_desktop() && !self.pending_question() {
+                    status.push_str(c.tr("    本次任务共享主屏", "    Sharing primary screen"));
+                }
                 if !self.shortcuts.unavailable.is_empty() {
                     let names = self
                         .shortcuts

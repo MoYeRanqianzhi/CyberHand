@@ -23,6 +23,10 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
+mod video;
+pub use video::DesktopVideo;
+pub(super) use video::VideoRequest;
+
 /// Keep the configured WebSocket host and gateway path intact. Only the
 /// model is a query parameter. The key travels in the upgrade header.
 pub(super) fn endpoint(model: &Model) -> Result<(Url, bool)> {
@@ -209,11 +213,15 @@ impl Session {
         // This API treats a still frame as video synchronized with audio.
         // A short synthetic silent interval opens the buffer without ever
         // starting a microphone or mixing an image into a real recording.
-        self.send(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;6400])}))
-            .await?;
-        self.send(json!({"type":"input_image_buffer.append","image":STANDARD.encode(data)}))
-            .await?;
+        self.frame(&STANDARD.encode([0u8; 6400]), data).await?;
         self.send(json!({"type":"input_audio_buffer.commit"})).await
+    }
+
+    async fn frame(&mut self, silence: &str, jpeg: &[u8]) -> Result<()> {
+        self.send(json!({"type":"input_audio_buffer.append","audio":silence}))
+            .await?;
+        self.send(json!({"type":"input_image_buffer.append","image":STANDARD.encode(jpeg)}))
+            .await
     }
 
     async fn parts(&mut self, parts: &[Arc<Part>]) -> Result<()> {
@@ -284,7 +292,13 @@ pub(super) async fn turn(
             "type":"function","name":t.name,"description":t.description,"parameters":t.parameters
         })).collect());
     }
-    let mut session = Session::open(client.endpoint(), client.headers(id)?, config, false).await?;
+    let mut session = if let Some(video) = &client.video
+        && !p.tools.is_empty()
+    {
+        video.open(id, config).await?
+    } else {
+        Session::open(client.endpoint(), client.headers(id)?, config, false).await?
+    };
     session.text("user", p.user).await?;
     for exchange in p.history {
         session.exchange(exchange).await?;

@@ -257,6 +257,141 @@ async fn native_turns_retain_recordings_and_completed_pairs_without_replaying_ac
 }
 
 #[tokio::test]
+async fn desktop_video_is_ordered_task_scoped_and_cancelled_with_the_turn() -> Result<()> {
+    use std::time::Duration;
+    let (server, m) = fixture().await?;
+    let mut client = Client::new(&m, None, Some("test"))?;
+    let mut video = client.desktop_video("active")?;
+    assert!(client.desktop_video("another").is_err());
+    let tools = [Tool {
+        name: "show".into(),
+        description: "Display".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let prompt = Prompt {
+        instructions: "Read",
+        user: "What changed?",
+        history: &[],
+        exchanges: &VecDeque::new(),
+        observation: None,
+        tools: &tools,
+    };
+    assert!(client.stream("another", &prompt).await.is_err());
+    let mut n = 0u8;
+    let peer = async {
+        let (mut ws, initial) = accept(&server).await?;
+        assert_eq!(initial["tools"][0]["name"], "show");
+        assert!(
+            initial["instructions"]
+                .as_str()
+                .unwrap()
+                .starts_with("Read")
+        );
+        let start = tokio::time::Instant::now();
+        for index in 1..=2u8 {
+            let audio = read(&mut ws).await?;
+            assert_eq!(audio["type"], "input_audio_buffer.append");
+            assert_eq!(
+                STANDARD.decode(audio["audio"].as_str().unwrap())?,
+                vec![0; 32_000]
+            );
+            let frame = read(&mut ws).await?;
+            assert_eq!(frame["type"], "input_image_buffer.append");
+            assert_eq!(frame["image"], STANDARD.encode([index]));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
+        send(&mut ws, json!({"type":"input_audio_buffer.committed"})).await?;
+        send(&mut ws, json!({"type":"conversation.item.created"})).await?;
+        assert_eq!(
+            read(&mut ws).await?["item"]["content"][0]["text"],
+            "What changed?"
+        );
+        generate(&mut ws).await?;
+        // While inference is pending, the next frame must enter a fresh
+        // buffer rather than changing a generation already in progress.
+        let (mut future, settings) = accept(&server).await?;
+        assert_eq!(settings, initial);
+        // The previous final frame bridges the two independent sockets.
+        for index in [2u8, 3] {
+            assert_eq!(
+                read(&mut future).await?["type"],
+                "input_audio_buffer.append"
+            );
+            assert_eq!(read(&mut future).await?["image"], STANDARD.encode([index]));
+        }
+        send(&mut ws, done(call())).await?;
+        Ok::<_, anyhow::Error>(future)
+    };
+    let user = async {
+        let mut stream = client.stream("active", &prompt).await?;
+        assert!(matches!(stream.next().await?, Event::Done { .. }));
+        Ok::<_, anyhow::Error>(())
+    };
+    let mut buffered = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = async { tokio::try_join!(peer, user) } => Ok::<_,anyhow::Error>(result?.0),
+            result = video.run(async || {n+=1;Ok(vec![n])}) => {
+                result?;
+                panic!("video ended before turn")
+            }
+        }
+    })
+    .await??;
+    assert_eq!(n, 3);
+    assert!(!matches!(
+        tokio::time::timeout(Duration::from_secs(2), buffered.next()).await?,
+        Some(Ok(Message::Text(_)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_video_requires_a_declared_capability_and_stops_on_capture_failure() -> Result<()> {
+    let (server, mut m) = fixture().await?;
+    let mut client = Client::new(&m, None, Some("test"))?;
+    m.input
+        .retain(|kind| *kind != cyberhand_config::Modality::Video);
+    assert!(Client::new(&m, None, None)?.desktop_video("s").is_err());
+    let mut video = client.desktop_video("s")?;
+    let prompt = Prompt {
+        instructions: "Read",
+        user: "Question",
+        history: &[],
+        exchanges: &VecDeque::new(),
+        observation: None,
+        tools: &[Tool {
+            name: "show".into(),
+            description: "Display".into(),
+            parameters: json!({}),
+        }],
+    };
+    // A failed first capture should not even open a provider connection.
+    let fail = async {
+        let err = video
+            .run(async || anyhow::bail!("capture failed"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "capture failed");
+        Ok::<_, anyhow::Error>(())
+    };
+    let turn = async {
+        assert!(client.stream("s", &prompt).await.is_err());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(fail, turn)
+    })
+    .await??;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), server.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn reject_insecure_routes_and_unrepresentable_media_offline() -> Result<()> {
     let (_, mut m) = fixture().await?;
     assert!(!m.supports_input(cyberhand_config::Modality::Video));

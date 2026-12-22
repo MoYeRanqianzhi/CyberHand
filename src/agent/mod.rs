@@ -412,10 +412,43 @@ impl Host {
         })
     }
 
-    async fn drive(&mut self, client: Client, context: Context) -> Result<Value> {
+    async fn drive(
+        &mut self,
+        client: Client,
+        context: Context,
+        video: Option<cyberhand_model_api::DesktopVideo>,
+    ) -> Result<Value> {
         let id = self.log.id.clone();
         let mut stats = Stats::default();
-        let result = core::run(&client, &id, context, self, &mut stats).await;
+        // Keep capture failures on the same journal and guidance path as
+        // inference failures. A paused reader loses its socket and cache.
+        let env = self.env.clone();
+        let active = self
+            .interaction
+            .as_ref()
+            .and_then(|ui| ui.desktop_video.as_ref())
+            .map(watch::Sender::subscribe);
+        let share = async {
+            if let (Some(mut video), Some(mut active)) = (video, active) {
+                loop {
+                    active.wait_for(|&on| on).await?;
+                    tokio::select! {
+                        biased;
+                        changed = active.changed() => changed?,
+                        result = desktop::stream_video(&env.computer, &mut video) => {
+                            result?;
+                            anyhow::bail!("desktop video ended unexpectedly")
+                        }
+                    }
+                }
+            }
+            std::future::pending().await
+        };
+        let result = tokio::select! {
+            biased;
+            result = core::run(&client, &id, context, self, &mut stats) => result,
+            result = share => result,
+        };
         let mut report = match result {
             Ok(value) => value,
             Err(e) => {
@@ -831,7 +864,7 @@ async fn run_request(
         .content
         .iter()
         .any(|p| matches!(p, Part::Text { .. }));
-    let (client, images) =
+    let (mut client, images) =
         Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?;
     ensure!(
         ui.is_some() || message.voice || has_text,
@@ -854,6 +887,13 @@ async fn run_request(
         dir,
     )?;
     let id = log.id.clone();
+    // Admission validates the transport before hiding the draft. Only the
+    // main client receives this capability, never a child or a stop report.
+    let video = ui
+        .as_ref()
+        .and_then(|ui| ui.desktop_video.as_ref())
+        .map(|_| client.desktop_video(&id))
+        .transpose()?;
     let stopped = ui
         .as_ref()
         .map_or_else(|| watch::channel(false).0, |ui| ui.stopped());
@@ -938,7 +978,7 @@ async fn run_request(
             tokio::select! {
                 biased;
                 result = stop => result,
-                result = Box::pin(host.drive(client, context)) => result,
+                result = Box::pin(host.drive(client, context, video)) => result,
             }
         })
         .await;

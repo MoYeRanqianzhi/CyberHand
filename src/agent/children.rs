@@ -315,7 +315,7 @@ impl Host {
             let handle = tokio::task::spawn_local(async move {
                 // A child always starts with an empty, private journal.
                 let context = host.admit(&client, task, Default::default())?;
-                Box::pin(host.drive(client, context))
+                Box::pin(host.drive(client, context, None))
                     .await
                     .map(Output::data)
             });

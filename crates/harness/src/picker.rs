@@ -224,7 +224,15 @@ impl Preview {
                 self.picker.search();
             } else if let Some(query) = value.strip_prefix('/') {
                 let mut panel = Panel::query(controls, self.input.task, query);
-                panel.title = self.picker.caption();
+                // Keep the screen-sharing notice visible at confirmation,
+                // even when the command is typed above a parked draft.
+                if query.strip_prefix("video").is_some_and(|arg| {
+                    arg.starts_with(char::is_whitespace) && !arg.trim().is_empty()
+                }) {
+                    panel.title = format!("{}  {}", panel.title, self.picker.caption());
+                } else {
+                    panel.title = self.picker.caption();
+                }
                 self.panel = panel;
             } else {
                 self.end_picker();

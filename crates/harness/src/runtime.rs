@@ -92,6 +92,7 @@ pub enum Signal {
 
 pub struct Run {
     pub id: u64,
+    pub desktop_video: bool,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
     pub request_id: String,
@@ -156,15 +157,30 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+// Live screen sharing is an attribute of one submission. Neither continued
+// tasks nor spoken wake-ups inherit it from the conversation or model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Submission {
+    Start,
+    Steer,
+    DesktopVideo,
+}
+
 impl Engine {
+    pub fn sharing_desktop(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.desktop_video && run.admitted && !run.stopping)
+    }
+
     fn proxy(&self) -> Result<EventLoopProxy<Event>> {
         self.proxy.clone().context("missing desktop event loop")
     }
 
-    pub fn submit(&mut self, controls: &Controls, draft: Draft, steer: bool) -> Result<()> {
+    pub fn submit(&mut self, controls: &Controls, draft: Draft, mode: Submission) -> Result<()> {
         ensure!(!self.preparing, "submission already pending");
         let proxy = self.proxy()?;
-        if steer {
+        if mode == Submission::Steer {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
             let id = run.id;
@@ -178,6 +194,15 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
+            let desktop_video = mode == Submission::DesktopVideo;
+            let endpoint = desktop_video
+                .then(|| {
+                    controls
+                        .video_endpoint()
+                        .context("model does not support desktop video")
+                        .map(str::to_owned)
+                })
+                .transpose()?;
             let effort = controls.level.clone();
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
@@ -213,6 +238,17 @@ impl Engine {
                             "pinned session changed, use /reload"
                         );
                         let mut config = Config::read(&home)?;
+                        let ui = if let Some(endpoint) = endpoint {
+                            ensure!(
+                                config.models.get(&model).is_some_and(|m| m
+                                    .supports_desktop_video()
+                                    && m.base_url == endpoint),
+                                "desktop video destination changed, use /reload"
+                            );
+                            ui.with_desktop_video()
+                        } else {
+                            ui
+                        };
                         config.agent.model = model;
                         config.agent.effort = effort;
                         let options = agent::Options {
@@ -230,6 +266,7 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                desktop_video,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 control,
                 admitted: false,
@@ -375,7 +412,11 @@ impl App {
         self.engine.submit(
             &self.controls,
             Draft { parts, recording },
-            action == Some(Action::Steer),
+            if action == Some(Action::Steer) {
+                Submission::Steer
+            } else {
+                Submission::Start
+            },
         )?;
         self.engine.preserve_draft = resume;
         Ok(())

@@ -70,6 +70,10 @@ pub enum Operation {
         /// Add guidance only to this running request from status.
         #[arg(long, value_name = "REQUEST_ID")]
         steer: Option<String>,
+        /// Stream the primary screen to the selected model for this task only.
+        #[arg(long, conflicts_with = "steer")]
+        #[serde(default)]
+        desktop_video: bool,
     },
     /// Insert local files at the draft caret without sending it.
     Attach {
@@ -478,14 +482,24 @@ impl Drop for Server {
 }
 
 impl App {
-    fn submit_remote(
+    pub(super) fn submit_message(
         &mut self,
         text: Option<String>,
         files: Vec<PathBuf>,
         draft: bool,
         steer: Option<String>,
+        desktop_video: bool,
     ) -> Result<(), &'static str> {
-        use runtime::{Draft, Fragment};
+        use runtime::{Draft, Fragment, Submission};
+        let mode = match (steer.is_some(), desktop_video) {
+            (true, true) => return Err("invalid_input"),
+            (true, false) => Submission::Steer,
+            (false, true) if self.controls.video_endpoint().is_none() => {
+                return Err("unsupported_desktop_video");
+            }
+            (false, true) => Submission::DesktopVideo,
+            (false, false) => Submission::Start,
+        };
         if self.engine.preparing
             || self.engine.dictation.is_some()
             || self.context.busy()
@@ -537,7 +551,7 @@ impl App {
                     parts,
                     recording: None,
                 },
-                steer.is_some(),
+                mode,
             )
             .map_err(|_| "cannot_submit")?;
         self.engine.preserve_draft = !draft;
@@ -630,6 +644,7 @@ impl App {
             "snipping":self.snip.is_some(),
             "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
+            "desktop_video":self.engine.sharing_desktop() && !waiting,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
@@ -680,8 +695,9 @@ impl App {
                 attach,
                 draft,
                 steer,
+                desktop_video,
             } => {
-                match self.submit_remote(text, attach, draft, steer) {
+                match self.submit_message(text, attach, draft, steer, desktop_video) {
                     // A successful spawn does not prove that attachments
                     // or model modalities passed validation. Acknowledge
                     // only when the agent has actually accepted the turn.
@@ -1067,9 +1083,20 @@ mod tests {
                     attach: vec![],
                     draft: true,
                     steer: None,
+                    desktop_video: false,
                 },
             ),
             (vec!["question"], Operation::Question),
+            (
+                vec!["send", "--desktop-video", "look"],
+                Operation::Send {
+                    text: Some("look".into()),
+                    attach: vec![],
+                    draft: false,
+                    steer: None,
+                    desktop_video: true,
+                },
+            ),
             (
                 vec!["mic"],
                 Operation::Mic {
@@ -1188,6 +1215,7 @@ mod tests {
             vec!["chh", "shortcut", "wake", "--interval-ms", "30"],
             vec!["chh", "glass-cursor", "yes"],
             vec!["chh", "send", "--draft", "new"],
+            vec!["chh", "send", "--desktop-video", "--steer", "id", "new"],
             vec!["chh", "answer", "id", "yes", "--cancel"],
             vec!["chh", "answer", "id", "--choice", "1", "--cancel"],
         ] {

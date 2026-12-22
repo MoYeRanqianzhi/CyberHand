@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 pub use content::{Part, UnsupportedModality};
 use cyberhand_config::{LanguageApi as Api, Model, Route};
 pub use decode::MAX_CALLS;
+pub use realtime::DesktopVideo;
 pub use request::image_url;
 use reqwest::{
     Url,
@@ -256,6 +257,10 @@ pub struct Client {
     // Normal inference and optional speech have separate destinations for
     // their results, even when both use the same multimodal deployment.
     audio_output: bool,
+    // Only an explicitly enabled, task-scoped client receives video.
+    // File inputs, speech, summaries and other clients never inherit it.
+    video_capable: bool,
+    video: Option<realtime::VideoRequest>,
     effort: Option<String>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
@@ -383,6 +388,8 @@ impl Client {
             api,
             model: model.id.clone(),
             audio_output: model.output.contains(&cyberhand_config::Modality::Audio),
+            video_capable: model.supports_desktop_video(),
+            video: None,
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
             context_window: model.context_window,
