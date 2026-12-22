@@ -9,7 +9,7 @@ use crate::{
     tray::Event,
 };
 use anyhow::{Context, Result, anyhow};
-use cyberhand::agent::interaction::{Answer, Card, Presentation, Presented};
+use cyberhand::agent::interaction::{Answer, Card, Presentation, PresentationUpdate, Presented};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -19,17 +19,11 @@ use winit::event_loop::ActiveEventLoop;
 
 type Reply = oneshot::Sender<Result<Answer>>;
 
-struct SpokenMessage {
-    history: mpsc::Sender<Presented>,
-    text: String,
-    audio: Narration,
-}
-
 pub struct Playback {
     pub id: u64,
     stop: Option<oneshot::Sender<()>>,
     cancelled: Arc<AtomicBool>,
-    message: Option<SpokenMessage>,
+    history: Option<mpsc::Sender<PresentationUpdate>>,
     // When a visible question owns the reply, finishing its narration must
     // neither answer it nor create a second prompt.
     pub receipt: Option<Reply>,
@@ -42,15 +36,8 @@ impl Playback {
     // Send exactly once, before releasing the tool receipt. A partial
     // narration remains distinguishable from the complete original.
     fn archive(&mut self, complete: bool) {
-        if let Some(message) = self.message.take() {
-            let (rate, pcm) = message.audio.take();
-            let _ = message.history.try_send(Presented {
-                text: message.text,
-                details: serde_json::json!({
-                    "kind":"speak", "format":"pcm_s16le", "rate":rate, "complete":complete
-                }),
-                payload: pcm,
-            });
+        if let Some(history) = self.history.take() {
+            let _ = history.try_send(PresentationUpdate::Finished(complete));
         }
     }
 }
@@ -70,7 +57,7 @@ impl Engine {
         &mut self,
         speech: &Speech,
         text: String,
-        history: Option<mpsc::Sender<Presented>>,
+        history: Option<mpsc::Sender<PresentationUpdate>>,
     ) -> Result<()> {
         let proxy = self.proxy.clone().context("missing event loop")?;
         let config = speech.clone();
@@ -79,12 +66,30 @@ impl Engine {
         let (stop, rx) = oneshot::channel();
         self.sequence += 1;
         let id = self.sequence;
-        let message = history.map(|history| SpokenMessage {
-            history,
-            text: text.clone(),
-            audio: Narration::default(),
+        // Register the snapshot before opening the device. Stopping a run
+        // can cancel the tool while its window still owns the reply sender.
+        // The journal writer can then stop playback and take the samples
+        // immediately, without waiting for this event loop to run again.
+        let audio = history.as_ref().map(|history| {
+            let device = Narration::default();
+            let saved = device.clone();
+            let text = text.clone();
+            let stop = cancelled.clone();
+            let _ = history.try_send(PresentationUpdate::Recording(Box::new(move |complete| {
+                if !complete {
+                    stop.store(true, Ordering::Release);
+                }
+                let (rate, pcm) = saved.take();
+                Presented {
+                    text,
+                    details: serde_json::json!({
+                        "kind":"speak", "format":"pcm_s16le", "rate":rate, "complete":complete
+                    }),
+                    payload: pcm,
+                }
+            })));
+            device
         });
-        let audio = message.as_ref().map(|m| m.audio.clone());
         std::thread::Builder::new()
             .name("speech".into())
             .spawn(move || {
@@ -101,7 +106,7 @@ impl Engine {
             })?;
         self.playback = Some(Playback {
             id,
-            message,
+            history,
             cancelled,
             stop: Some(stop),
             receipt: None,

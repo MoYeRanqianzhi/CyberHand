@@ -1613,6 +1613,27 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
                 dict(id="say", type="tts", api="openai-tts", input=["text"], output=["audio"]))
             (root / "models.json").write_text(json.dumps(catalog))
             assert control("reload")["speech"]
+            # Unlike a spoken question, a notification has no outstanding
+            # user answer. Cancelling its tool future must still journal
+            # the part that reached the device, and only that part.
+            original_pcm = server.pcm
+            server.pcm = original_pcm * 4
+            interrupted = control("new")["pinned_session"]
+            control("send", "interrupt it")
+            next_request().call("speak", text="Read the original")
+            until(lambda: server.narrations, "narration did not start")
+            time.sleep(.5)
+            control("force-stop")
+            settled("stopped")
+            partial, = control("messages")["messages"]
+            assert not partial["complete"] and 0 < partial["duration_ms"] < 4000
+            assert control("messages", partial["id"])["message"]["text"] == "Read the original"
+            interrupted_log = root / "agent" / "sessions" / (interrupted + ".jsonl")
+            entry, = (e for e in map(json.loads, interrupted_log.read_bytes().splitlines())
+                      if e.get("role") == "presentation")
+            played = base64.b64decode(entry["base64"], validate=True)
+            assert server.pcm.startswith(played) and len(played) // 48 == partial["duration_ms"]
+            server.pcm = original_pcm
             sid = control("new")["pinned_session"]
             control("send", "read it")
             next_request().call("speak", text="Read the original")
@@ -1646,9 +1667,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert not control("status")["replaying"] and not control("status")["show_visible"]
             assert control("focus")["viewing_message"]
             assert not control("dismiss")["viewing_message"]
-            assert server.narrations == ["Read the original"] and server.pending.empty()
+            assert server.narrations == ["Read the original"] * 2 and server.pending.empty()
             assert journal.read_bytes() == original_log
-            log(messages="offline speech, original text, exact PCM, hide and replay")
+            log(messages="interrupted speech, offline replay, original text, exact PCM and hide")
             control("focus")
             until(focused, "editor did not return after replay")
             close()

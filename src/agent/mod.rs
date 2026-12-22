@@ -975,7 +975,7 @@ async fn run_request(
     if !host.pointers.is_empty() {
         receipt["pointers"] = json!(host.pointers);
     }
-    if let Err(error) = host.interrupted_answer() {
+    if let Err(error) = host.interrupted_presentation() {
         receipt["cleanup_errors"]["answer"] = json!(error.to_string());
     }
     // The local task set has been dropped, including child journal locks

@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use cosmic_text::{
     Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, Metrics, Shaping, Wrap,
 };
-use cyberhand::agent::interaction::{Answer, Card, Presentation, Presented};
+use cyberhand::agent::interaction::{Answer, Card, Presentation, PresentationUpdate, Presented};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -1458,11 +1458,11 @@ impl App {
                         details["rgba"] = serde_json::json!(photo.dimensions());
                         payload.clone_from(photo.as_raw());
                     }
-                    let _ = history.try_send(Presented {
+                    let _ = history.try_send(PresentationUpdate::Ready(Presented {
                         text,
                         details,
                         payload,
-                    });
+                    }));
                 }
                 if wait_for_reply {
                     // A question takes ownership of the recording gestures.

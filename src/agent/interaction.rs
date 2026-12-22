@@ -113,7 +113,16 @@ pub struct Presentation {
     pub reply: oneshot::Sender<Result<Answer>>,
     /// The desktop can report a displayed card and its actual narration
     /// before replying. Other hosts may simply ignore this channel.
-    pub history: Option<mpsc::Sender<Presented>>,
+    pub history: Option<mpsc::Sender<PresentationUpdate>>,
+}
+
+/// Only the session writer may append to the journal. A host can hand it
+/// a completed item or a one-shot snapshot of playback in progress. The
+/// snapshot must move the available data without waiting on audio or I/O.
+pub enum PresentationUpdate {
+    Ready(Presented),
+    Recording(Box<dyn FnOnce(bool) -> Presented + Send>),
+    Finished(bool),
 }
 
 /// The host owns rendering and speech formats. Only the session writer
@@ -231,23 +240,47 @@ struct Shared {
     metrics: Mutex<Option<Metrics>>,
 }
 
-// The host owns the receiver even if cancellation drops the future
-// waiting for it. A reply accepted before the channel closes is still
-// part of this question, even without a completed batch of tool results.
 struct Question {
     ids: Vec<String>,
     options: Vec<String>,
-    reply: oneshot::Receiver<Result<Answer>>,
-    history: mpsc::Receiver<Presented>,
 }
 
-impl Question {
-    fn drain(&mut self, log: &mut crate::session::Session) -> Result<()> {
-        self.history.close();
-        while let Ok(message) = self.history.try_recv() {
-            message.save(log)?;
+// Cancellation drops the tool future immediately. Keep both receivers
+// and any live recording on the host until it has saved the last samples,
+// including for a notification that never asked the user for a reply.
+struct PendingPresentation {
+    question: Option<Question>,
+    reply: oneshot::Receiver<Result<Answer>>,
+    history: mpsc::Receiver<PresentationUpdate>,
+    recording: Option<Box<dyn FnOnce(bool) -> Presented + Send>>,
+}
+
+impl PendingPresentation {
+    fn update(
+        &mut self,
+        log: &mut crate::session::Session,
+        update: PresentationUpdate,
+    ) -> Result<()> {
+        match update {
+            PresentationUpdate::Ready(message) => message.save(log)?,
+            PresentationUpdate::Recording(snapshot) => self.recording = Some(snapshot),
+            PresentationUpdate::Finished(complete) => {
+                if let Some(snapshot) = self.recording.take() {
+                    snapshot(complete).save(log)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn drain(&mut self, log: &mut crate::session::Session) -> Result<()> {
+        self.history.close();
+        while let Ok(update) = self.history.try_recv() {
+            self.update(log, update)?;
+        }
+        // A stop from the keyboard can reach the agent before the editor
+        // has even seen it. Never block cancellation on a window callback.
+        self.update(log, PresentationUpdate::Finished(false))
     }
 
     // Saving does not depend on a person answering. A visible question
@@ -257,7 +290,7 @@ impl Question {
         loop {
             tokio::select! {
                 biased;
-                Some(message) = self.history.recv() => message.save(log)?,
+                Some(update) = self.history.recv() => self.update(log, update)?,
                 answer = &mut self.reply => {
                     // The UI may enqueue both receipts between the two
                     // polls of this select. Commit them before the answer.
@@ -384,7 +417,7 @@ impl Control {
 /// main model has access to this interface. Children get their own inboxes.
 pub struct Interaction {
     shared: Arc<Shared>,
-    question: Option<Question>,
+    presentation: Option<PendingPresentation>,
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
     pub(super) harness: bool,
@@ -413,7 +446,7 @@ impl Interaction {
             Control(shared.clone()),
             Self {
                 shared,
-                question: None,
+                presentation: None,
                 conversation: None,
                 speech,
                 harness: false,
@@ -535,8 +568,8 @@ impl Interaction {
         // A physical stop can reach the agent without going through Control.
         self.shared.stopped.send_replace(true);
         let pending = self.close();
-        if let Some(question) = &mut self.question {
-            question.reply.close();
+        if let Some(pending) = &mut self.presentation {
+            pending.reply.close();
         }
         let _ = (self.post)(Event::Stopped);
         pending
@@ -637,10 +670,16 @@ impl Card {
 impl Host {
     /// Closing the receiver rejects late answers. Read a delivered one
     /// without waiting for the microphone or resuming model inference.
-    pub(super) fn interrupted_answer(&mut self) -> Result<()> {
-        if let Some(mut question) = self.interaction.as_mut().and_then(|ui| ui.question.take()) {
-            question.drain(&mut self.log)?;
-            if let Ok(Ok(answer)) = question.reply.try_recv() {
+    pub(super) fn interrupted_presentation(&mut self) -> Result<()> {
+        if let Some(mut pending) = self
+            .interaction
+            .as_mut()
+            .and_then(|ui| ui.presentation.take())
+        {
+            pending.drain(&mut self.log)?;
+            if let Some(question) = pending.question
+                && let Ok(Ok(answer)) = pending.reply.try_recv()
+            {
                 self.answer(&question, answer)?;
             }
         }
@@ -796,8 +835,9 @@ impl Host {
             self.env.computer.release_pointer()?;
         }
         let (reply, rx) = oneshot::channel();
-        // A tool group has at most one visual and one spoken component.
-        let (history, receipts) = mpsc::channel(2);
+        // One card, one recording snapshot and one playback completion.
+        // The window thread can enqueue all three without blocking.
+        let (history, receipts) = mpsc::channel(3);
         (ui.post)(Event::Present(Box::new(Presentation {
             card,
             speech,
@@ -805,18 +845,21 @@ impl Host {
             reply,
             history: Some(history),
         })))?;
-        let mut pending = Question {
-            ids: calls.iter().map(|call| call.id.clone()).collect(),
-            options,
+        let pending = PendingPresentation {
+            question: wait.then(|| Question {
+                ids: calls.iter().map(|call| call.id.clone()).collect(),
+                options,
+            }),
             reply: rx,
             history: receipts,
+            recording: None,
         };
-        if wait {
-            let answer = ui.question.insert(pending).receive(&mut self.log).await;
-            let question = ui.question.take().expect("pending question");
+        let answer = ui.presentation.insert(pending).receive(&mut self.log).await;
+        let pending = ui.presentation.take().expect("pending presentation");
+        if let Some(question) = pending.question {
             return self.answer(&question, answer?);
         }
-        let data = match pending.receive(&mut self.log).await? {
+        let data = match answer? {
             Answer::Delivered => json!({"status":"delivered"}),
             Answer::Cancelled => json!({"status":"cancelled"}),
             _ => bail!("invalid presentation reply"),

@@ -794,15 +794,16 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
                 anyhow::bail!("missing paired question")
             };
             assert!(display.card.is_some() && display.speech.is_some());
+            use cyberhand::agent::interaction::{PresentationUpdate, Presented};
             let history = display.history.unwrap();
             for (kind, payload) in [("show", vec![]), ("speak", vec![101, 102, 103, 104])] {
                 assert!(
                     history
-                        .try_send(cyberhand::agent::interaction::Presented {
+                        .try_send(PresentationUpdate::Ready(Presented {
                             text: format!("local-only-{kind}"),
                             details: json!({"kind":kind}),
                             payload,
-                        })
+                        }))
                         .is_ok()
                 );
             }
