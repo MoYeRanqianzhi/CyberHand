@@ -89,7 +89,7 @@ impl Host {
             ),
             tool(
                 "webfetch",
-                "Retrieve the contents of a public web page. Continue with next_offset.",
+                "Retrieve a public page. Continue the same snapshot with the original url and offset set to next_offset. Omitting offset or using 0 makes a new request.",
                 json!({"url":s,"offset":offset}),
                 &["url"],
             ),
@@ -382,7 +382,11 @@ impl Host {
         let args: Value = serde_json::from_str(&call.arguments)?;
         let env = &self.env;
         match call.name.as_str() {
-            "webfetch" => web::fetch(env.config.agent.fetch.as_ref(), &args).await,
+            "webfetch" => {
+                self.pages
+                    .fetch(env.config.agent.fetch.as_ref(), &args)
+                    .await
+            }
             "websearch" if self.external_search() => {
                 web::search(env.config.agent.search.as_ref().unwrap(), &args).await
             }

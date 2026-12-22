@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     net::{IpAddr, Ipv4Addr},
     sync::LazyLock,
     time::Duration,
@@ -16,6 +18,7 @@ fn url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw)?;
     ensure!(
         raw.len() <= 8192
+            && url.as_str().len() <= 8192
             && matches!(url.scheme(), "http" | "https")
             && url.host().is_some()
             && url.username().is_empty()
@@ -101,16 +104,19 @@ async fn get(mut target: Url) -> Result<(String, String)> {
             .host_str()
             .context("missing host")?
             .trim_matches(['[', ']']);
-        let mut addresses =
-            tokio::net::lookup_host((host, target.port_or_known_default().unwrap())).await?;
-        let addr = addresses.next().context("no addresses")?;
+        let addresses: Vec<_> =
+            tokio::net::lookup_host((host, target.port_or_known_default().unwrap()))
+                .await?
+                .collect();
+        ensure!(!addresses.is_empty(), "no addresses");
         ensure!(
-            public(addr.ip()) && addresses.all(|x| public(x.ip())),
+            addresses.iter().all(|x| public(x.ip())),
             "webfetch only accepts public addresses"
         );
-        drop(addresses);
+        // Let the transport try both address families, but only the
+        // addresses checked above, even if the DNS answer changes.
         let res = client()
-            .resolve(host, addr)
+            .resolve_to_addrs(host, &addresses)
             .build()?
             .get(target.clone())
             .send()
@@ -201,29 +207,121 @@ pub(super) async fn search(s: &Service, args: &Value) -> Result<Output> {
     Ok(Output::data(json!({"results":results})))
 }
 
-pub(super) async fn fetch(service: Option<&Service>, args: &Value) -> Result<Output> {
-    let target = url(string(args, "url")?)?;
-    let (source, text) = if let Some(s) = service {
-        let data = post(s, "fetch", json!({"url":target.as_str()})).await?;
-        (target.to_string(), string(&data, "content")?.to_string())
-    } else {
-        tokio::time::timeout(Duration::from_secs(30), get(target)).await??
-    };
-    let offset = args
-        .get("offset")
-        .map(|v| v.as_u64().context("expected byte offset"))
-        .transpose()?
-        .unwrap_or(0) as usize;
-    ensure!(text.is_char_boundary(offset), "invalid offset");
-    let end = text.floor_char_boundary((offset + 24 * 1024).min(text.len()));
-    Ok(Output::data(
-        json!({"url":source,"content":&text[offset..end],"next_offset":(end<text.len()).then_some(end)}),
-    ))
+/// Each host owns its own pages. Concurrent reads never keep a borrow
+/// across I/O, and neither a child nor a resumed task inherits page data.
+#[derive(Default)]
+pub(super) struct Pages(RefCell<VecDeque<Page>>);
+
+struct Page {
+    requested: Url,
+    source: String,
+    text: Box<str>,
 }
 
+impl Page {
+    fn read(&self, offset: usize) -> Result<(Output, bool)> {
+        ensure!(self.text.is_char_boundary(offset), "invalid offset");
+        let mut end = self
+            .text
+            .floor_char_boundary((offset + 24 * 1024).min(self.text.len()));
+        // A control character can take six bytes on the wire. Keep the
+        // complete JSON object under the tool result limit so even these
+        // pages retain a valid cursor and the URL of the original source.
+        loop {
+            let more = end < self.text.len();
+            let value = json!({"url":self.source,"content":&self.text[offset..end],"next_offset":more.then_some(end)});
+            if value.to_string().len() <= 65536 {
+                return Ok((Output::data(value), more));
+            }
+            end = self.text.floor_char_boundary(offset + (end - offset) / 2);
+        }
+    }
+}
+
+impl Pages {
+    pub(super) async fn fetch(&self, service: Option<&Service>, args: &Value) -> Result<Output> {
+        let target = url(string(args, "url")?)?;
+        let offset = match args.get("offset") {
+            Some(v) => usize::try_from(v.as_u64().context("expected byte offset")?)?,
+            None => 0,
+        };
+        if offset != 0 {
+            // Never silently issue a new (possibly paid) request on a
+            // stale, malformed or foreign cursor. An explicit reopen is
+            // required when the bounded snapshot has been discarded.
+            let mut pages = self.0.borrow_mut();
+            let index = pages
+                .iter()
+                .position(|p| p.requested == target)
+                .context("page unavailable; reopen the original URL at offset 0")?;
+            let (out, more) = pages[index].read(offset)?;
+            if !more {
+                pages.remove(index);
+            }
+            return Ok(out);
+        }
+
+        let (source, text) = if let Some(s) = service {
+            let data = post(s, "fetch", json!({"url":target.as_str()})).await?;
+            (target.to_string(), string(&data, "content")?.to_string())
+        } else {
+            tokio::time::timeout(Duration::from_secs(30), get(target.clone())).await??
+        };
+        let page = Page {
+            requested: target,
+            source,
+            text: text.into_boxed_str(),
+        };
+        self.open(page)
+    }
+
+    fn open(&self, page: Page) -> Result<Output> {
+        let (out, more) = page.read(0)?;
+        let mut pages = self.0.borrow_mut();
+        pages.retain(|p| p.requested != page.requested);
+        if more {
+            // Never retain short responses. Two maximum-sized bodies fit
+            // together. Bound URL overhead independently for smaller pages.
+            let mut bytes = page.text.len() + pages.iter().map(|p| p.text.len()).sum::<usize>();
+            while pages.len() >= 32 || bytes > 4 << 20 {
+                bytes -= pages.pop_front().unwrap().text.len();
+            }
+            pages.push_back(page);
+        }
+        Ok(out)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn continuations_are_bounded_local_and_released_at_eof() -> Result<()> {
+        let pages = Pages::default();
+        let mut last = Value::Null;
+        for suffix in ["a", "b", "c"] {
+            let source = format!("https://example.org/{suffix}");
+            let output = pages.open(Page {
+                requested: url(&source)?,
+                source: source.clone(),
+                text: suffix.repeat(2 << 20).into_boxed_str(),
+            })?;
+            last = json!({"url":source,"offset":output.data["next_offset"]});
+        }
+        assert_eq!(pages.0.borrow().len(), 2);
+        let mut first = last.clone();
+        first["url"] = json!("https://example.org/a");
+        assert!(pages.fetch(None, &first).await.is_err());
+        assert!(Pages::default().fetch(None, &last).await.is_err());
+        assert!(pages.fetch(None, &last).await.is_ok());
+        last["offset"] = json!((2 << 20) - 1);
+        let final_page = pages.fetch(None, &last).await?;
+        assert_eq!(final_page.data["content"], "c");
+        assert!(final_page.data["next_offset"].is_null());
+        assert!(pages.fetch(None, &last).await.is_err());
+        assert_eq!(pages.0.borrow().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn html_retrieval_keeps_visible_text_and_skips_script_bodies() {

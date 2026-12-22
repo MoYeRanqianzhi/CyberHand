@@ -2415,6 +2415,129 @@ async fn external_retrieval_overlaps_and_keeps_response_order() -> Result<()> {
 }
 
 #[tokio::test]
+async fn external_retrieval_continues_one_snapshot_without_rebilling() -> Result<()> {
+    let p = Peer::new().await?;
+    p.configure(json!({"model":"local/main","fetch":{"base_url":p.url(),"api_key_env":"TEST_RETRIEVAL_KEY"}}))?;
+    let proc = p.start(&["read the whole article"], None).await?;
+    let url = "https://example.org/news";
+    let first = p.request().await?;
+    first.calls(&[("webfetch", json!({"url":url}))]).await?;
+    let fetch = p.request().await?;
+    assert_eq!(fetch.path, "/v1/fetch");
+    assert!(
+        fetch
+            .headers
+            .contains("authorization: bearer test-retrieval")
+    );
+    // Both a multibyte code point at the split and a heavily escaped
+    // continuation must leave a parseable, lossless tool result.
+    let article = format!(
+        "{}正文{}END",
+        "a".repeat(24 * 1024 - 1),
+        "\u{1}".repeat(20000)
+    );
+    fetch.answer(json!({"content":article})).await?;
+    let mut next = p.request().await?;
+    let initial = next.last()?;
+    let mut combined = initial["content"].as_str().unwrap().to_string();
+    let mut offset = initial["next_offset"].as_u64().unwrap();
+    assert_eq!(offset, 24 * 1024 - 1);
+    for (target, invalid) in [
+        (url, json!(offset + 1)),
+        (url, json!(u64::MAX)),
+        (url, json!(-1)),
+        ("https://example.org/other", json!(offset)),
+    ] {
+        next.calls(&[("webfetch", json!({"url":target, "offset":invalid}))])
+            .await?;
+        next = p.request().await?;
+        assert_eq!(
+            next.path, "/v1/chat/completions",
+            "invalid offset caused a fetch"
+        );
+        assert!(next.last()?["error"].is_string());
+    }
+    for _ in 0..8 {
+        next.calls(&[("webfetch", json!({"url":url, "offset":offset}))])
+            .await?;
+        next = p.request().await?;
+        assert_eq!(
+            next.path, "/v1/chat/completions",
+            "unexpected extra network retrieval"
+        );
+        let page = next.last()?;
+        assert_eq!(page["url"], url);
+        combined.push_str(page["content"].as_str().unwrap());
+        match page["next_offset"].as_u64() {
+            Some(n) => {
+                assert_eq!(n, combined.len() as u64);
+                offset = n;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(combined, article);
+    next.calls(&[("webfetch", json!({"url":url, "offset":0}))])
+        .await?;
+    let reopened = p.request().await?;
+    assert_eq!(reopened.path, "/v1/fetch");
+    reopened.answer(json!({"content":"replacement"})).await?;
+    let last = p.request().await?;
+    assert_eq!(last.last()?["content"], "replacement");
+    assert!(!last.body.to_string().contains("test-retrieval"));
+    last.handoff("ok").await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["sources"], json!([url]));
+    assert!(!p.history(&result)?.contains("replacement"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_retrieval_has_no_implicit_retry_or_credential_fallback() -> Result<()> {
+    let p = Peer::new().await?;
+    let service = json!({"base_url":p.url(),"api_key_env":"TEST_RETRIEVAL_KEY"});
+    p.configure(json!({"model":"local/main","search":service,"fetch":service}))?;
+    let proc = p.start(&["read a public source"], None).await?;
+    let mut next = p.request().await?;
+    for (name, args, status) in [
+        ("websearch", json!({"query":"test"}), "401 Unauthorized"),
+        (
+            "webfetch",
+            json!({"url":"https://example.org/article"}),
+            "429 Too Many Requests",
+        ),
+    ] {
+        next.calls(&[(name, args)]).await?;
+        let mut failed = p.request().await?;
+        assert_eq!(failed.path, format!("/v1/{}", &name[3..]));
+        failed.stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 14\r\nConnection: close\r\n\r\ntest-retrieval").as_bytes()).await?;
+        next = p.request().await?;
+        assert_eq!(next.path, "/v1/chat/completions");
+        assert!(next.last()?["error"].as_str().unwrap().contains(status));
+        assert!(!next.body.to_string().contains("test-retrieval"));
+    }
+    next.handoff("unavailable").await?;
+    let result = end(proc, true).await?;
+    assert!(result.get("sources").is_none());
+    assert!(!p.history(&result)?.contains("test-retrieval"));
+
+    // No connection to the retrieval endpoint is permitted if the
+    // independent credential is missing, even on loopback.
+    p.configure(json!({"model":"local/main","search":{"base_url":p.url(),"api_key_env":"CYBERHAND_SESSION"}}))?;
+    let proc = p.start(&["find a source"], None).await?;
+    p.request()
+        .await?
+        .calls(&[("websearch", json!({"query":"test"}))])
+        .await?;
+    let last = p.request().await?;
+    assert_eq!(last.path, "/v1/chat/completions");
+    assert_eq!(last.last()?["error"], "missing retrieval credential");
+    last.handoff("unavailable").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn() -> Result<()> {
     use cyberhand::{
         agent::{
