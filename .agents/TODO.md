@@ -11,7 +11,8 @@
 - [x] [Linux 常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。隔离桌面已验证托盘宿主两次重启、布局变更、快捷键冲突和布局恢复。
 - [ ] [真实桌面唤回](plan/product-architecture.md#托盘常驻与唤回)。核对 Windows 通知区重启和键盘布局变化，另测休眠后恢复。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。
-- [ ] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。核对不同文件管理器、云端占位文件和访问受限文件，完善选区截图与文字引用的交互设计。
+- [x] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。已核对引用、选区截图、同名文件、移走及拒绝读取、超限和离线图片预览。
+- [ ] [真实文件管理器](plan/product-architecture.md#把当前选择加入草稿)。验收多个资源管理器标签与实际同步盘，核对不同 X11 文件管理器提供的选择类型。
 - [x] [流式语音转写](plan/product-architecture.md#语音输入与音频附件)。复用原有地址和认证配置，覆盖实时修正、撤销、回答与取消。自备识别服务的质量需要另行验证。
 - [ ] [唤醒与指令判断](plan/product-architecture.md#语音唤醒与指令判断)。区分指令、闲聊、播报与噪声，测量误唤醒、漏识别和持续监听开销。
 - [ ] [简化唤醒词配置，评估语音唤醒与话轮结束模型](plan/product-architecture.md#语音唤醒与指令判断)。后续重点减少需要手填的词条，保留现有 API，暂缓调优。AudioJev 是待评估候选。

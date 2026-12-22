@@ -179,7 +179,7 @@ class Xvfb:
         assert abs(width - 624 * scale) <= 1
         return str(x + width - round(65 * scale)), str(y + round(60 * scale))
 
-    def select_text(self, receiver, text):
+    def selection(self, receiver, text, kind=b"UTF8_STRING", returned_type=None):
         """Serve PRIMARY from this test application's own window on Xvfb."""
         x, d = self.lib, self.display
         x.XSetSelectionOwner(d, 1, receiver, 0)
@@ -195,9 +195,10 @@ class Xvfb:
             if not x.XCheckTypedWindowEvent(d, receiver, 30, c.byref(event)):
                 return False
             requestor, selection, target, prop, stamp = event[5:10]
-            assert selection == 1 and target == x.XInternAtom(d, b"UTF8_STRING", 0)
+            assert selection == 1 and target == x.XInternAtom(d, kind, 0)
             payload = text.encode("utf-8")
-            x.XChangeProperty(d, requestor, prop, target, 8, 0, payload, len(payload))
+            actual = x.XInternAtom(d, returned_type, 0) if returned_type else target
+            x.XChangeProperty(d, requestor, prop, actual, 8, 0, payload, len(payload))
             reply = (c.c_long * 24)(31, 0, 1, 0, requestor, selection, target, prop, stamp)
             assert x.XSendEvent(d, requestor, False, 0, c.byref(reply))
             x.XFlush(d)
@@ -1087,7 +1088,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         settled()
         previous_baseline = desk.baseline
         receiver = desk.receiver()
-        serve = desk.select_text(receiver, "/quit selected 7593")
+        serve = desk.selection(receiver, "/quit selected 7593")
         wake()
         enter("/quote")
         until(serve, "application did not request PRIMARY")
@@ -1100,6 +1101,60 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert "/quit selected 7593" in turn.text and "-edited" in turn.text
         turn.finish("selection")
         settled()
+        # Two directories can supply the same visible file name. Test
+        # encoded punctuation and spaces, a duplicate and an owner that
+        # replies to a file request with a text property instead.
+        left = root / "one" / "同名 #1.txt"
+        right = root / "two" / left.name
+        for path, body in [(left, "left-marker-517"), (right, "right-marker-254")]:
+            path.parent.mkdir()
+            path.write_text(body)
+        uris = "# selection\r\n" + "\r\n".join(p.as_uri() for p in (left, right, left))
+        serve = desk.selection(receiver, uris, b"text/uri-list", returned_type=b"UTF8_STRING")
+        wake()
+        enter("/selected")
+        until(serve, "no request for PRIMARY files")
+        until(focused, "editor did not return after rejecting an invalid selection")
+        control("send", "--draft", error="draft_unavailable")
+        # The first Esc can dismiss a validation message. Explicit Hide
+        # closes both the notice and the editor before the global shortcut.
+        control("hide")
+        until(restored, "selection source did not regain focus")
+        control("shortcut", "attach", "default", "--temporary")
+        serve = desk.selection(receiver, uris, b"text/uri-list")
+        gesture("press", "alt+shift+x", None)
+        until(serve, "selection shortcut did not request files")
+        until(focused, "editor did not return after attaching files")
+        # The draft must survive a moved or unreadable attachment. A
+        # partial turn would give the model misleading evidence.
+        displaced = right.rename(root / "moved.txt")
+        control("send", "--draft", error="input_rejected")
+        displaced.rename(right)
+        right.chmod(0)
+        try:
+            restricted = not os.access(right, os.R_OK)
+            if restricted:
+                control("send", "--draft", error="input_rejected")
+            else:
+                assert os.geteuid() == 0, "test file remains readable"
+        finally:
+            right.chmod(0o600)
+        assert server.pending.empty()
+        control("send", "--draft")
+        turn = next_request()
+        assert turn.text.count("left-marker-517") == turn.text.count("right-marker-254") == 1
+        assert turn.text.index("left-marker-517") < turn.text.index("right-marker-254")
+        turn.finish("both files received")
+        settled()
+        # Repeat with a sparse file so the size check runs before the
+        # request can allocate the entire attachment in the desktop process.
+        large = root / "large.png"
+        with large.open("wb") as file:
+            file.truncate((32 << 20) + 1)
+        control("send", "oversized", "--attach", str(large), error="input_rejected")
+        assert server.pending.empty()
+        log(selection="quoted text, URI typing, same names, moved, oversized",
+            unreadable="rejected" if restricted else "skipped (privileged user)")
         desk.lib.XDestroyWindow(desk.display, receiver)
         desk.lib.XSync(desk.display, False)
         desk.baseline = previous_baseline

@@ -158,6 +158,14 @@ pub fn local_files(text: &str) -> Result<Vec<PathBuf>> {
         .lines()
         .filter(|s| !s.is_empty() && !s.starts_with('#'))
     {
+        // URL normalization treats "file:relative" as an absolute path.
+        // A selection must already be absolute before decoding or it
+        // could attach a different file at the root of this computer.
+        ensure!(
+            uri.get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file:/")),
+            "expected an absolute file URI"
+        );
         let url = reqwest::Url::parse(uri)?;
         ensure!(
             url.scheme() == "file"
@@ -305,14 +313,21 @@ fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
         }
         // ICCCM incremental transfers use deletion of each property as
         // acknowledgement. No polling or new requests while waiting.
-        let read = || -> Result<GetPropertyReply> {
+        let read = |initial: bool| -> Result<GetPropertyReply> {
             let part = conn
                 .get_property(true, win, prop, AtomEnum::ANY, 0, (MAX / 4) as u32)?
                 .reply()?;
             ensure!(part.bytes_after == 0, "clipboard exceeds 32 MiB");
+            // A selection owner can reply with fallback plain text even
+            // after accepting a URI-list request. Only an explicitly
+            // typed list can authorize path expansion. INCR announces the
+            // transfer, so check the type of each actual data chunk too.
+            if name == "text/uri-list" && !(initial && part.type_ == incr) {
+                ensure!(part.type_ == target, "expected a file selection");
+            }
             Ok(part)
         };
-        let first = read()?;
+        let first = read(true)?;
         let data = if first.type_ == incr {
             let mut bytes = Vec::new();
             loop {
@@ -321,7 +336,7 @@ fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
                     && e.atom == prop
                     && e.state == Property::NEW_VALUE
                 {
-                    let chunk = read()?;
+                    let chunk = read(false)?;
                     if chunk.value.is_empty() {
                         break;
                     }
@@ -511,6 +526,7 @@ mod tests {
             ]
         );
         for uri in [
+            "file:relative.txt",
             "file://remote/file",
             "file:///tmp/a%00b",
             "https://example.org/f",

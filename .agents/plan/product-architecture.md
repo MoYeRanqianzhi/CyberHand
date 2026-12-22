@@ -81,7 +81,9 @@ Xvfb 中复现过切换为德式布局后 Alt+Y 错误触发 Alt+Z，另在俄�
 
 ### 把当前选择加入草稿
 
-`selection.rs` 通过 Windows Shell COM 或 X11 PRIMARY 本地文件 URI 获取文件选择。`/selected` 和 `/quote` 读取唤出前的应用，文字使用 UI Automation 或 PRIMARY。禁止模拟复制或干扰剪贴板。`snip.rs` 的 `/snip` 冻结用户选择的显示器，把选区插入草稿。隔离桌面回归覆盖键盘、反向拖选、取消、文字引文和实际提交的图片尺寸。继续核验多标签、文件移走、无权限、云端占位文件、混合缩放及正在执行时追加附件。
+`selection.rs` 通过 Windows Shell COM 或 X11 PRIMARY 本地文件 URI 获取文件选择。`/selected` 和 `/quote` 读取唤出前的应用，文字使用 UI Automation 或 PRIMARY。禁止模拟复制或干扰剪贴板。`snip.rs` 的 `/snip` 冻结用户选择的显示器，把选区插入草稿。隔离桌面回归覆盖键盘、反向拖选、取消、文字引文和实际提交的图片尺寸。
+
+在 Xvfb 用 `tests/harness.py` 复现过普通文字被误当作文件列表，现核对实际的 URI 类型。Alt+Shift+X 选取两个目录下的同名文件后，分别移走其中一个、关闭读取权限，提交均被拒绝。恢复文件后原草稿按顺序发送，重复路径仅出现一次。再用超过 32 MiB 的稀疏文件检查拒绝行为。权限检查需普通用户，隔离命名空间内可用 `setpriv --bounding-set=-dac_override,-dac_read_search` 运行。Windows 用临时 PNG 设置真实离线属性，核对能读取大小但没有解码预览。实际同步盘、多个文件管理器和混合缩放仍需单独验收。
 
 ### 流光主光标
 

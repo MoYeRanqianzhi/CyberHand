@@ -64,4 +64,6 @@ Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Le
 
 Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files, drop them, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
+Files are read for submission in draft order. If any file moved or became unreadable, the message stays unsent. Restore or replace the missing item before sending the draft again. Submitting a cloud placeholder can make the OS download it.
+
 Ask for a visible result when needed. The agent uses `show` for text, images, tables, files or questions and can use `speak` for audio. Scroll results or select Copy path for a file. Select an option or type in the last row, then click Submit or press Enter. Voice replies are also available. Use the wake shortcut to answer a spoken question in writing.

@@ -263,6 +263,31 @@ mod tests {
     use crate::input::Input;
     use std::time::{Duration, Instant};
 
+    #[cfg(windows)]
+    #[test]
+    fn offline_images_show_metadata_without_decoding_their_contents() -> anyhow::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW},
+            core::PCWSTR,
+        };
+
+        // Use a real local file with the offline bit and a decodable
+        // payload. No cloud provider or user directory participates.
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("offline.png");
+        image::RgbaImage::new(2, 2).save(&path)?;
+        assert!(picture(&path).is_some());
+        let wide = path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        // SAFETY: The buffer includes a terminator and remains alive
+        // across the synchronous attribute update.
+        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) }?;
+        let decoded = inspect(&path, Kind::Photo).unwrap();
+        assert_eq!(decoded.info.bytes, Some(fs::metadata(path)?.len()));
+        assert!(decoded.tile.is_none() && decoded.info.picture.is_none());
+        Ok(())
+    }
+
     #[test]
     fn card_is_a_center_crop_and_details_retain_the_full_image() {
         let picture = image::RgbaImage::from_fn(240, 80, |x, _| {
