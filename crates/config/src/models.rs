@@ -93,7 +93,7 @@ pub enum Modality {
     Video,
     /// Timed desktop frames on a live connection, separate from video files.
     LiveVideo,
-    /// Streamed speech output. A completed recording is still an Audio input.
+    /// A live microphone or streamed speech, independent of audio files.
     LiveAudio,
 }
 
@@ -200,10 +200,9 @@ impl Model {
                 Modality::Text | Modality::Image => true,
                 Modality::Audio => self.api != Api::Language(LanguageApi::AnthropicMessages),
                 Modality::Video => self.api == Api::Language(LanguageApi::OpenaiCompletions),
-                Modality::LiveVideo => self.api == Api::Language(LanguageApi::QwenRealtime),
-                // Sending a completed take in chunks does not provide a
-                // live microphone. No catalog protocol opens one on input.
-                Modality::LiveAudio => false,
+                Modality::LiveVideo | Modality::LiveAudio => {
+                    self.api == Api::Language(LanguageApi::QwenRealtime)
+                }
             }
     }
 }

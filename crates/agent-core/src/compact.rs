@@ -159,10 +159,9 @@ impl<'a> Excerpts<'a> {
         // A tool batch stays atomic in the conversation and its checkpoint
         // boundary. Within the summary alone, a smaller model may need a
         // separate request for each answer. Keep its label and audio together.
-        for utterance in record
-            .input
-            .split_inclusive(|part| matches!(part.as_ref(), Part::Audio { .. }))
-        {
+        for utterance in record.input.split_inclusive(|part| {
+            matches!(part.as_ref(), Part::Audio { .. } | Part::Microphone(_))
+        }) {
             self.groups
                 .push_back((std::mem::take(&mut self.text), utterance));
         }

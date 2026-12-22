@@ -41,12 +41,17 @@ pub(super) fn record(
     mut details: Value,
     part: &Part,
 ) -> Result<()> {
-    let Part::Audio { mime, data } = part else {
-        anyhow::bail!("expected a spoken message")
+    let (mime, data) = match part {
+        Part::Audio { mime, data } => (mime.as_str(), data.as_slice()),
+        Part::Microphone(take) => ("audio/wav", take.wav()),
+        _ => anyhow::bail!("expected a spoken message"),
     };
     details["speech"] = json!({
         "mime":mime, "bytes":data.len(), "sha256":format!("{:x}", Sha256::digest(data))
     });
+    if matches!(part, Part::Microphone(_)) {
+        details["speech"]["live_audio"] = json!(true);
+    }
     log.record_with_payload(role, text, details, data)
 }
 
@@ -55,12 +60,16 @@ pub(super) fn record(
 pub(super) fn load(log: &Session, event: &Entry, model: &Model) -> Result<Arc<Part>> {
     let recording = Recording::open(log.log_path(), event.id, Some(event))
         .context(SpeechHistoryError::Unavailable)?;
-    Part::check_input(model, 0, Modality::Audio, &recording.mime)
-        .context(SpeechHistoryError::Incompatible)?;
-    recording
-        .decode()
-        .map(Arc::new)
-        .context(SpeechHistoryError::Unavailable)
+    let live = recording.replay(model, &log.id);
+    if live.is_none() {
+        Part::check_input(model, 0, Modality::Audio, &recording.mime)
+            .context(SpeechHistoryError::Incompatible)?;
+    }
+    let part = recording
+        .decode(live)
+        .context(SpeechHistoryError::Unavailable)?;
+    Part::validate(std::slice::from_ref(&part), model).context(SpeechHistoryError::Incompatible)?;
+    Ok(Arc::new(part))
 }
 
 /// Defer the allocation until the model's modality and the combined
@@ -68,6 +77,7 @@ pub(super) fn load(log: &Session, event: &Entry, model: &Model) -> Result<Arc<Pa
 pub(super) struct Recording {
     pub mime: String,
     pub bytes: usize,
+    microphone: bool,
     hash: String,
     payload: Payload,
 }
@@ -102,17 +112,30 @@ impl Recording {
         Ok(Self {
             mime,
             bytes,
+            microphone: speech["live_audio"] == true,
             hash,
             payload,
         })
     }
 
-    pub fn decode(self) -> Result<Part> {
+    /// Only a speech event recorded as a microphone can be restored on
+    /// a live-only deployment. An audio attachment gets no such grant.
+    pub fn replay(&self, model: &Model, task: &str) -> Option<(String, String)> {
+        (self.microphone && self.mime == "audio/wav" && model.supports_input(Modality::LiveAudio))
+            .then(|| (task.into(), model.base_url.clone()))
+    }
+
+    pub fn decode(self, live: Option<(String, String)>) -> Result<Part> {
         let data = self.payload.decode(self.bytes)?;
         ensure!(
             self.hash == format!("{:x}", Sha256::digest(&data)),
             "session recording changed"
         );
+        if let Some((task, endpoint)) = live {
+            return Ok(Part::Microphone(cyberhand_model_api::Microphone::new(
+                task, endpoint, data, None,
+            )));
+        }
         Ok(Part::Audio {
             mime: self.mime,
             data,

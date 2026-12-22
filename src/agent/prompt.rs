@@ -1,8 +1,10 @@
 //! Keep stable session instructions separate from the per-request clock,
 //! usage and transient media. Only the latter change while a task runs.
-use super::{Client, Host, Modality, Part, ToolCall, Usage, core};
+use super::{Client, Config, Host, Modality, Part, ToolCall, Usage, core, files};
 use crate::config::Cost;
+use anyhow::{Context, Result, ensure};
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 const MAIN: &str = r#"You are CyberHand, a general-purpose AI agent running on the user's computer.
 
@@ -38,15 +40,81 @@ fn modalities(list: &[Modality]) -> String {
         .join(", ")
 }
 
-impl Host {
-    pub(super) fn instructions(&self, client: &Client) -> String {
-        let model = &self.env.config.models[&self.profile];
-        let mut prompt = if self.parent.is_some() {
+/// Only stable capabilities participate in tool registration. A microphone
+/// can negotiate them without opening a journal, recovering jobs, reading
+/// history, connecting to the desktop or starting any tool.
+pub(super) struct Setup<'a> {
+    pub config: &'a Config,
+    pub profile: &'a str,
+    pub child: bool,
+    pub export: bool,
+    pub observe: bool,
+    pub speech: Option<bool>,
+}
+
+/// Open a manual microphone buffer for the interactive main agent. The
+/// caller supplies the pinned or preallocated session UUID and controls
+/// the capture lifetime. No draft, conversation or attachment is sent.
+pub async fn live_audio(
+    home: &Path,
+    config: &Config,
+    profile: &str,
+    task: &str,
+    speech: bool,
+) -> Result<cyberhand_model_api::LiveAudio> {
+    ensure!(crate::session::valid(task), "invalid microphone session");
+    let model = config
+        .models
+        .get(profile)
+        .context("unknown microphone model")?;
+    ensure!(
+        model.supports_input(Modality::LiveAudio)
+            && model.tools
+            && !model.web_search
+            && model.input.contains(&Modality::Text)
+            && model.output.contains(&Modality::Text),
+        "unsupported microphone model"
+    );
+    let client = Client::new(
+        model,
+        model.default_effort.as_deref(),
+        model.key(home)?.as_deref(),
+    )?;
+    let setup = Setup {
+        config,
+        profile,
+        child: false,
+        export: false,
+        observe: model.supports_input(Modality::LiveVideo),
+        speech: Some(speech),
+    };
+    let agent = std::path::absolute(home)?.join("agent");
+    let instructions = setup.instructions(
+        &client,
+        &agent.join("workspaces").join(task),
+        &agent.join("sessions").join(format!("{task}.jsonl")),
+        files::user_instructions()?.as_deref(),
+        &files::discover(&config.agent.skills, true)?,
+    );
+    client.live_audio(task, &instructions, &setup.tools()).await
+}
+
+impl Setup<'_> {
+    pub(super) fn instructions(
+        &self,
+        client: &Client,
+        root: &Path,
+        log: &Path,
+        user_instructions: Option<&str>,
+        skills: &[(PathBuf, String, String)],
+    ) -> String {
+        let model = &self.config.models[self.profile];
+        let mut prompt = if self.child {
             CHILD.to_owned()
-        } else if let Some(ui) = &self.interaction {
+        } else if let Some(speech) = self.speech {
             let mut prompt = MAIN.to_owned();
             prompt.push_str("\n\nOnly content you present with show");
-            if ui.speech {
+            if speech {
                 prompt.push_str(" or speak");
             }
             prompt.push_str(" reaches the user. Choose how to present results and ask questions. Use wait_for_reply when you need an answer. Finish with a standalone handoff, recording the outcome and whether the request was completed. The handoff itself is private.");
@@ -83,7 +151,7 @@ impl Host {
             std::env::consts::ARCH
         )
         .unwrap();
-        if self.env.config.agent.shell {
+        if self.config.agent.shell {
             let shell = if cfg!(windows) {
                 "PowerShell"
             } else {
@@ -94,24 +162,24 @@ impl Host {
         writeln!(
             prompt,
             "Working directory: {}\nSession log (JSONL): {}",
-            self.env.root.display(),
-            self.log.log_path().display()
+            root.display(),
+            log.display()
         )
         .unwrap();
         if let Some(zone) = platform::timezone() {
             writeln!(prompt, "Timezone: {zone}").unwrap();
         }
         prompt.push_str("</environment>");
-        if let Some(instructions) = &self.env.user_instructions {
+        if let Some(instructions) = user_instructions {
             write!(
                 prompt,
                 "\n\n<user_instructions>\n{instructions}\n</user_instructions>"
             )
             .unwrap();
         }
-        if !self.env.skills.is_empty() {
+        if !skills.is_empty() {
             prompt.push_str("\n\n<skills>\nThe following skills provide specialized instructions and resources for particular tasks. You can read their files when relevant.\n");
-            for (file, name, description) in self.env.skills.iter() {
+            for (file, name, description) in skills {
                 writeln!(
                     prompt,
                     "\n<skill>\nName: {name}\nDescription: {description}\nLocation: {}\n</skill>",
@@ -121,11 +189,11 @@ impl Host {
             }
             prompt.push_str("</skills>");
         }
-        if !self.env.config.agent.mcp.is_empty() {
+        if !self.config.agent.mcp.is_empty() {
             prompt.push_str(
                 "\n\n<mcp_servers>\nAvailable MCP servers can be accessed through the mcp tool.\n",
             );
-            for (name, server) in &self.env.config.agent.mcp {
+            for (name, server) in &self.config.agent.mcp {
                 writeln!(prompt, "\n<server>\nName: {name}").unwrap();
                 if let Some(description) = &server.description {
                     writeln!(prompt, "Description: {description}").unwrap();
@@ -135,6 +203,19 @@ impl Host {
             prompt.push_str("</mcp_servers>");
         }
         prompt
+    }
+}
+
+impl Host {
+    pub(super) fn setup(&self) -> Setup<'_> {
+        Setup {
+            config: &self.env.config,
+            profile: &self.profile,
+            child: self.parent.is_some(),
+            export: self.output.is_some(),
+            observe: self.live_observation.is_some(),
+            speech: self.interaction.as_ref().map(|ui| ui.speech),
+        }
     }
 
     pub(super) fn media_tokens(&self) -> u64 {

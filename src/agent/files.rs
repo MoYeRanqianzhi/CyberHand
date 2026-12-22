@@ -389,7 +389,11 @@ impl Media {
         (kind, mime)
     }
 
-    pub(super) async fn load(self, remaining: usize) -> Result<Part> {
+    pub(super) async fn load(
+        self,
+        remaining: usize,
+        live: Option<(String, String)>,
+    ) -> Result<Part> {
         let bytes = match &self {
             Self::File { bytes, .. } => *bytes,
             Self::Screenshot(data) | Self::Remote { data, .. } => data.len() as u64,
@@ -414,7 +418,7 @@ impl Media {
             }
             Self::Screenshot(data) | Self::Remote { data, .. } => data,
             Self::Speech(clip) => {
-                return tokio::task::spawn_blocking(move || clip.decode()).await?;
+                return tokio::task::spawn_blocking(move || clip.decode(live)).await?;
             }
         };
         Ok(match kind {

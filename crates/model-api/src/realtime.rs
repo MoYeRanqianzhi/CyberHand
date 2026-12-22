@@ -23,6 +23,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
+mod microphone;
+pub use microphone::{LiveAudio, Microphone};
 mod video;
 pub(super) use video::ScreenRequest;
 pub use video::{LiveBatch, LiveObservation, LiveScreen, REALTIME_FRAME_BYTES};
@@ -51,6 +53,10 @@ pub(super) struct Session {
     deadline: Instant,
     remaining: usize,
     response_id: Option<String>,
+    // A microphone may begin on a different I/O driver from the agent.
+    // Release that driver only after the response socket is dropped.
+    driver: Option<tokio::sync::oneshot::Sender<()>>,
+    microphone: Option<(Arc<Part>, usize)>,
 }
 
 impl Session {
@@ -83,6 +89,8 @@ impl Session {
             deadline: Instant::now() + Duration::from_secs(if speech { 630 } else { 120 }),
             remaining: if speech { 64 << 20 } else { 16 << 20 },
             response_id: None,
+            driver: None,
+            microphone: None,
         };
         ensure!(
             session.receive().await?["type"] == "session.created",
@@ -199,13 +207,18 @@ impl Session {
         .await
     }
 
-    async fn audio(&mut self, pcm: &[u8]) -> Result<()> {
-        // One second per append keeps Base64 allocations independent of the
-        // take length. Commit once so silence cannot split the user's turn.
+    async fn append(&mut self, pcm: &[u8]) -> Result<()> {
+        // At most one second per append keeps Base64 allocations independent
+        // of the take length. A microphone typically supplies just 40 ms.
         for chunk in pcm.chunks(32_000) {
             self.send(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)}))
                 .await?;
         }
+        Ok(())
+    }
+
+    async fn audio(&mut self, pcm: &[u8]) -> Result<()> {
+        self.append(pcm).await?;
         self.send(json!({"type":"input_audio_buffer.commit"})).await
     }
 
@@ -233,9 +246,8 @@ impl Session {
             match part.as_ref() {
                 Part::Text { text } | Part::Document { text } => self.text("user", text).await?,
                 Part::Image { data, .. } => self.image(data).await?,
-                Part::Audio { data, .. } => {
-                    self.audio(super::speech::recording(data, 600)?).await?
-                }
+                Part::Audio { data, .. } => self.recording(part, data).await?,
+                Part::Microphone(take) => self.recording(part, take.wav()).await?,
                 Part::Video { .. } => bail!("qwen-realtime does not accept video files"),
             }
         }
@@ -266,6 +278,7 @@ impl Session {
     }
 
     async fn generate(mut self) -> Result<Self> {
+        ensure!(self.microphone.is_none(), "uncommitted microphone input");
         self.send(json!({"type":"response.create"})).await?;
         Ok(self)
     }
@@ -274,6 +287,19 @@ impl Session {
 fn settings(instructions: &str) -> Value {
     json!({"instructions":instructions,"modalities":["text"],"turn_detection":null,
         "input_audio_format":"pcm","input_audio_transcription":null})
+}
+
+fn turn_settings(instructions: &str, tools: &[super::Tool], limit: Option<u32>) -> Value {
+    let mut config = settings(instructions);
+    if let Some(n) = limit {
+        config["max_response_output_tokens"] = json!(n);
+    }
+    if !tools.is_empty() {
+        config["tools"] = Value::Array(tools.iter().map(|t| json!({
+            "type":"function","name":t.name,"description":t.description,"parameters":t.parameters
+        })).collect());
+    }
+    config
 }
 
 pub(super) async fn turn(
@@ -287,16 +313,10 @@ pub(super) async fn turn(
         !client.search,
         "qwen-realtime does not support hosted search"
     );
-    let mut config = settings(p.instructions);
-    if let Some(n) = limit {
-        config["max_response_output_tokens"] = json!(n);
-    }
-    if !p.tools.is_empty() {
-        config["tools"] = Value::Array(p.tools.iter().map(|t| json!({
-            "type":"function","name":t.name,"description":t.description,"parameters":t.parameters
-        })).collect());
-    }
-    let mut session = if let Some(request) = &client.screen_request
+    let config = turn_settings(p.instructions, p.tools, limit);
+    let mut session = if let Some(session) = microphone::resume(client, id, p, &config).await? {
+        session
+    } else if let Some(request) = &client.screen_request
         && !p.tools.is_empty()
     {
         request.open(id, config).await?

@@ -31,6 +31,10 @@ pub enum Part {
         #[serde(deserialize_with = "bytes")]
         data: Vec<u8>,
     },
+    /// Only a recording host can supply a live take. JSON attachments and
+    /// tool reads cannot turn a file into an authorized microphone stream.
+    #[serde(skip)]
+    Microphone(super::Microphone),
     Video {
         mime: String,
         #[serde(deserialize_with = "bytes")]
@@ -98,9 +102,21 @@ impl Part {
         match self {
             Self::Text { text } | Self::Document { text } => (text.len() as u64).div_ceil(4),
             Self::Image { .. } => 1200,
-            Self::Audio { data, .. } | Self::Video { data, .. } => {
-                (data.len() as u64).div_ceil(512).max(1200)
+            Self::Audio { .. } | Self::Microphone(_) | Self::Video { .. } => {
+                (self.byte_len() as u64).div_ceil(512).max(1200)
             }
+        }
+    }
+
+    /// Charge the canonical WAV once, regardless of how much PCM has
+    /// already reached the uncommitted remote buffer.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Text { text } | Self::Document { text } => text.len(),
+            Self::Image { data, .. } | Self::Audio { data, .. } | Self::Video { data, .. } => {
+                data.len()
+            }
+            Self::Microphone(take) => take.wav().len(),
         }
     }
 
@@ -109,6 +125,7 @@ impl Part {
             Self::Text { .. } | Self::Document { .. } => Modality::Text,
             Self::Image { .. } => Modality::Image,
             Self::Audio { .. } => Modality::Audio,
+            Self::Microphone(_) => Modality::LiveAudio,
             Self::Video { .. } => Modality::Video,
         }
     }
@@ -169,16 +186,26 @@ impl Part {
         );
         let mut size = 0usize;
         for (index, part) in parts.iter().enumerate() {
-            let (mime, len) = match part {
+            let len = part.byte_len();
+            let mime = match part {
                 Self::Text { text } | Self::Document { text } => {
                     ensure!(!text.trim().is_empty(), "empty text at content[{index}]");
-                    ("text/plain", text.len())
+                    "text/plain"
                 }
-                Self::Image { mime, data }
-                | Self::Audio { mime, data }
-                | Self::Video { mime, data } => (mime.as_str(), data.len()),
+                Self::Image { mime, .. } | Self::Audio { mime, .. } | Self::Video { mime, .. } => {
+                    mime.as_str()
+                }
+                Self::Microphone(_) => "audio/wav",
             };
-            Self::check_input(model, index, part.modality(), mime)?;
+            if let Self::Microphone(take) = part {
+                ensure!(
+                    index == 0 && model.supports_input(Modality::LiveAudio),
+                    "microphone requires live_audio input"
+                );
+                take.validate(model)?;
+            } else {
+                Self::check_input(model, index, part.modality(), mime)?;
+            }
             if model.api == cyberhand_config::Api::Language(Api::QwenRealtime) {
                 match part {
                     Self::Audio { data, .. } => {
@@ -205,6 +232,7 @@ impl Part {
             }
             Self::Image { mime, data } => image(api, mime, data),
             Self::Audio { mime, data } => audio(api, mime, data),
+            Self::Microphone(_) => unreachable!("only Realtime accepts microphone input"),
             Self::Video { mime, data } => {
                 json!({"type":"video_url","video_url":{"url":url(mime,data)}})
             }

@@ -40,6 +40,20 @@ pub(crate) struct ScreenTurn {
 }
 
 impl ScreenRequest {
+    // A microphone can supply an ordinary tool turn's socket. Keep the
+    // tool's next observation armed without losing a pending display batch.
+    pub(super) fn allow_microphone(&self, id: &str, config: &Value) -> bool {
+        let Self::Tool { task, observation } = self else {
+            return false;
+        };
+        let mut state = observation.state.lock().unwrap();
+        if task != id || state.pending.is_some() {
+            return false;
+        }
+        state.config = Some(config.clone());
+        true
+    }
+
     pub(super) async fn open(&self, id: &str, mut config: Value) -> Result<Session> {
         let (task, request) = match self {
             Self::Live { task, request, .. } => (task, request),

@@ -732,6 +732,16 @@ impl Session {
     ) -> Result<Self> {
         Self::open_for(home, explicit, resume, caller, dir, History::All)
     }
+
+    /// Create an interactive journal with an ID allocated before admission.
+    /// Reserving the ID in memory lets a host cancel a draft without leaving
+    /// an empty session. An existing journal must never be reopened here.
+    pub fn create(home: &Path, id: String) -> Result<Self> {
+        let root = home.join("sessions");
+        fs::create_dir_all(&root)?;
+        Self::open_id(&root, id, true, String::new(), String::new(), History::All)
+    }
+
     pub(crate) fn open_for(
         home: &Path,
         explicit: Option<String>,
@@ -756,6 +766,17 @@ impl Session {
         } else {
             explicit.unwrap_or_else(|| Uuid::new_v4().to_string())
         };
+        Self::open_id(&root, id, create, caller, dir, load)
+    }
+
+    fn open_id(
+        root: &Path,
+        id: String,
+        create: bool,
+        caller: String,
+        dir: String,
+        load: History<'_>,
+    ) -> Result<Self> {
         ensure!(valid(&id), "invalid CyberHand session ID");
         let writer = SessionWriter {
             _lock: lock(&root.join(format!("{id}.lock")), "task is busy")?,

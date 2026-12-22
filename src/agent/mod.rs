@@ -25,6 +25,7 @@ use cyberhand_agent_core::{
 use cyberhand_computer_use::{Computer, desktop::StopToken};
 use cyberhand_model_api::{Client, ToolCall, Usage};
 pub use cyberhand_model_api::{Part, UnsupportedModality};
+pub use prompt::live_audio;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -121,10 +122,20 @@ impl Message {
     // CLI voice requests remain a single part. The interactive editor keeps
     // the first spoken instruction separate from the user's attached audio.
     fn describe(&self, interactive: bool) -> Result<String> {
+        ensure!(
+            !self
+                .content
+                .iter()
+                .any(|p| matches!(p, Part::Microphone(_)))
+                || (interactive && self.voice),
+            "microphone requires an interactive voice request"
+        );
         if self.voice {
             ensure!(
-                matches!(self.content.first(), Some(Part::Audio { .. }))
-                    && (interactive || self.content.len() == 1)
+                matches!(
+                    self.content.first(),
+                    Some(Part::Audio { .. } | Part::Microphone(_))
+                ) && (interactive || self.content.len() == 1)
                     && !self.content.iter().any(|p| matches!(p, Part::Text { .. })),
                 "voice requires exactly one audio part and no text"
             );
@@ -135,7 +146,9 @@ impl Message {
             .enumerate()
             .map(|(i, part)| match part {
                 Part::Text { text } => text.clone(),
-                Part::Audio { .. } if self.voice && i == 0 => voice::LABEL.into(),
+                Part::Audio { .. } | Part::Microphone(_) if self.voice && i == 0 => {
+                    voice::LABEL.into()
+                }
                 _ => format!("[{:?} attachment]", part.modality()),
             })
             .collect::<Vec<_>>()
@@ -390,8 +403,15 @@ impl Host {
     // Record the accepted input synchronously before allowing inference.
     // A stop may leave only this request and its interruption in the log.
     fn admit(&mut self, client: &Client, request: String, mut history: History) -> Result<Context> {
-        let instructions = self.instructions(client);
-        let tools = self.tools();
+        let setup = self.setup();
+        let instructions = setup.instructions(
+            client,
+            &self.env.root,
+            self.log.log_path(),
+            self.env.user_instructions.as_deref(),
+            &self.env.skills,
+        );
+        let tools = setup.tools();
         self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
         self.effort = client.effort().map(str::to_owned);
@@ -902,13 +922,19 @@ async fn run_request(
     } else {
         (session::caller(|k| env::var(k).ok()), session::directory()?)
     };
-    let log = Session::open(
-        &home.join("agent"),
-        options.session,
-        options.resume,
-        caller,
-        dir,
-    )?;
+    // The first microphone packet needs the workspace path and the same
+    // session header as inference. Allocate only the UUID in advance.
+    let store = home.join("agent");
+    let log = if let Some(Part::Microphone(take)) = client.input().first().map(Arc::as_ref) {
+        if let Some(id) = options.session {
+            ensure!(id == take.task(), "microphone session changed");
+            Session::open(&store, Some(id), false, caller, dir)?
+        } else {
+            Session::create(&store, take.task().to_owned())?
+        }
+    } else {
+        Session::open(&store, options.session, options.resume, caller, dir)?
+    };
     let id = log.id.clone();
     // Admission validates the transport before hiding the draft. Only the
     // main client receives this capability, never a child or a stop report.

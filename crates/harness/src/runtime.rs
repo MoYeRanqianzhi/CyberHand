@@ -69,14 +69,8 @@ impl Draft {
                     }
                 }
             };
-            let size = match &part {
-                Part::Text { text } | Part::Document { text } => text.len(),
-                Part::Image { data, .. } | Part::Audio { data, .. } | Part::Video { data, .. } => {
-                    data.len()
-                }
-            };
             remaining = remaining
-                .checked_sub(size)
+                .checked_sub(part.byte_len())
                 .context("message exceeds 32 MiB")?;
             content.push(part);
         }

@@ -4,11 +4,11 @@ use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_config::{Modality, Model};
 use cyberhand_model_api::{
-    Client, Event, Exchange, Part, Prompt, Speech, Tool, speech::Transcriber,
+    Client, Event, Exchange, Microphone, Part, Prompt, Speech, Tool, speech::Transcriber,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async,
@@ -104,8 +104,11 @@ async fn live_media_and_file_capabilities_are_independent() -> Result<()> {
 
     // A live output says nothing about microphone access. A recording
     // still needs audio input, even on a full-duplex wire protocol.
-    model.input = vec![Text, LiveAudio, Video];
     assert!(!model.supports_input(LiveAudio));
+    model.input = vec![Text, LiveAudio, Video];
+    assert!(model.supports_input(LiveAudio));
+    assert_eq!(Part::supported_input(&model), [Text]);
+    assert!(Part::check_input(&model, 0, LiveAudio, "audio/wav").is_err());
     assert!(Transcriber::new(&model).is_err());
     assert!(Part::check_input(&model, 0, Audio, "audio/wav").is_err());
     assert!(
@@ -120,11 +123,207 @@ async fn live_media_and_file_capabilities_are_independent() -> Result<()> {
     model.api = cyberhand_config::Api::Language(cyberhand_config::LanguageApi::OpenaiCompletions);
     model.base_url = "https://example.invalid/v1".into();
     model.input.push(LiveVideo);
+    assert!(!model.supports_input(LiveAudio));
     assert!(!model.supports_input(LiveVideo));
     Part::check_input(&model, 0, Video, "video/mp4")?;
     Speech::validate(&model, "Tina")?;
     model.output = vec![Text, LiveAudio];
     assert!(Speech::validate(&model, "Tina").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn microphone_arrives_before_send_and_commits_in_order_only_once() -> Result<()> {
+    let (server, mut model) = fixture().await?;
+    model.input = vec![Modality::Text, Modality::LiveAudio, Modality::LiveVideo];
+    let tools = [Tool {
+        name: "show".into(),
+        description: "Show".into(),
+        parameters: json!({}),
+    }];
+    let old = Arc::new(Part::Microphone(Microphone::new(
+        "s".into(),
+        model.base_url.clone(),
+        clip(),
+        None,
+    )));
+    let history = [Exchange::user(vec![old])];
+    let prompt = Prompt {
+        instructions: "Active",
+        tools: &tools,
+        user: "Request",
+        history: &history,
+        exchanges: &VecDeque::new(),
+        observation: None,
+    };
+    let (heard, recorded) = tokio::sync::oneshot::channel();
+    let user = async {
+        let route = Client::new(&model, None, Some("test"))?;
+        let live = route.live_audio("s", "Active", &tools).await?;
+        let mut live = live.append(0, &[1, 2]).await?;
+        // The peer must already have heard the first sample before the
+        // host exports the WAV and gives the turn to the main agent.
+        recorded.await?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let closed = live.closed();
+        assert!(tx.send(live).is_ok());
+        let take = Microphone::new("s".into(), model.base_url.clone(), clip(), Some(rx));
+        let mut client = Client::for_agent(
+            &model,
+            None,
+            Some("test"),
+            vec![Part::Microphone(take)],
+            false,
+        )?;
+        let observation = client.live_observation("s")?;
+        let summary = Prompt {
+            instructions: "Summary",
+            tools: &[],
+            history: &[],
+            observation: None,
+            ..prompt
+        };
+        let mut stream = client.stream("s", &summary).await?;
+        assert!(matches!(stream.next().await?, Event::Text(_)));
+        assert!(matches!(stream.next().await?, Event::Done { .. }));
+        for _ in 0..2 {
+            let mut stream = client.stream("s", &prompt).await?;
+            assert!(matches!(stream.next().await?, Event::Done { .. }));
+            observation.begin()?;
+        }
+        assert!(closed.await.is_err());
+        anyhow::Ok(())
+    };
+    let peer = async {
+        let (mut live, config) = accept(&server).await?;
+        assert_eq!(config["instructions"], "Active");
+        assert_eq!(config["tools"][0]["name"], "show");
+        assert_eq!(read(&mut live).await?["audio"], "AQI=");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(40), live.next())
+                .await
+                .is_err()
+        );
+        heard.send(()).unwrap();
+        let (mut summary, config) = accept(&server).await?;
+        assert_eq!(config["instructions"], "Summary");
+        assert_eq!(
+            read(&mut summary).await?["type"],
+            "conversation.item.create"
+        );
+        generate(&mut summary).await?;
+        send(&mut summary, done(message("text"))).await?;
+        assert_eq!(
+            read(&mut live).await?["item"]["content"][0]["text"],
+            "Request"
+        );
+        let earlier = read(&mut live).await?;
+        assert_eq!(
+            earlier["item"]["content"][0],
+            json!({"type":"input_audio","audio":"AQIDBA=="})
+        );
+        assert_eq!(read(&mut live).await?["audio"], "AwQ=");
+        assert_eq!(read(&mut live).await?["type"], "input_audio_buffer.commit");
+        generate(&mut live).await?;
+        send(&mut live, done(call())).await?;
+        let (mut retry, _) = accept(&server).await?;
+        assert_eq!(read(&mut retry).await?["type"], "conversation.item.create");
+        for _ in 0..2 {
+            assert_eq!(read(&mut retry).await?["audio"], "AQIDBA==");
+            assert_eq!(read(&mut retry).await?["type"], "input_audio_buffer.commit");
+        }
+        generate(&mut retry).await?;
+        send(&mut retry, done(call())).await
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        tokio::try_join!(peer, user)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn microphone_discards_cancelled_corrupt_and_stale_uploads_without_generation() -> Result<()>
+{
+    let (server, mut model) = fixture().await?;
+    let client = Client::new(&model, None, Some("test"))?;
+    let tools = [Tool {
+        name: "show".into(),
+        description: "Show".into(),
+        parameters: json!({}),
+    }];
+    assert!(client.live_audio("s", "Active", &tools).await.is_err());
+    model.input.push(Modality::LiveAudio);
+    assert!(
+        serde_json::from_value::<Part>(json!({"type":"microphone","data":"AQIDBA=="})).is_err()
+    );
+    for case in ["cancel", "gap", "corrupt", "settings", "destination"] {
+        let user = async {
+            let route = Client::new(&model, None, Some("test"))?;
+            let live = route.live_audio("s", "Active", &tools).await?;
+            let data = if case == "corrupt" { [2, 1] } else { [1, 2] };
+            let live = live.append(0, &data).await?;
+            if case == "gap" {
+                assert!(live.append(4, &data).await.is_err());
+            } else if case != "cancel" {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                assert!(tx.send(live).is_ok());
+                let take = Microphone::new("s".into(), model.base_url.clone(), clip(), Some(rx));
+                let key = if case == "destination" {
+                    "changed"
+                } else {
+                    "test"
+                };
+                let client = Client::for_agent(
+                    &model,
+                    None,
+                    Some(key),
+                    vec![Part::Microphone(take)],
+                    false,
+                )?;
+                let prompt = Prompt {
+                    instructions: if case == "settings" {
+                        "Changed"
+                    } else {
+                        "Active"
+                    },
+                    tools: &tools,
+                    user: "Request",
+                    history: &[],
+                    exchanges: &VecDeque::new(),
+                    observation: None,
+                };
+                let result = client.stream("s", &prompt).await;
+                if case == "destination" {
+                    assert!(result.is_err());
+                } else {
+                    assert!(matches!(result?.next().await?, Event::Done { .. }));
+                }
+            }
+            anyhow::Ok(())
+        };
+        let peer = async {
+            let (mut ws, _) = accept(&server).await?;
+            assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            assert!(!matches!(
+                ws.next().await,
+                Some(Ok(Message::Text(_) | Message::Binary(_)))
+            ));
+            if matches!(case, "corrupt" | "settings") {
+                let (mut fresh, _) = accept(&server).await?;
+                assert_eq!(read(&mut fresh).await?["type"], "conversation.item.create");
+                assert_eq!(read(&mut fresh).await?["audio"], "AQIDBA==");
+                assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.commit");
+                generate(&mut fresh).await?;
+                send(&mut fresh, done(call())).await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::try_join!(user, peer)
+        })
+        .await??;
+    }
     Ok(())
 }
 
