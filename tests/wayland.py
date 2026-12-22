@@ -33,6 +33,8 @@ def window():
     win = Gtk.Window(title="Wayland input fixture")
     win.set_decorated(False)
     view = Gtk.DrawingArea()
+    monitors = {m.get_connector(): m for m in Gdk.Display.get_default().get_monitors()}
+    dual = len(monitors) == 2
 
     def painted(_, clock, width, height):
         # The drawing callback runs before GTK commits the surface. Wait
@@ -40,19 +42,22 @@ def window():
         print("size", width, height)
         return GLib.SOURCE_REMOVE
 
-    def draw(_, context, width, height):
+    def draw(area, context, width, height):
         for x, y, rgb in [(0, 0, (1, 0, 0)), (1, 0, (0, 1, 0)),
                           (0, 1, (0, 0, 1)), (1, 1, (1, 1, 0))]:
             context.set_source_rgb(*rgb)
             context.rectangle(x * width / 2, y * height / 2, width / 2, height / 2)
             context.fill()
-        view.add_tick_callback(painted, width, height)
+        area.add_tick_callback(painted, width, height)
+
+    def clicks(area, prefix=""):
+        click = Gtk.GestureClick()
+        for kind in ("pressed", "released"):
+            click.connect(kind, lambda _, n, x, y, k=kind: print(prefix + k, x, y))
+        area.add_controller(click)
 
     view.set_draw_func(draw)
-    click = Gtk.GestureClick()
-    for kind in ("pressed", "released"):
-        click.connect(kind, lambda _, n, x, y, k=kind: print(k, x, y))
-    view.add_controller(click)
+    clicks(view, "HEADLESS-1 " if dual else "")
     motion = Gtk.EventControllerMotion()
     motion.connect("enter", lambda _, x, y: print("enter", x, y))
     view.add_controller(motion)
@@ -64,13 +69,26 @@ def window():
         "key", Gdk.keyval_to_unicode(key), int(mods & Gdk.ModifierType.CONTROL_MASK)))
     win.add_controller(keys)
     win.set_child(view)
-    win.fullscreen()
+    if dual:
+        win.fullscreen_on_monitor(monitors["HEADLESS-1"])
+    else:
+        win.fullscreen()
     win.present()
-    # Show another tiled toplevel only after measuring the full output.
-    # Sway keeps keyboard focus there until a press activates the canvas.
     other = Gtk.Window(title="Other window")
     other.set_decorated(False)
-    other.set_child(Gtk.Entry())
+    if dual:
+        # Bind each event log to its own fullscreen surface. The two
+        # screenshots can share a desktop pixel but use different scales.
+        second = Gtk.DrawingArea()
+        second.set_draw_func(draw)
+        clicks(second, "HEADLESS-2 ")
+        other.set_child(second)
+        other.fullscreen_on_monitor(monitors["HEADLESS-2"])
+        other.present()
+    else:
+        # Show another tiled toplevel only after measuring the full output.
+        # Sway keeps keyboard focus there until a press activates the canvas.
+        other.set_child(Gtk.Entry())
 
     def command(*_):
         if sys.stdin.readline().strip() == "split":
@@ -94,16 +112,20 @@ def wait_for(observe, process):
 
 
 @contextmanager
-def desktop(root):
+def desktop(root, overlap=False):
     # Sway creates both sockets under the new private directory. The only
     # management request sent to it is exit. Every desktop action under
     # test goes through the CLI or the in-process Rust library.
     config = root / "sway.conf"
+    outputs = ["output HEADLESS-1 mode 1280x800 position 0 0 scale 1"]
+    if overlap:
+        outputs = ["output HEADLESS-1 mode 1280x800 position 0 0 scale 2",
+                   "output HEADLESS-2 mode 1280x800 position 600 0 scale 1"]
     config.write_text("xwayland disable\nswaybg_command -\ndefault_border none\nfocus_follows_mouse no\n"
-                      "output HEADLESS-1 mode 1280x800 position 0 0 scale 1\n")
+                      + "\n".join(outputs) + "\n")
     env = dict(HOME=str(root), XDG_RUNTIME_DIR=str(root), XDG_SESSION_TYPE="wayland",
                XDG_CURRENT_DESKTOP="sway", PATH=os.environ["PATH"], LANG="C.UTF-8",
-               WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="pixman",
+               WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS=str(len(outputs)), WLR_RENDERER="pixman",
                WLR_LIBINPUT_NO_DEVICES="1", GTK_A11Y="none", GDK_BACKEND="wayland",
                GSK_RENDERER="cairo", GSETTINGS_BACKEND="memory")
     with subprocess.Popen(["sway", "-c", config], env=env, cwd=root) as compositor:
@@ -122,6 +144,8 @@ def desktop(root):
                         except AssertionError as error:
                             raise AssertionError((event, events.read_text())) from error
                     received("size 1280 800")
+                    if overlap:
+                        received("size 640 400")
                     def split():
                         app.stdin.write(b"split\n")
                         app.stdin.flush()
@@ -192,6 +216,32 @@ def exercise(binary, env, received):
         received(f"key {ord(char)} 0")
 
 
+def exercise_overlap(binary, root):
+    # Both local targets translate to the desktop pixel (820, 310).
+    # A scaled virtual pointer must reach different GTK surfaces. Reject
+    # an ambiguous move or drag before even a partial press can escape.
+    root.mkdir(mode=0o700)
+    with desktop(root, overlap=True) as (env, received, _):
+        expected = []
+
+        def click(display, pixel, x, y):
+            invoke(binary, env, "--once", "--display", display, "click", str(pixel), "310")
+            for phase in ("pressed", "released"):
+                expected.append(f"{display} {phase} {x}.0 {y}.0")
+                received(expected[-1])
+
+        click("HEADLESS-1", 820, 410, 155)
+        for args in [("move", "820", "310"), ("drag", "300", "200", "1500", "200"),
+                     ("--display", "HEADLESS-1", "move", "1220", "310"),
+                     ("--display", "HEADLESS-2", "move", "10", "155")]:
+            reply = invoke(binary, env, "--once", *args, fail=True)
+            assert "ambiguous" in reply["error"] or "overlaps" in reply["error"], reply
+        click("HEADLESS-2", 220, 220, 310)
+        events = (root / "events").read_text().splitlines()
+        assert [line for line in events if line.startswith("HEADLESS-")] == expected, events
+        log(wayland_overlap="ok", targets=expected)
+
+
 def measure(binary, env, count, idle):
     # Use the same session and JPEG delivery on both paths. Include
     # process startup in each --once sample. Service CPU excludes the
@@ -258,6 +308,7 @@ def main():
             received("pressed 131.0 212.0")
             received("released 398.0 577.0")
             log(wayland="ok", screen=(1280, 800), path=env["PATH"])
+        exercise_overlap(binary, root / "overlap")
 
 
 if __name__ == "__main__":
