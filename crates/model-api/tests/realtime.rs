@@ -764,3 +764,121 @@ async fn reject_insecure_routes_and_unrepresentable_media_offline() -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interruption() -> Result<()>
+{
+    use cyberhand_model_api::DuplexEvent::*;
+    let (server, mut model) = fixture().await?;
+    model.input.push(Modality::LiveAudio);
+    let peer = tokio::spawn(async move {
+        let (mut ws, mut config) = accept(&server).await?;
+        assert_eq!(config["voice"], "Tina");
+        assert_eq!(config["modalities"], json!(["text", "audio"]));
+        assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+        assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
+        let update = read(&mut ws).await?;
+        config["turn_detection"] = update["session"]["turn_detection"].clone();
+        assert_eq!(config["turn_detection"]["type"], "server_vad");
+        send(
+            &mut ws,
+            json!({"type":"input_audio_buffer.committed","item_id":"old"}),
+        )
+        .await?;
+        send(&mut ws, json!({"type":"session.updated","session":config})).await?;
+        assert_eq!(read(&mut ws).await?["audio"], STANDARD.encode([1u8; 1280]));
+        assert_eq!(read(&mut ws).await?["image"], STANDARD.encode([2u8; 36]));
+        for (id, ms) in [("a", 0), ("b", 40)] {
+            send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":id,"audio_start_ms":ms})).await?;
+            if id == "b" {
+                // Even a completed old tool must be ignored after barge-in.
+                send(
+                    &mut ws,
+                    json!({"type":"response.audio.delta","response_id":"a","delta":"AAAA"}),
+                )
+                .await?;
+                let mut old = done(call());
+                old["response"]["id"] = json!("a");
+                send(&mut ws, old).await?;
+            }
+            send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":id,"audio_end_ms":ms+40})).await?;
+            send(
+                &mut ws,
+                json!({"type":"input_audio_buffer.committed","item_id":id}),
+            )
+            .await?;
+            send(
+                &mut ws,
+                json!({"type":"response.created","response":{"id":id}}),
+            )
+            .await?;
+            send(
+                &mut ws,
+                json!({"type":"response.audio.delta","response_id":id,"delta":"AQI="}),
+            )
+            .await?;
+            if id == "a" {
+                assert_eq!(read(&mut ws).await?["audio"], STANDARD.encode([3u8; 1280]));
+            }
+        }
+        send(
+            &mut ws,
+            json!({"type":"response.audio.done","response_id":"b"}),
+        )
+        .await?;
+        send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed","output":[
+            {"type":"message","role":"assistant","status":"completed","content":[{"type":"audio","transcript":"hello"}]}
+        ]}})).await?;
+        anyhow::Ok(())
+    });
+    let client = Client::new(&model, None, Some("test"))?;
+    let history = [Exchange::user(vec![Arc::new(Part::Audio {
+        mime: "audio/wav".into(),
+        data: clip(),
+    })])];
+    let (mut tx, mut rx) = client
+        .duplex("s", "Tina", "talk", &[], &history, true)
+        .await?;
+    assert!(tx.image(&[1]).await.is_err());
+    tx.audio(0, &[1u8; 1280]).await?;
+    tx.image(&[2u8; 36]).await?;
+    assert!(tx.audio(0, &[1u8; 1280]).await.is_err());
+    for ms in [0, 40] {
+        assert!(matches!(rx.next().await?,Speaking{start_ms} if start_ms==ms));
+        assert!(matches!(rx.next().await?,Committed{end_ms} if end_ms==ms+40));
+        assert!(matches!(rx.next().await?,Audio(bytes) if bytes==[1,2]));
+        if ms == 0 {
+            tx.audio(640, &[3u8; 1280]).await?;
+        }
+    }
+    assert!(
+        matches!(rx.next().await?,Completed{transcript,calls,..} if transcript=="hello" && calls.is_empty())
+    );
+    peer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplex_does_not_downgrade_permissions_or_accept_disabled_interruption() -> Result<()> {
+    let (server, mut model) = fixture().await?;
+    let open = async |m: &Model| {
+        Client::new(m, None, Some("test"))?
+            .duplex("s", "Tina", "talk", &[], &[], true)
+            .await
+    };
+    assert!(open(&model).await.is_err());
+    model.input.push(Modality::LiveAudio);
+    model.output = vec![Modality::Text];
+    assert!(open(&model).await.is_err());
+    model.output.push(Modality::LiveAudio);
+    let peer = tokio::spawn(async move {
+        let mut ws = tokio_tungstenite::accept_async(server.accept().await?.0).await?;
+        send(&mut ws, json!({"type":"session.created"})).await?;
+        let mut config = read(&mut ws).await?["session"].clone();
+        config["turn_detection"]["interrupt_response"] = json!(false);
+        send(&mut ws, json!({"type":"session.updated","session":config})).await
+    });
+    assert!(open(&model).await.is_err());
+    peer.await??;
+    Ok(())
+}

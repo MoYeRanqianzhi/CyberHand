@@ -1,6 +1,5 @@
-//! Qwen Realtime with explicit, host-controlled turns. Each inference owns
-//! one socket so an expired observation, cancelled turn or compacted prefix
-//! cannot survive in a provider session. No background reader outlives it.
+//! Manual turns own one socket per inference. A full-duplex conversation
+//! keeps both halves of an explicitly admitted connection for multiple turns.
 use super::{
     Api, Client, Exchange, MAX_RESPONSE, Observation, Part, Prompt, Stream, decode::Decoder,
 };
@@ -23,6 +22,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
+mod duplex;
+pub use duplex::{DuplexEvent, DuplexInput, DuplexOutput};
 mod microphone;
 pub use microphone::{LiveAudio, Microphone};
 mod video;
@@ -48,8 +49,29 @@ fn authorization(key: Option<&str>) -> Result<HeaderMap> {
     Ok(headers)
 }
 
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn envelope(mut event: Value) -> Message {
+    event["event_id"] = json!(uuid::Uuid::new_v4().simple().to_string());
+    Message::Text(event.to_string().into())
+}
+
+fn parse(data: &str) -> Result<Value> {
+    let event: Value = serde_json::from_str(data)
+        .ok()
+        .context("invalid realtime event")?;
+    ensure!(event["type"].is_string(), "missing realtime event type");
+    if event["type"] == "error" || !event["error"].is_null() {
+        if super::decode::overflow(&event["error"]) {
+            return Err(super::ContextOverflow.into());
+        }
+        bail!("realtime service rejected request");
+    }
+    Ok(event)
+}
+
 pub(super) struct Session {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    socket: Socket,
     deadline: Instant,
     remaining: usize,
     response_id: Option<String>,
@@ -96,15 +118,19 @@ impl Session {
             session.receive().await?["type"] == "session.created",
             "missing realtime session"
         );
-        // Manual mode prevents a pause in a recording from starting a second
-        // generation. Disable the provider's separate automatic ASR as well.
+        // Never allow automatic generation on a manual request or ASR
+        // on either path. Live detection needs explicit acknowledgement.
         session
             .send(json!({"type":"session.update","session":settings}))
             .await?;
         let ack = session.receive().await?;
         ensure!(
             ack["type"] == "session.updated"
-                && ack["session"]["turn_detection"].is_null()
+                && if settings["turn_detection"].is_null() {
+                    ack["session"]["turn_detection"].is_null()
+                } else {
+                    duplex::enabled(&ack["session"])
+                }
                 && ack["session"]["input_audio_transcription"].is_null()
                 && ack["session"]["modalities"] == settings["modalities"],
             "unexpected realtime session settings"
@@ -112,16 +138,12 @@ impl Session {
         Ok(session)
     }
 
-    async fn send(&mut self, mut event: Value) -> Result<()> {
-        event["event_id"] = json!(uuid::Uuid::new_v4().simple().to_string());
-        timeout_at(
-            self.deadline,
-            self.socket.send(Message::Text(event.to_string().into())),
-        )
-        .await
-        .context("realtime upload timed out")?
-        .ok()
-        .context("realtime send failed")
+    async fn send(&mut self, event: Value) -> Result<()> {
+        timeout_at(self.deadline, self.socket.send(envelope(event)))
+            .await
+            .context("realtime upload timed out")?
+            .ok()
+            .context("realtime send failed")
     }
 
     async fn receive(&mut self) -> Result<Value> {
@@ -141,17 +163,7 @@ impl Session {
                 Message::Ping(_) | Message::Pong(_) => continue,
                 _ => bail!("unexpected end of realtime stream"),
             };
-            let event: Value = serde_json::from_str(&data)
-                .ok()
-                .context("invalid realtime event")?;
-            ensure!(event["type"].is_string(), "missing realtime event type");
-            if event["type"] == "error" || !event["error"].is_null() {
-                if super::decode::overflow(&event["error"]) {
-                    return Err(super::ContextOverflow.into());
-                }
-                bail!("realtime service rejected request");
-            }
-            return Ok(event);
+            return parse(&data);
         }
     }
 

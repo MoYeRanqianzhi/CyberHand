@@ -14,7 +14,8 @@ pub use content::{Part, UnsupportedModality};
 use cyberhand_config::{LanguageApi as Api, Modality, Model, Route};
 pub use decode::MAX_CALLS;
 pub use realtime::{
-    LiveAudio, LiveBatch, LiveObservation, LiveScreen, Microphone, REALTIME_FRAME_BYTES,
+    DuplexEvent, DuplexInput, DuplexOutput, LiveAudio, LiveBatch, LiveObservation, LiveScreen,
+    Microphone, REALTIME_FRAME_BYTES,
 };
 pub use request::image_url;
 use reqwest::{
@@ -263,6 +264,7 @@ pub struct Client {
     // File inputs, speech, summaries and other clients never inherit it.
     supports_live_video: bool,
     supports_live_audio: bool,
+    live_audio_output: bool,
     screen_request: Option<realtime::ScreenRequest>,
     effort: Option<String>,
     max_tokens: Option<u32>,
@@ -393,6 +395,7 @@ impl Client {
             audio_output: model.output.contains(&Modality::Audio),
             supports_live_video: model.supports_input(Modality::LiveVideo),
             supports_live_audio: model.supports_input(Modality::LiveAudio),
+            live_audio_output: model.output.contains(&Modality::LiveAudio),
             screen_request: None,
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
