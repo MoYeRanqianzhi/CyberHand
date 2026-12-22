@@ -11,6 +11,7 @@ use cyberhand_computer_use::{
     Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
 };
 mod agent_input;
+mod mcp;
 mod resident;
 use serde_json::{Value, json};
 use std::{env, io::Write, time::Duration};
@@ -22,6 +23,18 @@ enum Cli {
     Install(crate::install::Command),
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
+    /// Serve read-only display and screenshot tools over MCP stdio.
+    #[command(
+        after_help = "Configure a trusted host to start the executable with args [\"mcp\"].
+The screenshot tool returns JPEG image content to that call. No screenshot
+files are written. The host may store or transmit the returned images.
+Use the returned session UUID to select a desktop task explicitly."
+    )]
+    Mcp {
+        /// Return pixels without displaying a cursor, if user policy permits.
+        #[arg(long)]
+        no_cursor: bool,
+    },
     /// Use the built-in agent for reasoning, tools and desktop delegation.
     #[command(after_help = r#"Examples
   cyberhand agent "Review the attached changes" "@changes.diff"
@@ -217,6 +230,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             *out = json!({"default": catalog.exec.model,"agent":catalog.agent.model, "models": catalog.models});
             Ok(())
         }
+        Cli::Mcp { no_cursor } => mcp::serve(home, no_cursor).await,
         Cli::Use {
             options,
             once,
@@ -335,6 +349,15 @@ pub fn run_cli() {
         }
         Err(e) => Err(anyhow::anyhow!(e.to_string())),
     };
+    // Stdio is a protocol stream throughout the MCP process lifetime.
+    // In particular, do not emit a CLI receipt at EOF or on interruption.
+    if entry.as_deref() == Some("mcp") {
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = &result {
         out["status"] = json!("error");
         if let Some(err) = e.downcast_ref::<agent::UnsupportedModality>() {

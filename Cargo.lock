@@ -865,6 +865,7 @@ name = "cyberhand-cli"
 version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "cyberhand-agent-core",
  "cyberhand-computer-use",

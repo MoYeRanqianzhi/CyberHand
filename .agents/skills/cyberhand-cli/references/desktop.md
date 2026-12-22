@@ -20,6 +20,16 @@ cyberhand use screenshot --base64
 
 Open the returned JPEG `path`. The default is a unique temporary file. `--output` takes a new filename. `--base64` returns `jpeg_base64` in memory.
 
+### Receive an image in the current turn
+
+If the host supports MCP images, configure a local stdio server with the absolute CyberHand executable as `command` and `["mcp"]` as `args`. On X11 forward `DISPLAY` and `XAUTHORITY` if the client filters them. The server only offers `list_displays` and `screenshot`. It does not operate the desktop. Use `use` or `exec` for actions.
+
+Call `screenshot` with `{}` for the primary screen, or `{"display":"ID","region":[120,80,640,360]}`. Read the image block directly and the JSON text block for coordinates, dimensions and the task UUID. Pass that UUID in `session` to capture again, or give it to the CLI with `--session`. Use `resume:true` only for an identified conversation. A shared host without an ID requires an explicit UUID. Avoid sending Base64 as chat text or editing an active conversation log. The host can retain images.
+
+To allow simultaneous observations from different tasks, use `["mcp","--no-cursor"]` or `cyberhand use --no-cursor screenshot` if the user's cursor policy permits it. Never assume a busy operation was not delivered. Check the application state before retrying any input.
+
+### Map coordinates
+
 Full screenshots default to the primary display. Pointer actions use desktop pixels. Add the image's `origin` to the target in the original `width` and `height`. With `--display ID`, use local pixels and add only the region offset for crops. Repeat the display flag on each call. Keyboard input follows focus.
 
 ## Act

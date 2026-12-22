@@ -1,0 +1,427 @@
+//! Read-only stdio bridge. Return a screenshot as an image on the request
+//! that asked for it. No host session file is opened, no prompt is submitted,
+//! and no string is ever executed as a command.
+use super::resident;
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cyberhand_computer_use::{
+    Action, Computer, Options, Request, Response,
+    desktop::{Cancellation, Region},
+    ipc::MAX_REQUEST,
+    session,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    env,
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+};
+
+const CURRENT: &str = "2025-11-25";
+const STATELESS: &str = "2026-07-28";
+const VERSIONS: [&str; 4] = [CURRENT, "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_PENDING: usize = 8;
+const MAX_IMAGE: usize = 32 << 20;
+
+fn server_info() -> Value {
+    json!({"name":"cyberhand","version":env!("CARGO_PKG_VERSION")})
+}
+
+fn catalog() -> Value {
+    json!({"tools":[
+        {"name":"screenshot",
+         "description":"See the current desktop as a JPEG image with its pixel dimensions, absolute origin and CyberHand task UUID. Primary display by default. Each call starts a new task unless a session or resume is requested.",
+         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+            "display":{"type":"string","description":"Output ID from list_displays. Makes region coordinates local to this output."},
+            "region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,
+                "description":"[x,y,width,height] in physical pixels on one output. Without display, x and y are signed desktop coordinates."},
+            "session":{"type":"string","description":"An existing CyberHand desktop task UUID. Omit resume when supplying it."},
+            "resume":{"type":"boolean","description":"Reuse this identified conversation's last task. If unknown, supply its CyberHand session instead."}
+         }},
+         "annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"list_displays","description":"List the available display IDs, primary flag, origins and pixel dimensions. Does not start a task.",
+         "inputSchema":{"type":"object","additionalProperties":false,"properties":{}},
+         "annotations":{"readOnlyHint":true,"openWorldHint":false}}
+    ]})
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Screenshot {
+    display: Option<String>,
+    region: Option<[i32; 4]>,
+    session: Option<String>,
+    resume: bool,
+}
+
+// A client may serve many conversations through one long-lived server.
+// Prefer request metadata to a variable inherited when the server started.
+// The ID is only a history index, never a path or an authorization token.
+fn caller(client: &str, meta: &Value) -> Result<String> {
+    let name = client.to_ascii_lowercase();
+    let keys: &[&str] = if name.contains("codex") {
+        if let Some(value) = meta.get("threadId") {
+            let id = value.as_str().context("invalid thread ID")?;
+            ensure!(
+                !id.trim().is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control),
+                "invalid thread ID"
+            );
+            return Ok(format!("CODEX_THREAD_ID:{id}"));
+        }
+        &["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
+    } else if name == "pi" || name.starts_with("pi-") {
+        &["PI_SESSION_ID"]
+    } else if name.contains("claude") {
+        &["CLAUDE_CODE_SESSION_ID"]
+    } else if name.contains("opencode") {
+        &["OPENCODE_SESSION_ID"]
+    } else if name.contains("gemini") {
+        &["GEMINI_SESSION_ID"]
+    } else if name == "dsh" || name.contains("deepseek") {
+        &["DSH_SESSION_ID"]
+    } else {
+        &[]
+    };
+    Ok(session::caller(|key| {
+        keys.contains(&key).then(|| env::var(key).ok()).flatten()
+    }))
+}
+
+fn request(client: &str, mut params: Value, no_cursor: bool) -> Result<Request> {
+    let args = match params.get_mut("arguments") {
+        None => json!({}),
+        Some(value) if value.is_object() => value.take(),
+        _ => bail!("arguments must be an object"),
+    };
+    match params["name"].as_str() {
+        Some("list_displays") => {
+            ensure!(args == json!({}), "list_displays takes no arguments");
+            Request::for_caller(Action::ListDisplays, Options::default(), String::new())
+        }
+        Some("screenshot") => {
+            let shot: Screenshot =
+                serde_json::from_value(args).context("invalid screenshot arguments")?;
+            ensure!(
+                !(shot.resume && shot.session.is_some()),
+                "choose session or resume"
+            );
+            let action = match shot.region {
+                Some([x, y, width, height]) => {
+                    ensure!(
+                        width > 0 && height > 0,
+                        "expected a positive width and height"
+                    );
+                    Action::ScreenshotRegion(Region {
+                        at: [x, y],
+                        size: [width, height],
+                    })
+                }
+                None => Action::Screenshot,
+            };
+            Request::for_caller(
+                action,
+                Options {
+                    session: shot.session,
+                    resume: shot.resume,
+                    display: shot.display,
+                    no_cursor,
+                    ..Options::default()
+                },
+                caller(client, &params["_meta"])?,
+            )
+        }
+        _ => bail!("unknown desktop tool"),
+    }
+}
+
+// Write through a small buffer to avoid a second complete copy of a
+// potentially large image when serializing the enclosing JSON document.
+fn send(message: Value) -> Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut out, &message)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn error(id: Value, code: i32, message: &str) -> Result<()> {
+    send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+}
+
+fn reply(id: Value, result: Value) -> Result<()> {
+    let mut envelope = json!({"jsonrpc":"2.0","id":id});
+    envelope["result"] = result;
+    send(envelope)
+}
+
+fn content(response: Response) -> Value {
+    let mut info = response.info;
+    let mut blocks = Vec::with_capacity(2);
+    if let Some(data) = response.jpeg {
+        if data.len() > MAX_IMAGE {
+            info["status"] = json!("error");
+            info["error"] = json!("screenshot exceeds 32 MiB, request a smaller region");
+        } else {
+            let mut image = json!({"type":"image","mimeType":"image/jpeg"});
+            image["data"] = Value::String(STANDARD.encode(data));
+            blocks.push(image);
+        }
+    }
+    blocks.push(json!({"type":"text","text":info.to_string()}));
+    let mut result = json!({"isError":info["status"]!="ok"});
+    result["content"] = Value::Array(blocks);
+    result
+}
+
+struct Call {
+    id: Value,
+    stateless: bool,
+    request: Request,
+    cancel: Cancellation,
+}
+
+#[derive(Default)]
+struct Server {
+    no_cursor: bool,
+    client: Option<String>,
+    initialized: bool,
+    queue: VecDeque<Call>,
+}
+
+impl Server {
+    fn receive(&mut self, line: &[u8], running: Option<(&Value, &Cancellation)>) -> Result<()> {
+        if line.len() > MAX_REQUEST {
+            return error(Value::Null, -32600, "MCP request exceeds 512 KiB");
+        }
+        let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
+            return error(Value::Null, -32700, "Invalid JSON");
+        };
+        if message["jsonrpc"] != "2.0" || !message["method"].is_string() {
+            return error(Value::Null, -32600, "Invalid JSON-RPC request");
+        }
+        let params = message
+            .get_mut("params")
+            .map(Value::take)
+            .unwrap_or_else(|| json!({}));
+        let method = message["method"].as_str().unwrap();
+        let Some(id) = message.get("id") else {
+            // Never answer notifications, including unknown extensions.
+            match method {
+                "notifications/initialized" if self.client.is_some() => self.initialized = true,
+                "notifications/cancelled" => {
+                    let target = &params["requestId"];
+                    if let Some((_, signal)) = running.filter(|(id, _)| *id == target) {
+                        signal.cancel();
+                    }
+                    self.queue.retain(|call| call.id != *target);
+                }
+                _ => (),
+            }
+            return Ok(());
+        };
+        if !(id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| s.len() <= 4096)) {
+            return error(
+                Value::Null,
+                -32600,
+                "Expected an integer or string request ID",
+            );
+        }
+        if running.is_some_and(|(current, _)| current == id)
+            || self.queue.iter().any(|c| c.id == *id)
+        {
+            return error(Value::Null, -32600, "Duplicate active request ID");
+        }
+        let id = id.clone();
+        if !params.is_object() {
+            return error(id, -32602, "Expected an object for params");
+        }
+        if method == "ping" {
+            return reply(id, json!({}));
+        }
+        if method == "initialize" {
+            if self.client.is_some() {
+                return error(id, -32600, "Already initialized");
+            }
+            let (Some(version), Some(client)) = (
+                params["protocolVersion"].as_str(),
+                params["clientInfo"]["name"].as_str(),
+            ) else {
+                return error(id, -32602, "Missing client name or protocol version");
+            };
+            let version = if VERSIONS.contains(&version) {
+                version
+            } else {
+                CURRENT
+            };
+            self.client = Some(client.into());
+            return reply(
+                id,
+                json!({"protocolVersion":version,
+                "serverInfo":server_info(),"capabilities":{"tools":{}}}),
+            );
+        }
+
+        // Stateless clients include metadata with every request and can
+        // list or call tools immediately. Never cache that client identity.
+        let meta = &params["_meta"];
+        let version = meta.get("io.modelcontextprotocol/protocolVersion");
+        let stateless = version.is_some();
+        let client = if let Some(version) = version {
+            if version != STATELESS {
+                return error(id, -32022, "Unsupported stateless MCP version");
+            }
+            if method == "server/discover" {
+                return reply(
+                    id,
+                    json!({"resultType":"complete","supportedVersions":[STATELESS],
+                    "capabilities":{"tools":{}},
+                    "cacheScope":"private","ttlMs":0,
+                    "_meta":{"io.modelcontextprotocol/serverInfo":server_info()}}),
+                );
+            }
+            let Some(name) = meta["io.modelcontextprotocol/clientInfo"]["name"].as_str() else {
+                return error(id, -32602, "Missing client information");
+            };
+            name.to_owned()
+        } else if self.initialized {
+            self.client.as_ref().unwrap().clone()
+        } else {
+            return error(id, -32002, "MCP server is not initialized");
+        };
+        match method {
+            "tools/list" if params.get("cursor").is_some_and(|c| !c.is_null()) => {
+                error(id, -32602, "No further tools")
+            }
+            "tools/list" => {
+                let mut tools = catalog();
+                if stateless {
+                    tools["resultType"] = json!("complete");
+                    tools["ttlMs"] = json!(0);
+                    tools["cacheScope"] = json!("private");
+                }
+                reply(id, tools)
+            }
+            "tools/call" => {
+                if self.queue.len() + usize::from(running.is_some()) >= MAX_PENDING {
+                    return error(id, -32000, "Too many pending desktop observations");
+                }
+                match request(&client, params, self.no_cursor) {
+                    Ok(request) => {
+                        self.queue.push_back(Call {
+                            id,
+                            stateless,
+                            request,
+                            cancel: Cancellation::default(),
+                        });
+                        Ok(())
+                    }
+                    Err(e) => error(id, -32602, &format!("{e:#}")),
+                }
+            }
+            _ => error(id, -32601, "Method not found"),
+        }
+    }
+}
+
+/// A single computer retains the short-lived native capture resources.
+/// Poll input while the native reader is working, so a cancellation can
+/// suppress both queued work and delivery of an in-flight observation.
+pub(super) async fn serve(home: PathBuf, no_cursor: bool) -> Result<()> {
+    let computer = Computer::new(home)?;
+    let mut lines = resident::input()?;
+    let mut server = Server {
+        no_cursor,
+        ..Server::default()
+    };
+    loop {
+        if let Some(call) = server.queue.pop_front() {
+            let future = computer.execute_cancellable(call.request, &call.cancel);
+            tokio::pin!(future);
+            loop {
+                tokio::select! {
+                    answer = &mut future => {
+                        if !call.cancel.is_cancelled() {
+                            let mut result = content(answer);
+                            if call.stateless {
+                                result["resultType"] = json!("complete");
+                            }
+                            reply(call.id, result)?;
+                        }
+                        break;
+                    }
+                    line = lines.recv() => {
+                        let Some(line) = line else {
+                            call.cancel.cancel();
+                            return Ok(());
+                        };
+                        server.receive(&line?, Some((&call.id, &call.cancel)))?;
+                    }
+                }
+            }
+        } else if let Some(line) = lines.recv().await {
+            server.receive(&line?, None)?;
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_matches_the_exact_id_without_touching_other_work() -> Result<()> {
+        let mut server = Server::default();
+        let running = Cancellation::default();
+        let current = json!(1);
+        let queue = |id| Call {
+            id,
+            stateless: false,
+            request: Request::for_caller(Action::ListDisplays, Options::default(), String::new())
+                .unwrap(),
+            cancel: Cancellation::default(),
+        };
+        server.queue.push_back(queue(json!("1")));
+        server.queue.push_back(queue(json!(2)));
+        for id in [json!("unknown"), json!("1"), json!(1)] {
+            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                               "params":{"requestId":id}});
+            server.receive(&serde_json::to_vec(&cancel)?, Some((&current, &running)))?;
+            assert_eq!(running.is_cancelled(), id == 1);
+        }
+        assert_eq!(server.queue.len(), 1);
+        assert_eq!(server.queue[0].id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn task_identity_cannot_come_from_model_supplied_arguments() {
+        for args in [
+            json!({"caller":"a"}),
+            json!({"threadId":"a"}),
+            json!({"path":"screen.jpg"}),
+            json!({"_meta":{"threadId":"a"}}),
+            json!({"no_cursor":true}),
+            json!({"region":[-1,0,3]}),
+            json!({"region":[0,0,1,0]}),
+        ] {
+            assert!(
+                request(
+                    "codex-mcp-client",
+                    json!({"name":"screenshot","arguments":args}),
+                    false
+                )
+                .is_err()
+            );
+        }
+        assert!(caller("codex-mcp-client", &json!({"threadId":""})).is_err());
+        assert_eq!(caller("unknown", &json!({"threadId":"a"})).unwrap(), "");
+        assert_eq!(
+            caller("codex-mcp-client", &json!({"threadId":"a"})).unwrap(),
+            "CODEX_THREAD_ID:a"
+        );
+    }
+}

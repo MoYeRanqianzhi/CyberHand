@@ -47,6 +47,7 @@ cyberhand-computer-use.workspace = true
 cyberhand-config.workspace = true
 cyberhand-model-api.workspace = true
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 globset = { version = "0.4", default-features = false }

@@ -206,7 +206,7 @@ pub async fn serve() -> Result<()> {
 
 // Read on a separate thread so Ctrl+C can drop a pending IPC request without
 // waiting for another line. At most one additional bounded line can be queued.
-fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+pub(super) fn input() -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     std::thread::Builder::new()
         .name("cyberhand-input".into())

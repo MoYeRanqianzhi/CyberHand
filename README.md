@@ -521,6 +521,36 @@ with subprocess.Popen(
 
 CyberHand 不主动删除截图。系统可能随时回收临时文件，也可能长期保留。需要长期保存时用 `--output` 指定文件名，父目录必须存在，已有文件不会被覆盖。需要避免截图落盘时用 `--base64`，并避免记录标准输出。`exec` 内部的画面观察不写入截图目录。
 
+### 把截图直接送回当前对话
+
+支持 MCP 图片的 Agent 可以按需启动 `cyberhand mcp`，直接在当前工具结果中接收 JPEG。这个本地标准输入输出服务只提供 `list_displays` 和 `screenshot`。无需配置 CyberHand 模型、启动桌面常驻服务或改写宿主会话文件。图片会进入调用方的上下文，可能由宿主保存或发给其模型。仅向可信调用方开放。
+
+在使用 `mcpServers` 的客户端中加入下列条目。建议把 `command` 写成可执行文件的绝对路径。Pi 可给条目加 `"exposure":"direct"`，让工具直接出现在模型的工具列表。
+
+```json
+{
+  "mcpServers": {
+    "cyberhand": {"command":"cyberhand","args":["mcp"]}
+  }
+}
+```
+
+Codex 的 `config.toml` 示例。最后一行适用于 X11。其他客户端若默认过滤桌面环境变量，也需要通过其环境转发设置传入当前会话的 `DISPLAY` 和 `XAUTHORITY`。自定义数据目录时让 CLI 和 MCP 使用相同的 `CYBERHAND_HOME`。
+
+```toml
+[mcp_servers.cyberhand]
+command = "cyberhand"
+args = ["mcp"]
+env_vars = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "CYBERHAND_HOME"]
+```
+
+- `screenshot({})` 读取主屏。`screenshot({"display":"ID","region":[120,80,640,360]})` 按选中屏幕的局部坐标取图。不指定屏幕时，区域按全桌面坐标解释。成功时第一块为图片，第二块为含 `origin`、`width`、`height`、`display` 和 `session` 的 JSON 文本。单张 JPEG 上限 32 MiB，宿主可能有更小的限制。
+- 每次默认新建桌面任务。传 `{"session":"任务 UUID"}` 可继续指定任务，同一 UUID 也能交给 `use --session` 或 `exec --session`。MCP 进程忽略启动时的 `CYBERHAND_SESSION`。能识别调用方会话时可改用 `{"resume":true}`，例如 Codex 传入的 `threadId`。没有标识时请传任务 UUID，避免共享目录串话。
+- `mcp --no-cursor` 和 `use --no-cursor screenshot` 在用户允许隐藏光标时支持不同任务并发只读截图。带坐标光标的操作和物理输入仍然独占。同一任务不能由多个调用同时写入。
+- 若宿主不传图片块，改用上面的本机读图工具，或在调用端解码 `--base64`。不要把整段 Base64 当聊天文字，也不要向运行中的宿主 JSONL 追加记录。
+
+在隔离 X11 桌面，以 Codex CLI、Pi、Claude Code、DeepSeek Harness、OpenCode 和 Gemini CLI 连接本地模型协议对端，已验证新建和恢复对话后各用一次工具把图片送入下一次模型请求。复现方法和各客户端配置见 [跨客户端测试](tests/agent_screenshot.py)。此测试核对实际发送的图片和会话归属，未评估模型的识图准确率。
+
 ### 局部截图
 
 `--region X Y WIDTH HEIGHT` 由系统直接采集矩形内的像素。默认按全桌面坐标定位，允许负原点。指定 `--display ID` 时，`X Y` 从这块屏幕的左上角算起。宽高必须为正，矩形必须完整落在一块屏幕内。越界、跨屏或落入屏幕间隙都会报错。

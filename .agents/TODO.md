@@ -32,9 +32,9 @@
 
 ## 后续集成和分发
 
-- [ ] [核对 CLI 命令风格与跨进程读图方式](plan/agent-integration.md#通用-cli)。保留任何 Agent 都能使用的通用接口。
-- [ ] [先用少量 Agent 验证可选的会话传图](plan/agent-integration.md#首批验证)。建议从 Codex、Pi 开始，分别验证会话识别、恢复和当前轮读图。
-- [ ] [逐步覆盖主流 Agent](plan/agent-integration.md#后续适配)。包括 Claude Code、dsh、OpenCode、Gemini CLI 等，按实测能力补齐支持。
+- [x] [核对 CLI 命令风格与跨进程读图方式](plan/agent-integration.md#通用-cli)。保留临时路径、显式路径和内存传递，增加只读 stdio MCP。
+- [x] [验证可选的会话传图](plan/agent-integration.md#首批验证)。Codex、Pi 新建和恢复均已用真实客户端连接回环模型，核对当前轮图片。
+- [x] [逐步覆盖主流 Agent](plan/agent-integration.md#后续适配)。Claude Code、dsh、OpenCode、Gemini CLI 已按相同方法验证。
 - [x] [通过 C 接口嵌入桌面核心](plan/product-architecture.md#通过-c-接口嵌入桌面核心)。独立打包动态库、头文件及示例，C 与 Python 已验证进程内取图和资源释放，双屏、控件以及停止与取消在隔离桌面验证。
 - [ ] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。保持 CLI 单文件独立可用，确认嵌入方无需引入外壳依赖。
 

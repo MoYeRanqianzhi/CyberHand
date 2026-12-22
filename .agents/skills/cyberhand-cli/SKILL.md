@@ -11,6 +11,7 @@ Read the guide for the requested operation.
 | Goal | Example | Guide |
 | --- | --- | --- |
 | Choose each action yourself | `cyberhand use screenshot` | [Screens, input and accessibility](references/desktop.md) |
+| Receive an image in your current agent turn | Start `cyberhand mcp` from a trusted MCP client | [Image delivery](references/desktop.md#receive-an-image-in-the-current-turn) |
 | Keep a connection open | `cyberhand use daemon start`, then `cyberhand use connect` | [Resident service](references/resident.md) |
 | Delegate a screen task | `cyberhand exec "Find the delivery date"` | [Observation and handoff](references/exec.md) |
 | Run the main agent | `cyberhand agent "Compare @a.png and @b.png"` | [Messages, tools and results](references/agent.md) |
