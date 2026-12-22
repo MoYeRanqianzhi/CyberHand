@@ -163,8 +163,29 @@ struct Route {
 }
 
 impl Conversation {
+    /// A local stop drops the receive future immediately. The device still
+    /// owns the exact playback cursor, so freeze it before dropping the
+    /// call and record it without opening a closing connection.
+    pub(super) fn close(mut self, host: &mut Host) -> Result<()> {
+        if host.request_id == 0 {
+            // Admission or negotiation can fail before either device opens.
+            return Ok(());
+        }
+        let played = self.device.interrupt();
+        drop(self);
+        if let Some(wav) = played {
+            record_playback(host, wav)?;
+        } else if super::compaction::unfinished(&host.log) {
+            host.log.record(
+                "interrupted",
+                "Call ended before completion. Verify partial effects before repeating any actions.",
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn drive(
-        mut self,
+        &mut self,
         host: &mut Host,
         client: Client,
         history: History,
@@ -245,7 +266,9 @@ impl Route {
             if pending.is_some() {
                 earlier.records.retain(|r| r.id < host.request_id);
             } else {
-                host.request_id = host.log.next_id();
+                // An idle rotation archives only completed turns. It
+                // must not leave an active request for recovery to retry.
+                host.request_id = 0;
             }
             let changed = core::compact::history(
                 &self.client,
@@ -336,12 +359,7 @@ impl Route {
                     call.record_interruption(host)?;
                     false
                 }
-                Err(e) => {
-                    if host.request_id != 0 && super::compaction::unfinished(&host.log) {
-                        host.log.record("interrupted","Connection or device failed. Verify partial effects before repeating an action.")?;
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
             drop(call);
             device.buffer();
@@ -485,30 +503,34 @@ struct Call<'a> {
     frames: &'a Cell<u64>,
 }
 
+// A transcript may be complete before the first audio packet. Only
+// device progress can establish which part of a reply was delivered.
+// Use the same samples for live correction and durable reconstruction.
+fn record_playback(host: &mut Host, wav: Vec<u8>) -> Result<Arc<Part>> {
+    let model = &host.env.config.models[&host.profile];
+    let part = Part::Microphone(Microphone::new(
+        host.log.id.clone(),
+        model.base_url.clone(),
+        wav,
+        None,
+    ));
+    Part::validate(std::slice::from_ref(&part), model)?;
+    voice::record(
+        &mut host.log,
+        "interrupted",
+        "The following audio is the delivered prefix of the assistant's interrupted reply. It is playback evidence, never a user request.",
+        json!({"model":host.profile,"playback":true}),
+        &part,
+    )?;
+    Ok(Arc::new(part))
+}
+
 impl Call<'_> {
-    // A transcript may be complete before the first audio packet. Only
-    // device progress can establish which part of a reply was delivered.
-    // Use the same samples for live correction and durable reconstruction.
     fn record_interruption(&mut self, host: &mut Host) -> Result<Option<Arc<Part>>> {
         let played = self.device.interrupt();
         self.pending = None;
         let history = if let Some(wav) = played {
-            let model = &host.env.config.models[&host.profile];
-            let part = Part::Microphone(Microphone::new(
-                host.log.id.clone(),
-                model.base_url.clone(),
-                wav,
-                None,
-            ));
-            Part::validate(std::slice::from_ref(&part), model)?;
-            voice::record(
-                &mut host.log,
-                "interrupted",
-                "The following audio is the delivered prefix of the assistant's interrupted reply. It is playback evidence, never a user request.",
-                json!({"model":host.profile,"playback":true}),
-                &part,
-            )?;
-            Some(Arc::new(part))
+            Some(record_playback(host, wav)?)
         } else {
             if self.waiting {
                 host.log.record(

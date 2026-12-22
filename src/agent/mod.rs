@@ -844,7 +844,7 @@ impl Runtime for Host {
         );
     }
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
-        let details = json!({"pointers":self.pointers,"active_request":self.request_id,
+        let details = json!({"pointers":self.pointers,"active_request":(self.request_id != 0).then_some(self.request_id),
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
         let first = compaction::commit(&mut self.log, self.request_id, p, details)?;
@@ -888,7 +888,7 @@ async fn run_request(
     options: Options,
     message: Message,
     ui: Option<interaction::Interaction>,
-    duplex: Option<duplex::Conversation>,
+    mut duplex: Option<duplex::Conversation>,
 ) -> Result<Value> {
     let profile = options.model.unwrap_or_else(|| config.agent.model.clone());
     ensure!(
@@ -1063,7 +1063,7 @@ async fn run_request(
                     accepted = &mut admission => accepted.context("editor closed")??,
                 }
             }
-            if let Some(call) = duplex {
+            if let Some(call) = &mut duplex {
                 return tokio::select! {
                     biased;
                     result = stop => result,
@@ -1081,8 +1081,10 @@ async fn run_request(
     drop(local);
     // Drop active tasks first, then restore any pointer that was waiting
     // between tools. A text-only closing request must never retain input.
+    let closed = duplex.map(|call| call.close(&mut host)).transpose();
     let restored = env.computer.release_pointer();
     host.mcp.clear();
+    closed?;
     if !env.user_stopped() {
         env.mcp_retirement.drain().await;
         host.publish_prefix();
@@ -1098,9 +1100,6 @@ async fn run_request(
         // closing report on a second connection after microphone release.
         env.mcp_retirement.drain().await;
         restored?;
-        if host.request_id != 0 && compaction::unfinished(&host.log) {
-            host.log.record("interrupted","Call ended before completion. Verify partial effects before repeating any actions.")?;
-        }
         return Ok(
             json!({"status":"done","completed":true,"session":id,"model":profile,
             "usage":host.metrics.usage,"turns":host.metrics.turns,"compactions":host.metrics.compactions}),

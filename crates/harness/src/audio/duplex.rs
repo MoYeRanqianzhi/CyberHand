@@ -650,6 +650,12 @@ mod loopback {
     }
 
     #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_hangup_retains_the_played_prefix_without_a_closing_request() -> Result<()> {
+        exercise(Scenario::Hangup).await
+    }
+
+    #[tokio::test]
     #[ignore = "captures the primary display for a local loopback peer"]
     async fn duplex_recovers_speech_and_screen_after_a_failed_handshake() -> Result<()> {
         exercise(Scenario::Screen).await
@@ -668,6 +674,7 @@ mod loopback {
         BargeBudget,
         Preempt,
         Disconnect,
+        Hangup,
         Screen,
         Backlog,
     }
@@ -804,6 +811,14 @@ mod loopback {
             speech(&mut ws, "a", "unheard", if barge { 55000 } else { 42 }).await?;
             assert_eq!(observed.recv().await, Some("playing"));
             assert_eq!(observed.recv().await, Some("draining"));
+            if scenario == Scenario::Hangup {
+                control.stop();
+                assert!(matches!(
+                    ws.next().await,
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                ));
+                return Ok(());
+            }
             if scenario == Scenario::Disconnect {
                 ws.close(None).await?;
                 assert_eq!(observed.recv().await, Some("cancelled"));
@@ -1014,20 +1029,16 @@ mod loopback {
             assert_eq!(report.unwrap_err().to_string(), "duplex upload fell behind");
             return Ok(());
         }
-        if scenario == Scenario::Disconnect {
-            assert_eq!(report?["status"], "done");
-            let path = fs::read_dir(home.path().join("agent/sessions"))?
-                .find_map(|p| {
-                    p.ok()
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|s| s == "jsonl"))
-                })
-                .unwrap();
-            let log = fs::read_to_string(path)?;
-            assert!(log.contains("interrupted") && !log.contains("unheard"));
+        let report = report?;
+        if matches!(scenario, Scenario::Disconnect | Scenario::Hangup) {
+            assert_eq!(report["status"], "done");
+            let id = report["session"].as_str().unwrap();
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            assert_eq!(log.matches(r#""playback":true"#).count(), 1);
+            assert_eq!(log.matches(r#""role":"interrupted""#).count(), 1);
+            assert!(!log.contains("unheard"));
             return Ok(());
         }
-        let report = report?;
         if scenario == Scenario::Screen {
             let id = report["session"].as_str().unwrap();
             let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
