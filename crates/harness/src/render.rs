@@ -83,8 +83,9 @@ pub struct Canvas {
 }
 
 enum Presentation {
-    // The editor submits these pixels in its own surface. The menu
-    // needs a text texture, but no native window or independent clock.
+    // Wayland presents the menu inside the editor. Other desktops use
+    // separate windows and never need a texture-only presentation.
+    #[cfg(target_os = "linux")]
     Inline,
     Native {
         surface: Surface<'static>,
@@ -295,6 +296,7 @@ impl Canvas {
         let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
         let instance = &renderer.gpu.instance;
         let presentation = match &self.presentation {
+            #[cfg(target_os = "linux")]
             Presentation::Inline => unreachable!("only a window can own a panel"),
             Presentation::Native { config, .. } => {
                 #[cfg(windows)]
@@ -342,6 +344,7 @@ impl Canvas {
         }
         self.renderer.resize_text(line);
         match &mut self.presentation {
+            #[cfg(target_os = "linux")]
             Presentation::Inline => unreachable!("inline panels are rebuilt on resize"),
             Presentation::Native {
                 surface,
@@ -377,6 +380,7 @@ impl Canvas {
     /// A Wayland toplevel has no global origin. Put transient choices and
     /// file previews on the same surface so they cannot cover the editor,
     /// move to a different display, or take the text field's focus.
+    #[cfg(target_os = "linux")]
     pub fn inline(
         &self,
         size: PhysicalSize<u32>,
@@ -394,6 +398,7 @@ impl Canvas {
         PhysicalSize::new(self.renderer.text.width(), self.renderer.text.height())
     }
 
+    #[cfg(target_os = "linux")]
     pub fn draw_editor(
         &mut self,
         window: &Window,
@@ -422,6 +427,7 @@ impl Canvas {
 
     fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<()> {
         let (surface, config) = match &mut self.presentation {
+            #[cfg(target_os = "linux")]
             Presentation::Inline => return Ok(()),
             Presentation::Native {
                 surface,

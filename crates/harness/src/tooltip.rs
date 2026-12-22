@@ -156,6 +156,7 @@ impl Popup {
             info: contents.info,
             ..Default::default()
         };
+        #[cfg(target_os = "linux")]
         if crate::wayland() {
             frame.matte = true;
             parent.request_redraw();

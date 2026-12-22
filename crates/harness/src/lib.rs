@@ -483,9 +483,13 @@ impl Preview {
         self.frame.ripple = self.dropped.map_or(0., |start| {
             (1. - (now - start).as_secs_f32() / 0.65).max(0.)
         });
+        #[cfg(windows)]
+        self.canvas.draw(&self.frame)?;
+        #[cfg(target_os = "linux")]
         if wayland() && self.panel.popup.is_some() {
             self.panel.redraw(&mut self.line)?;
         }
+        #[cfg(target_os = "linux")]
         self.canvas.draw_editor(
             &self.window,
             size,
