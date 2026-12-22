@@ -11,7 +11,10 @@ use std::{
     io::{Cursor, Read},
     path::Path,
     rc::Rc,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc, Weak,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
 };
 
@@ -154,6 +157,10 @@ struct Slot {
 #[derive(Default)]
 pub struct Thumbnails {
     active: Option<(u64, Receiver<Decoded>)>,
+    // The worker alone owns the sender. Even when a hidden window drops
+    // its receiver, a new window can wait for that decode to finish
+    // without keeping a file, thread handle or result buffer alive.
+    worker: Weak<mpsc::Sender<Decoded>>,
     pending: bool,
     // Store failures as well. A corrupt file must not start a decoder
     // on every frame. IDs survive a reorder but never cross submissions.
@@ -161,6 +168,14 @@ pub struct Thumbnails {
 }
 
 impl Thumbnails {
+    /// A new surface needs fresh pixels, even if a parked path has the
+    /// same attachment ID. Only the one-at-a-time limit spans windows.
+    pub fn suspend(&mut self) {
+        self.active = None;
+        self.slots.fill_with(|| None);
+        self.pending = false;
+    }
+
     pub fn info(&self, id: u64) -> Option<&Info> {
         self.slots
             .iter()
@@ -200,6 +215,11 @@ impl Thumbnails {
             }
             self.active = None;
         }
+        // A dropped receiver never blocks a sender. Let its decoder
+        // release the full-size image before scheduling another one.
+        if self.worker.strong_count() != 0 {
+            return;
+        }
         self.pending = false;
         for card in cards.iter() {
             if self.info(card.id).is_some() {
@@ -212,6 +232,8 @@ impl Thumbnails {
             let png = file.png.clone();
             let kind = file.kind;
             let (tx, rx) = mpsc::channel();
+            let tx = Arc::new(tx);
+            self.worker = Arc::downgrade(&tx);
             if thread::Builder::new()
                 .name("thumbnail".into())
                 .spawn(move || {
@@ -317,6 +339,38 @@ mod tests {
         assert!(full.get_pixel(0, 0)[0] > 240);
         assert!(full.get_pixel(full.width() / 2, full.height() / 2)[1] > 240);
         assert!(decode(b"not a picture", &mut Info::default()).is_none());
+    }
+
+    #[test]
+    fn reopening_drops_cached_pixels_and_waits_for_the_previous_decoder() {
+        let mut input = Input::default();
+        assert!(input.attach(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/afterglow.webp")));
+        let id = input.files[0].id;
+        let mut cards = [Card::new(0, 0, id, Kind::Photo, false)];
+        // Hold a worker between starting a read and returning a result.
+        // No thread timing or filesystem speed determines this ordering.
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let mut cache = Thumbnails {
+            worker: Arc::downgrade(&tx),
+            active: Some((id, rx)),
+            ..Default::default()
+        };
+        cache.slots[0] = Some(Slot {
+            id: id + 1,
+            info: Info::default(),
+        });
+        cache.suspend();
+        assert!(cache.slots.iter().all(Option::is_none));
+        assert!(tx.send(Decoded::default()).is_err());
+        cache.sync(&mut cards);
+        cache.refresh(&mut cards, &input.files, |_, _| panic!("stale pixels"));
+        assert!(cache.pending && cache.active.is_none());
+        drop(tx);
+        cache.refresh(&mut cards, &input.files, |_, _| {
+            panic!("no previous result")
+        });
+        assert_eq!(cache.active.as_ref().unwrap().0, id);
     }
 
     #[test]

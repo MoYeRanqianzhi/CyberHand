@@ -90,6 +90,7 @@ struct Resources {
     lens: Lens,
     fonts: cosmic_text::FontSystem,
     recorder: audio::Recorder,
+    thumbnails: thumbnail::Thumbnails,
 }
 
 impl Preview {
@@ -169,15 +170,24 @@ impl Preview {
             scale,
             ..Frame::default()
         };
-        let (mut line, graphics, mut lens) = match resources {
+        let (mut line, graphics, mut lens, mut thumbnails) = match resources {
             Some(r) => (
                 Line::with_fonts(size.width, scale, r.fonts),
                 Some(r.gpu),
                 r.lens,
+                r.thumbnails,
             ),
-            None => (Line::new(size.width, scale), None, Lens::default()),
+            None => (
+                Line::new(size.width, scale),
+                None,
+                Lens::default(),
+                thumbnail::Thumbnails::default(),
+            ),
         };
         line.layout(&input, &mut frame);
+        // A parked draft can already contain photos, including files
+        // attached while hidden. Schedule them for the first paint.
+        thumbnails.sync(&mut frame.cards);
         let bg = lens.prepare(position, sample, scale);
         let canvas = pollster::block_on(Canvas::new(
             window.clone(),
@@ -208,7 +218,7 @@ impl Preview {
             modifiers: ModifiersState::empty(),
             dropped: None,
             files_changed: false,
-            thumbnails: thumbnail::Thumbnails::default(),
+            thumbnails,
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
@@ -1585,6 +1595,7 @@ impl App {
                         self.unmapping = Some(v.window);
                     }
                     v.lens.suspend();
+                    v.thumbnails.suspend();
                     v.input.pause_recording();
                     v.recorder.set(v.input.device_state())?;
                     v.input.pending.clear();
@@ -1595,6 +1606,7 @@ impl App {
                         lens: v.lens,
                         fonts: v.line.into_fonts(),
                         recorder: v.recorder,
+                        thumbnails: v.thumbnails,
                     });
                 }
                 // Return unused software renderer and decoder arenas to

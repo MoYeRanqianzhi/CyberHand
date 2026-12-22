@@ -1074,6 +1074,44 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         settled()
         control("send", "--draft", error="draft_unavailable")
         log(remote_input="draft, send, attachments, steering, answers and stale IDs")
+
+        # Nothing edits the line between an attachment arriving while
+        # hidden and sampling the card. A placeholder can have the right
+        # hit bounds even when its pixels have never reached the atlas.
+        from PIL import Image
+        photo = root / "parked.png"
+        for index, color in enumerate(((11, 247, 25), (235, 23, 30))):
+            Image.new("RGB", (4200, 4200), color).save(photo, compress_level=3)
+            if index == 0:
+                assert not control("attach", str(photo))["visible"]
+            before = resources(proc.pid)
+            wake()
+            left, top, _, scale = desk.editor()
+            at = str(left + round(114 * scale) - 6), str(top + round(98 * scale) - 6)
+            session = []
+
+            def painted():
+                shot = send("--no-cursor", *session, "screenshot", "--region", *at,
+                            "12", "12", "--base64")
+                assert shot["status"] == "ok", shot.get("error")
+                session[:] = ["--session", shot["session"]]
+                image = Image.open(io.BytesIO(base64.b64decode(shot["jpeg_base64"])))
+                if max(abs(a - b) for a, b in zip(image.convert("RGB").getpixel((6, 6)), color)) < 35:
+                    return True
+                # Allow another frame to reach the screen between samples.
+                time.sleep(.035)
+                return False
+
+            until(painted, "parked photo missing or showing stale pixels")
+            if index:
+                gesture("press", "ctrl+a")
+                gesture("press", "backspace")
+            hide()
+            assert not control("status")["visible"]
+            after = resources(proc.pid)
+            log(reopened_thumbnail=index, before_mib=before["rss_mib"],
+                hidden_mib=after["rss_mib"], peak_mib=after["peak_rss_mib"])
+        control("send", "--draft", error="draft_unavailable")
         wake()
         gesture("text", "cut-me")
         gesture("press", "ctrl+a")
