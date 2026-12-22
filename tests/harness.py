@@ -1106,9 +1106,11 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert "remote-answer-473" in turn.text
         turn.call("show", text="Skip this?", options=["one", "two"], wait_for_reply=True)
         until(lambda: focused(card), "skip question missing")
-        control("dismiss", error="reply_required")
+        # Status and control requests synchronize contextual hotkeys.
+        # Exercise the first chord before any IPC can repair a late grab.
         gesture("press", "alt+d", card)
         until(lambda: control("status")["confirming_skip"], "question dismissed too soon")
+        control("dismiss", error="reply_required")
         gesture("press", "down", card)
         until(lambda: not control("status")["confirming_skip"], "selection did not cancel skip")
         gesture("press", "alt+d", card)

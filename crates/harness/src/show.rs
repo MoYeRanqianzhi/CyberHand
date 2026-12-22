@@ -171,8 +171,6 @@ impl Showcase {
         view.window.set_ime_allowed(true);
         view.layout(&mut parent.line, view.selected);
         view.canvas.draw(&view.frame)?;
-        view.window.set_visible(true);
-        Popup::focus(&view.window)?;
         Ok(view)
     }
 

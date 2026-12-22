@@ -1428,7 +1428,7 @@ impl App {
                 || self.preview.is_none()
                 || !window.focused())
         {
-            return window.focus(events);
+            return self.focus_delivery(events);
         }
         if let Some(view) = &self.preview {
             if let Some(card) = &view.showcase {
@@ -1467,7 +1467,7 @@ impl App {
                 return Ok(());
             }
             Shortcut::Focus => return self.focus_surface(events),
-            Shortcut::Dismiss => return self.dismiss(events),
+            Shortcut::Dismiss => return self.dismiss(),
             Shortcut::Snip => return self.begin_snip(events),
             Shortcut::Attach | Shortcut::Quote => {
                 if let Err(error) = self.select_previous(shortcut == Shortcut::Quote) {
@@ -1797,6 +1797,10 @@ impl App {
                     self.controls.app.glass_cursor,
                 )?);
                 v.refresh = false;
+                let window = v.showcase.as_ref().unwrap().window.clone();
+                self.sync_shortcuts();
+                window.set_visible(true);
+                tooltip::Popup::focus(&window)?;
             }
             Settings => self.panel(events, c.settings(wayland()))?,
             Microphones => {

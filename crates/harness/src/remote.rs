@@ -817,7 +817,7 @@ impl App {
             }
             Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
             Operation::Dismiss if self.pending_question() => Ok(error("reply_required")),
-            Operation::Dismiss => self.dismiss(events).map(|_| self.remote_status()),
+            Operation::Dismiss => self.dismiss().map(|_| self.remote_status()),
             Operation::HideAll if !self.controls.available => Ok(error("cannot_hide")),
             Operation::HideAll => self
                 .execute(events, Command::Key(Shortcut::HideAll))

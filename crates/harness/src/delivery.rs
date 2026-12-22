@@ -569,12 +569,7 @@ impl Window {
         Ok(())
     }
 
-    pub fn focus(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if !self.visible() {
-            let monitor = monitor_at(events, crate::placement::pointer())
-                .context("missing result display")?;
-            self.mount(events, usable(&monitor), true)?;
-        }
+    fn focus(&self) -> Result<()> {
         Popup::focus(&self.surface.as_ref().unwrap().window)
     }
 
@@ -721,11 +716,7 @@ impl Window {
             blink: Instant::now(),
             copied: None,
         };
-        let active = wait || view.review.is_some();
-        view.mount(events, [l, t, r, b], active)?;
-        if active {
-            view.focus(events)?;
-        }
+        view.mount(events, [l, t, r, b], wait || view.review.is_some())?;
         Ok(view)
     }
 
@@ -772,7 +763,6 @@ impl Window {
             return Err(error);
         }
         window.set_ime_allowed(wait);
-        window.set_visible(true);
         Ok(())
     }
 
@@ -1231,6 +1221,40 @@ impl Window {
 }
 
 impl App {
+    // A keyboard can deliver its first chord as soon as the window maps,
+    // before the next event-loop sleep. Register contextual shortcuts
+    // after drawing the hidden surface but before it can receive text.
+    fn map_delivery(&mut self, activate: bool) -> Result<()> {
+        self.sync_shortcuts();
+        let view = self.delivery.as_ref().unwrap();
+        view.surface.as_ref().unwrap().window.set_visible(true);
+        if activate {
+            view.focus()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_delivery(&mut self, view: Window, activate: bool) -> Result<()> {
+        self.delivery = Some(view);
+        if let Err(error) = self.map_delivery(activate) {
+            self.delivery = None;
+            self.sync_shortcuts();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn focus_delivery(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let view = self.delivery.as_mut().unwrap();
+        if view.visible() {
+            return view.focus();
+        }
+        let monitor =
+            monitor_at(events, crate::placement::pointer()).context("missing result display")?;
+        view.mount(events, usable(&monitor), true)?;
+        self.map_delivery(true)
+    }
+
     pub(super) fn replaying(&self) -> bool {
         self.delivery.as_ref().is_some_and(Window::playing)
     }
@@ -1279,13 +1303,13 @@ impl App {
 
     /// Closing a notice acknowledges it immediately. Only two deliberate
     /// gestures on the same visible question can discard a pending answer.
-    pub(super) fn dismiss(&mut self, events: &ActiveEventLoop) -> Result<()> {
+    pub(super) fn dismiss(&mut self) -> Result<()> {
         if self.delivery.as_ref().is_some_and(|v| v.automatic()) {
             self.cancel_spoken_turn();
         }
         if let Some(view) = self.delivery.as_mut().filter(|v| v.visible()) {
             if view.waiting() && !view.confirming_skip() {
-                view.focus(events)?;
+                view.focus()?;
                 view.manual_reply();
                 view.skip_until = Some(Instant::now() + Duration::from_secs(3));
                 view.footer(Hint::ConfirmSkip);
@@ -1437,7 +1461,7 @@ impl App {
             .as_ref()
             .map(|r| &r.gpu)
             .or_else(|| self.preview.as_ref().map(|v| &v.canvas.renderer.gpu));
-        match Window::open(
+        let window = Window::open(
             events,
             &card,
             wait_for_reply,
@@ -1445,8 +1469,10 @@ impl App {
             gpu,
             self.preview.is_some(),
             None,
-        ) {
-            Ok(mut view) => {
+        );
+        match window.and_then(|view| self.install_delivery(view, wait_for_reply)) {
+            Ok(()) => {
+                let view = self.delivery.as_mut().unwrap();
                 // Persist the exact bounded preview on the card. Reopening
                 // history never follows a file path which may have changed.
                 if shown && let Some(history) = history {
@@ -1481,7 +1507,6 @@ impl App {
                 } else {
                     let _ = reply.send(Ok(Answer::Delivered));
                 }
-                self.delivery = Some(view);
                 self.sync_tray();
             }
             Err(error) => {
@@ -1526,16 +1551,16 @@ impl App {
             return Ok(());
         };
         if !view.visible() || !view.supports_voice() {
-            return view.focus(events);
+            return self.focus_delivery(events);
         }
         match key {
             Shortcut::Wake if view.has_take() => self.delivery_decision(Decision::Submit),
-            Shortcut::Wake if !voice => view.focus(events),
+            Shortcut::Wake if !voice => view.focus(),
             Shortcut::ToggleInput if view.has_take() => {
                 self.delivery_decision(Decision::CancelVoice)
             }
             Shortcut::VoiceOnce | Shortcut::ToggleInput | Shortcut::Wake if !view.has_take() => {
-                view.focus(events)?;
+                view.focus()?;
                 self.delivery_decision(Decision::Microphone)
             }
             Shortcut::Pause if view.recording == State::Listening => {

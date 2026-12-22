@@ -853,8 +853,8 @@ impl App {
                         self.reveal(events, crate::Activation::Keyword(take))?;
                     }
                     Target::Card(_) => {
+                        self.focus_delivery(events)?;
                         let view = self.delivery.as_mut().unwrap();
-                        view.focus(events)?;
                         let device = self.controls.app.microphone.as_deref();
                         if let Some(take) = take {
                             view.start_automatic(device, take);

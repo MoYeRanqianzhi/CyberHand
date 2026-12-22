@@ -511,7 +511,7 @@ impl App {
                     detail.review,
                     &view.canvas.renderer.gpu,
                 )?;
-                self.delivery = Some(card);
+                self.install_delivery(card, true)?;
                 if play {
                     self.toggle_replay()?;
                 }
