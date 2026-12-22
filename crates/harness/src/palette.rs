@@ -3,7 +3,7 @@
 //! explicit selection. The original input window retains keyboard focus.
 use crate::{
     Preview,
-    controls::{Command, Controls, Item},
+    controls::{Command, Controls, Item, LIVE_COMMAND},
     input::{Line, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
@@ -172,14 +172,14 @@ impl Panel {
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
         // Only a fully typed command with a nonempty instruction can
         // authorize sharing. Fuzzy selection only completes the prefix.
-        if name == "video" && !arg.is_empty() {
+        if name == LIVE_COMMAND && !arg.is_empty() {
             let mut panel = if !task.active() && c.video_endpoint().is_some() {
                 Self::choices(
                     c.tr(
-                        "Enter 发送并持续分享主屏，仅本次任务",
-                        "Enter to share primary screen for this task",
+                        "Enter 发送并实时共享主屏，仅本次任务",
+                        "Enter to stream primary screen for this task",
                     ),
-                    vec![Item::new(format!("/{query}"), Command::Video(arg.into()))],
+                    vec![Item::new(format!("/{query}"), Command::Live(arg.into()))],
                 )
             } else {
                 Self::choices(
@@ -866,18 +866,25 @@ mod tests {
         let mut c = Controls::default();
         c.load(home.path())?;
         c.select(&Setting::Model("local/live".into()), None)?;
-        assert_eq!(Panel::query(&c, Task::Idle, "vid").accept(), None);
+        let partial = Panel::query(&c, Task::Idle, "liv");
+        assert_eq!(partial.completion().as_deref(), Some("/live"));
+        assert_eq!(partial.accept(), None);
+        for query in ["liv go", "video", "video go"] {
+            assert_eq!(Panel::query(&c, Task::Idle, query).accept(), None);
+        }
+        for query in ["live", "live   "] {
+            assert_eq!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Live(String::new()))
+            );
+        }
         assert_eq!(
-            Panel::query(&c, Task::Idle, "video").accept(),
-            Some(Command::Video(String::new()))
+            Panel::query(&c, Task::Idle, "live  描述变化").accept(),
+            Some(Command::Live("描述变化".into()))
         );
-        assert_eq!(
-            Panel::query(&c, Task::Idle, "video  描述变化").accept(),
-            Some(Command::Video("描述变化".into()))
-        );
-        assert_eq!(Panel::query(&c, Task::Running, "video go").accept(), None);
+        assert_eq!(Panel::query(&c, Task::Running, "live go").accept(), None);
         c.select(&Setting::Model("local/still".into()), None)?;
-        assert_eq!(Panel::query(&c, Task::Idle, "video go").accept(), None);
+        assert_eq!(Panel::query(&c, Task::Idle, "live go").accept(), None);
         Ok(())
     }
 

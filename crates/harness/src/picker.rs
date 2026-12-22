@@ -2,7 +2,7 @@
 //! a parked draft or its selection, including while a microphone is live.
 use crate::{
     App, Preview,
-    controls::{Command, Controls, Item, clean},
+    controls::{Command, Controls, Item, LIVE_COMMAND, clean},
     input::Input,
     palette::Panel,
 };
@@ -226,7 +226,7 @@ impl Preview {
                 let mut panel = Panel::query(controls, self.input.task, query);
                 // Keep the screen-sharing notice visible at confirmation,
                 // even when the command is typed above a parked draft.
-                if query.strip_prefix("video").is_some_and(|arg| {
+                if query.strip_prefix(LIVE_COMMAND).is_some_and(|arg| {
                     arg.starts_with(char::is_whitespace) && !arg.trim().is_empty()
                 }) {
                     panel.title = format!("{}  {}", panel.title, self.picker.caption());

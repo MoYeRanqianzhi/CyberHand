@@ -159,11 +159,15 @@ impl AppSettings {
     }
 }
 
+// Use the same token for completion, the sharing notice and the exact
+// command match that authorizes streaming the primary screen.
+pub const LIVE_COMMAND: &str = "live";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
     Send,
-    Video(String),
+    Live(String),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -732,9 +736,9 @@ impl Controls {
         if !task.active() {
             if self.video_endpoint().is_some() {
                 items.push((
-                    "video",
-                    self.tr("本次任务持续分享主屏", "Share primary screen for one task"),
-                    Video(String::new()),
+                    LIVE_COMMAND,
+                    self.tr("本次任务实时共享主屏", "Stream primary screen for one task"),
+                    Live(String::new()),
                 ));
             }
             items.extend([

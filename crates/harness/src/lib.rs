@@ -529,11 +529,11 @@ impl Preview {
                 self.pick_path(path, folder);
                 return;
             }
-            if let Command::Video(text) = &cmd {
+            if let Command::Live(text) = &cmd {
                 // Keep the instruction editable until the worker accepts
                 // it. A menu choice alone only fills in the command name.
                 if text.is_empty() {
-                    self.set_query("/video ");
+                    self.set_query(&format!("/{} ", controls::LIVE_COMMAND));
                     self.update();
                     return;
                 }
@@ -1615,7 +1615,7 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
-            Video(text) => {
+            Live(text) => {
                 if self
                     .submit_message(Some(text), vec![], false, None, true)
                     .is_ok()
