@@ -40,8 +40,19 @@ windows = { version = "0.62", features = [
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Authorization", "Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-dbus = { version = "0.9", features = ["vendored"] }
-rustix = { version = "1", features = ["event", "fs", "mm", "process"] }
+dbus = { version = "0.9", features = ["vendored", "stdfd"] }
+# A portal may bind absolute input to a logical EIS region instead of
+# video pixels. Decode the compositor's keyboard map in memory as well:
+# the portal's D-Bus keyboard methods retire when that socket is opened.
+kbvm = { version = "0.2", default-features = false }
+reis = "0.7.1"
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "time"] }
+# Default wayland-client uses the in-process Rust wire implementation.
+# Do not link libwayland-client or require a separate capture executable.
+wayland-client = "0.31.14"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 x11rb = { version = "0.13", features = ["xtest", "shape", "xfixes", "shm", "randr", "xkb", "xinput", "composite"] }
 
 [dev-dependencies]

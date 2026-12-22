@@ -22,7 +22,7 @@ use anyhow::{Context as _, Result, ensure};
 use cyberhand_agent_core::{
     self as core, Checkpoint, Compact, Context, History, Record, Runtime, Stats, Step, View,
 };
-use cyberhand_computer_use::{Computer, desktop::StopToken, operator::Operator};
+use cyberhand_computer_use::{Computer, desktop::StopToken};
 use cyberhand_model_api::{Client, ToolCall, Usage};
 pub use cyberhand_model_api::{Part, UnsupportedModality};
 use serde::Deserialize;
@@ -172,7 +172,9 @@ impl Environment {
         // enters the desktop, keep a single passive listener across model
         // requests, including the gaps between physical input operations.
         self.desktop_started.notified().await;
-        Operator::listen(&self.config.stop, self.shortcut.clone()).await
+        self.computer
+            .listen(&self.config.stop, self.shortcut.clone())
+            .await
     }
 
     fn native_search(&self, profile: &str) -> bool {
@@ -861,6 +863,10 @@ async fn run_request(
     let mut computer = Computer::new(home.clone())?.with_continuous_pointer();
     if let Some(painter) = ui.as_ref().and_then(|host| host.painter) {
         computer = computer.with_pointer_painter(painter);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(access) = ui.as_ref().and_then(|host| host.wayland_access.as_ref()) {
+        computer = computer.with_wayland_access(access.clone());
     }
     // The caller directory still selects --continue and resolves @files.
     // An explicit resume from a different directory keeps the same workspace.

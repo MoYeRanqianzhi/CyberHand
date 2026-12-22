@@ -142,9 +142,17 @@ impl<'a> Request<'a> {
             actions: 0,
             frames: &frames,
         };
+        let mut admitted = false;
         let result = task
             .operator
             .run_until_stopped(stop, async {
+                // Only an execution loop needs both capabilities before
+                // its first observation. Keep the consent dialog inside
+                // the cancellation guard and ahead of any model traffic.
+                if let crate::operator::Backend::Coordinate(desktop) = &turn.operator.backend {
+                    desktop.authorize_input().await?;
+                }
+                admitted = true;
                 // Memory is untrusted data. Never promote it into instructions.
                 if let Some(index) = turn.memory.index().await? {
                     let start = turn.prompt.len();
@@ -178,7 +186,7 @@ impl<'a> Request<'a> {
         drop(turn);
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
             let mut session = task.interrupt(out);
-            if recipient == StopRecipient::ExecutionModel {
+            if admitted && recipient == StopRecipient::ExecutionModel {
                 // HTTP uses a new text-only request. Live transports may
                 // reuse a clean link, but never reconnect or send a frame
                 // to obtain a report. No tool is dispatched in this phase.

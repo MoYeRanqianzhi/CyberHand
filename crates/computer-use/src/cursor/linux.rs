@@ -1,7 +1,7 @@
 use super::render::bgra;
 use crate::desktop::{
     Point,
-    linux::{Monitor, open_monitors, refresh_monitors},
+    x11::{Monitor, open_monitors, refresh_monitors},
 };
 use anyhow::{Result, ensure};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};

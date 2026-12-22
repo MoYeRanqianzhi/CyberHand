@@ -14,6 +14,49 @@ pub enum Clip {
 
 const MAX: usize = 32 << 20;
 
+#[cfg(target_os = "linux")]
+mod wayland;
+
+// The compositor associates offers with the GUI client's keyboard
+// focus. Keep that connection across editor and result windows.
+#[derive(Clone, Default)]
+pub struct Clipboard {
+    #[cfg(target_os = "linux")]
+    native: Option<Arc<wayland::Clipboard>>,
+}
+
+impl Clipboard {
+    #[cfg(target_os = "linux")]
+    pub fn connect(&mut self, handle: winit::event_loop::OwnedDisplayHandle) -> Result<()> {
+        self.native = Some(Arc::new(wayland::Clipboard::open(handle)?));
+        Ok(())
+    }
+
+    pub fn read(&self, text_only: bool) -> Result<Clip> {
+        #[cfg(target_os = "linux")]
+        if crate::wayland() {
+            return self
+                .native
+                .as_ref()
+                .context("Wayland clipboard unavailable")?
+                .read(text_only);
+        }
+        read(text_only)
+    }
+
+    pub fn copy(&self, window: &winit::window::Window, text: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if crate::wayland() {
+            return self
+                .native
+                .as_ref()
+                .context("Wayland clipboard unavailable")?
+                .copy(text);
+        }
+        copy(window, text)
+    }
+}
+
 fn png(bytes: Vec<u8>) -> Result<Clip> {
     ensure!(
         bytes.len() <= MAX && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -30,7 +73,7 @@ fn png(bytes: Vec<u8>) -> Result<Clip> {
 }
 
 #[cfg(windows)]
-pub fn read(text_only: bool) -> Result<Clip> {
+fn read(text_only: bool) -> Result<Clip> {
     use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
     use windows_sys::Win32::{
         System::{
@@ -188,8 +231,26 @@ pub fn local_files(text: &str) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn read(text_only: bool) -> Result<Clip> {
+fn read(text_only: bool) -> Result<Clip> {
     selection(text_only, None)
+}
+
+#[cfg(target_os = "linux")]
+const TYPES: [&str; 5] = [
+    "text/uri-list",
+    "image/png",
+    "UTF8_STRING",
+    "text/plain;charset=utf-8",
+    "text/plain",
+];
+
+#[cfg(target_os = "linux")]
+fn decode(name: &str, data: Vec<u8>) -> Result<Clip> {
+    match name {
+        "image/png" => png(data),
+        "text/uri-list" => Ok(Clip::Files(local_files(std::str::from_utf8(&data)?)?)),
+        _ => Ok(Clip::Text(String::from_utf8(data)?)),
+    }
 }
 
 /// X11's PRIMARY selection is independent of CLIPBOARD. Only an explicit
@@ -280,13 +341,7 @@ fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
             );
         }
     };
-    for name in [
-        "text/uri-list",
-        "image/png",
-        "UTF8_STRING",
-        "text/plain;charset=utf-8",
-        "text/plain",
-    ] {
+    for name in TYPES {
         if (source.is_some() && !text_only && name != "text/uri-list")
             || (text_only && matches!(name, "text/uri-list" | "image/png"))
         {
@@ -358,11 +413,7 @@ fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
                 "selection changed"
             );
         }
-        return match name {
-            "image/png" => png(data),
-            "text/uri-list" => Ok(Clip::Files(local_files(std::str::from_utf8(&data)?)?)),
-            _ => Ok(Clip::Text(String::from_utf8(data)?)),
-        };
+        return decode(name, data);
     }
     bail!("unsupported clipboard content")
 }
@@ -370,7 +421,7 @@ fn selection(text_only: bool, source: Option<u32>) -> Result<Clip> {
 /// Copy a path only for an explicit click. Use text so pasting elsewhere
 /// cannot accidentally move files or execute a shell operation.
 #[cfg(windows)]
-pub fn copy(window: &winit::window::Window, text: &str) -> Result<()> {
+fn copy(window: &winit::window::Window, text: &str) -> Result<()> {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -408,7 +459,7 @@ pub fn copy(window: &winit::window::Window, text: &str) -> Result<()> {
 /// owns only the path and an input-only window. It sleeps in the X server
 /// until another clipboard owner replaces it, at which point both go away.
 #[cfg(target_os = "linux")]
-pub fn copy(_: &winit::window::Window, text: &str) -> Result<()> {
+fn copy(_: &winit::window::Window, text: &str) -> Result<()> {
     offer(text)
 }
 

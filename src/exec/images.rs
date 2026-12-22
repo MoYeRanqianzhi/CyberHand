@@ -155,7 +155,9 @@ fn desktop_batch(
             a.validate(bounds).with_context(|| {
                 format!("actions[{i}] has invalid values. Check the action limits and stay inside the {}x{} image.", bounds[0], bounds[1])
             })?;
-            if matches!(
+            if matches!(a, Action::Text { .. }) {
+                validate_keys(&a).with_context(|| format!("actions[{i}] uses unsupported text. Wayland portal input accepts printable ASCII, Tab and line breaks."))?;
+            } else if matches!(
                 a,
                 Action::Press { .. } | Action::Hold { .. } | Action::Modified { .. }
             ) {
@@ -717,6 +719,18 @@ mod tests {
             check_batch(&batch(vec![click.clone(); 32]), bounds)?.len(),
             32
         );
+        // A bad suffix must not admit the earlier click or quote private
+        // text in the model's diagnostic.
+        let text = json!({"type":"text","text":"private中文"});
+        let error = desktop_batch(
+            &batch(vec![click.clone(), text]),
+            bounds,
+            &HashSet::new(),
+            |_| anyhow::bail!("private platform error"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("actions[1]") && !error.contains("private"));
         for actions in [
             vec![],
             vec![click.clone(); 33],

@@ -509,7 +509,7 @@ impl Window {
         voice: Voice,
         gpu: Option<&Graphics>,
     ) -> Result<Self> {
-        let point = cyberhand::desktop::pointer().ok().map(|(p, _)| p);
+        let point = crate::placement::pointer();
         let monitor = monitor_at(events, point).context("missing result display")?;
         let [l, t, r, b] = usable(&monitor);
         let photo = card
@@ -716,13 +716,13 @@ impl Window {
         self.repaint_body();
     }
 
-    fn copy_file(&mut self, index: usize) {
+    fn copy_file(&mut self, index: usize, clipboard: &crate::clipboard::Clipboard) {
         if let Some((prev, _)) = self.copied.take() {
             self.copy_label(prev, None);
         }
         let ok = self.page.files[index]
             .to_str()
-            .is_some_and(|text| crate::clipboard::copy(&self.window, text).is_ok());
+            .is_some_and(|text| clipboard.copy(&self.window, text).is_ok());
         self.copy_label(index, Some(ok));
         self.copied = Some((index, Instant::now() + Duration::from_secs(2)));
     }
@@ -760,7 +760,11 @@ impl Window {
         self.window.request_redraw();
     }
 
-    fn event(&mut self, event: WindowEvent) -> Result<Decision> {
+    fn event(
+        &mut self,
+        event: WindowEvent,
+        clipboard: &crate::clipboard::Clipboard,
+    ) -> Result<Decision> {
         match event {
             WindowEvent::RedrawRequested => self.canvas.draw(&self.frame)?,
             WindowEvent::CloseRequested => return Ok(Decision::Close),
@@ -848,7 +852,7 @@ impl Window {
                         Hit::Submit if self.frame.action == Action::Send => {
                             return Ok(Decision::Submit);
                         }
-                        Hit::File(i) => self.copy_file(i),
+                        Hit::File(i) => self.copy_file(i, clipboard),
                         Hit::Mic if self.transcription.is_some() => {
                             return Ok(Decision::CancelVoice);
                         }
@@ -891,7 +895,7 @@ impl Window {
                         let index = self
                             .copied
                             .map_or(0, |(i, _)| (i + 1) % self.page.files.len());
-                        self.copy_file(index);
+                        self.copy_file(index, clipboard);
                     }
                     _ if self.page.rows == 0 => {}
                     Key::Named(NamedKey::Enter)
@@ -905,7 +909,10 @@ impl Window {
                         let cut = matches!(key.logical_key.as_ref(), Key::Character("x" | "X"));
                         if !key.repeat
                             && self.other()
-                            && self.editor.input.copy_selection(&self.window, cut)
+                            && self
+                                .editor
+                                .input
+                                .copy_selection(clipboard, &self.window, cut)
                         {
                             self.manual_reply();
                             self.layout();
@@ -1125,7 +1132,11 @@ impl App {
     }
 
     pub fn delivery_event(&mut self, _events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
-        let decision = self.delivery.as_mut().unwrap().event(event)?;
+        let decision = self
+            .delivery
+            .as_mut()
+            .unwrap()
+            .event(event, &self.clipboard)?;
         self.delivery_decision(decision)
     }
 
@@ -1258,7 +1269,7 @@ impl App {
             Decision::Microphone => return Ok(()),
         }
         #[cfg(target_os = "linux")]
-        if view.window.has_focus() {
+        if !crate::wayland() && view.window.has_focus() {
             // The next question can also be submitted with Enter. Let
             // the event loop finish processing this window's focus loss.
             view.restore_focus();

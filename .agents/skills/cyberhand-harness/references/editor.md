@@ -54,15 +54,15 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 
 ## Run a task
 
-Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores focus to the question, result or editor without sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
+On Windows and X11, Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores focus to the question, result or editor without sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
 
-With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. Two Esc taps within 400 ms stop the task group by default. Ctrl+Alt+X or `/force-stop` also cancels the closing model request and pauses voice wake. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
+With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 
 ## Attach and answer
 
 Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.
 
-Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files, drop them, paste with Ctrl+V or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
+Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files or paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
 On X11, direct file selection requires the active view to offer local file URIs through PRIMARY. For Thunar and PCManFM, use a file manager action with `cyberhand-harness attach --focus -- %F` or copy and paste explicitly. Pass each file as a separate argument.
 

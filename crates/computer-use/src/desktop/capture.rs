@@ -1,6 +1,8 @@
 //! The capture thread owns the native surface. Encoders borrow its pixels
 //! during compression and keep bounded references only for quiet bands.
-use super::{Desktop, Display, Region, ScreenCapture};
+#[cfg(windows)]
+use super::ScreenCapture;
+use super::{Desktop, Display, Region};
 use anyhow::{Context, Result};
 use encode::Encoder;
 use std::{
@@ -131,17 +133,18 @@ impl Desktop {
         // This synchronous entry point must never wait on an async task
         // holding a slot on the same thread. Under contention just take one
         // frame directly and release the native resources on return.
-        let once = || ScreenCapture::for_display(display)?.owned_frame();
+        let source = self.bound_source(display)?;
+        let once = || source.open()?.owned_frame();
         let Ok(permit) = SLOTS.try_acquire() else {
             return once();
         };
-        let output = display.clone();
+        let output = source.clone();
         let (send, receive) = mpsc::sync_channel(0);
         let reader = thread::Builder::new()
             .name("cyberhand-pixels".into())
             .spawn(move || {
                 let _permit = permit;
-                let mut screen = match ScreenCapture::for_display(&output) {
+                let mut screen = match output.open() {
                     Ok(screen) => screen,
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -195,7 +198,9 @@ impl Desktop {
             }
         }
 
+        let source = self.source(display).await?;
         let permit = SLOTS.acquire().await?;
+        #[cfg(windows)]
         let output = display.clone();
         let thread = thread::Builder::new().name("cyberhand-screenshot".into());
         #[cfg(windows)]
@@ -212,7 +217,8 @@ impl Desktop {
         let (send, receive) = mpsc::sync_channel::<(Region, Request)>(0);
         thread.spawn(move || {
             let _permit = permit;
-            let setup = ScreenCapture::for_region(&output, region)
+            let setup = source
+                .region(region)
                 .and_then(|screen| Ok((screen, Encoder::new(region.size)?)));
             let (mut screen, mut encoder) = match setup {
                 Ok(pair) => pair,

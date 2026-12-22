@@ -30,7 +30,7 @@ pollster = "0.4"
 unicode-segmentation = "1"
 zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
 # Keep platform graphics drivers out of the other targets and the CLI.
 [target.'cfg(windows)'.dependencies]
@@ -62,6 +62,7 @@ libc = "0.2"
 # minimal X11 session with no audio server or client library installed.
 libloading = "0.8"
 rustix = { version = "1", features = ["event", "net", "process"] }
+wayland-client = { version = "0.31.14", features = ["system", "dlopen"] }
 wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 x11rb = { version = "0.13", features = ["shape", "xkb"] }
 

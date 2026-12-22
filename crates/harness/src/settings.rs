@@ -95,7 +95,7 @@ impl Controls {
         ))
     }
 
-    pub fn settings(&self) -> Panel {
+    pub fn settings(&self, wayland: bool) -> Panel {
         let tr = |zh, en| self.tr(zh, en);
         let toggle = if self.app.glass_cursor {
             tr("关闭流光光标", "Turn off glass cursor")
@@ -156,6 +156,16 @@ impl Controls {
                     .shortcut(kind)
                     .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
                 ..Item::new(tr(zh, en), Command::Capture(kind, None))
+            });
+        }
+        if wayland {
+            // A shared compositor cursor has no overlay options, and
+            // local keyboard events cannot implement global shortcuts.
+            rows.retain(|item| {
+                !matches!(
+                    item.command,
+                    Some(Command::Capture(..) | Command::Apply(Setting::Glass(_), _))
+                )
             });
         }
         if let Some(service) = &self.app.voice_wake {

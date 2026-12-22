@@ -332,6 +332,12 @@ impl Host {
                     .execute(Request::new(batch.pop().unwrap(), options)?)
                     .await
                     .into_result()?;
+                // A portal may need a screen grant just to report the
+                // pointer. Cancelling it stops the enclosing run too.
+                if response.user_stopped() {
+                    env.stopped.send_replace(true);
+                    bail!("user_stop");
+                }
                 return Ok(Output::data(response.info));
             }
             let delegation = if delegate {
@@ -359,7 +365,14 @@ impl Host {
                     Some(if delegate { &task } else { "Computer control" }),
                     &mut info,
                 )
-                .await?;
+                .await
+                .inspect_err(|e| {
+                    // Revocation can race the transfer from an idle
+                    // controller to a new task, before it has a receipt.
+                    if e.is::<cyberhand_computer_use::desktop::Takeover>() {
+                        env.stopped.send_replace(true);
+                    }
+                })?;
             env.desktop_started.notify_one();
             let result = if let Some(req) = delegation {
                 // Keep the native capture and live transport state out of every

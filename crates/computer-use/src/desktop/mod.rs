@@ -17,16 +17,24 @@ pub(crate) use windows::Native;
 pub use windows::{ScreenCapture, displays, pointer};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(target_os = "linux")]
 use linux::KeyboardTarget;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
-pub use linux::{ScreenCapture, displays, pointer, x11_key_symbols};
+pub use linux::{ScreenCapture, displays, pointer};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};
+#[cfg(target_os = "linux")]
+pub use wayland::{WaylandAccess, WaylandStatus, active as is_wayland};
+#[cfg(target_os = "linux")]
+pub use x11::x11_key_symbols;
 
 pub type Point = [i32; 2];
 
@@ -199,6 +207,9 @@ pub enum Action {
         modifiers: Vec<Modifier>,
         action: Box<Action>,
     },
+    /// Type into the focused application. Wayland portal input accepts
+    /// printable ASCII, tabs and line breaks. Native virtual keyboards
+    /// can additionally supply their own Unicode keymaps.
     Text {
         text: String,
     },
@@ -441,7 +452,7 @@ fn covered_segment(from: Point, to: Point, outputs: &[Display]) -> bool {
 pub struct Takeover;
 impl std::fmt::Display for Takeover {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The user stopped desktop control with the stop shortcut. The last action may have partially executed. Do not resume without user permission.")
+        f.write_str("The user stopped desktop control. The last action may have partially executed. Do not resume without user permission.")
     }
 }
 impl std::error::Error for Takeover {}
@@ -513,6 +524,34 @@ impl State {
     }
 }
 
+/// A monitor binding that can move to a capture thread. A Wayland
+/// permission belongs to this binding and expires with its last owner.
+/// The binding is intentionally not serializable.
+#[derive(Clone)]
+pub struct CaptureSource {
+    display: Display,
+    #[cfg(target_os = "linux")]
+    grant: Option<wayland::Grant>,
+}
+
+impl CaptureSource {
+    /// Open an independent reader for this monitor on the calling thread.
+    pub fn open(&self) -> Result<ScreenCapture> {
+        self.region(self.display.bounds())
+    }
+
+    fn region(&self, region: Region) -> Result<ScreenCapture> {
+        #[cfg(target_os = "linux")]
+        {
+            ScreenCapture::bound(&self.display, region, self.grant.clone())
+        }
+        #[cfg(windows)]
+        {
+            ScreenCapture::for_region(&self.display, region)
+        }
+    }
+}
+
 pub struct Desktop {
     native: Native,
     expected: Cell<State>,
@@ -541,6 +580,25 @@ impl Desktop {
     pub fn size(&self) -> Point {
         self.capture_display().size()
     }
+
+    /// Request input before opening a capture stream for a control loop.
+    /// Wayland portals can then grant both operations in a single dialog.
+    /// A read-only observer should skip this step. Individual actions
+    /// already request the permissions they need after validation.
+    pub async fn authorize_input(&self) -> Result<()> {
+        self.native.interrupt.check()?;
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.wayland() {
+            // Upgrading a read-only grant changes the monitor binding.
+            // Never use a warm reader bound to the old portal session.
+            if n.grant().is_some_and(|s| !s.control) {
+                self.screenshots.take();
+            }
+            n.authorize(true).await?;
+            self.native.interrupt.check()?;
+        }
+        Ok(())
+    }
     pub(crate) fn local_coordinates(&self) -> bool {
         self.selected.is_some()
     }
@@ -551,6 +609,47 @@ impl Desktop {
             .as_ref()
             .unwrap_or_else(|| self.native.primary())
     }
+    /// Authorize screen capture once and pass the binding to a video
+    /// worker. Cancelling this future dismisses a pending portal request.
+    pub async fn capture_source(&self) -> Result<CaptureSource> {
+        self.source(self.capture_display()).await
+    }
+    async fn source(&self, display: &Display) -> Result<CaptureSource> {
+        #[cfg(target_os = "linux")]
+        if let Native::Wayland(n) = &self.native {
+            n.authorize(false).await?;
+        }
+        self.bound_source(display)
+    }
+    fn bound_source(&self, display: &Display) -> Result<CaptureSource> {
+        Ok(CaptureSource {
+            display: display.clone(),
+            #[cfg(target_os = "linux")]
+            grant: match &self.native {
+                Native::X11(_) => None,
+                Native::Wayland(n) => Some(n.reader()?),
+            },
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wayland(&self) -> Option<&wayland::Native> {
+        match &self.native {
+            Native::Wayland(n) => Some(n),
+            Native::X11(_) => None,
+        }
+    }
+
+    // Never put portal grants, active video readers or virtual input
+    // devices in the service's process-wide idle slot.
+    pub(crate) fn reusable(self: Box<Self>) -> Option<Box<Self>> {
+        #[cfg(target_os = "linux")]
+        if self.wayland().is_some() {
+            return None;
+        }
+        Some(self)
+    }
+
     // Bind the region to the same monitor identity used for live layout
     // checks. Only an explicit selection makes the incoming point local.
     pub(crate) fn resolve_region(&self, mut region: Region) -> Result<(Display, Region)> {
@@ -666,26 +765,41 @@ impl Desktop {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
-        self.native.move_to(at)?;
+        self.move_absolute(at)?;
         self.expected.set(State {
             at,
             ..self.expected.get()
         });
         Ok(())
     }
+    fn move_absolute(&self, at: Point) -> Result<()> {
+        self.native.move_to(
+            at,
+            #[cfg(target_os = "linux")]
+            self.selected.as_ref(),
+        )
+    }
     // A user can move between a targeted move and the next button press,
     // especially between the halves of a double click. Never click wherever
     // the pointer happens to be. Reacquire only this explicit target.
     async fn target(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.wayland() {
+            n.confirm().await?;
+        }
         self.reacquire_target(self.ready().await?)
     }
     fn reacquire_target(&self, current: Point) -> Result<()> {
         let at = self.expected.get().at;
         if current != at {
+            #[cfg(target_os = "linux")]
+            if self.wayland().is_some() {
+                return Err(Takeover.into());
+            }
             if let Some(display) = &self.selected {
                 self.native.verify(display)?;
             }
-            self.native.move_to(at)?;
+            self.move_absolute(at)?;
             ensure!(self.native.point()? == at, "cannot reach pointer target");
         }
         Ok(())
@@ -712,8 +826,19 @@ impl Desktop {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
         self.target().await?;
-        let source = self.native.pointer_window()?;
-        let hold = self.down(button)?;
+        #[cfg(windows)]
+        let (source, hold) = (self.native.pointer_window()?, self.down(button)?);
+        #[cfg(target_os = "linux")]
+        let (source, hold) = match &self.native {
+            Native::X11(native) => (native.pointer_window()?, self.down(button)?),
+            Native::Wayland(native) => {
+                // A foreign toplevel reports keyboard focus, not the window
+                // under the pointer. A press can activate a different window.
+                // Pin that focus only after the seat acknowledges the press.
+                let hold = self.down(button)?;
+                (native.keyboard_target()?.0, hold)
+            }
+        };
         let start = Instant::now();
         let mut next_window_check = 100;
         let mut previous = points[0];
@@ -775,7 +900,7 @@ impl Desktop {
         }
         hold.release()
     }
-    /// Validate a complete chord against the active keyboard map without
+    /// Validate a chord or the backend's text repertoire without
     /// sending input. Batch callers can reject a malformed final gesture
     /// before delivering any earlier ones. Execution resolves it again.
     pub fn validate_keys(&self, action: &Action) -> Result<()> {
@@ -785,6 +910,12 @@ impl Desktop {
     }
 
     fn gesture_keys(&self, a: &Action, modifiers: &[Modifier]) -> Result<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        if let Action::Text { text } = a
+            && let Some(n) = self.wayland()
+        {
+            n.validate_text(text)?;
+        }
         match a {
             Action::Press { key } | Action::Hold { key, .. } => self
                 .native
@@ -798,13 +929,17 @@ impl Desktop {
         self.native.interrupt.check()?;
         let (a, modifiers) = a.gesture()?;
         let endpoints;
-        let path: &[Point] = match a {
+        let (path, duration): (&[Point], u64) = match a {
             Action::Drag { at, to, .. } => {
                 endpoints = [*at, *to];
-                &endpoints
+                (&endpoints, DRAG_MS)
             }
-            Action::Stroke { points, .. } => points,
-            _ => &[],
+            Action::Stroke {
+                points,
+                duration_ms,
+                ..
+            } => (points, *duration_ms),
+            _ => (&[], 0),
         };
         let desktop_outputs;
         let mut outputs = std::slice::from_ref(self.capture_display());
@@ -840,6 +975,35 @@ impl Desktop {
         } else {
             a.validate_with(|at| self.native.contains(at))?;
         }
+        // Reject an unavailable key before a compositor dialog can
+        // change focus or a physical gesture can start.
+        let keys = self.gesture_keys(a, modifiers)?;
+        #[cfg(target_os = "linux")]
+        let added_device = if let Some(n) = self.wayland()
+            && !matches!(a, Action::Wait { .. })
+        {
+            if let Some(at) = a.at() {
+                let targets = if path.is_empty() {
+                    std::slice::from_ref(&at)
+                } else {
+                    path
+                };
+                n.validate_path(targets, duration, self.selected.as_ref())?;
+            }
+            self.authorize_input().await?;
+            let added = n
+                .prepare(
+                    a.at().is_some() || matches!(a, Action::Scroll { .. }),
+                    !keys.is_empty() || matches!(a, Action::Text { .. }),
+                )
+                .await?;
+            if matches!(a, Action::Scroll { at: None, .. }) {
+                n.prepare_scroll(self.selected.as_ref())?;
+            }
+            added
+        } else {
+            false
+        };
         if let Action::Text { text } = a {
             // The backend can read the device state and text destination
             // together. Only contention needs the shared async wait.
@@ -850,9 +1014,6 @@ impl Desktop {
                 })
                 .await;
         }
-        // Resolve the complete chord before moving, so even an unavailable
-        // last modifier leaves both the pointer and keyboard untouched.
-        let keys = self.gesture_keys(a, modifiers)?;
         if let Some(p) = a.at() {
             self.ready().await?;
             self.move_ready(p)?;
@@ -916,7 +1077,12 @@ impl Desktop {
                                 "move the pointer onto the selected display before scrolling"
                             );
                         }
-                        self.native.wheel(horizontal, delta.signum())?;
+                        self.native.wheel(
+                            horizontal,
+                            delta.signum(),
+                            #[cfg(target_os = "linux")]
+                            self.selected.as_ref().filter(|_| at.is_none()),
+                        )?;
                         tokio::task::yield_now().await;
                     }
                 }
@@ -930,18 +1096,18 @@ impl Desktop {
                     self.down(*button)?.release()?;
                 }
             }
-            Action::Drag { button, .. } => {
-                self.stroke(path, DRAG_MS, *button, outputs).await?;
-            }
-            Action::Stroke {
-                duration_ms,
-                button,
-                ..
-            } => {
-                self.stroke(path, *duration_ms, *button, outputs).await?;
+            Action::Drag { button, .. } | Action::Stroke { button, .. } => {
+                self.stroke(path, duration, *button, outputs).await?;
             }
         }
         held.release()?;
+        #[cfg(target_os = "linux")]
+        if added_device && matches!(a, Action::Scroll { .. }) {
+            // A toolkit can defer wheel dispatch until its next frame.
+            // Removing the last pointer in the same batch invalidates
+            // that device while GTK is still dispatching the event.
+            sleep(Duration::from_millis(32)).await;
+        }
         self.native.interrupt.check()
     }
 }

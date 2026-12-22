@@ -372,6 +372,15 @@ impl crate::Preview {
     }
 }
 
+/// The compositor chooses a Wayland surface's position. Merely opening
+/// an editor must never prompt the user to share a monitor.
+pub fn pointer() -> Option<[i32; 2]> {
+    if crate::wayland() {
+        return None;
+    }
+    cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0)
+}
+
 /// Resolve physical desktop points from the pointer or a tray host.
 pub fn monitor_at(events: &ActiveEventLoop, point: Option<[i32; 2]>) -> Option<MonitorHandle> {
     events
@@ -385,6 +394,7 @@ pub fn monitor_at(events: &ActiveEventLoop, point: Option<[i32; 2]>) -> Option<M
             })
         })
         .or_else(|| events.primary_monitor())
+        .or_else(|| events.available_monitors().next())
 }
 
 pub fn usable(monitor: &MonitorHandle) -> [i32; 4] {
@@ -475,6 +485,9 @@ pub fn work_area(monitor: &MonitorHandle) -> Option<[i32; 4]> {
 
 #[cfg(target_os = "linux")]
 pub fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
+    if crate::wayland() {
+        return None;
+    }
     use x11rb::{
         connection::Connection,
         protocol::xproto::{AtomEnum, ConnectionExt},

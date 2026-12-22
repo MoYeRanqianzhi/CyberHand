@@ -423,12 +423,17 @@ impl Input {
 
     /// Only plain text can be cut. Never convert a pasted image marker
     /// to a path, or lose files when the destination rejects a transfer.
-    pub fn copy_selection(&mut self, window: &winit::window::Window, cut: bool) -> bool {
+    pub fn copy_selection(
+        &mut self,
+        clipboard: &crate::clipboard::Clipboard,
+        window: &winit::window::Window,
+        cut: bool,
+    ) -> bool {
         if self.native() || !self.selected() || self.overflow {
             return false;
         }
         let value = &self.text[self.range()];
-        if value.contains(OBJECT) || crate::clipboard::copy(window, value).is_err() {
+        if value.contains(OBJECT) || clipboard.copy(window, value).is_err() {
             return false;
         }
         if cut {

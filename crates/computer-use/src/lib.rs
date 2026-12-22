@@ -1,4 +1,4 @@
-//! Model-free desktop operations on Windows and Linux X11.
+//! Model-free desktop operations on Windows, Linux X11 and Wayland.
 //!
 //! Keep a [Computer] in the current task to reuse native resources. No model,
 //! background process or network endpoint is required for local use.
@@ -94,6 +94,8 @@ pub struct Computer {
     idle: RefCell<Option<Box<Desktop>>>,
     #[cfg(target_os = "linux")]
     observer: RefCell<desktop::linux::Observer>,
+    #[cfg(target_os = "linux")]
+    wayland_access: Option<desktop::WaylandAccess>,
     cursor: cursor::Cache,
     continuous: Option<Arc<connected::Presentation>>,
     painter: Option<cursor::PointerPainter>,
@@ -116,6 +118,8 @@ impl Computer {
             idle: RefCell::new(None),
             #[cfg(target_os = "linux")]
             observer: RefCell::default(),
+            #[cfg(target_os = "linux")]
+            wayland_access: None,
             cursor: cursor::Cache::default(),
             continuous: None,
             painter: None,
@@ -142,11 +146,64 @@ impl Computer {
     /// task releases it on completion. Semantic indicators stay independent.
     ///
     /// The host must listen for cancellation between tasks, for example
-    /// with [Operator::listen], and drop pending work before releasing the
+    /// with [Self::listen], and drop pending work before releasing the
     /// pointer. [Self::execute] remains a one-shot operation.
     pub fn with_continuous_pointer(mut self) -> Self {
         self.continuous = Some(Arc::default());
         self
+    }
+
+    /// Use a Wayland authorization owned by this application instead of
+    /// showing dialogs in individual desktop operations. Releasing the
+    /// pointer still ends all input leases and readers for this run.
+    #[cfg(target_os = "linux")]
+    pub fn with_wayland_access(mut self, access: desktop::WaylandAccess) -> Self {
+        self.wayland_access = Some(access);
+        self
+    }
+
+    // Start watching only once this run uses the shared desktop. Text-only
+    // conversations can continue when sharing is denied or later stopped.
+    // A pointer query can be the first (or only) desktop operation.
+    #[cfg(target_os = "linux")]
+    async fn host_grant(&self) -> Result<Option<desktop::wayland::Grant>> {
+        let Some(access) = &self.wayland_access else {
+            return Ok(None);
+        };
+        ensure!(desktop::is_wayland(), "Wayland desktop changed");
+        let grant = access.grant().await?;
+        if let desktop::wayland::Grant::Shared(session) = &grant
+            && let Some(pointer) = &self.continuous
+        {
+            pointer.grant.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(session.clone());
+                true
+            });
+        }
+        Ok(Some(grant))
+    }
+
+    /// Listen across tasks, including revocation of an idle Wayland grant.
+    /// Use a fresh token for each listener. Individual operations still
+    /// need [Operator::run_until_stopped] or [Task::perform_batch].
+    pub async fn listen(&self, stop: &config::Stop, token: desktop::StopToken) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(pointer) = &self.continuous
+            && desktop::wayland::active()
+        {
+            let result = tokio::select! {
+                closed = pointer.revoked() => closed,
+                passive = Operator::listen(stop, token.clone()) => passive,
+            };
+            if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
+                token.trigger();
+            }
+            return result;
+        }
+        Operator::listen(stop, token).await
     }
 
     /// Restore the system pointer and release a retained lease. This does
@@ -190,6 +247,14 @@ impl Computer {
             .await
         {
             Ok(data) => data,
+            // A portal can revoke a connection just as an observation
+            // arrives, before a task exists to record the interruption.
+            Err(e) if e.is::<Takeover>() => {
+                info["status"] = json!("handoff");
+                info["reason"] = json!("user_stop");
+                info["message"] = json!(Takeover.to_string());
+                None
+            }
             Err(e) => {
                 info["status"] = json!("error");
                 info["error"] = json!(format!("{e:#}"));
@@ -241,7 +306,19 @@ impl Computer {
             Action::Pointer => {
                 options.validate()?;
                 #[cfg(target_os = "linux")]
-                let (mut at, output) = self.observer.borrow_mut().pointer()?;
+                let (mut at, output) = if desktop::wayland::active() {
+                    let grant = self.host_grant().await?.or_else(|| {
+                        connection
+                            .as_ref()
+                            .map(|link| &link.cursor)
+                            .or(self.continuous.as_deref())
+                            .and_then(|p| p.grant.borrow().clone())
+                            .map(desktop::wayland::Grant::Shared)
+                    });
+                    desktop::wayland::query_pointer(grant).await?
+                } else {
+                    self.observer.borrow_mut().pointer()?
+                };
                 #[cfg(windows)]
                 let (mut at, output) = desktop::pointer()?;
                 if let Some(id) = options.display.as_deref() {
@@ -345,6 +422,14 @@ impl Computer {
             Err(e) => Err(e),
         };
         let interrupted = status.as_ref().is_err_and(|e| e.is::<Takeover>());
+        #[cfg(target_os = "linux")]
+        if status.is_ok()
+            && let Some(link) = connection.as_ref()
+            && let Backend::Coordinate(d) = &op.backend
+            && let Some(native) = d.wayland()
+        {
+            link.cursor.grant.send_replace(native.grant());
+        }
         if keep
             && !interrupted
             && (status.is_ok() || continuing)
@@ -389,6 +474,18 @@ impl Computer {
     ) -> Result<Task<'a>> {
         options.validate()?;
         let visible = style.visible(options.no_cursor)?;
+        // Only the compositor can place a global cursor on Wayland.
+        // Refuse a required overlay instead of silently disabling it.
+        #[cfg(target_os = "linux")]
+        let visible = if desktop::wayland::active() {
+            ensure!(
+                !style.required,
+                "cursor.required needs an overlay unavailable on Wayland"
+            );
+            false
+        } else {
+            visible
+        };
         let (goal, shared) = match work {
             Work::Task(goal) => (goal, false),
             Work::Single(Action::Screenshot | Action::ScreenshotRegion(_)) => (None, !visible),
@@ -403,6 +500,14 @@ impl Computer {
             .as_deref()
             .map(cursor::parse_color)
             .transpose()?;
+        // A still-open startup dialog must not reserve the physical
+        // pointer or a session writer while waiting for the user.
+        #[cfg(target_os = "linux")]
+        let authorized = if physical {
+            self.host_grant().await?
+        } else {
+            None
+        };
         // A visible capture presents the physical pointer after reading
         // pixels and must own it exclusively. Never downgrade an inherited
         // lease, even on the final hidden action of a connection.
@@ -446,6 +551,14 @@ impl Computer {
                 device.select_display(id)?;
             } else if goal.is_some() {
                 device.select_primary();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(native) = device.wayland() {
+                if let Some(grant) = authorized {
+                    native.bind(grant)?;
+                } else if let Some(previous) = previous {
+                    native.resume(previous.grant.send_replace(None))?;
+                }
             }
             let display = device.capture_display();
             describe_region(info, &display.id, display.bounds());
@@ -660,6 +773,17 @@ impl Task<'_> {
         {
             return pointer.present(self, result);
         }
+        // Keep an on-demand grant only across successful tasks in this
+        // run. Host grants already have their own independent lifetime.
+        #[cfg(target_os = "linux")]
+        if result.is_ok()
+            && self.owner.wayland_access.is_none()
+            && let Some(pointer) = self.continuation
+            && let Backend::Coordinate(device) = &self.operator.backend
+            && let Some(native) = device.wayland()
+        {
+            pointer.grant.send_replace(native.grant());
+        }
         let ui = self.operator.ui.get_mut();
         // A handoff or failed operation ends the burst. Destroy its window
         // before returning control, even when the controller remains alive.
@@ -671,7 +795,7 @@ impl Task<'_> {
         .context("cannot close agent cursor")?;
         result?;
         if let Backend::Coordinate(device) = self.operator.backend {
-            *self.owner.idle.borrow_mut() = Some(device);
+            *self.owner.idle.borrow_mut() = device.reusable();
         }
         Ok(())
     }

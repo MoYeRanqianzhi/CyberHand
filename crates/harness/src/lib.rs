@@ -53,6 +53,20 @@ use winit::{
     window::{CursorIcon, Window, WindowId, WindowLevel},
 };
 
+// Use the same protocol as the desktop backend even when both display
+// variables exist. A Wayland editor cannot use Xwayland's global focus,
+// placement, shortcuts or selection owner.
+fn wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static WAYLAND: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(cyberhand_computer_use::desktop::is_wayland);
+        *WAYLAND
+    }
+    #[cfg(windows)]
+    false
+}
+
 struct Preview {
     previous: Option<focus::Previous>,
     window: Arc<Window>,
@@ -121,7 +135,7 @@ impl Preview {
         }
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
-        let pointer = cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0);
+        let pointer = placement::pointer();
         let monitor = placement::monitor_at(events, pointer).context("no desktop display")?;
         let full = Placement::on(&monitor, monitor.scale_factor());
         let sample = Region {
@@ -158,7 +172,9 @@ impl Preview {
         };
         let window = Arc::new(events.create_window(attrs)?);
         #[cfg(target_os = "linux")]
-        placement::skip_taskbar(&window)?;
+        if !wayland() {
+            placement::skip_taskbar(&window)?;
+        }
         // Windows sizes a new HWND before moving it to its destination.
         // The move can rescale it once more when the monitors use different
         // DPIs. Restore the requested physical extent before sampling pixels.
@@ -246,15 +262,27 @@ impl Preview {
         #[cfg(target_os = "linux")]
         {
             self.window.focus_window();
-            if let Err(error) = placement::activate_unmanaged(&self.window) {
+            if !wayland()
+                && let Err(error) = placement::activate_unmanaged(&self.window)
+            {
                 eprintln!("Cannot focus the X11 editor: {error}");
             }
         }
     }
 
+    // Inline choices extend the surface below the editor. Text, IME
+    // and pointer hit testing retain the original editor coordinates.
+    fn editor_size(&self) -> PhysicalSize<u32> {
+        let mut size = self.window.inner_size();
+        if wayland() {
+            size.height = (placement::HEIGHT * self.frame.scale).round() as u32;
+        }
+        size
+    }
+
     fn ime_location(&self) {
         let [x, y] = text_origin(
-            self.window.inner_size().height,
+            self.editor_size().height,
             self.frame.scale,
             self.line.height,
         );
@@ -341,12 +369,16 @@ impl Preview {
         let bounds = placement::usable(&monitor);
         let full = Placement::within(bounds, self.frame.scale);
         let mut layout = full.for_mode(self.compact);
-        layout.recenter(
-            self.window.outer_position()?,
-            self.window.inner_size().width,
-            bounds,
-        );
-        self.canvas.place_editor(&self.window, &layout)?;
+        if wayland() {
+            let _ = self.window.request_inner_size(layout.size);
+        } else {
+            layout.recenter(
+                self.window.outer_position()?,
+                self.window.inner_size().width,
+                bounds,
+            );
+            self.canvas.place_editor(&self.window, &layout)?;
+        }
         self.lens.moved(layout.position);
         self.resize(layout.size, layout.scale)
     }
@@ -422,7 +454,7 @@ impl Preview {
         self.frame.hover += (u8::from(self.hover) as f32 - self.frame.hover) * 0.32;
         // Ease the reflection in lens coordinates. Hit testing and text
         // selection keep using the exact physical position of the pointer.
-        let size = self.window.inner_size();
+        let size = self.editor_size();
         // The pre-map sample already covers the first paint. A warm
         // sampler could otherwise read before the editor is visible and
         // invalidate that sample before the next frame arrives.
@@ -451,7 +483,15 @@ impl Preview {
         self.frame.ripple = self.dropped.map_or(0., |start| {
             (1. - (now - start).as_secs_f32() / 0.65).max(0.)
         });
-        self.canvas.draw(&self.frame)?;
+        if wayland() && self.panel.popup.is_some() {
+            self.panel.redraw(&mut self.line)?;
+        }
+        self.canvas.draw_editor(
+            &self.window,
+            size,
+            &self.frame,
+            self.panel.popup.as_ref().or(self.tooltip.visible.as_ref()),
+        )?;
         // Keep the material moving when focus belongs to another app.
         // Slow reflections need fewer frames without the text caret.
         // Editing and pointer feedback still request an immediate redraw.
@@ -470,7 +510,7 @@ impl Preview {
     fn target(&self) -> Target {
         placement::hit(
             self.mouse,
-            self.window.inner_size(),
+            self.editor_size(),
             self.frame.scale,
             &self.frame.cards,
             self.frame.hovered,
@@ -598,7 +638,12 @@ impl Preview {
         Ok(())
     }
 
-    fn handle(&mut self, event: WindowEvent, events: &ActiveEventLoop) -> Result<()> {
+    fn handle(
+        &mut self,
+        mut event: WindowEvent,
+        events: &ActiveEventLoop,
+        clipboard: &clipboard::Clipboard,
+    ) -> Result<()> {
         // Some window managers deliver a key to the original owner while
         // the popup is taking focus. An answer must never edit the task.
         if self.showcase.is_some()
@@ -610,6 +655,15 @@ impl Preview {
             )
         {
             return self.show_event(event);
+        }
+        if wayland() && self.panel.inline_event(&mut event, self.editor_size()) {
+            self.window.set_cursor(CursorIcon::Pointer);
+            self.hover = false;
+            self.pointing = false;
+            if self.panel.pointer(event, self.frame.scale) {
+                self.choose();
+            }
+            return Ok(());
         }
         match event {
             WindowEvent::CloseRequested => self.request = Some(Command::Hide),
@@ -837,6 +891,7 @@ impl Preview {
                         let line = self.picker.line.as_mut().unwrap_or(&mut self.input);
                         if !key.repeat
                             && line.copy_selection(
+                                clipboard,
                                 &self.window,
                                 matches!(key.logical_key.as_ref(), Key::Character("x" | "X")),
                             )
@@ -923,10 +978,7 @@ impl Preview {
                             - (placement::TEXT_INSET * self.frame.scale).round())
                             / self.frame.scale;
                         let y = (self.mouse[1]
-                            - placement::center_y(
-                                self.window.inner_size().height,
-                                self.frame.scale,
-                            ))
+                            - placement::center_y(self.editor_size().height, self.frame.scale))
                             / self.frame.scale;
                         self.frame
                             .chips
@@ -1003,7 +1055,7 @@ impl Preview {
                     Target::Text if self.input.voice_ui() == input::VoiceUi::Dictating => {
                         placement::on_meter(
                             self.mouse,
-                            self.window.inner_size().height,
+                            self.editor_size().height,
                             self.frame.scale,
                             self.frame.rise,
                             self.frame.wave,
@@ -1154,6 +1206,7 @@ struct App {
     voice_failed: bool,
     engine: runtime::Engine,
     context: context::State,
+    clipboard: clipboard::Clipboard,
     pasting: Option<(WindowId, Instant)>,
     delivery: Option<delivery::Window>,
     shortcuts: wake::Shortcuts,
@@ -1430,6 +1483,16 @@ impl App {
         self.clear_listener();
         self.voice_failed = false;
         self.shortcuts = wake::Shortcuts::default();
+        if wayland() {
+            // A compositor owns global shortcuts. Leave saved bindings
+            // intact and keep every recording scope off the X11 listener.
+            let result = self.controls.reload(|_| Ok(()));
+            for kind in Shortcut::ALL {
+                self.controls.app.set_shortcut(kind, None);
+            }
+            self.controls.app.glass_cursor = false;
+            return result;
+        }
         self.controls
             .reload(|keys| Self::bind(&mut self.tray, keys))
     }
@@ -1443,6 +1506,11 @@ impl App {
         let app = &self.controls.app;
         let mut requested = None;
         if let Setting::Shortcut(kind, next) = &setting {
+            if wayland() {
+                return Err(SettingsError::Register(anyhow::anyhow!(
+                    "Wayland compositor owns global shortcuts"
+                )));
+            }
             let previous = app.bindings().map_err(SettingsError::Register)?;
             let mut candidate = app.clone();
             candidate.set_shortcut(*kind, next.clone());
@@ -1591,7 +1659,7 @@ impl App {
                     // application. Keep only the native handle until winit
                     // consumes FocusOut and clears its key repeat state.
                     #[cfg(target_os = "linux")]
-                    if v.window.has_focus() {
+                    if !wayland() && v.window.has_focus() {
                         self.unmapping = Some(v.window);
                     }
                     v.lens.suspend();
@@ -1662,7 +1730,7 @@ impl App {
                 )?);
                 v.refresh = false;
             }
-            Settings => self.panel(events, c.settings())?,
+            Settings => self.panel(events, c.settings(wayland()))?,
             Microphones => {
                 // Enumerate only when requested. Opening the picker
                 // rapidly shares a single in-flight driver query.
@@ -1759,6 +1827,19 @@ impl App {
                 }
                 if let Some(wake) = self.voice_status() {
                     status = format!("{wake}    {status}");
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(access) = &self.engine.wayland_access {
+                    use cyberhand_computer_use::desktop::WaylandStatus;
+                    let label = match access.status() {
+                        WaylandStatus::Pending => c.tr("等待桌面授权", "Awaiting desktop access"),
+                        WaylandStatus::Direct => c.tr("原生桌面控制", "Native desktop control"),
+                        WaylandStatus::Shared => c.tr("桌面已授权", "Desktop authorized"),
+                        WaylandStatus::Unavailable => {
+                            c.tr("重启可重新授权桌面", "Restart for desktop access")
+                        }
+                    };
+                    status = format!("{label}    {status}");
                 }
                 self.panel(events, Panel::notice(status))?;
             }
@@ -2022,10 +2103,11 @@ impl App {
                     self.clear_listener();
                 }
                 let proxy = self.engine.proxy.clone().unwrap();
+                let clipboard = self.clipboard.clone();
                 std::thread::Builder::new()
                     .name("paste".into())
                     .spawn(move || {
-                        let _ = proxy.send_event(Event::Paste(id, clipboard::read(reply)));
+                        let _ = proxy.send_event(Event::Paste(id, clipboard.read(reply)));
                     })?;
                 return Ok(());
             }
@@ -2091,7 +2173,7 @@ impl App {
         let task = v.input.task;
         let picking = v.panel.settings;
         if v.window.id() == id {
-            v.handle(event, events)?;
+            v.handle(event, events, &self.clipboard)?;
         } else {
             v.popup_event(id, event)?;
         }
@@ -2415,7 +2497,16 @@ pub fn run() -> Result<()> {
         Some(Operation::Control(command)) => return remote::call(command),
         None => {}
     }
-    let events = EventLoop::<Event>::with_user_event().build()?;
+    let mut builder = EventLoop::<Event>::with_user_event();
+    #[cfg(target_os = "linux")]
+    if wayland() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        builder.with_wayland();
+    } else {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
+    let events = builder.build()?;
     let tray = match Tray::start(events.create_proxy()) {
         Ok(Some(tray)) => Some(tray),
         Ok(None) => return Ok(()),
@@ -2430,8 +2521,18 @@ pub fn run() -> Result<()> {
         ..Default::default()
     };
     app.engine.proxy = Some(events.create_proxy());
+    #[cfg(target_os = "linux")]
+    if wayland() {
+        // Tray::start has already redirected a second launch to the
+        // running instance. Only the owner may open a consent dialog.
+        app.engine.wayland_access =
+            Some(cyberhand_computer_use::desktop::WaylandAccess::request()?);
+        if let Err(e) = app.clipboard.connect(events.owned_display_handle()) {
+            eprintln!("Wayland clipboard unavailable: {e:#}");
+        }
+    }
     // A second launch can recall the editor via the Windows owner HWND
-    // or the X11 session channel even when no shell hosts tray icons.
+    // or the Linux session bus even when no shell hosts tray icons.
     app.controls.available = app.tray.is_some();
     // Until the first successful registration no shortcut is active.
     app.controls.app.wake = None;

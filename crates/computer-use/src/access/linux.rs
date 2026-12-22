@@ -47,6 +47,7 @@ const HORIZONTAL: usize = 14;
 const MODAL: usize = 16;
 const SELECTABLE: usize = 22;
 const SELECTED: usize = 23;
+const SENSITIVE: usize = 24;
 const SHOWING: usize = 25;
 const STALE: usize = 27;
 const VERTICAL: usize = 29;
@@ -485,7 +486,7 @@ impl Backend {
     ) -> Result<()> {
         let app = &owner.app;
         let (mut element, mut info) = self.resolve(target, owner, key, job)?;
-        ensure!(has(&info.state, ENABLED), "control disabled");
+        ensure!(info.enabled(), "control disabled");
         if let Some(preview) = preview {
             let at = if has(&info.state, SHOWING) {
                 bounds(&element).and_then(|b| cursor_point(&b, role(key.role), None))
@@ -497,7 +498,7 @@ impl Backend {
                 // A toolkit may have replaced the list or changed the
                 // destination while the cursor was being presented.
                 (element, info) = self.resolve(target, owner, key, job)?;
-                ensure!(has(&info.state, ENABLED), "control disabled");
+                ensure!(info.enabled(), "control disabled");
             }
         }
         self.check_modal(owner, job)?;
@@ -900,6 +901,11 @@ impl Info {
     fn supports(&self, interface: &str) -> bool {
         self.interfaces.iter().any(|name| name == interface)
     }
+    fn enabled(&self) -> bool {
+        // GTK 4 advertises SENSITIVE without ENABLED on actionable
+        // entries and buttons. Both state sets describe live controls.
+        has(&self.state, ENABLED) || has(&self.state, SENSITIVE)
+    }
     fn checkable(&self) -> bool {
         matches!(self.role, 7 | 8 | 44 | 45 | 62 | 130) || has(&self.state, CHECKABLE)
     }
@@ -913,7 +919,7 @@ impl Info {
         }
     }
     fn describe(&self, e: &Element<'_>, detail: bool) -> Value {
-        let mut node = json!({"role":self.role_name(), "enabled":has(&self.state, ENABLED),
+        let mut node = json!({"role":self.role_name(), "enabled":self.enabled(),
             "focusable":has(&self.state, FOCUSABLE), "focused":has(&self.state, FOCUSED),
             "offscreen":!has(&self.state,SHOWING)});
         if self.role == 40 {

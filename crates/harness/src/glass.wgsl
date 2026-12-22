@@ -16,6 +16,7 @@ struct Frame {
     textWidth: f32, speechOffset: f32, wave: vec2f,
     exhibit: vec4f, gesture: vec4f,
     light: vec3f, stale: f32,
+    viewport: vec2f, matte: f32, padding: f32,
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -64,6 +65,10 @@ fn luminance(c: vec3f) -> f32 {
 }
 
 fn behind(uv: vec2f) -> vec3f {
+    // A compositor that owns placement cannot supply a pre-map sample.
+    // Use a light tint of known brightness to keep text legible over
+    // both dark and light windows without requesting a screen share.
+    if u.matte > .5 { return vec3f(.89, .93, 1.); }
     // A moved or expired patch must not even influence the choice of
     // foreground ink. The fallback text has an opposing outline.
     if u.stale > .5 { return vec3f(.5); }
@@ -97,6 +102,7 @@ fn resolveGlass(layer: vec4f, uv: vec2f, coverage: f32) -> vec4f {
 // surface slope there bends light back along the local normal, including
 // around the circular ends. All distances here are logical pixels.
 fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> vec4f {
+    if u.matte > .5 { return vec4f(behind(uv), 1.) * .72; }
     if u.stale > .5 { return vec4f(0.); }
     let band = min(14., radius * .46);
     let roll = clamp(1. + d / band, 0., 1.);
@@ -840,7 +846,9 @@ fn snip(p: vec2f) -> vec4f {
 
 @fragment
 fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
-    let frag = vertexIn.position;
+    // Fragment coordinates start at the surface origin even when the
+    // viewport covers just a panel below the editor.
+    let frag = vec4f(vertexIn.position.xy - u.viewport, vertexIn.position.zw);
     if u.info.x < 0. {return snip(frag.xy);}
     if u.info.x > 0. {return details(frag.xy);}
     if vertexIn.instance != 0u {

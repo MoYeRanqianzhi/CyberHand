@@ -87,6 +87,9 @@ pub struct Previous {
 #[cfg(target_os = "linux")]
 impl Previous {
     pub fn capture() -> Option<Self> {
+        if crate::wayland() {
+            return None;
+        }
         use x11rb::{
             connection::Connection,
             protocol::xproto::{AtomEnum, ConnectionExt, EventMask},

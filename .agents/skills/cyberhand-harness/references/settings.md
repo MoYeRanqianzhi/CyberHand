@@ -24,6 +24,8 @@ Use `/settings`, `/shortcuts` or `/mic`. Click or press Enter to save. Press S t
 }
 ```
 
+- On Wayland the app leaves the global shortcuts and glass cursor settings inactive. Bind `cyberhand-harness` in the compositor to recall it from the keyboard.
+- Reopening the editor, `/new`, `/stop` and `/reload` keep the same Wayland permission. The system sharing indicator can stay visible between tasks. End sharing in the desktop or quit Harness to release it.
 - Set any shortcut to `null` to disable it. Each entry is a chord. Use `["alt+x","alt+x"]` for two taps within the interval. Keep chords distinct across actions. Recording controls are registered only when available. Check `shortcut_conflicts` in `cyberhand-harness status` if another app uses a key.
 - Set `glass_cursor` to `false` for the ordinary coordinate pointer. `microphone` takes a device ID or `null` for the system default.
 - The first accepted task saves `pinned_session`. Use `/new`, `/resume` or `/pin` to change it, or set an existing main conversation UUID and reload.

@@ -14,4 +14,6 @@
 3. Reuse the screenshot's `session` in the next line, for example `["--session","UUID","wait","100"]` with the actual ID. Repeat any target flags.
 4. Keep reading while idle for a final `reason=user_stop`. A visible coordinate cursor retains physical input between actions. Close stdin to release it and disconnect.
 
+On Wayland a connection can reuse its own portal grant. A read-only grant may need a second prompt for input. Closing stdin releases the grant. The desktop can revoke it while the connection is idle.
+
 `cyberhand use daemon stop` stops the service for all clients.

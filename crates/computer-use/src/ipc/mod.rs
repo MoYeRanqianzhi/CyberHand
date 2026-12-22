@@ -410,10 +410,10 @@ async fn serve_client(
         timeout(TRANSFER, reply(&mut pipe, &response)).await??;
         // A long-lived client must not keep the last screen or tree in RAM.
         drop(response);
-        call = if let Some(link) = connection.as_mut().filter(|link| link.active()) {
+        call = if let Some(link) = connection.as_mut() {
             tokio::select! {
                 biased;
-                result = link.listen() => {
+                result = link.idle() => {
                     let response = link.end(result.unwrap_err());
                     final_reply(&mut pipe, &response).await?;
                     return Ok(None);

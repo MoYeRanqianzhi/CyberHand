@@ -18,10 +18,10 @@ use winit::{
 
 pub const ROW: f32 = 34.;
 pub const TOP: f32 = 44.;
-// Keep the entire root menu visible, including Quit during a task.
+// Show the entire root menu whenever the display has room for it.
 const VISIBLE: usize = 11;
-const BODY: f32 = VISIBLE as f32 * ROW;
-pub const MAX_HEIGHT: f32 = TOP + BODY + 14.;
+const BOTTOM: f32 = 14.;
+pub const MAX_HEIGHT: f32 = TOP + VISIBLE as f32 * ROW + BOTTOM;
 
 // Arrow keys move the selection and reveal it. A wheel moves the list
 // under the pointer. Keep that distinction until the last animated frame
@@ -50,12 +50,13 @@ struct Ink {
     scale: f32,
     width: f32,
     pixel: u32,
+    body: f32,
 }
 
 impl Ink {
     fn body(&self) -> (u32, u32, &[u8]) {
         let top = (TOP * self.scale).round() as u32;
-        let height = ((TOP + BODY) * self.scale).round() as u32 - top;
+        let height = ((TOP + self.body) * self.scale).round() as u32 - top;
         let y = top + self.pixel - (self.first as f32 * ROW * self.scale).round() as u32;
         let bytes = self.labels.width as usize;
         (
@@ -88,6 +89,7 @@ pub struct Panel {
     pub(super) title: String,
     rows: Vec<Item>,
     selected: usize,
+    visible: Option<usize>,
     offset: f32,
     motion: Option<Motion>,
     ink: Option<Ink>,
@@ -314,12 +316,34 @@ impl Panel {
             )
     }
 
+    fn visible(&self) -> usize {
+        self.visible.unwrap_or(VISIBLE)
+    }
+
+    fn body(&self) -> f32 {
+        self.visible() as f32 * ROW
+    }
+
+    // A Wayland compositor may keep a centered editor's top edge in
+    // place as its surface grows. Limit the number of complete rows
+    // below it and keep the rest reachable through the scroll area.
+    fn fit_below(&mut self, available: f32) {
+        let rows = (((available - TOP - BOTTOM) / ROW) as usize).clamp(1, VISIBLE);
+        if self.visible() != rows {
+            self.visible = Some(rows);
+            self.motion = None;
+            self.ink = None;
+            self.center_selection();
+        }
+    }
+
     fn limit(&self) -> f32 {
-        self.rows.len().saturating_sub(VISIBLE) as f32 * ROW
+        self.rows.len().saturating_sub(self.visible()) as f32 * ROW
     }
 
     fn center_selection(&mut self) {
-        self.offset = (self.selected.saturating_sub(VISIBLE / 2) as f32 * ROW).min(self.limit());
+        self.offset =
+            (self.selected.saturating_sub(self.visible() / 2) as f32 * ROW).min(self.limit());
     }
 
     // Center and half-length of the draggable thumb, in logical pixels.
@@ -328,9 +352,9 @@ impl Panel {
         if limit == 0. {
             return [0.; 2];
         }
-        let height = (BODY * BODY / (BODY + limit)).max(18.);
+        let height = (self.body() * self.body() / (self.body() + limit)).max(18.);
         [
-            TOP + height * 0.5 + (BODY - height) * self.offset / limit,
+            TOP + height * 0.5 + (self.body() - height) * self.offset / limit,
             height * 0.5,
         ]
     }
@@ -349,7 +373,7 @@ impl Panel {
             // arrow arrives before the next frame. Wrapping from one end
             // to the other must not animate through the whole catalog.
             let top = index as f32 * ROW;
-            let to = self.offset.clamp(top + ROW - BODY, top);
+            let to = self.offset.clamp(top + ROW - self.body(), top);
             if index.abs_diff(self.selected) > 1 {
                 self.motion = None;
                 self.offset = to;
@@ -379,7 +403,7 @@ impl Panel {
     // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.
     pub fn present(&mut self, popup: Popup) {
-        if !self.rows.is_empty() {
+        if !self.rows.is_empty() && !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Pointer);
             if let Ok(origin) = popup.window.inner_position()
                 && let Ok(([x, y], _)) = cyberhand_computer_use::desktop::pointer()
@@ -438,8 +462,10 @@ impl Panel {
         }
         // Wheel input never authorizes a partial slash command. When the
         // pointer is over the gutter, keep keyboard focus in the viewport.
-        let first = (offset / ROW).ceil() as usize;
-        let last = (offset / ROW).floor() as usize + VISIBLE - 1;
+        let last = (offset / ROW).floor() as usize + self.visible() - 1;
+        // A one-row viewport can straddle two items during a glide.
+        // Until either is completely visible keep the leading item.
+        let first = ((offset / ROW).ceil() as usize).min(last);
         self.selected = self
             .pointed
             .unwrap_or_else(|| self.selected.clamp(first, last));
@@ -518,7 +544,7 @@ impl Panel {
     fn drag(&mut self, y: f32, grab: f32) {
         let half = self.thumb()[1];
         self.scroll(
-            (y - TOP - half - grab) * self.limit() / (BODY - 2. * half),
+            (y - TOP - half - grab) * self.limit() / (self.body() - 2. * half),
             Travel::Pointer,
         );
         if let Some(p) = &self.popup {
@@ -528,7 +554,8 @@ impl Panel {
 
     fn gutter(&self, [x, y]: [i32; 2], scale: f32) -> bool {
         self.ink.as_ref().is_some_and(|ink| {
-            x as f32 / scale >= ink.width - 18. && (TOP..TOP + BODY).contains(&(y as f32 / scale))
+            x as f32 / scale >= ink.width - 18.
+                && (TOP..TOP + self.body()).contains(&(y as f32 / scale))
         })
     }
 
@@ -561,6 +588,42 @@ impl Panel {
         false
     }
 
+    // The Wayland surface contains the panel immediately below the
+    // editor. Translate once, then use the same rows and scrollbar as
+    // a separate window. Keep a scrollbar drag alive outside the panel.
+    pub fn inline_event(
+        &mut self,
+        event: &mut WindowEvent,
+        editor: winit::dpi::PhysicalSize<u32>,
+    ) -> bool {
+        let Some(popup) = &self.popup else {
+            return false;
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let size = popup.canvas.panel_size();
+                let x = position.x - f64::from(editor.width.saturating_sub(size.width) / 2);
+                let y = position.y - f64::from(editor.height);
+                if self.grab.is_some()
+                    || ((0. ..f64::from(size.width)).contains(&x)
+                        && (0. ..f64::from(size.height)).contains(&y))
+                {
+                    position.x = x;
+                    position.y = y;
+                    return true;
+                }
+                self.pointed = None;
+                self.last_pointer = None;
+                self.pressed = None;
+                false
+            }
+            WindowEvent::MouseInput { .. } | WindowEvent::CursorLeft { .. } => {
+                self.last_pointer.is_some()
+            }
+            _ => false,
+        }
+    }
+
     // Keyboard focus can stay on the editor while its non-activating
     // picker receives mouse events. The tray uses the same hit regions.
     pub fn pointer(&mut self, event: WindowEvent, scale: f32) -> bool {
@@ -589,7 +652,7 @@ impl Panel {
 
     fn hit(&self, at: [i32; 2], scale: f32) -> Option<usize> {
         let y = at[1] as f32 / scale - TOP;
-        if !(0. ..BODY).contains(&y) || self.gutter(at, scale) {
+        if !(0. ..self.body()).contains(&y) || self.gutter(at, scale) {
             return None;
         }
         let i = ((y + self.offset) / ROW).floor() as usize;
@@ -654,11 +717,12 @@ impl Panel {
 
     fn raster(&self, line: &mut Line, scale: f32, width: f32) -> Ink {
         let first = ((self.offset / ROW).floor() as usize)
-            .saturating_sub(VISIBLE / 2)
-            .min(self.rows.len().saturating_sub(2 * VISIBLE));
-        let end = (first + 2 * VISIBLE).min(self.rows.len());
+            .saturating_sub(self.visible() / 2)
+            .min(self.rows.len().saturating_sub(2 * self.visible()));
+        let end = (first + 2 * self.visible()).min(self.rows.len());
         Ink {
             first,
+            body: self.body(),
             labels: line.command_list(scale, width, &self.title, &self.rows[first..end]),
             scale,
             width,
@@ -673,14 +737,14 @@ impl Panel {
         self.grab = None;
         let mut ink = self.raster(line, scale, width);
         ink.labels.info[1] = self.highlight();
-        if self.rows.len() <= VISIBLE {
+        if self.rows.len() <= self.visible() {
             return ink.labels;
         }
         // Keep the title and the bottom glass margin fixed. Only the
         // cropped body changes, including fractions of the two edge rows.
         let (top, _, body) = ink.body();
         let width = ink.labels.width;
-        let height = (MAX_HEIGHT * scale).round() as u32;
+        let height = ((TOP + self.body() + BOTTOM) * scale).round() as u32;
         let mut mask = vec![0; (width * height) as usize];
         let start = (top * width) as usize;
         mask[..start].copy_from_slice(&ink.labels.mask[..start]);
@@ -701,7 +765,7 @@ impl Panel {
             let pixel = (self.offset * ink.scale).round() as u32;
             if pixel != ink.pixel {
                 let start = ink.first as f32 * ROW;
-                if self.offset < start || self.offset > start + BODY {
+                if self.offset < start || self.offset > start + self.body() {
                     self.ink = Some(self.raster(line, ink.scale, ink.width));
                 }
                 let ink = self.ink.as_mut().unwrap();
@@ -717,9 +781,10 @@ impl Panel {
         }
         let center = self.highlight();
         let [thumb, half] = self.thumb();
+        let bottom = TOP + self.body();
         let popup = self.popup.as_mut().unwrap();
         popup.frame.info[1] = center;
-        popup.frame.gesture = [TOP + BODY, thumb, half, 0.];
+        popup.frame.gesture = [bottom, thumb, half, 0.];
         popup.redraw()
     }
 }
@@ -739,6 +804,12 @@ impl Preview {
             self.line.width as f32 / self.frame.scale + 30.
         }
         .min(470.);
+        if crate::wayland()
+            && let Some(monitor) = self.window.current_monitor()
+        {
+            let height = monitor.size().height as f32 / self.frame.scale;
+            p.fit_below((height - crate::placement::HEIGHT) * 0.5 - 20.);
+        }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
         let popup = Popup::open(
             events,
@@ -837,7 +908,7 @@ mod tests {
 
     #[test]
     fn mapping_under_the_pointer_keeps_the_keyboard_choice_until_motion() {
-        let mut panel = Controls::default().settings();
+        let mut panel = Controls::default().settings(false);
         let at = [95, (TOP + 1.5 * ROW) as i32];
         panel.last_pointer = Some(at);
         panel.point(at, 1.);
@@ -866,6 +937,31 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn short_inline_menus_reveal_the_last_command_and_keep_it_on_resize() {
+        let mut panel = long_picker();
+        for (height, rows) in [(800., 7), (480., 2), (320., 1), (1200., VISIBLE)] {
+            panel.fit_below((height - crate::placement::HEIGHT) * 0.5 - 20.);
+            assert_eq!(panel.visible(), rows);
+            panel.scroll(ROW * 0.5, Travel::Pointer);
+            panel.scroll(panel.limit(), Travel::Pointer);
+            let last = [25, (TOP + panel.body() - 1.) as i32];
+            assert_eq!(panel.hit(last, 1.), Some(panel.rows.len() - 1));
+            panel.select(panel.rows.len() - 1, true);
+            assert_eq!(
+                panel.accept(),
+                Some(Command::Apply(Setting::Model("59".into()), true))
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_settings_only_offer_available_actions() {
+        let panel = Controls::default().settings(true);
+        assert_eq!(panel.rows.len(), 1);
+        assert_eq!(panel.accept(), Some(Command::Microphones));
     }
 
     #[test]
@@ -1094,7 +1190,7 @@ mod tests {
                     .iter()
                     .any(|item| item.command == Some(Command::Microphones))
             );
-            let mut settings = c.settings();
+            let mut settings = c.settings(false);
             for _ in 0..3 {
                 settings.step(true);
             }
