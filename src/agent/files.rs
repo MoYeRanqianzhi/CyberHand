@@ -362,6 +362,13 @@ pub(super) enum Media {
         bytes: u64,
     },
     Screenshot(Vec<u8>),
+    // MCP delivers a counted sequence of binary blocks. Keep the declared
+    // kind separate so a MIME mismatch cannot change how a block is used.
+    Remote {
+        kind: Modality,
+        mime: String,
+        data: Vec<u8>,
+    },
     Speech(Recording),
 }
 
@@ -370,6 +377,7 @@ impl Media {
         let mime = match self {
             Self::File { mime, .. } => *mime,
             Self::Screenshot(_) => "image/jpeg",
+            Self::Remote { kind, mime, .. } => return (*kind, mime),
             Self::Speech(clip) => return (Modality::Audio, &clip.mime),
         };
         let kind = match mime.split_once('/').unwrap().0 {
@@ -384,7 +392,7 @@ impl Media {
     pub(super) async fn load(self, remaining: usize) -> Result<Part> {
         let bytes = match &self {
             Self::File { bytes, .. } => *bytes,
-            Self::Screenshot(data) => data.len() as u64,
+            Self::Screenshot(data) | Self::Remote { data, .. } => data.len() as u64,
             Self::Speech(clip) => clip.bytes as u64,
         };
         ensure!(bytes > 0, "empty media file");
@@ -404,7 +412,7 @@ impl Media {
                 })
                 .await??
             }
-            Self::Screenshot(data) => data,
+            Self::Screenshot(data) | Self::Remote { data, .. } => data,
             Self::Speech(clip) => {
                 return tokio::task::spawn_blocking(move || clip.decode()).await?;
             }
@@ -450,7 +458,7 @@ pub(super) fn read(
             let clip = Recording::open(log, id, None)?;
             return Ok(Output {
                 data: json!({"id":id, "mime":clip.mime, "bytes":clip.bytes}),
-                media: Some(Media::Speech(clip)),
+                media: vec![Media::Speech(clip)],
             });
         }
         ensure!(
@@ -486,7 +494,7 @@ pub(super) fn read(
     let bytes = file.metadata()?.len();
     Ok(Output {
         data: json!({"mime":mime,"bytes":bytes}),
-        media: Some(Media::File { file, mime, bytes }),
+        media: vec![Media::File { file, mime, bytes }],
     })
 }
 

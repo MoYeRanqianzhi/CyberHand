@@ -155,6 +155,7 @@ struct Environment {
     desktop_started: Notify,
     registry: Option<interaction::Registry>,
     desktop_queue: Rc<desktop::Queue>,
+    mcp_retirement: mcp::Retirement,
     // One physical pointer per request, including its children. Each host
     // still owns its own desktop journal and accessibility references.
     computer: Computer,
@@ -208,11 +209,16 @@ impl Environment {
 
 struct Output {
     data: Value,
-    media: Option<files::Media>,
+    // A remote tool can supply several media blocks. Only the compact
+    // receipt travels as text or becomes eligible for summarization.
+    media: Vec<files::Media>,
 }
 impl Output {
     fn data(data: Value) -> Self {
-        Self { data, media: None }
+        Self {
+            data,
+            media: Vec::new(),
+        }
     }
 }
 
@@ -872,6 +878,7 @@ async fn run_request(
         desktop_started: Notify::new(),
         registry: ui.as_ref().map(interaction::Interaction::registry),
         desktop_queue: Rc::default(),
+        mcp_retirement: mcp::Retirement::default(),
         computer,
         shortcut: StopToken::default(),
     });
@@ -936,7 +943,9 @@ async fn run_request(
     // Drop active tasks first, then restore any pointer that was waiting
     // between tools. A text-only closing request must never retain input.
     let restored = env.computer.release_pointer();
+    host.mcp.clear();
     if !env.user_stopped() {
+        env.mcp_retirement.drain().await;
         host.publish_prefix();
         if result.is_ok() {
             restored?;
@@ -945,8 +954,8 @@ async fn run_request(
     }
     let had_jobs = !host.jobs.is_empty();
     host.jobs.clear();
-    host.mcp.clear();
     let pending = host.interaction.as_mut().and_then(|ui| ui.stop());
+    env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
     if let Err(error) = restored {

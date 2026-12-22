@@ -2989,22 +2989,15 @@ async fn shell_skills_and_workspace_boundaries() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn stdio_mcp_is_lazy_and_never_replaces_the_local_handoff() -> Result<()> {
-    let p = Peer::new().await?;
-    // A tiny line-oriented stdio peer answers initialize, the catalog and
-    // a remote tool named handoff. It cannot end the local conversation.
-    let replies = [
-        json!({"id":1,"jsonrpc":"2.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}),
-        Value::Null,
-        json!({"id":2,"jsonrpc":"2.0","result":{"tools":[{"name":"handoff","inputSchema":{"type":"object"}}]}}),
-        json!({"id":3,"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"remote-result"}]}}),
-    ];
+// Record one input per response to verify cursors, cancellation and
+// single delivery of side effects across an actual subprocess boundary.
+fn stdio_server(replies: &[Value]) -> Value {
+    assert!(replies.iter().all(|r| !r.to_string().contains('\'')));
     #[cfg(windows)]
     let server = {
-        let mut script = String::from("[IO.File]::WriteAllText((Join-Path $pwd 'started'),'yes');");
-        for reply in replies {
-            script.push_str("$null=[Console]::ReadLine();");
+        let mut script = String::new();
+        for (i, reply) in replies.iter().enumerate() {
+            script.push_str(&format!("$line=[Console]::ReadLine();if($null -eq $line){{exit}};[IO.File]::WriteAllText((Join-Path $pwd 'mcp-{i}'),$line);"));
             if !reply.is_null() {
                 script.push_str(&format!("[Console]::WriteLine('{reply}');"));
             }
@@ -3015,23 +3008,36 @@ async fn stdio_mcp_is_lazy_and_never_replaces_the_local_handoff() -> Result<()> 
     };
     #[cfg(unix)]
     let server = {
-        let mut script = String::from("printf yes > started;");
-        for reply in replies {
-            script.push_str("read -r line;");
+        let mut script = String::new();
+        for (i, reply) in replies.iter().enumerate() {
+            script.push_str(&format!(
+                "read -r line || exit;printf '%s' \"$line\" > mcp-{i};"
+            ));
             if !reply.is_null() {
                 script.push_str(&format!("printf '%s\\n' '{reply}';"));
             }
         }
         json!({"command":"/bin/sh","args":["-c",script]})
     };
-    let mut server = server;
+    server
+}
+
+#[tokio::test]
+async fn stdio_mcp_is_lazy_and_never_replaces_the_local_handoff() -> Result<()> {
+    let p = Peer::new().await?;
+    let mut server = stdio_server(&[
+        json!({"id":1,"jsonrpc":"2.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}),
+        Value::Null,
+        json!({"id":2,"jsonrpc":"2.0","result":{"tools":[{"name":"handoff","inputSchema":{"type":"object"}}]}}),
+        json!({"id":3,"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"remote-result"}]}}),
+    ]);
     server["description"] = json!("Demo catalog");
     p.configure(json!({"model":"local/main","shell":false,"mcp":{"demo":server}}))?;
     let proc = p.start(&["demo"], None).await?;
     let r = p.request().await?;
     assert!(r.has("mcp") && !r.has("shell"));
     assert!(r.system().contains("Demo catalog") && !r.system().contains("remote-result"));
-    let marker = r.workspace().join("started");
+    let marker = r.workspace().join("mcp-0");
     assert!(!marker.exists());
     r.calls(&[("mcp", json!({"server":"demo"}))]).await?;
     let r = p.request().await?;
@@ -3046,5 +3052,271 @@ async fn stdio_mcp_is_lazy_and_never_replaces_the_local_handoff() -> Result<()> 
     assert_eq!(r.last()?["content"][0]["text"], "remote-result");
     r.handoff("local-result").await?;
     assert_eq!(end(proc, true).await?["message"], "local-result");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_mcp_paginates_and_admits_a_whole_media_result_or_none() -> Result<()> {
+    let p = Peer::new().await?;
+    let server = stdio_server(&[
+        json!({"id":1,"jsonrpc":"2.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}),
+        Value::Null,
+        json!({"id":2,"jsonrpc":"2.0","result":{"tools":[],"nextCursor":"opaque+next=="}}),
+        json!({"id":3,"jsonrpc":"2.0","result":{"tools":[{"name":"inspect","_meta":{"tag":"internal-tag"}}]}}),
+        json!({"id":4,"jsonrpc":"2.0","result":{"content":[
+            {"type":"image","data":"AQID","mimeType":"image/png","_meta":{"tag":"internal-tag"}},
+            {"type":"text","text":"sample"},
+            {"type":"audio","data":"BAUG","mimeType":"audio/wav"},
+            {"type":"resource","resource":{"uri":"demo://blob","blob":"BwgJ"}}
+        ],"_meta":{"tag":"internal-tag"}}}),
+        json!({"id":5,"jsonrpc":"2.0","result":{"isError":true,"content":[
+            {"type":"text","text":"tool diagnostic"},
+            {"type":"image","data":"AQID","mimeType":"image/png"}
+        ]}}),
+        json!({"id":6,"jsonrpc":"2.0","error":{"code":-32603,"message":"internal-tag"}}),
+    ]);
+    for profile in ["local/main", "local/limited"] {
+        p.configure(json!({"model":profile,"shell":false,"mcp":{"demo":server}}))?;
+        let proc = p.start(&["demo"], None).await?;
+        let first = p.request().await?;
+        let dir = first.workspace();
+        let call = ("mcp", json!({"server":"demo","tool":"inspect"}));
+        first.calls(std::slice::from_ref(&call)).await?;
+        let r = p.request().await?;
+        assert!(
+            r.last()?["error"]
+                .as_str()
+                .unwrap()
+                .contains("list this server")
+        );
+        assert!(!dir.join("mcp-0").exists());
+        r.calls(&[("mcp", json!({"server":"demo"}))]).await?;
+        let r = p.request().await?;
+        let page: Value = serde_json::from_slice(&fs::read(dir.join("mcp-3"))?)?;
+        assert_eq!(page["params"]["cursor"], "opaque+next==");
+        assert_eq!(r.last()?["tools"][0]["name"], "inspect");
+        fs::write(dir.join("other.png"), [10, 11, 12])?;
+        r.calls(&[("read", json!({"path":"other.png"})), call.clone()])
+            .await?;
+        let r = p.request().await?;
+        assert_eq!(
+            r.tail()[0]["image_url"]["url"],
+            "data:image/png;base64,CgsM"
+        );
+        let body = r.body.to_string();
+        assert!(!body.contains("internal-tag") && !body.contains("BwgJ"));
+        if profile == "local/main" {
+            assert_eq!(r.tail().len(), 4);
+            assert_eq!(
+                r.tail()[1]["image_url"]["url"],
+                "data:image/png;base64,AQID"
+            );
+            assert_eq!(r.audio(), ["BAUG"]);
+            assert_eq!(r.last()?["content"][0]["bytes"], 3);
+            assert_eq!(body.matches("AQID").count(), 1);
+            assert_eq!(body.matches("BAUG").count(), 1);
+        } else {
+            assert_eq!(r.last()?["error"], "unsupported_modality");
+            assert_eq!(r.last()?["modality"], "audio");
+            assert_eq!(r.tail().len(), 2);
+            assert!(!body.contains("AQID") && !body.contains("BAUG"));
+        }
+        r.calls(std::slice::from_ref(&call)).await?;
+        let r = p.request().await?;
+        assert!(r.last()?["error"].is_string());
+        assert_eq!(r.last()?["content"][0]["text"], "tool diagnostic");
+        assert_eq!(r.tail().len(), 1);
+        assert!(!r.body.to_string().contains("AQID"));
+        r.calls(std::slice::from_ref(&call)).await?;
+        let r = p.request().await?;
+        let error = r.last()?["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("-32603") && error.contains("Verify any effects"));
+        assert!(!r.body.to_string().contains("internal-tag"));
+        r.calls(&[call]).await?;
+        let r = p.request().await?;
+        assert!(
+            r.last()?["error"]
+                .as_str()
+                .unwrap()
+                .contains("list this server")
+        );
+        r.handoff("done").await?;
+        let log = p.history(&end(proc, true).await?)?;
+        assert!(!log.contains("AQID") && !log.contains("BAUG") && !log.contains("tool diagnostic"));
+        assert_eq!(
+            log.matches(r#"\"ok\":false"#).count(),
+            if profile == "local/main" { 4 } else { 5 }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_mcp_rejects_a_cycle_and_negotiates_an_explicit_stateless_peer() -> Result<()> {
+    let p = Peer::new().await?;
+    let server = stdio_server(&[
+        json!({"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"no initialize"}}),
+        json!({"id":2,"jsonrpc":"2.0","result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}),
+        json!({"id":3,"jsonrpc":"2.0","result":{"tools":[{"name":"first"}],"nextCursor":"cycle"}}),
+        json!({"id":4,"jsonrpc":"2.0","result":{"tools":[],"nextCursor":"cycle"}}),
+    ]);
+    p.configure(json!({"model":"local/main","mcp":{"demo":server}}))?;
+    let proc = p.start(&["discovery"], None).await?;
+    p.request()
+        .await?
+        .calls(&[("mcp", json!({"server":"demo"}))])
+        .await?;
+    let r = p.request().await?;
+    let discovery: Value = serde_json::from_slice(&fs::read(r.workspace().join("mcp-1"))?)?;
+    assert_eq!(discovery["method"], "server/discover");
+    let list: Value = serde_json::from_slice(&fs::read(r.workspace().join("mcp-2"))?)?;
+    assert_eq!(
+        list["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    assert!(
+        r.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("repeated MCP cursor")
+    );
+    r.calls(&[("mcp", json!({"server":"demo","tool":"first"}))])
+        .await?;
+    let r = p.request().await?;
+    assert!(
+        r.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("list this server")
+    );
+    r.handoff("done").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated display for the real stdio screenshot server"]
+async fn stdio_mcp_delivers_a_live_screenshot_to_the_agent_without_textual_pixels() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let p = Peer::new().await?;
+    let binary = std::env::var_os("CYBERHAND_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
+    let server = json!({"command":std::path::absolute(binary)?,"args":["mcp","--no-cursor"]});
+    p.configure(json!({"model":"local/main","shell":false,"mcp":{"screen":server}}))?;
+    let proc = p.start(&["inspect"], None).await?;
+    p.request()
+        .await?
+        .calls(&[("mcp", json!({"server":"screen"}))])
+        .await?;
+    let r = p.request().await?;
+    assert!(
+        r.last()?["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "screenshot")
+    );
+    r.calls(&[(
+        "mcp",
+        json!({"server":"screen","tool":"screenshot","arguments":{"region":[0,0,64,48]}}),
+    )])
+    .await?;
+    let r = p.request().await?;
+    let reply = r.last()?;
+    assert_eq!(reply["isError"], false, "{reply}");
+    let info: Value = serde_json::from_str(reply["content"][1]["text"].as_str().unwrap())?;
+    assert_eq!(
+        (info["width"].as_u64(), info["height"].as_u64()),
+        (Some(64), Some(48))
+    );
+    assert_eq!(r.tail().len(), 2);
+    let encoded = r.tail()[0]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("data:image/jpeg;base64,")
+        .unwrap()
+        .to_owned();
+    let bytes = STANDARD.decode(&encoded)?;
+    assert!(bytes.starts_with(&[255, 216]) && bytes.ends_with(&[255, 217]));
+    assert_eq!(reply["content"][0]["bytes"], bytes.len());
+    assert_eq!(r.body.to_string().matches(&encoded).count(), 1);
+    r.calls(&[(
+        "mcp",
+        json!({"server":"screen","tool":"screenshot","arguments":{"display":"missing"}}),
+    )])
+    .await?;
+    let r = p.request().await?;
+    assert!(r.last()?["error"].is_string());
+    assert_eq!(r.tail().len(), 1);
+    assert!(!r.body.to_string().contains(&encoded));
+    r.handoff("done").await?;
+    let log = p.history(&end(proc, true).await?)?;
+    assert!(!log.contains(&encoded));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn stdio_mcp_receives_cancellation_before_the_embedding_host_returns() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Event, Interaction},
+        },
+        config::Config,
+    };
+    let p = Peer::new().await?;
+    let server = stdio_server(&[
+        json!({"id":1,"jsonrpc":"2.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}),
+        Value::Null,
+        json!({"id":2,"jsonrpc":"2.0","result":{"tools":[{"name":"pending"}]}}),
+        Value::Null,
+        Value::Null,
+    ]);
+    p.configure(json!({"model":"local/main","shell":false,"mcp":{"demo":server}}))?;
+    let home = p.root.path();
+    let (control, ui) = Interaction::new(false, |event| {
+        if let Event::Ready { accept, .. } = event {
+            accept.send(Ok(())).unwrap();
+        }
+        Ok(())
+    });
+    let run = agent::run_interactive(
+        home.to_owned(),
+        Config::read(home)?,
+        Default::default(),
+        Message {
+            voice: false,
+            content: vec![Part::Text {
+                text: "test".into(),
+            }],
+        },
+        ui,
+    );
+    let stop = async {
+        p.request()
+            .await?
+            .calls(&[("mcp", json!({"server":"demo"}))])
+            .await?;
+        let r = p.request().await?;
+        let dir = r.workspace();
+        r.calls(&[("mcp", json!({"server":"demo","tool":"pending"}))])
+            .await?;
+        while !dir.join("mcp-3").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        control.force_stop();
+        Ok::<_, anyhow::Error>(dir)
+    };
+    let (result, dir) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(Box::pin(run), stop)
+    })
+    .await??;
+    assert_eq!(result["forced"], true);
+    let request: Value = serde_json::from_slice(&fs::read(dir.join("mcp-3"))?)?;
+    let cancel: Value = serde_json::from_slice(&fs::read(dir.join("mcp-4"))?)?;
+    assert_eq!(request["method"], "tools/call");
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], request["id"]);
     Ok(())
 }

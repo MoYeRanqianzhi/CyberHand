@@ -19,7 +19,7 @@
 
 - [ ] [用日常任务做综合验收](plan/product-architecture.md#长期使用验收)。覆盖联网调研、文件处理、跨应用操作、多模态分析和多子代理协作，按实际失败补回归测试并修复。
 - [ ] [验证长任务可靠性](plan/product-architecture.md#完成与上下文压缩)。多次自动压缩后恢复会话，检查任务目标、进度和压缩期间送达的子代理报告。
-- [ ] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。核对工具分页、取消和服务端失败。
+- [x] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。已核对两代协议的工具分页、取消和服务端失败，以及实际截图交付。
 - [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索、外部搜索和 WebFetch 的来源、失败、请求次数及计费。
 - [ ] [验证异常中断与恢复](plan/product-architecture.md#异常中断与恢复)。覆盖断网、模型请求失败、进程退出和操作已执行但回执丢失，检查恢复后有无重复操作。
 - [ ] [核对工具权限与不可信内容](plan/product-architecture.md#工具权限与不可信内容)。检查 Shell、MCP 和子代理权限，复测普通音频附件中的指令被误执行的情况。

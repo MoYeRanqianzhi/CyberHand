@@ -287,36 +287,57 @@ impl Host {
     // Completed background observations share a single budget with this
     // turn's foreground reads. Preserve task identity on a rejected image.
     pub(super) async fn receive_media(&mut self, out: &mut Output) {
-        let Some(media) = out.media.take() else {
-            return;
-        };
-        let model = &self.env.config.models[&self.profile];
-        let (kind, mime) = media.format();
-        if let Err(error) = Part::check_input(model, 0, kind, mime) {
-            if let Some(e) = error.downcast_ref::<UnsupportedModality>() {
-                out.data = json!({"error":"unsupported_modality",
-                    "message":"This model or protocol does not support this input modality.",
-                    "model":e.model,"modality":e.modality,"supported":e.supported})
-            } else {
-                out.data = json!({"error":"unsupported_media_format","mime":mime,"model":self.profile,
-                    "message":"This input format is not supported by the selected protocol."})
-            }
+        if out.media.is_empty() {
             return;
         }
-        let used: usize = self
-            .next_media
-            .iter()
-            .map(|part| match part.as_ref() {
-                Part::Audio { data, .. } | Part::Image { data, .. } | Part::Video { data, .. } => {
-                    data.len()
+        let model = &self.env.config.models[&self.profile];
+        let start = self.next_media.len();
+        let size = |p: &Part| match p {
+            Part::Audio { data, .. } | Part::Image { data, .. } | Part::Video { data, .. } => {
+                data.len()
+            }
+            Part::Text { text } | Part::Document { text } => text.len(),
+        };
+        let used: usize = self.next_media.iter().map(|part| size(part)).sum();
+        let mut remaining = (32usize << 20).saturating_sub(used);
+        // Keep room for the runtime observation. A failed attachment must
+        // not leave earlier parts of the same tool result in the prompt.
+        if start + out.media.len() > 63 {
+            out.media.clear();
+            out.data["error"] = json!("too many media items in one observation");
+            return;
+        }
+        for (index, media) in std::mem::take(&mut out.media).into_iter().enumerate() {
+            let (kind, mime) = media.format();
+            if let Err(error) = Part::check_input(model, index, kind, mime) {
+                self.next_media.truncate(start);
+                if let Some(e) = error.downcast_ref::<UnsupportedModality>() {
+                    out.data["error"] = json!("unsupported_modality");
+                    out.data["message"] =
+                        json!("This model or protocol does not support this input modality.");
+                    out.data["model"] = json!(e.model);
+                    out.data["modality"] = json!(e.modality);
+                    out.data["supported"] = json!(e.supported);
+                } else {
+                    out.data["error"] = json!("unsupported_media_format");
+                    out.data["mime"] = json!(mime);
+                    out.data["model"] = json!(self.profile);
+                    out.data["message"] =
+                        json!("This input format is not supported by the selected protocol.");
                 }
-                Part::Text { text } | Part::Document { text } => text.len(),
-            })
-            .sum();
-        let remaining = (32usize << 20).saturating_sub(used);
-        match media.load(remaining).await {
-            Ok(part) => self.next_media.push(std::sync::Arc::new(part)),
-            Err(error) => out.data["error"] = json!(error.to_string()),
+                return;
+            }
+            match media.load(remaining).await {
+                Ok(part) => {
+                    remaining -= size(&part);
+                    self.next_media.push(std::sync::Arc::new(part));
+                }
+                Err(error) => {
+                    self.next_media.truncate(start);
+                    out.data["error"] = json!(error.to_string());
+                    return;
+                }
+            }
         }
     }
 
@@ -346,6 +367,7 @@ impl Host {
             "mcp" => {
                 mcp::call(
                     &env.config.agent.mcp,
+                    &env.mcp_retirement,
                     &mut self.mcp,
                     &files::workspace(&env.root)?,
                     &args,

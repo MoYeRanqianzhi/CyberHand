@@ -32,6 +32,7 @@ The session JSONL contains submitted speech, including recordings behind a check
 - Use `read` for files, media, the session journal and skills. Use `write` and `edit` in the workspace.
 - To revisit speech, read the current journal and find an event with `details.speech`. Read the same path with `"modality":"audio"` and the event's numeric `id` as `offset` to hear that recording once.
 - Use `computer_use` for ordered actions or `computer_exec` to delegate with `exec.model`. Use native search or `websearch`, `webfetch` and `mcp` as configured.
+- List MCP tools with `{"server":"catalog"}`. Then call `{"server":"catalog","tool":"lookup","arguments":{"id":"7"}}`. Images and audio arrive as native attachments on the next turn. After a disconnection verify effects before repeating a call. Configured MCP programs retain user permissions with `--no-shell`.
 - `shell` runs as the current user. Set `timeout_s` to change its 60-second default. `--no-shell` disables it for this request and its children.
 - Start or guide a `subagent` with `start` or `send`. For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels one task.
 - Call `compact` alone with `{}`, a `prompt` or a prepared `summary`. Finish with `handoff` alone, supplying `completed`, `text` and optional `files`. The CLI reports `done` or `handoff`.

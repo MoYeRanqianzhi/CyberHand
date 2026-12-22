@@ -400,7 +400,10 @@ impl Host {
             };
             Ok(Output {
                 data: info,
-                media: jpeg.map(super::files::Media::Screenshot),
+                media: jpeg
+                    .into_iter()
+                    .map(super::files::Media::Screenshot)
+                    .collect(),
             })
         };
         Ok((
