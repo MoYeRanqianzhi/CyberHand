@@ -7,12 +7,14 @@
 - [ ] [严重，复测双击 Esc 后的系统指针恢复](plan/manual-testing.md#改动后待真人复测)。在 Windows 连续坐标操作中随机打断，确认真实可见性。
 - [ ] [复测继续按钮、取回焦点和强制停止](plan/manual-testing.md#改动后待真人复测)。核对浮窗打开、收起和另一个应用获得焦点的情形。
 - [ ] [复测浮窗透明区域](plan/manual-testing.md#改动后待真人复测)。在不同屏幕缩放下核对点击穿透和附件边缘。
-- [ ] [附件与下方预览](plan/product-architecture.md#正文附件与下方预览)。在真实应用核对中文输入法、跨屏缩放及大图收起后的资源释放。
+- [x] [中文输入与大图预览](plan/product-architecture.md#正文附件与下方预览)。用 Fcitx 5 拼音实测附件前后输入，检查大图收起、原路径换图、重新唤回的像素和资源释放。
+- [ ] [附件跨屏显示](plan/product-architecture.md#正文附件与下方预览)。在真实混合缩放双屏上核对正文位置、候选窗口、下方预览和拖动命中。
 - [x] [Linux 常驻与唤回](plan/product-architecture.md#托盘常驻与唤回)。隔离桌面已验证托盘宿主两次重启、布局变更、快捷键冲突和布局恢复。
 - [ ] [真实桌面唤回](plan/product-architecture.md#托盘常驻与唤回)。核对 Windows 通知区重启和键盘布局变化，另测休眠后恢复。
 - [ ] [流光主光标](plan/product-architecture.md#流光主光标)。在 Windows 单独核验用户可见的箭头和标签像素，区分系统捕获排除与实际屏幕显示。
 - [x] [选区与附件](plan/product-architecture.md#把当前选择加入草稿)。已核对引用、选区截图、同名文件、移走及拒绝读取、超限和离线图片预览。
-- [ ] [真实文件管理器](plan/product-architecture.md#把当前选择加入草稿)。验收多个资源管理器标签与实际同步盘，核对不同 X11 文件管理器提供的选择类型。
+- [x] [X11 文件管理器和文字选择](plan/product-architecture.md#把当前选择加入草稿)。实测 Thunar 和 PCManFM 菜单多选、显式粘贴、地址栏引用和 GTK 密码框拒绝。
+- [ ] [Windows 文件管理器](plan/product-architecture.md#把当前选择加入草稿)。验收多个资源管理器标签、实际同步盘与云端占位文件。
 - [x] [流式语音转写](plan/product-architecture.md#语音输入与音频附件)。复用原有地址和认证配置，覆盖实时修正、撤销、回答与取消。自备识别服务的质量需要另行验证。
 - [x] [唤醒与指令判断](plan/product-architecture.md#语音唤醒待命优化)。已验证指令才提交、闲聊丢弃、浮窗打开和收起时均恢复监听，以及强停关闭监听。合成音频使用回环判定，真人识别率另测。
 - [ ] [简化唤醒词配置，评估语音唤醒与话轮结束模型](plan/product-architecture.md#语音唤醒与指令判断)。后续重点减少需要手填的词条，保留现有 API，暂缓调优。AudioJev 是待评估候选。
@@ -40,7 +42,7 @@
 - [x] [验证可选的会话传图](plan/agent-integration.md#首批验证)。Codex、Pi 新建和恢复均已用真实客户端连接回环模型，核对当前轮图片。
 - [x] [逐步覆盖主流 Agent](plan/agent-integration.md#后续适配)。Claude Code、dsh、OpenCode、Gemini CLI 已按相同方法验证。
 - [x] [通过 C 接口嵌入桌面核心](plan/product-architecture.md#通过-c-接口嵌入桌面核心)。独立打包动态库、头文件及示例，C 与 Python 已验证进程内取图和资源释放，双屏、控件以及停止与取消在隔离桌面验证。
-- [ ] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。保持 CLI 单文件独立可用，确认嵌入方无需引入外壳依赖。
+- [x] [同时分发 CLI 和桌面产品](plan/product-architecture.md#构建与分发)。两端完成独立运行和合装检查，含空 PATH、系统导入、别名、嵌入文档及核心依赖图。各次发布渠道状态以对应标签的 Release 工作流为准。
 
 ## 后续性能调优
 
