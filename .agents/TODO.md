@@ -17,7 +17,7 @@
 
 ## CyberHand Harness 可用后的 Agent 长期实测
 
-- [ ] [用日常任务做综合验收](plan/product-architecture.md#长期使用验收)。覆盖联网调研、文件处理、跨应用操作、多模态分析和多子代理协作，按实际失败补回归测试并修复。
+- [x] [用实际任务做综合验收](plan/product-architecture.md#长期使用验收)。用真实主模型和两个子代理核对图片、文件、网页、跨应用操作、提问、报告和来源。长期体验仍需在日常使用中观察。
 - [x] [验证长任务可靠性](plan/product-architecture.md#完成与上下文压缩)。用回环模型触发 5 次自动压缩并跨进程恢复，核对目标、文件进度和压缩期间送达的子代理报告。
 - [x] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。已核对两代协议的工具分页、取消和服务端失败，以及实际截图交付。
 - [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索、外部搜索和 WebFetch 的来源、失败、请求次数及计费。

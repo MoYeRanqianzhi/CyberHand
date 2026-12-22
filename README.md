@@ -782,7 +782,7 @@ Agent 可先用 `read` 查看当前会话日志。文本视图省略音频正文
 
 ### 搜索、MCP 和 Skill
 
-在 `models.json` 的具体模型上设置 `"web_search": true` 可启用该部署的服务端搜索。主模型和子代理分别按自身配置选择。仅在未声明该能力且设置了 `agent.search` 时才提供外部 `websearch`。原生搜索失败不会自动改向另一家服务发送查询。返回的 `sources` 汇总服务和网页工具提供的网址。
+在 `models.json` 的具体模型上设置 `"web_search": true` 可启用该部署的服务端搜索。主模型和子代理分别按自身配置选择。仅在未声明该能力且设置了 `agent.search` 时才提供外部 `websearch`。原生搜索失败不会自动改向另一家服务发送查询。返回的 `sources` 汇总本次任务中主模型和已返回的子代理从服务和网页工具获得的网址，去重后最多 128 条。
 
 `webfetch` 可直接打开网址。默认只获取公开 HTTP(S) 地址的文本内容，逐次检查重定向，响应上限 2 MiB。设置 `agent.fetch` 后，网址交给指定服务读取。`search` 和 `fetch` 分别使用兼容 DeepSeek 的 `POST /search` 和 `POST /fetch` 接口，各自指定 API 根地址和密钥环境变量，不会借用模型凭据。
 
@@ -1116,6 +1116,17 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 在上述命令后加 `--compact` 可验证长任务恢复。每种协议先在临时配置中通过 `use connect` 执行 420 次 `wait 0`，再让 `exec --session` 用 8,192 token 的本地窗口预算继续任务。测试同时核对实际控件状态、摘要记录、压缩次数及原始操作记录。
 
 `cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api chat`，环境变量与 `exec_live.py` 相同，可换用 `openai` 或 `anthropic`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。
+
+[`tests/harness_live.py`](tests/harness_live.py) 使用相同的模型环境变量，会产生 API 费用。它在独立桌面运行 Harness，把合成图片、表格和窗口交给实际模型，要求两个子代理核对库存和 IANA 公开网页。测试通过 IPC 回答问题，核对两个应用的实际状态、交付文件和网页来源。需要 GTK、AT-SPI、Tk、Pillow、DejaVu 字体、IceWM 和可用的图形驱动。
+
+```sh
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- sh -ec '
+  export NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
+  icewm >/dev/null 2>&1 &
+  sleep 1
+  python3 -B tests/harness_live.py target/release/cyberhand-harness --live --api chat
+'
+```
 
 用 `cargo test --locked -p cyberhand-harness -- --include-ignored` 验证编辑、会话、设备与协议，以及有图形设备时的离屏渲染。另在隔离桌面检查实际透明度、焦点、全局唤回和音频输入。渲染测试无需发送模型请求。
 

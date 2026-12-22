@@ -3179,7 +3179,17 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     first.handoff("stale").await?;
     let worker = p.request().await?;
     assert!(worker.body.to_string().contains("verify-extra"));
-    worker.handoff("verified-child").await?;
+    // Search ran in the worker. Its actual citation belongs to the
+    // parent's completion even if neither handoff repeats the URL.
+    let source = "https://example.org/child";
+    let finish = json!({"completed":true,"text":"verified-child"});
+    worker
+        .answer(json!({"choices":[{"finish_reason":"tool_calls","message":{
+            "annotations":[{"url_citation":{"url":source}}],
+            "tool_calls":[{"id":"child-final","type":"function",
+                "function":{"name":"handoff","arguments":finish.to_string()}}]
+        }}]}))
+        .await?;
     parent.calls(&[("read", json!({"path":"."}))]).await?;
     let parent = p.request().await?;
     parent.calls(&[("wait", json!({}))]).await?;
@@ -3187,6 +3197,7 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     assert!(parent.body.to_string().contains("verified-child"));
     parent.handoff("all finished").await?;
     let result = end(proc, true).await?;
+    assert_eq!(result["sources"], json!([source]));
     let history = p.history(&result)?;
     assert_eq!(history.matches("\"role\":\"child_result\"").count(), 2);
     assert_eq!(history.matches("verified-child").count(), 1);

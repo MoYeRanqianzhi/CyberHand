@@ -171,6 +171,17 @@ impl Host {
         let job = self.jobs.remove(id).expect("owned task");
         let mut output = job.receipt(id, result);
         if job.input.is_some() {
+            // Both wait and automatic collection deliver the same report.
+            // A worker's sources come from its retrieval tools or provider,
+            // independent of any links the model writes in its answer.
+            if let Some(sources) = output.data["sources"].as_array() {
+                for url in sources.iter().filter_map(Value::as_str) {
+                    if self.sources.len() >= 128 {
+                        break;
+                    }
+                    self.sources.insert(url.to_owned());
+                }
+            }
             output.data["session"] = json!(id);
             self.log.record_event(
                 "child_result",
