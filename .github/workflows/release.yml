@@ -85,6 +85,27 @@ jobs:
           path: target/package/crates.sha256
           if-no-files-found: error
 
+  icon:
+    name: Build Windows shortcut icon
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate and verify the shared icon
+        run: |
+          mkdir -p target/dist
+          rustc --edition=2024 -D warnings crates/harness/icon.rs -o target/icon
+          OUT_DIR=target/dist target/icon
+          python3 .github/scripts/package.py --check-icon target/dist/CyberHand.ico
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-icon
+          path: target/dist/CyberHand.ico
+          if-no-files-found: error
+
   build:
     name: Package (${{ matrix.os }}, ${{ matrix.cpu }})
     needs: version
@@ -209,7 +230,7 @@ jobs:
 
   distribution:
     name: Assemble installers and npm packages
-    needs: [version, build]
+    needs: [version, build, icon]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -238,7 +259,8 @@ jobs:
             cd target/dist
             sha256sum cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
                       cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
-                      cyberhand-cpu-{linux-x64,windows-x64.exe} install.sh install.ps1 LICENSE.txt > SHA256SUMS
+                      cyberhand-cpu-{linux-x64,windows-x64.exe} \
+                      CyberHand.ico install.sh install.ps1 LICENSE.txt > SHA256SUMS
             sha256sum --check --strict SHA256SUMS
           )
           bash .github/scripts/pack-npm.sh "$TAG"
@@ -256,6 +278,7 @@ jobs:
             target/dist/cyberhand*-linux-x64
             target/dist/cyberhand*-linux-x64-v?
             target/dist/cyberhand*-windows-x64*.exe
+            target/dist/CyberHand.ico
             target/dist/install.sh
             target/dist/install.ps1
             target/dist/LICENSE.txt
@@ -434,4 +457,4 @@ jobs:
             cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
             cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
             cyberhand-cpu-{linux-x64,windows-x64.exe} \
-            install.sh install.ps1 LICENSE.txt SHA256SUMS
+            CyberHand.ico install.sh install.ps1 LICENSE.txt SHA256SUMS

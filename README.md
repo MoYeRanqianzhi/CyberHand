@@ -1552,7 +1552,7 @@ git push origin refs/tags/v0.1.0
 
 标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。仅推送匹配的标签且检查通过后，工作流才按依赖顺序发布 crate，并将验证过的 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。部分发布后重试时，已存在版本必须与预演的校验值匹配。
 
-两个注册表都成功后，GitHub Release 会提供 22 个独立文件。Windows 和 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `LICENSE.txt` 和 `SHA256SUMS`。全部下载链接见[安装指南](.agents/skills/cyberhand-install/SKILL.md#downloads)。
+两个注册表都成功后，GitHub Release 会提供 23 个独立文件。Windows 和 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `CyberHand.ico`、`LICENSE.txt` 和 `SHA256SUMS`。各档共用一份可选的 [Windows 快捷方式图标](.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon)。全部下载链接见[安装指南](.agents/skills/cyberhand-install/SKILL.md#downloads)。
 
 ## 许可
 
