@@ -114,6 +114,8 @@ impl Preview {
         mut resources: Option<Resources>,
         controls: &Controls,
         wake: Option<audio::WakeTake>,
+        keyword: bool,
+        sharing: bool,
     ) -> Result<Self> {
         let microphone = controls.app.microphone.as_deref();
         // Bind the detector's live take before the first paint. Opening
@@ -126,8 +128,8 @@ impl Preview {
                 .map(|r| std::mem::take(&mut r.recorder))
                 .unwrap_or_default()
         };
-        recorder.select(microphone);
-        recorder.online = controls.streaming_asr();
+        recorder.configure(controls, sharing);
+        recorder.defer |= keyword;
         let audio_error = recorder.set(input.device_state()).err();
         if audio_error.is_some() {
             input.cancel_voice();
@@ -389,6 +391,11 @@ impl Preview {
             self.update();
         }
         if self.input.recording() != audio::State::Off {
+            let live = self.recorder.live_audio();
+            if self.input.live_audio != live {
+                self.input.live_audio = live;
+                self.update();
+            }
             if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
                 self.input.interim(text);
                 self.update();
@@ -529,7 +536,15 @@ impl Preview {
                 self.pick_path(path, folder);
                 return;
             }
-            if self.picker.line.is_some() {
+            if let Command::Live(text) = &cmd {
+                // Keep the instruction editable until the worker accepts
+                // it. A menu choice alone only fills in the command name.
+                if text.is_empty() {
+                    self.set_query(&format!("/{} ", controls::LIVE_COMMAND));
+                    self.update();
+                    return;
+                }
+            } else if self.picker.line.is_some() {
                 self.end_picker();
             } else if self.panel.source.is_some() {
                 self.input.set_command("");
@@ -1239,6 +1254,11 @@ impl App {
                 controls::clean(&self.controls.selected)
             );
             menu.items[0].label = self.controls.tr("回答问题", "Answer question").into();
+        } else if self.engine.sharing_desktop() {
+            menu.title.push_str(
+                self.controls
+                    .tr("    共享主屏", "    Sharing primary screen"),
+            );
         }
         if let Some(status) = self.voice_status() {
             // The detector can stay connected while a request is running.
@@ -1270,6 +1290,8 @@ impl App {
             activation
         };
         let microphone = self.controls.app.microphone.as_deref();
+        let keyword = matches!(activation, Activation::Keyword(_));
+        let sharing = self.engine.sharing_desktop();
         if let Some(v) = &mut self.preview {
             if matches!(activation, Activation::Keyword(_)) {
                 // No stale picker, click release or preview can compete
@@ -1287,8 +1309,9 @@ impl App {
             if (!v.panel.active() || v.panel.expires.is_some()) && activation.begin(&mut v.input) {
                 if let Some(take) = activation.take() {
                     v.recorder = audio::Recorder::from_wake(take, microphone);
-                    v.recorder.online = self.controls.streaming_asr();
+                    v.recorder.configure(&self.controls, sharing);
                 }
+                v.recorder.defer |= keyword;
                 v.window.set_ime_allowed(!v.input.native());
                 v.update();
             }
@@ -1308,6 +1331,8 @@ impl App {
                 self.resources.take(),
                 &self.controls,
                 if started { activation.take() } else { None },
+                started && keyword,
+                sharing,
             )?;
             self.controls.chinese = v.line.chinese;
             let mut v = v;
@@ -1358,6 +1383,9 @@ impl App {
     }
 
     fn shortcut_scope(&self) -> Scope {
+        if self.engine.duplex().is_some() {
+            return Scope::Text;
+        }
         let (state, voice) = if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting())
         {
             (question.recording(), question.supports_voice())
@@ -1576,6 +1604,20 @@ impl App {
             }
         }
         self.menu = None;
+        // Keep an explicit, visible way out of continuous capture. Tray
+        // and global shortcut events must not open a second input path.
+        if self.engine.duplex().is_some() {
+            match cmd {
+                Hide => self.stop_request(),
+                Show | Key(Shortcut::Focus | Shortcut::Wake) => return self.focus_surface(events),
+                Stop
+                | Key(Shortcut::ForceStop)
+                | Quit
+                | ConfirmExit
+                | Apply(Setting::VoiceWake(false), _) => {}
+                _ => return Ok(()),
+            }
+        }
         // Tray commands bypass the editor's input filter. Mutating a
         // paused take or parking its editor here could discard a failed
         // upload or start a new recording under the old request.
@@ -1602,6 +1644,34 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
+            Duplex(screen) => {
+                if self.call(screen).is_err()
+                    && let Some(v) = &mut self.preview
+                {
+                    v.notice(
+                        "无法开始通话，请检查模型、音色和输入状态",
+                        "Check model, voice and editor before calling",
+                    );
+                }
+            }
+            Live(text) => {
+                if self
+                    .submit_message(Some(text), vec![], false, None, true)
+                    .is_ok()
+                {
+                    // A slash command can also live above an unrelated
+                    // draft. Only consume the editor if it held the command.
+                    self.engine.preserve_draft = self.input().command().is_none();
+                    if let Some(view) = &mut self.preview {
+                        view.end_picker();
+                    }
+                } else if let Some(view) = &mut self.preview {
+                    view.notice(
+                        "无法开始桌面共享，请检查模型和任务状态",
+                        "Cannot share screen. Check model and task state",
+                    );
+                }
+            }
             Move => {
                 if let Some(view) = &mut self.preview {
                     view.begin_move();
@@ -1800,6 +1870,9 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if self.engine.sharing_desktop() && !self.pending_question() {
+                    status.push_str(c.tr("    本次任务共享主屏", "    Sharing primary screen"));
+                }
                 if !self.shortcuts.unavailable.is_empty() {
                     let names = self
                         .shortcuts
@@ -1969,6 +2042,7 @@ impl App {
             }
             if let Some(v) = &mut self.preview {
                 v.recall = Default::default();
+                v.recorder.configure(c, self.engine.sharing_desktop());
                 v.update();
             }
         }
@@ -1978,6 +2052,7 @@ impl App {
     fn change_profile(&mut self, cmd: Command) -> Result<()> {
         let previous = self.controls.app.pinned_session.clone();
         let previous_model = self.controls.selected.clone();
+        let previous_live = self.controls.live_audio();
         let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
         let result = match cmd {
             Command::Apply(setting, save) => {
@@ -1995,7 +2070,10 @@ impl App {
         if result.is_ok() {
             self.context.invalidate();
         }
-        if previous != c.app.pinned_session || previous_model != c.selected {
+        if previous != c.app.pinned_session
+            || previous_model != c.selected
+            || previous_live != c.live_audio()
+        {
             self.preview
                 .as_mut()
                 .map_or(&mut self.parked, |v| &mut v.input)
@@ -2019,8 +2097,7 @@ impl App {
         if destination && result.is_ok() {
             if let Some(v) = &mut self.preview {
                 v.input.set_voice(c.voice());
-                v.recorder.select(c.app.microphone.as_deref());
-                v.recorder.online = c.streaming_asr();
+                v.recorder.configure(c, self.engine.sharing_desktop());
                 v.pressed = None;
                 v.update();
             } else {
@@ -2069,6 +2146,29 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if self.engine.duplex().is_some()
+            && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
+        {
+            match &event {
+                WindowEvent::KeyboardInput {
+                    event: key,
+                    is_synthetic: false,
+                    ..
+                } if key.state.is_pressed() && key.logical_key == Key::Named(NamedKey::Escape) => {
+                    self.stop_request();
+                    return Ok(());
+                }
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::DroppedFile(_)
+                | WindowEvent::HoveredFile(_) => return Ok(()),
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } if !matches!(v.target(), Target::Button | Target::Handle) => return Ok(()),
+                _ => {}
+            }
+        }
         if let Some(snip) = &self.snip {
             if snip.window.id() == id {
                 self.snip_event(events, event);

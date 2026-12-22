@@ -16,11 +16,11 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }
 }
 
-impl Host {
+impl super::prompt::Setup<'_> {
     pub(super) fn tools(&self) -> Vec<Tool> {
         let s = json!({"type":"string"});
         let offset = json!({"type":"integer","minimum":0});
-        let delivery = if self.output.is_some() {
+        let delivery = if self.export {
             "The user requested a file. When completed, provide exactly one workspace file to export. The host handles the destination."
         } else {
             "Workspace files to deliver as absolute paths."
@@ -49,6 +49,17 @@ impl Host {
         let mut direct = target.clone();
         direct["background"] = background.clone();
         direct["observe"] = json!({"type":"string","description":"list-windows gives window_id. snapshot returns accessible controls with ref_id without moving the system pointer. screenshot returns visible pixels. Observe alone or after actions of the same input type. Use list-displays or pointer alone.","enum":["list-windows","snapshot","screenshot","list-displays","pointer"]});
+        if self.observe {
+            let observe = &mut direct["observe"];
+            observe["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(super::desktop::LIVE));
+            observe["description"] = json!(format!(
+                "{} For a changing screen, use live to stream the selected display before, during and after one foreground coordinate batch. Omit background, region, app and window_id. Inspect the final frame on the next turn. Use a screenshot for static state.",
+                observe["description"].as_str().unwrap()
+            ));
+        }
         direct["region"] = json!({"type":"object","description":"Optional screenshot crop {at:[x,y],size:[width,height]} in display pixels."});
         direct["actions"] = json!({"type":"array","description":"Ordered operations of one input type. Accessibility uses find or a ref_id for controls. Physical input uses pixels or keyboard events and can interfere with the user. Separate the two in different calls.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
             "type":{"type":"string","enum":["click","double","move","drag","stroke","scroll","text","press","hold","wait","modified","find","read","focus","select","set-value","toggle","check","uncheck","expand","collapse","scroll-to"]},
@@ -101,7 +112,7 @@ impl Host {
             ),
             tool(
                 "handoff",
-                if self.interaction.is_some() {
+                if self.speech.is_some() {
                     "Close this task and record the outcome privately. Call separately after any user-facing presentation."
                 } else {
                     "End the current task and deliver the final response. Call separately."
@@ -110,7 +121,7 @@ impl Host {
                 &["completed", "text"],
             ),
         ];
-        if let Some(ui) = &self.interaction {
+        if let Some(speech) = self.speech {
             let wait = json!({"type":"boolean","default":false,"description":"Wait for one user reply. Adjacent show and speak can share a reply."});
             tools.push(tool(
                 "show", "Display content or ask a question in a floating window. Use local workspace paths for images and files. A question always accepts free input.",
@@ -120,7 +131,7 @@ impl Host {
                     "options":{"type":"array","items":s,"maxItems":8,"description":"Choices when waiting for a reply. The app adds Other."},
                     "wait_for_reply":wait}), &[],
             ));
-            if ui.speech {
+            if speech {
                 tools.push(tool(
                     "speak",
                     "Read a message aloud or ask a spoken question.",
@@ -129,8 +140,7 @@ impl Host {
                 ));
             }
         }
-        let env = &self.env;
-        if !env.config.exec.model.is_empty() {
+        if !self.config.exec.model.is_empty() {
             let mut delegate = target;
             delegate["task"] = s.clone();
             delegate["background"] = background.clone();
@@ -145,7 +155,7 @@ impl Host {
                 &["task"],
             ));
         }
-        if self.parent.is_none() {
+        if !self.child {
             tools.push(tool(
                 "subagent",
                 "Start up to four independent subagents or send guidance by ID. Reports arrive automatically. Use wait() or stop(id).",
@@ -156,7 +166,7 @@ impl Host {
                 &["action"],
             ));
         }
-        if env.config.agent.shell {
+        if self.config.agent.shell {
             tools.push(tool(
                 "shell",
                 "Execute a shell command in the session workspace and return its output and exit code. Desktop control and capture are reserved for CyberHand computer tools.",
@@ -183,12 +193,12 @@ impl Host {
                 &["query"],
             ));
         }
-        if !env.config.agent.mcp.is_empty() {
+        if !self.config.agent.mcp.is_empty() {
             tools.push(tool(
                 "mcp",
                 "Discover and invoke tools provided by configured MCP servers. Specify just the server to list tools. Desktop control and capture use CyberHand computer tools.",
                 json!({
-                    "server":{"type":"string","enum":env.config.agent.mcp.keys().collect::<Vec<_>>()},
+                    "server":{"type":"string","enum":self.config.agent.mcp.keys().collect::<Vec<_>>()},
                     "tool":s,"arguments":{"type":"object"}
                 }),
                 &["server"],
@@ -198,9 +208,11 @@ impl Host {
     }
 
     fn external_search(&self) -> bool {
-        self.env.config.agent.search.is_some() && !self.env.native_search(&self.profile)
+        self.config.agent.search.is_some() && !self.config.models[self.profile].web_search
     }
+}
 
+impl Host {
     // Shell and MCP operations have unknown effects. Desktop actions and
     // child lifecycle changes also form explicit barriers. Within each
     // group, overlap public retrieval and file reads, but order mutations
@@ -292,13 +304,7 @@ impl Host {
         }
         let model = &self.env.config.models[&self.profile];
         let start = self.next_media.len();
-        let size = |p: &Part| match p {
-            Part::Audio { data, .. } | Part::Image { data, .. } | Part::Video { data, .. } => {
-                data.len()
-            }
-            Part::Text { text } | Part::Document { text } => text.len(),
-        };
-        let used: usize = self.next_media.iter().map(|part| size(part)).sum();
+        let used: usize = self.next_media.iter().map(|part| part.byte_len()).sum();
         let mut remaining = (32usize << 20).saturating_sub(used);
         // Keep room for the runtime observation. A failed attachment must
         // not leave earlier parts of the same tool result in the prompt.
@@ -309,7 +315,13 @@ impl Host {
         }
         for (index, media) in std::mem::take(&mut out.media).into_iter().enumerate() {
             let (kind, mime) = media.format();
-            if let Err(error) = Part::check_input(model, index, kind, mime) {
+            let live = match &media {
+                files::Media::Speech(clip) => clip.replay(model, &self.log.id),
+                _ => None,
+            };
+            if live.is_none()
+                && let Err(error) = Part::check_input(model, index, kind, mime)
+            {
                 self.next_media.truncate(start);
                 if let Some(e) = error.downcast_ref::<UnsupportedModality>() {
                     out.data["error"] = json!("unsupported_modality");
@@ -327,9 +339,16 @@ impl Host {
                 }
                 return;
             }
-            match media.load(remaining).await {
+            match media.load(remaining, live).await {
                 Ok(part) => {
-                    remaining -= size(&part);
+                    // Apply deployment-specific byte and recording checks
+                    // before enqueueing media that could poison every retry.
+                    if let Err(error) = Part::validate(std::slice::from_ref(&part), model) {
+                        self.next_media.truncate(start);
+                        out.data["error"] = json!(error.to_string());
+                        return;
+                    }
+                    remaining -= part.byte_len();
                     self.next_media.push(std::sync::Arc::new(part));
                 }
                 Err(error) => {
@@ -387,7 +406,7 @@ impl Host {
                     .fetch(env.config.agent.fetch.as_ref(), &args)
                     .await
             }
-            "websearch" if self.external_search() => {
+            "websearch" if self.setup().external_search() => {
                 web::search(env.config.agent.search.as_ref().unwrap(), &args).await
             }
             "read" => {

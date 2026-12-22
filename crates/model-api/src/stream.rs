@@ -77,14 +77,28 @@ impl Sse {
     }
 }
 
+enum Transport {
+    Http(Option<Response>),
+    Realtime(Box<super::realtime::Session>),
+}
+
 pub struct Stream {
-    response: Option<Response>,
+    transport: Transport,
     decoder: Decoder,
     sse: Sse,
     received: usize,
 }
 
 impl Stream {
+    pub(super) fn realtime(session: super::realtime::Session, decoder: Decoder) -> Self {
+        Self {
+            transport: Transport::Realtime(Box::new(session)),
+            decoder,
+            sse: Sse::default(),
+            received: 0,
+        }
+    }
+
     pub(super) async fn new(api: Api, response: Response) -> Result<Self> {
         Self::with_decoder(Decoder::new(api), response).await
     }
@@ -105,7 +119,7 @@ impl Stream {
             None
         };
         Ok(Self {
-            response,
+            transport: Transport::Http(response),
             decoder,
             sse: Sse::default(),
             received: 0,
@@ -119,8 +133,14 @@ impl Stream {
                 return Ok(event);
             }
             ensure!(!self.decoder.finished, "stream already finished");
-            let chunk = self
-                .response
+            let response = match &mut self.transport {
+                Transport::Realtime(session) => {
+                    self.decoder.consume(session.event().await?, true)?;
+                    continue;
+                }
+                Transport::Http(response) => response,
+            };
+            let chunk = response
                 .as_mut()
                 .context("missing response")?
                 .chunk()

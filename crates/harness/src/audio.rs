@@ -1,6 +1,11 @@
 //! Harness owns the microphone. Device I/O, the in-memory PCM and its
 //! envelope all live on one worker. The UI reads only a clock and levels.
-//! Nothing here opens a file, an HTTP client or a model session.
+//! A manual take may publish packets to a separate network worker. Only
+//! the capture thread touches the device, and it never waits for a socket.
+
+pub mod duplex;
+mod microphone;
+pub use microphone::{Route, Spoken};
 
 use anyhow::{Context, Result, ensure};
 use std::sync::{
@@ -37,12 +42,17 @@ pub use platform::inputs;
 /// Empty means a temporary underrun until the sender closes. A stop drops
 /// buffered data immediately instead of playing the rest of the queue.
 pub struct Speaker {
+    #[cfg(windows)]
+    communications: bool,
     rate: u32,
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     block: Vec<u8>,
     offset: usize,
     ended: bool,
     cancel: Arc<AtomicBool>,
+    // Only duplex playback publishes a position. Bytes received from the
+    // network and even frames written to a device can still be inaudible.
+    rendered: Option<Arc<AtomicUsize>>,
 }
 
 impl Speaker {
@@ -53,8 +63,11 @@ impl Speaker {
     ) -> Self {
         Self {
             rate,
+            #[cfg(windows)]
+            communications: false,
             receiver,
             cancel,
+            rendered: None,
             block: Vec::new(),
             offset: 0,
             ended: false,
@@ -150,6 +163,7 @@ struct Take {
     pcm: Vec<i16>,
     meter: Arc<Meter>,
     stream: Option<(mpsc::Sender<Packet>, Arc<Interval>)>,
+    upload: Option<microphone::Sender>,
 }
 
 impl Drop for Take {
@@ -168,7 +182,20 @@ impl Take {
             pcm,
             meter,
             stream: None,
+            upload: None,
         })
+    }
+
+    // A pause releases the connection. Replay only complete packets
+    // before reopening the device, leaving the last fraction for append.
+    fn bind(&mut self, interval: &Interval) {
+        self.upload.clone_from(&interval.upload);
+        if let Some(upload) = &self.upload
+            && self.pcm.len() >= PACKET
+        {
+            let end = self.pcm.len() / PACKET * PACKET;
+            microphone::publish(upload, 0, &self.pcm[..end]);
+        }
     }
 
     // A device may split or combine blocks arbitrarily. Complete a
@@ -204,7 +231,15 @@ impl Take {
             Some(samples) => self.pcm.extend_from_slice(&samples[..count]),
             None => self.pcm.resize(start + count, 0),
         }
-        if let Some(sender) = &self.meter.dictation {
+        if let Some(upload) = &self.upload {
+            for index in start / PACKET..self.pcm.len() / PACKET {
+                microphone::publish(
+                    upload,
+                    index * PACKET,
+                    &self.pcm.as_chunks::<PACKET>().0[index],
+                );
+            }
+        } else if let Some(sender) = &self.meter.dictation {
             for index in start / PACKET..self.pcm.len() / PACKET {
                 // The stream checks this sequence number and the final
                 // sample count. Backpressure cannot block the audio device
@@ -241,8 +276,11 @@ impl Take {
 // The signal belongs to exactly one uninterrupted recording interval.
 // Resuming cannot clear a cancellation still in flight on the old device.
 struct Interval {
+    #[cfg(windows)]
+    communications: bool,
     meter: Arc<Meter>,
     device: Option<String>,
+    upload: Option<microphone::Sender>,
     failed: AtomicBool,
     stopped: AtomicBool,
     #[cfg(windows)]
@@ -254,6 +292,9 @@ impl Interval {
         Ok(Self {
             meter,
             device,
+            #[cfg(windows)]
+            communications: false,
+            upload: None,
             failed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             #[cfg(windows)]
@@ -328,6 +369,7 @@ impl WakeTake {
             pcm: Vec::with_capacity(TURN_LIMIT),
             meter: meter.clone(),
             stream: None,
+            upload: None,
         };
         Self {
             meter,
@@ -358,23 +400,43 @@ pub struct Stream {
 
 impl Stream {
     pub fn start(device: Option<String>) -> Result<Self> {
+        Self::open(device, false)
+    }
+
+    fn open(device: Option<String>, duplex: bool) -> Result<Self> {
         let meter = Arc::<Meter>::default();
-        let interval = Arc::new(Interval::new(meter.clone(), device)?);
+        let interval = Interval::new(meter.clone(), device)?;
+        #[cfg(windows)]
+        let interval = Interval {
+            communications: duplex,
+            ..interval
+        };
+        let interval = Arc::new(interval);
         // A standby connection can be parked during quiet periods.
         // Bound the microphone backlog while a new handshake is in
         // flight (two seconds plus a margin for device callbacks).
         let (tx, packets) = mpsc::channel(64);
         let active = interval.clone();
         let worker = std::thread::Builder::new()
-            .name("wake-microphone".into())
+            .name(
+                if duplex {
+                    "duplex-microphone"
+                } else {
+                    "wake-microphone"
+                }
+                .into(),
+            )
             .spawn(move || {
                 let mut take = Take {
                     pcm: Vec::with_capacity(PACKET),
                     meter,
                     stream: Some((tx, active.clone())),
+                    upload: None,
                 };
-                if !active.stopped() {
-                    let _ = platform::capture(&active, &mut take);
+                if !active.stopped()
+                    && let Err(error) = platform::capture(&active, &mut take)
+                {
+                    eprintln!("Microphone unavailable: {error:#}");
                 }
             })?;
         Ok(Self {
@@ -495,7 +557,10 @@ fn listen(take: &mut Option<Take>, interval: &Interval) -> Result<()> {
             longer.pcm.extend_from_slice(&take.pcm);
             *take = longer;
         }
-        platform::capture(interval, take)?;
+        take.bind(interval);
+        let result = platform::capture(interval, take);
+        take.upload = None;
+        result?;
     }
     Ok(())
 }
@@ -515,8 +580,13 @@ pub struct Recorder {
     meter: Option<Arc<Meter>>,
     active: Option<Arc<Interval>>,
     wake: Option<WakeTake>,
-    pub online: Option<crate::transcription::Online>,
+    online: Option<crate::transcription::Online>,
     pub live: Option<crate::transcription::Live>,
+    route: Option<Route>,
+    upload: Option<microphone::Upload>,
+    // A wake take stays local until the user or the turn service accepts it.
+    pub defer: bool,
+    sharing: bool,
 }
 
 impl Recorder {
@@ -525,16 +595,42 @@ impl Recorder {
             device: device.map(str::to_owned),
             meter: Some(take.meter.clone()),
             wake: Some(take),
+            defer: true,
             online: None,
             live: None,
+            route: None,
+            upload: None,
+            sharing: false,
             active: None,
             inbox: None,
             worker: None,
         }
     }
 
+    pub fn configure(&mut self, controls: &crate::Controls, sharing: bool) {
+        self.select(controls.app.microphone.as_deref());
+        self.online = controls.streaming_asr();
+        self.route = controls.live_audio();
+        // A running display stream already owns Qwen's append buffer.
+        // Deliver spoken corrections separately at the next tool boundary.
+        self.sharing = sharing;
+    }
+
     pub fn automatic(&self) -> bool {
         self.wake.is_some()
+    }
+
+    pub fn live_audio(&self) -> bool {
+        self.upload.as_ref().is_some_and(microphone::Upload::active)
+    }
+
+    /// Export and hand off the socket as a unit. All other ways to pause
+    /// end the remote connection immediately, keeping only local samples.
+    pub fn submit(&mut self) -> Result<Spoken> {
+        ensure!(self.snapshot().ready, "no microphone samples");
+        let upload = self.upload.take();
+        let recording = self.export()?;
+        Ok(Spoken::new(recording, self.route.as_ref(), upload))
     }
 
     // Selection alone never starts capture. End the old interval before
@@ -542,6 +638,7 @@ impl Recorder {
     // worker closes one device before opening the next, even on rapid edits.
     pub fn select(&mut self, device: Option<&str>) {
         if self.device.as_deref() != device {
+            self.upload = None;
             if let Some(active) = self.active.take() {
                 active.cancel();
             }
@@ -552,6 +649,8 @@ impl Recorder {
     pub fn discard(&mut self) {
         self.wake = None;
         self.live = None;
+        self.upload = None;
+        self.defer = false;
         if let Some(active) = self.active.take() {
             active.cancel();
         }
@@ -583,6 +682,7 @@ impl Recorder {
             return Ok(());
         }
         if state == State::Paused {
+            self.upload = None;
             if let Some(wake) = self.wake.take() {
                 // The same PCM can now be exported or resumed, but no
                 // pending turn decision can append to or submit it.
@@ -611,7 +711,16 @@ impl Recorder {
             meter.samples.load(Ordering::Acquire) < LIMIT,
             "recording limit reached"
         );
-        let interval = Arc::new(Interval::new(meter.clone(), self.device.clone())?);
+        let mut interval = Interval::new(meter.clone(), self.device.clone())?;
+        if !self.defer
+            && !self.sharing
+            && let Some(route) = &self.route
+        {
+            let (sender, upload) = route.start()?;
+            interval.upload = Some(sender);
+            self.upload = Some(upload);
+        }
+        let interval = Arc::new(interval);
         if self.inbox.is_none() {
             self.start_worker(None)?;
         }
@@ -671,6 +780,7 @@ pub struct Snapshot {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        self.upload = None;
         if let Some(interval) = &self.active {
             interval.cancel();
         }
@@ -746,6 +856,7 @@ mod tests {
             pcm: Vec::with_capacity(PACKET),
             meter,
             stream: Some((tx, interval.clone())),
+            upload: None,
         };
         take.append(Some(&[42; 127]), 127);
         take.append(None, PACKET - 127 + 1);
@@ -821,6 +932,10 @@ mod tests {
             meter: Some(meter.clone()),
             wake: None,
             live: None,
+            route: None,
+            upload: None,
+            defer: false,
+            sharing: false,
             online: None,
             device: None,
             inbox: None,
@@ -856,6 +971,10 @@ mod tests {
             device: None,
             wake: None,
             live: None,
+            route: None,
+            upload: None,
+            defer: false,
+            sharing: false,
             online: None,
             meter: None,
             active: None,
@@ -923,6 +1042,10 @@ mod tests {
             meter: Some(meter.clone()),
             wake: None,
             live: None,
+            route: None,
+            upload: None,
+            defer: false,
+            sharing: false,
             online: None,
             inbox: Some(inbox.clone()),
             device: None,

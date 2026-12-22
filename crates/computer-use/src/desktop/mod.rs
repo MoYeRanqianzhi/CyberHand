@@ -29,7 +29,7 @@ pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
 pub use linux::{ScreenCapture, displays, pointer};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, time::Duration};
+use std::{borrow::Cow, cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};
 #[cfg(target_os = "linux")]
 pub use wayland::{WaylandAccess, WaylandStatus, active as is_wayland};
@@ -1151,6 +1151,46 @@ pub fn jpeg(data: &[u8], size: Point) -> Result<Vec<u8>> {
     JpegEncoder::new()?.encode(image)
 }
 
+/// Fit a captured JPEG into a 1920 × 1080 landscape or portrait frame
+/// and the supplied byte budget. Borrow the original when both fit.
+/// Scaled inverse DCT bounds memory on high-DPI displays. Coordinates
+/// stay in display pixels, so supply the original geometry separately.
+pub fn jpeg_preview(jpeg: &[u8], budget: usize) -> Result<Cow<'_, [u8]>> {
+    let mut decoder = turbojpeg::Decompressor::new()?;
+    let header = decoder.read_header(jpeg)?;
+    // Neither the encoded length nor the pixel count bounds the longest
+    // edge of an ultrawide screen. Check the actual, rounded dimensions.
+    let fits = |w: usize, h: usize| w.max(h) <= 1920 && w.min(h) <= 1080;
+    if jpeg.len() <= budget && fits(header.width, header.height) {
+        return Ok(Cow::Borrowed(jpeg));
+    }
+    let mut encoder = JpegEncoder::new()?;
+    for divisor in [2, 4, 8] {
+        let factor = turbojpeg::ScalingFactor::new(1, divisor);
+        let scaled = header.scaled(factor);
+        if !fits(scaled.width, scaled.height) {
+            continue;
+        }
+        decoder.set_scaling_factor(factor)?;
+        let mut image = turbojpeg::Image {
+            pixels: vec![0; scaled.width * scaled.height * 4],
+            width: scaled.width,
+            height: scaled.height,
+            pitch: scaled.width * 4,
+            format: turbojpeg::PixelFormat::BGRA,
+        };
+        decoder.decompress(jpeg, image.as_deref_mut())?;
+        for quality in [85, 60] {
+            encoder.codec.set_quality(quality)?;
+            let encoded = encoder.compress(image.as_deref())?;
+            if encoded.len() <= budget {
+                return Ok(Cow::Owned(encoded.to_vec()));
+            }
+        }
+    }
+    anyhow::bail!("desktop preview exceeds size limit")
+}
+
 fn bgra(data: &[u8], [w, h]: Point) -> Result<turbojpeg::Image<&[u8]>> {
     // Validate the public slice before passing it to the codec, which
     // asserts its stride and length invariants even in release builds.
@@ -1294,6 +1334,46 @@ fn key_index(s: &str) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_respects_budget_and_keeps_small_images_intact() -> Result<()> {
+        let mut seed = 17u32;
+        let pixels: Vec<_> = (0..1281 * 721 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let source = jpeg(&pixels, [1281, 721])?;
+        let preview = jpeg_preview(&source, 100_000)?;
+        assert!(preview.len() <= 100_000);
+        let header = turbojpeg::read_header(&preview)?;
+        assert!(matches!(
+            (header.width, header.height),
+            (641, 361) | (321, 181) | (161, 91)
+        ));
+        assert_eq!(jpeg_preview(&preview, 100_000)?, preview);
+        assert!(jpeg_preview(&source, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_scales_sparse_landscape_and_portrait_frames_even_below_budget() -> Result<()> {
+        // A nearly blank desktop compresses well even on a 4K monitor.
+        // Byte length alone cannot establish the decoder's working size.
+        for [w, h] in [[3840, 2160], [1600, 2560], [3440, 900], [1920, 1080]] {
+            let pixels = vec![255; (w * h * 4) as usize];
+            let source = jpeg(&pixels, [w, h])?;
+            assert!(source.len() < 180 << 10);
+            let sample = jpeg_preview(&source, 180 << 10)?;
+            let header = turbojpeg::read_header(&sample)?;
+            assert!(header.width.max(header.height) <= 1920);
+            assert!(header.width.min(header.height) <= 1080);
+            assert_eq!(header.width * h as usize, header.height * w as usize);
+            assert_eq!(matches!(sample, Cow::Borrowed(_)), w == 1920);
+        }
+        Ok(())
+    }
 
     #[test]
     fn jpeg_validates_geometry_before_calling_the_codec() {

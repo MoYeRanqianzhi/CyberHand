@@ -3,6 +3,7 @@
 //! A tool is exposed only after a successful protocol-specific terminal event.
 mod content;
 mod decode;
+mod realtime;
 mod request;
 mod retry;
 pub mod speech;
@@ -10,8 +11,13 @@ mod stream;
 
 use anyhow::{Context, Result, ensure};
 pub use content::{Part, UnsupportedModality};
-use cyberhand_config::{LanguageApi as Api, Model, Route};
+use cyberhand_config::{LanguageApi as Api, Modality, Model, Route};
 pub use decode::MAX_CALLS;
+pub use realtime::{
+    DuplexCheckpoint, DuplexContinuation, DuplexDisconnected, DuplexEvent, DuplexInput,
+    DuplexOutput, DuplexRemoval, LiveAudio, LiveBatch, LiveObservation, LiveScreen, Microphone,
+    REALTIME_FRAME_BYTES, RealtimeMedia,
+};
 pub use request::image_url;
 use reqwest::{
     Url,
@@ -255,6 +261,12 @@ pub struct Client {
     // Normal inference and optional speech have separate destinations for
     // their results, even when both use the same multimodal deployment.
     audio_output: bool,
+    // Only an explicitly enabled, task-scoped client receives live screen frames.
+    // File inputs, speech, summaries and other clients never inherit it.
+    supports_live_video: bool,
+    supports_live_audio: bool,
+    live_audio_output: bool,
+    screen_request: Option<realtime::ScreenRequest>,
     effort: Option<String>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
@@ -272,6 +284,7 @@ fn endpoint(model: &Model, api: Api, route: Route) -> Result<(Url, bool)> {
         _ if !model.image_url.is_empty() => &model.image_url,
         _ => {
             suffix = Some(match api {
+                Api::QwenRealtime => return realtime::endpoint(model),
                 Api::OpenaiCompletions => "chat/completions",
                 Api::OpenaiResponses => "responses",
                 Api::AnthropicMessages => "messages",
@@ -309,7 +322,7 @@ fn destination(raw: &str, suffix: Option<&str>, websocket: bool) -> Result<(Url,
 }
 
 impl Client {
-    /// Use a model's HTTP interface for text, tools and optional JPEG input.
+    /// Use a model's configured interface for text, tools and optional JPEG input.
     pub fn new(model: &Model, effort: Option<&str>, key: Option<&str>) -> Result<Self> {
         Self::for_route(model, Route::Single, effort, key)
     }
@@ -323,6 +336,10 @@ impl Client {
         let api = model.language_api()?;
         let (endpoint, local) = endpoint(model, api, route)?;
         let live = matches!(route, Route::LiveJpeg | Route::Skydive);
+        ensure!(
+            api != Api::QwenRealtime || effort.is_none(),
+            "qwen-realtime does not accept effort"
+        );
         ensure!(
             !live || effort.is_none(),
             "Skydive and Realtime JPEG do not accept effort, omit the effort setting or use HTTP vision"
@@ -376,7 +393,11 @@ impl Client {
             session_header,
             api,
             model: model.id.clone(),
-            audio_output: model.output.contains(&cyberhand_config::Modality::Audio),
+            audio_output: model.output.contains(&Modality::Audio),
+            supports_live_video: model.supports_input(Modality::LiveVideo),
+            supports_live_audio: model.supports_input(Modality::LiveAudio),
+            live_audio_output: model.output.contains(&Modality::LiveAudio),
+            screen_request: None,
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
             context_window: model.context_window,
@@ -476,6 +497,11 @@ impl Client {
             (a, b) => a.or(b),
         };
         ensure!(limit != Some(0), "empty output budget");
+        if self.api == Api::QwenRealtime {
+            // Keep the TLS handshake and live buffer replay state out of
+            // every HTTP inference and nested checkpoint future.
+            return Box::pin(realtime::turn(self, session, prompt, limit)).await;
+        }
         let response = self.post(session, self.payload(prompt, limit)?).await?;
         Stream::new(self.api, response).await
     }

@@ -31,6 +31,10 @@ pub enum Part {
         #[serde(deserialize_with = "bytes")]
         data: Vec<u8>,
     },
+    /// Only a recording host can supply a live take. JSON attachments and
+    /// tool reads cannot turn a file into an authorized microphone stream.
+    #[serde(skip)]
+    Microphone(super::Microphone),
     Video {
         mime: String,
         #[serde(deserialize_with = "bytes")]
@@ -98,9 +102,21 @@ impl Part {
         match self {
             Self::Text { text } | Self::Document { text } => (text.len() as u64).div_ceil(4),
             Self::Image { .. } => 1200,
-            Self::Audio { data, .. } | Self::Video { data, .. } => {
-                (data.len() as u64).div_ceil(512).max(1200)
+            Self::Audio { .. } | Self::Microphone(_) | Self::Video { .. } => {
+                (self.byte_len() as u64).div_ceil(512).max(1200)
             }
+        }
+    }
+
+    /// Charge the canonical WAV once, regardless of how much PCM has
+    /// already reached the uncommitted remote buffer.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Text { text } | Self::Document { text } => text.len(),
+            Self::Image { data, .. } | Self::Audio { data, .. } | Self::Video { data, .. } => {
+                data.len()
+            }
+            Self::Microphone(take) => take.wav().len(),
         }
     }
 
@@ -109,17 +125,21 @@ impl Part {
             Self::Text { .. } | Self::Document { .. } => Modality::Text,
             Self::Image { .. } => Modality::Image,
             Self::Audio { .. } => Modality::Audio,
+            Self::Microphone(_) => Modality::LiveAudio,
             Self::Video { .. } => Modality::Video,
         }
     }
 
-    /// A declared input is usable only if the selected protocol represents it.
+    /// Only message parts can be attached or replayed from history. Live
+    /// streams have their own lifetimes and never authorize a file upload.
     pub fn supported_input(model: &Model) -> Vec<Modality> {
         model
             .input
             .iter()
             .copied()
-            .filter(|m| model.supports_input(*m))
+            .filter(|m| {
+                !matches!(m, Modality::LiveVideo | Modality::LiveAudio) && model.supports_input(*m)
+            })
             .collect()
     }
 
@@ -136,8 +156,11 @@ impl Part {
             }
             .into());
         }
+        let realtime = model.api == cyberhand_config::Api::Language(Api::QwenRealtime);
         let valid = match kind {
             Modality::Text => true,
+            Modality::Image if realtime => matches!(mime, "image/jpeg" | "image/png"),
+            Modality::Audio if realtime => mime == "audio/wav",
             Modality::Image => matches!(
                 mime,
                 "image/jpeg" | "image/png" | "image/webp" | "image/gif"
@@ -148,6 +171,7 @@ impl Part {
                         && matches!(mime, "audio/ogg" | "audio/webm" | "audio/mp4"))
             }
             Modality::Video => matches!(mime, "video/mp4" | "video/webm" | "video/quicktime"),
+            Modality::LiveVideo | Modality::LiveAudio => unreachable!(),
         };
         ensure!(valid, "unsupported content format at content[{index}]");
         Ok(())
@@ -162,16 +186,38 @@ impl Part {
         );
         let mut size = 0usize;
         for (index, part) in parts.iter().enumerate() {
-            let (mime, len) = match part {
+            let len = part.byte_len();
+            let mime = match part {
                 Self::Text { text } | Self::Document { text } => {
                     ensure!(!text.trim().is_empty(), "empty text at content[{index}]");
-                    ("text/plain", text.len())
+                    "text/plain"
                 }
-                Self::Image { mime, data }
-                | Self::Audio { mime, data }
-                | Self::Video { mime, data } => (mime.as_str(), data.len()),
+                Self::Image { mime, .. } | Self::Audio { mime, .. } | Self::Video { mime, .. } => {
+                    mime.as_str()
+                }
+                Self::Microphone(_) => "audio/wav",
             };
-            Self::check_input(model, index, part.modality(), mime)?;
+            if let Self::Microphone(take) = part {
+                ensure!(
+                    index == 0 && model.supports_input(Modality::LiveAudio),
+                    "microphone requires live_audio input"
+                );
+                take.validate(model)?;
+            } else {
+                Self::check_input(model, index, part.modality(), mime)?;
+            }
+            if model.api == cyberhand_config::Api::Language(Api::QwenRealtime) {
+                match part {
+                    Self::Audio { data, .. } => {
+                        super::speech::recording(data, 600)?;
+                    }
+                    Self::Image { .. } => ensure!(
+                        len <= super::REALTIME_FRAME_BYTES,
+                        "realtime image must be at most 180 KiB"
+                    ),
+                    _ => {}
+                }
+            }
             ensure!(len > 0, "empty content at content[{index}]");
             size = size.saturating_add(len);
             ensure!(size <= 32 << 20, "message exceeds 32 MiB");
@@ -186,6 +232,7 @@ impl Part {
             }
             Self::Image { mime, data } => image(api, mime, data),
             Self::Audio { mime, data } => audio(api, mime, data),
+            Self::Microphone(_) => unreachable!("only Realtime accepts microphone input"),
             Self::Video { mime, data } => {
                 json!({"type":"video_url","video_url":{"url":url(mime,data)}})
             }
@@ -212,6 +259,7 @@ fn url(mime: &str, data: &[u8]) -> String {
 
 pub(super) fn image(api: Api, mime: &str, data: &[u8]) -> Value {
     match api {
+        Api::QwenRealtime => unreachable!("Realtime uses the image buffer"),
         Api::OpenaiCompletions => json!({"type":"image_url","image_url":{"url":url(mime,data)}}),
         Api::OpenaiResponses => json!({"type":"input_image","image_url":url(mime,data)}),
         Api::AnthropicMessages => {
@@ -294,6 +342,7 @@ mod tests {
         ] {
             model.api = cyberhand_config::Api::Language(api);
             let count = match api {
+                Api::QwenRealtime => unreachable!(),
                 Api::AnthropicMessages => 2,
                 Api::OpenaiResponses => 3,
                 Api::OpenaiCompletions => 4,
@@ -333,6 +382,7 @@ mod tests {
                 assert!(body.get("modalities").is_none());
             }
             let values = match api {
+                Api::QwenRealtime => unreachable!(),
                 Api::OpenaiResponses => &body["input"][1],
                 Api::OpenaiCompletions => &body["messages"][2],
                 Api::AnthropicMessages => &body["messages"][1],
@@ -342,6 +392,7 @@ mod tests {
             assert_eq!(content[0]["text"], "Question");
             assert!(content[1].to_string().contains("AQID"));
             match api {
+                Api::QwenRealtime => unreachable!(),
                 Api::OpenaiResponses => {
                     assert_eq!(content[2]["audio_url"], "data:audio/wav;base64,BAUG")
                 }

@@ -5,6 +5,7 @@ mod children;
 pub mod compaction;
 mod conversation;
 mod desktop;
+pub mod duplex;
 mod files;
 pub mod interaction;
 mod mcp;
@@ -25,6 +26,7 @@ use cyberhand_agent_core::{
 use cyberhand_computer_use::{Computer, desktop::StopToken};
 use cyberhand_model_api::{Client, ToolCall, Usage};
 pub use cyberhand_model_api::{Part, UnsupportedModality};
+pub use prompt::live_audio;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -113,6 +115,7 @@ pub fn read_attachment(
         Modality::Image => Part::Image { mime, data },
         Modality::Audio => Part::Audio { mime, data },
         Modality::Video => Part::Video { mime, data },
+        Modality::LiveAudio | Modality::LiveVideo => unreachable!(),
     })
 }
 
@@ -120,10 +123,20 @@ impl Message {
     // CLI voice requests remain a single part. The interactive editor keeps
     // the first spoken instruction separate from the user's attached audio.
     fn describe(&self, interactive: bool) -> Result<String> {
+        ensure!(
+            !self
+                .content
+                .iter()
+                .any(|p| matches!(p, Part::Microphone(_)))
+                || (interactive && self.voice),
+            "microphone requires an interactive voice request"
+        );
         if self.voice {
             ensure!(
-                matches!(self.content.first(), Some(Part::Audio { .. }))
-                    && (interactive || self.content.len() == 1)
+                matches!(
+                    self.content.first(),
+                    Some(Part::Audio { .. } | Part::Microphone(_))
+                ) && (interactive || self.content.len() == 1)
                     && !self.content.iter().any(|p| matches!(p, Part::Text { .. })),
                 "voice requires exactly one audio part and no text"
             );
@@ -134,7 +147,9 @@ impl Message {
             .enumerate()
             .map(|(i, part)| match part {
                 Part::Text { text } => text.clone(),
-                Part::Audio { .. } if self.voice && i == 0 => voice::LABEL.into(),
+                Part::Audio { .. } | Part::Microphone(_) if self.voice && i == 0 => {
+                    voice::LABEL.into()
+                }
                 _ => format!("[{:?} attachment]", part.modality()),
             })
             .collect::<Vec<_>>()
@@ -247,6 +262,9 @@ struct Host {
     // Retained through a provider retry only. Multiple read results preserve
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
+    // Only the main host can publish a live foreground observation. Children
+    // and the execution model have their own clients and observation rules.
+    live_observation: Option<cyberhand_model_api::LiveObservation>,
     started: Instant,
     pointers: BTreeMap<String, String>,
     mcp: BTreeMap<String, mcp::Connection>,
@@ -283,6 +301,7 @@ impl Host {
             notices: vec![],
             sources: BTreeSet::new(),
             next_media: vec![],
+            live_observation: None,
             started: Instant::now(),
             request_id: 0,
             turns: 0,
@@ -385,8 +404,15 @@ impl Host {
     // Record the accepted input synchronously before allowing inference.
     // A stop may leave only this request and its interruption in the log.
     fn admit(&mut self, client: &Client, request: String, mut history: History) -> Result<Context> {
-        let instructions = self.instructions(client);
-        let tools = self.tools();
+        let setup = self.setup();
+        let instructions = setup.instructions(
+            client,
+            &self.env.root,
+            self.log.log_path(),
+            self.env.user_instructions.as_deref(),
+            &self.env.skills,
+        );
+        let tools = setup.tools();
         self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
         self.effort = client.effort().map(str::to_owned);
@@ -412,10 +438,43 @@ impl Host {
         })
     }
 
-    async fn drive(&mut self, client: Client, context: Context) -> Result<Value> {
+    async fn drive(
+        &mut self,
+        client: Client,
+        context: Context,
+        live_screen: Option<cyberhand_model_api::LiveScreen>,
+    ) -> Result<Value> {
         let id = self.log.id.clone();
         let mut stats = Stats::default();
-        let result = core::run(&client, &id, context, self, &mut stats).await;
+        // Keep capture failures on the same journal and guidance path as
+        // inference failures. A paused reader loses its socket and cache.
+        let env = self.env.clone();
+        let active = self
+            .interaction
+            .as_ref()
+            .and_then(|ui| ui.live_screen.as_ref())
+            .map(watch::Sender::subscribe);
+        let share = async {
+            if let (Some(mut live_screen), Some(mut active)) = (live_screen, active) {
+                loop {
+                    active.wait_for(|&on| on).await?;
+                    tokio::select! {
+                        biased;
+                        changed = active.changed() => changed?,
+                        result = desktop::stream_screen(&env.computer, &mut live_screen) => {
+                            result?;
+                            anyhow::bail!("screen stream ended unexpectedly")
+                        }
+                    }
+                }
+            }
+            std::future::pending().await
+        };
+        let result = tokio::select! {
+            biased;
+            result = Box::pin(core::run(&client, &id, context, self, &mut stats)) => result,
+            result = Box::pin(share) => result,
+        };
         let mut report = match result {
             Ok(value) => value,
             Err(e) => {
@@ -626,6 +685,9 @@ impl Runtime for Host {
     async fn respond(&mut self, text: &str, calls: &[ToolCall], _: Usage) -> Result<Step<Value>> {
         self.turns += 1;
         self.next_media.clear();
+        if let Some(observation) = &self.live_observation {
+            observation.clear();
+        }
         self.notices.clear();
         if calls.is_empty() {
             self.missing_handoff += 1;
@@ -669,6 +731,21 @@ impl Runtime for Host {
                 Ok(out) => out.data,
                 Err(err) => json!({"error":err.to_string()}),
             };
+            // A threshold checkpoint can fold the receipt before the
+            // first inference that sees its pixels. Keep native geometry
+            // beside the pending observation across that boundary.
+            if call.name == "computer_use"
+                && output[desktop::LIVE].is_object()
+                && self
+                    .live_observation
+                    .as_ref()
+                    .is_some_and(|observation| observation.frames() > 0)
+            {
+                self.notices.push(format!(
+                    "Foreground computer_use live observation (display_size in physical pixels) {}",
+                    output[desktop::LIVE]
+                ));
+            }
             if matches!(call.name.as_str(), "websearch" | "webfetch") {
                 for row in output["results"]
                     .as_array()
@@ -767,7 +844,7 @@ impl Runtime for Host {
         );
     }
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
-        let details = json!({"pointers":self.pointers,"active_request":self.request_id,
+        let details = json!({"pointers":self.pointers,"active_request":(self.request_id != 0).then_some(self.request_id),
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
         let first = compaction::commit(&mut self.log, self.request_id, p, details)?;
@@ -786,7 +863,7 @@ pub async fn run(
     options: Options,
     message: Message,
 ) -> Result<Value> {
-    run_request(home, config, options, message, None).await
+    run_request(home, config, options, message, None, None).await
 }
 
 /// An interactive host owns its conversation selection, task control and
@@ -802,7 +879,7 @@ pub async fn run_interactive(
         !options.resume,
         "interactive sessions require an explicit ID or a new conversation"
     );
-    run_request(home, config, options, message, Some(ui)).await
+    run_request(home, config, options, message, Some(ui), None).await
 }
 
 async fn run_request(
@@ -811,6 +888,7 @@ async fn run_request(
     options: Options,
     message: Message,
     ui: Option<interaction::Interaction>,
+    mut duplex: Option<duplex::Conversation>,
 ) -> Result<Value> {
     let profile = options.model.unwrap_or_else(|| config.agent.model.clone());
     ensure!(
@@ -831,8 +909,33 @@ async fn run_request(
         .content
         .iter()
         .any(|p| matches!(p, Part::Text { .. }));
-    let (client, images) =
-        Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?;
+    // A voice call has no synthetic opening message. The first user
+    // record is admitted only on an actual server-confirmed utterance.
+    let (mut client, images) = if duplex.is_some() {
+        let model = config
+            .models
+            .get(&profile)
+            .context("unknown duplex model")?;
+        ensure!(
+            model.tools
+                && !model.web_search
+                && model.input.contains(&Modality::Text)
+                && model.output.contains(&Modality::Text),
+            "unsupported duplex model"
+        );
+        (
+            Client::new(
+                model,
+                effort.as_deref().or(model.default_effort.as_deref()),
+                model.key(&home)?.as_deref(),
+            )?,
+            // The live display stream is independent of attachment input.
+            // Reject screenshot requests before executing any batch action.
+            false,
+        )
+    } else {
+        Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?
+    };
     ensure!(
         ui.is_some() || message.voice || has_text,
         "attachments require a text instruction; for a spoken request use --voice or JSON voice=true"
@@ -846,14 +949,29 @@ async fn run_request(
     } else {
         (session::caller(|k| env::var(k).ok()), session::directory()?)
     };
-    let log = Session::open(
-        &home.join("agent"),
-        options.session,
-        options.resume,
-        caller,
-        dir,
-    )?;
+    // The first microphone packet needs the workspace path and the same
+    // session header as inference. Allocate only the UUID in advance.
+    let store = home.join("agent");
+    let log = if let Some(Part::Microphone(take)) = client.input().first().map(Arc::as_ref) {
+        if let Some(id) = options.session {
+            ensure!(id == take.task(), "microphone session changed");
+            Session::open(&store, Some(id), false, caller, dir)?
+        } else {
+            Session::create(&store, take.task().to_owned())?
+        }
+    } else {
+        Session::open(&store, options.session, options.resume, caller, dir)?
+    };
     let id = log.id.clone();
+    // Admission validates the transport before hiding the draft. Only the
+    // main client receives this capability, never a child or a stop report.
+    let is_duplex = duplex.is_some();
+    let live_screen = ui
+        .as_ref()
+        .filter(|_| !is_duplex)
+        .and_then(|ui| ui.live_screen.as_ref())
+        .map(|_| client.live_screen(&id))
+        .transpose()?;
     let stopped = ui
         .as_ref()
         .map_or_else(|| watch::channel(false).0, |ui| ui.stopped());
@@ -886,6 +1004,12 @@ async fn run_request(
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
+    if !is_duplex
+        && live_screen.is_none()
+        && env.config.models[&profile].supports_input(Modality::LiveVideo)
+    {
+        host.live_observation = Some(client.live_observation(&id)?);
+    }
     host.output = output;
     host.voice = message.voice;
     host.interaction = ui;
@@ -918,6 +1042,11 @@ async fn run_request(
             let history = host.history()?;
             host.check()?;
             if let Some(ui) = &host.interaction {
+                // The call has its own speech boundaries. Do not admit
+                // out-of-band drafts or queue manual task compactions.
+                if is_duplex {
+                    ui.close();
+                }
                 let mut admission = ui.start(&env.config.models[&profile], &id)?;
                 tokio::select! {
                     biased;
@@ -926,7 +1055,7 @@ async fn run_request(
                         // Close first to give a concurrent sender exactly
                         // one outcome, then journal only accepted input.
                         admission.close();
-                        if matches!(admission.try_recv(), Ok(Ok(()))) {
+                        if !is_duplex && matches!(admission.try_recv(), Ok(Ok(()))) {
                             host.admit(&client, request, history)?;
                         }
                         return result;
@@ -934,19 +1063,28 @@ async fn run_request(
                     accepted = &mut admission => accepted.context("editor closed")??,
                 }
             }
+            if let Some(call) = &mut duplex {
+                return tokio::select! {
+                    biased;
+                    result = stop => result,
+                    result = Box::pin(call.drive(&mut host, client, history)) => result,
+                };
+            }
             let context = host.admit(&client, request, history)?;
             tokio::select! {
                 biased;
                 result = stop => result,
-                result = Box::pin(host.drive(client, context)) => result,
+                result = Box::pin(host.drive(client, context, live_screen)) => result,
             }
         })
         .await;
     drop(local);
     // Drop active tasks first, then restore any pointer that was waiting
     // between tools. A text-only closing request must never retain input.
+    let closed = duplex.map(|call| call.close(&mut host)).transpose();
     let restored = env.computer.release_pointer();
     host.mcp.clear();
+    closed?;
     if !env.user_stopped() {
         env.mcp_retirement.drain().await;
         host.publish_prefix();
@@ -957,6 +1095,16 @@ async fn run_request(
     }
     let had_jobs = !host.jobs.is_empty();
     host.jobs.clear();
+    if is_duplex {
+        // Ending a call is an ordinary completion. Never generate a
+        // closing report on a second connection after microphone release.
+        env.mcp_retirement.drain().await;
+        restored?;
+        return Ok(
+            json!({"status":"done","completed":true,"session":id,"model":profile,
+            "usage":host.metrics.usage,"turns":host.metrics.turns,"compactions":host.metrics.compactions}),
+        );
+    }
     let pending = host.interaction.as_mut().and_then(|ui| ui.stop());
     env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,

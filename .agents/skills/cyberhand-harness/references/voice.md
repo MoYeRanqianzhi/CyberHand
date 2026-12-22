@@ -42,14 +42,36 @@ For a custom service, add the relevant entries to the provider's `models` array 
 
 | Role | Select a compatible profile |
 | --- | --- |
-| Dictation | Audio in, text out. Use `openai-asr`, `deepseek-asr`, `elevenlabs-asr`, or a `chat` or `omni` model with `openai-completions` or `openai-responses` |
-| Spoken replies | Text in, audio out. Use `openai-tts`, `deepseek-tts`, `elevenlabs-tts`, or a `chat` or `omni` model with `openai-completions` |
+| Dictation | Audio in, text out. Use `openai-asr`, `deepseek-asr`, `elevenlabs-asr`, or a `chat` or `omni` model with `openai-completions`, `openai-responses` or `qwen-realtime` |
+| Spoken replies | Text in, `live_audio` out for `qwen-realtime`. Use `audio` out for `openai-tts`, `deepseek-tts`, `elevenlabs-tts` or `openai-completions` |
+
+For Qwen Realtime, use the complete WSS endpoint without a query string. The client appends the model ID. A profile such as `qwen3.8-omni-flash-realtime` can use `Tina` if the deployment provides it. Declare `audio` in `input` for completed 16 kHz mono PCM16 WAV recordings, attachments and dictation. Use `live_audio` in `output` for 24 kHz streamed speech. Add `live_video` to `input` only for live desktop frames. This protocol cannot upload video files.
+
+**Live microphone** requires `live_audio` in the main model's `input`. Manual recording then sends the agent instructions, tool definitions and 40 ms microphone packets before submission. The Live label and `status.live_audio` indicate active transmission. Send commits the recording and starts inference. History and attachments wait for submission. This applies to spoken requests, guidance and answers. Wake recordings wait for acceptance or a manual send. During a task started with `/live`, speech waits for submission because the display uses the same buffer.
+
+Esc, retake and pause close the connection. Previously uploaded samples cannot be recalled. Resume resends the earlier samples. Sending a paused take, a connection loss or a change to the inference budget can require a complete upload. To keep manual recordings local until Send, use only `audio` for audio input.
 
 The ElevenLabs protocols use `xi-api-key` and synthesis needs a voice ID. The other speech protocols use Bearer authentication. The built-in `deepseek/asr` and `deepseek/tts` profiles use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
 
-**Spoken replies** enable `speak`. Only explicit read-aloud text goes to the speech model in a separate request. Ordinary turns stay silent. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
+**Spoken replies** enable `speak`. In ordinary tasks only explicit read-aloud text goes to the speech model in a separate request. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
 
 **Dictation** runs only when the main model cannot take native audio. Finish the recording to upload it. Harness splits long takes for `deepseek-asr` and language models into segments of up to 120 seconds. The complete transcript is one undoable edit. Press Esc to cancel a pending transcription.
+
+## Full-duplex calls
+
+Select the same `qwen-realtime` profile for the main model and `speech.model`. Declare `live_audio` in both `input` and `output`, and set `speech.voice` to a supported voice. Dictation and voice wake are optional.
+
+Only start a call at the user's explicit request. Enter the complete command in an idle text editor and press Enter. Use `/duplex` for microphone audio alone. Use `/duplex --live-screen` only with separate permission to share the entire primary screen. It requires `live_video` input and sends about one frame per second. Neither setting carries over to the next task.
+
+Wait for Listening. The server commits speech after about 500 ms of silence. The microphone stays open during replies and foreground tools. Speaking again stops playback and cancels the foreground operation. Check for partial effects before repeating an action. Independent screenshot attachments and background jobs are unavailable during calls. Use a headset if the microphone picks up speaker audio.
+
+Press Esc in the editor, click Stop, hide the editor or run `cyberhand-harness stop` to hang up. In `status`, the `duplex` field shows `connecting`, `listening`, `speaking` (user speech), `thinking`, `playing` or `buffering`. It returns to null after the call. During recovery, `live_audio` and any enabled `live_screen` stay true because capture continues and buffered content can still be uploaded. Hang up to discard unsent buffers.
+
+Harness uses device playback progress to estimate how much of an interrupted reply reached the speaker. It waits for Qwen to acknowledge removal of the old message and confirm each audio fragment before asking for the next answer. Missing acknowledgements or incomplete tool calls require a fresh connection. A provider can retain copies. The model can misinterpret a word cut off mid-syllable.
+
+Near 75% of the token or media limits, Harness summarizes earlier exchanges in batches and tries to keep the last interrupted request, played audio and follow-up together. After a disconnection it attempts up to three consecutive reconnects. Recovery resends uncommitted microphone samples and can resume an unsent reply. An ambiguous request is never automatically repeated. New speech can supersede an outstanding reply.
+
+The service receives instructions, tools, active history and continuous room audio. Accepted utterances and played fragments from interrupted replies remain in the unencrypted conversation log. Screen sharing keeps a budget of 2 to 8 recent distinct reference frames in memory. They can be stale or incomplete and stay out of summaries and logs. Verify the current screen before acting. Summaries, corrections and replay can incur charges.
 
 ## Custom dictation endpoints
 

@@ -159,10 +159,18 @@ impl AppSettings {
     }
 }
 
+// Use the same token for completion, the sharing notice and the exact
+// command match that authorizes streaming the primary screen.
+pub const LIVE_COMMAND: &str = "live";
+pub const CALL: &str = "duplex";
+pub const SCREEN_CALL: &str = "duplex --live-screen";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
     Send,
+    Live(String),
+    Duplex(bool),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -235,6 +243,11 @@ pub struct Menu {
 
 struct Profile {
     audio: bool,
+    duplex: bool,
+    // Keep the exact route seen at selection time private. A config edit
+    // between selection and admission must not redirect a live display.
+    live_screen_endpoint: Option<String>,
+    live_audio: Option<crate::audio::Route>,
     ttl: Option<u32>,
     window: Option<u64>,
     name: String,
@@ -337,6 +350,21 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        duplex: m.supports_input(Modality::LiveAudio)
+                            && m.output.contains(&Modality::LiveAudio)
+                            && !m.web_search,
+                        live_audio: m.supports_input(Modality::LiveAudio).then(|| {
+                            crate::audio::Route {
+                                home: home.to_owned(),
+                                endpoint: m.base_url.clone(),
+                                profile: format!("{}/{}", m.provider, m.id),
+                                speech: app.speech.is_some(),
+                                session: None,
+                            }
+                        }),
+                        live_screen_endpoint: m
+                            .supports_input(Modality::LiveVideo)
+                            .then_some(m.base_url),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
                         name: m.name,
@@ -386,13 +414,35 @@ impl Controls {
     // The recording is a spoken instruction only when the main model can
     // consume it directly. A transcription never grants attachment support.
     pub fn voice(&self) -> Voice {
-        if self.profiles.get(&self.selected).is_some_and(|m| m.audio) {
+        if self
+            .profiles
+            .get(&self.selected)
+            .is_some_and(|m| m.audio || m.live_audio.is_some())
+        {
             Voice::Native
         } else if self.transcription {
             Voice::Dictation
         } else {
             Voice::Unavailable
         }
+    }
+
+    /// Pin changes take effect independently of model selection. Snapshot
+    /// both together when binding the recorder to the current editor.
+    pub fn live_audio(&self) -> Option<crate::audio::Route> {
+        let mut route = self.profiles.get(&self.selected)?.live_audio.clone()?;
+        route.session.clone_from(&self.app.pinned_session);
+        Some(route)
+    }
+
+    /// One socket must support both directions. A separately selected TTS
+    /// service cannot be substituted for the main model's speaking voice.
+    pub fn duplex(&self) -> Option<(&Speech, crate::audio::Route)> {
+        let speech = self.app.speech.as_ref()?;
+        if speech.model != self.selected || !self.profiles.get(&self.selected)?.duplex {
+            return None;
+        }
+        Some((speech, self.live_audio()?))
     }
 
     /// Resolve the fallback only for text dictation. A native audio
@@ -458,6 +508,13 @@ impl Controls {
         self.level
             .as_deref()
             .or_else(|| self.profiles.get(&self.selected)?.default.as_deref())
+    }
+
+    pub fn live_screen_endpoint(&self) -> Option<&str> {
+        self.profiles
+            .get(&self.selected)?
+            .live_screen_endpoint
+            .as_deref()
     }
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {
@@ -721,6 +778,33 @@ impl Controls {
             ));
         }
         if !task.active() {
+            if self.duplex().is_some() {
+                items.push((
+                    CALL,
+                    self.tr(
+                        "全双工语音通话，持续上传麦克风",
+                        "Voice call with continuous microphone upload",
+                    ),
+                    Duplex(false),
+                ));
+                if self.live_screen_endpoint().is_some() {
+                    items.push((
+                        SCREEN_CALL,
+                        self.tr(
+                            "全双工通话，持续上传麦克风和主屏",
+                            "Voice call with live mic and primary screen",
+                        ),
+                        Duplex(true),
+                    ));
+                }
+            }
+            if self.live_screen_endpoint().is_some() {
+                items.push((
+                    LIVE_COMMAND,
+                    self.tr("本次任务实时共享主屏", "Stream primary screen for one task"),
+                    Live(String::new()),
+                ));
+            }
             items.extend([
                 ("new", self.tr("新建并固定会话", "New conversation"), New),
                 (

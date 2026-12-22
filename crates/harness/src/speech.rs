@@ -90,8 +90,8 @@ async fn synthesize(speech: &Speech, text: &str, cancelled: Arc<AtomicBool>) -> 
         text,
     )
     .await?;
-    // Backpressure the HTTP reader at 320 ms of queued speech. The player
-    // consumes 40 ms blocks independently of HTTP chunk boundaries.
+    // Backpressure the reader at 320 ms of queued speech. The player
+    // consumes 40 ms blocks independently of transport boundaries.
     let rate = stream.sample_rate();
     let packet_bytes = 2 * (rate as usize / 25);
     let (tx, rx) = mpsc::channel(8);

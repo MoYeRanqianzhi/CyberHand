@@ -118,11 +118,12 @@ pub enum Answer {
     Choice(usize),
     Text(String),
     Voice(Vec<u8>),
+    Microphone(cyberhand_model_api::Microphone),
 }
 
 pub enum Event {
     /// The model, message and journal are valid. The host can persist the
-    /// pin and hide its editor before allowing any model or desktop activity.
+    /// pin and hide its editor before allowing inference or desktop activity.
     Ready {
         session: String,
         accept: oneshot::Sender<Result<()>>,
@@ -166,7 +167,7 @@ impl CompactionState {
 
 struct Shared {
     jobs: Registry,
-    model: OnceLock<Model>,
+    model: OnceLock<(Model, String)>,
     inbox: Mutex<Inbox>,
     ready: Notify,
     stopped: watch::Sender<bool>,
@@ -285,7 +286,10 @@ impl Control {
     /// Apply backpressure before accepting another potentially large message.
     /// Admission and handoff take the same lock so neither can win silently.
     pub fn steer(&self, message: Message) -> Result<()> {
-        let model = self.0.model.get().context("agent is not ready")?;
+        let (model, task) = self.0.model.get().context("agent is not ready")?;
+        if let Some(Part::Microphone(take)) = message.content.first() {
+            ensure!(take.task() == task, "microphone session changed");
+        }
         message.describe(true)?;
         Part::validate(&message.content, model)?;
         let mut inbox = self.0.inbox.lock().unwrap();
@@ -304,6 +308,7 @@ pub struct Interaction {
     question: Option<Question>,
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
+    pub(super) live_screen: Option<watch::Sender<bool>>,
     pub(super) harness: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     #[cfg(target_os = "linux")]
@@ -333,6 +338,7 @@ impl Interaction {
                 question: None,
                 conversation: None,
                 speech,
+                live_screen: None,
                 harness: false,
                 painter: None,
                 #[cfg(target_os = "linux")]
@@ -347,6 +353,13 @@ impl Interaction {
     /// so other embeddings keep their own tools and discovery scope.
     pub fn with_harness_skill(mut self) -> Self {
         self.harness = true;
+        self
+    }
+
+    /// Authorize live primary-display sharing for this main request only.
+    /// The editor must admit the request before any capture can begin.
+    pub fn with_live_screen(mut self) -> Self {
+        self.live_screen = Some(watch::channel(true).0);
         self
     }
 
@@ -440,7 +453,9 @@ impl Interaction {
         session: &str,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let (accept, rx) = oneshot::channel();
-        self.shared.model.get_or_init(|| model.clone());
+        self.shared
+            .model
+            .get_or_init(|| (model.clone(), session.into()));
         (self.post)(Event::Ready {
             session: session.into(),
             accept,
@@ -572,7 +587,18 @@ impl Host {
             ),
             Answer::Text(text) if !text.trim().is_empty() && text.len() <= 16384 => (text, None),
             Answer::Voice(data) => {
-                self.record_answer(&question.ids, data)?;
+                self.record_answer(
+                    &question.ids,
+                    Part::Audio {
+                        mime: "audio/wav".into(),
+                        data,
+                    },
+                )?;
+                return Ok(Output::data(json!({"status":"answered","voice":true})));
+            }
+            Answer::Microphone(take) => {
+                ensure!(take.task() == self.log.id, "microphone session changed");
+                self.record_answer(&question.ids, Part::Microphone(take))?;
                 return Ok(Output::data(json!({"status":"answered","voice":true})));
             }
             _ => bail!("invalid presentation reply"),
@@ -587,11 +613,7 @@ impl Host {
         Ok(Output::data(output))
     }
 
-    fn record_answer(&mut self, ids: &[String], data: Vec<u8>) -> Result<()> {
-        let part = Part::Audio {
-            mime: "audio/wav".into(),
-            data,
-        };
+    fn record_answer(&mut self, ids: &[String], part: Part) -> Result<()> {
         Part::validate(
             std::slice::from_ref(&part),
             &self.env.config.models[&self.profile],
@@ -703,6 +725,14 @@ impl Host {
         // notifications and model inference leave the agent pointer up.
         if wait {
             self.env.computer.release_pointer()?;
+            // Handing the desktop back also discards the uncommitted
+            // screen buffer. A reply starts with a fresh observation.
+            if let Some(sharing) = &ui.live_screen {
+                sharing.send_replace(false);
+            }
+            if let Some(observation) = &self.live_observation {
+                observation.clear();
+            }
         }
         let (reply, rx) = oneshot::channel();
         (ui.post)(Event::Present(Box::new(Presentation {
@@ -718,6 +748,9 @@ impl Host {
                 reply: rx,
             });
             let answer = (&mut question.reply).await;
+            if let Some(sharing) = &ui.live_screen {
+                sharing.send_replace(true);
+            }
             let question = ui.question.take().expect("pending question");
             return self.answer(&question, answer.context("presentation closed")??);
         }

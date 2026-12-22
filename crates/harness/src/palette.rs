@@ -3,7 +3,7 @@
 //! explicit selection. The original input window retains keyboard focus.
 use crate::{
     Preview,
-    controls::{Command, Controls, Item},
+    controls::{Command, Controls, Item, LIVE_COMMAND},
     input::{Line, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
@@ -170,6 +170,29 @@ impl Panel {
         let (name, arg) = query
             .split_once(char::is_whitespace)
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        // Only a fully typed command with a nonempty instruction can
+        // authorize sharing. Fuzzy selection only completes the prefix.
+        if name == LIVE_COMMAND && !arg.is_empty() {
+            let mut panel = if !task.active() && c.live_screen_endpoint().is_some() {
+                Self::choices(
+                    c.tr(
+                        "Enter 发送并实时共享主屏，仅本次任务",
+                        "Enter to stream primary screen for this task",
+                    ),
+                    vec![Item::new(format!("/{query}"), Command::Live(arg.into()))],
+                )
+            } else {
+                Self::choices(
+                    c.tr(
+                        "请在空闲时选择支持实时视频的模型",
+                        "Choose a live video model while idle",
+                    ),
+                    vec![],
+                )
+            };
+            panel.source = Some(query.into());
+            return panel;
+        }
         if name == "compact" && !arg.is_empty() {
             let mut panel = if arg.len() > 4096 {
                 Self::choices(
@@ -682,6 +705,18 @@ impl Panel {
 
     pub fn accept(&self) -> Option<Command> {
         let command = self.selected_item()?.command.clone()?;
+        // A fuzzy match or arrow navigation can only complete a call
+        // command. Require an exact second gesture for continuous capture.
+        if let Command::Duplex(screen) = command {
+            let literal = if screen {
+                crate::controls::SCREEN_CALL
+            } else {
+                crate::controls::CALL
+            };
+            if self.source.as_deref().map(str::trim_end) != Some(literal) {
+                return None;
+            }
+        }
         if let Some(s) = &self.source
             && !self.navigated
         {
@@ -829,6 +864,85 @@ impl Preview {
 mod tests {
     use super::*;
     use crate::input::Input;
+
+    #[test]
+    fn duplex_requires_exact_consent_and_a_shared_speech_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{
+            "api":"qwen-realtime","base_url":"ws://localhost:1234/test",
+            "models":[{"id":"call","input":["text","live_audio","live_video"],"output":["text","live_audio"]},
+                {"id":"manual","input":["text","audio"],"output":["text","live_audio"]}]
+        }}}"#,
+        )?;
+        std::fs::write(
+            home.path().join("app.json"),
+            r#"{"model":"local/call","speech":{"model":"local/call","voice":"Tina"}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        for (query, screen) in [("duplex", false), ("duplex --live-screen", true)] {
+            assert_eq!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Duplex(screen))
+            );
+            assert_eq!(Panel::query(&c, Task::Running, query).accept(), None);
+        }
+        for query in [
+            "dup",
+            "duplex --live",
+            "duplex screen",
+            "duplex --live-screen hello",
+        ] {
+            let mut panel = Panel::query(&c, Task::Idle, query);
+            panel.navigated = true;
+            assert!(!matches!(panel.accept(), Some(Command::Duplex(_))));
+        }
+        c.app.speech.as_mut().unwrap().model = "local/manual".into();
+        assert!(!matches!(
+            Panel::query(&c, Task::Idle, "duplex").accept(),
+            Some(Command::Duplex(_))
+        ));
+        c.select(&Setting::Model("local/manual".into()), None)?;
+        assert!(c.duplex().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn live_screen_requires_a_full_instruction_and_an_idle_live_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{
+            "api":"qwen-realtime","base_url":"ws://localhost:1234/test",
+            "models":[{"id":"live","input":["text","live_video"]},{"id":"still","input":["text","image","video"]}]
+        }}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        c.select(&Setting::Model("local/live".into()), None)?;
+        let partial = Panel::query(&c, Task::Idle, "liv");
+        assert_eq!(partial.completion().as_deref(), Some("/live"));
+        assert_eq!(partial.accept(), None);
+        for query in ["liv go", "video", "video go"] {
+            assert_eq!(Panel::query(&c, Task::Idle, query).accept(), None);
+        }
+        for query in ["live", "live   "] {
+            assert_eq!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Live(String::new()))
+            );
+        }
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "live  描述变化").accept(),
+            Some(Command::Live("描述变化".into()))
+        );
+        assert_eq!(Panel::query(&c, Task::Running, "live go").accept(), None);
+        c.select(&Setting::Model("local/still".into()), None)?;
+        assert_eq!(Panel::query(&c, Task::Idle, "live go").accept(), None);
+        Ok(())
+    }
 
     #[test]
     fn incomplete_names_never_trigger_exit_or_task_changes() {
