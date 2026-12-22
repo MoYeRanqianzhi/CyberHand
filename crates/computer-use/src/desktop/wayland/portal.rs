@@ -337,6 +337,21 @@ impl Session {
         Ok(reader)
     }
 
+    // RemoteDesktop can deliver a move before PipeWire publishes the
+    // leave on the old monitor. A reader shared across controllers may
+    // already have a frame, so waiting for its first frame is no barrier.
+    // Discard conflicting observations immediately. Only the compositor
+    // can report a new position, including on the destination itself.
+    pub(super) fn moved_to(&self, stream: &Stream) {
+        for (&node, video) in self.videos.lock().unwrap().iter() {
+            if node != stream.node
+                && let Some(video) = video.upgrade()
+            {
+                video.forget_pointer();
+            }
+        }
+    }
+
     fn pipewire(&self) -> Result<OwnedFd> {
         self.check()?;
         let (fd,): (OwnedFd,) = self.bus.proxy().method_call(

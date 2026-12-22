@@ -175,12 +175,13 @@ impl Buffer {
         let flags = f.int()?;
         let map_offset = f.int()?;
         let capacity = f.int()?;
-        ensure!(flags & 1 != 0, "PipeWire buffer not readable");
-        // A pointer observer needs only metadata. Do not map the video
-        // plane or touch the contents of a single screen pixel.
+        // The readable flag belongs to the video plane. A pointer
+        // observer needs only the separately mapped metadata, even
+        // when the producer has not granted access to the pixels.
         let pixels = if cursor_only {
             None
         } else {
+            ensure!(flags & 1 != 0, "PipeWire buffer not readable");
             Some(match kind {
                 4 => Area::map(memory, data, map_offset, capacity, false)?,
                 1 => {

@@ -195,10 +195,61 @@ struct Image {
     pixels: Option<Arc<Vec<u8>>>,
     error: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Cursor {
+    #[default]
+    Unknown,
+    Leaving,
+    Visible(Point),
+}
+
+impl Cursor {
+    fn position(self) -> Option<Point> {
+        match self {
+            Self::Visible(at) => Some(at),
+            Self::Unknown | Self::Leaving => None,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Latest {
     image: Mutex<Image>,
     changed: Condvar,
-    pointer: tokio::sync::watch::Sender<Option<Point>>,
+    pointer: tokio::sync::watch::Sender<Cursor>,
+}
+
+impl Latest {
+    // A zero cursor ID carries no usable position. In particular, after
+    // leaving an output the old x/y can still be present in the buffer.
+    // Publish loss of evidence even on a cursor-only update, without
+    // waking an observer again for every identical video frame.
+    fn update_pointer(&self, at: Option<Point>) {
+        self.pointer.send_if_modified(|old| {
+            let next = match (*old, at) {
+                (Cursor::Leaving, Some(_)) => return false,
+                (_, None) => Cursor::Unknown,
+                (_, Some(point)) => Cursor::Visible(point),
+            };
+            std::mem::replace(old, next) != next
+        });
+    }
+
+    // A frame already queued before a cross-output move can arrive
+    // after its input acknowledgement. Keep that stream unconfirmed
+    // until the producer has reported the intervening cursor loss.
+    // Serialize both transitions through the same watch write lock.
+    fn leaving(&self) {
+        self.pointer.send_if_modified(|old| {
+            if matches!(old, Cursor::Visible(_)) {
+                *old = Cursor::Leaving;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 struct Node {
@@ -371,16 +422,7 @@ impl Node {
         {
             let index = io.atom(4).load(Ordering::Relaxed) as usize;
             let buffer = self.buffers.get(index).context("unknown PipeWire buffer")?;
-            if let Some(at) = buffer.position() {
-                latest.pointer.send_if_modified(|p| {
-                    if *p == Some(at) {
-                        false
-                    } else {
-                        *p = Some(at);
-                        true
-                    }
-                });
-            }
+            latest.update_pointer(buffer.position());
             let updated = buffer.copy(format, &mut self.back)?;
             io.atom(0).store(1, Ordering::Release);
             if updated {
@@ -459,11 +501,7 @@ impl Video {
         let wire = connect(fd, stream)?;
         let socket = wire.socket.try_clone()?;
         let mut node = Node::new(wire, size, cursor_only);
-        let latest = Arc::new(Latest {
-            image: Mutex::default(),
-            changed: Condvar::default(),
-            pointer: tokio::sync::watch::channel(None).0,
-        });
+        let latest = Arc::new(Latest::default());
         let shared = latest.clone();
         let worker = thread::Builder::new()
             .name("cyberhand-pipewire".into())
@@ -471,7 +509,7 @@ impl Video {
                 if let Err(error) = node.run(&shared) {
                     shared.image.lock().unwrap().error = Some(format!("{error:#}"));
                     shared.changed.notify_all();
-                    shared.pointer.send_replace(None);
+                    shared.pointer.send_replace(Cursor::Unknown);
                 }
             })?;
         Ok(Self {
@@ -518,9 +556,12 @@ impl Video {
         Ok(())
     }
     pub fn pointer(&self) -> Option<Point> {
-        *self.latest.pointer.borrow()
+        self.latest.pointer.borrow().position()
     }
-    pub fn positions(&self) -> tokio::sync::watch::Receiver<Option<Point>> {
+    pub fn forget_pointer(&self) {
+        self.latest.leaving();
+    }
+    pub fn positions(&self) -> tokio::sync::watch::Receiver<Cursor> {
         self.latest.pointer.subscribe()
     }
 }
@@ -538,6 +579,42 @@ impl Drop for Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_reader_forgets_the_pointer_when_it_leaves() {
+        let latest = Latest::default();
+        let mut positions = latest.pointer.subscribe();
+        let at = Some([377, 242]);
+        latest.update_pointer(at);
+        assert_eq!(positions.borrow_and_update().position(), at);
+        latest.update_pointer(at);
+        assert!(!positions.has_changed().unwrap());
+        latest.update_pointer(None);
+        assert!(positions.has_changed().unwrap());
+        assert_eq!(positions.borrow_and_update().position(), None);
+        assert_eq!(latest.pointer.subscribe().borrow().position(), None);
+        latest.update_pointer(None);
+        assert!(!positions.has_changed().unwrap());
+        latest.update_pointer(at);
+        assert_eq!(positions.borrow().position(), at);
+    }
+
+    #[test]
+    fn queued_frames_cannot_restore_a_departing_pointer() {
+        let latest = Latest::default();
+        latest.update_pointer(Some([377, 242]));
+        latest.leaving();
+        for at in [[377, 242], [378, 242]] {
+            latest.update_pointer(Some(at));
+            assert_eq!(latest.pointer.borrow().position(), None);
+        }
+        latest.update_pointer(None);
+        // A leave can also arrive before acknowledgement. Do not
+        // suppress a real re-entry while waiting for a second leave.
+        latest.leaving();
+        latest.update_pointer(Some([377, 242]));
+        assert_eq!(latest.pointer.borrow().position(), Some([377, 242]));
+    }
 
     #[test]
     fn only_the_bound_node_decodes_transport() -> Result<()> {

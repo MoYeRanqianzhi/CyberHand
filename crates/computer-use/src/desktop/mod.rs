@@ -1056,7 +1056,12 @@ impl Desktop {
                                 "move the pointer onto the selected display before scrolling"
                             );
                         }
-                        self.native.wheel(horizontal, delta.signum())?;
+                        self.native.wheel(
+                            horizontal,
+                            delta.signum(),
+                            #[cfg(target_os = "linux")]
+                            self.selected.as_ref().filter(|_| at.is_none()),
+                        )?;
                         tokio::task::yield_now().await;
                     }
                 }

@@ -245,14 +245,15 @@ impl Native {
         Ok(added)
     }
 
-    fn observed(&self) -> Result<Option<Point>> {
+    fn observed(&self) -> Result<Option<(Point, usize)>> {
         if let Some((i, video)) = &*self.tracking.borrow() {
             video.check()?;
             return Ok(video
                 .pointer()
-                .and_then(|at| self.displays[*i].desktop_point(at).ok()));
+                .and_then(|at| self.displays[*i].desktop_point(at).ok())
+                .map(|at| (at, *i)));
         }
-        Ok(self.client.borrow().pointer().ok().map(|p| p.0))
+        Ok(self.client.borrow().pointer().ok())
     }
 
     // Cursor metadata belongs to a particular output. Read the initial
@@ -301,17 +302,26 @@ impl Native {
                 }
             }
         }
+        self.check()?;
+        self.verify_scroll(selected)
+    }
+
+    // A wheel event has no output parameter. The pointer can leave
+    // between ticks, and overlapping desktop rectangles can contain the
+    // same point. Only the current observer can establish the output.
+    fn verify_scroll(&self, selected: Option<&Display>) -> Result<()> {
         if let Some(display) = selected {
             ensure!(
-                self.observed()?.is_some_and(|at| display.contains(at)),
+                self.observed()?
+                    .is_some_and(|(_, i)| self.displays[i] == *display),
                 "cannot verify pointer on selected Wayland display. Use scroll --at X Y"
             );
         }
-        self.check()
+        Ok(())
     }
 
     pub(in crate::desktop) fn point(&self) -> Result<Point> {
-        Ok(self.observed()?.unwrap_or(self.held.get().at))
+        Ok(self.observed()?.map_or(self.held.get().at, |(at, _)| at))
     }
 
     fn check(&self) -> Result<()> {
@@ -324,7 +334,7 @@ impl Native {
     }
 
     fn verify_pointer(&self) -> Result<()> {
-        if let Some(point) = self.observed()? {
+        if let Some((point, _)) = self.observed()? {
             self.motion
                 .borrow_mut()
                 .observe(point)
@@ -416,6 +426,7 @@ impl Native {
                     (p, o, stream.node, coord(0), coord(1))
                 })?;
             }
+            session.moved_to(stream);
         }
         let output = &c.events.outputs[index];
         let tolerance = (0..2)
@@ -464,8 +475,14 @@ impl Native {
         self.held.set(state);
         Ok(())
     }
-    pub(in crate::desktop) fn wheel(&self, horizontal: bool, delta: i32) -> Result<()> {
+    pub(in crate::desktop) fn wheel(
+        &self,
+        horizontal: bool,
+        delta: i32,
+        selected: Option<&Display>,
+    ) -> Result<()> {
         self.check()?;
+        self.verify_scroll(selected)?;
         if let Some(devices) = self.direct.borrow_mut().as_mut() {
             devices.wheel(&mut self.client.borrow_mut(), horizontal, delta)
         } else {

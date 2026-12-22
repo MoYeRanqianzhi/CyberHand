@@ -558,15 +558,18 @@ impl Client {
         }
         self.sync()
     }
-    fn pointer(&self) -> Result<(Point, Option<Display>)> {
-        for (o, d) in self.events.outputs.iter().zip(&self.displays) {
-            if let Some(p) = o.cursor
-                && let Ok(at) = d.desktop_point(p)
-            {
-                return Ok((at, Some(d.clone())));
-            }
-        }
-        bail!("compositor did not report a visible pointer on a Wayland output")
+    fn pointer(&self) -> Result<(Point, usize)> {
+        let mut visible = self
+            .events
+            .outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| Some((self.displays[i].desktop_point(o.cursor?).ok()?, i)));
+        let location = visible
+            .next()
+            .context("compositor did not report a visible pointer on a Wayland output")?;
+        ensure!(visible.next().is_none(), "ambiguous Wayland pointer output");
+        Ok(location)
     }
 }
 
@@ -609,7 +612,8 @@ fn read_pointer(
         Some(Grant::Shared(session)) => session,
         _ if client.global::<Sources>().is_some() && client.global::<CopyManager>().is_some() => {
             client.watch_pointer()?;
-            return client.pointer();
+            let (at, index) = client.pointer()?;
+            return Ok((at, Some(client.displays[index].clone())));
         }
         // Legacy screencopy can capture a monitor but cannot report the
         // hotspot. An explicit host decision rules out a fallback dialog.

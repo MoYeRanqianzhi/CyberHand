@@ -220,8 +220,18 @@ impl Native {
         fn stroke_state(&self,display:&Display,source:Option<u32>) -> Result<State>;
         fn move_to(&self,at:Point) -> Result<()>;
         fn button(&self,button:Button,down:bool) -> Result<()>;
-        fn wheel(&self,horizontal:bool,delta:i32) -> Result<()>;
         fn key(&self,key:u8,down:bool) -> Result<()>;
+    }
+    pub(super) fn wheel(
+        &self,
+        horizontal: bool,
+        delta: i32,
+        selected: Option<&Display>,
+    ) -> Result<()> {
+        match self {
+            Self::X11(n) => n.wheel(horizontal, delta),
+            Self::Wayland(n) => n.wheel(horizontal, delta, selected),
+        }
     }
     pub(super) fn resolve_keys<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
         match self {
