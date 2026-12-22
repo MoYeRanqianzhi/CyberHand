@@ -42,6 +42,9 @@ pub enum DuplexEvent {
     Audio(Vec<u8>),
     Interrupted,
     Completed {
+        /// A spoken preamble may accompany a tool batch, even if the
+        /// provider omitted its transcript. It still owns the renderer.
+        spoken: bool,
         transcript: String,
         calls: Vec<ToolCall>,
         continuation: Option<DuplexContinuation>,
@@ -561,6 +564,7 @@ impl Turns {
                             self.authorize(batch.calls.iter().map(|c| c.id.clone()).collect())
                         });
                         return Ok(Some(DuplexEvent::Completed {
+                            spoken,
                             transcript,
                             calls: batch.calls,
                             continuation,

@@ -659,6 +659,12 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_barge_in_during_a_spoken_preamble_revokes_the_tool() -> Result<()> {
+        exercise(Scenario::Preamble).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_checks_budget_before_continuing_an_executed_tool() -> Result<()> {
         exercise(Scenario::ToolBudget).await
     }
@@ -702,6 +708,7 @@ mod loopback {
     #[derive(PartialEq)]
     enum Scenario {
         Interrupt,
+        Preamble,
         ToolBudget,
         BargeBudget,
         Preempt,
@@ -918,11 +925,47 @@ mod loopback {
                 turn(&mut ws, "b", 40).await?;
             }
             assert_eq!(observed.recv().await, Some("cancelled"));
+            let preamble = matches!(scenario, Scenario::Interrupt | Scenario::Preamble);
             if !barge {
+                let mut output = vec![];
+                if preamble {
+                    send(&mut ws,json!({"type":"response.audio.delta","response_id":"b","item_id":"item-b","delta":"AQI="})).await?;
+                    send(
+                        &mut ws,
+                        json!({"type":"response.audio.done","response_id":"b"}),
+                    )
+                    .await?;
+                    output.push(json!({"type":"message","role":"assistant","id":"item-b","status":"completed",
+                        "content":[{"type":"audio","transcript":"I will write a note."}]}));
+                }
+                output.push(json!({"type":"function_call","status":"completed","call_id":"file","name":"write",
+                    "arguments":json!({"path":"note.txt","content":"blue"}).to_string()}));
                 send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed",
-                "usage":{"input_tokens":if tool {65000} else {500},"output_tokens":256},
-                "output":[{"type":"function_call","status":"completed","call_id":"file","name":"write",
-                    "arguments":json!({"path":"note.txt","content":"blue"}).to_string()}]}})).await?;
+                    "usage":{"input_tokens":if tool {65000} else {500},"output_tokens":256},"output":output}})).await?;
+            }
+            if preamble {
+                assert_eq!(observed.recv().await, Some("playing"));
+                assert_eq!(observed.recv().await, Some("draining"));
+                if scenario == Scenario::Preamble {
+                    tick.send(Some(3)).await?;
+                    assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+                    send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"cancel","audio_start_ms":80})).await?;
+                    assert_eq!(observed.recv().await, Some("cancelled"));
+                    let deletion = read(&mut ws).await?;
+                    assert_eq!(deletion["item_id"], "item-b");
+                    send(
+                        &mut ws,
+                        json!({"type":"conversation.item.deleted","item_id":"item-b"}),
+                    )
+                    .await?;
+                    assert_eq!(
+                        read(&mut ws).await?["item"]["content"][1]["audio"],
+                        "FQAWABcA"
+                    );
+                    control.stop();
+                    return Ok(());
+                }
+                tick.send(None).await?;
             }
             if !tool && !barge {
                 let result = read(&mut ws).await?;
@@ -1072,6 +1115,19 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
+        if scenario == Scenario::Preamble {
+            let id = report["session"].as_str().unwrap();
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            assert_eq!(log.matches(r#""playback":true"#).count(), 2);
+            assert!(!log.contains("I will write") && !log.contains(r#""role":"intent""#));
+            assert!(
+                !home
+                    .path()
+                    .join(format!("agent/workspaces/{id}/note.txt"))
+                    .exists()
+            );
+            return Ok(());
+        }
         if matches!(scenario, Scenario::Disconnect | Scenario::Hangup) {
             assert_eq!(report["status"], "done");
             let id = report["session"].as_str().unwrap();
@@ -1111,6 +1167,10 @@ mod loopback {
             }
         );
         assert!(log.contains("continued"));
+        assert_eq!(
+            log.contains("I will write a note."),
+            scenario == Scenario::Interrupt
+        );
         assert_eq!(log.matches(r#""playback":true"#).count(), 1);
         assert!(!log.contains("unheard") && log.contains("interrupted"));
         Ok(())

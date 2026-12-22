@@ -333,7 +333,6 @@ impl Route {
                 rx,
                 send,
                 device,
-                pending: None,
                 waiting: resume.is_some(),
                 frames: &sent,
             };
@@ -506,7 +505,6 @@ struct Call<'a> {
     rx: DuplexOutput,
     send: mpsc::Sender<Upload>,
     device: &'a mut dyn Device,
-    pending: Option<String>,
     waiting: bool,
     frames: &'a Cell<u64>,
 }
@@ -536,7 +534,6 @@ fn record_playback(host: &mut Host, wav: Vec<u8>) -> Result<Arc<Part>> {
 impl Call<'_> {
     fn record_interruption(&mut self, host: &mut Host) -> Result<Option<Arc<Part>>> {
         let played = self.device.interrupt();
-        self.pending = None;
         let history = if let Some(wav) = played {
             Some(record_playback(host, wav)?)
         } else {
@@ -552,8 +549,13 @@ impl Call<'_> {
         Ok(history)
     }
 
-    fn interrupt(&mut self, host: &mut Host) -> Result<()> {
+    fn interrupt(&mut self, host: &mut Host, event: DuplexEvent) -> Result<()> {
         let history = self.record_interruption(host)?;
+        match event {
+            DuplexEvent::Speaking { start_ms } => self.device.speaking(start_ms)?,
+            DuplexEvent::Interrupted => (),
+            _ => bail!("unexpected duplex event during playback or tool execution"),
+        }
         if let Some(item) = self.rx.retract()? {
             self.enqueue(Upload::Retract(item, history))?;
         }
@@ -606,22 +608,17 @@ impl Call<'_> {
         threshold: u64,
         mut chain: usize,
     ) -> Result<Option<Pending>> {
-        let mut responding = self.waiting;
         loop {
-            let event = self.event(responding).await?;
+            let event = self
+                .event(self.waiting)
+                .await?
+                .context("unexpected speaker completion")?;
             match event {
-                Some(DuplexEvent::Speaking { start_ms }) => {
-                    responding = false;
-                    self.interrupt(host)?;
-                    self.device.speaking(start_ms)?;
+                DuplexEvent::Speaking { .. } | DuplexEvent::Interrupted => {
+                    self.interrupt(host, event)?;
                     chain = 0;
                 }
-                Some(DuplexEvent::Interrupted) => {
-                    responding = false;
-                    self.interrupt(host)?;
-                }
-                Some(DuplexEvent::Committed { end_ms, reply }) => {
-                    responding = true;
+                DuplexEvent::Committed { end_ms, reply } => {
                     let wav = self.device.commit(end_ms)?;
                     self.waiting = true;
                     let model = &host.env.config.models[&host.profile];
@@ -653,12 +650,13 @@ impl Call<'_> {
                     }
                     self.enqueue(Upload::Results(reply, vec![]))?;
                 }
-                Some(DuplexEvent::Completed {
+                DuplexEvent::Completed {
+                    spoken,
                     transcript,
                     calls,
                     continuation,
                     usage,
-                }) => {
+                } => {
                     host.metrics.turns += 1;
                     // Some gateways omit usage. Estimate only the missing
                     // fields without reporting estimated usage as a bill.
@@ -682,12 +680,32 @@ impl Call<'_> {
                     host.metrics.context_tokens = input.saturating_add(output);
                     host.metrics.usage.add(usage);
                     host.interaction.as_ref().unwrap().progress(&host.metrics);
-                    let Some(batch) = continuation else {
-                        responding = false;
-                        self.pending = Some(transcript);
+                    if spoken {
+                        // A reply may also request a tool. Keep its audio
+                        // and message ID together until playback drains.
+                        // Barge-in here revokes the entire unstarted batch.
                         self.device.finish();
-                        continue;
-                    };
+                        if let Some(event) = self.event(false).await? {
+                            self.interrupt(host, event)?;
+                            chain = 0;
+                            continue;
+                        }
+                        self.rx.delivered();
+                        if continuation.is_none() {
+                            host.log.record_event(
+                                "done",
+                                &transcript,
+                                json!({"run":host.metrics}),
+                            )?;
+                            self.waiting = false;
+                            if self.pressure(host) >= threshold {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        host.log.record("assistant", &transcript)?;
+                    }
+                    let batch = continuation.context("missing duplex tool continuation")?;
                     chain += 1;
                     ensure!(chain <= 256, "duplex tool turn limit reached");
                     let (result, mut evidence) = tokio::select! {
@@ -695,14 +713,10 @@ impl Call<'_> {
                         interruption=self.event(false)=> {
                             // Dropping a foreground dispatcher aborts its job.
                             // The journal retains the intent and uncertainty.
-                            self.interrupt(host)?;
-                            responding = false;
-                            host.log.record("interrupted","Tool interrupted by voice. Verify any partial effects before retrying.")?;
-                            match interruption? {
-                                Some(DuplexEvent::Speaking{start_ms})=>{ self.device.speaking(start_ms)?;chain=0;continue; }
-                                Some(DuplexEvent::Interrupted)=>continue,
-                                _=>bail!("unexpected duplex event during tool"),
-                            }
+                            let event = interruption?.context("unexpected speaker completion during tool")?;
+                            self.interrupt(host, event)?;
+                            chain = 0;
+                            continue;
                         }
                         result=Self::execute(host,tools,&calls)=>result?,
                     };
@@ -728,22 +742,8 @@ impl Call<'_> {
                         }));
                     }
                     self.enqueue(Upload::Results(batch, result))?;
-                    responding = true;
                 }
-                None => {
-                    let text = self
-                        .pending
-                        .take()
-                        .context("unexpected speaker completion")?;
-                    host.log
-                        .record_event("done", &text, json!({"run":host.metrics}))?;
-                    self.rx.delivered();
-                    self.waiting = false;
-                    if self.pressure(host) >= threshold {
-                        return Ok(None);
-                    }
-                }
-                Some(DuplexEvent::Audio(_)) => unreachable!(),
+                DuplexEvent::Audio(_) => unreachable!(),
             }
         }
     }
