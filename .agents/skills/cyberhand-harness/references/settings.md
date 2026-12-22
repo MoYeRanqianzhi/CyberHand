@@ -41,6 +41,8 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 }
 ```
 
+For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search.
+
 For a custom profile, set the API root, supported inputs, outputs and effort levels in `models.json`. Choose `openai-completions`, `openai-responses` or `anthropic-messages` for Chat Completions, Responses or Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
 ```json

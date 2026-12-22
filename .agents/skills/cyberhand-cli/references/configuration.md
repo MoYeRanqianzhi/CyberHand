@@ -39,6 +39,8 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 }
 ```
 
+For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search.
+
 Use the service root and actual deployment IDs. Choose `openai-completions` for Chat Completions, `openai-responses` for Responses or `anthropic-messages` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
 Set `type` (default `chat`) and list `text`, `image`, `audio` or `video` independently in `input` and `output`. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.

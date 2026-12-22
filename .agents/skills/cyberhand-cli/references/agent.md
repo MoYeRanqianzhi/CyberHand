@@ -42,4 +42,6 @@ The session JSONL contains submitted speech, including recordings behind a check
 
 Use `computer_use` with `{"observe":"list-windows"}` to find a target. For a background control, request `{"pointer_id":"orders","window_id":"ID","observe":"snapshot"}`, then reuse the same pointer and window with `"actions":[{"type":"click","ref":"REF"}]`. A delegated `computer_exec` task with `window_id` or `app` also uses accessibility by default.
 
+When the built-in main agent offers `"observe":"video"`, use it for a changing foreground display. It samples the selected monitor during one coordinate batch. Inspect the last frame on the next turn before continuing. Previews may be downscaled. Use the physical `display_size` for positions. The frame cache expires with the observation. Use screenshots or accessibility to confirm uncertain results.
+
 Use different pointer names and distinct window IDs to work concurrently. The `pointers` result maps names to reusable desktop session IDs. Use the task's `id` for cancellation. Physical gestures share the system pointer and keyboard.

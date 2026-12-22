@@ -12,6 +12,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
 | `send --steer REQUEST_ID "Update"` | Send guidance to exactly the active `request_id` from status |
+| `send --desktop-video "Request"` | Share the whole primary screen for one new task with a video-enabled Qwen Realtime deployment. Use only when requested. The editor equivalent is `/video Request`. Check `desktop_video` in status. Sharing pauses for questions and ends on stop or completion |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
 | `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |

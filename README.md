@@ -277,6 +277,7 @@ Wayland 下窗口的位置和焦点由合成器决定。半透明底色不采样
 | `/pause`、`/resume-recording`、`/retake` | 暂停、继续或重录 |
 | `/attach`、`/history`、`/send`、`/focus` | 选择文件、复用历史文字、发送当前输入或取回焦点 |
 | `/context`、`/usage`、`/compact` | 查看上下文或用量，按需[压缩会话](#固定会话的闲时压缩) |
+| `/video 任务内容` | 在本次任务中持续向[千问实时模型](#千问实时语音和桌面视频)分享主屏。等待回答时暂停 |
 | `/settings`、`/shortcuts`、`/mic` | 调整外观、快捷键、麦克风和已配置的语音唤醒。`/mic` 直接打开设备列表 |
 | `/show` | 本地试用展示浮窗、选项、自由输入和图上的指针效果。样例回答不会提交给模型 |
 | `/status`、`/reload` | 查看任务、模型、固定会话和语音唤醒状态，或重读设置并清除临时选择 |
@@ -309,6 +310,7 @@ chh tasks
 | `send [文字] [--attach 文件]` | 发送独立的文字、附件或两者，保留浮窗草稿。多个文件重复写 `--attach`。用 `-` 从标准输入读取文字 |
 | `attach [--focus] 文件…`、`send --draft` | 在光标处添加文件。加 `--focus` 同时打开草稿，不开麦、不发送。`send --draft` 明确提交文字草稿和附件，原声录音从录音界面或快捷键提交 |
 | `send --steer 请求ID 文字` | 仅向 `status` 返回的 `request_id` 追加引导，可带附件。省略 `--steer` 时，运行中的请求拒绝重复开始 |
+| `send --desktop-video "任务内容"` | 仅对新任务持续分享主屏。不能与 `--steer` 同用。`status` 中的 `desktop_video` 表示任务级共享状态 |
 | `result 请求ID` | 按 `send` 返回的 `request_id` 取最终结果。运行时 `active: true`，结束后检查 `result.status`、`message`、`files` 和 `sources`。下一条请求被接收、切换会话或退出后旧 ID 失效 |
 | `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
 | `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
@@ -471,6 +473,7 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 | --- | --- | --- | --- |
 | `chat` 或 `omni` | `openai-completions` | `/chat/completions` | 听写用 `input_audio`，播报用 `modalities` 和 `audio` |
 | `chat` 或 `omni` | `openai-responses` | `/responses` | 支持 `input_audio.audio_url` 的部署可听写，暂不支持播报 |
+| `chat` 或 `omni` | `qwen-realtime` | 完整 WebSocket 地址 | 听写和原声输入使用 16 kHz 单声道 PCM16，播报接收 24 kHz 单声道 PCM16 |
 | `asr` | `openai-asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
 | `asr` | `deepseek-asr` | `/tools/asr` | 只上传 `file` |
 | `asr` | `elevenlabs-asr` | `/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
@@ -488,6 +491,50 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
   "speech": {"model":"deepseek/tts","voice":"stella"}
 }
 ```
+
+#### 千问实时语音和桌面视频
+
+下面的 `models.json` 示例使用北京部署。将密钥放在 `QWEN_REALTIME_API_KEY` 环境变量中。`base_url` 填写完整的 WSS 路径，客户端自行追加模型参数。使用其他部署时请核对 WebSocket 地址、模型 ID 和音色。
+
+```json
+{
+  "providers": {
+    "qwen": {
+      "api": "qwen-realtime",
+      "base_url": "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime",
+      "api_key_env": "QWEN_REALTIME_API_KEY",
+      "models": [{
+        "id": "qwen3.8-omni-flash-realtime",
+        "type": "omni",
+        "tools": true,
+        "input": ["text", "image", "audio", "video"],
+        "output": ["text", "audio"]
+      }]
+    }
+  }
+}
+```
+
+在 `app.json` 中设置主模型和播报音色。主模型能听懂原声时跳过听写。也可以只配置其中一项。
+
+```json
+{
+  "model": "qwen/qwen3.8-omni-flash-realtime",
+  "speech": {"model": "qwen/qwen3.8-omni-flash-realtime", "voice": "Tina"},
+  "transcription": {"model": "qwen/qwen3.8-omni-flash-realtime"}
+}
+```
+
+重新加载配置后，用普通文字请求即可测试播报。录音在提交后整段发送。音频附件使用标准 44 字节头的 16 kHz 单声道 PCM16 WAV，图片附件使用不超过 180 KiB 的 JPEG 或 PNG。此协议的 `video` 声明只启用实时桌面帧，无法上传 MP4 等视频文件。只需语音时可以移除 `video`。
+
+| 需要看到的画面 | 操作方式 | 共享范围 |
+| --- | --- | --- |
+| 前台操作过程 | 内置主 Agent 调用 `computer_use`，例如 `{"actions":[{"type":"wait","ms":1500}],"observe":"video"}` | 仅在这批坐标操作前、期间和结束时采集所选显示器。结果交给下一次推理。后台任务、无障碍操作、子 Agent、MCP 和直接 `use` 命令不接收这路视频 |
+| 整个任务的主屏变化 | 浮窗输入 `/video 观察进度条并报告结果`，或执行 `cyberhand-harness send --desktop-video "观察进度条并报告结果"` | 本次请求持续共享主屏，包括工具执行和推理期间。此时不额外开启工具级视频。等待用户回答时清空并暂停，回答后重新采集。结束或停止后关闭，后续请求不继承 |
+
+**共享会把整个选定屏幕发给当前部署，可能产生费用。** 连续采样目标为每秒一帧。视频通过 WebSocket 发送 JPEG 和用作时间基准的合成静音，无需打开麦克风。大图会缩小到每帧最多 180 KiB，动作坐标仍以原屏像素为准。画面在操作中上传，模型在下一轮推理时判断结果。需要中途决策时请拆分动作批次。
+
+每轮推理使用独立连接。根据上下文预算，本地内存为当前视频保留最多 2 至 8 帧，JPEG 合计最多 1,440 KiB。窗口满时优先保留参考画面、近期变化和最新帧。压缩只总结文字证据，待查看的画面在下一轮重新提供。重发可能再次计费，服务端缓存命中以实际回执为准。桌面帧不写入会话日志，也不会在重启后恢复。采样间隙和较早的细节可能丢失，关键结果请用新截图、控件状态或其他回执核实。
 
 #### 整段和流式转写
 
@@ -1068,13 +1115,14 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 
 目录以服务商名称和模型 `id` 合并，未覆盖的字段沿用内置值。服务商可以设置默认 `api`，单个模型上的 `api` 优先。协议由这个字段决定，服务商可以任意命名。HTTP 请求会在 `base_url` 后自动追加路径。服务需要任务标识时，可设置 `session_header`，例如 `x-opencode-session`。该自定义 `X-` 请求头只传 CyberHand 任务 UUID。
 
-**升级时请修改旧的语言模型配置。** 将 `api` 值 `chat`、`openai`、`anthropic` 分别改为下表三项。旧值会报错。`type` 仍可填写 `chat`。
+**升级时请修改旧的语言模型配置。** 将 `api` 值 `chat`、`openai`、`anthropic` 分别改为下表前三项。旧值会报错。`type` 仍可填写 `chat`。
 
 | `api` | 接口 | 追加路径 | 推理强度字段 |
 | --- | --- | --- | --- |
 | `openai-completions`（默认） | Chat Completions | `/chat/completions` | `reasoning_effort` |
 | `openai-responses` | Responses | `/responses` | `reasoning.effort` |
 | `anthropic-messages` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
+| `qwen-realtime` | [千问实时语音和桌面视频](#千问实时语音和桌面视频) | 使用完整 WSS 地址，追加 `model` 查询参数 | 不支持推理强度和托管搜索 |
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
 - 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。

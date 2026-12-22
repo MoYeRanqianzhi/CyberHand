@@ -42,8 +42,10 @@ For a custom service, add the relevant entries to the provider's `models` array 
 
 | Role | Select a compatible profile |
 | --- | --- |
-| Dictation | Audio in, text out. Use `openai-asr`, `deepseek-asr`, `elevenlabs-asr`, or a `chat` or `omni` model with `openai-completions` or `openai-responses` |
-| Spoken replies | Text in, audio out. Use `openai-tts`, `deepseek-tts`, `elevenlabs-tts`, or a `chat` or `omni` model with `openai-completions` |
+| Dictation | Audio in, text out. Use `openai-asr`, `deepseek-asr`, `elevenlabs-asr`, or a `chat` or `omni` model with `openai-completions`, `openai-responses` or `qwen-realtime` |
+| Spoken replies | Text in, audio out. Use `openai-tts`, `deepseek-tts`, `elevenlabs-tts`, or a `chat` or `omni` model with `openai-completions` or `qwen-realtime` |
+
+For Qwen Realtime, use the complete WSS endpoint without a query string. The client appends the model ID. A profile such as `qwen3.8-omni-flash-realtime` can use `Tina` if the deployment provides it. Recorded input is 16 kHz mono PCM16 WAV. Spoken output streams at 24 kHz. Include `video` in the profile's inputs only for desktop video. File uploads of video are unavailable on this protocol.
 
 The ElevenLabs protocols use `xi-api-key` and synthesis needs a voice ID. The other speech protocols use Bearer authentication. The built-in `deepseek/asr` and `deepseek/tts` profiles use `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
 
