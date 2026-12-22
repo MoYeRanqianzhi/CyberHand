@@ -429,20 +429,31 @@ pub async fn run<R: Runtime>(
         }
         // New guidance can itself fill the context. Include it in the
         // preflight estimate, but keep it out of the prefix being folded.
-        for record in runtime.updates().await? {
-            let exchange =
-                Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
-            runtime.remember(record.id, &exchange);
-            transcript.push(exchange, record, Usage::default(), false);
-        }
-        if !recovering
-            && (transcript.pressure() > budget.threshold()
-                || transcript
-                    .estimated()
-                    .saturating_add(runtime.observation_reserve())
-                    > budget.threshold())
-        {
-            transcript
+        let mut after_checkpoint = false;
+        loop {
+            let updates = runtime.updates().await?;
+            if after_checkpoint && updates.is_empty() {
+                break;
+            }
+            for record in updates {
+                let exchange =
+                    Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
+                runtime.remember(record.id, &exchange);
+                transcript.push_update(exchange, record);
+            }
+            if recovering
+                || (transcript.pressure() <= budget.threshold()
+                    && transcript
+                        .estimated()
+                        .saturating_add(runtime.observation_reserve())
+                        <= budget.threshold())
+            {
+                break;
+            }
+            // A summary may take longer than a background task. Drain
+            // completions and user guidance again before the next view.
+            // Only a successful cut can open another admission boundary.
+            if !transcript
                 .compact(
                     client,
                     session,
@@ -451,7 +462,12 @@ pub async fn run<R: Runtime>(
                     &budget,
                     compact::Trigger::Threshold,
                 )
-                .await?;
+                .await?
+            {
+                break;
+            }
+            runtime.check()?;
+            after_checkpoint = true;
         }
         runtime.check()?;
         let available = budget.threshold().saturating_sub(transcript.estimated());

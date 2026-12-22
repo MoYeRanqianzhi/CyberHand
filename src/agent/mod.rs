@@ -716,14 +716,13 @@ impl Runtime for Host {
             {
                 receipt["executed"] = count.clone();
             }
-            // A shared spoken answer already has one journal entry. Both
-            // tool IDs need a receipt, without duplicating the recording.
-            if matches!(call.name.as_str(), "show" | "speak") && output["status"] == "answered" {
-                if let Some(answer) = output.get("answer") {
-                    receipt["user_answer"] = answer.clone();
-                } else if output["voice"] == true {
-                    receipt["voice_answer"] = json!(true);
-                }
+            // Each answer already has one event carrying both call IDs.
+            // Preserve the modality in each receipt without repeating it.
+            if matches!(call.name.as_str(), "show" | "speak")
+                && output["status"] == "answered"
+                && output["voice"] == true
+            {
+                receipt["voice_answer"] = json!(true);
             }
             receipts.push(receipt);
             let mut raw = output.to_string();

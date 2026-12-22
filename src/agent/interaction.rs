@@ -182,6 +182,7 @@ struct Shared {
 // part of this question, even without a completed batch of tool results.
 struct Question {
     ids: Vec<String>,
+    options: Vec<String>,
     reply: oneshot::Receiver<Result<Answer>>,
 }
 
@@ -533,11 +534,42 @@ impl Host {
     /// without waiting for the microphone or resuming model inference.
     pub(super) fn interrupted_answer(&mut self) -> Result<()> {
         if let Some(mut question) = self.interaction.as_mut().and_then(|ui| ui.question.take())
-            && let Ok(Ok(Answer::Voice(data))) = question.reply.try_recv()
+            && let Ok(Ok(answer)) = question.reply.try_recv()
         {
-            self.record_answer(&question.ids, data)?;
+            self.answer(&question, answer)?;
         }
         Ok(())
+    }
+
+    /// An accepted reply is a user event, even if a later call in the same
+    /// batch never completes. Resolve choices against the original card
+    /// while it is still available. A paired presentation owns one event.
+    fn answer(&mut self, question: &Question, answer: Answer) -> Result<Output> {
+        let (text, choice) = match answer {
+            Answer::Cancelled => return Ok(Output::data(json!({"status":"cancelled"}))),
+            Answer::Choice(index) => (
+                question
+                    .options
+                    .get(index)
+                    .context("invalid choice")?
+                    .clone(),
+                Some(index),
+            ),
+            Answer::Text(text) if !text.trim().is_empty() && text.len() <= 16384 => (text, None),
+            Answer::Voice(data) => {
+                self.record_answer(&question.ids, data)?;
+                return Ok(Output::data(json!({"status":"answered","voice":true})));
+            }
+            _ => bail!("invalid presentation reply"),
+        };
+        let mut details = json!({"calls":question.ids});
+        let mut output = json!({"status":"answered","answer":text});
+        if let Some(index) = choice {
+            details["choice"] = json!(index);
+            output["choice"] = json!(index);
+        }
+        self.log.record_event("user_answer", &text, details)?;
+        Ok(Output::data(output))
     }
 
     fn record_answer(&mut self, ids: &[String], data: Vec<u8>) -> Result<()> {
@@ -664,32 +696,19 @@ impl Host {
             wait_for_reply: wait,
             reply,
         })))?;
-        let (answer, ids) = if wait {
+        if wait {
             let question = ui.question.insert(Question {
                 ids: calls.iter().map(|call| call.id.clone()).collect(),
+                options,
                 reply: rx,
             });
             let answer = (&mut question.reply).await;
-            let ids = ui.question.take().expect("pending question").ids;
-            (answer, ids)
-        } else {
-            (rx.await, Vec::new())
-        };
-        let answer = answer.context("presentation closed")??;
-        let data = match answer {
-            Answer::Delivered if !wait => json!({"status":"delivered"}),
+            let question = ui.question.take().expect("pending question");
+            return self.answer(&question, answer.context("presentation closed")??);
+        }
+        let data = match rx.await.context("presentation closed")?? {
+            Answer::Delivered => json!({"status":"delivered"}),
             Answer::Cancelled => json!({"status":"cancelled"}),
-            Answer::Choice(i) if wait => {
-                let text = options.get(i).context("invalid choice")?;
-                json!({"status":"answered","choice":i,"answer":text})
-            }
-            Answer::Text(text) if wait && !text.trim().is_empty() && text.len() <= 16384 => {
-                json!({"status":"answered","answer":text})
-            }
-            Answer::Voice(data) if wait => {
-                self.record_answer(&ids, data)?;
-                json!({"status":"answered","voice":true})
-            }
             _ => bail!("invalid presentation reply"),
         };
         Ok(Output::data(data))

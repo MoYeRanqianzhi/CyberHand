@@ -365,6 +365,14 @@ impl Transcript {
         self.unseen == 0 && !self.one_shot
     }
 
+    /// A message that arrives between turns has no preceding provider
+    /// response acknowledging it. Keep the entire new suffix intact until
+    /// one inference succeeds, including text-only corrections and reports.
+    pub fn push_update(&mut self, exchange: Exchange, record: Record) {
+        self.push(exchange, record, Usage::default(), false);
+        self.unseen = self.unseen.max(1);
+    }
+
     pub fn push(&mut self, exchange: Exchange, record: Record, usage: Usage, one_shot: bool) {
         // A temporary receipt stays through retries of the observation it
         // describes, then expires with the pixels on the next success.

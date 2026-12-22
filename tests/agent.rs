@@ -39,6 +39,16 @@ impl Request {
             .await?;
         Ok(())
     }
+    // Report measured pressure on a complete call. The small test inputs
+    // can still be retained, so each automatic cut spans whole exchanges.
+    async fn pressure(self, name: &str, args: Value) -> Result<()> {
+        self.answer(json!({
+            "choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+                "id":"pressure","type":"function","function":{"name":name,"arguments":args.to_string()}
+            }]}}],
+            "usage":{"prompt_tokens":51000,"completion_tokens":40}
+        })).await
+    }
     fn has(&self, name: &str) -> bool {
         self.body["tools"]
             .as_array()
@@ -2564,6 +2574,114 @@ async fn automatic_compaction_sees_results_and_preserves_the_unseen_media() -> R
 }
 
 #[tokio::test]
+async fn a_child_finishing_during_automatic_checkpoints_is_delivered_once_before_resuming()
+-> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["--no-shell", "original-goal"], None).await?;
+    let first = p.request().await?;
+    let workspace = first.workspace();
+    first
+        .calls(&[("subagent", json!({"action":"start","task":"verify-ledger"}))])
+        .await?;
+    let (one, two) = (p.request().await?, p.request().await?);
+    let (parent, child) = if one.has("subagent") {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    let child_id = parent.last()?["id"].clone();
+    let child_journal = child.journal();
+    parent
+        .pressure("write", json!({"path":"work","content":"stage-one"}))
+        .await?;
+    let fold = p.request().await?;
+    assert!(fold.body["tools"].is_null());
+    assert!(fold.body.to_string().contains("verify-ledger"));
+    child.handoff("verified-units-438").await?;
+    // Wait for the worker's durable completion while its parent is still
+    // blocked on the summary, without a race against the next inference.
+    timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(&child_journal)?.contains(r#""role":"done""#) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    fold.say("checkpoint-1: started verification").await?;
+    let mut r = p.request().await?;
+    let body = r.body.to_string();
+    assert!(r.has("subagent"));
+    assert_eq!(body.matches("verified-units-438").count(), 1);
+    assert!(!body.contains(&format!(
+        "Active task: subagent {}",
+        child_id.as_str().unwrap()
+    )));
+    for i in 2..=5 {
+        let next = format!("stage-{i}");
+        let old = if i == 2 {
+            "stage-one".into()
+        } else {
+            format!("stage-{}", i - 1)
+        };
+        r.pressure(
+            "edit",
+            json!({"path":"work","old_text":old,"new_text":next}),
+        )
+        .await?;
+        let summary = p.request().await?;
+        let summary_body = summary.body.to_string();
+        assert!(summary.body["tools"].is_null());
+        assert!(summary_body.contains(&format!("checkpoint-{}", i - 1)));
+        assert!(summary_body.contains("original-goal"));
+        let verified = summary_body.contains("verified-units-438");
+        assert_eq!(
+            summary_body.matches("verified-units-438").count(),
+            usize::from(verified)
+        );
+        summary
+            .say(&format!(
+                "checkpoint-{i} progress {}",
+                if verified { "verified-units-438" } else { "" }
+            ))
+            .await?;
+        r = p.request().await?;
+        assert_eq!(r.body.to_string().matches("verified-units-438").count(), 1);
+        assert_eq!(fs::read_to_string(workspace.join("work"))?, next);
+    }
+    r.calls(&[("wait", json!({}))]).await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["status"], "idle");
+    r.handoff("finished-checks").await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["compactions"], 5);
+    let before = p.history(&result)?;
+    assert_eq!(before.matches(r#""role":"child_result""#).count(), 1);
+    assert_eq!(before.matches(r#""role":"intent""#).count(), 7);
+    let proc = p.start(&["--continue", "check final state"], None).await?;
+    let r = p.request().await?;
+    let body = r.body.to_string();
+    for anchor in [
+        "original-goal",
+        "checkpoint-5",
+        "verified-units-438",
+        "finished-checks",
+    ] {
+        assert_eq!(body.matches(anchor).count(), 1, "{anchor}");
+    }
+    assert!(!body.contains("Recovered ") && !body.contains("was interrupted"));
+    r.calls(&[("read", json!({"path":"work"}))]).await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["text"], "stage-5");
+    r.handoff("confirmed").await?;
+    let resumed = end(proc, true).await?;
+    assert_eq!(resumed["session"], result["session"]);
+    let after = p.history(&result)?;
+    assert!(after.starts_with(&before));
+    assert_eq!(after.matches(r#""role":"child_result""#).count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn compact_checkpoints_keep_goals_and_do_not_repeat_effects() -> Result<()> {
     let p = Peer::new().await?;
     let proc = p.start(&["--effort", "high", "keep-my-goal"], None).await?;
@@ -2637,6 +2755,100 @@ async fn compact_checkpoints_keep_goals_and_do_not_repeat_effects() -> Result<()
         p.history(&result)?.matches("\"role\":\"intent\"").count(),
         3
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn text_and_choice_survive_stop_before_the_answer_or_the_batch_is_polled() -> Result<()> {
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Answer, Event, Interaction},
+        },
+        config::Config,
+    };
+    for observed in [false, true] {
+        for choice in [false, true] {
+            let p = Peer::new().await?;
+            let home = p.root.path();
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let (control, ui) = Interaction::new(true, move |event| {
+                tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+            });
+            let run = agent::run_interactive(
+                home.to_owned(),
+                Config::read(home)?,
+                Default::default(),
+                Message {
+                    voice: false,
+                    content: vec![Part::Text {
+                        text: "start".into(),
+                    }],
+                },
+                ui,
+            );
+            let editor = async {
+                let Some(Event::Ready { accept, .. }) = events.recv().await else {
+                    anyhow::bail!("missing admission")
+                };
+                accept.send(Ok(())).unwrap();
+                p.request().await?.calls(&[
+                    ("show",json!({"title":"Which?","options":["first","choice-accepted"],"wait_for_reply":true})),
+                    ("speak",json!({"text":"Choose","wait_for_reply":true})),
+                    ("show",json!({"title":"Next?","wait_for_reply":true})),
+                ]).await?;
+                let Some(Event::Present(question)) = events.recv().await else {
+                    anyhow::bail!("missing question")
+                };
+                let answer = if choice {
+                    Answer::Choice(1)
+                } else {
+                    Answer::Text("text-accepted".into())
+                };
+                assert!(question.reply.send(Ok(answer)).is_ok());
+                if observed {
+                    let Some(Event::Present(next)) = events.recv().await else {
+                        anyhow::bail!("missing second question")
+                    };
+                    control.force_stop();
+                    assert!(matches!(events.recv().await, Some(Event::Stopped)));
+                    assert!(next.reply.send(Ok(Answer::Text("late".into()))).is_err());
+                } else {
+                    control.force_stop();
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, ()) = timeout(Duration::from_secs(8), async {
+                tokio::try_join!(Box::pin(run), editor)
+            })
+            .await??;
+            assert_eq!(result["forced"], true);
+            let history = p.history(&result)?;
+            let token = if choice {
+                "choice-accepted"
+            } else {
+                "text-accepted"
+            };
+            assert_eq!(
+                history.matches(token).count(),
+                1,
+                "choice={choice}, observed={observed}"
+            );
+            let proc = p
+                .start(
+                    &["--session", result["session"].as_str().unwrap(), "resume"],
+                    None,
+                )
+                .await?;
+            let next = p.request().await?;
+            let body = next.body.to_string();
+            assert_eq!(body.matches(token).count(), 1);
+            assert!(body.contains("Incomplete exchange"));
+            next.handoff("done").await?;
+            end(proc, true).await?;
+        }
+    }
     Ok(())
 }
 

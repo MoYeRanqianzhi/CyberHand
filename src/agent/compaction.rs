@@ -56,7 +56,7 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
                 voice::load(log, event, model)?,
             ),
             "user" => Record::new(event.id, &event.text),
-            "voice_answer" => anyhow::bail!("orphan spoken answer"),
+            "voice_answer" | "user_answer" => anyhow::bail!("orphan user answer"),
             _ => Record::new(event.id, format!("{}: {}", event.role, event.text)),
         };
         // Child starts, completions and desktop task creation can occur
@@ -76,6 +76,7 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
                         | "task_result"
                         | "desktop"
                         | "voice_answer"
+                        | "user_answer"
                 )
             }) {
                 if extra.role == "voice_answer" {
