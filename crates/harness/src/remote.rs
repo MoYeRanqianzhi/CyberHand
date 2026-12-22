@@ -639,19 +639,23 @@ impl App {
             .map(|(attempt, delay)| json!({"attempt":attempt,"delay_ms":delay.as_millis()}));
         let waiting = self.pending_question();
         let compaction = self.compaction_state();
+        let duplex = self.engine.duplex();
+        let calling = duplex.is_some_and(|s| s != audio::duplex::State::Connecting)
+            && self.engine.run.as_ref().is_some_and(|run| !run.stopping);
         json!({
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
             "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
-            "live_screen":self.engine.sharing_desktop() && !waiting,
-            "live_audio":live_audio,
+            "live_screen":self.engine.sharing_desktop() && !waiting && (duplex.is_none() || calling),
+            "live_audio":live_audio || calling, "duplex":duplex,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
-            "voice_input":voice, "input_mode":mode, "recording":recording, "recording_ready":ready,
+            "voice_input":voice, "input_mode":if duplex.is_some() {"duplex"}else{mode},
+            "recording":if calling {"listening"}else{recording}, "recording_ready":ready,
             "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
             "wake_state":self.wake_state(), "wake_failed":self.voice_failed,
             "transcribing":self.engine.dictation.is_some(),
@@ -718,7 +722,8 @@ impl App {
                         || v.panel.settings
                         || (focus && v.showcase.is_some())
                 });
-                if self.engine.preparing
+                if self.engine.duplex().is_some()
+                    || self.engine.preparing
                     || self.engine.dictation.is_some()
                     || editing
                     || (focus && self.pending_question())

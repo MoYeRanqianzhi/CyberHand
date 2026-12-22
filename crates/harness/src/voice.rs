@@ -618,6 +618,7 @@ impl App {
 
     fn monitor_microphone(&self) -> bool {
         self.wake_enabled()
+            && self.engine.duplex().is_none()
             && !self.voice_failed
             && (self.input().recording() != audio::State::Listening || self.editor_automatic())
             && !self

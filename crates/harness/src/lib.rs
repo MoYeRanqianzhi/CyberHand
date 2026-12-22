@@ -1383,6 +1383,9 @@ impl App {
     }
 
     fn shortcut_scope(&self) -> Scope {
+        if self.engine.duplex().is_some() {
+            return Scope::Text;
+        }
         let (state, voice) = if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting())
         {
             (question.recording(), question.supports_voice())
@@ -1601,6 +1604,20 @@ impl App {
             }
         }
         self.menu = None;
+        // Keep an explicit, visible way out of continuous capture. Tray
+        // and global shortcut events must not open a second input path.
+        if self.engine.duplex().is_some() {
+            match cmd {
+                Hide => self.stop_request(),
+                Show | Key(Shortcut::Focus | Shortcut::Wake) => return self.focus_surface(events),
+                Stop
+                | Key(Shortcut::ForceStop)
+                | Quit
+                | ConfirmExit
+                | Apply(Setting::VoiceWake(false), _) => {}
+                _ => return Ok(()),
+            }
+        }
         // Tray commands bypass the editor's input filter. Mutating a
         // paused take or parking its editor here could discard a failed
         // upload or start a new recording under the old request.
@@ -1627,6 +1644,16 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
+            Duplex(screen) => {
+                if self.call(screen).is_err()
+                    && let Some(v) = &mut self.preview
+                {
+                    v.notice(
+                        "无法开始通话，请检查模型、音色和输入状态",
+                        "Check model, voice and editor before calling",
+                    );
+                }
+            }
             Live(text) => {
                 if self
                     .submit_message(Some(text), vec![], false, None, true)
@@ -2119,6 +2146,29 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if self.engine.duplex().is_some()
+            && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
+        {
+            match &event {
+                WindowEvent::KeyboardInput {
+                    event: key,
+                    is_synthetic: false,
+                    ..
+                } if key.state.is_pressed() && key.logical_key == Key::Named(NamedKey::Escape) => {
+                    self.stop_request();
+                    return Ok(());
+                }
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::DroppedFile(_)
+                | WindowEvent::HoveredFile(_) => return Ok(()),
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } if !matches!(v.target(), Target::Button | Target::Handle) => return Ok(()),
+                _ => {}
+            }
+        }
         if let Some(snip) = &self.snip {
             if snip.window.id() == id {
                 self.snip_event(events, event);

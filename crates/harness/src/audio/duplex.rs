@@ -1,0 +1,664 @@
+//! One device pair per call. The WebSocket never waits for the renderer.
+//! A generation owns a separate queue and cancellation flag, so even an
+//! already completed response can be cut off before the last audible sample.
+use super::{PACKET, Packet, RATE, Speaker, Stream};
+use anyhow::{Context, Result, ensure};
+use cyberhand::agent::duplex::Device;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+};
+use tokio::sync::mpsc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Connecting,
+    Listening,
+    Speaking,
+    Thinking,
+    Playing,
+}
+
+impl State {
+    pub fn label(self, screen: bool, chinese: bool) -> &'static str {
+        match (self, screen, chinese) {
+            (Self::Connecting, true, true) => "正在连接麦克风和主屏共享   Esc 退出",
+            (Self::Connecting, true, false) => "Connecting mic and screen   Esc to end",
+            (Self::Connecting, false, true) => "正在连接全双工语音   Esc 退出",
+            (Self::Connecting, false, false) => "Connecting voice call   Esc to end",
+            (Self::Listening, true, true) => "麦克风和主屏共享中   请说话   Esc 退出",
+            (Self::Listening, true, false) => "Mic and screen live   Listening   Esc to end",
+            (Self::Listening, false, true) => "麦克风已开启   请说话   Esc 退出",
+            (Self::Listening, false, false) => "Mic live   Listening   Esc to end",
+            (Self::Speaking, true, true) => "正在听你说话和看主屏   Esc 退出",
+            (Self::Speaking, true, false) => "Hearing you and seeing screen   Esc to end",
+            (Self::Speaking, false, true) => "正在听你说话   Esc 退出",
+            (Self::Speaking, false, false) => "Hearing you   Esc to end",
+            (Self::Thinking, true, true) => "麦克风和主屏共享中   思考中   Esc 退出",
+            (Self::Thinking, true, false) => "Mic and screen live   Thinking   Esc to end",
+            (Self::Thinking, false, true) => "麦克风已开启   思考中   Esc 退出",
+            (Self::Thinking, false, false) => "Mic live   Thinking   Esc to end",
+            (Self::Playing, true, true) => "麦克风和主屏共享中   可插话   Esc 退出",
+            (Self::Playing, true, false) => "Mic and screen live   Interrupt anytime   Esc to end",
+            (Self::Playing, false, true) => "麦克风已开启   可随时插话   Esc 退出",
+            (Self::Playing, false, false) => "Mic live   Interrupt anytime   Esc to end",
+        }
+    }
+}
+
+// Retain a rolling lead for delayed VAD starts. Once speech begins,
+// keep the whole interval, with the same limit as a manual recording.
+// Packet boundaries need not coincide with either VAD timestamp.
+#[derive(Default)]
+struct Samples {
+    packets: VecDeque<Packet>,
+    total: u64,
+    start: Option<u64>,
+    committed: u64,
+}
+
+impl Samples {
+    fn first(&self) -> u64 {
+        self.total - self.packets.len() as u64 * PACKET as u64
+    }
+
+    fn push(&mut self, packet: Packet) -> Result<[u8; 1280]> {
+        let mut bytes = [0; 1280];
+        for (dst, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(packet.iter()) {
+            *dst = sample.to_le_bytes();
+        }
+        self.total += PACKET as u64;
+        self.packets.push_back(packet);
+        let keep = self
+            .start
+            .unwrap_or(self.total)
+            .saturating_sub(4 * RATE as u64);
+        while self.first() + PACKET as u64 <= keep {
+            self.packets.pop_front();
+        }
+        ensure!(
+            self.packets.len() <= 604 * RATE / PACKET,
+            "speech interval too long"
+        );
+        Ok(bytes)
+    }
+
+    fn begin(&mut self, ms: u64) -> Result<()> {
+        let start = ms.checked_mul(16).context("invalid VAD start")?;
+        ensure!(
+            self.start.is_none() && (self.first()..=self.total).contains(&start),
+            "VAD start outside retained microphone samples"
+        );
+        // Clamp only a validated VAD lead. A stale timestamp outside
+        // the retained window must never select an unrelated interval.
+        self.start = Some(start.max(self.committed));
+        Ok(())
+    }
+
+    fn cut(&mut self, ms: u64) -> Result<Vec<u8>> {
+        let start = self.start.take().context("missing VAD start")?;
+        let end = ms.checked_mul(16).context("invalid VAD end")?;
+        ensure!(
+            end > start && end <= self.total && end - start <= super::LIMIT as u64,
+            "invalid VAD end"
+        );
+        let bytes = (end - start) as usize * 2;
+        let mut wav = Vec::with_capacity(super::WAV_HEADER + bytes);
+        super::write_wav_header(&mut wav, bytes);
+        let first = self.first();
+        for (i, packet) in self.packets.iter().enumerate() {
+            let offset = first + (i * PACKET) as u64;
+            if offset >= end {
+                break;
+            }
+            let from = start.saturating_sub(offset) as usize;
+            let to = ((end - offset) as usize).min(PACKET);
+            if from < to {
+                for sample in &packet[from..to] {
+                    wav.extend_from_slice(&sample.to_le_bytes());
+                }
+            }
+        }
+        self.committed = end;
+        Ok(wav)
+    }
+}
+
+struct Playback {
+    cancel: Arc<AtomicBool>,
+    sender: Option<mpsc::Sender<Vec<u8>>>,
+    worker: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Playback {
+    fn open() -> Self {
+        // Generative speech often arrives several times faster than real
+        // time. Cap queued PCM at 120 s. Never block the interruption reader.
+        let (tx, rx) = mpsc::channel(120 * 25);
+        let cancel = Arc::<AtomicBool>::default();
+        let speaker = Speaker::new(rx, cancel.clone(), 24_000);
+        #[cfg(windows)]
+        let speaker = Speaker {
+            communications: true,
+            ..speaker
+        };
+        Self {
+            cancel,
+            sender: Some(tx),
+            worker: tokio::task::spawn_blocking(move || speaker.play()),
+        }
+    }
+}
+
+pub struct Audio {
+    device: Option<String>,
+    microphone: Option<Stream>,
+    samples: Samples,
+    playback: Option<Playback>,
+    notify: Box<dyn Fn(State) + Send>,
+}
+
+impl Audio {
+    pub fn new(device: Option<String>, notify: impl Fn(State) + Send + 'static) -> Self {
+        Self {
+            device,
+            microphone: None,
+            samples: Samples::default(),
+            playback: None,
+            notify: Box::new(notify),
+        }
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        // Cancel output before waiting for any native capture callback.
+        self.playback = None;
+    }
+}
+
+impl Device for Audio {
+    fn start(&mut self) -> Result<()> {
+        self.microphone = Some(Stream::open(self.device.clone(), true)?);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.playback = None;
+        self.microphone = None;
+        self.samples = Samples::default();
+        (self.notify)(State::Connecting);
+    }
+
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+        if let Some(playback) = &mut self.playback
+            && let Poll::Ready(result) = std::pin::Pin::new(&mut playback.worker).poll(cx)
+        {
+            result??;
+            self.playback = None;
+            (self.notify)(State::Listening);
+            return Poll::Ready(Ok(None));
+        }
+        let stream = self.microphone.as_mut().context("microphone inactive")?;
+        let packet =
+            std::task::ready!(stream.packets.poll_recv(cx)).context("microphone disconnected")?;
+        if stream.interval.stopped() {
+            return Poll::Ready(Err(anyhow::anyhow!("microphone backlog exceeded")));
+        }
+        let bytes = self.samples.push(packet)?;
+        if self.samples.total == PACKET as u64 {
+            (self.notify)(State::Listening);
+        }
+        Poll::Ready(Ok(Some(bytes)))
+    }
+
+    fn speaking(&mut self, start_ms: u64) -> Result<()> {
+        self.samples.begin(start_ms)?;
+        (self.notify)(State::Speaking);
+        Ok(())
+    }
+
+    fn commit(&mut self, end_ms: u64) -> Result<Vec<u8>> {
+        let wav = self.samples.cut(end_ms)?;
+        (self.notify)(State::Thinking);
+        Ok(wav)
+    }
+
+    fn play(&mut self, pcm: Vec<u8>) -> Result<()> {
+        if self.playback.is_none() {
+            self.playback = Some(Playback::open());
+            (self.notify)(State::Playing);
+        }
+        let tx = self
+            .playback
+            .as_ref()
+            .unwrap()
+            .sender
+            .as_ref()
+            .context("late audio")?;
+        for block in pcm.chunks(1920) {
+            tx.try_send(block.to_vec())
+                .ok()
+                .context("speaker queue full")?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        if let Some(play) = &mut self.playback {
+            play.sender = None;
+        }
+    }
+
+    fn interrupt(&mut self) {
+        self.playback = None;
+        // A cancellation may precede the next speech start, or arrive
+        // without one. Do not leave a stopped speaker marked as playing.
+        (self.notify)(State::Listening);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a microphone and a playback device"]
+    async fn simultaneous_capture_and_interruptible_playback() -> Result<()> {
+        let mut audio = Audio::new(None, |_| {});
+        audio.start()?;
+        let next = async |audio: &mut Audio| std::future::poll_fn(|cx| audio.poll(cx)).await;
+        let _ = next(&mut audio).await?.unwrap();
+        let start = std::time::Instant::now();
+        audio.play(vec![0; 48000 * 8])?;
+        audio.finish();
+        for _ in 0..75 {
+            assert!(next(&mut audio).await?.is_some());
+        }
+        let elapsed = start.elapsed().as_millis();
+        eprintln!("48000 samples in {elapsed} ms");
+        assert!((2800..=3200).contains(&elapsed));
+        let cancel = audio.playback.as_ref().unwrap().cancel.clone();
+        audio.interrupt();
+        assert!(cancel.load(Ordering::Acquire));
+        audio.play(vec![0; 4800])?;
+        audio.finish();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while next(&mut audio).await?.is_some() {}
+            anyhow::Ok(())
+        })
+        .await??;
+        audio.stop();
+        Ok(())
+    }
+    #[test]
+    fn vad_intervals_slice_exact_samples_after_long_idle_and_across_packets() -> Result<()> {
+        let mut s = Samples::default();
+        for _ in 0..(25 * 3600) {
+            s.push(Packet::new([0; PACKET]))?;
+        }
+        assert_eq!(s.packets.len(), 100);
+        let offset = 3600 * 1000;
+        for i in 0..10 {
+            let mut p = Packet::new([0; PACKET]);
+            for (n, v) in p.iter_mut().enumerate() {
+                *v = (i * PACKET + n) as i16;
+            }
+            s.push(p)?;
+        }
+        s.begin(offset + 15)?;
+        assert_eq!(
+            s.cut(offset + 171)?,
+            super::super::wav(&(240..2736).collect::<Vec<_>>())
+        );
+        s.begin(offset + 160)?;
+        assert_eq!(
+            s.cut(offset + 245)?,
+            super::super::wav(&(2736..3920).collect::<Vec<_>>())
+        );
+        assert!(s.begin(0).is_err());
+        assert!(s.begin(u64::MAX).is_err());
+        s.begin(offset + 301)?;
+        assert!(s.cut(offset + 999).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paused_speaker_has_a_hard_bound_and_interrupt_drops_all_queued_pcm() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let cancel = Arc::<AtomicBool>::default();
+        let mut audio = Audio::new(None, |state| assert_eq!(state, State::Listening));
+        audio.playback = Some(Playback {
+            cancel: cancel.clone(),
+            sender: Some(tx),
+            worker: tokio::spawn(async { Ok(()) }),
+        });
+        audio.play(vec![1; 3840])?;
+        assert_eq!(
+            audio.play(vec![2; 2]).unwrap_err().to_string(),
+            "speaker queue full"
+        );
+        audio.interrupt();
+        assert!(rx.is_closed() && cancel.load(Ordering::Acquire));
+        // The worker must reject even data it had already received before
+        // the cancellation, without waiting to drain those two blocks.
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.len(), 1920);
+        tokio::task::spawn_blocking(move || Speaker::new(rx, cancel, 24_000).play()).await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod loopback {
+    use super::*;
+    use cyberhand::agent::{
+        duplex,
+        interaction::{Event, Interaction},
+    };
+    use cyberhand_config::Config;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::{fs, time::Duration};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+
+    // The peer advances both device clocks explicitly. It can leave a
+    // completed answer queued, then start the next utterance before drain.
+    struct Simulated {
+        samples: Samples,
+        signal: mpsc::UnboundedSender<&'static str>,
+        ticks: mpsc::Receiver<Option<i16>>,
+        playing: bool,
+    }
+    impl Device for Simulated {
+        fn start(&mut self) -> Result<()> {
+            self.signal.send("opened")?;
+            Ok(())
+        }
+        fn stop(&mut self) {
+            self.samples = Samples::default();
+        }
+        fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+            let tick = std::task::ready!(self.ticks.poll_recv(cx)).context("closed")?;
+            Poll::Ready(
+                tick.map(|v| self.samples.push(Packet::new([v; PACKET])))
+                    .transpose(),
+            )
+        }
+        fn speaking(&mut self, start_ms: u64) -> Result<()> {
+            self.samples.begin(start_ms)
+        }
+        fn commit(&mut self, end_ms: u64) -> Result<Vec<u8>> {
+            self.samples.cut(end_ms)
+        }
+        fn play(&mut self, pcm: Vec<u8>) -> Result<()> {
+            assert_eq!(pcm, [1, 2]);
+            self.playing = true;
+            self.signal.send("playing")?;
+            Ok(())
+        }
+        fn finish(&mut self) {
+            self.signal.send("draining").unwrap();
+        }
+        fn interrupt(&mut self) {
+            if std::mem::take(&mut self.playing) {
+                self.signal.send("cancelled").unwrap();
+            }
+        }
+    }
+    type Peer = WebSocketStream<TcpStream>;
+    async fn send(ws: &mut Peer, v: Value) -> Result<()> {
+        ws.send(Message::text(v.to_string())).await?;
+        Ok(())
+    }
+    async fn read(ws: &mut Peer) -> Result<Value> {
+        Ok(serde_json::from_str(
+            ws.next().await.context("closed")??.to_text()?,
+        )?)
+    }
+    async fn turn(ws: &mut Peer, id: &str, start: u64) -> Result<()> {
+        send(
+            ws,
+            json!({"type":"input_audio_buffer.speech_started","item_id":id,"audio_start_ms":start}),
+        )
+        .await?;
+        send(ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":id,"audio_end_ms":start+40})).await?;
+        send(
+            ws,
+            json!({"type":"input_audio_buffer.committed","item_id":id}),
+        )
+        .await?;
+        send(ws, json!({"type":"response.created","response":{"id":id}})).await
+    }
+    async fn speech(ws: &mut Peer, id: &str, transcript: &str, tokens: u64) -> Result<()> {
+        send(
+            ws,
+            json!({"type":"response.audio.delta","response_id":id,"delta":"AQI="}),
+        )
+        .await?;
+        send(ws, json!({"type":"response.audio.done","response_id":id})).await?;
+        send(ws,json!({"type":"response.done","response":{"id":id,"status":"completed",
+            "usage":{"input_tokens":tokens},"output":[{"type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"audio","transcript":transcript}]}]}})).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn full_duplex_barge_in_foreground_tool_and_checkpoint() -> Result<()> {
+        exercise(Scenario::Interrupt).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_disconnect_during_playback_does_not_replay_the_request() -> Result<()> {
+        exercise(Scenario::Disconnect).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_microphone_backlog_stops_without_splicing_samples() -> Result<()> {
+        exercise(Scenario::Backlog).await
+    }
+
+    #[derive(PartialEq)]
+    enum Scenario {
+        Interrupt,
+        Disconnect,
+        Backlog,
+    }
+
+    async fn exercise(scenario: Scenario) -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let models = json!({"providers":{"local":{"base_url":format!("ws://{}/test",server.local_addr()?),
+            "api":"qwen-realtime","models":[{"id":"voice","type":"omni","tools":true,
+            "input":["text","live_audio","live_video"],"output":["text","live_audio"],"context_window":65536}]}}});
+        fs::write(home.path().join("models.json"), models.to_string())?;
+        let mut config = Config::read(home.path())?;
+        config.agent.model = "local/voice".into();
+        let (control, ui) = Interaction::new(false, move |event| {
+            let Event::Ready { accept, .. } = event else {
+                panic!("unexpected UI event")
+            };
+            accept.send(Ok(())).unwrap();
+            Ok(())
+        });
+        let (signal, mut observed) = mpsc::unbounded_channel();
+        let (tick, ticks) = mpsc::channel(32);
+        if scenario == Scenario::Backlog {
+            // Release a burst before the writer can run. The reader must
+            // reject a full upload queue without waiting for network I/O.
+            for _ in 0..32 {
+                tick.try_send(Some(1))?;
+            }
+        }
+        let device = Simulated {
+            signal,
+            ticks,
+            samples: Samples::default(),
+            playing: false,
+        };
+        let run = duplex::run(
+            home.path().into(),
+            config,
+            Default::default(),
+            ui,
+            "Tina".into(),
+            Box::new(device),
+        );
+        let serve = async {
+            let mut ws = accept_async(server.accept().await?.0).await?;
+            send(&mut ws, json!({"type":"session.created"})).await?;
+            let s = read(&mut ws).await?["session"].clone();
+            assert_eq!(s["turn_detection"]["type"], "server_vad");
+            let direct = s["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == "computer_use")
+                .unwrap();
+            assert!(direct["parameters"]["properties"]["background"].is_null());
+            assert!(
+                !direct["parameters"]["properties"]["observe"]
+                    .to_string()
+                    .contains("screenshot")
+            );
+            send(&mut ws, json!({"type":"session.updated","session":s})).await?;
+            assert_eq!(observed.recv().await, Some("opened"));
+            if scenario == Scenario::Backlog {
+                return Ok(());
+            }
+            tick.send(Some(1)).await?;
+            assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            turn(&mut ws, "a", 0).await?;
+            speech(&mut ws, "a", "unheard", 42).await?;
+            assert_eq!(observed.recv().await, Some("playing"));
+            assert_eq!(observed.recv().await, Some("draining"));
+            if scenario == Scenario::Disconnect {
+                ws.close(None).await?;
+                return Ok(());
+            }
+            tick.send(Some(2)).await?;
+            assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            turn(&mut ws, "b", 40).await?;
+            assert_eq!(observed.recv().await, Some("cancelled"));
+            send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed",
+                "output":[{"type":"function_call","status":"completed","call_id":"file","name":"write",
+                    "arguments":json!({"path":"note.txt","content":"blue"}).to_string()}]}})).await?;
+            let result = read(&mut ws).await?;
+            assert_eq!(result["item"]["type"], "function_call_output");
+            assert_eq!(result["item"]["call_id"], "file");
+            assert_eq!(read(&mut ws).await?["type"], "response.create");
+            send(
+                &mut ws,
+                json!({"type":"response.created","response":{"id":"after"}}),
+            )
+            .await?;
+            speech(&mut ws, "after", "heard", 60000).await?;
+            assert_eq!(observed.recv().await, Some("playing"));
+            assert_eq!(observed.recv().await, Some("draining"));
+            tick.send(None).await?;
+
+            let mut summary = accept_async(server.accept().await?.0).await?;
+            send(&mut summary, json!({"type":"session.created"})).await?;
+            let setup = read(&mut summary).await?["session"].clone();
+            assert!(setup["turn_detection"].is_null() && setup["tools"].is_null());
+            assert_eq!(setup["modalities"], json!(["text"]));
+            send(
+                &mut summary,
+                json!({"type":"session.updated","session":setup}),
+            )
+            .await?;
+            loop {
+                let event = read(&mut summary).await?;
+                if event["type"] == "response.create" {
+                    break;
+                }
+                assert_ne!(event["type"], "input_image_buffer.append");
+            }
+            send(
+                &mut summary,
+                json!({"type":"response.created","response":{"id":"sum"}}),
+            )
+            .await?;
+            send(&mut summary,json!({"type":"response.done","response":{"id":"sum","status":"completed",
+                "output":[{"type":"message","status":"completed","role":"assistant","content":[{"type":"text","text":"Saved the note."}]}]}})).await?;
+            let mut fresh = accept_async(server.accept().await?.0).await?;
+            send(&mut fresh, json!({"type":"session.created"})).await?;
+            let mut restored = read(&mut fresh).await?["session"].clone();
+            assert!(restored["turn_detection"].is_null());
+            send(
+                &mut fresh,
+                json!({"type":"session.updated","session":restored}),
+            )
+            .await?;
+            let mut checkpoint = false;
+            loop {
+                let event = read(&mut fresh).await?;
+                if event["type"] == "session.update" {
+                    restored["turn_detection"] = event["session"]["turn_detection"].clone();
+                    break;
+                }
+                assert_eq!(event["type"], "conversation.item.create");
+                checkpoint |= event.to_string().contains("Saved the note.");
+            }
+            assert!(checkpoint);
+            send(
+                &mut fresh,
+                json!({"type":"session.updated","session":restored}),
+            )
+            .await?;
+            assert_eq!(observed.recv().await, Some("opened"));
+            control.stop();
+            anyhow::Ok(())
+        };
+        let (report, served) = timeout(Duration::from_secs(10), async {
+            tokio::join!(Box::pin(run), serve)
+        })
+        .await?;
+        served?;
+        if scenario == Scenario::Backlog {
+            assert_eq!(report.unwrap_err().to_string(), "duplex upload fell behind");
+            return Ok(());
+        }
+        if scenario == Scenario::Disconnect {
+            assert_eq!(report.unwrap_err().to_string(), "duplex connection lost");
+            let path = fs::read_dir(home.path().join("agent/sessions"))?
+                .find_map(|p| {
+                    p.ok()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|s| s == "jsonl"))
+                })
+                .unwrap();
+            let log = fs::read_to_string(path)?;
+            assert!(log.contains("interrupted") && !log.contains("unheard"));
+            return Ok(());
+        }
+        let report = report?;
+        assert_eq!(report["compactions"], 1);
+        let id = report["session"].as_str().unwrap();
+        assert_eq!(
+            fs::read_to_string(home.path().join(format!("agent/workspaces/{id}/note.txt")))?,
+            "blue"
+        );
+        let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+        assert_eq!(log.matches(r#""live_audio":true"#).count(), 2);
+        assert!(!log.contains("unheard") && log.contains("heard") && log.contains("interrupted"));
+        Ok(())
+    }
+}

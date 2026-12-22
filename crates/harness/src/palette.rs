@@ -705,6 +705,18 @@ impl Panel {
 
     pub fn accept(&self) -> Option<Command> {
         let command = self.selected_item()?.command.clone()?;
+        // A fuzzy match or arrow navigation can only complete a call
+        // command. Require an exact second gesture for continuous capture.
+        if let Command::Duplex(screen) = command {
+            let literal = if screen {
+                crate::controls::SCREEN_CALL
+            } else {
+                crate::controls::CALL
+            };
+            if self.source.as_deref().map(str::trim_end) != Some(literal) {
+                return None;
+            }
+        }
         if let Some(s) = &self.source
             && !self.navigated
         {
@@ -852,6 +864,50 @@ impl Preview {
 mod tests {
     use super::*;
     use crate::input::Input;
+
+    #[test]
+    fn duplex_requires_exact_consent_and_a_shared_speech_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{
+            "api":"qwen-realtime","base_url":"ws://localhost:1234/test",
+            "models":[{"id":"call","input":["text","live_audio","live_video"],"output":["text","live_audio"]},
+                {"id":"manual","input":["text","audio"],"output":["text","live_audio"]}]
+        }}}"#,
+        )?;
+        std::fs::write(
+            home.path().join("app.json"),
+            r#"{"model":"local/call","speech":{"model":"local/call","voice":"Tina"}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        for (query, screen) in [("duplex", false), ("duplex --live-screen", true)] {
+            assert_eq!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Duplex(screen))
+            );
+            assert_eq!(Panel::query(&c, Task::Running, query).accept(), None);
+        }
+        for query in [
+            "dup",
+            "duplex --live",
+            "duplex screen",
+            "duplex --live-screen hello",
+        ] {
+            let mut panel = Panel::query(&c, Task::Idle, query);
+            panel.navigated = true;
+            assert!(!matches!(panel.accept(), Some(Command::Duplex(_))));
+        }
+        c.app.speech.as_mut().unwrap().model = "local/manual".into();
+        assert!(!matches!(
+            Panel::query(&c, Task::Idle, "duplex").accept(),
+            Some(Command::Duplex(_))
+        ));
+        c.select(&Setting::Model("local/manual".into()), None)?;
+        assert!(c.duplex().is_none());
+        Ok(())
+    }
 
     #[test]
     fn live_screen_requires_a_full_instruction_and_an_idle_live_profile() -> Result<()> {

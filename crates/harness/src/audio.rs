@@ -3,6 +3,7 @@
 //! A manual take may publish packets to a separate network worker. Only
 //! the capture thread touches the device, and it never waits for a socket.
 
+pub mod duplex;
 mod microphone;
 pub use microphone::{Route, Spoken};
 
@@ -41,6 +42,8 @@ pub use platform::inputs;
 /// Empty means a temporary underrun until the sender closes. A stop drops
 /// buffered data immediately instead of playing the rest of the queue.
 pub struct Speaker {
+    #[cfg(windows)]
+    communications: bool,
     rate: u32,
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     block: Vec<u8>,
@@ -57,6 +60,8 @@ impl Speaker {
     ) -> Self {
         Self {
             rate,
+            #[cfg(windows)]
+            communications: false,
             receiver,
             cancel,
             block: Vec::new(),
@@ -267,6 +272,8 @@ impl Take {
 // The signal belongs to exactly one uninterrupted recording interval.
 // Resuming cannot clear a cancellation still in flight on the old device.
 struct Interval {
+    #[cfg(windows)]
+    communications: bool,
     meter: Arc<Meter>,
     device: Option<String>,
     upload: Option<microphone::Sender>,
@@ -281,6 +288,8 @@ impl Interval {
         Ok(Self {
             meter,
             device,
+            #[cfg(windows)]
+            communications: false,
             upload: None,
             failed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -387,15 +396,32 @@ pub struct Stream {
 
 impl Stream {
     pub fn start(device: Option<String>) -> Result<Self> {
+        Self::open(device, false)
+    }
+
+    fn open(device: Option<String>, duplex: bool) -> Result<Self> {
         let meter = Arc::<Meter>::default();
-        let interval = Arc::new(Interval::new(meter.clone(), device)?);
+        let interval = Interval::new(meter.clone(), device)?;
+        #[cfg(windows)]
+        let interval = Interval {
+            communications: duplex,
+            ..interval
+        };
+        let interval = Arc::new(interval);
         // A standby connection can be parked during quiet periods.
         // Bound the microphone backlog while a new handshake is in
         // flight (two seconds plus a margin for device callbacks).
         let (tx, packets) = mpsc::channel(64);
         let active = interval.clone();
         let worker = std::thread::Builder::new()
-            .name("wake-microphone".into())
+            .name(
+                if duplex {
+                    "duplex-microphone"
+                } else {
+                    "wake-microphone"
+                }
+                .into(),
+            )
             .spawn(move || {
                 let mut take = Take {
                     pcm: Vec::with_capacity(PACKET),
@@ -403,8 +429,10 @@ impl Stream {
                     stream: Some((tx, active.clone())),
                     upload: None,
                 };
-                if !active.stopped() {
-                    let _ = platform::capture(&active, &mut take);
+                if !active.stopped()
+                    && let Err(error) = platform::capture(&active, &mut take)
+                {
+                    eprintln!("Microphone unavailable: {error:#}");
                 }
             })?;
         Ok(Self {

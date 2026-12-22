@@ -162,12 +162,15 @@ impl AppSettings {
 // Use the same token for completion, the sharing notice and the exact
 // command match that authorizes streaming the primary screen.
 pub const LIVE_COMMAND: &str = "live";
+pub const CALL: &str = "duplex";
+pub const SCREEN_CALL: &str = "duplex --live-screen";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
     Send,
     Live(String),
+    Duplex(bool),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -240,6 +243,7 @@ pub struct Menu {
 
 struct Profile {
     audio: bool,
+    duplex: bool,
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
     live_screen_endpoint: Option<String>,
@@ -346,6 +350,9 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        duplex: m.supports_input(Modality::LiveAudio)
+                            && m.output.contains(&Modality::LiveAudio)
+                            && !m.web_search,
                         live_audio: m.supports_input(Modality::LiveAudio).then(|| {
                             crate::audio::Route {
                                 home: home.to_owned(),
@@ -426,6 +433,16 @@ impl Controls {
         let mut route = self.profiles.get(&self.selected)?.live_audio.clone()?;
         route.session.clone_from(&self.app.pinned_session);
         Some(route)
+    }
+
+    /// One socket must support both directions. A separately selected TTS
+    /// service cannot be substituted for the main model's speaking voice.
+    pub fn duplex(&self) -> Option<(&Speech, crate::audio::Route)> {
+        let speech = self.app.speech.as_ref()?;
+        if speech.model != self.selected || !self.profiles.get(&self.selected)?.duplex {
+            return None;
+        }
+        Some((speech, self.live_audio()?))
     }
 
     /// Resolve the fallback only for text dictation. A native audio
@@ -761,6 +778,26 @@ impl Controls {
             ));
         }
         if !task.active() {
+            if self.duplex().is_some() {
+                items.push((
+                    CALL,
+                    self.tr(
+                        "全双工语音通话，持续上传麦克风",
+                        "Voice call with continuous microphone upload",
+                    ),
+                    Duplex(false),
+                ));
+                if self.live_screen_endpoint().is_some() {
+                    items.push((
+                        SCREEN_CALL,
+                        self.tr(
+                            "全双工通话，持续上传麦克风和主屏",
+                            "Voice call with live mic and primary screen",
+                        ),
+                        Duplex(true),
+                    ));
+                }
+            }
             if self.live_screen_endpoint().is_some() {
                 items.push((
                     LIVE_COMMAND,

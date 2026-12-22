@@ -76,6 +76,7 @@ impl Draft {
 }
 
 pub enum Signal {
+    Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
     Guidance(Result<Message>),
     Finished(Result<serde_json::Value>),
@@ -84,6 +85,7 @@ pub enum Signal {
 pub struct Run {
     pub id: u64,
     pub live_screen: bool,
+    pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
     pub request_id: String,
@@ -155,9 +157,14 @@ pub enum Submission {
     Start,
     Steer,
     LiveScreen,
+    Duplex(bool),
 }
 
 impl Engine {
+    pub fn duplex(&self) -> Option<crate::audio::duplex::State> {
+        self.run.as_ref()?.duplex
+    }
+
     pub fn sharing_desktop(&self) -> bool {
         self.run
             .as_ref()
@@ -170,6 +177,7 @@ impl Engine {
 
     pub fn submit(&mut self, controls: &Controls, draft: Draft, mode: Submission) -> Result<()> {
         ensure!(!self.preparing, "submission already pending");
+        ensure!(self.duplex().is_none(), "voice call active");
         let proxy = self.proxy()?;
         if mode == Submission::Steer {
             let run = self.run.as_ref().context("request ended")?;
@@ -185,7 +193,16 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
-            let live_screen = mode == Submission::LiveScreen;
+            let duplex = if matches!(mode, Submission::Duplex(_)) {
+                let (speech, route) = controls.duplex().context("invalid duplex profile")?;
+                Some((speech.voice.clone(), route, controls.app.microphone.clone()))
+            } else {
+                None
+            };
+            let phase = duplex
+                .as_ref()
+                .map(|_| crate::audio::duplex::State::Connecting);
+            let live_screen = matches!(mode, Submission::LiveScreen | Submission::Duplex(true));
             let endpoint = live_screen
                 .then(|| {
                     controls
@@ -248,6 +265,35 @@ impl Engine {
                             session,
                             ..Default::default()
                         };
+                        if let Some((voice, route, mic)) = duplex {
+                            ensure!(
+                                home == route.home
+                                    && config.agent.model == route.profile
+                                    && config.models.get(&route.profile).is_some_and(|m| m
+                                        .base_url
+                                        == route.endpoint
+                                        && m.supports_input(Modality::LiveAudio)
+                                        && m.output.contains(&Modality::LiveAudio))
+                                    && app.speech.as_ref().is_some_and(|v| v.model
+                                        == route.profile
+                                        && v.voice == voice),
+                                "voice destination changed, use /reload"
+                            );
+                            let signal = proxy.clone();
+                            let audio = crate::audio::duplex::Audio::new(mic, move |state| {
+                                let _ = signal.send_event(Event::Agent(id, Signal::Duplex(state)));
+                            });
+                            return runtime()?
+                                .block_on(agent::duplex::run(
+                                    home,
+                                    config,
+                                    options,
+                                    ui,
+                                    voice,
+                                    Box::new(audio),
+                                ))
+                                .map(super::remote::public_result);
+                        }
                         let input = draft.load()?;
                         runtime()?
                             .block_on(agent::run_interactive(home, config, options, input, ui))
@@ -260,6 +306,7 @@ impl Engine {
             self.run = Some(Run {
                 id,
                 live_screen,
+                duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 control,
                 admitted: false,
@@ -331,6 +378,36 @@ use crate::{
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
+    pub(super) fn call(&mut self, screen: bool) -> Result<()> {
+        ensure!(
+            self.preview.is_some()
+                && self.input().empty()
+                && !self.input().native()
+                && self.input().device_state() == crate::audio::State::Off
+                && !self.context.busy()
+                && !self.pending_question()
+                && self.engine.dictation.is_none()
+                && !self.selecting
+                && self.pasting.is_none()
+                && !self.encoding_snip,
+            "editor busy"
+        );
+        self.clear_listener();
+        self.engine.submit(
+            &self.controls,
+            Draft {
+                parts: vec![],
+                recording: None,
+            },
+            Submission::Duplex(screen),
+        )?;
+        self.engine.preserve_draft = true;
+        let v = self.preview.as_mut().unwrap();
+        v.input.duplex = Some((crate::audio::duplex::State::Connecting, screen));
+        v.update();
+        Ok(())
+    }
+
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
         if let Err(error) = self.enqueue(action) {
             self.request_problem(events, error)?;
@@ -599,7 +676,8 @@ impl App {
 
     fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
-        let keep_open = self.engine.remote_submission.is_some() && self.engine.preserve_draft;
+        let keep_open = self.engine.duplex().is_some()
+            || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
         if !self.engine.preserve_draft {
             let input = self
                 .preview
@@ -623,6 +701,16 @@ impl App {
             return Ok(());
         };
         match signal {
+            Signal::Duplex(state) => {
+                if run.stopping || run.duplex.is_none() {
+                    return Ok(());
+                }
+                run.duplex = Some(state);
+                if let Some(v) = &mut self.preview {
+                    v.input.duplex = Some((state, run.live_screen));
+                    v.update();
+                }
+            }
             Signal::Interaction(interaction::Event::Ready { session, accept }) => {
                 if run.stopping || accept.is_closed() {
                     return Ok(());
@@ -694,6 +782,14 @@ impl App {
             }
             Signal::Finished(result) => {
                 let admitted = run.admitted;
+                let duplex = run.duplex.is_some();
+                if duplex {
+                    self.parked.duplex = None;
+                    if let Some(v) = &mut self.preview {
+                        v.input.duplex = None;
+                        v.update();
+                    }
+                }
                 let state = run.control.compaction_state();
                 let compact = run.control.pending_compaction();
                 let result = result.map(|report| {
@@ -734,7 +830,11 @@ impl App {
                         }
                         self.delivery = None;
                     }
-                    self.set_task(if stopped { Task::Stopped } else { Task::Idle });
+                    self.set_task(if stopped && !duplex {
+                        Task::Stopped
+                    } else {
+                        Task::Idle
+                    });
                 }
                 if let Err(error) = result {
                     self.engine.resume_after_stop = None;
