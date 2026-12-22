@@ -6,16 +6,16 @@ resolver = "3"
 # One tag covers the three installers and four libraries. Exact requirements
 # keep the combined installer and both programs on the same prerelease.
 [workspace.package]
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 
 [workspace.dependencies]
-cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0-alpha.3" }
-cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0-alpha.3" }
-cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0-alpha.3" }
-cyberhand-config = { path = "crates/config", version = "=0.1.0-alpha.3" }
-cyberhand-harness = { path = "crates/harness", version = "=0.1.0-alpha.3" }
-cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0-alpha.3" }
+cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0-alpha.4" }
+cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0-alpha.4" }
+cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0-alpha.4" }
+cyberhand-config = { path = "crates/config", version = "=0.1.0-alpha.4" }
+cyberhand-harness = { path = "crates/harness", version = "=0.1.0-alpha.4" }
+cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0-alpha.4" }
 
 [package]
 name = "cyberhand-cli"
