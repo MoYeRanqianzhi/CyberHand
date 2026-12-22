@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use cosmic_text::{
     Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, Metrics, Shaping, Wrap,
 };
-use cyberhand::agent::interaction::{Answer, Card, Presentation};
+use cyberhand::agent::interaction::{Answer, Card, Presentation, Presented};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -1211,7 +1211,9 @@ impl App {
             speech,
             wait_for_reply,
             reply,
+            history,
         } = presentation;
+        let shown = card.is_some();
         self.engine.playback = None;
         if let Some(text) = speech {
             let started = self
@@ -1220,7 +1222,7 @@ impl App {
                 .speech
                 .as_ref()
                 .context("speech service unavailable")
-                .and_then(|config| self.engine.speak(config, text.clone()));
+                .and_then(|config| self.engine.speak(config, text.clone(), history.clone()));
             if card.is_none() {
                 if let Some(job) = &mut self.engine.playback {
                     if wait_for_reply {
@@ -1258,6 +1260,23 @@ impl App {
             .or_else(|| self.preview.as_ref().map(|v| &v.canvas.renderer.gpu));
         match Window::open(events, &card, wait_for_reply, self.controls.voice(), gpu) {
             Ok(mut view) => {
+                // Persist the exact bounded preview on the card. Reopening
+                // history never follows a file path which may have changed.
+                if shown && let Some(history) = history {
+                    let mut archived = card.clone();
+                    let text = std::mem::take(&mut archived.text);
+                    let mut details = serde_json::json!({"kind":"show","card":archived});
+                    let mut payload = Vec::new();
+                    if let Some(photo) = &view.photo {
+                        details["rgba"] = serde_json::json!(photo.dimensions());
+                        payload.clone_from(photo.as_raw());
+                    }
+                    let _ = history.try_send(Presented {
+                        text,
+                        details,
+                        payload,
+                    });
+                }
                 if wait_for_reply {
                     // A question takes ownership of the recording gestures.
                     // Suspend a live guidance take rather than recording a

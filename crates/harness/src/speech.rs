@@ -3,13 +3,13 @@
 //! use, or an early answer to the corresponding question.
 use crate::{
     Activation, App,
-    audio::Speaker,
+    audio::{Narration, Speaker},
     controls::Speech,
     runtime::{Engine, runtime},
     tray::Event,
 };
 use anyhow::{Context, Result, anyhow};
-use cyberhand::agent::interaction::{Answer, Card, Presentation};
+use cyberhand::agent::interaction::{Answer, Card, Presentation, Presented};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -19,10 +19,17 @@ use winit::event_loop::ActiveEventLoop;
 
 type Reply = oneshot::Sender<Result<Answer>>;
 
+struct SpokenMessage {
+    history: mpsc::Sender<Presented>,
+    text: String,
+    audio: Narration,
+}
+
 pub struct Playback {
     pub id: u64,
     stop: Option<oneshot::Sender<()>>,
     cancelled: Arc<AtomicBool>,
+    message: Option<SpokenMessage>,
     // When a visible question owns the reply, finishing its narration must
     // neither answer it nor create a second prompt.
     pub receipt: Option<Reply>,
@@ -31,17 +38,40 @@ pub struct Playback {
     pub finished: bool,
 }
 
+impl Playback {
+    // Send exactly once, before releasing the tool receipt. A partial
+    // narration remains distinguishable from the complete original.
+    fn archive(&mut self, complete: bool) {
+        if let Some(message) = self.message.take() {
+            let (rate, pcm) = message.audio.take();
+            let _ = message.history.try_send(Presented {
+                text: message.text,
+                details: serde_json::json!({
+                    "kind":"speak", "format":"pcm_s16le", "rate":rate, "complete":complete
+                }),
+                payload: pcm,
+            });
+        }
+    }
+}
+
 impl Drop for Playback {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(signal) = self.stop.take() {
             let _ = signal.send(());
         }
+        self.archive(false);
     }
 }
 
 impl Engine {
-    pub fn speak(&mut self, speech: &Speech, text: String) -> Result<()> {
+    pub fn speak(
+        &mut self,
+        speech: &Speech,
+        text: String,
+        history: Option<mpsc::Sender<Presented>>,
+    ) -> Result<()> {
         let proxy = self.proxy.clone().context("missing event loop")?;
         let config = speech.clone();
         let cancelled = Arc::<AtomicBool>::default();
@@ -49,6 +79,12 @@ impl Engine {
         let (stop, rx) = oneshot::channel();
         self.sequence += 1;
         let id = self.sequence;
+        let message = history.map(|history| SpokenMessage {
+            history,
+            text: text.clone(),
+            audio: Narration::default(),
+        });
+        let audio = message.as_ref().map(|m| m.audio.clone());
         std::thread::Builder::new()
             .name("speech".into())
             .spawn(move || {
@@ -57,7 +93,7 @@ impl Engine {
                         tokio::select! {
                             biased;
                             _ = rx => Err(anyhow!("speech cancelled")),
-                            result = synthesize(&config, &text, flag) => result,
+                            result = synthesize(&config, &text, flag, audio) => result,
                         }
                     })
                 });
@@ -65,6 +101,7 @@ impl Engine {
             })?;
         self.playback = Some(Playback {
             id,
+            message,
             cancelled,
             stop: Some(stop),
             receipt: None,
@@ -76,7 +113,12 @@ impl Engine {
     }
 }
 
-async fn synthesize(speech: &Speech, text: &str, cancelled: Arc<AtomicBool>) -> Result<()> {
+async fn synthesize(
+    speech: &Speech,
+    text: &str,
+    cancelled: Arc<AtomicBool>,
+    audio: Option<Narration>,
+) -> Result<()> {
     let home = cyberhand_config::home()?;
     let config = cyberhand_config::Config::read(&home)?;
     let model = config
@@ -95,7 +137,8 @@ async fn synthesize(speech: &Speech, text: &str, cancelled: Arc<AtomicBool>) -> 
     let rate = stream.sample_rate();
     let packet_bytes = 2 * (rate as usize / 25);
     let (tx, rx) = mpsc::channel(8);
-    let speaker = Speaker::new(rx, cancelled.clone(), rate);
+    let mut speaker = Speaker::new(rx, cancelled.clone(), rate);
+    speaker.narration = audio;
     let play = tokio::task::spawn_blocking(move || speaker.play());
     let pump = async {
         let mut packet = Vec::with_capacity(packet_bytes);
@@ -148,6 +191,9 @@ impl App {
                     speech: None,
                     wait_for_reply: true,
                     reply,
+                    // Revealing a spoken question is another view of the
+                    // same message, not a second show from the model.
+                    history: None,
                 },
             )?;
         }
@@ -180,6 +226,7 @@ impl App {
             return;
         };
         let failed = result.is_err();
+        job.archive(!failed);
         if let Some(reply) = job.receipt.take() {
             // Avoid forwarding an HTTP error body, local device details or
             // provider configuration to an unrelated main model.

@@ -286,8 +286,8 @@ impl Peer {
                 .join(format!("{}.jsonl", result["session"].as_str().unwrap())),
         )?)
     }
-    // The journal must be sufficient on its own. Only submitted speech
-    // belongs in it, including recordings behind a checkpoint.
+    // Count only user speech, including recordings behind a checkpoint.
+    // A presentation belongs to the local viewer and cannot be an input.
     fn recordings(&self) -> Result<Vec<String>> {
         let mut clips = vec![];
         for entry in fs::read_dir(self.root.path().join("agent/sessions"))? {
@@ -303,6 +303,11 @@ impl Peer {
                                 .context("missing audio")?
                                 .to_owned(),
                         );
+                    } else if event["role"] == "presentation" {
+                        assert!(matches!(
+                            event["details"]["kind"].as_str(),
+                            Some("show" | "speak")
+                        ));
                     } else {
                         assert!(event.get("base64").is_none());
                     }
@@ -789,6 +794,18 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
                 anyhow::bail!("missing paired question")
             };
             assert!(display.card.is_some() && display.speech.is_some());
+            let history = display.history.unwrap();
+            for (kind, payload) in [("show", vec![]), ("speak", vec![101, 102, 103, 104])] {
+                assert!(
+                    history
+                        .try_send(cyberhand::agent::interaction::Presented {
+                            text: format!("local-only-{kind}"),
+                            details: json!({"kind":kind}),
+                            payload,
+                        })
+                        .is_ok()
+                );
+            }
             assert!(display.reply.send(Ok(Answer::Voice(vec![4, 5, 6]))).is_ok());
             let answered = peer.request().await?;
             answered.extends(&initial);
@@ -872,6 +889,20 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
         }
         assert_eq!(history.matches("\"speech\":").count(), 5);
         let session = result["session"].as_str().unwrap();
+        let store = home.join("agent");
+        let mut archived = vec![];
+        cyberhand::session::Session::visit_records(&store, session, |e| {
+            if e.role == "presentation" {
+                archived.push(e.id);
+            }
+        })?;
+        assert_eq!(archived.len(), 2);
+        let read =
+            |id, limit| cyberhand::agent::interaction::Presented::read(&store, session, id, limit);
+        assert_eq!(read(archived[0], 0)?.text, "local-only-show");
+        assert_eq!(read(archived[1], 4)?.payload, [101, 102, 103, 104]);
+        assert!(read(archived[1], 3).is_err());
+        assert!(read(archived[1] + 1, 4).is_err());
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let (_, ui) = Interaction::new(true, move |event| {
             tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
@@ -896,6 +927,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             accept.send(Ok(())).unwrap();
             let resumed = peer.request().await?;
             resumed.extends(&last_complete);
+            assert!(!resumed.body.to_string().contains("local-only-"));
             assert_eq!(
                 resumed.audio(),
                 ["AQID", "BAUG", "BwgJ", "DQ4P", "FhcY", "ExQV"]

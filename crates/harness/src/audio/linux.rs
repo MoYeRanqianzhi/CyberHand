@@ -573,7 +573,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
                     "speaker write failed"
                 );
                 free -= bytes;
-                audio.offset += bytes;
+                audio.consumed(bytes);
             }
             if audio.ended {
                 let mut done = 0i32;

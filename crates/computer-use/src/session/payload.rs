@@ -144,7 +144,14 @@ pub struct Payload {
 impl Payload {
     /// Resolve a byte ID in an already verified journal. The payload must
     /// be part of that exact event, alongside its metadata.
-    pub fn at(mut file: File, id: u64) -> Result<(Entry, Self)> {
+    pub fn at(file: File, id: u64) -> Result<(Entry, Self)> {
+        let (entry, payload) = Self::record(file, id)?;
+        Ok((entry, payload.context("missing inline payload")?))
+    }
+
+    /// Plain records end here. A binary record remains positioned at the
+    /// first encoded byte until its consumer has checked the metadata.
+    pub(super) fn record(mut file: File, id: u64) -> Result<(Entry, Option<Self>)> {
         ensure!(id > 0, "expected a journal event ID");
         file.seek(SeekFrom::Start(id - 1))?;
         let mut reader = BufReader::with_capacity(BLOCK, file);
@@ -152,10 +159,13 @@ impl Payload {
         reader.read_exact(&mut preceding)?;
         ensure!(preceding[0] == b'\n', "offset is not a journal event ID");
         let mut line = Vec::new();
-        let (at, entry) = read_head(&mut reader, &mut line)?.context("missing inline payload")?;
+        let Some((at, entry)) = read_head(&mut reader, &mut line)? else {
+            ensure!(line.ends_with(b"\n"), "incomplete session record");
+            return Ok((Entry::parse(&line, id)?, None));
+        };
         Entry::validate_position(entry.id, id)?;
         reader.seek_relative(-((line.len() - at - FIELD.len()) as i64))?;
-        Ok((entry, Self { reader }))
+        Ok((entry, Some(Self { reader })))
     }
 
     /// Decode only the declared byte count. Check both the exact decoded

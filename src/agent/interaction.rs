@@ -7,15 +7,16 @@ use crate::config::Model;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
 use cyberhand_model_api::ToolCall;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 /// Only scheduling metadata crosses into the editor. Shell commands,
 /// prompt text, file names and credentials never appear in task lists.
@@ -83,7 +84,7 @@ pub struct Metrics {
 
 /// User-visible content. File paths are checked within the session workspace
 /// before the host receives them. No network URLs or executable markup.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Card {
     pub title: String,
@@ -110,6 +111,59 @@ pub struct Presentation {
     pub speech: Option<String>,
     pub wait_for_reply: bool,
     pub reply: oneshot::Sender<Result<Answer>>,
+    /// The desktop can report a displayed card and its actual narration
+    /// before replying. Other hosts may simply ignore this channel.
+    pub history: Option<mpsc::Sender<Presented>>,
+}
+
+/// The host owns rendering and speech formats. Only the session writer
+/// appends their local, human-facing history alongside the tool batch.
+pub struct Presented {
+    pub text: String,
+    pub details: serde_json::Value,
+    pub payload: Vec<u8>,
+}
+
+impl Presented {
+    fn save(mut self, log: &mut crate::session::Session) -> Result<()> {
+        ensure!(self.details.is_object(), "missing presentation metadata");
+        if self.payload.is_empty() {
+            return log.record_event("presentation", &self.text, self.details);
+        }
+        self.details["bytes"] = json!(self.payload.len());
+        self.details["sha256"] = json!(format!("{:x}", Sha256::digest(&self.payload)));
+        log.record_with_payload("presentation", &self.text, self.details, &self.payload)
+    }
+
+    /// Verify the requested session, role, size and checksum before passing
+    /// a recording or image to a device. The limit belongs to its decoder.
+    pub fn read(store: &std::path::Path, session: &str, id: u64, limit: usize) -> Result<Self> {
+        let (entry, payload) = crate::session::Session::record_at(store, session, id)?;
+        ensure!(entry.role == "presentation", "expected a presentation");
+        let payload = if let Some(payload) = payload {
+            let len = entry.details["bytes"]
+                .as_u64()
+                .filter(|n| (1..=limit as u64).contains(n))
+                .context("invalid presentation length")?;
+            let data = payload.decode(len as usize)?;
+            ensure!(
+                entry.details["sha256"] == format!("{:x}", Sha256::digest(&data)),
+                "presentation content changed"
+            );
+            data
+        } else {
+            ensure!(
+                entry.details.get("bytes").is_none(),
+                "missing presentation content"
+            );
+            Vec::new()
+        };
+        Ok(Self {
+            text: entry.text,
+            details: entry.details,
+            payload,
+        })
+    }
 }
 
 pub enum Answer {
@@ -184,6 +238,35 @@ struct Question {
     ids: Vec<String>,
     options: Vec<String>,
     reply: oneshot::Receiver<Result<Answer>>,
+    history: mpsc::Receiver<Presented>,
+}
+
+impl Question {
+    fn drain(&mut self, log: &mut crate::session::Session) -> Result<()> {
+        self.history.close();
+        while let Ok(message) = self.history.try_recv() {
+            message.save(log)?;
+        }
+        Ok(())
+    }
+
+    // Saving does not depend on a person answering. A visible question
+    // can stay open indefinitely. Prioritize receipts already enqueued
+    // before the answer without ever waiting for a retained sender.
+    async fn receive(&mut self, log: &mut crate::session::Session) -> Result<Answer> {
+        loop {
+            tokio::select! {
+                biased;
+                Some(message) = self.history.recv() => message.save(log)?,
+                answer = &mut self.reply => {
+                    // The UI may enqueue both receipts between the two
+                    // polls of this select. Commit them before the answer.
+                    self.drain(log)?;
+                    return answer.context("presentation closed")?;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -548,10 +631,11 @@ impl Host {
     /// Closing the receiver rejects late answers. Read a delivered one
     /// without waiting for the microphone or resuming model inference.
     pub(super) fn interrupted_answer(&mut self) -> Result<()> {
-        if let Some(mut question) = self.interaction.as_mut().and_then(|ui| ui.question.take())
-            && let Ok(Ok(answer)) = question.reply.try_recv()
-        {
-            self.answer(&question, answer)?;
+        if let Some(mut question) = self.interaction.as_mut().and_then(|ui| ui.question.take()) {
+            question.drain(&mut self.log)?;
+            if let Ok(Ok(answer)) = question.reply.try_recv() {
+                self.answer(&question, answer)?;
+            }
         }
         Ok(())
     }
@@ -705,23 +789,27 @@ impl Host {
             self.env.computer.release_pointer()?;
         }
         let (reply, rx) = oneshot::channel();
+        // A tool group has at most one visual and one spoken component.
+        let (history, receipts) = mpsc::channel(2);
         (ui.post)(Event::Present(Box::new(Presentation {
             card,
             speech,
             wait_for_reply: wait,
             reply,
+            history: Some(history),
         })))?;
+        let mut pending = Question {
+            ids: calls.iter().map(|call| call.id.clone()).collect(),
+            options,
+            reply: rx,
+            history: receipts,
+        };
         if wait {
-            let question = ui.question.insert(Question {
-                ids: calls.iter().map(|call| call.id.clone()).collect(),
-                options,
-                reply: rx,
-            });
-            let answer = (&mut question.reply).await;
+            let answer = ui.question.insert(pending).receive(&mut self.log).await;
             let question = ui.question.take().expect("pending question");
-            return self.answer(&question, answer.context("presentation closed")??);
+            return self.answer(&question, answer?);
         }
-        let data = match rx.await.context("presentation closed")?? {
+        let data = match pending.receive(&mut self.log).await? {
             Answer::Delivered => json!({"status":"delivered"}),
             Answer::Cancelled => json!({"status":"cancelled"}),
             _ => bail!("invalid presentation reply"),

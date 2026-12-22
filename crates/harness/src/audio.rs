@@ -33,10 +33,23 @@ pub struct Device {
 
 pub use platform::inputs;
 
+/// A single synthesis can be interrupted before the end of its network
+/// stream. Keep only PCM accepted by the audio device, at its original
+/// sample rate. Taking a snapshot moves the buffer without copying it.
+#[derive(Clone, Default)]
+pub struct Narration(Arc<Mutex<(u32, Vec<u8>)>>);
+
+impl Narration {
+    pub fn take(&self) -> (u32, Vec<u8>) {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
 /// The audio worker pulls bounded PCM blocks from the network thread.
 /// Empty means a temporary underrun until the sender closes. A stop drops
 /// buffered data immediately instead of playing the rest of the queue.
 pub struct Speaker {
+    pub narration: Option<Narration>,
     rate: u32,
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     block: Vec<u8>,
@@ -52,6 +65,7 @@ impl Speaker {
         rate: u32,
     ) -> Self {
         Self {
+            narration: None,
             rate,
             receiver,
             cancel,
@@ -63,6 +77,16 @@ impl Speaker {
 
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    fn consumed(&mut self, bytes: usize) {
+        let end = self.offset + bytes;
+        if let Some(narration) = &self.narration {
+            let mut audio = narration.0.lock().unwrap();
+            audio.0 = self.rate;
+            audio.1.extend_from_slice(&self.block[self.offset..end]);
+        }
+        self.offset = end;
     }
 
     fn available(&mut self) -> &[u8] {
@@ -765,15 +789,18 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut sound = Speaker::new(rx, cancel.clone(), 24_000);
+        let narration = Narration::default();
+        sound.narration = Some(narration.clone());
         assert!(sound.available().is_empty() && !sound.ended);
         tx.try_send(vec![1, 2, 3, 4]).unwrap();
         assert_eq!(sound.available(), [1, 2, 3, 4]);
-        sound.offset = 2;
+        sound.consumed(2);
         drop(tx);
         assert_eq!(sound.available(), [3, 4]);
         assert!(!sound.ended);
-        sound.offset = 4;
+        sound.consumed(2);
         assert!(sound.available().is_empty() && sound.ended);
+        assert_eq!(narration.take(), (24_000, vec![1, 2, 3, 4]));
         cancel.store(true, Ordering::Release);
         assert!(sound.stopped());
     }

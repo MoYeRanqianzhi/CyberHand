@@ -257,7 +257,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, bytes);
                 sink.ReleaseBuffer(frames, 0)?;
                 free -= frames;
-                audio.offset += bytes;
+                audio.consumed(bytes);
             }
             if audio.ended && free == capacity {
                 break;

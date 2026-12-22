@@ -633,6 +633,24 @@ pub struct Summary {
 }
 
 impl Session {
+    /// Resolve a stable byte ID without acquiring the writer lock. Validate
+    /// the header on the same handle used for the seek. A binary record is
+    /// committed only once Payload::decode verifies its final delimiter.
+    pub fn record_at(home: &Path, id: &str, offset: u64) -> Result<(Entry, Option<Payload>)> {
+        ensure!(valid(id), "invalid CyberHand session ID");
+        let path = home.join("sessions").join(format!("{id}.jsonl"));
+        let (file, size) = checked_file(&path, OpenOptions::new().read(true))?;
+        ensure!(offset < size, "invalid session offset");
+        let mut reader = BufReader::new(file);
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        ensure!(
+            Metadata::parse(&header)?.session == id,
+            "session ID mismatch"
+        );
+        Payload::record(reader.into_inner(), offset)
+    }
+
     /// Visit committed event metadata in journal order, including archived
     /// requests. The reader holds no writer lease and never repairs a file.
     /// Limit the scan to the size at open so an active agent cannot keep

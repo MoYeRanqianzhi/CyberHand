@@ -54,7 +54,14 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
             .unwrap_or_default(),
         ..History::default()
     };
-    let mut events = log.history.iter().peekable();
+    // Presentation receipts are for the human history viewer. A show and
+    // its narration can land between intent and answer. Neither is a new
+    // model turn or user recording, even after reloading a checkpoint.
+    let mut events = log
+        .history
+        .iter()
+        .filter(|e| e.role != "presentation")
+        .peekable();
     while let Some(event) = events.next() {
         // Either marker requires a verified recording. The display
         // label must never stand in for a missing spoken instruction.
