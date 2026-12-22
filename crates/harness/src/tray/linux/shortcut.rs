@@ -225,13 +225,23 @@ fn listen(
                         }
                     }
                 }
-                XEvent::KeyPress(e) if held.is_none() && !changing => {
+                XEvent::KeyPress(e) if held.is_none() => {
                     let key = (e.detail, u16::from(e.state) & 0xff);
-                    if let Some(&chord) = active.get(&key) {
-                        held = Some(e.detail);
-                        if proxy.send_event(Event::Shortcut(chord, e.time)).is_err() {
-                            return Ok(());
-                        }
+                    let Some(&chord) = active.get(&key) else {
+                        continue;
+                    };
+                    // XKB can announce a new keyboard immediately before
+                    // its first key press. The old grab may still be valid.
+                    // In that small window only, confirm the physical key
+                    // and modifier mask still resolve to the same shortcut.
+                    if changing
+                        && !resolve(&conn, &[chord]).is_ok_and(|current| current.contains_key(&key))
+                    {
+                        continue;
+                    }
+                    held = Some(e.detail);
+                    if proxy.send_event(Event::Shortcut(chord, e.time)).is_err() {
+                        return Ok(());
                     }
                 }
                 XEvent::KeyRelease(e) if held == Some(e.detail) => held = None,

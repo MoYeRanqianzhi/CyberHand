@@ -611,6 +611,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     else:
         until(focused, "first editor did not appear", 30)
         log(cold_focus_ms=round((time.perf_counter_ns() - start) / 1e6, 3), **resources(proc.pid))
+        # A fresh X server can announce a keyboard change on the very
+        # first injected key. Exercise a global shortcut before any text
+        # or other keyboard input has had a chance to prime the listener.
+        gesture("press", "alt+h")
+        until(restored, "first Alt+H did not hide the editor")
+        gesture("press", "alt+z", None)
+        until(focused, "Alt+Z did not restore the hidden editor")
         receiver = desk.receiver()
         desk.check_glass(receiver, send, MARGINS)
         desk.lib.XDestroyWindow(desk.display, receiver)
