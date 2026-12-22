@@ -65,6 +65,23 @@ struct ServerInfo {
     source: *const c_char,
 }
 
+// Public pa_timing_info prefix through the server's byte read position.
+// The local write position advances on submission, so it cannot establish
+// which samples have actually left a prebuffered playback stream.
+#[repr(C)]
+struct TimingInfo {
+    timestamp: libc::timeval,
+    synchronized_clocks: c_int,
+    sink_usec: u64,
+    source_usec: u64,
+    transport_usec: u64,
+    playing: c_int,
+    write_index_corrupt: c_int,
+    write_index: i64,
+    read_index_corrupt: c_int,
+    read_index: i64,
+}
+
 type SourceCallback = unsafe extern "C" fn(Handle, *const SourceInfo, c_int, Handle);
 type ServerCallback = unsafe extern "C" fn(Handle, *const ServerInfo, Handle);
 
@@ -113,6 +130,8 @@ pulse! {
     pa_stream_connect_playback(Handle, *const c_char, *const BufferAttr, u32, *const c_void, Handle) -> c_int;
     pa_stream_writable_size(Handle) -> usize;
     pa_stream_get_latency(Handle, *mut u64, *mut c_int) -> c_int;
+    pa_stream_get_timing_info(Handle) -> *const TimingInfo;
+    pa_stream_update_timing_info(Handle, Option<unsafe extern "C" fn(Handle, c_int, Handle)>, Handle) -> Handle;
     pa_stream_get_underflow_index(Handle) -> i64;
     pa_stream_is_suspended(Handle) -> c_int;
     pa_stream_write(Handle, *const c_void, usize, Option<unsafe extern "C" fn(Handle)>, i64, c_int) -> c_int;
@@ -525,14 +544,14 @@ impl PlaybackTail {
         submitted: usize,
         rate: u32,
         latency_us: Option<u64>,
-        empty: bool,
+        consumed: usize,
         now: Instant,
     ) -> Option<usize> {
         let previous = self.last.take();
         // A suspension or missing timing sample breaks the running clock.
         // Never credit that elapsed time to either this or a later burst.
         let mut pending = Duration::from_micros(latency_us?);
-        if empty {
+        if consumed >= submitted {
             if let Some((end, then, left)) = previous
                 && end == submitted
             {
@@ -541,7 +560,10 @@ impl PlaybackTail {
             self.last = Some((submitted, now, pending));
         }
         let frames = (pending.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
-        Some((submitted as u128).saturating_sub(frames) as usize)
+        // PipeWire can hold a partial processing block until more data
+        // or a drain arrives. Interpolation may already say zero latency
+        // before the underrun notification, so cap every published value.
+        Some(consumed.min((submitted as u128).saturating_sub(frames) as usize))
     }
 }
 
@@ -585,6 +607,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
         }
         let mut submitted = 0usize;
         let mut tail = PlaybackTail::default();
+        let mut next_refresh = Instant::now();
         let mut publish = |audio: &super::Speaker, submitted: usize, drained: bool| {
             let Some(rendered) = &audio.rendered else {
                 return true;
@@ -594,18 +617,31 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
             let running = (p.pa_stream_is_suspended)(stream) == 0
                 && (p.pa_stream_get_latency)(stream, &mut us, &mut negative) == 0
                 && negative == 0;
-            // The index is a byte offset. This stream writes mono PCM16
-            // sequentially with prebuffering, so silence during a gap
-            // cannot advance the read index into the next burst.
-            let empty =
-                drained || (p.pa_stream_get_underflow_index)(stream) == submitted as i64 * 2;
-            let Some(frames) = tail.position(
-                submitted,
-                rate,
-                running.then_some(us),
-                empty,
-                Instant::now(),
-            ) else {
+            // Both indices are byte offsets in the same sequential mono
+            // PCM16 stream. A fresh underrun can precede its timing update.
+            let now = Instant::now();
+            let mut read = (p.pa_stream_get_underflow_index)(stream).max(0);
+            let info = (p.pa_stream_get_timing_info)(stream);
+            if !info.is_null() && (*info).read_index_corrupt == 0 {
+                read = read.max((*info).read_index);
+                // Automatic updates back off on long answers. Refresh at
+                // most once per poll interval while samples are moving.
+                // No callback or application data outlives this dispatch.
+                if running && !drained && (*info).playing != 0 && now >= next_refresh {
+                    next_refresh = now + Duration::from_millis(20);
+                    let op = (p.pa_stream_update_timing_info)(stream, None, null_mut());
+                    if !op.is_null() {
+                        (p.pa_operation_unref)(op);
+                    }
+                }
+            }
+            let consumed = if drained {
+                submitted
+            } else {
+                read as usize / 2
+            };
+            let Some(frames) = tail.position(submitted, rate, running.then_some(us), consumed, now)
+            else {
                 return false;
             };
             rendered.fetch_max(frames, std::sync::atomic::Ordering::Release);
@@ -674,27 +710,50 @@ mod tests {
     fn underrun_drains_only_the_confirmed_prefix_on_a_running_sink() {
         let mut tail = PlaybackTail::default();
         let start = Instant::now();
-        let mut played = |ms, frames, latency, empty| {
+        let mut played = |ms, frames, latency, consumed| {
             tail.position(
                 frames,
                 24_000,
                 latency,
-                empty,
+                consumed,
                 start + Duration::from_millis(ms),
             )
         };
         // A 240 ms response stalls with 30 ms left in the output device.
         // A stable latency while the server still has data is not a drain.
-        assert_eq!(played(0, 5760, Some(30_000), false), Some(5040));
-        assert_eq!(played(50, 5760, Some(30_000), true), Some(5040));
-        assert_eq!(played(60, 5760, Some(30_000), true), Some(5280));
-        assert_eq!(played(80, 5760, Some(30_000), true), Some(5760));
+        assert_eq!(played(0, 5760, Some(30_000), 5280), Some(5040));
+        assert_eq!(played(50, 5760, Some(30_000), 5760), Some(5040));
+        assert_eq!(played(60, 5760, Some(30_000), 5760), Some(5280));
+        assert_eq!(played(80, 5760, Some(30_000), 5760), Some(5760));
         // A new burst can underrun between two polls. Its own latency
         // must run down independently, excluding a device suspension.
-        assert_eq!(played(120, 7200, Some(30_000), true), Some(6480));
-        assert_eq!(played(130, 7200, None, true), None);
-        assert_eq!(played(980, 7200, Some(20_000), true), Some(6720));
-        assert_eq!(played(1000, 7200, Some(20_000), true), Some(7200));
+        assert_eq!(played(120, 7200, Some(30_000), 7200), Some(6480));
+        assert_eq!(played(130, 7200, None, 7200), None);
+        assert_eq!(played(980, 7200, Some(20_000), 7200), Some(6720));
+        assert_eq!(played(1000, 7200, Some(20_000), 7200), Some(7200));
+    }
+
+    #[test]
+    fn zero_latency_does_not_publish_an_unconsumed_partial_block() {
+        let mut tail = PlaybackTail::default();
+        let start = Instant::now();
+        // At 24 kHz a 240 ms burst contains 5760 frames. With 512-frame
+        // blocks the server can retain 128 frames across a long gap.
+        let mut played = |ms, submitted, consumed| {
+            tail.position(
+                submitted,
+                24_000,
+                Some(0),
+                consumed,
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(played(1, 128, 0), Some(0));
+        assert_eq!(played(240, 5760, 5632), Some(5632));
+        assert_eq!(played(800, 5760, 5632), Some(5632));
+        assert_eq!(played(840, 11520, 6144), Some(6144));
+        assert_eq!(played(1080, 11520, 11264), Some(11264));
+        assert_eq!(played(1100, 11520, 11520), Some(11520));
     }
 
     #[test]
