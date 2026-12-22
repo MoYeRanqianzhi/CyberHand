@@ -716,6 +716,19 @@ mod loopback {
     }
 
     #[tokio::test]
+    #[ignore = "requires a desktop session and the 30-second response timeout"]
+    async fn duplex_stalled_reply_expires_despite_continued_microphone_input() -> Result<()> {
+        exercise(Scenario::Stalled).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_recovery_respects_hangup_and_the_retry_limit() -> Result<()> {
+        exercise(Scenario::StopBuffering).await?;
+        exercise(Scenario::Exhausted).await
+    }
+
+    #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_missing_deletion_ack_preserves_only_the_unsent_reply() -> Result<()> {
         exercise(Scenario::Unconfirmed).await?;
@@ -753,6 +766,9 @@ mod loopback {
         MediaBudget,
         Preempt,
         Disconnect,
+        Stalled,
+        StopBuffering,
+        Exhausted,
         Unconfirmed,
         Rejected,
         WrongEcho,
@@ -876,6 +892,33 @@ mod loopback {
             }
             tick.send(Some(1)).await?;
             assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            if matches!(scenario, Scenario::StopBuffering | Scenario::Exhausted) {
+                ws.close(None).await?;
+                assert_eq!(observed.recv().await, Some("buffering"));
+                tick.send(Some(2)).await?;
+                if scenario == Scenario::StopBuffering {
+                    // A hangup while the recovery handshake is pending
+                    // must also release the not-yet-uploaded microphone.
+                    let mut pending = accept_async(server.accept().await?.0).await?;
+                    control.stop();
+                    assert!(matches!(
+                        pending.next().await,
+                        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                    ));
+                } else {
+                    for _ in 0..3 {
+                        let mut failed = accept_async(server.accept().await?.0).await?;
+                        failed.close(None).await?;
+                    }
+                }
+                assert_eq!(observed.recv().await, None);
+                assert!(
+                    timeout(Duration::from_millis(100), server.accept())
+                        .await
+                        .is_err()
+                );
+                return Ok(());
+            }
             if scenario == Scenario::Screen {
                 let frame = read(&mut ws).await?;
                 assert_eq!(frame["type"], "input_image_buffer.append");
@@ -946,6 +989,72 @@ mod loopback {
                 assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
             }
             let offset = earlier * 40;
+            if scenario == Scenario::Stalled {
+                utterance(&mut ws, "silent", 0).await?;
+                assert_eq!(read(&mut ws).await?["type"], "response.create");
+                // Simulate a peer that still accepts microphone audio,
+                // but never confirms or starts the requested generation.
+                let start = tokio::time::Instant::now();
+                let mut input = tokio::time::interval(Duration::from_secs(1));
+                for _ in 0..30 {
+                    input.tick().await;
+                    tick.send(Some(2)).await?;
+                    assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+                }
+                assert_eq!(observed.recv().await, Some("buffering"));
+                assert!(start.elapsed() >= Duration::from_secs(29));
+                let mut fresh = accept_async(server.accept().await?.0).await?;
+                send(&mut fresh, json!({"type":"session.created"})).await?;
+                let mut settings = read(&mut fresh).await?["session"].clone();
+                assert!(settings["turn_detection"].is_null());
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":settings}),
+                )
+                .await?;
+                let mut interrupted = false;
+                loop {
+                    let event = read(&mut fresh).await?;
+                    assert_ne!(event["type"], "response.create");
+                    if event["type"] == "session.update" {
+                        settings["turn_detection"] = event["session"]["turn_detection"].clone();
+                        break;
+                    }
+                    interrupted |= event.to_string().contains("interrupted");
+                }
+                assert!(interrupted);
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":settings}),
+                )
+                .await?;
+                assert_eq!(observed.recv().await, Some("resumed"));
+                // The writer replays thirty 40 ms packets as one second
+                // plus the remaining 200 ms, with no committed samples.
+                for bytes in [32_000usize, 6400] {
+                    let packet = read(&mut fresh).await?;
+                    assert_eq!(packet["type"], "input_audio_buffer.append");
+                    let encoded = packet["audio"].as_str().unwrap();
+                    assert!(encoded.starts_with("AgACAAIA"));
+                    assert_eq!(encoded.len(), bytes.div_ceil(3) * 4);
+                }
+                // The old response.create may have reached the server.
+                // Only a new speech interval can authorize another reply.
+                assert!(
+                    timeout(Duration::from_millis(700), read(&mut fresh))
+                        .await
+                        .is_err()
+                );
+                turn(&mut fresh, "new", 0).await?;
+                speech(&mut fresh, "new", "resumed", 55).await?;
+                assert_eq!(observed.recv().await, Some("playing"));
+                assert_eq!(observed.recv().await, Some("draining"));
+                tick.send(None).await?;
+                tick.send(Some(3)).await?;
+                assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.append");
+                control.stop();
+                return Ok(());
+            }
             turn(&mut ws, "a", offset).await?;
             let overflow = matches!(scenario, Scenario::Overflow | Scenario::RepeatedOverflow);
             let tool = overflow || matches!(scenario, Scenario::ToolBudget | Scenario::Preempt);
@@ -1392,11 +1501,23 @@ mod loopback {
             control.stop();
             anyhow::Ok(())
         };
-        let (report, served) = timeout(Duration::from_secs(10), async {
+        let seconds = if scenario == Scenario::Stalled {
+            40
+        } else {
+            10
+        };
+        let (report, served) = timeout(Duration::from_secs(seconds), async {
             tokio::join!(Box::pin(run), serve)
         })
         .await?;
         served?;
+        if scenario == Scenario::Exhausted {
+            assert_eq!(
+                report.unwrap_err().to_string(),
+                "duplex reconnect limit reached"
+            );
+            return Ok(());
+        }
         if scenario == Scenario::Backlog {
             assert_eq!(report.unwrap_err().to_string(), "duplex upload fell behind");
             return Ok(());
@@ -1409,6 +1530,22 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
+        if matches!(scenario, Scenario::Stalled | Scenario::StopBuffering) {
+            assert_eq!(report["status"], "done");
+            let id = report["session"].as_str().unwrap();
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            let stalled = scenario == Scenario::Stalled;
+            assert_eq!(
+                log.matches(r#""role":"user""#).count(),
+                if stalled { 2 } else { 0 }
+            );
+            assert_eq!(
+                log.matches(r#""role":"interrupted""#).count(),
+                usize::from(stalled)
+            );
+            assert_eq!(log.contains("resumed"), stalled);
+            return Ok(());
+        }
         if matches!(scenario, Scenario::Preamble | Scenario::RunningTool) {
             let id = report["session"].as_str().unwrap();
             let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;

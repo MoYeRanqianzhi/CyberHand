@@ -828,6 +828,13 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
     use cyberhand_model_api::DuplexEvent::*;
     let (server, mut model) = fixture().await?;
     model.input.push(Modality::LiveAudio);
+    // A little over five seconds forces two different playback items.
+    // Hold both confirmations until both writes have arrived. The second
+    // event must contain only the short final part of the recording.
+    let mut heard = clip();
+    heard.splice(44..44, std::iter::repeat_n(7, 160_000));
+    heard[4..8].copy_from_slice(&160_040_u32.to_le_bytes());
+    heard[40..44].copy_from_slice(&160_004_u32.to_le_bytes());
     let peer = tokio::spawn(async move {
         let (mut ws, mut config) = accept(&server).await?;
         assert_eq!(config["voice"], "Tina");
@@ -848,6 +855,7 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
         assert_eq!(read(&mut ws).await?["image"], STANDARD.encode([2u8; 36]));
         for (id, ms) in [("a", 0), ("b", 40)] {
             send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":id,"audio_start_ms":ms})).await?;
+            let mut tail = None;
             if id == "b" {
                 // Even a completed old tool must be ignored after barge-in.
                 send(
@@ -866,16 +874,31 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
                     json!({"type":"conversation.item.deleted","item_id":"speaker-a"}),
                 )
                 .await?;
-                let evidence = read(&mut ws).await?;
-                assert_eq!(evidence["type"], "conversation.item.create");
-                let content = &evidence["item"]["content"];
-                assert!(content[0]["text"].as_str().unwrap().contains("assistant"));
-                assert_eq!(content[1]["audio"], STANDARD.encode(&clip()[44..]));
+                let first = read(&mut ws).await?;
+                let last = read(&mut ws).await?;
+                assert_eq!(
+                    first["item"]["content"][1]["audio"],
+                    STANDARD.encode(vec![7; 160_000])
+                );
+                assert_eq!(
+                    last["item"]["content"][1]["audio"],
+                    STANDARD.encode(&clip()[44..])
+                );
+                for evidence in [&first, &last] {
+                    assert_eq!(evidence["type"], "conversation.item.create");
+                    assert!(
+                        evidence["item"]["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("assistant")
+                    );
+                }
                 send(
                     &mut ws,
-                    json!({"type":"conversation.item.created","item":evidence["item"]}),
+                    json!({"type":"conversation.item.created","item":first["item"]}),
                 )
                 .await?;
+                tail = Some(last);
             }
             send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":id,"audio_end_ms":ms+40})).await?;
             send(
@@ -883,6 +906,20 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
                 json!({"type":"input_audio_buffer.committed","item_id":id}),
             )
             .await?;
+            if let Some(last) = tail {
+                // Even after VAD commits a new question, the correction
+                // needs a matching echo for the final fragment as well.
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(100), read(&mut ws))
+                        .await
+                        .is_err()
+                );
+                send(
+                    &mut ws,
+                    json!({"type":"conversation.item.created","item":last["item"]}),
+                )
+                .await?;
+            }
             assert_eq!(read(&mut ws).await?["type"], "response.create");
             send(
                 &mut ws,
@@ -924,8 +961,18 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
         assert!(matches!(rx.next().await?,Speaking{start_ms} if start_ms==ms));
         let event = if ms == 40 {
             let item = rx.retract()?.unwrap();
-            let heard = clip();
-            tokio::try_join!(tx.retract(item, Some(&heard)), rx.next())?.1
+            let correction = tx.retract(item, Some(&heard));
+            tokio::pin!(correction);
+            let mut commit = None;
+            loop {
+                tokio::select! {
+                    result = &mut correction => {
+                        result?;
+                        break commit.expect("speech commit before final playback echo");
+                    }
+                    event = rx.next() => assert!(commit.replace(event?).is_none()),
+                }
+            }
         } else {
             rx.next().await?
         };
