@@ -96,7 +96,14 @@ pub async fn live_audio(
         files::user_instructions()?.as_deref(),
         &files::discover(&config.agent.skills, true)?,
     );
-    client.live_audio(task, &instructions, &setup.tools()).await
+    client
+        .live_audio(
+            task,
+            &instructions,
+            &setup.tools(),
+            core::compact::reserved_output(&client)?,
+        )
+        .await
 }
 
 impl Setup<'_> {

@@ -292,7 +292,9 @@ fn settings(instructions: &str) -> Value {
 fn turn_settings(instructions: &str, tools: &[super::Tool], limit: Option<u32>) -> Value {
     let mut config = settings(instructions);
     if let Some(n) = limit {
-        config["max_response_output_tokens"] = json!(n);
+        // Qwen echoes max_response_output_tokens but applies max_tokens
+        // from the session in effect when the first media packet arrives.
+        config["max_tokens"] = json!(n);
     }
     if !tools.is_empty() {
         config["tools"] = Value::Array(tools.iter().map(|t| json!({

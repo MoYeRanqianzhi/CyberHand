@@ -76,6 +76,14 @@ pub async fn history(
         .await
 }
 
+/// An input stream can start before its prompt is assembled. Size its
+/// response for a conversation at the normal compaction threshold, then
+/// check the actual headroom again once all inputs have been admitted.
+pub fn reserved_output(client: &Client) -> Result<Option<u32>> {
+    let budget = Budget::new(client);
+    budget.output_limit(budget.threshold())
+}
+
 pub(super) struct Budget {
     window: u64,
     declared: bool,

@@ -159,7 +159,7 @@ async fn microphone_arrives_before_send_and_commits_in_order_only_once() -> Resu
     let (heard, recorded) = tokio::sync::oneshot::channel();
     let user = async {
         let route = Client::new(&model, None, Some("test"))?;
-        let live = route.live_audio("s", "Active", &tools).await?;
+        let live = route.live_audio("s", "Active", &tools, Some(512)).await?;
         let mut live = live.append(0, &[1, 2]).await?;
         // The peer must already have heard the first sample before the
         // host exports the WAV and gives the turn to the main agent.
@@ -187,7 +187,7 @@ async fn microphone_arrives_before_send_and_commits_in_order_only_once() -> Resu
         assert!(matches!(stream.next().await?, Event::Text(_)));
         assert!(matches!(stream.next().await?, Event::Done { .. }));
         for _ in 0..2 {
-            let mut stream = client.stream("s", &prompt).await?;
+            let mut stream = client.stream_with_limit("s", &prompt, Some(1024)).await?;
             assert!(matches!(stream.next().await?, Event::Done { .. }));
             observation.begin()?;
         }
@@ -197,6 +197,8 @@ async fn microphone_arrives_before_send_and_commits_in_order_only_once() -> Resu
     let peer = async {
         let (mut live, config) = accept(&server).await?;
         assert_eq!(config["instructions"], "Active");
+        assert_eq!(config["max_tokens"], 512);
+        assert!(config.get("max_response_output_tokens").is_none());
         assert_eq!(config["tools"][0]["name"], "show");
         assert_eq!(read(&mut live).await?["audio"], "AQI=");
         assert!(
@@ -252,22 +254,40 @@ async fn microphone_discards_cancelled_corrupt_and_stale_uploads_without_generat
         description: "Show".into(),
         parameters: json!({}),
     }];
-    assert!(client.live_audio("s", "Active", &tools).await.is_err());
+    assert!(
+        client
+            .live_audio("s", "Active", &tools, None)
+            .await
+            .is_err()
+    );
     model.input.push(Modality::LiveAudio);
     assert!(
         serde_json::from_value::<Part>(json!({"type":"microphone","data":"AQIDBA=="})).is_err()
     );
-    for case in ["cancel", "gap", "corrupt", "settings", "destination"] {
+    for case in [
+        "cancel",
+        "gap",
+        "disconnected",
+        "corrupt",
+        "settings",
+        "budget",
+        "destination",
+    ] {
         let user = async {
             let route = Client::new(&model, None, Some("test"))?;
-            let live = route.live_audio("s", "Active", &tools).await?;
+            let live = route.live_audio("s", "Active", &tools, Some(512)).await?;
             let data = if case == "corrupt" { [2, 1] } else { [1, 2] };
             let live = live.append(0, &data).await?;
             if case == "gap" {
                 assert!(live.append(4, &data).await.is_err());
             } else if case != "cancel" {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                assert!(tx.send(live).is_ok());
+                if case == "disconnected" {
+                    drop(live);
+                    drop(tx);
+                } else {
+                    assert!(tx.send(live).is_ok());
+                }
                 let take = Microphone::new("s".into(), model.base_url.clone(), clip(), Some(rx));
                 let key = if case == "destination" {
                     "changed"
@@ -293,7 +313,8 @@ async fn microphone_discards_cancelled_corrupt_and_stale_uploads_without_generat
                     exchanges: &VecDeque::new(),
                     observation: None,
                 };
-                let result = client.stream("s", &prompt).await;
+                let limit = if case == "budget" { 128 } else { 512 };
+                let result = client.stream_with_limit("s", &prompt, Some(limit)).await;
                 if case == "destination" {
                     assert!(result.is_err());
                 } else {
@@ -309,8 +330,12 @@ async fn microphone_discards_cancelled_corrupt_and_stale_uploads_without_generat
                 ws.next().await,
                 Some(Ok(Message::Text(_) | Message::Binary(_)))
             ));
-            if matches!(case, "corrupt" | "settings") {
-                let (mut fresh, _) = accept(&server).await?;
+            if matches!(case, "corrupt" | "settings" | "budget" | "disconnected") {
+                let (mut fresh, settings) = accept(&server).await?;
+                assert_eq!(
+                    settings["max_tokens"],
+                    if case == "budget" { 128 } else { 512 }
+                );
                 assert_eq!(read(&mut fresh).await?["type"], "conversation.item.create");
                 assert_eq!(read(&mut fresh).await?["audio"], "AQIDBA==");
                 assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.commit");
@@ -442,7 +467,7 @@ async fn native_turns_retain_recordings_and_completed_pairs_without_replaying_ac
             let (mut ws, s) = accept(&server).await?;
             assert_eq!(s["modalities"], json!(["text"]));
             assert_eq!(s["tools"][0]["name"], "show");
-            assert_eq!(s["max_response_output_tokens"], 512);
+            assert_eq!(s["max_tokens"], 512);
             assert_eq!(
                 read(&mut ws).await?["item"]["content"][0]["text"],
                 "Question"
@@ -686,7 +711,7 @@ async fn live_observation_survives_a_summary_and_retry_but_stays_out_of_other_tu
         end(&mut initial, false).await?;
         for limit in [512, 256] {
             let (mut ws, settings) = accept(&server).await?;
-            assert_eq!(settings["max_response_output_tokens"], limit);
+            assert_eq!(settings["max_tokens"], limit);
             assert_eq!(settings["tools"][0]["name"], "show");
             for i in 1..=3u8 {
                 assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");

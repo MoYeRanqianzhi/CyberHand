@@ -3,7 +3,7 @@
 //! turns. No microphone socket is consumed by a summary or a stop report.
 use super::{Client, Part, Prompt, Session, turn_settings};
 use crate::{Tool, speech::recording};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_config::Model;
 use reqwest::{Url, header::HeaderMap};
@@ -76,19 +76,23 @@ pub struct LiveAudio {
 impl Client {
     /// Register the actual agent instructions and tools before the first
     /// sample. Qwen can acknowledge a later update yet keep the original
-    /// tool set and instructions when it generates the response.
+    /// tool set, instructions and output limit during generation. Use the
+    /// reserved output budget only when the model has no explicit ceiling.
     pub async fn live_audio(
         &self,
         task: &str,
         instructions: &str,
         tools: &[Tool],
+        reserved_output: Option<u32>,
     ) -> Result<LiveAudio> {
         ensure!(
             self.supports_live_audio && !tools.is_empty() && !self.search,
             "microphone requires qwen-realtime with live_audio input and tools"
         );
         let headers = self.headers(task)?;
-        let config = turn_settings(instructions, tools, self.max_tokens());
+        let limit = self.max_tokens().or(reserved_output);
+        ensure!(limit != Some(0), "empty output budget");
+        let config = turn_settings(instructions, tools, limit);
         let mut session =
             Session::open(&self.endpoint, headers.clone(), config.clone(), false).await?;
         // Capture has its own ten-minute budget. It must neither consume
@@ -126,9 +130,11 @@ impl LiveAudio {
 
     /// Poll alongside capture to service WebSocket control frames and
     /// detect a peer rejecting the take before the user presses Send.
-    pub async fn interrupted(&mut self) -> Result<()> {
-        self.session.receive().await?;
-        bail!("unexpected realtime event before microphone commit")
+    pub async fn interrupted(&mut self) -> anyhow::Error {
+        match self.session.receive().await {
+            Err(error) => error,
+            Ok(_) => anyhow!("unexpected realtime event before microphone commit"),
+        }
     }
 
     /// A dedicated recorder runtime must keep driving socket readiness
@@ -197,8 +203,19 @@ pub(super) async fn resume(
             && live.headers == client.headers(id)?,
         "microphone destination changed"
     );
+    // Compare every negotiated setting. A lower preselected ceiling fits
+    // a larger final budget without another upload. If the prompt leaves
+    // less room, only a fresh handshake can enforce the tighter limit.
+    let mut negotiated = live.config;
+    if let (Some(early), Some(available)) = (
+        negotiated["max_tokens"].as_u64(),
+        config["max_tokens"].as_u64(),
+    ) && early < available
+    {
+        negotiated["max_tokens"] = json!(available);
+    }
     let pcm = recording(&take.wav, 600)?;
-    if live.config != *config
+    if negotiated != *config
         || live.bytes > pcm.len()
         || live.hash.finalize()[..] != Sha256::digest(&pcm[..live.bytes])[..]
     {
