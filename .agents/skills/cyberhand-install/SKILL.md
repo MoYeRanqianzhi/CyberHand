@@ -1,6 +1,6 @@
 ---
 name: cyberhand-install
-description: Install or update CyberHand CLI, Harness or their agent skills. Fix missing ch and chh aliases.
+description: Install or update CyberHand CLI, Harness or their agent skills. Fix missing ch and chh aliases or set a Windows shortcut icon.
 license: MIT
 ---
 
@@ -31,6 +31,12 @@ For another [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases
 | Linux Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/cyberhand-harness-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/cyberhand-harness-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/cyberhand-harness-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/cyberhand-harness-linux-x64-v4) |
 
 Offline, put [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/SHA256SUMS), the selected binaries and the [Windows](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/cyberhand-cpu-windows-x64.exe) or [Linux](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/cyberhand-cpu-linux-x64) CPU detector from one release together. Supply the tag and `-From DIR` or `--from DIR`. Without a detector, use v1. For manual installs, verify hashes before running anything, use the detector's reported level, restore the command names (keep `.exe` on Windows), set execute permission on Linux and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.3/LICENSE.txt)
+
+### Windows shortcut icon
+
+For a custom shortcut, download `CyberHand.ico` and `SHA256SUMS` from the same [GitHub release](https://github.com/MoYeRanqianzhi/CyberHand/releases). All CPU levels share one icon. Compare the hash from `Get-FileHash .\CyberHand.ico -Algorithm SHA256` with the `CyberHand.ico` entry. If the release lacks the icon or the checksum is missing or differs, leave the shortcut unchanged.
+
+Keep the verified file at a stable path such as `%LOCALAPPDATA%\CyberHand\CyberHand.ico`. In the shortcut's **Properties → Shortcut → Change Icon**, select that file. The installer skips it and the Harness tray draws its own icon.
 
 ## Other sources
 

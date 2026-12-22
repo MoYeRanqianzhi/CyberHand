@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,28 @@ def check_executable(binary):
         return version
 
 
+def check_icon(icon):
+    # Check every directory entry and bitmap header. Windows can silently
+    # scale a different frame when the requested size is missing.
+    data = icon.read_bytes()
+    sizes = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+    if not data.startswith(struct.pack("<HHH", 0, 1, len(sizes))):
+        raise SystemExit("Invalid CyberHand.ico directory")
+    offset = 6 + 16 * len(sizes)
+    for i, size in enumerate(sizes):
+        # The DIB holds a BGRA plane and a DWORD-aligned one-bit mask.
+        # Only the directory encodes a 256-pixel dimension as zero.
+        length = 40 + 4 * size * (size + (size + 31) // 32)
+        entry = struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, length, offset)
+        bitmap = struct.pack("<IiiHHI", 40, size, 2 * size, 1, 32, 0)
+        if not data.startswith(entry, 6 + 16 * i) or not data.startswith(bitmap, offset):
+            raise SystemExit(f"Invalid {size}px frame in CyberHand.ico")
+        offset += length
+    if len(data) != offset:
+        raise SystemExit("Invalid CyberHand.ico length")
+    print(icon, "verified 32-bit frames:", *sizes)
+
+
 def package(tag, source=Path("target/release")):
     # Each stable download name corresponds to one supported target.
     # Reject any other host before staging files under those names.
@@ -173,5 +196,7 @@ if __name__ == "__main__":
         check_executable(Path(sys.argv[2]))
     elif sys.argv[1] == "--check-jpeg":
         check_jpeg(Path(sys.argv[2]))
+    elif sys.argv[1] == "--check-icon":
+        check_icon(Path(sys.argv[2]))
     else:
         package(sys.argv[1], *map(Path, sys.argv[2:]))

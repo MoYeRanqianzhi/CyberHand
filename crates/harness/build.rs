@@ -1,7 +1,12 @@
+//! Generate a standalone shortcut icon on the build host.
 //! Compile the two glass stages once on a native Windows build. The same
 //! validated WGSL remains the source for other hosts and graphics backends.
 
+mod icon;
+
 fn main() {
+    println!("cargo::rerun-if-changed=icon.rs");
+    icon::main();
     println!("cargo::rustc-check-cfg=cfg(glass_dxbc)");
     println!("cargo::rerun-if-changed=src/glass.wgsl");
     #[cfg(windows)]
