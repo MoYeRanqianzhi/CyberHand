@@ -1194,6 +1194,19 @@ CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
 
 ## 性能实测
 
+### 向外部 Agent 返回截图
+
+当宿主支持图片工具结果时，可以在一次对话里复用 `cyberhand mcp --no-cursor`。下表与每次新建 `use --once --no-cursor` 进程对比。使用 `6376eb2` 的 x86-64 基线发布构建、同一桌面任务、空 `PATH`，从请求到 Python 端读出 64×48 JPEG 的尺寸计时 40 次。表中为 P50 / P95，单位毫秒。临时文件一列包含写入和读回。没有计入宿主向模型发送请求的时间。
+
+| 环境 | 常驻 MCP | 单次 Base64 | 单次临时文件 |
+| --- | ---: | ---: | ---: |
+| Windows 单屏 2560×1600 | 33.32 / 34.96 | 66.76 / 71.40 | 66.84 / 70.86 |
+| Debian 13，WSL 2，1600×900 Xvfb 划分双屏 | 0.84 / 0.96 | 3.49 / 4.26 | 3.71 / 4.15 |
+
+首次建连单独测量。Windows 上新复制的程序第一次创建进程耗时 510.03 毫秒，返回第一条协议响应另需 28.95 毫秒，完成初始化、查询工具和显示器再用 0.68 毫秒。同一路径第二次创建进程用时 13.38 毫秒。Linux 上首次三个阶段分别是 0.38、1.40、1.16 毫秒。采集后保持连接 12 秒，两端进程 CPU 时间增量均低于计时器分辨率，结束时工作集和 RSS 分别为 12.71 和 9.12 MiB。两端硬件显示与虚拟显示的等待时间差异很大，小块取图结果不能推算整屏帧率。
+
+复测使用 `python -B tests/screenshot_mcp.py target/release/cyberhand --samples 40 --idle 12`。需要 Pillow，Windows 上给程序路径添加 `.exe` 并安装 psutil。双屏测量仅在无窗口管理器的独立 1600×900 Xvfb 中追加 `--xvfb`。
+
 ### 内置 Agent 的本地开销
 
 可用 `python tests/benchmark.py target/release/cyberhand --agent --samples 24 --idle 5` 测量内置 Agent 的本地开销。Windows 路径加 `.exe`，需要 psutil。测试使用临时配置、空 `PATH` 和本地 HTTP 对端，在可用的桌面上关闭光标并调用 `computer_use` 的 `wait 0`。分别报告进程启动到首个请求、首次桌面操作、后续每次工具回复到下一次请求的 P50 和 P95。最后暂缓返回 `handoff`，观察停止监听期间的 CPU 时间和驻留内存。结果不含在线模型推理耗时。
