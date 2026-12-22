@@ -18,7 +18,30 @@ import tempfile
 import time
 
 
-def voice(binary, api, home, workspace):
+def speak(path, text, voice="Microsoft Huihui Desktop"):
+    # Only the local synthesizer sees the source sentence. Keep media
+    # outside the agent workspace and the digits out of file names.
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", """
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.Speech
+        $s = [System.Speech.Synthesis.SpeechSynthesizer]::new()
+        try {
+            $s.SelectVoice($env:WAVE_VOICE)
+            $s.Rate = 1
+            $s.SetOutputToWaveFile($env:WAVE_PATH)
+            $s.Speak($env:WAVE_TEXT)
+        } finally { $s.Dispose() }
+    """], env=dict(os.environ, WAVE_PATH=str(path), WAVE_TEXT=text, WAVE_VOICE=voice),
+                   check=True, timeout=30)
+    return path
+
+
+def spoken(digits):
+    return "，".join("零一二三四五六七八九"[int(d)] for d in digits)
+
+
+def voice_env(api, home):
     model = "mimo-v2.6-flash"
     provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
                     api_key_env="CYBERHAND_TEST_KEY", models=[dict(id=model, input=["text", "audio"])])
@@ -26,24 +49,11 @@ def voice(binary, api, home, workspace):
     (home / "config.json").write_text(json.dumps({"agent": {"model": "live/" + model, "shell": False}}))
     env = dict(os.environ, CYBERHAND_HOME=str(home), HOME=str(home), USERPROFILE=str(home), PATH="")
     env.pop("CYBERHAND_SESSION", None)
+    return env
 
-    def speak(name, text):
-        # Only the local synthesizer sees the source sentence. Keep media
-        # outside the agent workspace and the digits out of file names.
-        path = home / (name + ".wav")
-        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", """
-            $ErrorActionPreference = 'Stop'
-            Add-Type -AssemblyName System.Speech
-            $s = [System.Speech.Synthesis.SpeechSynthesizer]::new()
-            try {
-                $s.SelectVoice('Microsoft Huihui Desktop')
-                $s.Rate = 1
-                $s.SetOutputToWaveFile($env:WAVE_PATH)
-                $s.Speak($env:WAVE_TEXT)
-            } finally { $s.Dispose() }
-        """], env=dict(os.environ, WAVE_PATH=str(path), WAVE_TEXT=text), check=True, timeout=30)
-        return path
+
+def voice(binary, api, home, workspace):
+    env = voice_env(api, home)
 
     def run(cwd, sound, mode):
         encoded = base64.b64encode(sound.read_bytes()).decode("ascii")
@@ -77,13 +87,10 @@ def voice(binary, api, home, workspace):
         print("Tools:", tools, flush=True)
         return result, tools
 
-    def spoken(digits):
-        return "，".join("零一二三四五六七八九"[int(d)] for d in digits)
-
     def instruction(mode, number):
         cwd = workspace / mode
         cwd.mkdir()
-        sound = speak(mode, "请在当前目录新建一个文件，文件名是中文的回执两个字，不加扩展名。"
+        sound = speak(home / (mode + ".wav"), "请在当前目录新建一个文件，文件名是中文的回执两个字，不加扩展名。"
                       f"文件内容只写这六位阿拉伯数字，{spoken(number)}。请读回文件核对，然后在回复中告诉我这六位数字。")
         result, tools = run(cwd, sound, mode)
         assert result["status"] == "done" and number in result["message"], number
@@ -98,7 +105,7 @@ def voice(binary, api, home, workspace):
     original, _ = instruction("voice", first)
     session, receipt = instruction("json", second)
     assert session != original
-    clip = speak("clip", f"本次测试的编号是，{spoken(reference)}。")
+    clip = speak(home / "clip.wav", f"本次测试的编号是，{spoken(reference)}。")
     answer, _ = run(workspace / "json", clip, "attachment")
     assert answer["session"] == session and answer["status"] == "done"
     assert reference in answer["message"], reference

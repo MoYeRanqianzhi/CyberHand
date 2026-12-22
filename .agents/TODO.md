@@ -24,8 +24,9 @@
 - [x] [连接实际 MCP 服务](plan/product-architecture.md#工具与子代理)。已核对两代协议的工具分页、取消和服务端失败，以及实际截图交付。
 - [ ] [验证实际搜索与网页读取服务](plan/product-architecture.md#搜索与网页读取)。核对原生搜索、外部搜索和 WebFetch 的来源、失败、请求次数及计费。
 - [x] [验证异常中断与恢复](plan/product-architecture.md#异常中断与恢复)。覆盖连接中途断开、请求失败、宿主退出和写入成功但回执丢失，恢复两次核对无重复操作。
-- [ ] [核对工具权限与不可信内容](plan/product-architecture.md#工具权限与不可信内容)。检查 Shell、MCP 和子代理权限，复测普通音频附件中的指令被误执行的情况。
-- [ ] [验证重叠人声](plan/product-architecture.md#多模态输入)。检查模型能否区分发话人和同时出现的背景声音。
+- [x] [核对工具权限与不可信内容](plan/product-architecture.md#工具权限与不可信内容)。恢复会话后主模型与子代理的权限测试通过。普通音频中夹带的写文件指令仍可能被执行，按用户决定暂缓限制。
+- [x] [测量重叠合成语音](plan/product-architecture.md#多模态输入)。已记录同一模型的干净语音、两档背景播报和附件行为，重叠语音识别存在错误。
+- [ ] [真人重叠语音](plan/product-architecture.md#多模态输入)。在实际麦克风和环境中单独测量发话人区分能力。
 
 ## 桌面操作实机验收
 

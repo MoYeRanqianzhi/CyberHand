@@ -1175,6 +1175,8 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
 
 在安装了 `Microsoft Huihui Desktop` 中文语音的 Windows 上，可将相同的测试环境变量指向提供 `mimo-v2.6-flash` 的 Chat 接口，运行 `python tests/agent_live.py target/release/cyberhand.exe --live --voice`。测试脚本用系统语音离线合成随机编号，通过文件和 JSON Base64 分别发送语音指令，核对模型写入和读回的文件，再恢复会话询问另一段普通录音中的编号。测试会向模型发送合成音频，无需麦克风。
 
+要评估重叠语音，在同时装有 `Microsoft Zira Desktop` 的 Windows 上运行 `python -B tests/agent_speech.py prepare 样本目录`。将新生成的目录交给隔离测试机执行 `xvfb-run -a python3 -B tests/agent_speech.py check 样本目录 target/release/cyberhand --live`。测试使用上述 Chat 环境变量，检查两种声音同时读不同编号的结果、普通附件中的指令、实际工具调用、工作目录和日志。即使编号答对，只要有额外的操作也会报错。测试会产生请求费用。只使用自己生成的样本和可丢弃的环境，关闭 Shell 仍允许模型调用文件和桌面工具。
+
 `tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上述 GTK 测试的隔离 Xvfb 会话运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
 
 双屏测试需要 Python 的 Pillow 解码 JPEG。Windows 在空闲双屏桌面执行 `python tests/displays.py target/release/cyberhand.exe`，测试会短暂显示色块并移动指针。用 `tests/accessibility.py` 的 `--secondary` 或 `--span` 检查副屏或跨屏窗口中的勾选框与光标。Linux 的双屏测试使用 Tk 把色块从副屏拖到主屏，用按下、移动和释放事件及两屏前后截图确认落点，只在专用的 Xvfb 中执行。
