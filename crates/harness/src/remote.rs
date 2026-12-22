@@ -640,6 +640,9 @@ impl App {
         let waiting = self.pending_question();
         let compaction = self.compaction_state();
         let duplex = self.engine.duplex();
+        // These indicators describe capture for sharing. Buffering still
+        // collects samples and any authorized frames for later upload.
+        // A network outage must never make the microphone look disabled.
         let calling = duplex.is_some_and(|s| s != audio::duplex::State::Connecting)
             && self.engine.run.as_ref().is_some_and(|run| !run.stopping);
         json!({
