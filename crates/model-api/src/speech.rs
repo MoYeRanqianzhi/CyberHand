@@ -1,13 +1,64 @@
-//! Streaming speech synthesis. The transport returns little-endian 16-bit
-//! mono samples without owning a speaker or retaining the user's message.
+//! Stateless speech protocols. The host decides which recordings or text to
+//! send, how to keep a draft, and when to open playback or cancel a request.
 mod deepseek;
+mod elevenlabs;
 mod openai;
+mod recognition;
+pub use recognition::{MAX_TRANSCRIPT, Transcriber};
 
 use super::destination;
 use anyhow::{Result, ensure};
 use cyberhand_config::{Api, Modality, Model, TtsApi};
-use reqwest::{Client, Response, Url, redirect::Policy};
+use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue, redirect::Policy};
 use std::time::Duration;
+
+/// Only the selected wire protocol decides which header carries a secret.
+/// The base URL comes from the deployment and can include a gateway prefix.
+#[derive(Clone, Copy)]
+enum Auth {
+    Bearer,
+    XiApiKey,
+}
+
+struct Target {
+    url: Url,
+    local: bool,
+    auth: Auth,
+}
+
+impl Target {
+    fn new(base: &str, path: &str, auth: Auth) -> Result<Self> {
+        let (url, local) = destination(base, Some(path), false)?;
+        Ok(Self { url, local, auth })
+    }
+
+    fn client(&self, timeout: Duration) -> Result<Client> {
+        // A replay could double bill or disclose audio to another host.
+        let mut http = Client::builder()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(timeout);
+        if self.local {
+            http = http.no_proxy();
+        }
+        Ok(http.build()?)
+    }
+
+    fn post(&self, client: &Client, key: Option<&str>) -> Result<RequestBuilder> {
+        let request = client.post(self.url.clone());
+        let Some(key) = key else { return Ok(request) };
+        ensure!(!key.trim().is_empty(), "empty speech credential");
+        Ok(match self.auth {
+            Auth::Bearer => request.bearer_auth(key),
+            Auth::XiApiKey => {
+                let mut value = HeaderValue::from_str(key)?;
+                value.set_sensitive(true);
+                request.header("xi-api-key", value)
+            }
+        })
+    }
+}
 
 /// A synthesis adapter describes the wire format only. All adapters return
 /// the same raw PCM so the HTTP limits and playback queue stay independent

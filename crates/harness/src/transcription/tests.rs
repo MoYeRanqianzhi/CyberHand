@@ -1,6 +1,9 @@
 //! Exercise actual HTTP uploads against a loopback peer. No live microphone,
 //! provider credential, model session or audio file is needed.
 use super::*;
+use anyhow::bail;
+use cyberhand_config::Modality;
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -13,18 +16,18 @@ fn catalog_routes_only_audio_to_text_and_preserves_endpoint_rules() -> Result<()
     let mut config = Config::read(home.path())?;
     let (model, target) = profile(&config, "deepseek/asr")?;
     assert_eq!(model.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
-    assert_eq!(target.url.as_str(), "https://api.deepseek.com/v1/tools/asr");
-    assert!(!model.tools && !target.local && deepseek::official(&target.url));
+    assert_eq!(target.max_seconds(), 120);
+    assert!(!model.tools);
     for url in [
         "http://api.deepseek.com/v1",
         "https://user@example.test/v1",
         "https://example.test/v1?token=private",
         "https://example.test/v1#fragment",
     ] {
-        assert!(deepseek::destination(url).is_err());
+        let mut invalid = model.clone();
+        invalid.base_url = url.into();
+        assert!(Transcriber::new(&invalid).is_err());
     }
-    let forged = Url::parse("https://api.deepseek.com.example.org/v1/tools/asr")?;
-    assert!(!deepseek::official(&forged));
     config.models.get_mut("deepseek/asr").unwrap().input = vec![Modality::Text];
     assert!(profile(&config, "deepseek/asr").is_err());
     Ok(())
@@ -32,21 +35,32 @@ fn catalog_routes_only_audio_to_text_and_preserves_endpoint_rules() -> Result<()
 
 #[test]
 fn cuts_near_a_pause_without_losing_the_last_sample() {
+    let cut_take = |pcm: &[u8]| segments::part_len(pcm, 120);
     const SECOND: usize = audio::RATE * 2;
     let mut pcm = vec![1; 600 * SECOND];
-    assert_eq!(deepseek::part_len(&pcm[..120 * SECOND]), 120 * SECOND);
+    assert_eq!(cut_take(&pcm[..120 * SECOND]), 120 * SECOND);
     let one_over = 120 * SECOND + 2;
-    let cut = deepseek::part_len(&pcm[..one_over]);
+    let cut = cut_take(&pcm[..one_over]);
     assert!(one_over - cut >= SECOND);
     pcm[114 * SECOND..114 * SECOND + SECOND / 10].fill(0);
-    assert_eq!(deepseek::part_len(&pcm), 114 * SECOND + SECOND / 20);
+    assert_eq!(cut_take(&pcm), 114 * SECOND + SECOND / 20);
     let mut offset = 0;
     while offset < pcm.len() {
-        let n = deepseek::part_len(&pcm[offset..]);
+        let n = cut_take(&pcm[offset..]);
         assert!(n.is_multiple_of(2) && (2..=120 * SECOND).contains(&n));
         offset += n;
     }
     assert_eq!(offset, pcm.len());
+}
+
+fn tool_service(base: &str) -> Result<Transcriber> {
+    let home = tempfile::tempdir()?;
+    let mut config = Config::read(home.path())?;
+    let mut model = config.models.remove("deepseek/asr").unwrap();
+    model.provider = "unrelated".into();
+    model.id = "dictate".into();
+    model.base_url = base.into();
+    Transcriber::new(&model)
 }
 
 // Verify the exact multipart body, including both WAV lengths. Comparing
@@ -116,11 +130,7 @@ async fn ordered_segments_form_one_edit_and_a_failed_tail_returns_no_partial_tex
             assert!(received == wav[44..]);
             anyhow::Ok(())
         };
-        let request = recognize(
-            deepseek::destination(&base)?,
-            Zeroizing::new("local-only".into()),
-            &wav,
-        );
+        let request = recognize(tool_service(&base)?, Some("local-only"), &wav);
         let (sent, result) = timeout(Duration::from_secs(10), async {
             tokio::join!(peer, request)
         })
@@ -170,11 +180,7 @@ async fn redirects_empty_and_oversized_replies_cannot_reach_the_draft() -> Resul
         ),
     ];
     for (response, expected) in cases {
-        let request = recognize(
-            deepseek::destination(&base)?,
-            Zeroizing::new("local-only".into()),
-            &wav,
-        );
+        let request = recognize(tool_service(&base)?, Some("local-only"), &wav);
         let (sent, result) = timeout(Duration::from_secs(5), async {
             tokio::join!(part(&listener, &response), request)
         })
@@ -190,11 +196,7 @@ async fn cancellation_closes_the_pending_upload_before_the_next_segment() -> Res
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}/v1", listener.local_addr()?);
     let wav = audio::wav(&vec![7; 121 * audio::RATE]);
-    let request = recognize(
-        deepseek::destination(&base)?,
-        Zeroizing::new("local-only".into()),
-        &wav,
-    );
+    let request = recognize(tool_service(&base)?, Some("local-only"), &wav);
     // The worker cancels by dropping the future while the server is
     // processing the first part. No response is needed to release the socket.
     timeout(Duration::from_secs(5), async {

@@ -1,23 +1,19 @@
 //! Dictation belongs to the editor. Only microphone audio enters this
 //! module. Draft text, attachments and the main conversation stay out
 //! of the request, and only a complete result can become an editor change.
-mod deepseek;
+mod segments;
 mod stream;
 pub use stream::{Live, Online};
 #[cfg(test)]
 mod tests;
 
 use crate::{audio, voice::endpoint};
-use anyhow::{Context, Result, bail, ensure};
-use cyberhand_config::{Api, AsrApi, Config, Modality, Model};
-use reqwest::{Client, Url};
+use anyhow::{Context, Result, ensure};
+use cyberhand::model_api::speech::{MAX_TRANSCRIPT as MAX_RESPONSE, Transcriber};
+use cyberhand_config::{Config, Model};
+use reqwest::Url;
 use serde::Deserialize;
-use std::time::Duration;
 use zeroize::Zeroizing;
-
-// Bound both a single JSON response and the accumulated result. A long
-// recording must not multiply the amount of text retained by the editor.
-const MAX_RESPONSE: usize = 128 << 10;
 
 /// A full endpoint and a catalog model have different credential sources.
 /// Reject mixtures so a URL override cannot inherit a stored provider key.
@@ -28,32 +24,14 @@ pub enum Transcription {
     Endpoint { url: String, api_key_env: String },
 }
 
-/// Keep the service's file limit bound to the destination. Custom endpoints
-/// receive a whole take unless the configured service defines a shorter cap.
-struct Destination {
-    url: Url,
-    local: bool,
-    part_len: fn(&[u8]) -> usize,
-}
-
-/// Resolve the destination without opening the credential store. A model's
-/// audio input alone does not make it a dedicated recognition service.
-fn profile<'a>(config: &'a Config, id: &str) -> Result<(&'a Model, Destination)> {
+/// Resolve a deployment without opening the credential store. Native audio
+/// input to the main conversation takes precedence in the editor.
+fn profile<'a>(config: &'a Config, id: &str) -> Result<(&'a Model, Transcriber)> {
     let model = config
         .models
         .get(id)
         .context("unknown transcription model")?;
-    ensure!(
-        model.kind == "asr"
-            && model.input.contains(&Modality::Audio)
-            && model.output.contains(&Modality::Text),
-        "transcription requires an audio-to-text asr model"
-    );
-    let destination = match model.api {
-        Api::Asr(AsrApi::Deepseek) => deepseek::destination(&model.base_url)?,
-        _ => bail!("unsupported transcription API"),
-    };
-    Ok((model, destination))
+    Ok((model, Transcriber::new(model)?))
 }
 
 impl Transcription {
@@ -107,53 +85,35 @@ impl Transcription {
                 let home = cyberhand_config::home()?;
                 let config = Config::read(&home)?;
                 let (profile, destination) = profile(&config, model)?;
-                let key = profile
-                    .key(&home)?
-                    .context("missing transcription credential")?;
-                (destination, key)
+                (destination, profile.key(&home)?.map(Zeroizing::new))
             }
             Self::Endpoint { url, api_key_env } => {
-                let (url, local) = endpoint(url, false)?;
+                let destination = Transcriber::file_endpoint(url)?;
                 let key = std::env::var(api_key_env).context("missing transcription credential")?;
-                let part_len = if deepseek::official(&url) {
-                    deepseek::part_len
-                } else {
-                    <[u8]>::len
-                };
-                (
-                    Destination {
-                        url,
-                        local,
-                        part_len,
-                    },
-                    key,
-                )
+                (destination, Some(Zeroizing::new(key)))
             }
         };
-        recognize(destination, Zeroizing::new(key), &wav).await
+        recognize(destination, key.as_deref().map(String::as_str), &wav).await
     }
 }
 
-// Each upload has its own deadline. Share the connection across the pieces
-// of a long take, without retaining audio or credentials between recordings.
-async fn recognize(destination: Destination, key: Zeroizing<String>, wav: &[u8]) -> Result<String> {
-    ensure!(!key.trim().is_empty(), "empty transcription credential");
-    let mut client = Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never());
-    if destination.local {
-        client = client.no_proxy();
-    }
-    let client = client.build()?;
-    // The only input is audio::wav, including for hands-free requests.
-    // Prepare one file per range directly in the HTTP body.
+/// Preserve the recorder's WAV directly for the common single upload.
+/// For longer takes rebuild only the current segment with exact RIFF sizes.
+/// The editor sees one result after every upload has succeeded.
+async fn recognize(destination: Transcriber, key: Option<&str>, wav: &[u8]) -> Result<String> {
     let mut pcm = &wav[audio::WAV_HEADER..];
     let mut text = String::new();
     while !pcm.is_empty() {
-        let size = (destination.part_len)(pcm);
+        let size = segments::part_len(pcm, destination.max_seconds());
         let (part, rest) = pcm.split_at(size);
-        let next = upload(&client, destination.url.clone(), &key, part).await?;
+        let next = if size == wav.len() - audio::WAV_HEADER {
+            destination.transcribe(key, wav).await?
+        } else {
+            let mut piece = Zeroizing::new(Vec::with_capacity(size + audio::WAV_HEADER));
+            audio::write_wav_header(&mut piece, size);
+            piece.extend_from_slice(part);
+            destination.transcribe(key, &piece).await?
+        };
         if !next.trim().is_empty() {
             // Avoid joining successive Latin words or inserting an
             // artificial space between Chinese characters.
@@ -172,59 +132,4 @@ async fn recognize(destination: Destination, key: Zeroizing<String>, wav: &[u8])
     }
     ensure!(!text.trim().is_empty(), "no speech recognized");
     Ok(text)
-}
-
-/// DeepSeek and user-configured multipart services accept a single WAV file
-/// and return a text field. Do not include server error bodies in diagnostics.
-async fn upload(client: &Client, url: Url, key: &str, pcm: &[u8]) -> Result<String> {
-    let boundary = uuid::Uuid::new_v4().simple().to_string();
-    let mut body = Vec::with_capacity(pcm.len() + 256);
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
-    audio::write_wav_header(&mut body, pcm.len());
-    body.extend_from_slice(pcm);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let mut response = client
-        .post(url)
-        .bearer_auth(key)
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "transcription HTTP {}",
-        response.status()
-    );
-    // Check the length again while reading, since chunked transfers do
-    // not announce the final size. Reject invalid replies without echoing
-    // arbitrary server data or the recording back into the error message.
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|n| n <= MAX_RESPONSE as u64),
-        "transcription response too large"
-    );
-    let mut data = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        ensure!(
-            data.len() + chunk.len() <= MAX_RESPONSE,
-            "transcription response too large"
-        );
-        data.extend_from_slice(&chunk);
-    }
-    #[derive(Deserialize)]
-    struct Transcript {
-        text: String,
-    }
-    let transcript: Transcript = serde_json::from_slice(&data)
-        .map_err(|_| anyhow::anyhow!("invalid transcription response"))?;
-    Ok(transcript.text)
 }

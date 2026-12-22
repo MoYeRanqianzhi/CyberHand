@@ -5,7 +5,7 @@ mod content;
 mod decode;
 mod request;
 mod retry;
-mod speech;
+pub mod speech;
 mod stream;
 
 use anyhow::{Context, Result, ensure};
