@@ -87,7 +87,7 @@ impl Draft {
 pub enum Signal {
     Interaction(interaction::Event),
     Guidance(Result<Message>),
-    Finished(Result<bool>),
+    Finished(Result<serde_json::Value>),
 }
 
 pub struct Run {
@@ -137,6 +137,10 @@ pub struct Engine {
     resume_after_stop: Option<Command>,
     pub(super) preserve_draft: bool,
     pub(super) remote_submission: Option<oneshot::Sender<serde_json::Value>>,
+    // A request ID is valid for one admitted turn. Keep just its final
+    // report so a command-line caller can poll after the worker exits.
+    // A rejected attachment must not evict the preceding result.
+    pub(super) last_result: Option<(String, serde_json::Value)>,
     pub dictation: Option<Dictation>,
     pub playback: Option<crate::speech::Playback>,
     pub(crate) sequence: u64,
@@ -192,7 +196,7 @@ impl Engine {
                 .name("cyberhand-agent".into())
                 .stack_size(8 << 20)
                 .spawn(move || {
-                    let start = || -> Result<bool> {
+                    let start = || -> Result<serde_json::Value> {
                         let home = cyberhand_config::home()?;
                         let app: AppSettings = cyberhand_config::read_jsonc(&home, "app")?;
                         ensure!(
@@ -207,9 +211,9 @@ impl Engine {
                             ..Default::default()
                         };
                         let input = draft.load()?;
-                        let result = runtime()?
-                            .block_on(agent::run_interactive(home, config, options, input, ui))?;
-                        Ok(result["reason"] == "user_stop")
+                        runtime()?
+                            .block_on(agent::run_interactive(home, config, options, input, ui))
+                            .map(super::remote::public_result)
                     };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start))
                         .unwrap_or_else(|_| Err(anyhow!("agent worker stopped unexpectedly")));
@@ -603,6 +607,7 @@ impl App {
                 }
                 self.delivery = None;
                 run.admitted = true;
+                self.engine.last_result = None;
                 self.admitted(events)?;
             }
             Signal::Interaction(interaction::Event::Present(presentation)) => {
@@ -646,6 +651,21 @@ impl App {
                 let admitted = run.admitted;
                 let state = run.control.compaction_state();
                 let compact = run.control.pending_compaction();
+                let result = result.map(|report| {
+                    let stopped = report["reason"] == "user_stop";
+                    if admitted {
+                        self.engine.last_result = Some((run.request_id.clone(), report));
+                    }
+                    stopped
+                });
+                if admitted && result.is_err() {
+                    // Errors can contain private endpoint or device details.
+                    // Keep diagnostics on the normal local presentation path.
+                    self.engine.last_result = Some((
+                        run.request_id.clone(),
+                        serde_json::json!({"status":"error","completed":false}),
+                    ));
+                }
                 self.engine.run = None;
                 self.context.invalidate();
                 self.context.last = state.map(|state| match state {

@@ -42,6 +42,13 @@ pub enum Operation {
     Focus,
     /// Hide the editor, keeping its draft and any running task.
     Hide,
+    /// Exit an idle instance. Refuse to discard drafts, recordings or tasks.
+    Quit,
+    /// Read the final answer and files for the most recently admitted request.
+    Result {
+        #[arg(value_name = "REQUEST_ID")]
+        id: String,
+    },
     /// Submit literal text and files without consuming the editor's draft.
     Send {
         /// Pass - to read UTF-8 from stdin.
@@ -113,6 +120,34 @@ pub enum Operation {
 
 fn error(code: &'static str) -> Value {
     json!({"status":"error","error":code})
+}
+
+/// The final reply is opt-in. Keep the same task status as the CLI,
+/// excluding raw cleanup errors, internal desktop IDs and future fields.
+/// An overlong report remains available in the original journal.
+pub(super) fn public_result(mut report: Value) -> Value {
+    if let Some(fields) = report.as_object_mut() {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "status"
+                    | "completed"
+                    | "reason"
+                    | "forced"
+                    | "session"
+                    | "message"
+                    | "files"
+                    | "sources"
+                    | "model"
+                    | "effort"
+                    | "usage"
+            )
+        });
+    }
+    if serde_json::to_vec(&report).map_or(true, |v| v.len() > MAX_REPLY - 256) {
+        return error("response_too_large");
+    }
+    report
 }
 
 // Resolve against the invoking process' directory. Never attach a
@@ -317,6 +352,13 @@ impl Server {
                             }
                         }
                     }
+                    // The event loop can exit immediately after accepting
+                    // quit. Give already accepted clients time to read their
+                    // final frame, without waiting on incomplete requests.
+                    let _ = timeout(Duration::from_millis(300), async {
+                        while active.join_next().await.is_some() {}
+                    })
+                    .await;
                 });
                 runtime.shutdown_timeout(Duration::from_millis(200));
             })?;
@@ -519,7 +561,10 @@ impl App {
         self.sync_shortcuts();
         if self.snip.is_some() {
             match operation {
-                Operation::Status | Operation::Tasks | Operation::Context => {}
+                Operation::Status
+                | Operation::Tasks
+                | Operation::Context
+                | Operation::Result { .. } => {}
                 Operation::ForceStop | Operation::Stop { .. } => self.end_snip(false, None),
                 _ => {
                     let _ = answer.send(error("busy"));
@@ -573,6 +618,32 @@ impl App {
                 }
             }
             Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
+            Operation::Quit => {
+                let input = self.input();
+                if self.engine.preparing
+                    || self.engine.run.is_some()
+                    || self.engine.dictation.is_some()
+                    || self.context.busy()
+                    || self.selecting
+                    || self.encoding_snip
+                    || self.pasting.is_some()
+                    || input.task != Task::Idle
+                    || input.device_state() != audio::State::Off
+                    || self.pending_question()
+                {
+                    Ok(error("busy"))
+                } else if !input.empty()
+                    || self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|v| v.picker.line.is_some())
+                {
+                    Ok(error("draft_pending"))
+                } else {
+                    self.execute(events, Command::Quit)
+                        .map(|_| json!({"status":"ok","quitting":true}))
+                }
+            }
             // Hide can quit a foreground-only app. A remote caller does
             // not own the editor draft, so never fall through to that path.
             Operation::Hide if !self.controls.available => Ok(error("cannot_hide")),
@@ -594,7 +665,23 @@ impl App {
             || self.input().device_state() != audio::State::Off;
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
-            Focus | Hide | Send { .. } | Attach { .. } => unreachable!("event loop action"),
+            Focus | Hide | Quit | Send { .. } | Attach { .. } => unreachable!("event loop action"),
+            Result { id } => {
+                if self
+                    .engine
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.admitted && r.request_id == id)
+                {
+                    return json!({"status":"ok","request_id":id,"active":true,"result":null});
+                }
+                if let Some((expected, report)) = &self.engine.last_result
+                    && expected == &id
+                {
+                    return json!({"status":"ok","request_id":id,"active":false,"result":report});
+                }
+                return error("stale_request");
+            }
             Question => {
                 return self
                     .question_details()
@@ -758,6 +845,8 @@ mod tests {
         let cases = [
             (vec!["status"], Operation::Status),
             (vec!["show"], Operation::Focus),
+            (vec!["quit"], Operation::Quit),
+            (vec!["result", "id"], Operation::Result { id: "id".into() }),
             (
                 vec!["send", "--draft"],
                 Operation::Send {
@@ -840,6 +929,33 @@ mod tests {
             serde_json::from_str::<Operation>(r#"{"command":"stop","id":null,"script":"extra"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn results_exclude_diagnostics_and_expire_with_their_request() {
+        let mut app = App::default();
+        let report = public_result(
+            json!({"status":"handoff","reason":"user_stop","message":"stopped",
+            "cleanup_errors":{"input":"private endpoint"},"extra":"private"}),
+        );
+        assert_eq!(
+            report,
+            json!({"status":"handoff","reason":"user_stop","message":"stopped"})
+        );
+        app.engine.last_result = Some(("current".into(), report));
+        assert!(!app.remote_status().to_string().contains("user_stop"));
+        assert_eq!(
+            app.control_state(Operation::Result { id: "old".into() })["error"],
+            "stale_request"
+        );
+        assert_eq!(
+            app.control_state(Operation::Result {
+                id: "current".into()
+            })["result"]["reason"],
+            "user_stop"
+        );
+        let large = public_result(json!({"message":"b".repeat(MAX_REPLY)}));
+        assert_eq!(large["error"], "response_too_large");
     }
 
     #[tokio::test]

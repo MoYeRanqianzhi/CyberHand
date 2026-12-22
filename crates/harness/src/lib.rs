@@ -1857,6 +1857,7 @@ impl App {
         let c = &self.controls;
         if previous != c.app.pinned_session {
             self.context.invalidate();
+            self.engine.last_result = None;
             self.engine.conversation = Default::default();
             self.listener = None;
             self.delivery = None;
@@ -1908,6 +1909,7 @@ impl App {
             }
         }
         if previous != c.app.pinned_session {
+            self.engine.last_result = None;
             self.engine.conversation = Default::default();
             self.delivery = None;
             if let Some(v) = &mut self.preview {

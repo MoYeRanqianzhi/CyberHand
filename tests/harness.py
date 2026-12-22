@@ -965,8 +965,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         draft = root / "private draft.txt"
         draft.write_text("local-only-1732")
         assert not control("attach", str(draft))["visible"]
+        control("quit", error="draft_pending")
         receipt = control("send", "/quit", "--attach", str(root / "case sample.txt"))
         turn = next_request()
+        pending = control("result", receipt["request_id"])
+        assert pending["active"] and pending["result"] is None
+        control("result", "old", error="stale_request")
+        control("quit", error="busy")
         assert not receipt["visible"] and "local-only-1732" not in turn.text
         assert "/quit" in turn.text and "attachment-value-842" in turn.text
         control("send", "duplicate", error="busy")
@@ -993,9 +998,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         control("answer", control("question")["id"], "remote-answer-473")
         turn = next_request()
         assert "remote-answer-473" in turn.text
-        turn.finish("ok")
+        turn.finish("answer-581")
         settled()
+        final = control("result", receipt["request_id"])
+        assert not final["active"] and final["result"]["status"] == "done"
+        assert final["result"]["message"] == "answer-581" and "answer-581" not in str(control("status"))
         control("send", "--draft")
+        control("result", receipt["request_id"], error="stale_request")
         turn = next_request()
         assert "local-only-1732" in turn.text
         turn.finish("ok")
@@ -1311,8 +1320,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     until(lambda: control("status")["wake_state"] == "retrying", "retry not visible to CLI")
     assert control("force-stop")["wake_state"] == "off"
     assert json.loads(settings.read_text())["voice_wake"]["enabled"]
-    wake()
-    close()
+    assert control("quit")["quitting"]
+    assert proc.wait(timeout=10) == 0
+    control("status", error="not_running")
     log(voice_wake="opt-in and retry while hidden")
 
 

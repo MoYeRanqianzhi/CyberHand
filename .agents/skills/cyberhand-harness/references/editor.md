@@ -8,9 +8,11 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | --- | --- |
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
+| `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach FILE...`, `send --draft` | Add files to the user's draft without sending, or explicitly submit that text draft and its files |
 | `send --steer REQUEST_ID "Update"` | Send guidance to exactly the active `request_id` from status |
+| `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
 | `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
 | `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one |

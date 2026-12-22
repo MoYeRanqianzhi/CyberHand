@@ -279,9 +279,11 @@ chh tasks
 | --- | --- |
 | `status`、`reload` | 检查实际生效的模型、思考强度、快捷键冲突、录音与唤醒状态，或重读配置 |
 | `focus`、`hide` | 聚焦当前问题、成果或输入框，或保留草稿收起输入框 |
+| `quit` | 退出空闲实例。有草稿、录音、未完成任务或压缩时拒绝退出 |
 | `send [文字] [--attach 文件]` | 发送独立的文字、附件或两者，保留浮窗草稿。多个文件重复写 `--attach`。用 `-` 从标准输入读取文字 |
 | `attach 文件…`、`send --draft` | 在文字光标处添加文件，或明确提交当前文字草稿和附件。原声录音只能从录音界面或快捷键提交 |
 | `send --steer 请求ID 文字` | 仅向 `status` 返回的 `request_id` 追加引导，可带附件。省略 `--steer` 时，运行中的请求拒绝重复开始 |
+| `result 请求ID` | 按 `send` 返回的 `request_id` 取最终结果。运行时 `active: true`，结束后检查 `result.status`、`message`、`files` 和 `sources`。下一条请求被接收、切换会话或退出后旧 ID 失效 |
 | `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
 | `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
 | `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近会话 ID，新建并固定会话，或切换固定会话 |
