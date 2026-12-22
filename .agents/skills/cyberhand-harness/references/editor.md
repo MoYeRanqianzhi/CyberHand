@@ -45,7 +45,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
-| `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Neither sends the draft nor changes the clipboard |
+| `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Text uses UI Automation or X11 PRIMARY with an AT-SPI fallback. Neither action sends the draft or changes the clipboard |
 | `/snip` | Freeze the display under the pointer and drag to attach a region as an in-memory PNG. For keyboard selection, move with arrows, mark each corner with Enter, switch displays with Tab or cancel with Esc. Shift moves 10 pixels and Ctrl moves 100 |
 | `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |

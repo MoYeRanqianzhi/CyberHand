@@ -715,6 +715,128 @@ fn children(e: &Element<'_>) -> Result<Vec<Object>> {
     Ok(objects)
 }
 
+/// Read one highlighted range from the focused AT-SPI text control of a
+/// foreground X11 window. Run on a worker thread. A toolkit can own PRIMARY
+/// through a hidden, process-wide window, which cannot identify the view
+/// the user selected. Query the live view instead of trusting that owner.
+pub fn selected_text(window: u32) -> Result<String> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let (x, _) = x11rb::connect(None)?;
+    let atom = x.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
+    let foreground_pid = || -> Result<u32> {
+        let mut current = x.get_input_focus()?.reply()?.focus;
+        for _ in 0..MAX_DEPTH {
+            if current == window {
+                break;
+            }
+            ensure!(current > 1, "window lost focus");
+            current = x.query_tree(current)?.reply()?.parent;
+        }
+        ensure!(window > 1 && current == window, "window lost focus");
+        x.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?
+            .reply()?
+            .value32()
+            .and_then(|mut values| values.next())
+            .filter(|pid| *pid != 0)
+            .context("no window process")
+    };
+    let pid = foreground_pid()?;
+    let backend = Backend::open()?;
+    let bus = &backend.bus;
+    let registry = bus.with_proxy("org.a11y.atspi.Registry", ROOT, TIMEOUT);
+    let dbus = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT);
+    let (apps,): (Vec<Object>,) = registry.method_call(ACCESSIBLE, "GetChildren", ())?;
+    let mut active = None;
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    // Several windows can share the same PID. Ask the bus for the owner
+    // before contacting an application, then require one active child.
+    ensure!(apps.len() <= MAX_CONTROLS, "too many applications");
+    for (app, path) in apps {
+        ensure!(std::time::Instant::now() < deadline, "selection timed out");
+        let Ok((owner,)) = dbus.method_call::<(u32,), _, _, _>(
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            (&app,),
+        ) else {
+            continue;
+        };
+        if owner != pid {
+            continue;
+        }
+        for (dest, child) in children(&backend.element(&app, &path)?)? {
+            ensure!(std::time::Instant::now() < deadline, "selection timed out");
+            if dest == app {
+                let view = backend.element(&app, &child)?;
+                if has(&states(&view)?, ACTIVE) {
+                    ensure!(active.is_none(), "ambiguous foreground window");
+                    active = Some((app.clone(), view));
+                }
+            }
+        }
+    }
+    let (app, view) = active.context("no active accessible window")?;
+    let focused = || -> Result<Object> {
+        // Collection.GetMatches accepts state and role bitsets, attributes
+        // and interfaces. MATCH_ALL (1) imposes only the focused state.
+        // A limit of two detects ambiguity without reading a document tree.
+        let rule = (
+            vec![1i32 << FOCUSED, 0],
+            1i32,
+            HashMap::<String, String>::new(),
+            1i32,
+            vec![0i32; 4],
+            1i32,
+            Vec::<String>::new(),
+            1i32,
+            false,
+        );
+        let (mut matches,): (Vec<Object>,) = view.method_call(
+            "org.a11y.atspi.Collection",
+            "GetMatches",
+            (rule, 1u32, 2i32, true),
+        )?;
+        ensure!(
+            matches.len() == 1 && matches[0].0 == app,
+            "no unique focused control"
+        );
+        Ok(matches.remove(0))
+    };
+    let target = focused()?;
+    let field = backend.element(&app, &target.1)?;
+    let selection = || -> Result<(i32, i32)> {
+        let state = states(&field)?;
+        let (role,): (u32,) = field.method_call(ACCESSIBLE, "GetRole", ())?;
+        ensure!(
+            role != 40
+                && has(&state, FOCUSED)
+                && has(&state, SHOWING)
+                && !has(&state, DEFUNCT)
+                && !has(&state, STALE),
+            "invalid text control"
+        );
+        let (count,): (i32,) = field.method_call(TEXT, "GetNSelections", ())?;
+        ensure!(count == 1, "select one text range");
+        Ok(field.method_call(TEXT, "GetSelection", (0i32,))?)
+    };
+    let (start, end) = selection()?;
+    ensure!(
+        start >= 0 && end > start && end - start <= 16384,
+        "invalid selection size"
+    );
+    let (text,): (String,) = field.method_call(TEXT, "GetText", (start, end))?;
+    ensure!(
+        text.len() <= 16384
+            && text.chars().count() == (end - start) as usize
+            && !text.trim().is_empty()
+            && selection()? == (start, end)
+            && focused()? == target
+            && has(&states(&view)?, ACTIVE)
+            && foreground_pid()? == pid,
+        "selection changed or invalid"
+    );
+    Ok(text)
+}
+
 fn bounds(e: &Element<'_>) -> Option<Value> {
     // ATSPI_COORD_TYPE_SCREEN is zero. Some toolkits return i32::MIN
     // for virtual/off-screen elements even when the method succeeds.

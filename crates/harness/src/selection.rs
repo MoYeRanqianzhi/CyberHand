@@ -49,7 +49,8 @@ impl App {
                     #[cfg(windows)]
                     let text = cyberhand_computer_use::access::selected_text(source.handle);
                     #[cfg(target_os = "linux")]
-                    let text = crate::clipboard::selected_text(source.target);
+                    let text = crate::clipboard::selected_text(source.target)
+                        .or_else(|_| cyberhand_computer_use::access::selected_text(source.target));
                     text.map(Clip::Text)
                 } else {
                     selected(source).map(Clip::Files)

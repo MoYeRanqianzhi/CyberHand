@@ -308,7 +308,7 @@ chh tasks
 ### 附件与回答
 
 - 用 `/move` 进入键盘移动模式，方向键移动浮窗，按住 Shift 微调，Tab 切换屏幕，Home 回到底部默认位置，Enter 确认，Esc 还原。下次唤出仍跟随指针所在屏幕。
-- 在其他应用选中文字后唤出输入框，用 `/quote` 将选择作为可编辑的引文插入光标处。`/selected` 则读取之前文件视图中的文件选择。两者均不会模拟复制、改写剪贴板或发送草稿。Windows 文字控件需提供 UI Automation 文本选区，密码框不可用。X11 需要目标窗口提供 PRIMARY 文字。可在 `/shortcuts` 设置直接引用快捷键，`quote` 沿用 `wake` 的键序列格式，默认不绑定。
+- 在其他应用选中文字后唤出输入框，用 `/quote` 将选择作为可编辑的引文插入光标处。`/selected` 则读取之前文件视图中的文件选择。两者均不会模拟复制、改写剪贴板或发送草稿。Windows 文字控件需提供 UI Automation 文本选区。X11 优先读取目标窗口的 PRIMARY 文字。GTK 等应用用隐藏窗口持有选区时，Harness 会通过 AT-SPI 获取当前焦点控件的一段选文。无障碍接口不读取密码框。可在 `/shortcuts` 设置直接引用快捷键，`quote` 沿用 `wake` 的键序列格式，默认不绑定。
 - `/snip` 暂时隐藏输入框，冻结指针所在屏幕。拖选区域，或用方向键定位并按两次 Enter 标出对角。Shift 每次移动 10 像素，Ctrl 移动 100 像素，Home 和 End 跳到左上角和右下角，Tab 切换显示器。Esc 或右键取消。选区作为 PNG 插入草稿，发送前只在内存中保留。可在 `/shortcuts` 绑定 `snip`，默认不绑定。
 - 没有菜单时，Tab 和 Shift+Tab 依次选中并预览附件，Alt+左右键调整顺序。文字和回答中的纯文本选区可用 Ctrl+C 复制、Ctrl+X 剪切。显示结果时用 PageUp 和 PageDown 滚动，Ctrl+Shift+C 复制文件路径，连续按可轮换文件。
 - 输入 **@** 选择文件，或在空白输入框用上下键复用当前会话的文字。可用 **Ctrl+V** 粘贴文字、图片或文件，也可以拖入文件。按 **Alt+Shift+X** 添加前台文件管理器选中的文件。Windows 支持资源管理器和桌面。Linux 要求前台窗口通过 X11 PRIMARY 提供本地文件 URI。选区快捷键不会模拟复制或改写剪贴板。
@@ -1152,6 +1152,16 @@ python -B tests/harness.py target/release/cyberhand.exe target/release/cyberhand
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
   cargo test --locked -p cyberhand-harness --test tray -- --ignored
+```
+
+要验证 GTK 的隐藏选区窗口、中文选区、空选区和密码框，可在安装了 GTK 3、AT-SPI 与 IceWM 的环境单独运行 [选区测试](tests/harness_selection.py)。
+
+```sh
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- bash -e -c '
+  icewm >/dev/null 2>&1 &
+  sleep 1
+  python3 -B tests/harness_selection.py target/release/cyberhand target/release/cyberhand-harness --xvfb
+'
 ```
 
 `--samples` 控制重复唤回次数，`--idle` 设置两段空闲观察的秒数。首次启动在 Windows 计时到窗口可见，在 Xvfb 计时到窗口获得焦点。快捷键唤回从长连接发起输入前的检查计时到确认焦点，分别记录后台首次唤回、连续唤回和空闲后唤回。这些时间不包括显示器实际完成刷新的等待。Xvfb 测试需要 `setxkbmap`，会在独立显示服务上切换美式、德式、俄式布局，并核对快捷键恢复。
