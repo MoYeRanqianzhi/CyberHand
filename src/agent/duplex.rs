@@ -154,6 +154,13 @@ struct Pending {
     turn: Turn,
 }
 
+// A barge-in can invalidate provider-only state without exhausting the
+// budget or losing connectivity. Do not summarize or back off in that case.
+enum Restart {
+    Restore,
+    Compact(Option<Pending>),
+}
+
 #[derive(Default)]
 struct Turn {
     chain: usize,
@@ -442,17 +449,18 @@ impl Route {
             let since = tokio::time::Instant::now();
             let result = tokio::select! {
                 biased;
-                result = upload(tx,receive,&mut frames,&sent,prefix,resume) => result.map(|_|None),
+                result = upload(tx,receive,&mut frames,&sent,prefix,resume) => result,
                 result = call.listen(host,self) => result,
             };
             if since.elapsed() >= Duration::from_secs(30) {
                 retries = 0;
             }
-            let compact = match result {
-                Ok(next) => {
+            let (compact, disconnected) = match result {
+                Ok(Restart::Restore) => (false, false),
+                Ok(Restart::Compact(next)) => {
                     pending = next;
                     retries = 0;
-                    true
+                    (true, false)
                 }
                 Err(e) if e.is::<cyberhand_model_api::DuplexDisconnected>() => {
                     // A committed utterance may still be waiting behind
@@ -466,14 +474,14 @@ impl Route {
                     } else {
                         call.record_interruption(host)?;
                     }
-                    false
+                    (false, true)
                 }
                 Err(e) => return Err(e),
             };
             drop(call);
             device.buffer();
             let restore = async {
-                let mut delayed = !compact;
+                let mut delayed = disconnected;
                 let mut summarize = compact;
                 loop {
                     if delayed {
@@ -555,7 +563,7 @@ async fn upload(
     sent: &Cell<u64>,
     prefix: Vec<u8>,
     resume: Option<DuplexContinuation>,
-) -> Result<()> {
+) -> Result<Restart> {
     let mut samples = 0;
     for chunk in prefix.chunks(32_000) {
         tx.audio(samples, chunk).await?;
@@ -660,12 +668,18 @@ impl Call<'_> {
         Ok(history)
     }
 
-    fn interrupt(&mut self, host: &mut Host, event: DuplexEvent) -> Result<()> {
+    /// Return true if the caller must discard this socket before the
+    /// interrupting speech can be committed. Keep its local start sample.
+    fn interrupt(&mut self, host: &mut Host, event: DuplexEvent) -> Result<bool> {
         let history = self.record_interruption(host)?;
         match event {
             DuplexEvent::Speaking { start_ms } => self.device.speaking(start_ms)?,
             DuplexEvent::Interrupted => (),
             _ => bail!("unexpected duplex event during playback or tool execution"),
+        }
+        if self.rx.needs_restore() {
+            host.next_media.clear();
+            return Ok(true);
         }
         if let Some(item) = self.rx.retract()? {
             if let Some(played) = &history {
@@ -677,7 +691,7 @@ impl Call<'_> {
             }
             self.enqueue(Upload::Retract(item, history))?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn enqueue(&self, packet: Upload) -> Result<()> {
@@ -726,7 +740,7 @@ impl Call<'_> {
                 >= route.threshold
     }
 
-    async fn listen(&mut self, host: &mut Host, route: &Route) -> Result<Option<Pending>> {
+    async fn listen(&mut self, host: &mut Host, route: &Route) -> Result<Restart> {
         loop {
             let event = self
                 .event(self.turn.is_some())
@@ -734,7 +748,9 @@ impl Call<'_> {
                 .context("unexpected speaker completion")?;
             match event {
                 DuplexEvent::Speaking { .. } | DuplexEvent::Interrupted => {
-                    self.interrupt(host, event)?;
+                    if self.interrupt(host, event)? {
+                        return Ok(Restart::Restore);
+                    }
                 }
                 DuplexEvent::ContextFull(ticket) => {
                     // The provider can tokenize audio and frames more
@@ -746,7 +762,7 @@ impl Call<'_> {
                         .context("missing rejected duplex request")?;
                     ensure!(!turn.overflowed, "duplex context full after compaction");
                     turn.overflowed = true;
-                    return Ok(Some(Pending { ticket, turn }));
+                    return Ok(Restart::Compact(Some(Pending { ticket, turn })));
                 }
                 DuplexEvent::Committed { end_ms, reply } => {
                     let wav = self.device.commit(end_ms)?;
@@ -772,10 +788,10 @@ impl Call<'_> {
                         &part,
                     )?;
                     if self.needs_compaction(host, route) {
-                        return Ok(Some(Pending {
+                        return Ok(Restart::Compact(Some(Pending {
                             ticket: self.rx.checkpoint(reply)?,
                             turn: Turn::default(),
-                        }));
+                        })));
                     }
                     self.enqueue(Upload::Results(reply, vec![]))?;
                     self.turn = Some(Turn::default());
@@ -820,7 +836,9 @@ impl Call<'_> {
                         // Barge-in here revokes the entire unstarted batch.
                         self.device.finish();
                         if let Some(event) = self.event(false).await? {
-                            self.interrupt(host, event)?;
+                            if self.interrupt(host, event)? {
+                                return Ok(Restart::Restore);
+                            }
                             continue;
                         }
                         self.rx.delivered();
@@ -831,7 +849,7 @@ impl Call<'_> {
                                 json!({"run":host.metrics}),
                             )?;
                             if self.needs_compaction(host, route) {
-                                return Ok(None);
+                                return Ok(Restart::Compact(None));
                             }
                             continue;
                         }
@@ -848,7 +866,7 @@ impl Call<'_> {
                             // The journal retains the intent and uncertainty.
                             let event = interruption?.context("unexpected speaker completion during tool")?;
                             self.interrupt(host, event)?;
-                            continue;
+                            return Ok(Restart::Restore);
                         }
                         result=Self::execute(host,&route.tools,&calls)=>result?,
                     };
@@ -861,10 +879,10 @@ impl Call<'_> {
                     // window. Check before sending any results or asking
                     // for another generation, not only after playback.
                     if self.needs_compaction(host, route) {
-                        return Ok(Some(Pending {
+                        return Ok(Restart::Compact(Some(Pending {
                             ticket: self.rx.checkpoint(batch)?,
                             turn,
-                        }));
+                        })));
                     }
                     self.enqueue(Upload::Results(batch, result))?;
                     self.turn = Some(turn);

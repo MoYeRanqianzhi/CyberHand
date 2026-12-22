@@ -673,6 +673,12 @@ mod loopback {
     }
 
     #[tokio::test]
+    #[ignore = "requires a desktop session for a foreground wait"]
+    async fn duplex_barge_in_aborts_a_running_tool_before_the_next_action() -> Result<()> {
+        exercise(Scenario::RunningTool).await
+    }
+
+    #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_checks_budget_before_continuing_an_executed_tool() -> Result<()> {
         exercise(Scenario::ToolBudget).await
@@ -739,6 +745,7 @@ mod loopback {
     enum Scenario {
         Interrupt,
         Preamble,
+        RunningTool,
         ToolBudget,
         Overflow,
         RepeatedOverflow,
@@ -1099,6 +1106,10 @@ mod loopback {
                     output.push(json!({"type":"message","role":"assistant","id":"item-b","status":"completed",
                         "content":[{"type":"audio","transcript":"I will write a note."}]}));
                 }
+                if scenario == Scenario::RunningTool {
+                    output.push(json!({"type":"function_call","status":"completed","call_id":"hold","name":"computer_use",
+                        "arguments":json!({"actions":[{"type":"wait","ms":3000}]}).to_string()}));
+                }
                 output.push(json!({"type":"function_call","status":"completed","call_id":"file","name":"write",
                     "arguments":json!({"path":"note.txt","content":"blue"}).to_string()}));
                 send(&mut ws,json!({"type":"response.done","response":{"id":"b","status":"completed",
@@ -1107,23 +1118,76 @@ mod loopback {
             if preamble {
                 assert_eq!(observed.recv().await, Some("playing"));
                 assert_eq!(observed.recv().await, Some("draining"));
-                if scenario == Scenario::Preamble {
-                    tick.send(Some(3)).await?;
-                    assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
-                    send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"cancel","audio_start_ms":80})).await?;
-                    assert_eq!(observed.recv().await, Some("cancelled"));
-                    let deletion = read(&mut ws).await?;
-                    assert_eq!(deletion["item_id"], "item-b");
-                    send(
-                        &mut ws,
-                        json!({"type":"conversation.item.deleted","item_id":"item-b"}),
-                    )
-                    .await?;
-                    confirm_playback(&mut ws).await?;
-                    control.stop();
-                    return Ok(());
+                if scenario != Scenario::Preamble {
+                    tick.send(None).await?;
                 }
+            }
+            if matches!(scenario, Scenario::Preamble | Scenario::RunningTool) {
+                if scenario == Scenario::RunningTool {
+                    timeout(Duration::from_secs(2), async {
+                        while !control.tasks().iter().any(|t| t.tool == "computer_use") {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await?;
+                }
+                tick.send(Some(3)).await?;
+                assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+                send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":"cancel","audio_start_ms":80})).await?;
+                if scenario == Scenario::Preamble {
+                    assert_eq!(observed.recv().await, Some("cancelled"));
+                }
+                assert_eq!(observed.recv().await, Some("buffering"));
+                assert!(control.tasks().is_empty());
+                // Dropping the old socket retires its orphaned function
+                // calls even when the provider already generated them.
+                assert!(matches!(
+                    ws.next().await,
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                ));
+                let mut fresh = accept_async(server.accept().await?.0).await?;
+                send(&mut fresh, json!({"type":"session.created"})).await?;
+                let mut setup = read(&mut fresh).await?["session"].clone();
+                assert!(setup["turn_detection"].is_null());
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":setup}),
+                )
+                .await?;
+                let mut uncertain = false;
+                loop {
+                    let e = read(&mut fresh).await?;
+                    if e["type"] == "session.update" {
+                        setup["turn_detection"] = e["session"]["turn_detection"].clone();
+                        break;
+                    }
+                    let history = e.to_string();
+                    assert!(!history.contains("note.txt") && !history.contains("I will write"));
+                    assert_ne!(e["item"]["type"], "function_call");
+                    uncertain |= history.contains("Incomplete exchange");
+                }
+                assert_eq!(uncertain, scenario == Scenario::RunningTool);
+                send(
+                    &mut fresh,
+                    json!({"type":"session.updated","session":setup}),
+                )
+                .await?;
+                assert_eq!(observed.recv().await, Some("resumed"));
+                assert!(
+                    read(&mut fresh).await?["audio"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("AwADAAMA")
+                );
+                turn(&mut fresh, "new", 0).await?;
+                speech(&mut fresh, "new", "cancel acknowledged", 55).await?;
+                assert_eq!(observed.recv().await, Some("playing"));
+                assert_eq!(observed.recv().await, Some("draining"));
                 tick.send(None).await?;
+                tick.send(Some(4)).await?;
+                assert_eq!(read(&mut fresh).await?["type"], "input_audio_buffer.append");
+                control.stop();
+                return Ok(());
             }
             if overflow {
                 let result = read(&mut ws).await?;
@@ -1345,11 +1409,19 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
-        if scenario == Scenario::Preamble {
+        if matches!(scenario, Scenario::Preamble | Scenario::RunningTool) {
             let id = report["session"].as_str().unwrap();
             let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
-            assert_eq!(log.matches(r#""playback":true"#).count(), 2);
-            assert!(!log.contains("I will write") && !log.contains(r#""role":"intent""#));
+            assert_eq!(
+                log.matches(r#""playback":true"#).count(),
+                if scenario == Scenario::Preamble { 2 } else { 1 }
+            );
+            assert_eq!(
+                log.contains(r#""role":"intent""#),
+                scenario == Scenario::RunningTool
+            );
+            assert!(log.contains("cancel acknowledged") && !log.contains("I will write"));
+            assert_eq!(report["compactions"], 0);
             assert!(
                 !home
                     .path()

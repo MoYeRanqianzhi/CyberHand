@@ -336,6 +336,14 @@ impl DuplexOutput {
         self.turns.playback = None;
     }
 
+    /// An interrupted tool batch can leave a function call without a
+    /// matching output, or a partially sent list of outputs. A message
+    /// deletion cannot repair those items. Rebuild from the local receipts
+    /// before answering, just as for an unidentified assistant message.
+    pub fn needs_restore(&self) -> bool {
+        self.turns.pending_tools || self.turns.playback == Some(None)
+    }
+
     /// Mark the pending message for deletion. Missing identity requires a
     /// fresh connection built from the journal, never a guessed item ID.
     pub fn retract(&mut self) -> Result<Option<DuplexRemoval>> {
@@ -401,6 +409,7 @@ struct Turns {
     deleting: Option<(String, oneshot::Sender<()>)>,
     receipts: Option<mpsc::Sender<[u8; 32]>>,
     continuation: Option<oneshot::Receiver<()>>,
+    pending_tools: bool,
 }
 
 struct Generation {
@@ -448,6 +457,7 @@ impl Turns {
     fn authorize(&mut self, calls: Vec<String>) -> DuplexContinuation {
         let (ready, rx) = oneshot::channel();
         self.continuation = Some(rx);
+        self.pending_tools = !calls.is_empty();
         DuplexContinuation {
             owner: self.owner.clone(),
             calls,
@@ -552,6 +562,9 @@ impl Turns {
                         !self.correcting() && self.retire() == Some(true),
                         "unsolicited duplex response"
                     );
+                    // Acceptance of the continuation is the first proof
+                    // that every tool result reached the service.
+                    self.pending_tools = false;
                     self.generation = Some(Generation {
                         id: id.into(),
                         audio_bytes: 0,
