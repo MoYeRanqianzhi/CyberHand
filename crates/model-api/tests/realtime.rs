@@ -1,0 +1,285 @@
+//! A loopback peer exercises actual WebSocket upgrades and manual turn
+//! boundaries. No credentials, devices or cloud account are required.
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cyberhand_config::Model;
+use cyberhand_model_api::{
+    Client, Event, Exchange, Part, Prompt, Speech, Tool, speech::Transcriber,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{
+    WebSocketStream, accept_hdr_async,
+    tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+    },
+};
+
+type Peer = WebSocketStream<TcpStream>;
+
+async fn fixture() -> Result<(TcpListener, Model)> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let model = serde_json::from_value(
+        json!({"id":"region/omni&v","type":"omni","api":"qwen-realtime",
+        "base_url":format!("ws://{}/gateway/realtime",server.local_addr()?),"tools":true,
+        "input":["text","image","audio","video"],"output":["text","audio"]}),
+    )?;
+    Ok((server, model))
+}
+
+async fn send(ws: &mut Peer, data: Value) -> Result<()> {
+    ws.send(Message::Text(data.to_string().into())).await?;
+    Ok(())
+}
+
+async fn read(ws: &mut Peer) -> Result<Value> {
+    let data = ws.next().await.unwrap()?;
+    let event: Value = serde_json::from_str(data.to_text()?)?;
+    assert!(event["event_id"].is_string());
+    Ok(event)
+}
+
+async fn accept(server: &TcpListener) -> Result<(Peer, Value)> {
+    let mut ws = accept_hdr_async(server.accept().await?.0, |req: &Request, r: Response| {
+        assert_eq!(
+            req.uri().to_string(),
+            "/gateway/realtime?model=region%2Fomni%26v"
+        );
+        assert_eq!(req.headers()["authorization"], "Bearer test");
+        Ok(r)
+    })
+    .await?;
+    send(&mut ws, json!({"type":"session.created"})).await?;
+    let settings = update(&mut ws).await?;
+    Ok((ws, settings))
+}
+
+async fn update(ws: &mut Peer) -> Result<Value> {
+    let update = read(ws).await?;
+    assert_eq!(update["type"], "session.update");
+    let s = &update["session"];
+    for name in ["input_audio_transcription", "turn_detection"] {
+        assert_eq!(s.get(name), Some(&Value::Null));
+    }
+    send(ws, json!({"type":"session.updated","session":s})).await?;
+    Ok(s.clone())
+}
+
+async fn generate(ws: &mut Peer) -> Result<()> {
+    assert_eq!(read(ws).await?["type"], "response.create");
+    send(ws, json!({"type":"response.created","response":{"id":"r"}})).await
+}
+
+fn done(item: Value) -> Value {
+    json!({"type":"response.done","response":{"id":"r","status":"completed","output":[item],
+        "usage":{"input_tokens":103,"output_tokens":7,"input_tokens_details":{"cached_tokens":18}}}})
+}
+
+fn message(kind: &str) -> Value {
+    json!({"type":"message","status":"completed","role":"assistant","content":[{"type":kind,"text":"原文"}]})
+}
+
+fn call() -> Value {
+    json!({"type":"function_call","status":"completed","name":"show","call_id":"c1","arguments":"{}"})
+}
+
+fn clip() -> Vec<u8> {
+    let mut wav=b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0".to_vec();
+    wav.extend([1, 2, 3, 4]);
+    wav
+}
+
+#[tokio::test]
+async fn speech_stays_separate_and_requires_both_terminal_events() -> Result<()> {
+    let (server, m) = fixture().await?;
+    for complete in [true, false] {
+        let peer = async {
+            let (mut ws, s) = accept(&server).await?;
+            assert_eq!(s["modalities"], json!(["text", "audio"]));
+            assert_eq!(s["voice"], "Tina");
+            assert_eq!(s["output_audio_format"], "pcm");
+            assert!(s.get("tools").is_none());
+            assert_eq!(
+                read(&mut ws).await?["item"]["content"][0]["text"],
+                "蓝色列车"
+            );
+            generate(&mut ws).await?;
+            send(&mut ws,json!({"type":"response.audio_transcript.delta","response_id":"r","delta":"ignored"})).await?;
+            for data in [vec![1], vec![2, 3, 4]] {
+                send(&mut ws,json!({"type":"response.audio.delta","response_id":"r","delta":STANDARD.encode(data)})).await?;
+            }
+            if complete {
+                send(
+                    &mut ws,
+                    json!({"type":"response.audio.done","response_id":"r"}),
+                )
+                .await?;
+            }
+            send(&mut ws, done(message("audio"))).await
+        };
+        let user = async {
+            let mut pcm = Speech::start(&m, Some("test"), "Tina", "蓝色列车").await?;
+            assert_eq!(pcm.sample_rate(), 24000);
+            assert_eq!(pcm.next_pcm().await?, Some(vec![1, 2, 3, 4]));
+            let end = pcm.next_pcm().await;
+            if complete {
+                assert!(end?.is_none())
+            } else {
+                assert!(end.is_err())
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(peer, user)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dictation_never_inserts_partial_refused_or_unrelated_results() -> Result<()> {
+    let (server, m) = fixture().await?;
+    let t = Transcriber::new(&m)?;
+    let mut mismatch = done(message("text"));
+    mismatch["response"]["id"] = json!("wrong");
+    let mut interrupted = done(message("text"));
+    interrupted["response"]["status"] = json!("cancelled");
+    for (n, end) in [
+        done(message("text")),
+        done(call()),
+        done(message("refusal")),
+        mismatch,
+        interrupted,
+        json!({"type":"error","error":{"message":"private recording"}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let peer = async {
+            let (mut ws, s) = accept(&server).await?;
+            assert_eq!(s["modalities"], json!(["text"]));
+            assert!(s.get("tools").is_none());
+            assert_eq!(read(&mut ws).await?["audio"], "AQIDBA==");
+            assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
+            generate(&mut ws).await?;
+            send(
+                &mut ws,
+                json!({"type":"response.text.delta","response_id":"r","delta":"原文"}),
+            )
+            .await?;
+            send(&mut ws, end).await
+        };
+        let clip = clip();
+        let (r, result) = tokio::join!(peer, t.transcribe(Some("test"), &clip));
+        r?;
+        if n == 0 {
+            assert_eq!(result?, "原文");
+        } else {
+            assert!(!result.unwrap_err().to_string().contains("private"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_turns_retain_recordings_and_completed_pairs_without_replaying_actions() -> Result<()>
+{
+    let (server, m) = fixture().await?;
+    let client = Client::for_agent(
+        &m,
+        None,
+        Some("test"),
+        vec![Part::Audio {
+            mime: "audio/wav".into(),
+            data: clip(),
+        }],
+        false,
+    )?;
+    let tools = [Tool {
+        name: "show".into(),
+        description: "Display".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let mut exchanges = VecDeque::new();
+    for second in [false, true] {
+        let peer = async {
+            let (mut ws, s) = accept(&server).await?;
+            assert_eq!(s["modalities"], json!(["text"]));
+            assert_eq!(s["tools"][0]["name"], "show");
+            assert_eq!(s["max_response_output_tokens"], 512);
+            assert_eq!(
+                read(&mut ws).await?["item"]["content"][0]["text"],
+                "Question"
+            );
+            assert_eq!(read(&mut ws).await?["audio"], "AQIDBA==");
+            assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
+            if second {
+                let record = read(&mut ws).await?;
+                assert_eq!(record["item"]["role"], "assistant");
+                let pair: Value =
+                    serde_json::from_str(record["item"]["content"][0]["text"].as_str().unwrap())?;
+                assert_eq!(pair["function_call"]["call_id"], "c1");
+                assert_eq!(pair["function_call_output"]["output"], "delivered");
+            }
+            generate(&mut ws).await?;
+            send(&mut ws,json!({"type":"response.function_call_arguments.done","response_id":"r","arguments":"ignored"})).await?;
+            send(&mut ws, done(if second { message("text") } else { call() })).await
+        };
+        let prompt = Prompt {
+            instructions: "Read",
+            user: "Question",
+            history: &[],
+            exchanges: &exchanges,
+            observation: None,
+            tools: &tools,
+        };
+        let user = async {
+            let mut stream = client.stream_with_limit("s", &prompt, Some(512)).await?;
+            if second {
+                assert!(matches!(stream.next().await?,Event::Text(t) if t=="原文"));
+            }
+            let Event::Done { batch, usage } = stream.next().await? else {
+                panic!()
+            };
+            assert_eq!((usage.input_tokens, usage.cached_input_tokens), (103, 18));
+            assert_eq!(batch.calls.len(), usize::from(!second));
+            Ok::<_, anyhow::Error>(batch)
+        };
+        let (_, batch) = tokio::try_join!(peer, user)?;
+        exchanges.push_back(Exchange::new(
+            batch,
+            String::new(),
+            vec!["delivered".into()],
+        )?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reject_insecure_routes_and_unrepresentable_media_offline() -> Result<()> {
+    let (_, mut m) = fixture().await?;
+    assert!(!m.supports_input(cyberhand_config::Modality::Video));
+    assert!(
+        Part::validate(
+            &[Part::Audio {
+                mime: "audio/wav".into(),
+                data: vec![1]
+            }],
+            &m
+        )
+        .is_err()
+    );
+    for url in [
+        "ws://example.com/v1",
+        "https://example.com",
+        "wss://x:y@example.com/",
+        "wss://example.com/?model=other",
+    ] {
+        m.base_url = url.into();
+        assert!(Client::new(&m, None, None).is_err());
+        assert!(Transcriber::new(&m).is_err());
+        assert!(Speech::validate(&m, "Tina").is_err());
+    }
+    Ok(())
+}

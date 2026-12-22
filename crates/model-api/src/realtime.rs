@@ -1,0 +1,399 @@
+//! Qwen Realtime with explicit, host-controlled turns. Each inference owns
+//! one socket so an expired observation, cancelled turn or compacted prefix
+//! cannot survive in a provider session. No background reader outlives it.
+use super::{
+    Api, Client, Exchange, MAX_RESPONSE, Observation, Part, Prompt, Stream, decode::Decoder,
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cyberhand_config::Model;
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{
+    Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+
+/// Keep the configured WebSocket host and gateway path intact. Only the
+/// model is a query parameter. The key travels in the upgrade header.
+pub(super) fn endpoint(model: &Model) -> Result<(Url, bool)> {
+    let (mut url, local) = super::destination(&model.base_url, None, true)?;
+    url.query_pairs_mut().append_pair("model", &model.id);
+    Ok((url, local))
+}
+
+fn authorization(key: Option<&str>) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    if let Some(key) = key {
+        ensure!(!key.trim().is_empty(), "empty speech credential");
+        let mut value = HeaderValue::from_str(&format!("Bearer {key}"))?;
+        value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, value);
+    }
+    Ok(headers)
+}
+
+pub(super) struct Session {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    deadline: Instant,
+    remaining: usize,
+    response_id: Option<String>,
+}
+
+impl Session {
+    async fn open(url: &Url, headers: HeaderMap, settings: Value, speech: bool) -> Result<Self> {
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .ok()
+            .context("invalid realtime URL")?;
+        request.headers_mut().extend(headers);
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_RESPONSE))
+            .max_frame_size(Some(MAX_RESPONSE));
+        // A single upgrade with no redirects. Neither a rejected handshake
+        // nor a close reason may expose a provider's copy of the prompt.
+        let (socket, _) = timeout(
+            Duration::from_secs(15),
+            connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .context("realtime connection timed out")?
+        .map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(r) => {
+                anyhow::anyhow!("realtime HTTP {}", r.status())
+            }
+            _ => anyhow::anyhow!("realtime connection failed"),
+        })?;
+        let mut session = Self {
+            socket,
+            deadline: Instant::now() + Duration::from_secs(if speech { 630 } else { 120 }),
+            remaining: if speech { 64 << 20 } else { 16 << 20 },
+            response_id: None,
+        };
+        ensure!(
+            session.receive().await?["type"] == "session.created",
+            "missing realtime session"
+        );
+        // Manual mode prevents a pause in a recording from starting a second
+        // generation. Disable the provider's separate automatic ASR as well.
+        session
+            .send(json!({"type":"session.update","session":settings}))
+            .await?;
+        let ack = session.receive().await?;
+        ensure!(
+            ack["type"] == "session.updated"
+                && ack["session"]["turn_detection"].is_null()
+                && ack["session"]["input_audio_transcription"].is_null()
+                && ack["session"]["modalities"] == settings["modalities"],
+            "unexpected realtime session settings"
+        );
+        Ok(session)
+    }
+
+    async fn send(&mut self, mut event: Value) -> Result<()> {
+        event["event_id"] = json!(uuid::Uuid::new_v4().simple().to_string());
+        timeout_at(
+            self.deadline,
+            self.socket.send(Message::Text(event.to_string().into())),
+        )
+        .await
+        .context("realtime upload timed out")?
+        .ok()
+        .context("realtime send failed")
+    }
+
+    async fn receive(&mut self) -> Result<Value> {
+        loop {
+            let deadline = self.deadline.min(Instant::now() + Duration::from_secs(30));
+            let message = timeout_at(deadline, self.socket.next())
+                .await
+                .context("realtime read timed out")?
+                .and_then(Result::ok)
+                .context("realtime stream interrupted")?;
+            self.remaining = self
+                .remaining
+                .checked_sub(message.len() + 1)
+                .context("oversized realtime stream")?;
+            let data = match message {
+                Message::Text(data) => data,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => bail!("unexpected end of realtime stream"),
+            };
+            let event: Value = serde_json::from_str(&data)
+                .ok()
+                .context("invalid realtime event")?;
+            ensure!(event["type"].is_string(), "missing realtime event type");
+            if event["type"] == "error" || !event["error"].is_null() {
+                if super::decode::overflow(&event["error"]) {
+                    return Err(super::ContextOverflow.into());
+                }
+                bail!("realtime service rejected request");
+            }
+            return Ok(event);
+        }
+    }
+
+    /// Item acknowledgements can include the original user message. Only
+    /// events for this generation can feed text, tool and audio decoders.
+    pub(super) async fn event(&mut self) -> Result<Value> {
+        loop {
+            let event = self.receive().await?;
+            let kind = event["type"].as_str().unwrap();
+            if !kind.starts_with("response.") {
+                continue;
+            }
+            if kind == "response.created" {
+                ensure!(
+                    self.response_id.is_none(),
+                    "unexpected second realtime response"
+                );
+                self.response_id = Some(
+                    event["response"]["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 512)
+                        .context("missing realtime response ID")?
+                        .to_owned(),
+                );
+                continue;
+            }
+            let id = self
+                .response_id
+                .as_deref()
+                .context("missing realtime response")?;
+            if kind == "response.done" {
+                let r = &event["response"];
+                ensure!(
+                    r["id"] == id && r["status"] == "completed" && r["error"].is_null(),
+                    "realtime response interrupted"
+                );
+            } else {
+                ensure!(
+                    event["response_id"] == id,
+                    "unexpected realtime response ID"
+                );
+            }
+            return Ok(event);
+        }
+    }
+
+    async fn text(&mut self, role: &str, text: &str) -> Result<()> {
+        // Even replayed assistant messages need input_text. The service
+        // acknowledges an output-style text part but omits it from context.
+        self.send(json!({"type":"conversation.item.create","item":{
+            "type":"message","role":role,"content":[{"type":"input_text","text":text}]
+        }}))
+        .await
+    }
+
+    async fn audio(&mut self, pcm: &[u8]) -> Result<()> {
+        // One second per append keeps Base64 allocations independent of the
+        // take length. Commit once so silence cannot split the user's turn.
+        for chunk in pcm.chunks(32_000) {
+            self.send(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)}))
+                .await?;
+        }
+        self.send(json!({"type":"input_audio_buffer.commit"})).await
+    }
+
+    async fn image(&mut self, data: &[u8]) -> Result<()> {
+        // This API treats a still frame as video synchronized with audio.
+        // A short synthetic silent interval opens the buffer without ever
+        // starting a microphone or mixing an image into a real recording.
+        self.send(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;6400])}))
+            .await?;
+        self.send(json!({"type":"input_image_buffer.append","image":STANDARD.encode(data)}))
+            .await?;
+        self.send(json!({"type":"input_audio_buffer.commit"})).await
+    }
+
+    async fn parts(&mut self, parts: &[Arc<Part>]) -> Result<()> {
+        for part in parts {
+            match part.as_ref() {
+                Part::Text { text } | Part::Document { text } => self.text("user", text).await?,
+                Part::Image { data, .. } => self.image(data).await?,
+                Part::Audio { data, .. } => {
+                    self.audio(super::speech::recording(data, 600)?).await?
+                }
+                Part::Video { .. } => bail!("qwen-realtime does not accept video files"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn exchange(&mut self, exchange: &Exchange) -> Result<()> {
+        if let Some(turn) = &exchange.turn {
+            if !turn.text.is_empty() {
+                self.text("assistant", &turn.text).await?;
+            }
+            if turn.batch.calls.is_empty() {
+                self.text("user", &turn.outputs[0]).await?;
+            } else {
+                // Qwen rejects function_call_output for IDs issued on another
+                // socket. Replay completed pairs as a quoted historical record,
+                // never a fresh invocation or a user instruction.
+                for (call, output) in turn.batch.calls.iter().zip(&turn.outputs) {
+                    let record = json!({
+                        "function_call":{"call_id":call.id,"name":call.name,"arguments":call.arguments},
+                        "function_call_output":{"call_id":call.id,"output":output}
+                    });
+                    self.text("assistant", &record.to_string()).await?;
+                }
+            }
+        }
+        self.parts(&exchange.input).await
+    }
+
+    async fn generate(mut self) -> Result<Self> {
+        self.send(json!({"type":"response.create"})).await?;
+        Ok(self)
+    }
+}
+
+fn settings(instructions: &str) -> Value {
+    json!({"instructions":instructions,"modalities":["text"],"turn_detection":null,
+        "input_audio_format":"pcm","input_audio_transcription":null})
+}
+
+pub(super) async fn turn(
+    client: &Client,
+    id: &str,
+    p: &Prompt<'_>,
+    limit: Option<u32>,
+) -> Result<Stream> {
+    ensure!(!p.user.trim().is_empty(), "empty user message");
+    ensure!(
+        !client.search,
+        "qwen-realtime does not support hosted search"
+    );
+    let mut config = settings(p.instructions);
+    if let Some(n) = limit {
+        config["max_response_output_tokens"] = json!(n);
+    }
+    if !p.tools.is_empty() {
+        config["tools"] = Value::Array(p.tools.iter().map(|t| json!({
+            "type":"function","name":t.name,"description":t.description,"parameters":t.parameters
+        })).collect());
+    }
+    let mut session = Session::open(client.endpoint(), client.headers(id)?, config, false).await?;
+    session.text("user", p.user).await?;
+    for exchange in p.history {
+        session.exchange(exchange).await?;
+    }
+    if !p.tools.is_empty() {
+        session.parts(client.input()).await?;
+    }
+    for exchange in p.exchanges {
+        session.exchange(exchange).await?;
+    }
+    match p.observation {
+        Some(Observation::Text(text)) => session.text("user", text).await?,
+        Some(Observation::Parts(parts)) => session.parts(parts).await?,
+        Some(Observation::Jpeg(data)) => session.image(data).await?,
+        None => {}
+    }
+    Ok(Stream::realtime(
+        session.generate().await?,
+        Decoder::new(Api::QwenRealtime),
+    ))
+}
+
+pub(super) async fn dictate(
+    url: &Url,
+    key: Option<&str>,
+    instructions: &str,
+    pcm: &[u8],
+) -> Result<Stream> {
+    let mut session =
+        Session::open(url, authorization(key)?, settings(instructions), false).await?;
+    session.audio(pcm).await?;
+    Ok(Stream::realtime(
+        session.generate().await?,
+        Decoder::text_only(Api::QwenRealtime),
+    ))
+}
+
+/// Only explicit read-aloud requests may enable audio. Transcript events
+/// are not spoken or exposed as model text. Require both the end of the
+/// audio part and a successful response before reporting delivery.
+pub(super) struct Audio {
+    session: Session,
+    audio_done: bool,
+    finished: bool,
+}
+
+impl Audio {
+    pub(super) async fn start(
+        url: &Url,
+        key: Option<&str>,
+        voice: &str,
+        text: &str,
+    ) -> Result<Self> {
+        let mut config = settings(super::speech::READ_ALOUD);
+        config["modalities"] = json!(["text", "audio"]);
+        config["voice"] = json!(voice);
+        config["output_audio_format"] = json!("pcm");
+        let mut session = Session::open(url, authorization(key)?, config, true).await?;
+        session.text("user", text).await?;
+        Ok(Self {
+            session: session.generate().await?,
+            audio_done: false,
+            finished: false,
+        })
+    }
+
+    pub(super) async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        while !self.finished {
+            let event = self.session.event().await?;
+            match event["type"].as_str() {
+                Some("response.audio.delta") if !self.audio_done => {
+                    let encoded = event["delta"].as_str().context("invalid realtime audio")?;
+                    let bytes = STANDARD
+                        .decode(encoded)
+                        .ok()
+                        .context("invalid realtime audio")?;
+                    if !bytes.is_empty() {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Some("response.audio.done") if !self.audio_done => self.audio_done = true,
+                Some("response.done") => {
+                    let items = event["response"]["output"]
+                        .as_array()
+                        .context("missing speech output")?;
+                    ensure!(
+                        self.audio_done
+                            && items.len() == 1
+                            && items[0]["type"] == "message"
+                            && items[0]["role"] == "assistant"
+                            && items[0]["status"] == "completed"
+                            && super::decode::standalone_reply(&items[0])
+                            && items[0]["content"].as_array().is_some_and(
+                                |parts| parts.len() == 1 && parts[0]["type"] == "audio"
+                            ),
+                        "incomplete realtime speech"
+                    );
+                    self.finished = true;
+                }
+                Some(
+                    "response.audio.delta"
+                    | "response.audio.done"
+                    | "response.refusal.delta"
+                    | "response.refusal.done"
+                    | "response.function_call_arguments.delta",
+                ) => bail!("unexpected realtime speech event"),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}

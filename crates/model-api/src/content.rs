@@ -136,8 +136,11 @@ impl Part {
             }
             .into());
         }
+        let realtime = model.api == cyberhand_config::Api::Language(Api::QwenRealtime);
         let valid = match kind {
             Modality::Text => true,
+            Modality::Image if realtime => matches!(mime, "image/jpeg" | "image/png"),
+            Modality::Audio if realtime => mime == "audio/wav",
             Modality::Image => matches!(
                 mime,
                 "image/jpeg" | "image/png" | "image/webp" | "image/gif"
@@ -172,6 +175,11 @@ impl Part {
                 | Self::Video { mime, data } => (mime.as_str(), data.len()),
             };
             Self::check_input(model, index, part.modality(), mime)?;
+            if model.api == cyberhand_config::Api::Language(Api::QwenRealtime)
+                && let Self::Audio { data, .. } = part
+            {
+                super::speech::recording(data, 600)?;
+            }
             ensure!(len > 0, "empty content at content[{index}]");
             size = size.saturating_add(len);
             ensure!(size <= 32 << 20, "message exceeds 32 MiB");
@@ -212,6 +220,7 @@ fn url(mime: &str, data: &[u8]) -> String {
 
 pub(super) fn image(api: Api, mime: &str, data: &[u8]) -> Value {
     match api {
+        Api::QwenRealtime => unreachable!("Realtime uses the image buffer"),
         Api::OpenaiCompletions => json!({"type":"image_url","image_url":{"url":url(mime,data)}}),
         Api::OpenaiResponses => json!({"type":"input_image","image_url":url(mime,data)}),
         Api::AnthropicMessages => {
@@ -294,6 +303,7 @@ mod tests {
         ] {
             model.api = cyberhand_config::Api::Language(api);
             let count = match api {
+                Api::QwenRealtime => unreachable!(),
                 Api::AnthropicMessages => 2,
                 Api::OpenaiResponses => 3,
                 Api::OpenaiCompletions => 4,
@@ -333,6 +343,7 @@ mod tests {
                 assert!(body.get("modalities").is_none());
             }
             let values = match api {
+                Api::QwenRealtime => unreachable!(),
                 Api::OpenaiResponses => &body["input"][1],
                 Api::OpenaiCompletions => &body["messages"][2],
                 Api::AnthropicMessages => &body["messages"][1],
@@ -342,6 +353,7 @@ mod tests {
             assert_eq!(content[0]["text"], "Question");
             assert!(content[1].to_string().contains("AQID"));
             match api {
+                Api::QwenRealtime => unreachable!(),
                 Api::OpenaiResponses => {
                     assert_eq!(content[2]["audio_url"], "data:audio/wav;base64,BAUG")
                 }

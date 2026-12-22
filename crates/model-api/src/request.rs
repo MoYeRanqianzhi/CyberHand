@@ -44,6 +44,7 @@ impl Client {
         }
         let pairs = batch.calls.iter().zip(&turn.outputs);
         match self.api {
+            Api::QwenRealtime => unreachable!("Realtime streams history directly"),
             Api::OpenaiCompletions => {
                 let calls: Vec<_> = batch
                     .calls
@@ -147,6 +148,7 @@ impl Client {
         // Ordering and resource exclusion are properties of the host.
         if !p.tools.is_empty() {
             body["tools"]=Value::Array(p.tools.iter().map(|tool| match self.api {
+                Api::QwenRealtime => unreachable!(),
                 Api::OpenaiCompletions => json!({"type":"function","function":tool}),
                 // With optional arguments a strict schema would require
                 // every omitted property to be explicitly supplied as null.
@@ -156,6 +158,7 @@ impl Client {
             }).collect());
         }
         match self.api {
+            Api::QwenRealtime => unreachable!(),
             Api::OpenaiCompletions => {
                 body["messages"] = Value::Array(items);
                 body["stream_options"] = json!({"include_usage":true});
@@ -197,6 +200,7 @@ impl Client {
             // Provider-hosted calls are executed during inference. They have
             // no local function handler, including during transcript replay.
             match self.api {
+                Api::QwenRealtime => unreachable!(),
                 // A model name can also appear behind an OpenAI-compatible
                 // gateway. Only the actual DeepSeek endpoint opts into its
                 // server tool wire format. External fetch stays independent.

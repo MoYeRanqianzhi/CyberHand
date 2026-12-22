@@ -1011,12 +1011,14 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "cyberhand-config",
+ "futures-util",
  "httpdate",
  "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 

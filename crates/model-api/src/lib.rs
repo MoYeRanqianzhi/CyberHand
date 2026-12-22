@@ -3,6 +3,7 @@
 //! A tool is exposed only after a successful protocol-specific terminal event.
 mod content;
 mod decode;
+mod realtime;
 mod request;
 mod retry;
 pub mod speech;
@@ -272,6 +273,7 @@ fn endpoint(model: &Model, api: Api, route: Route) -> Result<(Url, bool)> {
         _ if !model.image_url.is_empty() => &model.image_url,
         _ => {
             suffix = Some(match api {
+                Api::QwenRealtime => return realtime::endpoint(model),
                 Api::OpenaiCompletions => "chat/completions",
                 Api::OpenaiResponses => "responses",
                 Api::AnthropicMessages => "messages",
@@ -309,7 +311,7 @@ fn destination(raw: &str, suffix: Option<&str>, websocket: bool) -> Result<(Url,
 }
 
 impl Client {
-    /// Use a model's HTTP interface for text, tools and optional JPEG input.
+    /// Use a model's configured interface for text, tools and optional JPEG input.
     pub fn new(model: &Model, effort: Option<&str>, key: Option<&str>) -> Result<Self> {
         Self::for_route(model, Route::Single, effort, key)
     }
@@ -323,6 +325,10 @@ impl Client {
         let api = model.language_api()?;
         let (endpoint, local) = endpoint(model, api, route)?;
         let live = matches!(route, Route::LiveJpeg | Route::Skydive);
+        ensure!(
+            api != Api::QwenRealtime || effort.is_none(),
+            "qwen-realtime does not accept effort"
+        );
         ensure!(
             !live || effort.is_none(),
             "Skydive and Realtime JPEG do not accept effort, omit the effort setting or use HTTP vision"
@@ -476,6 +482,9 @@ impl Client {
             (a, b) => a.or(b),
         };
         ensure!(limit != Some(0), "empty output budget");
+        if self.api == Api::QwenRealtime {
+            return realtime::turn(self, session, prompt, limit).await;
+        }
         let response = self.post(session, self.payload(prompt, limit)?).await?;
         Stream::new(self.api, response).await
     }

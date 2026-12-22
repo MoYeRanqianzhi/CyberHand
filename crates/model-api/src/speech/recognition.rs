@@ -13,6 +13,7 @@ pub const MAX_TRANSCRIPT: usize = 128 << 10;
 /// A full endpoint accepts a file only. Catalog deployments can add named
 /// form fields or use their ordinary chat audio input for dictation.
 pub(super) enum Input {
+    Realtime,
     Multipart(Vec<(&'static str, String)>),
     Language { id: String, api: LanguageApi },
 }
@@ -91,19 +92,13 @@ impl Transcriber {
             self.target.local || key.is_some(),
             "missing transcription credential"
         );
-        ensure!(
-            wav.len() > 44
-                && wav.len().is_multiple_of(2)
-                && wav.len() <= 44 + 32_000 * self.max_seconds
-                && wav.starts_with(b"RIFF")
-                && wav[4..8] == ((wav.len() - 8) as u32).to_le_bytes()
-                && &wav[8..24] == b"WAVEfmt \x10\0\0\0\x01\0\x01\0"
-                && wav[24..28] == 16_000u32.to_le_bytes()
-                && wav[28..32] == 32_000u32.to_le_bytes()
-                && &wav[32..40] == b"\x02\0\x10\0data"
-                && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes(),
-            "invalid transcription recording"
-        );
+        let pcm = recording(wav, self.max_seconds)?;
+        if let Input::Realtime = self.input {
+            let stream =
+                crate::realtime::dictate(&self.target.url, key, dictation::INSTRUCTIONS, pcm)
+                    .await?;
+            return dictation::transcript(stream).await;
+        }
         let client = if let Some(client) = self.client.get() {
             client
         } else {
@@ -114,6 +109,7 @@ impl Transcriber {
         };
         let request = self.target.post(client, key)?;
         let request = match &self.input {
+            Input::Realtime => unreachable!(),
             Input::Multipart(fields) => multipart(request, fields, wav),
             Input::Language { id, api } => request.json(&dictation::body(*api, id, wav)),
         };
@@ -153,6 +149,25 @@ impl Transcriber {
             .context("invalid transcription response")?;
         Ok(transcript.text)
     }
+}
+
+/// The host recorder emits one canonical 16 kHz PCM16 mono WAV. Never send
+/// its header as samples, or reinterpret other codecs as microphone PCM.
+pub(crate) fn recording(wav: &[u8], max_seconds: usize) -> Result<&[u8]> {
+    ensure!(
+        wav.len() > 44
+            && wav.len().is_multiple_of(2)
+            && wav.len() <= 44 + 32_000 * max_seconds
+            && wav.starts_with(b"RIFF")
+            && wav[4..8] == ((wav.len() - 8) as u32).to_le_bytes()
+            && &wav[8..24] == b"WAVEfmt \x10\0\0\0\x01\0\x01\0"
+            && wav[24..28] == 16_000u32.to_le_bytes()
+            && wav[28..32] == 32_000u32.to_le_bytes()
+            && &wav[32..40] == b"\x02\0\x10\0data"
+            && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes(),
+        "invalid transcription recording"
+    );
+    Ok(&wav[44..])
 }
 
 // Only protocol constants enter Content-Disposition. Values are separate

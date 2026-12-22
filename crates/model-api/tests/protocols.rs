@@ -94,6 +94,7 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
     let tool = &request["tools"][0];
     let args = r#"{"path":"receipt"}"#;
     let response = match api {
+        Api::QwenRealtime => unreachable!("WebSocket peer uses a separate fixture"),
         Api::OpenaiCompletions => {
             assert!(headers.starts_with("post /v1/chat/completions "));
             assert_eq!(request["reasoning_effort"], "high");
