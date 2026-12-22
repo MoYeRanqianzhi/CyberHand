@@ -14,7 +14,20 @@ use futures_util::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
+
+/// Only transport loss is eligible for an idle reconnect. Authentication,
+/// protocol errors, capacity limits and stalled writers must surface.
+#[derive(Debug)]
+pub struct DuplexDisconnected;
+
+impl std::fmt::Display for DuplexDisconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("duplex connection lost")
+    }
+}
+
+impl std::error::Error for DuplexDisconnected {}
 
 /// The clock is in milliseconds since enabling VAD. It advances with
 /// samples sent, independently of network or audio device latency.
@@ -30,8 +43,16 @@ pub enum DuplexEvent {
     Completed {
         transcript: String,
         calls: Vec<ToolCall>,
+        continuation: Option<DuplexContinuation>,
         usage: Usage,
     },
+}
+
+/// Only one tool batch can resume the current response. The reader drops
+/// its end on speech start, invalidating queued or partially sent results.
+pub struct DuplexContinuation {
+    calls: Vec<String>,
+    ready: oneshot::Sender<()>,
 }
 
 pub struct DuplexInput {
@@ -132,7 +153,7 @@ impl DuplexInput {
             .await
             .context("duplex upload stalled")?
             .ok()
-            .context("duplex upload interrupted")
+            .context(DuplexDisconnected)
     }
 
     /// Append contiguous little-endian 16 kHz mono PCM16. An unsuccessful
@@ -170,17 +191,17 @@ impl DuplexInput {
 
     /// VAD generates its own response. Only completed tool results need
     /// an explicit continuation, and only while the user has not barged in.
-    pub async fn results(&mut self, outputs: &[(String, String)], resume: bool) -> Result<()> {
-        ensure!(
-            !outputs.is_empty() && outputs.len() <= crate::MAX_CALLS,
-            "invalid tool results"
-        );
-        for (id, output) in outputs {
+    pub async fn results(&mut self, batch: DuplexContinuation, outputs: Vec<String>) -> Result<()> {
+        ensure!(outputs.len() == batch.calls.len(), "invalid tool results");
+        for (id, output) in batch.calls.into_iter().zip(outputs) {
+            if batch.ready.is_closed() {
+                return Ok(());
+            }
             self.send(json!({"type":"conversation.item.create","item":{
                 "type":"function_call_output","call_id":id,"output":output}}))
                 .await?;
         }
-        if resume {
+        if batch.ready.send(()).is_ok() {
             self.send(json!({"type":"response.create"})).await?;
         }
         Ok(())
@@ -197,7 +218,7 @@ impl DuplexOutput {
                 .next()
                 .await
                 .and_then(Result::ok)
-                .context("duplex connection lost")?;
+                .context(DuplexDisconnected)?;
             match packet {
                 Message::Ping(_) | Message::Pong(_) => continue,
                 Message::Text(data) => {
@@ -205,7 +226,8 @@ impl DuplexOutput {
                         return Ok(event);
                     }
                 }
-                _ => bail!("duplex connection closed"),
+                Message::Close(_) => return Err(DuplexDisconnected.into()),
+                _ => bail!("unexpected duplex message"),
             }
         }
     }
@@ -219,6 +241,7 @@ struct Turns {
     // response. Retain only the previous ID to discard its late deltas.
     retired: Option<String>,
     admitted: bool,
+    continuation: Option<oneshot::Receiver<()>>,
 }
 
 struct Generation {
@@ -245,6 +268,7 @@ impl Turns {
                     .context("missing speech start")?;
                 self.speech = Some((identity(&event["item_id"])?.into(), start_ms, None));
                 self.admitted = false;
+                self.continuation = None;
                 if let Some(g) = self.generation.take() {
                     self.retired = Some(g.id)
                 }
@@ -277,7 +301,14 @@ impl Turns {
                 if self.speech.is_some() {
                     self.retired = Some(id.to_owned());
                 } else {
-                    ensure!(self.admitted, "unsolicited duplex response");
+                    ensure!(
+                        std::mem::take(&mut self.admitted)
+                            || self
+                                .continuation
+                                .take()
+                                .is_some_and(|mut c| c.try_recv().is_ok()),
+                        "unsolicited duplex response"
+                    );
                     self.generation = Some(Generation {
                         id: id.into(),
                         audio_bytes: 0,
@@ -361,10 +392,18 @@ impl Turns {
                             bail!("incomplete duplex response")
                         };
                         ensure!(spoken || !batch.calls.is_empty(), "empty duplex response");
-                        self.admitted = !batch.calls.is_empty();
+                        let continuation = (!batch.calls.is_empty()).then(|| {
+                            let (ready, rx) = oneshot::channel();
+                            self.continuation = Some(rx);
+                            DuplexContinuation {
+                                calls: batch.calls.iter().map(|c| c.id.clone()).collect(),
+                                ready,
+                            }
+                        });
                         return Ok(Some(DuplexEvent::Completed {
                             transcript,
                             calls: batch.calls,
+                            continuation,
                             usage,
                         }));
                     }

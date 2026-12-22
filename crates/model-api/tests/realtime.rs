@@ -882,3 +882,70 @@ async fn duplex_does_not_downgrade_permissions_or_accept_disabled_interruption()
     peer.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn duplex_barge_in_revokes_queued_tool_output_and_rejects_a_second_response() -> Result<()> {
+    use cyberhand_model_api::DuplexEvent::*;
+    let (server, mut model) = fixture().await?;
+    model.input.push(Modality::LiveAudio);
+    let peer = tokio::spawn(async move {
+        let mut ws = tokio_tungstenite::accept_async(server.accept().await?.0).await?;
+        send(&mut ws, json!({"type":"session.created"})).await?;
+        let setup = read(&mut ws).await?;
+        send(
+            &mut ws,
+            json!({"type":"session.updated","session":setup["session"]}),
+        )
+        .await?;
+        for (id, ms) in [("first", 0), ("next", 40)] {
+            send(&mut ws,json!({"type":"input_audio_buffer.speech_started","item_id":id,"audio_start_ms":ms})).await?;
+            send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":id,"audio_end_ms":ms+40})).await?;
+            send(
+                &mut ws,
+                json!({"type":"input_audio_buffer.committed","item_id":id}),
+            )
+            .await?;
+            send(
+                &mut ws,
+                json!({"type":"response.created","response":{"id":id}}),
+            )
+            .await?;
+            let mut response = done(call());
+            response["response"]["id"] = json!(id);
+            send(&mut ws, response).await?;
+        }
+        // Both generations deliberately reused the same provider call ID.
+        // Only the next microphone packet is allowed through.
+        assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":"uninvited"}}),
+        )
+        .await
+    });
+    let (mut tx, mut rx) = Client::new(&model, None, Some("test"))?
+        .duplex("s", "Tina", "talk", &[], &[], false)
+        .await?;
+    let mut delayed = None;
+    for _ in 0..2 {
+        assert!(matches!(rx.next().await?, Speaking { .. }));
+        assert!(matches!(rx.next().await?, Committed { .. }));
+        let Completed {
+            continuation: Some(ticket),
+            ..
+        } = rx.next().await?
+        else {
+            panic!()
+        };
+        if let Some(old) = delayed.replace(ticket) {
+            tx.results(old, vec!["obsolete".into()]).await?;
+        }
+    }
+    tx.audio(0, &[0; 1280]).await?;
+    assert_eq!(
+        rx.next().await.err().unwrap().to_string(),
+        "unsolicited duplex response"
+    );
+    peer.await??;
+    Ok(())
+}

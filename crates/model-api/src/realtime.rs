@@ -23,7 +23,7 @@ use tokio_tungstenite::{
 };
 
 mod duplex;
-pub use duplex::{DuplexEvent, DuplexInput, DuplexOutput};
+pub use duplex::{DuplexContinuation, DuplexDisconnected, DuplexEvent, DuplexInput, DuplexOutput};
 mod microphone;
 pub use microphone::{LiveAudio, Microphone};
 mod video;
