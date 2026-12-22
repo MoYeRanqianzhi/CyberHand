@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
 pub use jsonc::{clean as strip_jsonc, read as read_jsonc};
-pub use models::{Api, Cost, Modality, Model};
+pub use models::{Api, AsrApi, Cost, LanguageApi, Modality, Model, TtsApi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -254,6 +254,7 @@ impl Model {
     /// lease. An image generator and an image reader can share a catalog.
     pub fn route(&self, input: Input, vision: Option<Vision>) -> Result<Route> {
         use Modality::*;
+        self.language_api()?;
         ensure!(
             self.input.contains(&Text) && self.output.contains(&Text),
             "exec requires both text input and text output"

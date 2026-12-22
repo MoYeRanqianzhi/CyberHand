@@ -1,7 +1,7 @@
 //! Verify endpoint safety and the shape seen by a real HTTP peer. No input
 //! device, session directory or model credentials are needed by these tests.
 use anyhow::Result;
-use cyberhand_config::{Api, Config, Input, Route, Vision};
+use cyberhand_config::{Config, Input, LanguageApi as Api, Route, Vision};
 use cyberhand_model_api::{Client, Event, Exchange, Observation, Prompt, Speech, Tool};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs};
@@ -21,7 +21,7 @@ fn config(api: &str, url: &str) -> Result<Config> {
 
 #[test]
 fn hard_capability_and_local_policy() -> Result<()> {
-    let mut cfg = config("chat", "https://adapter.test/v1/")?;
+    let mut cfg = config("openai-completions", "https://adapter.test/v1/")?;
     let m = cfg.models.get_mut("test/flash").unwrap();
     assert_eq!(m.route(Input::Coordinate, None)?, Route::Jpeg);
     m.supports_skydive = true;
@@ -80,11 +80,11 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
     assert!(headers.contains("x-test-session: task-id"));
     assert_eq!(
         headers.contains("authorization: bearer test-value"),
-        api != Api::Anthropic
+        api != Api::AnthropicMessages
     );
     assert_eq!(
         headers.contains("x-api-key: test-value"),
-        api == Api::Anthropic
+        api == Api::AnthropicMessages
     );
     assert_eq!(request["model"], "flash");
     assert_ne!(request["parallel_tool_calls"], false);
@@ -94,7 +94,7 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
     let tool = &request["tools"][0];
     let args = r#"{"path":"receipt"}"#;
     let response = match api {
-        Api::Chat => {
+        Api::OpenaiCompletions => {
             assert!(headers.starts_with("post /v1/chat/completions "));
             assert_eq!(request["reasoning_effort"], "high");
             assert_eq!(request["max_completion_tokens"], 12345);
@@ -117,7 +117,7 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
                 {"id":"call-2","type":"function","function":{"name":"read","arguments":"{}"}}]}}],
                 "usage":{"prompt_tokens":11,"completion_tokens":2}})
         }
-        Api::Openai => {
+        Api::OpenaiResponses => {
             assert!(headers.starts_with("post /v1/responses "));
             assert_eq!(request["reasoning"]["effort"], "high");
             assert_eq!(request["max_output_tokens"], 12345);
@@ -143,7 +143,7 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
                 {"type":"function_call","call_id":"call-2","name":"read","arguments":"{}"}],
                 "usage":{"input_tokens":11,"output_tokens":2}})
         }
-        Api::Anthropic => {
+        Api::AnthropicMessages => {
             assert!(headers.starts_with("post /v1/messages "));
             assert!(headers.contains("anthropic-version: 2023-06-01"));
             assert_eq!(request["output_config"]["effort"], "high");
@@ -182,7 +182,10 @@ async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
 #[tokio::test]
 async fn redirects_and_incomplete_streams_never_deliver_a_call() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let cfg = config("chat", &format!("http://{}/v1", server.local_addr()?))?;
+    let cfg = config(
+        "openai-completions",
+        &format!("http://{}/v1", server.local_addr()?),
+    )?;
     let (model, effort) = cfg.select(Some("test/flash"), None)?;
     let client = Client::new(model, effort, Some("test-value"))?;
     let prompt = Prompt {
@@ -220,7 +223,11 @@ async fn redirects_and_incomplete_streams_never_deliver_a_call() -> Result<()> {
 
 #[tokio::test]
 async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> Result<()> {
-    for api in ["chat", "openai", "anthropic"] {
+    for api in [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+    ] {
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let cfg = config(api, &format!("http://{}/v1/", server.local_addr()?))?;
         let (model, effort) = cfg.select(Some("test/flash"), None)?;
@@ -244,7 +251,7 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
             };
             let (mut stream, request) = tokio::try_join!(
                 client.stream("task-id", &prompt),
-                peer(&server, model.api, step != 0)
+                peer(&server, model.language_api()?, step != 0)
             )?;
             let Event::Done { batch, usage } = stream.next().await? else {
                 panic!("missing tool call")
@@ -279,10 +286,14 @@ async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> 
 async fn speech_only_sends_explicit_text_and_preserves_split_samples() -> Result<()> {
     use cyberhand_config::Modality;
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let mut cfg = config("chat", &format!("http://{}/v1/", server.local_addr()?))?;
+    let mut cfg = config(
+        "openai-completions",
+        &format!("http://{}/v1/", server.local_addr()?),
+    )?;
     let model = cfg.models.get_mut("test/flash").unwrap();
     assert!(Speech::validate(model, "test-voice").is_err());
     model.kind = "tts".into();
+    model.api = cyberhand_config::Api::Tts(cyberhand_config::TtsApi::Openai);
     model.output = vec![Modality::Audio];
     let serve = async {
         for body in ["1\r\na\r\n3\r\nbcd\r\n", "1\r\na\r\n", ""] {
@@ -324,9 +335,12 @@ async fn deepseek_sends_only_utterance_and_voice_and_streams_before_eof() -> Res
     assert_eq!(model.base_url, "https://api.deepseek.com/v1");
     assert_eq!(model.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
     assert!(!model.tools);
-    assert!(Speech::validate(model, "unlisted").is_err());
+    assert!(Speech::validate(model, "\n").is_err());
+    // An independent deployment of the same protocol owns its voice IDs.
+    model.provider = "relay".into();
+    model.id = "local-speech".into();
     model.base_url = format!("http://{}/v1/", server.local_addr()?);
-    for voice in ["stella", "tide"] {
+    for voice in ["stella", "tide", "local-voice"] {
         let text = "你好，CyberHand。";
         let reply = async {
             let (mut socket, headers, body) = receive(&server).await?;

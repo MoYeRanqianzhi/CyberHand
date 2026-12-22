@@ -147,8 +147,8 @@ def exercise(binary, api, vision, effort, home):
 
 
 def run_cases(test):
-    for entry in [("chat", "single", "low"), ("openai", "continuous", "high"),
-                  ("anthropic", "on-demand", "max")]:
+    for entry in [("openai-completions", "single", "low"), ("openai-responses", "continuous", "high"),
+                  ("anthropic-messages", "on-demand", "max")]:
         if args.api is None or args.api == entry[0]:
             with tempfile.TemporaryDirectory() as store:
                 test(str(args.binary.resolve()), *entry, Path(store))
@@ -158,7 +158,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--live", action="store_true", required=True)
-    parser.add_argument("--api", choices=["chat", "openai", "anthropic"])
+    parser.add_argument("--api", choices=["openai-completions", "openai-responses", "anthropic-messages"])
     parser.add_argument("--compact", action="store_true",
                         help="resume a long use session with an 8192-token context budget")
     args = parser.parse_args()

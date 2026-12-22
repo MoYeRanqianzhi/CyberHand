@@ -899,7 +899,7 @@ mod tests {
         fs::write(
             root.join("models.json"),
             r#"{"providers":{"local":{"base_url":"http://127.0.0.1:9/v1",
-            "models":[{"id":"chat"},{"id":"tts","type":"tts","output":["audio"]}]}}}"#,
+            "models":[{"id":"chat"},{"id":"tts","type":"tts","api":"openai-tts","output":["audio"]}]}}}"#,
         )?;
         let mut controls = Controls::default();
         controls.load(root)?;
@@ -914,7 +914,7 @@ mod tests {
         assert!(!controls.profiles.contains_key("local/tts"));
         // The built-in synthesis profile works without a local model entry
         // or credential lookup and never appears among conversational models.
-        for (voice, valid) in [("stella", true), ("tide", true), ("unknown", false)] {
+        for (voice, valid) in [("stella", true), ("tide", true), ("  ", false)] {
             let app = serde_json::json!({"speech":{"model":"deepseek/tts","voice":voice}});
             fs::write(root.join("app.json"), app.to_string())?;
             assert_eq!(controls.load(root).is_ok(), valid);
@@ -985,7 +985,7 @@ mod tests {
             root.join("models.json"),
             r#"{"providers":{"local":{"models":[
             {"id":"text"},{"id":"native","input":["text","audio"]},
-            {"id":"unconfigured","type":"asr","input":["audio"]}
+            {"id":"unconfigured","type":"asr","api":"openai-asr","input":["audio"]}
         ]}}}"#,
         )?;
         // Loading the picker and switching models must remain offline.
@@ -1030,7 +1030,7 @@ mod tests {
             home.join("models.json"),
             r#"{"providers":{"local":{"models":[
             {"id":"plain"},{"id":"voice","input":["text","audio"]},
-            {"id":"other","api":"anthropic","input":["text","audio"]},
+            {"id":"other","api":"anthropic-messages","input":["text","audio"]},
             {"id":"output","output":["text","audio"]}
         ]}}}"#,
         )

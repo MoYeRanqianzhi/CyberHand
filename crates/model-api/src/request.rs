@@ -30,7 +30,7 @@ impl Client {
             // A hosted search can finish with ordinary text before the
             // model returns a local completion call. Keep that evidence
             // for its next turn. Plain host notifications have no answer.
-            if self.api == Api::Anthropic && !batch.reasoning.is_empty() {
+            if self.api == Api::AnthropicMessages && !batch.reasoning.is_empty() {
                 let mut blocks = batch.reasoning.clone();
                 if !turn.text.is_empty() {
                     blocks.push(json!({"type":"text","text":turn.text}));
@@ -44,7 +44,7 @@ impl Client {
         }
         let pairs = batch.calls.iter().zip(&turn.outputs);
         match self.api {
-            Api::Chat => {
+            Api::OpenaiCompletions => {
                 let calls: Vec<_> = batch
                     .calls
                     .iter()
@@ -68,7 +68,7 @@ impl Client {
                     items.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
                 }
             }
-            Api::Openai => {
+            Api::OpenaiResponses => {
                 items.extend_from_slice(&batch.reasoning);
                 if !turn.text.is_empty() {
                     items.push(json!({"role":"assistant","content":turn.text}));
@@ -82,7 +82,7 @@ impl Client {
                     );
                 }
             }
-            Api::Anthropic => {
+            Api::AnthropicMessages => {
                 let mut blocks = batch.reasoning.clone();
                 if !turn.text.is_empty() {
                     blocks.push(json!({"type":"text","text":turn.text}));
@@ -116,7 +116,7 @@ impl Client {
 
     pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
         let mut items = vec![];
-        if self.api == Api::Chat {
+        if self.api == Api::OpenaiCompletions {
             items.push(json!({"role":"system","content":p.instructions}));
         }
         items.push(json!({"role":"user","content":p.user}));
@@ -147,16 +147,16 @@ impl Client {
         // Ordering and resource exclusion are properties of the host.
         if !p.tools.is_empty() {
             body["tools"]=Value::Array(p.tools.iter().map(|tool| match self.api {
-                Api::Chat => json!({"type":"function","function":tool}),
+                Api::OpenaiCompletions => json!({"type":"function","function":tool}),
                 // With optional arguments a strict schema would require
                 // every omitted property to be explicitly supplied as null.
-                Api::Openai => json!({"type":"function","name":tool.name,"description":tool.description,
+                Api::OpenaiResponses => json!({"type":"function","name":tool.name,"description":tool.description,
                     "parameters":tool.parameters,"strict":false}),
-                Api::Anthropic => json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters}),
+                Api::AnthropicMessages => json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters}),
             }).collect());
         }
         match self.api {
-            Api::Chat => {
+            Api::OpenaiCompletions => {
                 body["messages"] = Value::Array(items);
                 body["stream_options"] = json!({"include_usage":true});
                 if let Some(level) = self.effort() {
@@ -166,7 +166,7 @@ impl Client {
                     body["max_completion_tokens"] = json!(limit);
                 }
             }
-            Api::Openai => {
+            Api::OpenaiResponses => {
                 body["instructions"] = json!(p.instructions);
                 body["input"] = Value::Array(items);
                 body["store"] = json!(false);
@@ -178,7 +178,7 @@ impl Client {
                     body["max_output_tokens"] = json!(limit);
                 }
             }
-            Api::Anthropic => {
+            Api::AnthropicMessages => {
                 body["system"] = json!(p.instructions);
                 body["messages"] = Value::Array(items);
                 body["max_tokens"] = json!(limit.unwrap_or(8192));
@@ -195,14 +195,14 @@ impl Client {
                 // A model name can also appear behind an OpenAI-compatible
                 // gateway. Only the actual DeepSeek endpoint opts into its
                 // server tool wire format. External fetch stays independent.
-                Api::Chat if self.endpoint.host_str() == Some("api.deepseek.com") => {
+                Api::OpenaiCompletions if self.endpoint.host_str() == Some("api.deepseek.com") => {
                     body["tools"]
                         .as_array_mut()
                         .unwrap()
                         .push(json!({"type":"deepseek_web_search"}));
                 }
-                Api::Chat => body["web_search_options"] = json!({}),
-                Api::Openai => {
+                Api::OpenaiCompletions => body["web_search_options"] = json!({}),
+                Api::OpenaiResponses => {
                     body["tools"]
                         .as_array_mut()
                         .unwrap()
@@ -215,7 +215,7 @@ impl Client {
                         .unwrap()
                         .push(json!("web_search_call.action.sources"));
                 }
-                Api::Anthropic => body["tools"]
+                Api::AnthropicMessages => body["tools"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"type":"web_search_20250305","name":"web_search","max_uses":5})),

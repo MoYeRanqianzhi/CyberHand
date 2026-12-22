@@ -1262,7 +1262,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         # in the tray, the shared CLI setting and the task receipt.
         server.responses = Queue()
         catalog["providers"]["local"]["models"].append(
-            dict(id="response", api="openai", efforts=["low", "medium", "high"], default_effort="low"))
+            dict(id="response", api="openai-responses", efforts=["low", "medium", "high"], default_effort="low"))
         (root / "models.json").write_text(json.dumps(catalog))
         settings.write_text(json.dumps(dict(model="local/response", efforts={"local/response": "high"})))
         proc = launch()

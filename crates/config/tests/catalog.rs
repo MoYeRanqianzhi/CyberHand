@@ -1,5 +1,7 @@
 use anyhow::Result;
-use cyberhand_config::{Api, Config, Cursor, Input, Modality::*, Route, Vision};
+use cyberhand_config::{
+    Api, AsrApi, Config, Cursor, Input, LanguageApi, Modality::*, Route, TtsApi, Vision,
+};
 use std::fs;
 use tempfile::tempdir;
 
@@ -95,15 +97,15 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
     fs::write(
         home.join("models.json"),
         r#"{"providers":{"lab":{
-        "api":"chat", "base_url":"https://private.invalid/v1",
+        "api":"openai-completions", "base_url":"https://private.invalid/v1",
         "models":[
             {"id":"vision","input":["text","image"],"efforts":["medium","fast","thorough"],"default_effort":"fast"},
-            {"id":"tts","type":"tts","output":["audio"]},
+            {"id":"tts","type":"tts","api":"openai-tts","output":["audio"]},
             {"id":"film","type":"video","input":["text","image","audio"],"output":["video","audio"]},
             {"id":"paint","type":"image","output":["image"]},
             {"id":"chooser","type":"decision","input":["text","image"],"output":["text"]},
             {"id":"omni","type":"omni","input":["text","video","audio","image"],"output":["text","audio","video","image"],
-             "api":"anthropic","base_url":"https://other.invalid","supports_skydive":true}
+             "api":"anthropic-messages","base_url":"https://other.invalid","supports_skydive":true}
         ]}}}"#,
     )?;
     let cfg = Config::read(home)?;
@@ -114,7 +116,7 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
     assert!(cfg.select(None, Some("low")).is_err());
     let model = &cfg.models["lab/vision"];
     assert_eq!(model.route(Input::Coordinate, None)?, Route::Jpeg);
-    assert_eq!(model.api, Api::Chat);
+    assert_eq!(model.language_api()?, LanguageApi::OpenaiCompletions);
     assert_eq!(cfg.models["lab/film"].output, [Video, Audio]);
     for name in ["lab/tts", "lab/paint", "lab/film", "lab/chooser"] {
         assert!(cfg.models[name].route(Input::Coordinate, None).is_err());
@@ -122,7 +124,7 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
     }
     let omni = &cfg.models["lab/omni"];
     assert_eq!(omni.output, [Text, Audio, Video, Image]);
-    assert_eq!(omni.api, Api::Anthropic);
+    assert_eq!(omni.language_api()?, LanguageApi::AnthropicMessages);
     assert_eq!(omni.base_url, "https://other.invalid");
     assert_eq!(omni.route(Input::Coordinate, None)?, Route::Skydive);
     assert_eq!(
@@ -140,7 +142,7 @@ fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
     fs::write(
         home.join("models.json"),
         r#"{"providers":{"opencode-go":{
-        "api":"openai","api_key_env":"CYBERHAND_TEST_MISSING_52A28","models":[
+        "api":"openai-responses","api_key_env":"CYBERHAND_TEST_MISSING_52A28","models":[
         {"id":"deepseek-v4.1-flash","default_effort":"max"},
         {"id":"text"}]}}}"#,
     )?;
@@ -150,7 +152,7 @@ fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
     )?;
     let cfg = Config::read(home)?;
     let (m, level) = cfg.select(Some("opencode-go/deepseek-v4.1-flash"), None)?;
-    assert_eq!(m.api, Api::Openai);
+    assert_eq!(m.language_api()?, LanguageApi::OpenaiResponses);
     assert_eq!(level, Some("max"));
     assert_eq!(m.input, [Text, Image]);
     assert_eq!(m.key(home)?.as_deref(), Some("local-canary"));
@@ -177,6 +179,53 @@ fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
 }
 
 #[test]
+fn protocols_are_per_deployment_and_never_inferred_from_provider_names() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("models.json");
+    fs::write(
+        &file,
+        r#"{"providers":{"lab":{"api":"openai-responses","models":[
+        {"id":"assistant","type":"omni","input":["text","audio"],"output":["text","audio"]},
+        {"id":"s1","type":"tts","api":"deepseek-tts","output":["audio"]},
+        {"id":"s2","type":"asr","api":"elevenlabs-asr","input":["audio"]}
+    ]},"listener":{"api":"openai-asr","models":[{"id":"file","type":"asr","input":["audio"]}]}}}"#,
+    )?;
+    let config = Config::read(dir.path())?;
+    let models = config.models;
+    assert_eq!(
+        models["lab/assistant"].language_api()?,
+        LanguageApi::OpenaiResponses
+    );
+    assert_eq!(models["lab/s1"].api, Api::Tts(TtsApi::Deepseek));
+    assert_eq!(models["lab/s2"].api, Api::Asr(AsrApi::Elevenlabs));
+    assert_eq!(models["listener/file"].api, Api::Asr(AsrApi::Openai));
+    assert!(models["lab/s1"].language_api().is_err());
+    for (api, expected) in [
+        ("chat", "openai-completions"),
+        ("openai", "openai-responses"),
+        ("anthropic", "anthropic-messages"),
+    ] {
+        let err = serde_json::from_value::<Api>(serde_json::json!(api)).unwrap_err();
+        assert!(err.to_string().contains(expected));
+    }
+    for name in [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+        "openai-tts",
+        "openai-asr",
+        "deepseek-tts",
+        "deepseek-asr",
+        "elevenlabs-tts",
+        "elevenlabs-asr",
+    ] {
+        let parsed: Api = serde_json::from_value(serde_json::json!(name))?;
+        assert_eq!(serde_json::to_value(parsed)?, name);
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_models_fail_closed_but_do_not_disable_direct_control() -> Result<()> {
     let dir = tempdir()?;
     for models in [
@@ -184,6 +233,12 @@ fn malformed_models_fail_closed_but_do_not_disable_direct_control() -> Result<()
         r#"[{"id":"a","input":["text","text"]}]"#,
         r#"[{"id":"a","output":[]}]"#,
         r#"[{"id":"a","api":"unsupported"}]"#,
+        r#"[{"id":"a","api":"chat"}]"#,
+        r#"[{"id":"a","api":"openai"}]"#,
+        r#"[{"id":"a","api":"anthropic"}]"#,
+        r#"[{"id":"a","api":"deepseek-tts"}]"#,
+        r#"[{"id":"a","type":"asr","api":"elevenlabs-tts"}]"#,
+        r#"[{"id":"a","type":"tts","api":"openai-responses"}]"#,
         r#"[{"id":"a","image_url":"https://test.invalid/chat"}]"#,
         r#"[{"id":"a"},{"id":"a"}]"#,
     ] {

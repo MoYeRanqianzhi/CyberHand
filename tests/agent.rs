@@ -205,8 +205,8 @@ impl Peer {
              "context_window":65536,"max_tokens":8192,"cost":{"input":2,"output":4,"cache_read":1}},
             {"id":"limited","input":["text","image"]},
             {"id":"hosted","web_search":true},
-            {"id":"response","api":"openai","web_search":true,"input":["text","image","audio","video"],"efforts":["medium","high"]},
-            {"id":"messages","api":"anthropic","web_search":true,"input":["text","image","audio","video"]}
+            {"id":"response","api":"openai-responses","web_search":true,"input":["text","image","audio","video"],"efforts":["medium","high"]},
+            {"id":"messages","api":"anthropic-messages","web_search":true,"input":["text","image","audio","video"]}
         ]}}}))?;
         this.configure(json!({"model":"local/main"}))?;
         Ok(this)
@@ -1831,7 +1831,7 @@ async fn automatic_voice_checkpoints_only_replace_the_archived_prefix() -> Resul
     peer.write(
         "models.json",
         json!({"providers":{"local":{"base_url":peer.url(),"models":[{
-            "id":"main","api":"openai","input":["text","audio"],
+            "id":"main","api":"openai-responses","input":["text","audio"],
             "context_window":16384,"max_tokens":2048
         }]}}}),
     )?;

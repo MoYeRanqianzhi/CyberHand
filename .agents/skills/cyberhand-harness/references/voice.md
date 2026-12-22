@@ -45,10 +45,10 @@ For live dictation, use a `wss://` URL or loopback `ws://` with the same key set
 {"speech":{"model":"deepseek/tts","voice":"stella"}}
 ```
 
-For OpenAI-compatible speech, add a TTS entry to the `chat` or `openai` provider's `models` array in `models.json`. Select `provider/narrate` and a supported voice in `app.json`.
+For OpenAI-compatible speech, add a TTS entry to the provider's `models` array in `models.json`. Select `provider/narrate` and a supported voice in `app.json`.
 
 ```json
-{"id":"narrate","type":"tts","input":["text"],"output":["audio"]}
+{"id":"narrate","type":"tts","api":"openai-tts","input":["text"],"output":["audio"]}
 ```
 
 **Voice wake** needs a user-provided streaming API. Set `keywords` to a phrase or a list of up to 16 phrases. Replace the example endpoint and phrase, then use `/reload`. Enable listening in `/settings` only with the user's consent. Listening continues with the editor closed or a task running. The local filter parks idle connections and streams likely speech with a short lead and tail. Background voices and other sounds can reach the service. Use `/status` to check the listener. Disable voice wake or quit Harness to stop it.

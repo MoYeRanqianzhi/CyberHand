@@ -21,6 +21,8 @@ use webrtc::{
     rtp::{codecs::h264::H264Packet, packetizer::Depacketizer},
 };
 
+const COMPLETIONS: &str = "openai-completions";
+
 async fn launch(home: &Path, model: Value, args: &[&str]) -> Result<Value> {
     let profile = json!({"default":"test","models":{"test":model}});
     fs::write(home.join("config.json"), profile.to_string())?;
@@ -262,7 +264,7 @@ async fn rejected_batches_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let models = json!({"providers":{"lab":{"api":"chat","base_url":format!("http://{}/v1",server.local_addr()?),
+    let models = json!({"providers":{"lab":{"api":COMPLETIONS,"base_url":format!("http://{}/v1",server.local_addr()?),
         "models":[{"id":"test","input":["text","image"]}]}}});
     fs::write(home.path().join("models.json"), models.to_string())?;
     fs::write(
@@ -296,7 +298,7 @@ async fn rejected_batches_loopback() -> Result<()> {
             let call = (format!("call-{i}"), json!({"actions":actions}));
             respond(
                 &mut socket,
-                model_turn("chat", "", Some((&call.0, "computer", call.1)), 10),
+                model_turn(COMPLETIONS, "", Some((&call.0, "computer", call.1)), 10),
             )
             .await?;
         }
@@ -343,8 +345,8 @@ fn model_batch(api: &str, text: &str, calls: &[(&str, &str, Value)], input: u64)
     }
     let usage = json!({"input_tokens":input,"output_tokens":10});
     match api {
-        "openai" => json!({"status":"completed","output":output,"usage":usage}),
-        "anthropic" => json!({"type":"message","content":content,"usage":usage,
+        "openai-responses" => json!({"status":"completed","output":output,"usage":usage}),
+        "anthropic-messages" => json!({"type":"message","content":content,"usage":usage,
             "stop_reason":if tool {"tool_use"} else {"end_turn"}}),
         _ => {
             json!({"choices":[{"message":chat,"finish_reason":if tool {"tool_calls"} else {"stop"}}],
@@ -359,7 +361,7 @@ fn model_batch(api: &str, text: &str, calls: &[(&str, &str, Value)], input: u64)
 #[ignore = "requires an idle desktop, sends no images or physical input"]
 async fn execution_narration_after_delivery_is_corrected_without_replay() -> Result<()> {
     let _lease = DESKTOP.lock().await;
-    for api in ["chat", "openai", "anthropic"] {
+    for api in [COMPLETIONS, "openai-responses", "anthropic-messages"] {
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let models = json!({"providers":{"lab":{"api":api,"base_url":format!("http://{}/v1",server.local_addr()?),
@@ -437,7 +439,7 @@ async fn execution_narration_after_delivery_is_corrected_without_replay() -> Res
 #[ignore = "runs the CLI without images or physical input on an idle desktop"]
 async fn compact_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;
-    for api in ["chat", "openai", "anthropic"] {
+    for api in [COMPLETIONS, "openai-responses", "anthropic-messages"] {
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let models = json!({"providers":{"lab":{"api":api,"base_url":format!("http://{}/v1",server.local_addr()?),
@@ -655,7 +657,7 @@ async fn parallel_tools_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let models = json!({"providers":{"lab":{"api":"chat","base_url":format!("http://{}/v1",server.local_addr()?),
+    let models = json!({"providers":{"lab":{"api":COMPLETIONS,"base_url":format!("http://{}/v1",server.local_addr()?),
         "models":[{"id":"test","input":["text","image"]}]}}});
     fs::write(home.path().join("models.json"), models.to_string())?;
     fs::write(
@@ -695,7 +697,11 @@ async fn parallel_tools_loopback() -> Result<()> {
     let peer = async {
         let (mut socket, body) = request(&server).await?;
         ensure!(!body.to_string().contains("data:image") && body["parallel_tool_calls"] != false);
-        respond(&mut socket, model_batch("chat", "private-text", &calls, 31)).await?;
+        respond(
+            &mut socket,
+            model_batch(COMPLETIONS, "private-text", &calls, 31),
+        )
+        .await?;
         let (mut socket, body) = request(&server).await?;
         let messages = body["messages"].as_array().unwrap();
         ensure!(messages.len() == calls.len() + 3);
@@ -724,7 +730,7 @@ async fn parallel_tools_loopback() -> Result<()> {
             ("d", "handoff", json!({"completed":true,"text":"too early"})),
             ("e", "delete", json!({"path":"c"})),
         ];
-        respond(&mut socket, model_batch("chat", "", &invalid, 32)).await?;
+        respond(&mut socket, model_batch(COMPLETIONS, "", &invalid, 32)).await?;
         let (mut socket, body) = request(&server).await?;
         let messages = body["messages"].as_array().unwrap();
         for ((id, _, _), result) in invalid
@@ -742,7 +748,7 @@ async fn parallel_tools_loopback() -> Result<()> {
         respond(
             &mut socket,
             model_turn(
-                "chat",
+                COMPLETIONS,
                 "",
                 Some(("finish", "handoff", json!({"completed":true,"text":"ok"}))),
                 33,
@@ -825,7 +831,7 @@ async fn mixed_screenshot_loopback() -> Result<()> {
                     );
                 }
             }
-            respond(&mut socket, model_turn("chat", lines, None, 100)).await?;
+            respond(&mut socket, model_turn(COMPLETIONS, lines, None, 100)).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
@@ -860,7 +866,7 @@ async fn native_observation_barrier_loopback() -> Result<()> {
             ),
             ("note", "write", json!({"path":"test","content":"value"})),
         ];
-        respond(&mut socket, model_batch("chat", "", &batch, 100)).await?;
+        respond(&mut socket, model_batch(COMPLETIONS, "", &batch, 100)).await?;
         let (mut socket, body) = request(&server).await?;
         let m = &body["messages"];
         ensure!(m[7]["content"][0]["type"] == "image_url");
@@ -874,7 +880,7 @@ async fn native_observation_barrier_loopback() -> Result<()> {
         respond(
             &mut socket,
             model_turn(
-                "chat",
+                COMPLETIONS,
                 "",
                 Some(("read", "read", json!({"path":"test"}))),
                 100,
@@ -891,7 +897,7 @@ async fn native_observation_barrier_loopback() -> Result<()> {
         respond(
             &mut socket,
             model_turn(
-                "chat",
+                COMPLETIONS,
                 "",
                 Some(("end", "handoff", json!({"completed":true,"text":"ok"}))),
                 100,
@@ -1361,12 +1367,12 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         let (mut parent, lead) = request(&server).await?;
         ensure!(lead["model"] == "lead");
         let delegate = ("d", "computer_exec", json!({"task":"wait twice"}));
-        respond(&mut parent, model_turn("chat", "", Some(delegate), 10)).await?;
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(delegate), 10)).await?;
         let (mut worker, task) = request(&server).await?;
         ensure!(task["model"] == "fast");
         let batch = json!({"actions":[{"type":"wait","ms":1},{"type":"wait","ms":1}]});
         let call = ("w", "computer", batch);
-        respond(&mut worker, model_turn("chat", "", Some(call), 10)).await?;
+        respond(&mut worker, model_turn(COMPLETIONS, "", Some(call), 10)).await?;
         let (pending, confirmation) = request(&server).await?;
         ensure!(confirmation["model"] == "fast");
         drop(pending);
@@ -1404,7 +1410,7 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
             "handoff",
             json!({"completed":false,"text":"Verify before retrying."}),
         );
-        respond(&mut parent, model_turn("chat", "", Some(finish), 10)).await
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(finish), 10)).await
     };
     let (out, ()) = timeout(Duration::from_secs(10), async {
         tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
@@ -1461,7 +1467,7 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
             json!({"background":true,
             "actions":[{"type":"move","at":[93,142]},{"type":"wait","ms":20000}]}),
         );
-        respond(&mut parent, model_turn("chat", "", Some(direct), 10)).await?;
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(direct), 10)).await?;
         let (mut parent, started) = request(&server).await?;
         let task = receipt(&started)?;
         ensure!(task["status"] == "running", "{task}");
@@ -1473,7 +1479,12 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
         }
         respond(
             &mut parent,
-            model_turn("chat", "", Some(("cancel", "stop", json!({"id":id}))), 10),
+            model_turn(
+                COMPLETIONS,
+                "",
+                Some(("cancel", "stop", json!({"id":id}))),
+                10,
+            ),
         )
         .await?;
         let (mut parent, reply) = request(&server).await?;
@@ -1487,7 +1498,7 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
             "computer_exec",
             json!({"background":true,"task":"inspect"}),
         );
-        respond(&mut parent, model_turn("chat", "", Some(delegate), 10)).await?;
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(delegate), 10)).await?;
         let mut a = request(&server).await?;
         let mut b = request(&server).await?;
         if a.1["model"] == "fast" {
@@ -1498,7 +1509,12 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
         ensure!(other["status"] == "running" && other["id"] != id, "{other}");
         respond(
             &mut a.0,
-            model_turn("chat", "", Some(("late", "stop", json!({"id":id}))), 10),
+            model_turn(
+                COMPLETIONS,
+                "",
+                Some(("late", "stop", json!({"id":id}))),
+                10,
+            ),
         )
         .await?;
         let (mut parent, reply) = request(&server).await?;
@@ -1506,7 +1522,7 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
         respond(
             &mut parent,
             model_turn(
-                "chat",
+                COMPLETIONS,
                 "",
                 Some(("target", "stop", json!({"id":other["id"]}))),
                 10,
@@ -1526,7 +1542,7 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
             "computer_use",
             json!({"actions":[{"type":"wait","ms":1}]}),
         );
-        respond(&mut parent, model_turn("chat", "", Some(follow), 10)).await?;
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(follow), 10)).await?;
         let (mut parent, reply) = request(&server).await?;
         let done = receipt(&reply)?;
         ensure!(
@@ -1534,7 +1550,7 @@ async fn background_desktop_ids_release_the_same_timeline_after_stop() -> Result
             "{done}"
         );
         let finish = ("finish", "handoff", json!({"completed":true,"text":"done"}));
-        respond(&mut parent, model_turn("chat", "", Some(finish), 10)).await?;
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(finish), 10)).await?;
         drop(b);
         Ok::<_, anyhow::Error>(())
     };
@@ -1584,7 +1600,7 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
             };
             respond(
                 &mut parent,
-                model_turn("chat", "", Some(("start", tool, args)), 10),
+                model_turn(COMPLETIONS, "", Some(("start", tool, args)), 10),
             )
             .await?;
             let mut pending = vec![];
@@ -1595,7 +1611,7 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
                         respond(
                             &mut socket,
                             model_turn(
-                                "chat",
+                                COMPLETIONS,
                                 "",
                                 Some(("desk", "computer_exec", json!({"task":"inspect"}))),
                                 10,
@@ -1630,7 +1646,7 @@ async fn agent_stop_reaches_only_the_main_model() -> Result<()> {
             ensure!(report.to_string().contains("User stopped desktop control"));
             respond(
                 &mut closing,
-                model_turn("chat", "Stopped safely.", None, 10),
+                model_turn(COMPLETIONS, "Stopped safely.", None, 10),
             )
             .await?;
             drop(pending);
@@ -1685,7 +1701,7 @@ async fn agent_cursor_stays_mapped_across_direct_and_delegated_work() -> Result<
         }
         Ok(ids)
     };
-    let step = |id, name, args| model_turn("chat", "", Some((id, name, args)), 10);
+    let step = |id, name, args| model_turn(COMPLETIONS, "", Some((id, name, args)), 10);
     let peer = async {
         let (mut parent, _) = request(&server).await?;
         ensure!(
@@ -2497,7 +2513,7 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
             // The notebook can finish while F8 is down. The next desktop
             // call must not outlive the shortcut.
             let call = model_batch(
-                "chat",
+                COMPLETIONS,
                 "",
                 &[
                     ("hold", "computer", arguments),
@@ -2563,7 +2579,7 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
             respond(
                 &mut socket,
                 model_turn(
-                    "chat",
+                    COMPLETIONS,
                     "",
                     Some(("end", "handoff", json!({"completed":false,"text":"verify"}))),
                     10,

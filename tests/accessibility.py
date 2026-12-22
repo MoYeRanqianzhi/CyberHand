@@ -416,7 +416,7 @@ def exercise_pointers(env):
     with ThreadingHTTPServer(("127.0.0.1", 0), TwoPointers) as server, tempfile.TemporaryDirectory() as store:
         server.targets = {"first": pair[title], "details": pair[dialog_title]}
         server.step, server.errors, server.arrival = 0, [], threading.Barrier(2)
-        provider = dict(api="chat", base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        provider = dict(api="openai-completions", base_url=f"http://127.0.0.1:{server.server_port}/v1",
                         models=[{"id": "main"}, {"id": "worker"}])
         root = Path(store)
         (root / "models.json").write_text(json.dumps({"providers": {"test": provider}}))

@@ -144,7 +144,7 @@ impl Part {
             ),
             Modality::Audio => {
                 matches!(mime, "audio/wav" | "audio/mpeg" | "audio/mp3")
-                    || (model.api == Api::Openai
+                    || (model.language_api()? == Api::OpenaiResponses
                         && matches!(mime, "audio/ogg" | "audio/webm" | "audio/mp4"))
             }
             Modality::Video => matches!(mime, "video/mp4" | "video/webm" | "video/quicktime"),
@@ -182,10 +182,10 @@ impl Part {
     pub(super) fn wire(&self, api: Api) -> Value {
         match self {
             Self::Text { text } | Self::Document { text } => {
-                json!({"type":if api == Api::Openai {"input_text"} else {"text"}, "text":text})
+                json!({"type":if api == Api::OpenaiResponses {"input_text"} else {"text"}, "text":text})
             }
             Self::Image { mime, data } => image(api, mime, data),
-            Self::Audio { mime, data } if api == Api::Chat => {
+            Self::Audio { mime, data } if api == Api::OpenaiCompletions => {
                 json!({"type":"input_audio","input_audio":{
                 "format":if mime == "audio/wav" {"wav"} else {"mp3"}, "data": STANDARD.encode(data)}})
             }
@@ -207,9 +207,9 @@ fn url(mime: &str, data: &[u8]) -> String {
 
 pub(super) fn image(api: Api, mime: &str, data: &[u8]) -> Value {
     match api {
-        Api::Chat => json!({"type":"image_url","image_url":{"url":url(mime,data)}}),
-        Api::Openai => json!({"type":"input_image","image_url":url(mime,data)}),
-        Api::Anthropic => {
+        Api::OpenaiCompletions => json!({"type":"image_url","image_url":{"url":url(mime,data)}}),
+        Api::OpenaiResponses => json!({"type":"input_image","image_url":url(mime,data)}),
+        Api::AnthropicMessages => {
             json!({"type":"image","source":{"type":"base64","media_type":mime,"data":STANDARD.encode(data)}})
         }
     }
@@ -281,12 +281,16 @@ mod tests {
             2
         );
         model.input = vec![Text, Image, Audio, Video];
-        for api in [Api::Openai, Api::Chat, Api::Anthropic] {
-            model.api = api;
+        for api in [
+            Api::OpenaiResponses,
+            Api::OpenaiCompletions,
+            Api::AnthropicMessages,
+        ] {
+            model.api = cyberhand_config::Api::Language(api);
             let count = match api {
-                Api::Anthropic => 2,
-                Api::Openai => 3,
-                Api::Chat => 4,
+                Api::AnthropicMessages => 2,
+                Api::OpenaiResponses => 3,
+                Api::OpenaiCompletions => 4,
             };
             if count < 4 {
                 assert_eq!(
@@ -315,21 +319,25 @@ mod tests {
             };
             let body = client.payload(&p, None)?;
             let values = match api {
-                Api::Openai => &body["input"][1],
-                Api::Chat => &body["messages"][2],
-                Api::Anthropic => &body["messages"][1],
+                Api::OpenaiResponses => &body["input"][1],
+                Api::OpenaiCompletions => &body["messages"][2],
+                Api::AnthropicMessages => &body["messages"][1],
             };
             let content = &values["content"];
             assert_eq!(content.as_array().unwrap().len(), count);
             assert_eq!(content[0]["text"], "Question");
             assert!(content[1].to_string().contains("AQID"));
             match api {
-                Api::Openai => assert_eq!(content[2]["audio_url"], "data:audio/wav;base64,BAUG"),
-                Api::Chat => {
+                Api::OpenaiResponses => {
+                    assert_eq!(content[2]["audio_url"], "data:audio/wav;base64,BAUG")
+                }
+                Api::OpenaiCompletions => {
                     assert_eq!(content[2]["input_audio"]["data"], "BAUG");
                     assert_eq!(content[3]["video_url"]["url"], "data:video/mp4;base64,BwgJ");
                 }
-                Api::Anthropic => assert_eq!(content[1]["source"]["media_type"], "image/png"),
+                Api::AnthropicMessages => {
+                    assert_eq!(content[1]["source"]["media_type"], "image/png")
+                }
             }
             assert!(body.to_string().contains("web_search"));
             p.tools = &[];

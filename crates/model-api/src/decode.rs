@@ -180,9 +180,9 @@ impl Decoder {
             bail!("model rejected request");
         }
         match self.api {
-            Api::Chat => self.chat(&v, stream),
-            Api::Openai => self.responses(v, stream),
-            Api::Anthropic => self.messages(v, stream),
+            Api::OpenaiCompletions => self.chat(&v, stream),
+            Api::OpenaiResponses => self.responses(v, stream),
+            Api::AnthropicMessages => self.messages(v, stream),
         }
     }
 
@@ -190,14 +190,17 @@ impl Decoder {
     /// entire turn separately from any individual function or text block.
     pub fn completion_event(&self) -> &'static str {
         match self.api {
-            Api::Chat => "[DONE]",
-            Api::Openai => "response.completed",
-            Api::Anthropic => "message_stop",
+            Api::OpenaiCompletions => "[DONE]",
+            Api::OpenaiResponses => "response.completed",
+            Api::AnthropicMessages => "message_stop",
         }
     }
 
     pub fn chat_done(&mut self) -> Result<()> {
-        ensure!(self.api == Api::Chat, "unexpected end of stream");
+        ensure!(
+            self.api == Api::OpenaiCompletions,
+            "unexpected end of stream"
+        );
         if self.stop.as_deref() == Some("length") {
             return Err(OutputLimit(self.usage).into());
         }
@@ -584,7 +587,7 @@ mod tests {
     #[test]
     fn chat_hosted_search_counts_once_and_keeps_only_source_urls() -> Result<()> {
         for stream in [false, true] {
-            let mut decoder = Decoder::new(Api::Chat);
+            let mut decoder = Decoder::new(Api::OpenaiCompletions);
             let msg = json!({
                 "server_tool_calls":[{"type":"deepseek_web_search","id":"search","results":[
                     {"url":"https://example.org/a","snippet":"not a local command"},
@@ -630,7 +633,7 @@ mod tests {
 
     #[test]
     fn hosted_search_does_not_turn_into_a_local_function() -> Result<()> {
-        let mut decoder = Decoder::new(Api::Anthropic);
+        let mut decoder = Decoder::new(Api::AnthropicMessages);
         for part in [
             json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv","name":"web_search","input":{}}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"one\"}"}}),
@@ -658,15 +661,15 @@ mod tests {
     fn classify_input_pressure_without_retrying_quota_or_partial_tools() -> Result<()> {
         for (api, v) in [
             (
-                Api::Chat,
+                Api::OpenaiCompletions,
                 json!({"error":{"code":"context_length_exceeded"}}),
             ),
             (
-                Api::Openai,
+                Api::OpenaiResponses,
                 json!({"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}),
             ),
             (
-                Api::Anthropic,
+                Api::AnthropicMessages,
                 json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 9000 tokens"}}),
             ),
         ] {
@@ -676,7 +679,7 @@ mod tests {
         assert!(!overflow(
             &json!({"code":"rate_limit_exceeded","message":"prompt too long"})
         ));
-        let mut decoder = Decoder::new(Api::Chat);
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
         decoder.consume(
             json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
             true,
@@ -691,7 +694,7 @@ mod tests {
             90
         );
         assert!(decoder.queue.is_empty());
-        let mut decoder = Decoder::new(Api::Chat);
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
         let call = json!({"id":"x","type":"function","function":{"name":"tool","arguments":"{}"}});
         assert!(
             decoder
@@ -706,7 +709,7 @@ mod tests {
 
     #[test]
     fn message_deltas_preserve_omitted_cache_fields() {
-        let mut d = Decoder::new(Api::Anthropic);
+        let mut d = Decoder::new(Api::AnthropicMessages);
         d.message_usage(&json!({"input_tokens":100,"cache_read_input_tokens":8000,"cache_creation_input_tokens":100}));
         d.message_usage(&json!({"input_tokens":100,"output_tokens":3}));
         assert_eq!(d.usage.input_tokens, 8200);
@@ -725,7 +728,7 @@ mod tests {
 
     #[test]
     fn chat_fragments_stay_private_until_the_terminal_event() -> Result<()> {
-        let mut decoder = Decoder::new(Api::Chat);
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
         for delta in [
             json!({"reasoning_content":"{\"type\":\"click\"}\n"}),
             json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"screen","arguments":"{"}}]}),
@@ -759,7 +762,7 @@ mod tests {
 
     #[test]
     fn chat_reassembles_interleaved_calls_by_index_and_rejects_ambiguous_batches() -> Result<()> {
-        let mut decoder = Decoder::new(Api::Chat);
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
         for delta in [
             json!({"tool_calls":[
                 {"index":1,"type":"function","id":"b","function":{"name":"write","arguments":"{"}},
@@ -797,7 +800,7 @@ mod tests {
             json!({"index":1,"id":"b","type":"function","function":{"name":"read","arguments":"{"}}),
             json!({"index":1,"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}),
         ] {
-            let mut decoder = Decoder::new(Api::Chat);
+            let mut decoder = Decoder::new(Api::OpenaiCompletions);
             decoder.consume(json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[
                 {"index":0,"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},second
             ]}}]}), true)?;
@@ -812,7 +815,7 @@ mod tests {
         // One call ID and name can span multiple argument fragments. The
         // type may be present on every fragment or just the first one.
         for kind in [json!("function"), Value::Null, json!("custom")] {
-            let mut decoder = Decoder::new(Api::Chat);
+            let mut decoder = Decoder::new(Api::OpenaiCompletions);
             decoder.consume(
                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function",
                     "id":"c1","function":{"name":"computer","arguments":"{"}}]}}]}),
@@ -846,7 +849,7 @@ mod tests {
 
     #[test]
     fn responses_previews_and_final_output_are_one_call() -> Result<()> {
-        let mut decoder = Decoder::new(Api::Openai);
+        let mut decoder = Decoder::new(Api::OpenaiResponses);
         let item =
             json!({"type":"function_call","call_id":"a","name":"screenshot","arguments":"{}"});
         for v in [
@@ -871,7 +874,7 @@ mod tests {
     #[test]
     fn responses_fallback_orders_completed_items_and_rejects_gaps() -> Result<()> {
         for indices in [[1, 0], [0, 0], [0, 2]] {
-            let mut decoder = Decoder::new(Api::Openai);
+            let mut decoder = Decoder::new(Api::OpenaiResponses);
             for index in indices {
                 decoder.consume(json!({"type":"response.output_item.done","output_index":index,
                     "item":{"type":"function_call","call_id":format!("call-{index}"),"name":"read","arguments":"{}"}}), true)?;
@@ -898,7 +901,7 @@ mod tests {
     #[test]
     fn messages_reassemble_tool_input_and_keep_signed_thinking_off_the_text_channel() -> Result<()>
     {
-        let mut d = Decoder::new(Api::Anthropic);
+        let mut d = Decoder::new(Api::AnthropicMessages);
         for v in [
             json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}),
@@ -931,19 +934,19 @@ mod tests {
     fn interruptions_invalid_indices_and_duplicate_ids_cannot_complete() {
         for (api, event) in [
             (
-                Api::Chat,
+                Api::OpenaiCompletions,
                 json!({"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615u64}]}}]}),
             ),
-            (Api::Openai, json!({"type":"response.incomplete"})),
+            (Api::OpenaiResponses, json!({"type":"response.incomplete"})),
             (
-                Api::Openai,
+                Api::OpenaiResponses,
                 json!({"type":"response.completed","response":{"status":"completed","output":[
                 {"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
                 {"type":"function_call","call_id":"a","name":"read","arguments":"{}"}]}}),
             ),
-            (Api::Anthropic, json!({"type":"message_stop"})),
+            (Api::AnthropicMessages, json!({"type":"message_stop"})),
             (
-                Api::Anthropic,
+                Api::AnthropicMessages,
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
             ),
         ] {

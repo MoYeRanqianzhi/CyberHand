@@ -8,6 +8,7 @@
           "id": "asr",
           "name": "DeepSeek ASR",
           "type": "asr",
+          "api": "deepseek-asr",
           "input": ["audio"],
           "output": ["text"]
         },
@@ -15,13 +16,14 @@
           "id": "tts",
           "name": "DeepSeek TTS",
           "type": "tts",
+          "api": "deepseek-tts",
           "input": ["text"],
           "output": ["audio"]
         }
       ]
     },
     "opencode-go": {
-      "api": "chat",
+      "api": "openai-completions",
       "base_url": "https://opencode.ai/inference/go/openai/v1",
       "api_key_env": "OPENCODE_API_KEY",
       "session_header": "x-opencode-session",

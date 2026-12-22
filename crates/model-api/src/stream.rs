@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_split_codepoint_and_multiline_event_survive_bytewise_delivery() -> Result<()> {
         let mut parser = Sse::default();
-        let mut d = Decoder::new(Api::Chat);
+        let mut d = Decoder::new(Api::OpenaiCompletions);
         let data = ": ping\r\n\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"收到\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
         for byte in data.as_bytes() {
             parser.feed(std::slice::from_ref(byte), &mut d)?;

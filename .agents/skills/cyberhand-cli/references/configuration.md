@@ -26,7 +26,7 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 {
   "providers": {
     "example": {
-      "api": "chat",
+      "api": "openai-completions",
       "base_url": "https://models.example.com/v1",
       "api_key_env": "CYBERHAND_MODEL_KEY",
       "models": [
@@ -39,7 +39,7 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 }
 ```
 
-Use the service root and actual deployment IDs. Choose `chat` for Chat Completions, `openai` for Responses or `anthropic` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
+Use the service root and actual deployment IDs. Choose `openai-completions` for Chat Completions, `openai-responses` for Responses or `anthropic-messages` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
 Set `type` (default `chat`) and list `text`, `image`, `audio` or `video` independently in `input` and `output`. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
 

@@ -167,7 +167,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--live", required=True, action="store_true")
-    parser.add_argument("--api", default="chat", choices=["chat", "openai", "anthropic"])
+    parser.add_argument("--api", default="openai-completions", choices=["openai-completions", "openai-responses", "anthropic-messages"])
     args = parser.parse_args()
     if (not __debug__ or sys.platform != "linux" or not os.getenv("DBUS_SESSION_BUS_ADDRESS")
             or not all(os.getenv(k) for k in ("CYBERHAND_TEST_URL", "CYBERHAND_TEST_KEY"))

@@ -41,13 +41,13 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 }
 ```
 
-For a custom profile, set the API root, supported inputs, outputs and effort levels in `models.json`. Choose `chat`, `openai` or `anthropic` for Chat Completions, Responses or Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
+For a custom profile, set the API root, supported inputs, outputs and effort levels in `models.json`. Choose `openai-completions`, `openai-responses` or `anthropic-messages` for Chat Completions, Responses or Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
 ```json
 {
   "providers": {
     "example": {
-      "api": "chat",
+      "api": "openai-completions",
       "base_url": "https://models.example.com/v1",
       "api_key_env": "CYBERHAND_MODEL_KEY",
       "models": [

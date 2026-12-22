@@ -10,7 +10,7 @@ mod stream;
 
 use anyhow::{Context, Result, ensure};
 pub use content::{Part, UnsupportedModality};
-use cyberhand_config::{Api, Model, Route};
+use cyberhand_config::{LanguageApi as Api, Model, Route};
 pub use decode::MAX_CALLS;
 pub use request::image_url;
 use reqwest::{
@@ -261,17 +261,17 @@ pub struct Client {
     search: bool,
 }
 
-fn endpoint(model: &Model, route: Route) -> Result<(Url, bool)> {
+fn endpoint(model: &Model, api: Api, route: Route) -> Result<(Url, bool)> {
     let mut suffix = None;
     let raw = match route {
         Route::Skydive => &model.skydive_url,
         Route::LiveJpeg => &model.jpeg_stream_url,
         _ if !model.image_url.is_empty() => &model.image_url,
         _ => {
-            suffix = Some(match model.api {
-                Api::Chat => "chat/completions",
-                Api::Openai => "responses",
-                Api::Anthropic => "messages",
+            suffix = Some(match api {
+                Api::OpenaiCompletions => "chat/completions",
+                Api::OpenaiResponses => "responses",
+                Api::AnthropicMessages => "messages",
             });
             &model.base_url
         }
@@ -317,7 +317,8 @@ impl Client {
         effort: Option<&str>,
         key: Option<&str>,
     ) -> Result<Self> {
-        let (endpoint, local) = endpoint(model, route)?;
+        let api = model.language_api()?;
+        let (endpoint, local) = endpoint(model, api, route)?;
         let live = matches!(route, Route::LiveJpeg | Route::Skydive);
         ensure!(
             !live || effort.is_none(),
@@ -328,7 +329,7 @@ impl Client {
             "unsupported model effort"
         );
         let mut headers = HeaderMap::new();
-        let anthropic = model.api == Api::Anthropic && !live;
+        let anthropic = api == Api::AnthropicMessages && !live;
         if anthropic {
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         }
@@ -370,7 +371,7 @@ impl Client {
             endpoint,
             headers,
             session_header,
-            api: model.api,
+            api,
             model: model.id.clone(),
             effort: effort.map(str::to_owned),
             max_tokens: model.max_tokens,
@@ -424,7 +425,7 @@ impl Client {
     }
     pub fn max_tokens(&self) -> Option<u32> {
         self.max_tokens
-            .or((self.api == Api::Anthropic).then_some(8192))
+            .or((self.api == Api::AnthropicMessages).then_some(8192))
     }
 
     /// WebSocket and HTTP handshakes use the same task identity. This is

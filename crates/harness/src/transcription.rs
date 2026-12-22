@@ -9,7 +9,7 @@ mod tests;
 
 use crate::{audio, voice::endpoint};
 use anyhow::{Context, Result, bail, ensure};
-use cyberhand_config::{Config, Modality, Model};
+use cyberhand_config::{Api, AsrApi, Config, Modality, Model};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::time::Duration;
@@ -49,9 +49,9 @@ fn profile<'a>(config: &'a Config, id: &str) -> Result<(&'a Model, Destination)>
             && model.output.contains(&Modality::Text),
         "transcription requires an audio-to-text asr model"
     );
-    let destination = match id {
-        "deepseek/asr" => deepseek::destination(&model.base_url)?,
-        _ => bail!("unsupported transcription provider"),
+    let destination = match model.api {
+        Api::Asr(AsrApi::Deepseek) => deepseek::destination(&model.base_url)?,
+        _ => bail!("unsupported transcription API"),
     };
     Ok((model, destination))
 }

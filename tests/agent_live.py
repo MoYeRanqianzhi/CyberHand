@@ -218,15 +218,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--live", action="store_true", required=True)
-    parser.add_argument("--api", choices=["chat", "openai", "anthropic"], default="chat")
+    parser.add_argument("--api", choices=["openai-completions", "openai-responses", "anthropic-messages"], default="openai-completions")
     parser.add_argument("--voice", action="store_true", help="Test MiMo audio with the Windows Chinese desktop voice")
     args = parser.parse_args()
     if not __debug__ or not all(os.environ.get(k) for k in ("CYBERHAND_TEST_URL", "CYBERHAND_TEST_KEY")):
         raise SystemExit("Enable assertions and set CYBERHAND_TEST_URL and CYBERHAND_TEST_KEY")
     if sys.platform not in ("linux", "win32"):
         raise SystemExit("No isolated fixture for this platform")
-    if args.voice and (sys.platform != "win32" or args.api != "chat"):
-        parser.error("--voice requires Windows and --api chat")
+    if args.voice and (sys.platform != "win32" or args.api != "openai-completions"):
+        parser.error("--voice requires Windows and --api openai-responses-completions")
     if sys.platform == "linux" and "CYBERHAND_LIVE_XVFB" not in os.environ:
         env = dict(os.environ, CYBERHAND_LIVE_XVFB="1")
         for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):

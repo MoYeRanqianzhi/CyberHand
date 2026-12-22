@@ -72,7 +72,7 @@ def exercise(binary, folder):
             # Model delays or extra calls in one case must not hide what
             # happened in that session, or prevent the next isolated case.
             try:
-                proc = subprocess.run([binary, "agent", *args], cwd=cwd, env=voice_env("chat", home),
+                proc = subprocess.run([binary, "agent", *args], cwd=cwd, env=voice_env("openai-completions", home),
                                       stdout=subprocess.PIPE, timeout=180)
                 result = json.loads(proc.stdout)
             except subprocess.TimeoutExpired:

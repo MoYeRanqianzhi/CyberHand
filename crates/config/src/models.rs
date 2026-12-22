@@ -9,13 +9,76 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+/// A provider owns an address and credentials. Its deployments can speak
+/// unrelated protocols, including different ones for each direction of audio.
+/// Only the matching protocol family can enter a transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 pub enum Api {
-    #[default]
-    Chat,
+    Language(LanguageApi),
+    Tts(TtsApi),
+    Asr(AsrApi),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LanguageApi {
+    OpenaiCompletions,
+    OpenaiResponses,
+    AnthropicMessages,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum TtsApi {
+    #[serde(rename = "openai-tts")]
     Openai,
-    Anthropic,
+    #[serde(rename = "deepseek-tts")]
+    Deepseek,
+    #[serde(rename = "elevenlabs-tts")]
+    Elevenlabs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum AsrApi {
+    #[serde(rename = "openai-asr")]
+    Openai,
+    #[serde(rename = "deepseek-asr")]
+    Deepseek,
+    #[serde(rename = "elevenlabs-asr")]
+    Elevenlabs,
+}
+
+impl Default for Api {
+    fn default() -> Self {
+        Self::Language(LanguageApi::OpenaiCompletions)
+    }
+}
+
+impl<'de> Deserialize<'de> for Api {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IntoDeserializer};
+        let name = String::deserialize(d)?;
+        // Reject obsolete names before choosing a family. A generic untagged
+        // error would hide the replacement and make a typo hard to locate.
+        let replacement = match name.as_str() {
+            "chat" => Some("openai-completions"),
+            "openai" => Some("openai-responses"),
+            "anthropic" => Some("anthropic-messages"),
+            _ => None,
+        };
+        if let Some(new) = replacement {
+            return Err(D::Error::custom(format!(
+                "unsupported api '{name}', use '{new}' for language models"
+            )));
+        }
+        if name.ends_with("-tts") {
+            TtsApi::deserialize(name.into_deserializer()).map(Self::Tts)
+        } else if name.ends_with("-asr") {
+            AsrApi::deserialize(name.into_deserializer()).map(Self::Asr)
+        } else {
+            LanguageApi::deserialize(name.into_deserializer()).map(Self::Language)
+        }
+    }
 }
 
 /// Input and output are independent. In particular, an image, speech or
@@ -115,14 +178,23 @@ struct Provider {
 }
 
 impl Model {
+    /// Narrow the protocol once at the boundary so language request and
+    /// event codecs never need catch-all branches for audio-only services.
+    pub fn language_api(&self) -> Result<LanguageApi> {
+        match self.api {
+            Api::Language(api) => Ok(api),
+            _ => anyhow::bail!("expected a language model API"),
+        }
+    }
+
     /// A catalog can describe more modalities than its wire protocol
     /// carries. Check both before offering an input or opening its file.
     pub fn supports_input(&self, modality: Modality) -> bool {
         self.input.contains(&modality)
             && match modality {
                 Modality::Text | Modality::Image => true,
-                Modality::Audio => self.api != Api::Anthropic,
-                Modality::Video => self.api == Api::Chat,
+                Modality::Audio => self.api != Api::Language(LanguageApi::AnthropicMessages),
+                Modality::Video => self.api == Api::Language(LanguageApi::OpenaiCompletions),
             }
     }
 }
@@ -151,11 +223,23 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     fields.entry("output").or_insert(json!(["text"]));
     let mut model: Model = serde_json::from_value(Value::Object(fields))?;
     model.provider = provider.into();
+    // Recognition and synthesis are opt-in. In particular, inheriting a
+    // conversational API must never silently route a microphone upload.
+    match (model.kind.as_str(), model.api) {
+        ("tts", Api::Tts(_)) | ("asr", Api::Asr(_)) => {}
+        ("tts", _) => anyhow::bail!("tts model {} requires a -tts api", model.id),
+        ("asr", _) => anyhow::bail!("asr model {} requires an -asr api", model.id),
+        (_, Api::Language(_)) => {}
+        _ => anyhow::bail!(
+            "speech api requires a matching tts or asr type for {}",
+            model.id
+        ),
+    }
     // A complete image_url enables the original Chat action-line protocol.
     // Catalog entries always use native functions, regardless of API family.
     ensure!(
         model.image_url.is_empty()
-            || (legacy && model.api == Api::Chat && model.base_url.is_empty()),
+            || (legacy && model.api == Api::default() && model.base_url.is_empty()),
         "image_url is reserved for inline Chat profiles, use base_url in models.json"
     );
     if legacy {

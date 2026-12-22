@@ -140,10 +140,10 @@ class LocalModel(BaseHTTPRequestHandler):
         server.reporting.set()
         assert server.released.wait(4)
         text = "Stopped by the user. No further actions."
-        if server.case == "openai":
+        if server.case == "openai-responses":
             response = {"status": "completed", "output": [{"type": "message", "content": [
                 {"type": "output_text", "text": text}]}]}
-        elif server.case == "anthropic":
+        elif server.case == "anthropic-messages":
             response = {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
         elif server.case == "tool":
             call = {"id": "late", "type": "function", "function": {"name": "computer",
@@ -584,7 +584,7 @@ def exercise():
                             assert r["status"] == "done", r
                         counts[mode] = server.counts
                     server.scenario = "stop"
-                    for case in ("lines", "chat", "openai", "anthropic", "tool", "failure"):
+                    for case in ("lines", "openai-completions", "openai-responses", "anthropic-messages", "tool", "failure"):
                         server.case = case
                         server.requests = []
                         server.counts = []
@@ -593,7 +593,7 @@ def exercise():
                         server.reporting = threading.Event()
                         server.released = threading.Event()
                         if case != "lines":
-                            api = case if case in ("openai", "anthropic") else "chat"
+                            api = case if case in ("openai-responses", "anthropic-messages") else "openai-completions"
                             config["models"]["test"] = dict(model="test", api=api,
                                 base_url=f"http://127.0.0.1:{server.server_port}/v1")
                         profile.write_text(json.dumps(config))

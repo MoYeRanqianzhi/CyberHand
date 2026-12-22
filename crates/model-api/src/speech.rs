@@ -5,16 +5,15 @@ mod openai;
 
 use super::destination;
 use anyhow::{Result, ensure};
-use cyberhand_config::{Api, Modality, Model};
+use cyberhand_config::{Api, Modality, Model, TtsApi};
 use reqwest::{Client, Response, Url, redirect::Policy};
 use std::time::Duration;
 
 /// A synthesis adapter describes the wire format only. All adapters return
 /// the same raw PCM so the HTTP limits and playback queue stay independent
-/// of the provider. An empty voice list leaves validation to the service.
+/// of the provider. Voice inventories belong to the deployment.
 struct Adapter {
     path: &'static str,
-    voices: &'static [&'static str],
     content_types: &'static [&'static str],
     body: fn(&Model, &str, &str) -> serde_json::Value,
 }
@@ -38,7 +37,6 @@ impl Speech {
     fn resolve(model: &Model, voice: &str) -> Result<(&'static Adapter, Url, bool)> {
         ensure!(
             model.kind == "tts"
-                && model.api != Api::Anthropic
                 && model.input.contains(&Modality::Text)
                 && model.output.contains(&Modality::Audio),
             "speech requires a text-to-audio tts model"
@@ -47,20 +45,11 @@ impl Speech {
             !voice.trim().is_empty() && voice.len() <= 256 && !voice.contains(char::is_control),
             "invalid speech voice"
         );
-        // Only the built-in service profile selects the tools API. A mirror
-        // keeps that protocol, and an unrelated model with the same ID or
-        // display name keeps its existing OpenAI-compatible contract.
-        let adapter = match (model.provider.as_str(), model.id.as_str()) {
-            ("deepseek", "tts") => &deepseek::ADAPTER,
-            _ => &openai::ADAPTER,
+        let adapter = match model.api {
+            Api::Tts(TtsApi::Deepseek) => &deepseek::ADAPTER,
+            Api::Tts(TtsApi::Openai) => &openai::ADAPTER,
+            _ => anyhow::bail!("unsupported synthesis API"),
         };
-        ensure!(
-            adapter.voices.is_empty() || adapter.voices.contains(&voice),
-            "unsupported speech voice for {}/{} (available: {})",
-            model.provider,
-            model.id,
-            adapter.voices.join(", ")
-        );
         let (url, local) = destination(&model.base_url, Some(adapter.path), false)?;
         Ok((adapter, url, local))
     }

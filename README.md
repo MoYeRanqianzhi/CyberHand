@@ -474,7 +474,7 @@ Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `f
 ```
 
 - 内置 `deepseek/tts` 调用 [DeepSeek 语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。设置 `DEEPSEEK_API_KEY` 或在本机 `auth.json` 中添加 `"deepseek":{"api_key":"在本机填写"}`。音色可选 `stella`（海星，女声）或 `tide`（暗潮，男声）。无需修改主模型或 `models.json`。
-- 使用 OpenAI 兼容服务时，在 `models.json` 对应的 `chat` 或 `openai` 服务商下添加 `{"id":"narrate","type":"tts","input":["text"],"output":["audio"]}`，再将 `speech.model` 设为对应的 `服务商/narrate`，填写服务支持的 `speech.voice`。接口为 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。返回值应为 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM。
+- 使用 OpenAI 兼容服务时，在 `models.json` 对应的服务商下添加 `{"id":"narrate","type":"tts","api":"openai-tts","input":["text"],"output":["audio"]}`，再将 `speech.model` 设为对应的 `服务商/narrate`，填写服务支持的 `speech.voice`。接口为 `POST /audio/speech`，请求含 `model`、`voice`、`input` 和 `response_format: "pcm"`。返回值应为 `audio/pcm` 或 `application/octet-stream` 的 24 kHz 单声道有符号 16 位小端 PCM。
 
 **语音唤醒会持续监听麦克风，把疑似人声连同前后短暂的背景音发给指定的唤醒 API。** 本地按频段估算底噪，跳过部分静音、稳定嗡鸣和孤立敲击。背景对话、音乐、旁人的声音仍可能上传，请只在信任该服务时开启。一直有声时每小时约 115 MB 原始音频，另有网络协议开销。使用同机回环地址时，音频在本机传输。
 
@@ -776,7 +776,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
     ConvertTo-Json -Depth 4 -Compress | cyberhand agent --json
 ```
 
-每条消息最多 64 项，解码后合计最多 32 MiB，标准输入 JSON 上限 48 MiB。图片支持 JPEG、PNG、WebP 和 GIF。`chat` 适配器可发送 WAV、MP3 音频及 MP4、WebM、MOV 视频。`openai` 适配器可发送 WAV、MP3、OGG、WebM 和 MP4 音频。`anthropic` 适配器目前只发送文本和图片。实际可用模态还取决于所选部署的 `input` 声明和接口实现。
+每条消息最多 64 项，解码后合计最多 32 MiB，标准输入 JSON 上限 48 MiB。图片支持 JPEG、PNG、WebP 和 GIF。`openai-completions` 适配器可发送 WAV、MP3 音频及 MP4、WebM、MOV 视频。`openai-responses` 适配器可发送 WAV、MP3、OGG、WebM 和 MP4 音频。`anthropic-messages` 适配器目前只发送文本和图片。实际可用模态还取决于所选部署的 `input` 声明和接口实现。
 
 任何一项模态不支持时，整条请求在创建会话和调用模型前被拒绝。`error=unsupported_modality` 给出 `model`、从零开始的 `index`、`modality` 和 `supported`。不会删去附件、切换模型或自动转写。Rust 宿主可用 [`cyberhand::agent::run`](src/agent/mod.rs) 传递 `Message` 和包含原始字节的 `Part`，本地路径由宿主自行读取。
 
@@ -988,7 +988,7 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
       ]
     },
     "local": {
-      "api": "chat",
+      "api": "openai-completions",
       "base_url": "http://127.0.0.1:8000/v1",
       "api_key_env": "CYBERHAND_MODEL_KEY",
       "models": [
@@ -1002,12 +1002,12 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
         },
         { "id": "judge", "type": "decision", "input": ["text", "image"], "output": ["text"] },
         { "id": "paint", "type": "image", "input": ["text", "image"], "output": ["image"] },
-        { "id": "speak", "type": "tts", "input": ["text"], "output": ["audio"] },
+        { "id": "speak", "type": "tts", "api": "openai-tts", "input": ["text"], "output": ["audio"] },
         { "id": "film", "type": "video", "input": ["text", "image"], "output": ["video", "audio"] },
         {
           "id": "omni",
           "type": "omni",
-          "api": "openai",
+          "api": "openai-responses",
           "input": ["text", "image", "audio", "video"],
           "output": ["text", "image", "audio", "video"]
         }
@@ -1017,13 +1017,15 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 }
 ```
 
-目录以服务商名称和模型 `id` 合并，未覆盖的字段沿用内置值。模型可以单独指定协议和地址。HTTP 请求会在 `base_url` 后自动追加下表的路径，避免重复填写。服务需要任务标识时，可设置 `session_header`，例如 `x-opencode-session`。该自定义 `X-` 请求头只传 CyberHand 任务 UUID。
+目录以服务商名称和模型 `id` 合并，未覆盖的字段沿用内置值。服务商可以设置默认 `api`，单个模型上的 `api` 优先。协议由这个字段决定，服务商可以任意命名。HTTP 请求会在 `base_url` 后自动追加路径。服务需要任务标识时，可设置 `session_header`，例如 `x-opencode-session`。该自定义 `X-` 请求头只传 CyberHand 任务 UUID。
+
+**升级时请修改旧的语言模型配置。** 将 `api` 值 `chat`、`openai`、`anthropic` 分别改为下表三项。旧值会报错。`type` 仍可填写 `chat`。
 
 | `api` | 接口 | 追加路径 | 推理强度字段 |
 | --- | --- | --- | --- |
-| `chat`（默认） | Chat Completions | `/chat/completions` | `reasoning_effort` |
-| `openai` | Responses | `/responses` | `reasoning.effort` |
-| `anthropic` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
+| `openai-completions`（默认） | Chat Completions | `/chat/completions` | `reasoning_effort` |
+| `openai-responses` | Responses | `/responses` | `reasoning.effort` |
+| `anthropic-messages` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
 - 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 可使用 `tts` 模型合成语音，也可使用内置的 `deepseek/asr` 转写录音。图片和视频生成接口尚未实现。
@@ -1203,11 +1205,11 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
-真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务根路径（含版本前缀），用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api chat`、`--api openai` 或 `--api anthropic` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。
+真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务根路径（含版本前缀），用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api openai-completions`、`--api openai-responses` 或 `--api anthropic-messages` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。
 
 在上述命令后加 `--compact` 可验证长任务恢复。每种协议先在临时配置中通过 `use connect` 执行 420 次 `wait 0`，再让 `exec --session` 用 8,192 token 的本地窗口预算继续任务。测试同时核对实际控件状态、摘要记录、压缩次数及原始操作记录。
 
-`cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api chat`，环境变量与 `exec_live.py` 相同，可换用 `openai` 或 `anthropic`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。
+`cargo test --locked --test agent` 使用本地协议对端检查附件编码、语音指令的作用范围、模态拒绝、搜索与抓取、工具权限、子代理和压缩恢复。真实模型联调用 `python tests/agent_live.py target/release/cyberhand --live --api openai-completions`，环境变量与 `exec_live.py` 相同，可换用 `openai-responses` 或 `anthropic-messages`。测试要求主模型先委托执行，再亲自核对独立测试窗口的状态。Windows 使用无障碍控件，Linux 在隔离桌面检查点击次数及截图中的随机回执。
 
 [`tests/harness_live.py`](tests/harness_live.py) 使用相同的模型环境变量，会产生 API 费用。它在独立桌面运行 Harness，把合成图片、表格和窗口交给实际模型，要求两个子代理核对库存和 IANA 公开网页。测试通过 IPC 回答问题，核对两个应用的实际状态、交付文件和网页来源。需要 GTK、AT-SPI、Tk、Pillow、DejaVu 字体、IceWM 和可用的图形驱动。
 
@@ -1216,7 +1218,7 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- sh -ec '
   export NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
   icewm >/dev/null 2>&1 &
   sleep 1
-  python3 -B tests/harness_live.py target/release/cyberhand-harness --live --api chat
+  python3 -B tests/harness_live.py target/release/cyberhand-harness --live --api openai-completions
 '
 ```
 
