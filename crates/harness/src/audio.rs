@@ -50,6 +50,9 @@ pub struct Speaker {
     offset: usize,
     ended: bool,
     cancel: Arc<AtomicBool>,
+    // Only duplex playback publishes a position. Bytes received from the
+    // network and even frames written to a device can still be inaudible.
+    rendered: Option<Arc<AtomicUsize>>,
 }
 
 impl Speaker {
@@ -64,6 +67,7 @@ impl Speaker {
             communications: false,
             receiver,
             cancel,
+            rendered: None,
             block: Vec::new(),
             offset: 0,
             ended: false,

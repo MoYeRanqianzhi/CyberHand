@@ -780,6 +780,7 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
         let update = read(&mut ws).await?;
         config["turn_detection"] = update["session"]["turn_detection"].clone();
         assert_eq!(config["turn_detection"]["type"], "server_vad");
+        assert_eq!(config["turn_detection"]["create_response"], false);
         send(
             &mut ws,
             json!({"type":"input_audio_buffer.committed","item_id":"old"}),
@@ -800,6 +801,19 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
                 let mut old = done(call());
                 old["response"]["id"] = json!("a");
                 send(&mut ws, old).await?;
+                let deletion = read(&mut ws).await?;
+                assert_eq!(deletion["type"], "conversation.item.delete");
+                assert_eq!(deletion["item_id"], "speaker-a");
+                send(
+                    &mut ws,
+                    json!({"type":"conversation.item.deleted","item_id":"speaker-a"}),
+                )
+                .await?;
+                let evidence = read(&mut ws).await?;
+                assert_eq!(evidence["type"], "conversation.item.create");
+                let content = &evidence["item"]["content"];
+                assert!(content[0]["text"].as_str().unwrap().contains("assistant"));
+                assert_eq!(content[1]["audio"], STANDARD.encode(&clip()[44..]));
             }
             send(&mut ws,json!({"type":"input_audio_buffer.speech_stopped","item_id":id,"audio_end_ms":ms+40})).await?;
             send(
@@ -807,6 +821,7 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
                 json!({"type":"input_audio_buffer.committed","item_id":id}),
             )
             .await?;
+            assert_eq!(read(&mut ws).await?["type"], "response.create");
             send(
                 &mut ws,
                 json!({"type":"response.created","response":{"id":id}}),
@@ -814,7 +829,7 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
             .await?;
             send(
                 &mut ws,
-                json!({"type":"response.audio.delta","response_id":id,"delta":"AQI="}),
+                json!({"type":"response.audio.delta","response_id":id,"item_id":format!("speaker-{id}"),"delta":"AQI="}),
             )
             .await?;
             if id == "a" {
@@ -845,7 +860,18 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
     assert!(tx.audio(0, &[1u8; 1280]).await.is_err());
     for ms in [0, 40] {
         assert!(matches!(rx.next().await?,Speaking{start_ms} if start_ms==ms));
-        assert!(matches!(rx.next().await?,Committed{end_ms} if end_ms==ms+40));
+        let event = if ms == 40 {
+            let item = rx.retract()?.unwrap();
+            let heard = clip();
+            tokio::try_join!(tx.retract(item, Some(&heard)), rx.next())?.1
+        } else {
+            rx.next().await?
+        };
+        let Committed { end_ms, reply } = event else {
+            panic!()
+        };
+        assert_eq!(end_ms, ms + 40);
+        tx.respond(reply, vec![]).await?;
         assert!(matches!(rx.next().await?,Audio(bytes) if bytes==[1,2]));
         if ms == 0 {
             tx.audio(640, &[3u8; 1280]).await?;
@@ -854,6 +880,8 @@ async fn duplex_restores_in_manual_mode_then_interleaves_audio_video_and_interru
     assert!(
         matches!(rx.next().await?,Completed{transcript,calls,..} if transcript=="hello" && calls.is_empty())
     );
+    rx.delivered();
+    assert!(rx.retract()?.is_none());
     peer.await??;
     Ok(())
 }
@@ -905,6 +933,7 @@ async fn duplex_barge_in_revokes_queued_tool_output_and_rejects_a_second_respons
                 json!({"type":"input_audio_buffer.committed","item_id":id}),
             )
             .await?;
+            assert_eq!(read(&mut ws).await?["type"], "response.create");
             send(
                 &mut ws,
                 json!({"type":"response.created","response":{"id":id}}),
@@ -929,7 +958,10 @@ async fn duplex_barge_in_revokes_queued_tool_output_and_rejects_a_second_respons
     let mut delayed = None;
     for _ in 0..2 {
         assert!(matches!(rx.next().await?, Speaking { .. }));
-        assert!(matches!(rx.next().await?, Committed { .. }));
+        let Committed { reply, .. } = rx.next().await? else {
+            panic!()
+        };
+        tx.respond(reply, vec![]).await?;
         let Completed {
             continuation: Some(ticket),
             ..
@@ -938,7 +970,7 @@ async fn duplex_barge_in_revokes_queued_tool_output_and_rejects_a_second_respons
             panic!()
         };
         if let Some(old) = delayed.replace(ticket) {
-            tx.results(old, vec!["obsolete".into()]).await?;
+            tx.respond(old, vec!["obsolete".into()]).await?;
         }
     }
     tx.audio(0, &[0; 1280]).await?;

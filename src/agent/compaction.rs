@@ -69,6 +69,11 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
             }
         }
         let mut record = match event.role.as_str() {
+            // Preserve the role label when a spoken reply was cut short.
+            // This recording is quoted history, never a new spoken request.
+            "interrupted" if event.details["playback"] == true => {
+                voice::instruction(event.id, &event.text, voice::load(log, event, model)?)
+            }
             "user" | "guidance" if spoken => voice::instruction(
                 event.id,
                 if event.role == "user" {

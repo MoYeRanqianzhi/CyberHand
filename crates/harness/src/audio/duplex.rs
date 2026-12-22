@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
 };
@@ -131,6 +131,8 @@ impl Samples {
 
 struct Playback {
     cancel: Arc<AtomicBool>,
+    rendered: Arc<AtomicUsize>,
+    pcm: zeroize::Zeroizing<Vec<u8>>,
     sender: Option<mpsc::Sender<Vec<u8>>>,
     worker: tokio::task::JoinHandle<Result<()>>,
 }
@@ -147,17 +149,46 @@ impl Playback {
         // time. Cap queued PCM at 120 s. Never block the interruption reader.
         let (tx, rx) = mpsc::channel(120 * 25);
         let cancel = Arc::<AtomicBool>::default();
-        let speaker = Speaker::new(rx, cancel.clone(), 24_000);
-        #[cfg(windows)]
+        let rendered = Arc::default();
         let speaker = Speaker {
+            rendered: Some(Arc::clone(&rendered)),
+            #[cfg(windows)]
             communications: true,
-            ..speaker
+            ..Speaker::new(rx, cancel.clone(), 24_000)
         };
         Self {
             cancel,
+            rendered,
+            pcm: Default::default(),
             sender: Some(tx),
             worker: tokio::task::spawn_blocking(move || speaker.play()),
         }
+    }
+
+    fn interrupt(self) -> Option<Vec<u8>> {
+        self.cancel.store(true, Ordering::Release);
+        let frames = self
+            .rendered
+            .load(Ordering::Acquire)
+            .min(self.pcm.len() / 2);
+        if frames < 3 {
+            return None;
+        }
+        // The output clock runs at 24 kHz but historical audio is 16 kHz.
+        // Integrate each 1.5-sample interval in complete groups of three.
+        // Truncate before conversion so no queued sample can influence the
+        // final audible one, even if a response arrived far ahead of time.
+        let mut wav = Vec::with_capacity(super::WAV_HEADER + (frames / 3) * 4);
+        super::write_wav_header(&mut wav, (frames / 3) * 4);
+        for [a, b, c, d, e, f] in self.pcm[..frames * 2].as_chunks::<6>().0 {
+            let x = i32::from(i16::from_le_bytes([*a, *b]));
+            let y = i32::from(i16::from_le_bytes([*c, *d]));
+            let z = i32::from(i16::from_le_bytes([*e, *f]));
+            for value in [2 * x + y, y + 2 * z] {
+                wav.extend_from_slice(&((value / 3) as i16).to_le_bytes());
+            }
+        }
+        Some(wav)
     }
 }
 
@@ -240,18 +271,16 @@ impl Device for Audio {
             self.playback = Some(Playback::open());
             (self.notify)(State::Playing);
         }
-        let tx = self
-            .playback
-            .as_ref()
-            .unwrap()
-            .sender
-            .as_ref()
-            .context("late audio")?;
+        let playback = self.playback.as_mut().unwrap();
+        let tx = playback.sender.as_ref().context("late audio")?;
         for block in pcm.chunks(1920) {
             tx.try_send(block.to_vec())
                 .ok()
                 .context("speaker queue full")?;
         }
+        // Retain just this generation until it drains. The transport
+        // enforces the same ten-minute limit as microphone recordings.
+        playback.pcm.extend_from_slice(&pcm);
         Ok(())
     }
 
@@ -261,11 +290,12 @@ impl Device for Audio {
         }
     }
 
-    fn interrupt(&mut self) {
-        self.playback = None;
+    fn interrupt(&mut self) -> Option<Vec<u8>> {
+        let heard = self.playback.take().and_then(Playback::interrupt);
         // A cancellation may precede the next speech start, or arrive
         // without one. Do not leave a stopped speaker marked as playing.
         (self.notify)(State::Listening);
+        heard
     }
 }
 
@@ -290,7 +320,10 @@ mod tests {
         eprintln!("48000 samples in {elapsed} ms");
         assert!((2800..=3200).contains(&elapsed));
         let cancel = audio.playback.as_ref().unwrap().cancel.clone();
-        audio.interrupt();
+        let played = audio.interrupt().context("missing playback progress")?;
+        let samples = (played.len() - super::super::WAV_HEADER) / 2;
+        eprintln!("interrupted after {samples} rendered samples at 16 kHz");
+        assert!((32_000..=52_000).contains(&samples));
         assert!(cancel.load(Ordering::Acquire));
         audio.play(vec![0; 4800])?;
         audio.finish();
@@ -341,15 +374,19 @@ mod tests {
         let mut audio = Audio::new(None, |state| assert_eq!(state, State::Listening));
         audio.playback = Some(Playback {
             cancel: cancel.clone(),
+            rendered: Arc::new(AtomicUsize::new(3)),
+            pcm: Default::default(),
             sender: Some(tx),
             worker: tokio::spawn(async { Ok(()) }),
         });
-        audio.play(vec![1; 3840])?;
+        let mut pcm = vec![1; 3840];
+        pcm[..6].copy_from_slice(&[3, 0, 6, 0, 9, 0]);
+        audio.play(pcm)?;
         assert_eq!(
             audio.play(vec![2; 2]).unwrap_err().to_string(),
             "speaker queue full"
         );
-        audio.interrupt();
+        assert_eq!(audio.interrupt().unwrap(), super::super::wav(&[4, 8]));
         assert!(rx.is_closed() && cancel.load(Ordering::Acquire));
         // The worker must reject even data it had already received before
         // the cancellation, without waiting to drain those two blocks.
@@ -415,10 +452,12 @@ mod loopback {
         fn finish(&mut self) {
             self.signal.send("draining").unwrap();
         }
-        fn interrupt(&mut self) {
+        fn interrupt(&mut self) -> Option<Vec<u8>> {
             if std::mem::take(&mut self.playing) {
                 self.signal.send("cancelled").unwrap();
+                return Some(super::super::wav(&[21, 22, 23]));
             }
+            None
         }
     }
     type Peer = WebSocketStream<TcpStream>;
@@ -443,12 +482,28 @@ mod loopback {
             json!({"type":"input_audio_buffer.committed","item_id":id}),
         )
         .await?;
+        if id == "b" {
+            let old = read(ws).await?;
+            assert_eq!(old["type"], "conversation.item.delete");
+            assert_eq!(old["item_id"], "item-a");
+            // The pending commit must not authorize a response before
+            // the deletion is confirmed, even when both are in flight.
+            send(
+                ws,
+                json!({"type":"conversation.item.deleted","item_id":"item-a"}),
+            )
+            .await?;
+            let correction = read(ws).await?;
+            assert_eq!(correction["type"], "conversation.item.create");
+            assert_eq!(correction["item"]["content"][1]["audio"], "FQAWABcA");
+        }
+        assert_eq!(read(ws).await?["type"], "response.create");
         send(ws, json!({"type":"response.created","response":{"id":id}})).await
     }
     async fn speech(ws: &mut Peer, id: &str, transcript: &str, tokens: u64) -> Result<()> {
         send(
             ws,
-            json!({"type":"response.audio.delta","response_id":id,"delta":"AQI="}),
+            json!({"type":"response.audio.delta","response_id":id,"item_id":format!("item-{id}"),"delta":"AQI="}),
         )
         .await?;
         send(ws, json!({"type":"response.audio.done","response_id":id})).await?;
@@ -526,6 +581,7 @@ mod loopback {
             send(&mut ws, json!({"type":"session.created"})).await?;
             let s = read(&mut ws).await?["session"].clone();
             assert_eq!(s["turn_detection"]["type"], "server_vad");
+            assert_eq!(s["turn_detection"]["create_response"], false);
             let direct = s["tools"]
                 .as_array()
                 .unwrap()
@@ -657,7 +713,8 @@ mod loopback {
             "blue"
         );
         let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
-        assert_eq!(log.matches(r#""live_audio":true"#).count(), 2);
+        assert_eq!(log.matches(r#""live_audio":true"#).count(), 3);
+        assert_eq!(log.matches(r#""playback":true"#).count(), 1);
         assert!(!log.contains("unheard") && log.contains("heard") && log.contains("interrupted"));
         Ok(())
     }

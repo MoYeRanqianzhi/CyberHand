@@ -31,6 +31,8 @@ struct BufferAttr {
 
 const PA_CONTEXT_NOAUTOSPAWN: u32 = 1;
 const PA_STREAM_ADJUST_LATENCY: u32 = 0x2000;
+const PA_STREAM_INTERPOLATE_TIMING: u32 = 0x0002;
+const PA_STREAM_AUTO_TIMING_UPDATE: u32 = 0x0008;
 const PA_STREAM_DONT_MOVE: u32 = 0x0200;
 const PA_CONTEXT_READY: c_int = 4;
 const PA_STREAM_READY: c_int = 2;
@@ -110,6 +112,7 @@ pulse! {
     pa_stream_connect_record(Handle, *const c_char, *const BufferAttr, u32) -> c_int;
     pa_stream_connect_playback(Handle, *const c_char, *const BufferAttr, u32, *const c_void, Handle) -> c_int;
     pa_stream_writable_size(Handle) -> usize;
+    pa_stream_get_latency(Handle, *mut u64, *mut c_int) -> c_int;
     pa_stream_write(Handle, *const c_void, usize, Option<unsafe extern "C" fn(Handle)>, i64, c_int) -> c_int;
     pa_stream_drain(Handle, unsafe extern "C" fn(Handle, c_int, Handle), Handle) -> Handle;
     pa_stream_get_state(Handle) -> c_int;
@@ -539,15 +542,28 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
         let stream = (p.pa_stream_new)(session.context, c"Speech".as_ptr(), &spec, null());
         ensure!(!stream.is_null(), "cannot create playback stream");
         session.stream = stream;
+        let mut flags = PA_STREAM_ADJUST_LATENCY;
+        if audio.rendered.is_some() {
+            flags |= PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_INTERPOLATE_TIMING;
+        }
+        let mut submitted = 0usize;
+        // Interpolated server latency includes queued output after the
+        // final write. Until timing data exists there is no confirmed prefix.
+        let publish = |audio: &super::Speaker, submitted: usize| {
+            if let Some(rendered) = &audio.rendered {
+                let mut us = 0;
+                let mut negative = 0;
+                if (p.pa_stream_get_latency)(stream, &mut us, &mut negative) == 0 && negative == 0 {
+                    let pending = us.saturating_mul(u64::from(rate)).div_ceil(1_000_000);
+                    rendered.fetch_max(
+                        submitted.saturating_sub(pending as usize),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+            }
+        };
         ensure!(
-            (p.pa_stream_connect_playback)(
-                stream,
-                null(),
-                &attr,
-                PA_STREAM_ADJUST_LATENCY,
-                null(),
-                null_mut()
-            ) >= 0,
+            (p.pa_stream_connect_playback)(stream, null(), &attr, flags, null(), null_mut()) >= 0,
             "cannot open speaker"
         );
         while !audio.stopped() {
@@ -559,6 +575,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
                 PA_STREAM_READY => {}
                 _ => bail!("speaker disconnected"),
             }
+            publish(audio, submitted);
             let mut free = (p.pa_stream_writable_size)(stream);
             ensure!(free != usize::MAX, "speaker buffer unavailable");
             while free >= 2 && !audio.stopped() {
@@ -574,12 +591,14 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
                 );
                 free -= bytes;
                 audio.offset += bytes;
+                submitted += bytes / 2;
             }
             if audio.ended {
                 let mut done = 0i32;
                 let op = (p.pa_stream_drain)(stream, drained, (&raw mut done).cast());
                 ensure!(!op.is_null(), "cannot drain speaker");
                 let result = loop {
+                    publish(audio, submitted);
                     if done != 0 || audio.stopped() {
                         break Ok(());
                     }

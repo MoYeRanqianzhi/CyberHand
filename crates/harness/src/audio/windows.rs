@@ -327,10 +327,19 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
         client.SetEventHandle(ready.raw())?;
         let sink: IAudioRenderClient = client.GetService()?;
         let capacity = client.GetBufferSize()?;
+        let mut submitted = 0usize;
         client.Start()?;
         let mut progress = Instant::now();
         while !audio.stopped() {
             let padding = client.GetCurrentPadding()?;
+            if let Some(rendered) = &audio.rendered {
+                // Shared-mode padding counts unconsumed frames in the
+                // client format, including frames waiting for resampling.
+                rendered.store(
+                    submitted.saturating_sub(padding as usize),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             let mut free = capacity.saturating_sub(padding);
             while free > 0 && !audio.stopped() {
                 let slice = audio.available();
@@ -342,6 +351,7 @@ pub(super) fn play(audio: &mut super::Speaker) -> Result<()> {
                 let bytes = frames as usize * 2;
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, bytes);
                 sink.ReleaseBuffer(frames, 0)?;
+                submitted += frames as usize;
                 free -= frames;
                 audio.offset += bytes;
             }

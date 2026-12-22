@@ -87,7 +87,8 @@ impl Recording {
         let (event, payload) = Payload::at(files::regular(log)?, id)?;
         let speech = &event.details["speech"];
         ensure!(
-            matches!(event.role.as_str(), "user" | "guidance" | "voice_answer")
+            (matches!(event.role.as_str(), "user" | "guidance" | "voice_answer")
+                || event.role == "interrupted" && event.details["playback"] == true)
                 && speech.is_object(),
             "expected a speech event ID"
         );
