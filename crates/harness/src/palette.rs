@@ -173,7 +173,7 @@ impl Panel {
         // Only a fully typed command with a nonempty instruction can
         // authorize sharing. Fuzzy selection only completes the prefix.
         if name == LIVE_COMMAND && !arg.is_empty() {
-            let mut panel = if !task.active() && c.video_endpoint().is_some() {
+            let mut panel = if !task.active() && c.live_screen_endpoint().is_some() {
                 Self::choices(
                     c.tr(
                         "Enter 发送并实时共享主屏，仅本次任务",
@@ -854,7 +854,7 @@ mod tests {
     use crate::input::Input;
 
     #[test]
-    fn live_screen_requires_a_full_instruction_and_an_idle_video_profile() -> Result<()> {
+    fn live_screen_requires_a_full_instruction_and_an_idle_live_profile() -> Result<()> {
         let home = tempfile::tempdir()?;
         std::fs::write(
             home.path().join("models.json"),

@@ -242,7 +242,7 @@ struct Profile {
     audio: bool,
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
-    video_endpoint: Option<String>,
+    live_screen_endpoint: Option<String>,
     ttl: Option<u32>,
     window: Option<u64>,
     name: String,
@@ -345,7 +345,9 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
-                        video_endpoint: m.supports_input(Modality::LiveVideo).then_some(m.base_url),
+                        live_screen_endpoint: m
+                            .supports_input(Modality::LiveVideo)
+                            .then_some(m.base_url),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
                         name: m.name,
@@ -469,8 +471,11 @@ impl Controls {
             .or_else(|| self.profiles.get(&self.selected)?.default.as_deref())
     }
 
-    pub fn video_endpoint(&self) -> Option<&str> {
-        self.profiles.get(&self.selected)?.video_endpoint.as_deref()
+    pub fn live_screen_endpoint(&self) -> Option<&str> {
+        self.profiles
+            .get(&self.selected)?
+            .live_screen_endpoint
+            .as_deref()
     }
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {
@@ -734,7 +739,7 @@ impl Controls {
             ));
         }
         if !task.active() {
-            if self.video_endpoint().is_some() {
+            if self.live_screen_endpoint().is_some() {
                 items.push((
                     LIVE_COMMAND,
                     self.tr("本次任务实时共享主屏", "Stream primary screen for one task"),

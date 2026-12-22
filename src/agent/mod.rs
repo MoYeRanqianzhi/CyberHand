@@ -248,9 +248,9 @@ struct Host {
     // Retained through a provider retry only. Multiple read results preserve
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
-    // Only the main host can publish a foreground desktop video. Children
+    // Only the main host can publish a live foreground observation. Children
     // and the execution model have their own clients and observation rules.
-    tool_video: Option<cyberhand_model_api::ToolVideo>,
+    live_observation: Option<cyberhand_model_api::LiveObservation>,
     started: Instant,
     pointers: BTreeMap<String, String>,
     mcp: BTreeMap<String, mcp::Connection>,
@@ -287,7 +287,7 @@ impl Host {
             notices: vec![],
             sources: BTreeSet::new(),
             next_media: vec![],
-            tool_video: None,
+            live_observation: None,
             started: Instant::now(),
             request_id: 0,
             turns: 0,
@@ -421,7 +421,7 @@ impl Host {
         &mut self,
         client: Client,
         context: Context,
-        video: Option<cyberhand_model_api::DesktopVideo>,
+        live_screen: Option<cyberhand_model_api::LiveScreen>,
     ) -> Result<Value> {
         let id = self.log.id.clone();
         let mut stats = Stats::default();
@@ -431,18 +431,18 @@ impl Host {
         let active = self
             .interaction
             .as_ref()
-            .and_then(|ui| ui.desktop_video.as_ref())
+            .and_then(|ui| ui.live_screen.as_ref())
             .map(watch::Sender::subscribe);
         let share = async {
-            if let (Some(mut video), Some(mut active)) = (video, active) {
+            if let (Some(mut live_screen), Some(mut active)) = (live_screen, active) {
                 loop {
                     active.wait_for(|&on| on).await?;
                     tokio::select! {
                         biased;
                         changed = active.changed() => changed?,
-                        result = desktop::stream_video(&env.computer, &mut video) => {
+                        result = desktop::stream_screen(&env.computer, &mut live_screen) => {
                             result?;
-                            anyhow::bail!("desktop video ended unexpectedly")
+                            anyhow::bail!("screen stream ended unexpectedly")
                         }
                     }
                 }
@@ -664,8 +664,8 @@ impl Runtime for Host {
     async fn respond(&mut self, text: &str, calls: &[ToolCall], _: Usage) -> Result<Step<Value>> {
         self.turns += 1;
         self.next_media.clear();
-        if let Some(video) = &self.tool_video {
-            video.clear();
+        if let Some(observation) = &self.live_observation {
+            observation.clear();
         }
         self.notices.clear();
         if calls.is_empty() {
@@ -714,15 +714,15 @@ impl Runtime for Host {
             // first inference that sees its pixels. Keep native geometry
             // beside the pending observation across that boundary.
             if call.name == "computer_use"
-                && output["video"].is_object()
+                && output[desktop::LIVE].is_object()
                 && self
-                    .tool_video
+                    .live_observation
                     .as_ref()
-                    .is_some_and(|video| video.frames() > 0)
+                    .is_some_and(|observation| observation.frames() > 0)
             {
                 self.notices.push(format!(
-                    "Foreground computer_use video in physical pixels: {}",
-                    output["video"]
+                    "Foreground computer_use live observation (display_size in physical pixels) {}",
+                    output[desktop::LIVE]
                 ));
             }
             if matches!(call.name.as_str(), "websearch" | "webfetch") {
@@ -912,10 +912,10 @@ async fn run_request(
     let id = log.id.clone();
     // Admission validates the transport before hiding the draft. Only the
     // main client receives this capability, never a child or a stop report.
-    let video = ui
+    let live_screen = ui
         .as_ref()
-        .and_then(|ui| ui.desktop_video.as_ref())
-        .map(|_| client.desktop_video(&id))
+        .and_then(|ui| ui.live_screen.as_ref())
+        .map(|_| client.live_screen(&id))
         .transpose()?;
     let stopped = ui
         .as_ref()
@@ -949,8 +949,8 @@ async fn run_request(
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
-    if video.is_none() && env.config.models[&profile].supports_input(Modality::LiveVideo) {
-        host.tool_video = Some(client.tool_video(&id)?);
+    if live_screen.is_none() && env.config.models[&profile].supports_input(Modality::LiveVideo) {
+        host.live_observation = Some(client.live_observation(&id)?);
     }
     host.output = output;
     host.voice = message.voice;
@@ -1004,7 +1004,7 @@ async fn run_request(
             tokio::select! {
                 biased;
                 result = stop => result,
-                result = Box::pin(host.drive(client, context, video)) => result,
+                result = Box::pin(host.drive(client, context, live_screen)) => result,
             }
         })
         .await;

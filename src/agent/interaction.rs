@@ -304,7 +304,7 @@ pub struct Interaction {
     question: Option<Question>,
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
-    pub(super) desktop_video: Option<watch::Sender<bool>>,
+    pub(super) live_screen: Option<watch::Sender<bool>>,
     pub(super) harness: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     #[cfg(target_os = "linux")]
@@ -334,7 +334,7 @@ impl Interaction {
                 question: None,
                 conversation: None,
                 speech,
-                desktop_video: None,
+                live_screen: None,
                 harness: false,
                 painter: None,
                 #[cfg(target_os = "linux")]
@@ -354,8 +354,8 @@ impl Interaction {
 
     /// Authorize live primary-display sharing for this main request only.
     /// The editor must admit the request before any capture can begin.
-    pub fn with_desktop_video(mut self) -> Self {
-        self.desktop_video = Some(watch::channel(true).0);
+    pub fn with_live_screen(mut self) -> Self {
+        self.live_screen = Some(watch::channel(true).0);
         self
     }
 
@@ -714,11 +714,11 @@ impl Host {
             self.env.computer.release_pointer()?;
             // Handing the desktop back also discards the uncommitted
             // screen buffer. A reply starts with a fresh observation.
-            if let Some(video) = &ui.desktop_video {
-                video.send_replace(false);
+            if let Some(sharing) = &ui.live_screen {
+                sharing.send_replace(false);
             }
-            if let Some(video) = &self.tool_video {
-                video.clear();
+            if let Some(observation) = &self.live_observation {
+                observation.clear();
             }
         }
         let (reply, rx) = oneshot::channel();
@@ -735,8 +735,8 @@ impl Host {
                 reply: rx,
             });
             let answer = (&mut question.reply).await;
-            if let Some(video) = &ui.desktop_video {
-                video.send_replace(true);
+            if let Some(sharing) = &ui.live_screen {
+                sharing.send_replace(true);
             }
             let question = ui.question.take().expect("pending question");
             return self.answer(&question, answer.context("presentation closed")??);

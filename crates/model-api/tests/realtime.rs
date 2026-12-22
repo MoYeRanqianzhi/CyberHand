@@ -108,7 +108,11 @@ async fn live_media_and_file_capabilities_are_independent() -> Result<()> {
     assert!(!model.supports_input(LiveAudio));
     assert!(Transcriber::new(&model).is_err());
     assert!(Part::check_input(&model, 0, Audio, "audio/wav").is_err());
-    assert!(Client::new(&model, None, None)?.tool_video("s").is_err());
+    assert!(
+        Client::new(&model, None, None)?
+            .live_observation("s")
+            .is_err()
+    );
     model.output = vec![Text, Audio];
     assert!(Speech::validate(&model, "Tina").is_err());
 
@@ -289,12 +293,12 @@ async fn native_turns_retain_recordings_and_completed_pairs_without_replaying_ac
 }
 
 #[tokio::test]
-async fn desktop_video_is_ordered_task_scoped_and_cancelled_with_the_turn() -> Result<()> {
+async fn live_screen_is_ordered_task_scoped_and_cancelled_with_the_turn() -> Result<()> {
     use std::time::Duration;
     let (server, m) = fixture().await?;
     let mut client = Client::new(&m, None, Some("test"))?;
-    let mut video = client.desktop_video("active")?;
-    assert!(client.desktop_video("another").is_err());
+    let mut video = client.live_screen("active")?;
+    assert!(client.live_screen("another").is_err());
     let tools = [Tool {
         name: "show".into(),
         description: "Display".into(),
@@ -379,13 +383,13 @@ async fn desktop_video_is_ordered_task_scoped_and_cancelled_with_the_turn() -> R
 }
 
 #[tokio::test]
-async fn desktop_video_requires_a_declared_capability_and_stops_on_capture_failure() -> Result<()> {
+async fn live_screen_requires_a_declared_capability_and_stops_on_capture_failure() -> Result<()> {
     let (server, mut m) = fixture().await?;
     let mut client = Client::new(&m, None, Some("test"))?;
     m.input.retain(|kind| *kind != Modality::LiveVideo);
     m.input.push(Modality::Video);
-    assert!(Client::new(&m, None, None)?.desktop_video("s").is_err());
-    let mut video = client.desktop_video("s")?;
+    assert!(Client::new(&m, None, None)?.live_screen("s").is_err());
+    let mut video = client.live_screen("s")?;
     let prompt = Prompt {
         instructions: "Read",
         user: "Question",
@@ -424,14 +428,14 @@ async fn desktop_video_requires_a_declared_capability_and_stops_on_capture_failu
 }
 
 #[tokio::test]
-async fn foreground_video_survives_a_summary_and_retry_but_stays_out_of_other_turns() -> Result<()>
+async fn live_observation_survives_a_summary_and_retry_but_stays_out_of_other_turns() -> Result<()>
 {
     let (server, mut model) = fixture().await?;
     model.context_window = Some(16_384);
     let mut client = Client::new(&model, None, Some("test"))?;
-    let video = client.tool_video("s")?;
+    let video = client.live_observation("s")?;
     assert!(video.begin().is_err());
-    assert!(client.desktop_video("s").is_err());
+    assert!(client.live_screen("s").is_err());
     let tools = [Tool {
         name: "show".into(),
         description: "Display".into(),
@@ -454,14 +458,14 @@ async fn foreground_video_survives_a_summary_and_retry_but_stays_out_of_other_tu
             assert!(matches!(stream.next().await?, Event::Done { .. }));
             Ok::<_, anyhow::Error>(())
         };
-        assert_eq!(client.desktop_video_tokens(), 0);
+        assert_eq!(client.live_screen_tokens(), 0);
         infer(false, 512).await?;
         let mut batch = video.begin()?;
         batch.sample(vec![1]).await?;
         batch.sample(vec![2]).await?;
         assert_eq!(video.frames(), 0);
         batch.finish(vec![3]).await?;
-        assert_eq!(client.desktop_video_tokens(), 3600);
+        assert_eq!(client.live_screen_tokens(), 3600);
         assert!(video.begin().is_err());
         infer(true, 128).await?;
         infer(false, 512).await?;
@@ -469,7 +473,7 @@ async fn foreground_video_survives_a_summary_and_retry_but_stays_out_of_other_tu
         // the same observation again with a different generation budget.
         infer(false, 256).await?;
         video.clear();
-        assert_eq!(client.desktop_video_tokens(), 0);
+        assert_eq!(client.live_screen_tokens(), 0);
         infer(false, 256).await?;
         Ok::<_, anyhow::Error>(())
     };

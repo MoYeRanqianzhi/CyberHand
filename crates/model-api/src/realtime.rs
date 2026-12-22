@@ -24,8 +24,8 @@ use tokio_tungstenite::{
 };
 
 mod video;
-pub(super) use video::VideoRequest;
-pub use video::{DesktopVideo, REALTIME_FRAME_BYTES, ToolVideo, VideoBatch};
+pub(super) use video::ScreenRequest;
+pub use video::{LiveBatch, LiveObservation, LiveScreen, REALTIME_FRAME_BYTES};
 
 /// Keep the configured WebSocket host and gateway path intact. Only the
 /// model is a query parameter. The key travels in the upgrade header.
@@ -296,10 +296,10 @@ pub(super) async fn turn(
             "type":"function","name":t.name,"description":t.description,"parameters":t.parameters
         })).collect());
     }
-    let mut session = if let Some(video) = &client.video
+    let mut session = if let Some(request) = &client.screen_request
         && !p.tools.is_empty()
     {
-        video.open(id, config).await?
+        request.open(id, config).await?
     } else {
         Session::open(client.endpoint(), client.headers(id)?, config, false).await?
     };

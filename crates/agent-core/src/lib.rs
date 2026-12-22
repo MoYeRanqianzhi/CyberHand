@@ -446,7 +446,7 @@ pub async fn run<R: Runtime>(
                     && transcript
                         .estimated()
                         .saturating_add(runtime.observation_reserve())
-                        .saturating_add(client.desktop_video_tokens())
+                        .saturating_add(client.live_screen_tokens())
                         <= budget.threshold())
             {
                 break;
@@ -474,7 +474,7 @@ pub async fn run<R: Runtime>(
         let available = budget
             .threshold()
             .saturating_sub(transcript.estimated())
-            .saturating_sub(client.desktop_video_tokens());
+            .saturating_sub(client.live_screen_tokens());
         let turn = TurnInfo {
             available,
             context_tokens: transcript.pressure(),
@@ -505,7 +505,7 @@ pub async fn run<R: Runtime>(
         let input = transcript
             .estimated()
             .saturating_add(view.tokens())
-            .saturating_add(client.desktop_video_tokens());
+            .saturating_add(client.live_screen_tokens());
         // The previous measurement includes an observation which may have
         // expired. Never let it crowd out the entire new response.
         let limit =

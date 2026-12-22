@@ -483,7 +483,7 @@ impl Transcript {
         // Its pixels do not belong in the transcript or summary request.
         let observation = runtime
             .observation_reserve()
-            .saturating_add(client.desktop_video_tokens());
+            .saturating_add(client.live_screen_tokens());
         let (reason, cut) = match &trigger {
             Trigger::Manual(_) => ("manual", self.history.records.len() + self.pairs.len()),
             Trigger::Idle => ("idle", self.cut(budget, true, 0)),

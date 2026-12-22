@@ -92,7 +92,7 @@ pub enum Signal {
 
 pub struct Run {
     pub id: u64,
-    pub desktop_video: bool,
+    pub live_screen: bool,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
     pub request_id: String,
@@ -163,14 +163,14 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 pub enum Submission {
     Start,
     Steer,
-    DesktopVideo,
+    LiveScreen,
 }
 
 impl Engine {
     pub fn sharing_desktop(&self) -> bool {
         self.run
             .as_ref()
-            .is_some_and(|run| run.desktop_video && run.admitted && !run.stopping)
+            .is_some_and(|run| run.live_screen && run.admitted && !run.stopping)
     }
 
     fn proxy(&self) -> Result<EventLoopProxy<Event>> {
@@ -194,12 +194,12 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
-            let desktop_video = mode == Submission::DesktopVideo;
-            let endpoint = desktop_video
+            let live_screen = mode == Submission::LiveScreen;
+            let endpoint = live_screen
                 .then(|| {
                     controls
-                        .video_endpoint()
-                        .context("model does not support desktop video")
+                        .live_screen_endpoint()
+                        .context("model does not support live screen sharing")
                         .map(str::to_owned)
                 })
                 .transpose()?;
@@ -245,9 +245,9 @@ impl Engine {
                                     .get(&model)
                                     .is_some_and(|m| m.supports_input(Modality::LiveVideo)
                                         && m.base_url == endpoint),
-                                "desktop video destination changed, use /reload"
+                                "screen sharing destination changed, use /reload"
                             );
-                            ui.with_desktop_video()
+                            ui.with_live_screen()
                         } else {
                             ui
                         };
@@ -268,7 +268,7 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
-                desktop_video,
+                live_screen,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 control,
                 admitted: false,

@@ -73,7 +73,7 @@ pub enum Operation {
         /// Stream the primary screen to the selected model for this task only.
         #[arg(long, conflicts_with = "steer")]
         #[serde(default)]
-        desktop_video: bool,
+        live_screen: bool,
     },
     /// Insert local files at the draft caret without sending it.
     Attach {
@@ -488,16 +488,16 @@ impl App {
         files: Vec<PathBuf>,
         draft: bool,
         steer: Option<String>,
-        desktop_video: bool,
+        live_screen: bool,
     ) -> Result<(), &'static str> {
         use runtime::{Draft, Fragment, Submission};
-        let mode = match (steer.is_some(), desktop_video) {
+        let mode = match (steer.is_some(), live_screen) {
             (true, true) => return Err("invalid_input"),
             (true, false) => Submission::Steer,
-            (false, true) if self.controls.video_endpoint().is_none() => {
-                return Err("unsupported_desktop_video");
+            (false, true) if self.controls.live_screen_endpoint().is_none() => {
+                return Err("unsupported_live_screen");
             }
-            (false, true) => Submission::DesktopVideo,
+            (false, true) => Submission::LiveScreen,
             (false, false) => Submission::Start,
         };
         if self.engine.preparing
@@ -644,7 +644,7 @@ impl App {
             "snipping":self.snip.is_some(),
             "show_visible":self.delivery.is_some(), "waiting_for_reply":waiting,
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
-            "desktop_video":self.engine.sharing_desktop() && !waiting,
+            "live_screen":self.engine.sharing_desktop() && !waiting,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
@@ -695,9 +695,9 @@ impl App {
                 attach,
                 draft,
                 steer,
-                desktop_video,
+                live_screen,
             } => {
-                match self.submit_message(text, attach, draft, steer, desktop_video) {
+                match self.submit_message(text, attach, draft, steer, live_screen) {
                     // A successful spawn does not prove that attachments
                     // or model modalities passed validation. Acknowledge
                     // only when the agent has actually accepted the turn.
@@ -1083,18 +1083,18 @@ mod tests {
                     attach: vec![],
                     draft: true,
                     steer: None,
-                    desktop_video: false,
+                    live_screen: false,
                 },
             ),
             (vec!["question"], Operation::Question),
             (
-                vec!["send", "--desktop-video", "look"],
+                vec!["send", "--live-screen", "look"],
                 Operation::Send {
                     text: Some("look".into()),
                     attach: vec![],
                     draft: false,
                     steer: None,
-                    desktop_video: true,
+                    live_screen: true,
                 },
             ),
             (
@@ -1215,7 +1215,8 @@ mod tests {
             vec!["chh", "shortcut", "wake", "--interval-ms", "30"],
             vec!["chh", "glass-cursor", "yes"],
             vec!["chh", "send", "--draft", "new"],
-            vec!["chh", "send", "--desktop-video", "--steer", "id", "new"],
+            vec!["chh", "send", "--desktop-video", "look"],
+            vec!["chh", "send", "--live-screen", "--steer", "id", "new"],
             vec!["chh", "answer", "id", "yes", "--cancel"],
             vec!["chh", "answer", "id", "--choice", "1", "--cancel"],
         ] {

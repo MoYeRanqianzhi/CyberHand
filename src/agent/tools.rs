@@ -49,11 +49,14 @@ impl Host {
         let mut direct = target.clone();
         direct["background"] = background.clone();
         direct["observe"] = json!({"type":"string","description":"list-windows gives window_id. snapshot returns accessible controls with ref_id without moving the system pointer. screenshot returns visible pixels. Observe alone or after actions of the same input type. Use list-displays or pointer alone.","enum":["list-windows","snapshot","screenshot","list-displays","pointer"]});
-        if self.tool_video.is_some() {
+        if self.live_observation.is_some() {
             let observe = &mut direct["observe"];
-            observe["enum"].as_array_mut().unwrap().push(json!("video"));
+            observe["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(super::desktop::LIVE));
             observe["description"] = json!(format!(
-                "{} For changing screens, video samples the selected display before, during and after one foreground coordinate batch. No background, region, app or window_id. Inspect the final frame before continuing. Use a screenshot for static state.",
+                "{} For a changing screen, use live to stream the selected display before, during and after one foreground coordinate batch. Omit background, region, app and window_id. Inspect the final frame on the next turn. Use a screenshot for static state.",
                 observe["description"].as_str().unwrap()
             ));
         }

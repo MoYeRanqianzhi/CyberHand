@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+// The observation name also identifies its frame count and screen size
+// in a tool result, including when compaction separates it from the frames.
+pub(super) const LIVE: &str = "live";
+
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
 /// and even an in-flight native read has no path to the next request.
@@ -48,8 +52,12 @@ impl Reader {
 
     async fn capture(&self) -> Result<Vec<u8>> {
         let (give, take) = oneshot::channel();
-        self.0.send(give).await.ok().context("video reader ended")?;
-        take.await.context("video capture cancelled")?
+        self.0
+            .send(give)
+            .await
+            .ok()
+            .context("screen capture reader ended")?;
+        take.await.context("screen capture cancelled")?
     }
 }
 
@@ -60,19 +68,19 @@ fn preview(jpeg: Vec<u8>) -> Result<Vec<u8>> {
     cyberhand_computer_use::desktop::jpeg_preview(&jpeg, REALTIME_FRAME_BYTES)
 }
 
-pub(super) async fn stream_video(
+pub(super) async fn stream_screen(
     computer: &cyberhand_computer_use::Computer,
-    video: &mut cyberhand_model_api::DesktopVideo,
+    live: &mut cyberhand_model_api::LiveScreen,
 ) -> Result<()> {
     let reader = Reader::new(computer.primary_capture_source().await?);
-    video.run(async || reader.capture().await).await
+    live.run(async || reader.capture().await).await
 }
 
 /// Use the selected monitor for the entire foreground batch. The terminal
 /// screenshot runs under the same lease and stop guard as the actions. A
 /// cancelled or failed batch never forwards an earlier image as its result.
-async fn video_batch(
-    video: cyberhand_model_api::ToolVideo,
+async fn live_batch(
+    live: cyberhand_model_api::LiveObservation,
     lease: cyberhand_computer_use::Task<'_>,
     actions: Vec<Action>,
     stop: &crate::config::Stop,
@@ -81,7 +89,7 @@ async fn video_batch(
     let device = lease.operator.desktop()?;
     let size = device.size();
     let reader = Reader::new(device.capture_source().await?);
-    let mut recording = video.begin()?;
+    let mut recording = live.begin()?;
     recording.sample(reader.capture().await?).await?;
     let result = {
         let operation = lease.perform_batch(actions, stop, info);
@@ -102,7 +110,7 @@ async fn video_batch(
         recording
             .finish(tokio::task::spawn_blocking(move || preview(jpeg)).await??)
             .await?;
-        info["video"] = json!({"frames":video.frames(), "display_size":size});
+        info[LIVE] = json!({"frames":live.frames(), "display_size":size});
     }
     Ok(None)
 }
@@ -260,7 +268,7 @@ struct Delegate {
     window_id: Option<String>,
 }
 
-fn actions(args: &Direct, images: bool, video: bool) -> Result<Vec<Action>> {
+fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
     ensure!(args.actions.len() <= 32, "at most 32 actions");
     let mut ops = Vec::new();
     for a in &args.actions {
@@ -283,10 +291,10 @@ fn actions(args: &Direct, images: bool, video: bool) -> Result<Vec<Action>> {
                     .map(Action::ScreenshotRegion)
                     .unwrap_or(Action::Screenshot)
             }
-            "video" => {
+            LIVE => {
                 ensure!(
-                    video && !args.background,
-                    "video requires foreground computer_use on a video-capable main agent"
+                    live && !args.background,
+                    "live requires foreground computer_use on a main agent with live_video input"
                 );
                 // Observe-only requests need a real interval between samples.
                 if ops.is_empty() {
@@ -323,9 +331,9 @@ impl Host {
             self.next_media.is_empty()
                 && self.answers.is_empty()
                 && self
-                    .tool_video
+                    .live_observation
                     .as_ref()
-                    .is_none_or(|video| video.frames() == 0),
+                    .is_none_or(|live| live.frames() == 0),
             "inspect pending media before continuing desktop work"
         );
         let delegate = call.name == "computer_exec";
@@ -333,7 +341,7 @@ impl Host {
         let mut options = Options::default();
         let mut batch = vec![];
         let mut task = String::new();
-        let mut video = None;
+        let mut live = None;
         if delegate {
             ensure!(
                 !self.env.config.exec.model.is_empty(),
@@ -356,9 +364,9 @@ impl Host {
             options.window_id = d.window_id;
         } else {
             let direct: Direct = serde_json::from_str(&call.arguments)?;
-            batch = actions(&direct, self.images, self.tool_video.is_some())?;
-            if direct.observe.as_deref() == Some("video") {
-                video = self.tool_video.clone();
+            batch = actions(&direct, self.images, self.live_observation.is_some())?;
+            if direct.observe.as_deref() == Some(LIVE) {
+                live = self.live_observation.clone();
             }
             pointer = direct.pointer_id;
             background = direct.background;
@@ -507,15 +515,8 @@ impl Host {
                 ))
                 .await
                 .map(|_| None)
-            } else if let Some(video) = video {
-                Box::pin(video_batch(
-                    video,
-                    lease,
-                    batch,
-                    &env.config.stop,
-                    &mut info,
-                ))
-                .await
+            } else if let Some(live) = live {
+                Box::pin(live_batch(live, lease, batch, &env.config.stop, &mut info)).await
             } else {
                 // A still screenshot uses the same size-limited image
                 // buffer. Keep the crop and full display coordinates exact.
@@ -580,8 +581,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_is_foreground_coordinate_only_and_keeps_the_final_observation() -> Result<()> {
-        let mut d: Direct = serde_json::from_value(json!({"observe":"video"}))?;
+    fn live_is_foreground_coordinate_only_and_keeps_the_final_observation() -> Result<()> {
+        let old: Direct = serde_json::from_value(json!({"observe":"video"}))?;
+        assert!(actions(&old, true, true).is_err());
+        let mut d: Direct = serde_json::from_value(json!({"observe":"live"}))?;
         assert!(actions(&d, true, false).is_err());
         assert!(matches!(
             actions(&d, false, true)?.as_slice(),

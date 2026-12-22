@@ -310,7 +310,7 @@ chh tasks
 | `send [文字] [--attach 文件]` | 发送独立的文字、附件或两者，保留浮窗草稿。多个文件重复写 `--attach`。用 `-` 从标准输入读取文字 |
 | `attach [--focus] 文件…`、`send --draft` | 在光标处添加文件。加 `--focus` 同时打开草稿，不开麦、不发送。`send --draft` 明确提交文字草稿和附件，原声录音从录音界面或快捷键提交 |
 | `send --steer 请求ID 文字` | 仅向 `status` 返回的 `request_id` 追加引导，可带附件。省略 `--steer` 时，运行中的请求拒绝重复开始 |
-| `send --desktop-video "任务内容"` | 仅对新任务持续分享主屏。不能与 `--steer` 同用。`status` 中的 `desktop_video` 表示任务级共享状态 |
+| `send --live-screen "任务内容"` | 仅对新任务持续分享主屏。不能与 `--steer` 同用。`status` 中的 `live_screen` 表示任务级共享状态 |
 | `result 请求ID` | 按 `send` 返回的 `request_id` 取最终结果。运行时 `active: true`，结束后检查 `result.status`、`message`、`files` 和 `sources`。下一条请求被接收、切换会话或退出后旧 ID 失效 |
 | `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
 | `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
@@ -537,8 +537,8 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 
 | 需要看到的画面 | 操作方式 | 共享范围 |
 | --- | --- | --- |
-| 前台操作过程 | 内置主 Agent 调用 `computer_use`，例如 `{"actions":[{"type":"wait","ms":1500}],"observe":"video"}` | 仅在这批坐标操作前、期间和结束时采集所选显示器。结果交给下一次推理。后台任务、无障碍操作、子 Agent、MCP 和直接 `use` 命令不接收这路视频 |
-| 整个任务的主屏变化 | 浮窗输入 `/live 观察进度条并报告结果`，或执行 `cyberhand-harness send --desktop-video "观察进度条并报告结果"` | 本次请求持续共享主屏，包括工具执行和推理期间。此时不额外开启工具级视频。等待用户回答时清空并暂停，回答后重新采集。结束或停止后关闭，后续请求不继承 |
+| 前台操作过程 | 内置主 Agent 调用 `computer_use`，例如 `{"actions":[{"type":"wait","ms":1500}],"observe":"live"}` | 仅在这批坐标操作前、期间和结束时采集所选显示器。结果交给下一次推理。后台任务、无障碍操作、子 Agent、MCP 和直接 `use` 命令不接收这路视频 |
+| 整个任务的主屏变化 | 浮窗输入 `/live 观察进度条并报告结果`，或执行 `cyberhand-harness send --live-screen "观察进度条并报告结果"` | 本次请求持续共享主屏，包括工具执行和推理期间。此时不额外开启工具级视频。等待用户回答时清空并暂停，回答后重新采集。结束或停止后关闭，后续请求不继承 |
 
 **共享会把整个选定屏幕发给当前部署，可能产生费用。** 连续采样目标为每秒一帧。视频通过 WebSocket 发送 JPEG 和用作时间基准的合成静音，无需打开麦克风。大图会缩小到每帧最多 180 KiB，动作坐标仍以原屏像素为准。画面在操作中上传，模型在下一轮推理时判断结果。需要中途决策时请拆分动作批次。
 
