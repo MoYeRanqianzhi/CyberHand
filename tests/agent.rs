@@ -3593,6 +3593,115 @@ fn stdio_server(replies: &[Value]) -> Value {
     server
 }
 
+// A restored transcript includes old tool calls and remote schemas. Exercise
+// dispatch as well as discovery so a model replaying one of those calls
+// cannot regain a tool that disappeared from the current configuration.
+#[tokio::test]
+async fn resumed_parent_and_new_workers_use_only_the_current_shell_and_mcp_grants() -> Result<()> {
+    async fn exercise(
+        p: &Peer,
+        actor: Request,
+        tag: &str,
+        shell: bool,
+        mcp: bool,
+    ) -> Result<Request> {
+        assert_eq!(actor.has("shell"), shell);
+        assert_eq!(actor.has("mcp"), mcp);
+        let root = actor.workspace();
+        fs::create_dir_all(&root)?;
+        let file = root.join(tag);
+        let remote = root.join("mcp-3");
+        let before = fs::read(&remote).ok();
+        assert!(!file.exists());
+        actor
+            .calls(&[("shell", json!({"command":format!("echo ok > {tag}")}))])
+            .await?;
+        let r = p.request().await?;
+        assert_eq!(r.last()?["error"].is_string(), !shell);
+        assert_eq!(file.exists(), shell);
+        let action = json!({"server":"demo","tool":"mark","arguments":{"tag":tag}});
+        // The server is a separately authorised executable. Even when
+        // configured, each host must discover its current tool names first.
+        r.calls(&[("mcp", action.clone())]).await?;
+        let r = p.request().await?;
+        assert!(r.last()?["error"].is_string());
+        assert_eq!(fs::read(&remote).ok(), before);
+        r.calls(&[("mcp", json!({"server":"demo"}))]).await?;
+        let r = p.request().await?;
+        assert_eq!(r.last()?["error"].is_string(), !mcp);
+        r.calls(&[("mcp", action)]).await?;
+        let r = p.request().await?;
+        if mcp {
+            assert_eq!(r.last()?["content"][0]["text"], "recorded");
+            let request: Value = serde_json::from_slice(&fs::read(remote)?)?;
+            assert_eq!(request["params"]["arguments"]["tag"], tag);
+        } else {
+            assert!(r.last()?["error"].is_string());
+            assert_eq!(fs::read(remote).ok(), before);
+        }
+        Ok(r)
+    }
+
+    let p = Peer::new().await?;
+    let server = stdio_server(&[
+        json!({"id":1,"jsonrpc":"2.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}),
+        Value::Null,
+        json!({"id":2,"jsonrpc":"2.0","result":{"tools":[{"name":"mark","inputSchema":{"type":"object"}}]}}),
+        json!({"id":3,"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"recorded"}]}}),
+    ]);
+    let mut session = None;
+    for (index, (enabled, disable, mcp)) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (true, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = json!({"model":"local/main","shell":enabled});
+        if mcp {
+            config["mcp"] = json!({"demo":server});
+        }
+        p.configure(config)?;
+        let mut args = Vec::new();
+        if index > 0 {
+            args.push("--continue");
+        }
+        if disable {
+            args.push("--no-shell");
+        }
+        args.push("check grants");
+        let proc = p.start(&args, None).await?;
+        let r = p.request().await?;
+        let shell = enabled && !disable;
+        let parent = exercise(&p, r, &format!("parent-{index}"), shell, mcp).await?;
+        parent
+            .calls(&[("subagent", json!({"action":"start","task":"check tools"}))])
+            .await?;
+        let (one, two) = (p.request().await?, p.request().await?);
+        let (parent, worker) = if one.has("subagent") {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert!(parent.has("subagent") && !worker.has("subagent"));
+        assert_eq!(parent.workspace(), worker.workspace());
+        parent.calls(&[("wait", json!({}))]).await?;
+        let worker = exercise(&p, worker, &format!("worker-{index}"), shell, mcp).await?;
+        worker.handoff("worker finished").await?;
+        let parent = p.request().await?;
+        assert!(parent.body.to_string().contains("worker finished"));
+        parent.handoff("checked").await?;
+        let result = end(proc, true).await?;
+        assert_eq!(
+            session.get_or_insert(result["session"].clone()),
+            &result["session"]
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn stdio_mcp_is_lazy_and_never_replaces_the_local_handoff() -> Result<()> {
     let p = Peer::new().await?;
