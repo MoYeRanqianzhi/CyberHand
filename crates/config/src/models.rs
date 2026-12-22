@@ -125,6 +125,8 @@ pub struct Model {
     pub web_search: bool,
     #[serde(default)]
     pub efforts: Vec<String>,
+    /// Resolved per deployment. An explicit null in models.json leaves the
+    /// decision to the service, even for models with a known recommendation.
     #[serde(default)]
     pub default_effort: Option<String>,
     #[serde(default)]
@@ -206,6 +208,41 @@ fn unique<T: PartialEq>(values: &[T]) -> bool {
         .all(|(i, v)| !values[..i].contains(v))
 }
 
+// OpenAI Codex, codex-rs/models-manager/models.json at 3cf6869,
+// default_reasoning_level. Match complete deployment IDs only. Gateways
+// can publish a subset of levels or an unrelated model behind an alias.
+// These are preferences, never a source of model capabilities.
+fn recommended_effort(model: &Model) -> Option<String> {
+    if !matches!(
+        model.api,
+        Api::Language(LanguageApi::OpenaiCompletions | LanguageApi::OpenaiResponses)
+    ) || !matches!(model.kind.as_str(), "chat" | "omni")
+        || model.supports_skydive
+        || !model.jpeg_stream_url.is_empty()
+    {
+        return None;
+    }
+    let level = match model.id.as_str() {
+        "gpt-6.3-astra"
+        | "gpt-6.2-sol"
+        | "gpt-6.2-astra"
+        | "gpt-6-astra"
+        | "gpt-6.1-sol"
+        | "gpt-6.1-terra"
+        | "gpt-5.6-sol"
+        | "gpt-daybreak-blue-latest" => "low",
+        "gpt-6-sol"
+        | "gpt-6-luna"
+        | "gpt-5.6-terra"
+        | "gpt-5.6-luna"
+        | "gpt-daybreak-red-latest"
+        | "gpt-5.5"
+        | "codex-auto-review" => "medium",
+        _ => return None,
+    };
+    model.efforts.iter().find(|e| *e == level).cloned()
+}
+
 fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     let kind = fields.entry("type").or_insert(json!("chat"));
     let tools = matches!(kind.as_str(), Some("chat" | "omni"));
@@ -221,7 +258,11 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     };
     fields.entry("input").or_insert(input);
     fields.entry("output").or_insert(json!(["text"]));
+    let inherit_effort = !fields.contains_key("default_effort");
     let mut model: Model = serde_json::from_value(Value::Object(fields))?;
+    if inherit_effort {
+        model.default_effort = recommended_effort(&model);
+    }
     model.provider = provider.into();
     // Recognition and synthesis are opt-in. In particular, inheriting a
     // conversational API must never silently route a microphone upload.

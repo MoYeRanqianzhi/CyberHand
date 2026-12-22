@@ -182,8 +182,14 @@ impl Config {
             .models
             .get(name)
             .with_context(|| format!("unknown model {name} (see cyberhand models)"))?;
+        // A mode override belongs to its configured deployment. Two
+        // profiles can expose the same names with different costs.
         let selected = effort
-            .or(self.exec.effort.as_deref())
+            .or(self
+                .exec
+                .effort
+                .as_deref()
+                .filter(|_| name == self.exec.model))
             .or(model.default_effort.as_deref());
         if let Some(level) = selected {
             ensure!(

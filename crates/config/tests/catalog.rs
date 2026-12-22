@@ -136,6 +136,53 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
 }
 
 #[test]
+fn model_recommendations_respect_overrides_capabilities_and_profile_switches() -> Result<()> {
+    let home = tempdir()?;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"exec":{"model":"lab/gpt-6-sol","effort":"high"}}"#,
+    )?;
+    fs::write(
+        home.path().join("models.jsonc"),
+        r#"{"providers":{"lab":{"api":"openai-responses","models":[
+          {"id":"gpt-6.3-astra","efforts":["high","low"]},
+          {"id":"gpt-6-sol","efforts":["high","medium"]},
+          {"id":"gpt-6.2-astra","efforts":["low","high"],"default_effort":"high"},
+          {"id":"gpt-6-astra","efforts":["low","high"],"default_effort":null},
+          {"id":"gpt-6.1-sol","efforts":["high"]},
+          {"id":"gpt-6.1-terra","efforts":["low"],"supports_skydive":true},
+          {"id":"gpt-6.3-astra-custom","efforts":["low"]},
+          {"id":"gpt-5.5","api":"anthropic-messages","efforts":["medium"]}
+        ]}}}"#,
+    )?;
+    let cfg = Config::read(home.path())?;
+    let astra = Some("lab/gpt-6.3-astra");
+    assert_eq!(cfg.select(None, None)?.1, Some("high"));
+    assert_eq!(cfg.select(Some("lab/gpt-6-sol"), None)?.1, Some("high"));
+    assert_eq!(
+        cfg.models["lab/gpt-6-sol"].default_effort.as_deref(),
+        Some("medium")
+    );
+    assert_eq!(cfg.select(astra, None)?.1, Some("low"));
+    assert_eq!(cfg.select(astra, Some("high"))?.1, Some("high"));
+    assert_eq!(cfg.select(Some("lab/gpt-6.2-astra"), None)?.1, Some("high"));
+    for id in [
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.3-astra-custom",
+        "gpt-5.5",
+    ] {
+        assert_eq!(
+            cfg.select(Some(&format!("lab/{id}")), None)?.1,
+            None,
+            "{id}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

@@ -1261,10 +1261,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         # Inspect the wire payload, independently of the cached selection
         # in the tray, the shared CLI setting and the task receipt.
         server.responses = Queue()
+        # Omit default_effort to exercise the bundled recommendation on
+        # a compatible gateway, including a return from a saved override.
+        astra_profile = "local/gpt-6.3-astra"
         catalog["providers"]["local"]["models"].append(
-            dict(id="response", api="openai-responses", efforts=["low", "medium", "high"], default_effort="low"))
+            dict(id="gpt-6.3-astra", api="openai-responses", efforts=["low", "medium", "high"]))
         (root / "models.json").write_text(json.dumps(catalog))
-        settings.write_text(json.dumps(dict(model="local/response", efforts={"local/response": "high"})))
+        settings.write_text(json.dumps(dict(model=astra_profile, efforts={astra_profile: "high"})))
         proc = launch()
         until(focused, "Responses editor did not open")
 
@@ -1272,12 +1275,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert control("status")["effort"] == level
             enter("check-" + level)
             payload = server.responses.get(timeout=12)
-            assert payload["model"] == "response" and "reasoning_effort" not in payload
+            assert payload["model"] == "gpt-6.3-astra" and "reasoning_effort" not in payload
             assert payload["reasoning"]["effort"] == level
             settled()
             assert control("usage")["metrics"]["effort"] == level
             wake()
 
+        assert control("effort")["default_effort"] == "low"
         verify_effort("high")
         control("effort", "medium", "--temporary")
         verify_effort("medium")
@@ -1286,7 +1290,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         enter("/effort default")
         until(lambda: control("status")["effort"] == "low", "default effort did not apply")
         verify_effort("low")
-        assert json.loads(settings.read_text())["efforts"]["local/response"] is None
+        assert json.loads(settings.read_text())["efforts"][astra_profile] is None
         assert server.responses.empty()
         close()
         log(responses_effort=["high", "medium", "high", "low"])

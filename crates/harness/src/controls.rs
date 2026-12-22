@@ -461,9 +461,11 @@ impl Controls {
     }
 
     pub fn effective_effort(&self) -> Option<&str> {
-        self.level
-            .as_deref()
-            .or_else(|| self.profiles.get(&self.selected)?.default.as_deref())
+        self.level.as_deref().or_else(|| self.default_effort())
+    }
+
+    pub fn default_effort(&self) -> Option<&str> {
+        self.profiles.get(&self.selected)?.default.as_deref()
     }
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {

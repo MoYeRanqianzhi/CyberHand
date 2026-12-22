@@ -835,6 +835,7 @@ impl App {
             Effort { level: None, .. } => {
                 let mut reply = self.remote_status();
                 reply["efforts"] = json!(self.controls.effort_levels());
+                reply["default_effort"] = json!(self.controls.default_effort());
                 return reply;
             }
             Context => {

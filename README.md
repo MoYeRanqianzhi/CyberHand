@@ -782,7 +782,7 @@ HTTP 模式按模型的 `context_window` 自动压缩。建议填入实际部署
 
 ## 内置 Agent
 
-`agent` 每次处理一条用户请求。先用 `cyberhand models` 查找具有文字输入、文字输出和工具调用能力的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、`agent.effort` 和模型的 `default_effort`。
+`agent` 每次处理一条用户请求。先用 `cyberhand models` 查找具有文字输入、文字输出和工具调用能力的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、同一模型的 `agent.effort` 和模型的 `default_effort`。
 
 ```sh
 cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell "核对订单金额" "@订单 明细.csv"
@@ -1030,7 +1030,9 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 }
 ```
 
-`--model` 使用 `服务商/模型 ID`，优先于 `exec.model`。`--vision` 优先于 `exec.vision`。推理强度依次取 `--effort`、`exec.effort`、模型的 `default_effort`，都省略时由服务决定。每个模型独立声明 `efforts`，名称按原样匹配，选错会在操作桌面前报错。经常切换模型时，建议省略全局 `exec.effort`，在各模型中设默认值。Skydive 和 Realtime JPEG 暂不接收推理强度设置。
+`--model` 使用 `服务商/模型 ID`，优先于 `exec.model`。`--vision` 优先于 `exec.vision`。推理强度依次取 `--effort`、同一模型的 `exec.effort`、模型的 `default_effort`。切换到其他模型时沿用新模型自己的默认值。Skydive 和 Realtime JPEG 暂不接收推理强度设置。
+
+在 `models.json` 中为每个模型列出服务支持的 `efforts`。用 `"default_effort": "high"` 指定其中一级，或用 `"default_effort": null` 交给服务决定。省略该字段时，部分 OpenAI 兼容模型会采用 Codex 模型目录中的默认级别，例如 `gpt-6.3-astra` 用 `low`，`gpt-6-sol` 用 `medium`。只有完整 ID 匹配且该部署声明支持这个级别时才会生效。其他自定义模型省略时由服务决定。用 `cyberhand models` 查看解析后的默认值，`chh effort` 还会显示 Harness 当前生效的级别。
 
 ### 自定义模型目录
 

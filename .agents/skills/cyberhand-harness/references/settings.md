@@ -55,7 +55,7 @@ For a custom profile, set the API root, supported inputs, outputs and effort lev
       "base_url": "https://models.example.com/v1",
       "api_key_env": "CYBERHAND_MODEL_KEY",
       "models": [
-        {"id": "main", "tools": true, "input": ["text", "image"], "output": ["text"], "efforts": ["low", "high"], "cache_ttl_minutes": 60}
+        {"id": "main", "tools": true, "input": ["text", "image"], "output": ["text"], "efforts": ["low", "high"], "default_effort": "low", "cache_ttl_minutes": 60}
       ]
     }
   }
@@ -63,6 +63,8 @@ For a custom profile, set the API root, supported inputs, outputs and effort lev
 ```
 
 Set each model's `api` to override the provider default. Use the [voice guide](voice.md) to choose a dedicated ASR or TTS service or reuse an Omni deployment for speech. Input and output capabilities are independent.
+
+Run `chh effort` to compare the active `effort` with `default_effort`. Use `/effort default` to follow that model's default. In `models.json`, choose a listed level, omit the field to allow a known recommendation, or set `default_effort` to `null` for the provider default.
 
 ## Idle compaction
 
