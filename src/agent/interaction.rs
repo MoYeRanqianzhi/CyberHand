@@ -717,6 +717,9 @@ impl Host {
             if let Some(video) = &ui.desktop_video {
                 video.send_replace(false);
             }
+            if let Some(video) = &self.tool_video {
+                video.clear();
+            }
         }
         let (reply, rx) = oneshot::channel();
         (ui.post)(Event::Present(Box::new(Presentation {

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 pub use content::{Part, UnsupportedModality};
 use cyberhand_config::{LanguageApi as Api, Model, Route};
 pub use decode::MAX_CALLS;
-pub use realtime::DesktopVideo;
+pub use realtime::{DesktopVideo, REALTIME_FRAME_BYTES, ToolVideo, VideoBatch};
 pub use request::image_url;
 use reqwest::{
     Url,
@@ -490,7 +490,9 @@ impl Client {
         };
         ensure!(limit != Some(0), "empty output budget");
         if self.api == Api::QwenRealtime {
-            return realtime::turn(self, session, prompt, limit).await;
+            // Keep the TLS handshake and live buffer replay state out of
+            // every HTTP inference and nested checkpoint future.
+            return Box::pin(realtime::turn(self, session, prompt, limit)).await;
         }
         let response = self.post(session, self.payload(prompt, limit)?).await?;
         Stream::new(self.api, response).await

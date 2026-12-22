@@ -24,8 +24,8 @@ use tokio_tungstenite::{
 };
 
 mod video;
-pub use video::DesktopVideo;
 pub(super) use video::VideoRequest;
+pub use video::{DesktopVideo, REALTIME_FRAME_BYTES, ToolVideo, VideoBatch};
 
 /// Keep the configured WebSocket host and gateway path intact. Only the
 /// model is a query parameter. The key travels in the upgrade header.
@@ -218,6 +218,10 @@ impl Session {
     }
 
     async fn frame(&mut self, silence: &str, jpeg: &[u8]) -> Result<()> {
+        ensure!(
+            !jpeg.is_empty() && jpeg.len() <= REALTIME_FRAME_BYTES,
+            "realtime image must be at most 180 KiB"
+        );
         self.send(json!({"type":"input_audio_buffer.append","audio":silence}))
             .await?;
         self.send(json!({"type":"input_image_buffer.append","image":STANDARD.encode(jpeg)}))

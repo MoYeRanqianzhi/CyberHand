@@ -49,6 +49,14 @@ impl Host {
         let mut direct = target.clone();
         direct["background"] = background.clone();
         direct["observe"] = json!({"type":"string","description":"list-windows gives window_id. snapshot returns accessible controls with ref_id without moving the system pointer. screenshot returns visible pixels. Observe alone or after actions of the same input type. Use list-displays or pointer alone.","enum":["list-windows","snapshot","screenshot","list-displays","pointer"]});
+        if self.tool_video.is_some() {
+            let observe = &mut direct["observe"];
+            observe["enum"].as_array_mut().unwrap().push(json!("video"));
+            observe["description"] = json!(format!(
+                "{} For changing screens, video samples the selected display before, during and after one foreground coordinate batch. No background, region, app or window_id. Inspect the final frame before continuing. Use a screenshot for static state.",
+                observe["description"].as_str().unwrap()
+            ));
+        }
         direct["region"] = json!({"type":"object","description":"Optional screenshot crop {at:[x,y],size:[width,height]} in display pixels."});
         direct["actions"] = json!({"type":"array","description":"Ordered operations of one input type. Accessibility uses find or a ref_id for controls. Physical input uses pixels or keyboard events and can interfere with the user. Separate the two in different calls.","maxItems":32,"items":{"type":"object","required":["type"],"properties":{
             "type":{"type":"string","enum":["click","double","move","drag","stroke","scroll","text","press","hold","wait","modified","find","read","focus","select","set-value","toggle","check","uncheck","expand","collapse","scroll-to"]},
@@ -329,6 +337,13 @@ impl Host {
             }
             match media.load(remaining).await {
                 Ok(part) => {
+                    // Apply deployment-specific byte and recording checks
+                    // before enqueueing media that could poison every retry.
+                    if let Err(error) = Part::validate(std::slice::from_ref(&part), model) {
+                        self.next_media.truncate(start);
+                        out.data["error"] = json!(error.to_string());
+                        return;
+                    }
                     remaining -= size(&part);
                     self.next_media.push(std::sync::Arc::new(part));
                 }

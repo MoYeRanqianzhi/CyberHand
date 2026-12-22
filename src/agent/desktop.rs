@@ -5,6 +5,7 @@ use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::{Action, Options, Request, access, desktop::Region};
+use cyberhand_model_api::REALTIME_FRAME_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -13,37 +14,97 @@ use tokio::sync::{Notify, mpsc, oneshot};
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
 /// and even an in-flight native read has no path to the next request.
+struct Reader(mpsc::Sender<oneshot::Sender<Result<Vec<u8>>>>);
+
+impl Reader {
+    fn new(source: cyberhand_computer_use::desktop::CaptureSource) -> Self {
+        let (request, mut work) = mpsc::channel::<oneshot::Sender<Result<Vec<u8>>>>(1);
+        tokio::task::spawn_blocking(move || {
+            let mut screen = match source.open() {
+                Ok(screen) => screen,
+                Err(error) => {
+                    if let Some(reply) = work.blocking_recv() {
+                        let _ = reply.send(Err(error));
+                    }
+                    return;
+                }
+            };
+            let size = screen.size();
+            while let Some(reply) = work.blocking_recv() {
+                if reply.is_closed() {
+                    break;
+                }
+                let frame = screen
+                    .frame()
+                    .and_then(|pixels| cyberhand_computer_use::desktop::jpeg(pixels, size))
+                    .and_then(preview);
+                if reply.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(request)
+    }
+
+    async fn capture(&self) -> Result<Vec<u8>> {
+        let (give, take) = oneshot::channel();
+        self.0.send(give).await.ok().context("video reader ended")?;
+        take.await.context("video capture cancelled")?
+    }
+}
+
+fn preview(jpeg: Vec<u8>) -> Result<Vec<u8>> {
+    if jpeg.len() <= REALTIME_FRAME_BYTES {
+        return Ok(jpeg);
+    }
+    cyberhand_computer_use::desktop::jpeg_preview(&jpeg, REALTIME_FRAME_BYTES)
+}
+
 pub(super) async fn stream_video(
     computer: &cyberhand_computer_use::Computer,
     video: &mut cyberhand_model_api::DesktopVideo,
 ) -> Result<()> {
-    let source = computer.primary_capture_source().await?;
-    let (request, mut work) = mpsc::channel::<oneshot::Sender<Result<Vec<u8>>>>(1);
-    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut screen = source.open()?;
-        let size = screen.size();
-        while let Some(reply) = work.blocking_recv() {
-            if reply.is_closed() {
-                break;
-            }
-            let frame = screen
-                .frame()
-                .and_then(|pixels| cyberhand_computer_use::desktop::jpeg(pixels, size));
-            if reply.send(frame).is_err() {
-                break;
+    let reader = Reader::new(computer.primary_capture_source().await?);
+    video.run(async || reader.capture().await).await
+}
+
+/// Use the selected monitor for the entire foreground batch. The terminal
+/// screenshot runs under the same lease and stop guard as the actions. A
+/// cancelled or failed batch never forwards an earlier image as its result.
+async fn video_batch(
+    video: cyberhand_model_api::ToolVideo,
+    lease: cyberhand_computer_use::Task<'_>,
+    actions: Vec<Action>,
+    stop: &crate::config::Stop,
+    info: &mut Value,
+) -> Result<Option<Vec<u8>>> {
+    let device = lease.operator.desktop()?;
+    let size = device.size();
+    let reader = Reader::new(device.capture_source().await?);
+    let mut recording = video.begin()?;
+    recording.sample(reader.capture().await?).await?;
+    let result = {
+        let operation = lease.perform_batch(actions, stop, info);
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => break result?,
+                sample = async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    recording.sample(reader.capture().await?).await
+                } => sample?,
             }
         }
-        Ok(())
-    });
-    tokio::select! {
-        biased;
-        result = worker => result?,
-        result = video.run(async || {
-            let (give, take) = oneshot::channel();
-            request.send(give).await.ok().context("video reader ended")?;
-            take.await.context("video capture cancelled")?
-        }) => result,
+    };
+    drop(reader);
+    if let Some(jpeg) = result {
+        recording
+            .finish(tokio::task::spawn_blocking(move || preview(jpeg)).await??)
+            .await?;
+        info["video"] = json!({"frames":video.frames(), "display_size":size});
     }
+    Ok(None)
 }
 
 const MAIN: &str = "main";
@@ -199,7 +260,7 @@ struct Delegate {
     window_id: Option<String>,
 }
 
-fn actions(args: &Direct, images: bool) -> Result<Vec<Action>> {
+fn actions(args: &Direct, images: bool, video: bool) -> Result<Vec<Action>> {
     ensure!(args.actions.len() <= 32, "at most 32 actions");
     let mut ops = Vec::new();
     for a in &args.actions {
@@ -215,19 +276,33 @@ fn actions(args: &Direct, images: bool) -> Result<Vec<Action>> {
         "region requires screenshot"
     );
     if let Some(view) = args.observe.as_deref() {
-        ops.push(match view {
+        let observation = match view {
             "screenshot" => {
                 ensure!(images, "this model cannot receive images, use snapshot");
                 args.region
                     .map(Action::ScreenshotRegion)
                     .unwrap_or(Action::Screenshot)
             }
+            "video" => {
+                ensure!(
+                    video && !args.background,
+                    "video requires foreground computer_use on a video-capable main agent"
+                );
+                // Observe-only requests need a real interval between samples.
+                if ops.is_empty() {
+                    ops.push(Action::Coordinate(
+                        cyberhand_computer_use::desktop::Action::Wait { ms: 1000 },
+                    ));
+                }
+                Action::Screenshot
+            }
             "snapshot" => Action::Snapshot,
             "list-windows" => Action::ListWindows,
             "list-displays" => Action::ListDisplays,
             "pointer" => Action::Pointer,
             _ => bail!("unknown observation"),
-        });
+        };
+        ops.push(observation);
     }
     ensure!(!ops.is_empty(), "provide actions or observe");
     ensure!(
@@ -245,7 +320,12 @@ impl Host {
         call: &super::ToolCall,
     ) -> Result<(super::children::Started, bool)> {
         ensure!(
-            self.next_media.is_empty() && self.answers.is_empty(),
+            self.next_media.is_empty()
+                && self.answers.is_empty()
+                && self
+                    .tool_video
+                    .as_ref()
+                    .is_none_or(|video| video.frames() == 0),
             "inspect pending media before continuing desktop work"
         );
         let delegate = call.name == "computer_exec";
@@ -253,6 +333,7 @@ impl Host {
         let mut options = Options::default();
         let mut batch = vec![];
         let mut task = String::new();
+        let mut video = None;
         if delegate {
             ensure!(
                 !self.env.config.exec.model.is_empty(),
@@ -275,7 +356,10 @@ impl Host {
             options.window_id = d.window_id;
         } else {
             let direct: Direct = serde_json::from_str(&call.arguments)?;
-            batch = actions(&direct, self.images)?;
+            batch = actions(&direct, self.images, self.tool_video.is_some())?;
+            if direct.observe.as_deref() == Some("video") {
+                video = self.tool_video.clone();
+            }
             pointer = direct.pointer_id;
             background = direct.background;
             options.input = batch[0].input();
@@ -315,6 +399,8 @@ impl Host {
             self.capacity(kind)?;
         }
         let env = self.env.clone();
+        let realtime = env.config.models[&self.profile].language_api()?
+            == crate::config::LanguageApi::QwenRealtime;
         let query = matches!(batch.as_slice(), [Action::ListDisplays | Action::Pointer]);
         let image = !background
             && matches!(
@@ -421,10 +507,37 @@ impl Host {
                 ))
                 .await
                 .map(|_| None)
+            } else if let Some(video) = video {
+                Box::pin(video_batch(
+                    video,
+                    lease,
+                    batch,
+                    &env.config.stop,
+                    &mut info,
+                ))
+                .await
             } else {
-                lease
+                // A still screenshot uses the same size-limited image
+                // buffer. Keep the crop and full display coordinates exact.
+                if realtime
+                    && matches!(
+                        batch.last(),
+                        Some(Action::Screenshot | Action::ScreenshotRegion(_))
+                    )
+                {
+                    info["display_size"] = json!(lease.operator.desktop()?.size());
+                }
+                match lease
                     .perform_batch(batch, &env.config.stop, &mut info)
                     .await
+                {
+                    Ok(Some(jpeg)) if realtime => {
+                        tokio::task::spawn_blocking(move || preview(jpeg))
+                            .await?
+                            .map(Some)
+                    }
+                    result => result,
+                }
             };
             if info["reason"] == "user_stop" {
                 env.stopped.send_replace(true);
@@ -465,6 +578,29 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_is_foreground_coordinate_only_and_keeps_the_final_observation() -> Result<()> {
+        let mut d: Direct = serde_json::from_value(json!({"observe":"video"}))?;
+        assert!(actions(&d, true, false).is_err());
+        assert!(matches!(
+            actions(&d, false, true)?.as_slice(),
+            [Action::Coordinate(_), Action::Screenshot]
+        ));
+        d.background = true;
+        assert!(actions(&d, true, true).is_err());
+        d.background = false;
+        d.actions.push(json!({"type":"click","ref":"x"}));
+        assert!(actions(&d, true, true).is_err());
+        d.actions = vec![json!({"type":"wait","ms":100}); 32];
+        assert_eq!(actions(&d, true, true)?.len(), 33);
+        d.region = Some(Region {
+            at: [0, 0],
+            size: [20, 20],
+        });
+        assert!(actions(&d, true, true).is_err());
+        Ok(())
+    }
 
     fn claim(session: &str, window: Option<&str>) -> Claim {
         Claim {

@@ -58,9 +58,14 @@ Actions: {{"type":"click","ref":"@s…:e1"}}, {{"type":"set-value","ref":"@s…:
     } else {
         "The current image is supplied automatically."
     };
+    let scaling = if turn.request.client.api() == crate::config::LanguageApi::QwenRealtime {
+        " A preview may be downscaled. Map positions back to physical display pixels."
+    } else {
+        ""
+    };
     Ok(format!(
         r#"{instructions}
-{observation} Use physical pixels from the top left of the {w}x{h} image. Keep pointer
+{observation}{scaling} Use physical pixels from the top left of the {w}x{h} image. Keep pointer
 actions inside this image. A click already moves the pointer. Scroll at a visible target. Verify
 keyboard focus before typing. Actions:
 {{"type":"move","at":[x,y]}} {{"type":"click","at":[x,y],"button":"left"}} {{"type":"double","at":[x,y]}}
@@ -493,6 +498,18 @@ impl Runtime for Driver<'_, '_> {
                 }
             }
             _ => Arc::new(turn.operator.capture().await?),
+        };
+        let frame = if turn.request.client.api() == crate::config::LanguageApi::QwenRealtime
+            && frame.len() > cyberhand_model_api::REALTIME_FRAME_BYTES
+        {
+            Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    crate::desktop::jpeg_preview(&frame, cyberhand_model_api::REALTIME_FRAME_BYTES)
+                })
+                .await??,
+            )
+        } else {
+            frame
         };
         turn.frames.set(turn.frames.get() + 1);
         Ok(View::Jpeg(frame))

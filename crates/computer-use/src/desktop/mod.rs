@@ -1151,6 +1151,47 @@ pub fn jpeg(data: &[u8], size: Point) -> Result<Vec<u8>> {
     JpegEncoder::new()?.encode(image)
 }
 
+/// Fit a captured JPEG into a transport budget. Preserve the original
+/// bytes when possible. Scaled inverse DCT keeps the working image small
+/// even on high-DPI displays. Input coordinates stay in display pixels,
+/// so a host using the preview must supply the original geometry as well.
+pub fn jpeg_preview(jpeg: &[u8], budget: usize) -> Result<Vec<u8>> {
+    if jpeg.len() <= budget {
+        return Ok(jpeg.to_vec());
+    }
+    let mut decoder = turbojpeg::Decompressor::new()?;
+    let header = decoder.read_header(jpeg)?;
+    let mut encoder = JpegEncoder::new()?;
+    for divisor in [2, 4, 8] {
+        let factor = turbojpeg::ScalingFactor::new(1, divisor);
+        let scaled = header.scaled(factor);
+        let pixels = scaled
+            .width
+            .checked_mul(scaled.height)
+            .context("invalid image dimensions")?;
+        if pixels > 2_100_000 {
+            continue;
+        }
+        decoder.set_scaling_factor(factor)?;
+        let mut image = turbojpeg::Image {
+            pixels: vec![0; pixels * 4],
+            width: scaled.width,
+            height: scaled.height,
+            pitch: scaled.width * 4,
+            format: turbojpeg::PixelFormat::BGRA,
+        };
+        decoder.decompress(jpeg, image.as_deref_mut())?;
+        for quality in [85, 60] {
+            encoder.codec.set_quality(quality)?;
+            let encoded = encoder.compress(image.as_deref())?;
+            if encoded.len() <= budget {
+                return Ok(encoded.to_vec());
+            }
+        }
+    }
+    anyhow::bail!("desktop preview exceeds byte budget")
+}
+
 fn bgra(data: &[u8], [w, h]: Point) -> Result<turbojpeg::Image<&[u8]>> {
     // Validate the public slice before passing it to the codec, which
     // asserts its stride and length invariants even in release builds.
@@ -1294,6 +1335,28 @@ fn key_index(s: &str) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_respects_budget_and_keeps_small_images_intact() -> Result<()> {
+        let mut seed = 17u32;
+        let pixels: Vec<_> = (0..1281 * 721 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let source = jpeg(&pixels, [1281, 721])?;
+        let preview = jpeg_preview(&source, 100_000)?;
+        assert!(preview.len() <= 100_000);
+        let header = turbojpeg::read_header(&preview)?;
+        assert!(matches!(
+            (header.width, header.height),
+            (641, 361) | (321, 181) | (161, 91)
+        ));
+        assert_eq!(jpeg_preview(&preview, 100_000)?, preview);
+        assert!(jpeg_preview(&source, 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn jpeg_validates_geometry_before_calling_the_codec() {

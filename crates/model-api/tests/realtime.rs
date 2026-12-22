@@ -312,8 +312,8 @@ async fn desktop_video_is_ordered_task_scoped_and_cancelled_with_the_turn() -> R
         // buffer rather than changing a generation already in progress.
         let (mut future, settings) = accept(&server).await?;
         assert_eq!(settings, initial);
-        // The previous final frame bridges the two independent sockets.
-        for index in [2u8, 3] {
+        // The reference and previous final frame bridge the two sockets.
+        for index in [1u8, 2, 3] {
             assert_eq!(
                 read(&mut future).await?["type"],
                 "input_audio_buffer.append"
@@ -388,6 +388,92 @@ async fn desktop_video_requires_a_declared_capability_and_stops_on_capture_failu
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreground_video_survives_a_summary_and_retry_but_stays_out_of_other_turns() -> Result<()>
+{
+    let (server, mut model) = fixture().await?;
+    model.context_window = Some(16_384);
+    let mut client = Client::new(&model, None, Some("test"))?;
+    let video = client.tool_video("s")?;
+    assert!(video.begin().is_err());
+    assert!(client.desktop_video("s").is_err());
+    let tools = [Tool {
+        name: "show".into(),
+        description: "Display".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let user = async {
+        let infer = async |summary: bool, limit: u32| {
+            let prompt = Prompt {
+                instructions: if summary { "Summarize" } else { "Read" },
+                user: "Question",
+                history: &[],
+                exchanges: &VecDeque::new(),
+                observation: None,
+                tools: if summary { &[] } else { &tools },
+            };
+            let mut stream = client.stream_with_limit("s", &prompt, Some(limit)).await?;
+            if summary {
+                assert!(matches!(stream.next().await?, Event::Text(_)));
+            }
+            assert!(matches!(stream.next().await?, Event::Done { .. }));
+            Ok::<_, anyhow::Error>(())
+        };
+        assert_eq!(client.desktop_video_tokens(), 0);
+        infer(false, 512).await?;
+        let mut batch = video.begin()?;
+        batch.sample(vec![1]).await?;
+        batch.sample(vec![2]).await?;
+        assert_eq!(video.frames(), 0);
+        batch.finish(vec![3]).await?;
+        assert_eq!(client.desktop_video_tokens(), 3600);
+        assert!(video.begin().is_err());
+        infer(true, 128).await?;
+        infer(false, 512).await?;
+        // Until the host acknowledges a response an overflow can request
+        // the same observation again with a different generation budget.
+        infer(false, 256).await?;
+        video.clear();
+        assert_eq!(client.desktop_video_tokens(), 0);
+        infer(false, 256).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let peer = async {
+        let end = async |ws: &mut Peer, summary: bool| {
+            assert_eq!(read(ws).await?["item"]["content"][0]["text"], "Question");
+            generate(ws).await?;
+            send(ws, done(if summary { message("text") } else { call() })).await
+        };
+        let (mut initial, _) = accept(&server).await?;
+        end(&mut initial, false).await?;
+        for limit in [512, 256] {
+            let (mut ws, settings) = accept(&server).await?;
+            assert_eq!(settings["max_response_output_tokens"], limit);
+            assert_eq!(settings["tools"][0]["name"], "show");
+            for i in 1..=3u8 {
+                assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+                assert_eq!(read(&mut ws).await?["image"], STANDARD.encode([i]));
+            }
+            if limit == 512 {
+                let (mut summary, settings) = accept(&server).await?;
+                assert_eq!(settings["instructions"], "Summarize");
+                assert!(settings.get("tools").is_none());
+                end(&mut summary, true).await?;
+            }
+            assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
+            end(&mut ws, false).await?;
+        }
+        let (mut plain, settings) = accept(&server).await?;
+        assert_eq!(settings["instructions"], "Read");
+        end(&mut plain, false).await
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::try_join!(peer, user)
+    })
+    .await??;
     Ok(())
 }
 

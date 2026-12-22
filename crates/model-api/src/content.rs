@@ -175,10 +175,17 @@ impl Part {
                 | Self::Video { mime, data } => (mime.as_str(), data.len()),
             };
             Self::check_input(model, index, part.modality(), mime)?;
-            if model.api == cyberhand_config::Api::Language(Api::QwenRealtime)
-                && let Self::Audio { data, .. } = part
-            {
-                super::speech::recording(data, 600)?;
+            if model.api == cyberhand_config::Api::Language(Api::QwenRealtime) {
+                match part {
+                    Self::Audio { data, .. } => {
+                        super::speech::recording(data, 600)?;
+                    }
+                    Self::Image { .. } => ensure!(
+                        len <= super::REALTIME_FRAME_BYTES,
+                        "realtime image must be at most 180 KiB"
+                    ),
+                    _ => {}
+                }
             }
             ensure!(len > 0, "empty content at content[{index}]");
             size = size.saturating_add(len);

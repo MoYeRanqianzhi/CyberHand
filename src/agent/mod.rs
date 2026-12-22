@@ -247,6 +247,9 @@ struct Host {
     // Retained through a provider retry only. Multiple read results preserve
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
+    // Only the main host can publish a foreground desktop video. Children
+    // and the execution model have their own clients and observation rules.
+    tool_video: Option<cyberhand_model_api::ToolVideo>,
     started: Instant,
     pointers: BTreeMap<String, String>,
     mcp: BTreeMap<String, mcp::Connection>,
@@ -283,6 +286,7 @@ impl Host {
             notices: vec![],
             sources: BTreeSet::new(),
             next_media: vec![],
+            tool_video: None,
             started: Instant::now(),
             request_id: 0,
             turns: 0,
@@ -446,8 +450,8 @@ impl Host {
         };
         let result = tokio::select! {
             biased;
-            result = core::run(&client, &id, context, self, &mut stats) => result,
-            result = share => result,
+            result = Box::pin(core::run(&client, &id, context, self, &mut stats)) => result,
+            result = Box::pin(share) => result,
         };
         let mut report = match result {
             Ok(value) => value,
@@ -659,6 +663,9 @@ impl Runtime for Host {
     async fn respond(&mut self, text: &str, calls: &[ToolCall], _: Usage) -> Result<Step<Value>> {
         self.turns += 1;
         self.next_media.clear();
+        if let Some(video) = &self.tool_video {
+            video.clear();
+        }
         self.notices.clear();
         if calls.is_empty() {
             self.missing_handoff += 1;
@@ -702,6 +709,21 @@ impl Runtime for Host {
                 Ok(out) => out.data,
                 Err(err) => json!({"error":err.to_string()}),
             };
+            // A threshold checkpoint can fold the receipt before the
+            // first inference that sees its pixels. Keep native geometry
+            // beside the pending observation across that boundary.
+            if call.name == "computer_use"
+                && output["video"].is_object()
+                && self
+                    .tool_video
+                    .as_ref()
+                    .is_some_and(|video| video.frames() > 0)
+            {
+                self.notices.push(format!(
+                    "Foreground computer_use video in physical pixels: {}",
+                    output["video"]
+                ));
+            }
             if matches!(call.name.as_str(), "websearch" | "webfetch") {
                 for row in output["results"]
                     .as_array()
@@ -926,6 +948,9 @@ async fn run_request(
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
+    if video.is_none() && env.config.models[&profile].supports_desktop_video() {
+        host.tool_video = Some(client.tool_video(&id)?);
+    }
     host.output = output;
     host.voice = message.voice;
     host.interaction = ui;
