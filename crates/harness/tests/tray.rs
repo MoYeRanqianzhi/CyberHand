@@ -1,5 +1,5 @@
 //! Exercise the real panel connection, including a replacement watcher.
-//! Run only on Xvfb under a disposable dbus-run-session.
+//! Run only on Xvfb. Each test creates its own disposable D-Bus session.
 #![cfg(target_os = "linux")]
 
 use anyhow::{Context, Result, ensure};
@@ -48,9 +48,8 @@ fn registration(conn: &Connection) -> Result<String> {
 }
 
 #[test]
-#[ignore = "requires CYBERHAND_TEST_XVFB=1, Xvfb and a private dbus-run-session"]
+#[ignore = "requires Xvfb and dbus-run-session"]
 fn resident_rejoins_a_restarted_status_notifier_watcher() -> Result<()> {
-    ensure!(env::var("CYBERHAND_TEST_XVFB").as_deref() == Ok("1"));
     let display = env::var("DISPLAY")?;
     let number: u32 = display
         .strip_prefix(':')
@@ -60,6 +59,26 @@ fn resident_rejoins_a_restarted_status_notifier_watcher() -> Result<()> {
         .trim()
         .parse()?;
     ensure!(fs::read_link(format!("/proc/{pid}/exe"))?.ends_with("Xvfb"));
+    // Xvfb isolates the windows but may inherit a real user's panel bus.
+    // Even a full workspace test must create a separate bus before taking
+    // the watcher name. Its lifetime ends with this one test process.
+    const CHILD: &str = "CYBERHAND_TEST_PRIVATE_TRAY_BUS";
+    if env::var_os(CHILD).is_none() {
+        let status = Command::new("dbus-run-session")
+            .arg("--")
+            .arg(env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "resident_rejoins_a_restarted_status_notifier_watcher",
+                "--nocapture",
+            ])
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env(CHILD, "1")
+            .status()?;
+        ensure!(status.success(), "private tray test failed with {status}");
+        return Ok(());
+    }
     ensure!(env::var("DBUS_SESSION_BUS_ADDRESS")?.starts_with("unix:"));
     let home = tempfile::tempdir()?;
     let binary = env::var_os("CYBERHAND_TEST_HARNESS")

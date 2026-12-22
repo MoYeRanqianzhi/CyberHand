@@ -1150,8 +1150,8 @@ python -B tests/harness.py target/release/cyberhand.exe target/release/cyberhand
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb
-CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
-  dbus-run-session -- cargo test --locked -p cyberhand-harness --test tray -- --ignored
+xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
+  cargo test --locked -p cyberhand-harness --test tray -- --ignored
 ```
 
 `--samples` 控制重复唤回次数，`--idle` 设置两段空闲观察的秒数。首次启动在 Windows 计时到窗口可见，在 Xvfb 计时到窗口获得焦点。快捷键唤回从长连接发起输入前的检查计时到确认焦点，分别记录后台首次唤回、连续唤回和空闲后唤回。这些时间不包括显示器实际完成刷新的等待。Xvfb 测试需要 `setxkbmap`，会在独立显示服务上切换美式、德式、俄式布局，并核对快捷键恢复。
