@@ -217,6 +217,23 @@ struct Node {
 }
 
 impl Node {
+    fn new(wire: Wire, size: Point, cursor_only: bool) -> Self {
+        Self {
+            wire,
+            memory: Memory::new(),
+            own: None,
+            activation: None,
+            targets: HashMap::new(),
+            io: None,
+            buffers: Vec::new(),
+            format: None,
+            size,
+            cursor_only,
+            back: Vec::new(),
+            spare: None,
+        }
+    }
+
     fn message(&mut self) -> Result<()> {
         let mut message = self.wire.receive()?;
         let event = (message.id, message.opcode);
@@ -247,7 +264,11 @@ impl Node {
             (CORE, 7) => {
                 self.memory.remove(&args.int()?);
             }
-            (NODE, 0) => {
+            // The portal can leave Registry.Global (also object 2,
+            // opcode 0) queued on the restricted socket. Core.BoundId
+            // establishes when this local ID belongs to our ClientNode.
+            // After that boundary a malformed Transport must still fail.
+            (NODE, 0) if self.own.is_some() => {
                 let signal = args.fd(fds)?.context("missing PipeWire eventfd")?;
                 let _profiler = args.fd(fds)?;
                 let state = Area::control(&self.memory, &mut args, 560)?
@@ -437,20 +458,7 @@ impl Video {
     pub fn open(fd: OwnedFd, stream: &Stream, size: Point, cursor_only: bool) -> Result<Self> {
         let wire = connect(fd, stream)?;
         let socket = wire.socket.try_clone()?;
-        let mut node = Node {
-            wire,
-            memory: Memory::new(),
-            own: None,
-            activation: None,
-            targets: HashMap::new(),
-            io: None,
-            buffers: Vec::new(),
-            format: None,
-            size,
-            cursor_only,
-            back: Vec::new(),
-            spare: None,
-        };
+        let mut node = Node::new(wire, size, cursor_only);
         let latest = Arc::new(Latest {
             image: Mutex::default(),
             changed: Condvar::default(),
@@ -524,5 +532,39 @@ impl Drop for Video {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_bound_node_decodes_transport() -> Result<()> {
+        let (client, server) = UnixStream::pair()?;
+        let mut node = Node::new(Wire::new(client.into())?, [1280, 800], true);
+        let mut server = Wire::new(server.into())?;
+        let global = |b: &mut wire::Builder| {
+            b.int(2);
+            b.int(510);
+            b.string("PipeWire:Interface:SecurityContext");
+            b.int(3);
+            b.dict(&[]);
+        };
+        for id in [CLIENT, NODE] {
+            server.send(NODE, 0, global)?;
+            node.message()?;
+            server.send(CORE, 5, |b| {
+                b.int(id);
+                b.int(46 + id);
+            })?;
+            node.message()?;
+        }
+        assert_eq!(node.own, Some(48));
+        assert!(node.activation.is_none());
+        server.send(NODE, 0, global)?;
+        let error = node.message().unwrap_err();
+        assert!(error.to_string().contains("expected SPA type 18, got 4"));
+        Ok(())
     }
 }
