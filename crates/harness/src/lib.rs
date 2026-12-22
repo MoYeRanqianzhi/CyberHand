@@ -1919,15 +1919,19 @@ impl App {
                 .map_or(&mut self.parked, |v| &mut v.input)
                 .task = Task::Idle;
         }
-        if destination
-            && result.is_ok()
-            && let Some(v) = &mut self.preview
-        {
-            v.input.set_voice(c.voice());
-            v.recorder.select(c.app.microphone.as_deref());
-            v.recorder.online = c.streaming_asr();
-            v.pressed = None;
-            v.update();
+        if destination && result.is_ok() {
+            if let Some(v) = &mut self.preview {
+                v.input.set_voice(c.voice());
+                v.recorder.select(c.app.microphone.as_deref());
+                v.recorder.online = c.streaming_asr();
+                v.pressed = None;
+                v.update();
+            } else {
+                // A hidden native editor can lose audio support. Its IPC
+                // status and send eligibility must change before the next
+                // wake, without opening a window or the microphone.
+                self.parked.set_voice(c.voice());
+            }
         }
         result
     }

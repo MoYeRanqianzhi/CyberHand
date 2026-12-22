@@ -271,6 +271,8 @@ chh status
 chh reload
 chh model
 chh effort high --temporary
+chh shortcut wake alt+x alt+x --interval-ms 400 --temporary
+chh mic
 chh context
 chh tasks
 ```
@@ -286,12 +288,18 @@ chh tasks
 | `result 请求ID` | 按 `send` 返回的 `request_id` 取最终结果。运行时 `active: true`，结束后检查 `result.status`、`message`、`files` 和 `sources`。下一条请求被接收、切换会话或退出后旧 ID 失效 |
 | `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
 | `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
+| `mic [设备ID]` | 省略参数返回设备列表、选中的 ID 和系统默认 ID。`mic default` 跟随系统，指定设备不在线时保留原设置 |
+| `shortcut [设置名] [组合键…]` | 列出或设置快捷键。设置名与 `app.json` 一致，如 `force_stop`。多个组合键表示按顺序触发，`--interval-ms` 默认 400。用 `off` 禁用，`default` 恢复默认 |
+| `glass-cursor on`、`glass-cursor off` | 开关坐标操作的流光主光标 |
+| `voice-wake on`、`voice-wake off` | 开关已配置的语音唤醒。开启后收起浮窗也会监听麦克风，只有明确需要时才开启 |
 | `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近会话 ID，新建并固定会话，或切换固定会话 |
 | `tasks`、`stop [ID]`、`force-stop` | 列出任务，停止单项或整组，或强制中断 |
 | `continue`、`retry` | 在原会话继续已停止的任务，保留未发送的草稿 |
 | `context`、`usage`、`compact [重点]` | 查询上下文与用量，或请求压缩 |
 
-检查退出码和 JSON 的 `status`。`not_running` 表示没有正在运行的实例，`busy` 表示当前有任务、输入或压缩操作占用资源，`invalid_config` 表示配置未成功重载。遇到 `shortcut_conflict` 或没有收到回执时，先用 `status` 核对生效状态。停止和压缩异步执行，收到请求后可再查询进度。状态回执不含草稿、密钥或服务地址。
+模型、思考强度、麦克风、快捷键、流光与语音唤醒设置都默认保存，保留原有注释。加 `--temporary` 可仅应用到重载或退出。关闭语音唤醒立即生效，即使写入失败，本次也会停止待命。普通 `status` 不含设备 ID、草稿、密钥或服务地址。
+
+检查退出码和 JSON 的 `status`。`not_running` 表示没有正在运行的实例，`busy` 表示当前有任务、输入或压缩操作占用资源，`invalid_config` 表示配置未成功重载。遇到 `shortcut_conflict` 或没有收到回执时，先用 `status` 核对生效状态。停止和压缩异步执行，收到请求后可再查询进度。
 
 命令行中的文字按原文发送，`/quit`、`@路径` 都不会作为本地指令解析。相对路径以调用命令的目录为准。`send` 成功表示输入已通过校验并被接收，任务仍在后台运行。收到超时后先查状态，避免重复发送。问题 ID 仅在当前提问有效，已经开始编辑或录音时保留本地回答。只有 `question` 返回提问内容，`status` 只显示是否在等待。仅向可信的本机进程开放同一桌面和用户权限。
 

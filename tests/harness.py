@@ -609,6 +609,34 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     # reload must leave the draft and focus intact and be recoverable.
     status = control("status")
     assert status["pid"] == proc.pid and not status["visible"] and status["task"] == "idle"
+    # Setting controls share the picker transaction. Neither changing an
+    # unrelated value nor rejecting a gesture may discard the parked text.
+    original = settings.read_text()
+    assert control("shortcut", "wake")["bindings"]["wake"] == {"keys": ["Alt+X"], "interval_ms": 400}
+    assert control("shortcuts")["bindings"]["snip"] is None
+    assert not control("glass-cursor", "off", "--temporary")["glass_cursor"]
+    assert settings.read_text() == original and control("reload")["glass_cursor"]
+    assert not control("glass-cursor", "off")["glass_cursor"]
+    assert not control("reload")["glass_cursor"]
+    assert control("glass-cursor", "on")["glass_cursor"]
+    control("shortcut", "unknown", "alt+k", error="invalid_shortcut")
+    control("shortcut", "wake", "x", error="invalid_shortcut")
+    control("shortcut", "wake", "alt+z", error="shortcut_conflict")
+    assert control("status")["shortcuts"]["wake"] == "Alt+X"
+    if isinstance(desk, Xvfb):
+        control("shortcut", "wake", "alt+k", "alt+k", "--interval-ms", "1500")
+        assert control("shortcut", "wake")["bindings"]["wake"]["interval_ms"] == 1500
+        assert not control("reload")["visible"]
+        gesture("press", "alt+k", None)
+        assert not control("status")["visible"]
+        gesture("press", "alt+k", None)
+        until(focused, "double shortcut failed to wake the draft")
+        hide()
+        control("shortcut", "wake", "off", "--temporary")
+        assert control("status")["shortcuts"]["wake"] is None
+        assert control("reload")["shortcuts"]["wake"] == "Alt+K  →  Alt+K"
+        assert control("shortcut", "wake", "default")["shortcuts"]["wake"] == "Alt+X"
+    assert restored() and not focused() and "keep this comment" in settings.read_text()
     assert "local/test" in control("model")["models"]
     assert control("model", "local/other", "--temporary")["model"] == "local/other"
     assert control("reload")["model"] == "local/test"
@@ -1179,10 +1207,22 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
                 until(usable, "microphone never delivered a live packet", timeout=6)
 
             assert control("status")["voice_input"] == "native"
+            devices = control("mic")
+            assert devices["microphone"] == "cyberhand_test_mic"
+            assert [d["id"] for d in devices["microphones"]] == ["cyberhand_test_mic"]
+            assert "microphone" not in control("status")
+            control("mic", "not-an-endpoint", error="microphone_unavailable")
+            assert control("mic", "default", "--temporary")["microphone"] is None
+            assert control("mic")["microphone"] is None
+            assert "cyberhand_test_mic" == json.loads(settings.read_text())["microphone"]
+            control("mic", "cyberhand_test_mic")
+            control("voice-wake", "on", error="voice_wake_unconfigured")
             gesture("text", "parked-draft")
             gesture("press", "alt+v")
             mode("voice", "listening")
             wait_audio()
+            control("mic", "default", error="busy")
+            control("shortcut", "wake", "off", error="busy")
             enter("/pause")
             mode("voice", "paused")
             enter("/resume-recording")
@@ -1251,12 +1291,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             mode("voice", "listening")
             gesture("press", "esc")
             mode("voice", "off")
-            enter("/text")
-            mode("text", "off")
+            hide()
+            assert control("status")["input_mode"] == "voice"
             control("new")
             model["input"] = ["text"]
             (root / "models.json").write_text(json.dumps(catalog))
-            assert control("reload")["voice_input"] == "dictation"
+            hidden = control("reload")
+            assert not hidden["visible"] and hidden["input_mode"] == "text"
+            assert hidden["voice_input"] == "dictation"
+            wake()
+            mode("text", "off")
             gesture("text", "draft-!")
             gesture("press", "left")
             gesture("press", "alt+v")
@@ -1332,6 +1376,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     until(lambda: control("status")["wake_state"] == "retrying", "retry not visible to CLI")
     assert control("force-stop")["wake_state"] == "off"
     assert json.loads(settings.read_text())["voice_wake"]["enabled"]
+    assert control("voice-wake", "on", "--temporary")["voice_wake"]
+    assert not control("voice-wake", "off")["voice_wake"]
+    assert not json.loads(settings.read_text())["voice_wake"]["enabled"]
     assert control("quit")["quitting"]
     assert proc.wait(timeout=10) == 0
     control("status", error="not_running")

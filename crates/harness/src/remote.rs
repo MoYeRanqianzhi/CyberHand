@@ -2,7 +2,8 @@
 //! changes the running instance. A message is always literal input, never
 //! a slash command, shell invocation or configuration patch.
 use crate::{
-    App, Command, Event, Setting, Shortcut, Task, audio, context::Summary, input::Voice, runtime,
+    App, Command, Event, Setting, SettingsError, Shortcut, Task, audio, context::Summary,
+    controls::AppSettings, input::Voice, runtime, wake::Wake,
 };
 use anyhow::{Result, ensure};
 use cyberhand::agent::compaction;
@@ -29,6 +30,13 @@ const MAGIC: [u8; 4] = *b"CHH1";
 const MAX_CALL: usize = 128 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, clap::ValueEnum, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Switch {
+    On,
+    Off,
+}
 
 #[derive(clap::Subcommand, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
@@ -95,6 +103,37 @@ pub enum Operation {
         #[arg(long, requires = "level")]
         temporary: bool,
     },
+    /// List input device IDs or select a microphone. Use default to follow the system.
+    #[command(visible_alias = "microphone")]
+    Mic {
+        #[arg(value_name = "DEVICE_ID")]
+        device: Option<String>,
+        #[arg(long, requires = "device")]
+        temporary: bool,
+    },
+    /// Choose the glass or ordinary coordinate pointer.
+    GlassCursor {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
+    /// Turn configured voice wake on or off. Enabling starts microphone monitoring even when hidden.
+    VoiceWake {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
+    /// Inspect shortcuts or set one to a sequence of chords, default or off.
+    #[command(visible_alias = "shortcuts")]
+    Shortcut {
+        name: Option<String>,
+        #[arg(value_name = "CHORD", requires = "name")]
+        keys: Vec<String>,
+        #[arg(long, requires = "keys")]
+        interval_ms: Option<u32>,
+        #[arg(long, requires = "keys")]
+        temporary: bool,
+    },
     /// List recent main conversation IDs without prompts or file names.
     Sessions,
     /// Create and pin a new conversation.
@@ -120,6 +159,31 @@ pub enum Operation {
 
 fn error(code: &'static str) -> Value {
     json!({"status":"error","error":code})
+}
+
+// Use the same names and constraints as app.json. Optional gestures like
+// quote and snip have no default registration, even though their picker
+// can suggest a chord when the user explicitly enables them.
+fn shortcut_setting(name: &str, keys: &[String], interval: Option<u32>) -> Result<Setting> {
+    let kind = Shortcut::ALL
+        .into_iter()
+        .find(|kind| kind.field() == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown shortcut"))?;
+    let gesture = match keys {
+        [key] if key == "off" && interval.is_none() => None,
+        [key] if key == "default" && interval.is_none() => {
+            AppSettings::default().shortcut(kind).cloned()
+        }
+        _ => {
+            let wake = Wake {
+                keys: keys.iter().map(|s| s.parse()).collect::<Result<_>>()?,
+                interval_ms: interval.unwrap_or_else(|| Wake::default().interval_ms),
+            };
+            wake.validate()?;
+            Some(wake)
+        }
+    };
+    Ok(Setting::Shortcut(kind, gesture))
 }
 
 /// The final reply is opt-in. Keep the same task status as the CLI,
@@ -265,6 +329,26 @@ async fn dispatch(
 ) -> Result<Value> {
     let sessions = operation == Operation::Sessions;
     let context = operation == Operation::Context;
+    // Only an explicit mic command can inspect endpoint identifiers.
+    // The driver query can block and belongs off both the window thread
+    // and the single-threaded IPC reactor. Following the system default
+    // must remain possible even after a driver has stopped responding.
+    let inputs = match &operation {
+        Operation::Mic { device, .. } if device.as_deref() != Some("default") => {
+            let Ok(inputs) = tokio::task::spawn_blocking(audio::inputs).await? else {
+                return Ok(error("microphone_unavailable"));
+            };
+            if let Some(id) = device {
+                if !inputs.devices.iter().any(|d| d.id == *id) {
+                    return Ok(error("microphone_unavailable"));
+                }
+                None
+            } else {
+                Some(inputs)
+            }
+        }
+        _ => None,
+    };
     let (answer, wait) = oneshot::channel();
     let request = Request {
         operation,
@@ -274,7 +358,19 @@ async fn dispatch(
     proxy
         .send_event(Event::Control(request))
         .map_err(|_| anyhow::anyhow!("editor closed"))?;
-    let response = wait.await?;
+    let mut response = wait.await?;
+    if response["status"] == "ok"
+        && let Some(inputs) = inputs
+    {
+        response["default_microphone"] = json!(inputs.default);
+        response["microphones"] = Value::Array(
+            inputs
+                .devices
+                .iter()
+                .map(|device| json!({"id":device.id,"name":device.name}))
+                .collect(),
+        );
+    }
     if response["status"] == "ok" && (sessions || context && response["active"] == false) {
         let home = home.to_owned();
         return Ok(
@@ -564,6 +660,9 @@ impl App {
                 Operation::Status
                 | Operation::Tasks
                 | Operation::Context
+                | Operation::VoiceWake {
+                    value: Switch::Off, ..
+                }
                 | Operation::Result { .. } => {}
                 Operation::ForceStop | Operation::Stop { .. } => self.end_snip(false, None),
                 _ => {
@@ -725,8 +824,81 @@ impl App {
                 );
                 return reply;
             }
-            Reload | Model { .. } | Effort { .. } | New | Resume { .. } if busy => {
+            Mic { device: None, .. } => {
+                let mut reply = self.remote_status();
+                reply["microphone"] = json!(self.controls.app.microphone);
+                return reply;
+            }
+            Shortcut {
+                ref name, ref keys, ..
+            } if keys.is_empty() => {
+                let mut reply = self.remote_status();
+                let mut bindings = serde_json::Map::new();
+                for kind in crate::Shortcut::ALL {
+                    if name.as_deref().is_none_or(|n| n == kind.field()) {
+                        let value = self.controls.app.shortcut(kind).map(|w| {
+                            json!({
+                                "keys":w.keys.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                                "interval_ms":w.interval_ms
+                            })
+                        });
+                        bindings.insert(kind.field().to_owned(), json!(value));
+                    }
+                }
+                if bindings.is_empty() {
+                    return error("invalid_shortcut");
+                }
+                reply["bindings"] = Value::Object(bindings);
+                return reply;
+            }
+            Reload
+            | Model { .. }
+            | Effort { .. }
+            | New
+            | Resume { .. }
+            | Mic { .. }
+            | GlassCursor { .. }
+            | Shortcut { .. }
+            | VoiceWake {
+                value: Switch::On, ..
+            } if busy => {
                 return error("busy");
+            }
+            Mic {
+                device: Some(device),
+                temporary,
+            } => {
+                let id = (device != "default").then_some(device);
+                let mut reply = self.control_setting(Setting::Microphone(id), temporary);
+                if reply["status"] == "ok" {
+                    reply["microphone"] = json!(self.controls.app.microphone);
+                }
+                return reply;
+            }
+            GlassCursor { value, temporary } => {
+                return self.control_setting(Setting::Glass(value == Switch::On), temporary);
+            }
+            VoiceWake { value, temporary } => {
+                if self.controls.app.voice_wake.is_none() {
+                    return error("voice_wake_unconfigured");
+                }
+                if value == Switch::On && self.controls.failed {
+                    return error("invalid_config");
+                }
+                return self.control_setting(Setting::VoiceWake(value == Switch::On), temporary);
+            }
+            Shortcut {
+                name,
+                keys,
+                interval_ms,
+                temporary,
+            } => {
+                let Ok(setting) =
+                    shortcut_setting(name.as_deref().unwrap_or_default(), &keys, interval_ms)
+                else {
+                    return error("invalid_shortcut");
+                };
+                return self.control_setting(setting, temporary);
             }
             Reload => {
                 let result = self.change_profile(Command::Reload);
@@ -832,6 +1004,20 @@ impl App {
         self.sync_tray();
         self.remote_status()
     }
+
+    // The native picker probes a shortcut before changing the file.
+    // Reuse the entire transaction, including release on write failure
+    // and immediate revocation of voice wake even if saving fails.
+    fn control_setting(&mut self, setting: Setting, temporary: bool) -> Value {
+        let result = self.apply(setting, !temporary);
+        self.sync_shortcuts();
+        self.sync_tray();
+        match result {
+            Ok(()) => self.remote_status(),
+            Err(SettingsError::Register(_)) => error("shortcut_conflict"),
+            Err(SettingsError::Save(_)) => error("save_failed"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -857,6 +1043,60 @@ mod tests {
                 },
             ),
             (vec!["question"], Operation::Question),
+            (
+                vec!["mic"],
+                Operation::Mic {
+                    device: None,
+                    temporary: false,
+                },
+            ),
+            (
+                vec!["microphone", "default", "--temporary"],
+                Operation::Mic {
+                    device: Some("default".into()),
+                    temporary: true,
+                },
+            ),
+            (
+                vec!["voice-wake", "off"],
+                Operation::VoiceWake {
+                    value: Switch::Off,
+                    temporary: false,
+                },
+            ),
+            (
+                vec!["glass-cursor", "on"],
+                Operation::GlassCursor {
+                    value: Switch::On,
+                    temporary: false,
+                },
+            ),
+            (
+                vec!["shortcuts"],
+                Operation::Shortcut {
+                    name: None,
+                    keys: vec![],
+                    interval_ms: None,
+                    temporary: false,
+                },
+            ),
+            (
+                vec![
+                    "shortcut",
+                    "wake",
+                    "alt+k",
+                    "alt+k",
+                    "--interval-ms",
+                    "350",
+                    "--temporary",
+                ],
+                Operation::Shortcut {
+                    name: Some("wake".into()),
+                    keys: vec!["alt+k".into(), "alt+k".into()],
+                    interval_ms: Some(350),
+                    temporary: true,
+                },
+            ),
             (
                 vec!["answer", "id", "--cancel"],
                 Operation::Answer {
@@ -917,6 +1157,9 @@ mod tests {
             assert!(Args::try_parse_from(std::iter::once("chh").chain(args)).is_err());
         }
         for args in [
+            vec!["chh", "mic", "--temporary"],
+            vec!["chh", "shortcut", "wake", "--interval-ms", "30"],
+            vec!["chh", "glass-cursor", "yes"],
             vec!["chh", "send", "--draft", "new"],
             vec!["chh", "answer", "id", "yes", "--cancel"],
             vec!["chh", "answer", "id", "--choice", "1", "--cancel"],
@@ -929,6 +1172,31 @@ mod tests {
             serde_json::from_str::<Operation>(r#"{"command":"stop","id":null,"script":"extra"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shortcut_commands_keep_disabled_presets_and_validate_the_complete_sequence() -> Result<()> {
+        let keys = ["alt+x".into(), "alt+x".into()];
+        let Setting::Shortcut(Shortcut::Wake, Some(wake)) =
+            shortcut_setting("wake", &keys, Some(350))?
+        else {
+            panic!()
+        };
+        assert_eq!(wake.interval_ms, 350);
+        assert_eq!(wake.label(), "Alt+X  →  Alt+X");
+        assert_eq!(
+            shortcut_setting("snip", &["default".into()], None)?,
+            Setting::Shortcut(Shortcut::Snip, None)
+        );
+        assert_eq!(
+            shortcut_setting("wake", &["off".into()], None)?,
+            Setting::Shortcut(Shortcut::Wake, None)
+        );
+        assert!(shortcut_setting("wake", &keys, Some(0)).is_err());
+        assert!(shortcut_setting("wake", &["x".into()], None).is_err());
+        assert!(shortcut_setting("missing", &keys, None).is_err());
+        assert!(shortcut_setting("wake", &["off".into()], Some(100)).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1012,6 +1280,24 @@ mod tests {
                 temporary: false,
             },
             Operation::Compact { focus: None },
+            Operation::Mic {
+                device: Some("default".into()),
+                temporary: true,
+            },
+            Operation::GlassCursor {
+                value: Switch::Off,
+                temporary: true,
+            },
+            Operation::VoiceWake {
+                value: Switch::On,
+                temporary: true,
+            },
+            Operation::Shortcut {
+                name: Some("wake".into()),
+                keys: vec!["off".into()],
+                interval_ms: None,
+                temporary: true,
+            },
         ] {
             assert_eq!(app.control_state(op)["error"], "busy");
         }
@@ -1025,6 +1311,20 @@ mod tests {
         assert_eq!(reply["recording_ready"], false);
         assert!(!reply.to_string().contains("private-id"));
         assert!(!reply.to_string().contains("secret-path"));
+        assert_eq!(
+            app.control_state(Operation::Mic {
+                device: None,
+                temporary: false
+            })["microphone"],
+            "private-id"
+        );
+        assert_eq!(
+            app.control_state(Operation::VoiceWake {
+                value: Switch::Off,
+                temporary: true
+            })["error"],
+            "voice_wake_unconfigured"
+        );
         assert_eq!(app.control_state(Operation::Tasks)["tasks"], json!([]));
         assert_eq!(
             app.control_state(Operation::Stop {
