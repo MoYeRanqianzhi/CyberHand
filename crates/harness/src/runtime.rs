@@ -201,9 +201,15 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
-            let duplex = if matches!(mode, Submission::Duplex(_)) {
-                let (speech, route) = controls.duplex().context("invalid duplex profile")?;
-                Some((speech.voice.clone(), route, controls.app.microphone.clone()))
+            let duplex = if let Submission::Duplex(screen) = mode {
+                let (voice, route) = if let Some(rtc) = controls.skydive() {
+                    ensure!(screen, "Skydive requires live screen sharing");
+                    (None, rtc.clone())
+                } else {
+                    let (speech, route) = controls.duplex().context("invalid duplex profile")?;
+                    (Some(speech.voice.clone()), route)
+                };
+                Some((voice, route, controls.app.microphone.clone()))
             } else {
                 None
             };
@@ -211,7 +217,8 @@ impl Engine {
                 .as_ref()
                 .map(|_| crate::audio::duplex::State::Connecting);
             let live_screen = matches!(mode, Submission::LiveScreen | Submission::Duplex(true));
-            let endpoint = live_screen
+            let skydive = matches!(&duplex, Some((None, _, _)));
+            let endpoint = (live_screen && !skydive)
                 .then(|| {
                     controls
                         .live_screen_endpoint()
@@ -265,6 +272,8 @@ impl Engine {
                                 "screen sharing destination changed, use /reload"
                             );
                             ui.with_live_screen()
+                        } else if skydive {
+                            ui.with_live_screen()
                         } else {
                             ui
                         };
@@ -278,6 +287,37 @@ impl Engine {
                             ..Default::default()
                         };
                         if let Some((voice, route, mic)) = duplex {
+                            let signal = proxy.clone();
+                            let mut audio =
+                                crate::audio::duplex::Audio::new(mic.clone(), move |state| {
+                                    let _ =
+                                        signal.send_event(Event::Agent(id, Signal::Duplex(state)));
+                                });
+                            let Some(voice) = voice else {
+                                // The RTC destination is independent of the provider's
+                                // language endpoint and of any configured TTS service.
+                                ensure!(
+                                    home == route.home
+                                        && config.agent.model == route.profile
+                                        && app.microphone == mic
+                                        && config
+                                            .models
+                                            .get(&route.profile)
+                                            .and_then(|m| m.skydive_call_endpoint())
+                                            == Some(route.endpoint.as_str()),
+                                    "Skydive destination changed, use /reload"
+                                );
+                                audio.use_rtp();
+                                return runtime()?
+                                    .block_on(agent::duplex::skydive(
+                                        home,
+                                        config,
+                                        options,
+                                        ui,
+                                        Box::new(audio),
+                                    ))
+                                    .map(super::remote::public_result);
+                            };
                             ensure!(
                                 home == route.home
                                     && config.agent.model == route.profile
@@ -291,10 +331,6 @@ impl Engine {
                                         && v.voice == voice),
                                 "voice destination changed, use /reload"
                             );
-                            let signal = proxy.clone();
-                            let audio = crate::audio::duplex::Audio::new(mic, move |state| {
-                                let _ = signal.send_event(Event::Agent(id, Signal::Duplex(state)));
-                            });
                             return runtime()?
                                 .block_on(agent::duplex::run(
                                     home,

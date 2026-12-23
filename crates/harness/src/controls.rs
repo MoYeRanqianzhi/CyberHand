@@ -261,6 +261,7 @@ pub struct Menu {
 struct Profile {
     audio: bool,
     duplex: bool,
+    skydive: Option<crate::audio::Route>,
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
     live_screen_endpoint: Option<String>,
@@ -367,6 +368,15 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        skydive: m
+                            .skydive_call_endpoint()
+                            .map(|endpoint| crate::audio::Route {
+                                home: home.to_owned(),
+                                profile: format!("{}/{}", m.provider, m.id),
+                                endpoint: endpoint.to_owned(),
+                                session: None,
+                                speech: false,
+                            }),
                         duplex: m.supports_input(Modality::LiveAudio)
                             && m.output.contains(&Modality::LiveAudio)
                             && !m.web_search,
@@ -460,6 +470,12 @@ impl Controls {
             return None;
         }
         Some((speech, self.live_audio()?))
+    }
+
+    /// A screen call is the only editor command that can open the RTC
+    /// microphone. Neither manual dictation nor /live sees this endpoint.
+    pub fn skydive(&self) -> Option<&crate::audio::Route> {
+        self.profiles.get(&self.selected)?.skydive.as_ref()
     }
 
     /// Resolve the fallback only for text dictation. A native audio
@@ -812,7 +828,16 @@ impl Controls {
             ));
         }
         if !task.active() {
-            if self.duplex().is_some() {
+            if self.skydive().is_some() {
+                items.push((
+                    SCREEN_CALL,
+                    self.tr(
+                        "Skydive 通话，持续上传麦克风和主屏，允许操作电脑",
+                        "Skydive call with live mic, primary screen and computer control",
+                    ),
+                    Duplex(true),
+                ));
+            } else if self.duplex().is_some() {
                 items.push((
                     CALL,
                     self.tr(

@@ -1000,6 +1000,50 @@ mod tests {
     use crate::input::Input;
 
     #[test]
+    fn skydive_opens_only_an_explicit_screen_call_without_speech_config() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{
+            "models":[{"id":"rtc","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
+                "input":["text","live_audio","live_video"],"output":["text","live_audio"]},
+                {"id":"files","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
+                 "input":["text","audio","video"],"output":["text","audio"]}]
+        }}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        c.select(&Setting::Model("local/rtc".into()), None)?;
+        assert!(c.live_audio().is_none() && c.live_screen_endpoint().is_none());
+        assert!(c.duplex().is_none());
+        assert_eq!(c.skydive().unwrap().endpoint, "https://example.invalid/rtc");
+        let command = "duplex --live-screen";
+        assert_eq!(
+            Panel::query(&c, Task::Idle, command).accept(),
+            Some(Command::Duplex(true))
+        );
+        for query in [
+            "duplex",
+            "duplex --live",
+            "duplex --live-screen extra",
+            "live test",
+        ] {
+            assert!(!matches!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Duplex(_) | Command::Live(_))
+            ));
+        }
+        assert_eq!(Panel::query(&c, Task::Running, command).accept(), None);
+        c.select(&Setting::Model("local/files".into()), None)?;
+        assert!(c.skydive().is_none());
+        assert!(!matches!(
+            Panel::query(&c, Task::Idle, command).accept(),
+            Some(Command::Duplex(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn duplex_requires_exact_consent_and_a_shared_speech_profile() -> Result<()> {
         let home = tempfile::tempdir()?;
         std::fs::write(
