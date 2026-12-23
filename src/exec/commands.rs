@@ -57,6 +57,9 @@ pub(super) struct Commands<'d> {
     drawing: drawing::Drawing,
     active_task: Option<String>,
     receipts: HashMap<String, Arc<Value>>,
+    // A tool and a computer action can have the same wire ID. Their
+    // replay ledgers share one memory budget but never share results.
+    tools: HashMap<String, Value>,
     // A command can begin before a voice interruption and arrive ready
     // afterwards. Remember the generation of its first preview, even
     // across unrelated batches, until it is completed or cancelled.
@@ -320,6 +323,7 @@ impl<'d> Commands<'d> {
             active_task: None,
             drawing: drawing::Drawing::default(),
             receipts: HashMap::new(),
+            tools: HashMap::new(),
             previews: HashMap::new(),
             bytes: 0,
             last_memory: None,
@@ -440,7 +444,9 @@ impl<'d> Commands<'d> {
         // Charge the encoded result even if its page is shared. No entry
         // can be forgotten while another update is eligible to execute.
         self.bytes += id.len() + receipt.to_string().len();
-        if self.receipts.len() + 1 >= RECEIPT_COUNT || self.bytes >= RECEIPT_BYTES {
+        if self.receipts.len() + self.tools.len() + 1 >= RECEIPT_COUNT
+            || self.bytes >= RECEIPT_BYTES
+        {
             return Some(Finish {
                 status: "handoff",
                 message: "The Skydive command history is full. Verify progress before continuing in a new connection.".into(),
@@ -448,6 +454,71 @@ impl<'d> Commands<'d> {
         }
         self.receipts.insert(id.into(), receipt);
         None
+    }
+
+    // The generic wire envelope has no authority to run shell commands,
+    // access real files or call tools from the parent conversation. Only
+    // this desktop task's typed note operations and geometry are exposed.
+    pub async fn tool(
+        &mut self,
+        turn: &Turn<'d>,
+        event: &Value,
+        generation: &mut watch::Receiver<u64>,
+        epoch: u64,
+    ) -> Result<Value> {
+        let id = event["call_id"]
+            .as_str()
+            .filter(|s| (1..=256).contains(&s.len()))
+            .context("invalid Skydive tool ID")?;
+        if let Some(saved) = self.tools.get(id) {
+            return Ok(saved.clone());
+        }
+        self.check()?;
+        let run = async {
+            let name = event["name"].as_str().unwrap_or_default();
+            let mut args = match &event["arguments"] {
+                Value::Object(_) => event["arguments"].clone(),
+                Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                Value::Null => json!({}),
+                _ => Value::Null,
+            };
+            if !args.is_object() || args.get("type").is_some() {
+                return Ok(json!({"error":"invalid arguments"}));
+            }
+            if name == "computer.inspect" && args == json!({}) {
+                let [width, height] = turn.operator.desktop()?.size();
+                return Ok(json!({"width":width,"height":height,"os":std::env::consts::OS}));
+            }
+            if !memory::is_tool(name) {
+                return Ok(json!({"error":"unsupported tool"}));
+            }
+            args["type"] = json!(name);
+            Ok::<_, anyhow::Error>(turn.memory.call(args).await)
+        };
+        let output = if self.paused || self.blocked {
+            json!({"error":"cancelled"})
+        } else {
+            tokio::select! {
+                biased;
+                _ = generation.wait_for(|&g| g != epoch) => json!({"error":"cancelled"}),
+                output = run => output?,
+            }
+        };
+        let status = if output.get("error").is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        let receipt =
+            json!({"type":"tool.result.submit","call_id":id,"status":status,"output":output});
+        self.bytes += id.len() + receipt.to_string().len();
+        ensure!(
+            self.receipts.len() + self.tools.len() + 1 < RECEIPT_COUNT
+                && self.bytes < RECEIPT_BYTES,
+            "Skydive tool history is full"
+        );
+        self.tools.insert(id.into(), receipt.clone());
+        Ok(receipt)
     }
 
     pub async fn apply<'a>(

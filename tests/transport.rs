@@ -2209,14 +2209,72 @@ mod skydive_call {
             dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"early","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
             ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
             ensure!(notifications.try_recv().is_err() && peer.audio.try_recv().is_err());
+            dc.send_text(json!({"type":"input.accepted","client_event_id":"wrong","submission_id":sent["submission_id"]}).to_string()).await?;
+            dc.send_text(r#"{"type":"tool.call","call_id":"before","name":"write","arguments":{"path":"note","content":"old"}}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["output"]["error"] == "cancelled");
+            ensure!(notifications.try_recv().is_err());
             dc.send_text(
-                json!({"type":"input.accepted","client_event_id":sent["event_id"]}).to_string(),
+                json!({"type":"input.accepted","submission_id":sent["submission_id"]}).to_string(),
             )
             .await?;
             ensure!(matches!(
                 notifications.recv().await,
                 Some(CallEvent::TextAccepted)
             ));
+            controls.send(Command::Clear)?;
+            ensure!(peer.rx.recv().await.unwrap() == json!({"type":"annotations.clear"}));
+            for (id, name, args, expected) in [
+                (
+                    "ok",
+                    "write",
+                    json!({"path":"note","content":"first"}),
+                    true,
+                ),
+                (
+                    "edit",
+                    "edit",
+                    json!({"path":"note","old_text":"first","new_text":"second"}),
+                    true,
+                ),
+                (
+                    "ok",
+                    "write",
+                    json!({"path":"note","content":"first"}),
+                    true,
+                ),
+                (
+                    "conflict",
+                    "read",
+                    json!({"type":"delete","path":"note"}),
+                    false,
+                ),
+                ("unsafe", "shell", json!({}), false),
+                ("outside", "read", json!({"path":"../models.json"}), false),
+                ("note", "read", json!(r#"{"path":"note"}"#), true),
+                ("size", "computer.inspect", json!({}), true),
+            ] {
+                dc.send_text(
+                    json!({"type":"tool.call","call_id":id,"name":name,"arguments":args})
+                        .to_string(),
+                )
+                .await?;
+                let reply = peer.rx.recv().await.context("missing tool reply")?;
+                ensure!(
+                    reply["type"] == "tool.result.submit"
+                        && reply["call_id"] == id
+                        && reply["event_id"].is_string()
+                );
+                ensure!(
+                    reply["status"] == if expected { "succeeded" } else { "failed" },
+                    "{reply}"
+                );
+                if id == "note" {
+                    ensure!(reply["output"]["result"]["content"] == "second");
+                }
+                if id == "size" {
+                    ensure!(reply["output"]["width"] == initial.width);
+                }
+            }
             controls.send(Command::Microphone(true))?;
             ensure!(rx.recv().await == Some("opened"));
             ensure!(matches!(
