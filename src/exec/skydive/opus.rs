@@ -58,6 +58,15 @@ impl Speaker {
         self.decoder.reset().map_err(codec)
     }
 
+    // Offer a short reordering window only for one missing packet.
+    // Neither RTP padding nor a silent interval alone warrants a wait.
+    pub fn missing_one(&self, sequence: u16, timestamp: u32) -> bool {
+        self.sequence.is_some_and(|s| s.wrapping_add(2) == sequence)
+            && self.next.is_some_and(|t| {
+                (120..=2 * MAX_SAMPLES as u32).contains(&timestamp.wrapping_sub(t))
+            })
+    }
+
     pub fn decode(&mut self, sequence: u16, timestamp: u32, data: &[u8]) -> Result<Vec<u8>> {
         let gap = timestamp.wrapping_sub(self.next.unwrap_or(timestamp));
         if gap > i32::MAX as u32 || data.is_empty() {

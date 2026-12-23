@@ -214,7 +214,9 @@ impl Playback {
         let cancel = Arc::<AtomicBool>::default();
         let rendered = Arc::default();
         let speaker = Speaker {
-            rendered: Some(Arc::clone(&rendered)),
+            // Only item-based speech needs a device-confirmed playback
+            // prefix. Skip periodic timing requests on a continuous call.
+            rendered: (!rtp).then(|| Arc::clone(&rendered)),
             #[cfg(windows)]
             communications: true,
             ..Speaker::new(rx, cancel.clone(), 24_000)

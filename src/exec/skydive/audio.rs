@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use std::{future::poll_fn, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, timeout_at},
 };
 use webrtc::{
     api::media_engine::{MIME_TYPE_OPUS, MediaEngine},
@@ -22,6 +22,54 @@ use webrtc::{
 };
 
 type Incoming = (u64, Packet);
+
+// Adjacent UDP packets may trade places. Give a missing predecessor one
+// 20 ms interval to arrive before Opus conceals the gap. Keep the packet
+// and its original deadline across microphone and playback wakeups. In
+// order packets, including the first word, never wait for a successor.
+struct Playout {
+    incoming: mpsc::Receiver<Incoming>,
+    held: Option<(Instant, Incoming)>,
+}
+
+impl Playout {
+    async fn recv(&mut self, speaker: &opus::Speaker) -> Option<Incoming> {
+        let delay = Duration::from_millis(20);
+        if self.held.is_none() {
+            let next = self.incoming.recv().await?;
+            self.held = Some((Instant::now() + delay, next));
+        }
+        while let Some((deadline, (epoch, packet))) = &self.held {
+            let h = &packet.header;
+            if !speaker.missing_one(h.sequence_number, h.timestamp) || Instant::now() >= *deadline {
+                break;
+            }
+            let Ok(Some(next)) = timeout_at(*deadline, self.incoming.recv()).await else {
+                break;
+            };
+            if next.0 != *epoch {
+                self.held = None;
+                return Some(next);
+            }
+            let other = &next.1.header;
+            if other.sequence_number == h.sequence_number {
+                continue;
+            }
+            // An even older duplicate will be rejected by the decoder.
+            // It must not displace the packet still waiting for its pair.
+            if other.timestamp.wrapping_sub(h.timestamp) > i32::MAX as u32 {
+                return Some(next);
+            }
+            // The stream has already moved on. Submit the earlier packet
+            // now and evaluate the successor against the updated decoder.
+            return self
+                .held
+                .replace((Instant::now() + delay, next))
+                .map(|p| p.1);
+        }
+        self.held.take().map(|p| p.1)
+    }
+}
 
 pub(super) struct Audio {
     track: Arc<TrackLocalStaticSample>,
@@ -149,7 +197,7 @@ impl Drop for Active<'_> {
 impl Active<'_> {
     async fn listen(
         &mut self,
-        mut incoming: mpsc::Receiver<Incoming>,
+        incoming: mpsc::Receiver<Incoming>,
         mut clear: watch::Receiver<u64>,
         mic: mpsc::Sender<[u8; 1280]>,
         speaker: &mut opus::Speaker,
@@ -158,6 +206,10 @@ impl Active<'_> {
         // device or arm periodic timers until the first decoded sample.
         let mut finish = None;
         let mut draining = false;
+        let mut playout = Playout {
+            incoming,
+            held: None,
+        };
         loop {
             tokio::select! {
                 biased;
@@ -165,6 +217,7 @@ impl Active<'_> {
                     changed.context("Skydive control channel ended")?;
                     self.0.interrupt();
                     speaker.clear()?;
+                    playout.held = None;
                     finish = None;
                     draining = false;
                 }
@@ -175,7 +228,7 @@ impl Active<'_> {
                         draining = false;
                     }
                 }
-                event = incoming.recv() => {
+                event = playout.recv(speaker) => {
                     let (epoch, packet) = event.context("Skydive audio track ended")?;
                     if epoch != *clear.borrow() {
                         continue;
@@ -220,4 +273,66 @@ async fn transmit(
         track.write_sample(&encoder.encode(second)?).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn restore_an_adjacent_pair_across_wrap_and_bound_the_last_gap() -> Result<()> {
+        let mut mic = opus::Microphone::new()?;
+        let data = mic.encode(&[0; 640])?.data;
+        let packet = |seq, ts| {
+            let mut p = Packet::default();
+            p.header.sequence_number = seq;
+            p.header.timestamp = ts;
+            p.payload = data.clone();
+            (0, p)
+        };
+        let (tx, incoming) = mpsc::channel(8);
+        let mut playout = Playout {
+            incoming,
+            held: None,
+        };
+        let mut decoder = opus::Speaker::new()?;
+        let play = |decoder: &mut opus::Speaker, p: Packet| {
+            decoder.decode(p.header.sequence_number, p.header.timestamp, &p.payload)
+        };
+        let t = u32::MAX - 1919;
+        tx.send(packet(65534, t)).await?;
+        let (_, p) = playout
+            .recv(&decoder)
+            .now_or_never()
+            .flatten()
+            .context("first packet delayed")?;
+        assert_eq!(play(&mut decoder, p)?.len(), 960);
+
+        // A microphone wake drops this receive future after it has
+        // consumed the first out-of-order packet. Its deadline survives.
+        tx.send(packet(0, 0)).await?;
+        assert!(playout.recv(&decoder).now_or_never().is_none());
+        let deadline = playout.held.as_ref().unwrap().0;
+        tx.send(packet(0, 0)).await?;
+        tx.send(packet(65535, t + 960)).await?;
+        let (_, earlier) = playout.recv(&decoder).await.unwrap();
+        assert_eq!(earlier.header.sequence_number, 65535);
+        assert_eq!(play(&mut decoder, earlier)?.len(), 960);
+        assert_eq!(playout.held.as_ref().unwrap().0, deadline);
+        let (_, later) = playout.recv(&decoder).await.unwrap();
+        assert_eq!(later.header.sequence_number, 0);
+        assert_eq!(play(&mut decoder, later)?.len(), 960);
+
+        // A lost packet at the end of a reply must not strand its tail.
+        tx.send(packet(2, 1920)).await?;
+        let (_, last) = tokio::time::timeout(Duration::from_secs(1), playout.recv(&decoder))
+            .await?
+            .unwrap();
+        assert_eq!(play(&mut decoder, last)?.len(), 1920);
+        decoder.clear()?;
+        tx.send(packet(4, 3840)).await?;
+        assert!(playout.recv(&decoder).now_or_never().flatten().is_some());
+        Ok(())
+    }
 }
