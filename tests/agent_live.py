@@ -1,7 +1,8 @@
 """Opt-in live main-agent tests using only a disposable application and workspace.
 
-Set CYBERHAND_TEST_URL (including /v1) and CYBERHAND_TEST_KEY. Desktop
-tests use an isolated X server or a verified native Windows test window.
+Set CYBERHAND_TEST_KEY and use the model's base_url for CYBERHAND_TEST_URL.
+Omit /v1 for Anthropic Messages. Desktop tests use an isolated X server
+or a verified native Windows test window.
 The separate voice test generates its own audio without a microphone.
 """
 import argparse

@@ -44,13 +44,13 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 
 For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and files, `live_audio` lets Harness send microphone audio before submission and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech independently. Video files are unsupported.
 
-Use the service root and actual deployment IDs. Choose `openai-completions` for Chat Completions, `openai-responses` for Responses or `anthropic-messages` for Messages. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
+Use the actual deployment IDs. For `openai-completions` and `openai-responses`, include the provider's version prefix in `base_url` when required. For `anthropic-messages`, use the service root without `/v1`, such as `https://api.anthropic.com`. Keep any gateway prefix. CyberHand appends `/v1/messages`. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 
 List the levels the deployment accepts in `efforts`. Choose one with `default_effort` or set it to `null` to defer to the provider. If omitted, supported OpenAI-compatible profiles can use the Codex catalog default, such as `low` for `gpt-6.3-astra`. Check the resolved value with `cyberhand models`.
 
 Set `type` (default `chat`) and declare supported modalities independently in `input` and `output`. Use `text`, `image`, `audio` or `video` for messages and files. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
 
-Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.
+Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. Set `base_url` to `https://api.elevenlabs.io` for ElevenLabs or `https://api.deepseek.com/v1` for DeepSeek speech. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.
 
 If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 

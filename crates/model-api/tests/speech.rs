@@ -297,6 +297,43 @@ async fn collect(mut stream: Speech) -> Result<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn elevenlabs_accepts_a_service_root_for_both_speech_directions() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut asr = model(&server, "asr", "elevenlabs-asr")?;
+    let mut tts = model(&server, "tts", "elevenlabs-tts")?;
+    // Use the same root for both requests to catch a version segment added
+    // by only one adapter. A reverse proxy prefix must survive both requests.
+    for prefix in ["", "/gateway/"] {
+        let base = format!("http://{}{prefix}", server.local_addr()?);
+        asr.base_url.clone_from(&base);
+        tts.base_url = base;
+        let root = prefix.trim_end_matches('/');
+        let peer = async {
+            let (mut socket, headers, _) = read_request(&server).await?;
+            assert!(headers.starts_with(&format!("post {root}/v1/speech-to-text ")));
+            respond(&mut socket, "application/json", br#"{"text":"hello"}"#).await?;
+            let (mut socket, headers, _) = read_request(&server).await?;
+            assert!(headers.starts_with(&format!(
+                "post {root}/v1/text-to-speech/voice/stream?output_format=pcm_24000 "
+            )));
+            respond(&mut socket, "audio/pcm", &[42, 0]).await
+        };
+        let request = async {
+            let clip = wav(16_000, 1, &[12, -3]);
+            let text = Transcriber::new(&asr)?
+                .transcribe(Some("fixture"), &clip)
+                .await?;
+            assert_eq!(text, "hello");
+            let stream = Speech::start(&tts, Some("fixture"), "voice", &text).await?;
+            assert_eq!(collect(stream).await?, [42, 0]);
+            anyhow::Ok(())
+        };
+        tokio::try_join!(request, peer)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn elevenlabs_uses_its_own_header_and_a_single_voice_segment() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let deployment = model(&server, "tts", "elevenlabs-tts")?;

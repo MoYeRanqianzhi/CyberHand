@@ -1,8 +1,10 @@
 """Opt-in, billable model tests restricted to synthetic application data.
 
-Pass the CLI path first, then --live. Set CYBERHAND_TEST_URL (including
-/v1) and CYBERHAND_TEST_KEY. Linux uses a dedicated Xvfb display. Windows
-uses only UI Automation within a verified fixture window, without images.
+Pass the CLI path first, then --live. Set CYBERHAND_TEST_KEY and use the
+model's base_url for CYBERHAND_TEST_URL. Omit /v1 for Anthropic Messages.
+A shared gateway can include /v1 when testing all three protocols.
+Linux uses a dedicated Xvfb display. Windows uses only UI Automation
+within a verified fixture window, without images.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor

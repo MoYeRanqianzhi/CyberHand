@@ -5,7 +5,7 @@ use cyberhand_config::Model;
 use serde_json::json;
 
 pub(super) fn recognition(model: &Model) -> Result<Transcriber> {
-    let target = Target::new(&model.base_url, "speech-to-text", Auth::XiApiKey)?;
+    let target = Target::new(&model.base_url, "v1/speech-to-text", Auth::XiApiKey)?;
     // Word timestamps are unnecessary in an editor and can dwarf the
     // transcript on a long recording. Keep the response text-only.
     let fields = vec![
@@ -26,7 +26,7 @@ pub(super) fn synthesis(model: &Model, voice: &str, text: &str) -> Result<Synthe
     );
     let mut target = Target::new(
         &model.base_url,
-        &format!("text-to-speech/{voice}/stream"),
+        &format!("v1/text-to-speech/{voice}/stream"),
         Auth::XiApiKey,
     )?;
     target

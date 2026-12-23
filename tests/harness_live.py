@@ -1,9 +1,10 @@
 """Exercise a real model, two workers, an image and two apps through Harness.
 
-Opt in with --live and CYBERHAND_TEST_URL (including /v1) plus
-CYBERHAND_TEST_KEY. Run inside a disposable Xvfb with GTK, AT-SPI, Tk,
-Pillow, a window manager and a private session bus. The model can read
-the generated desktop, the synthetic fixtures and IANA's public page.
+Opt in with --live and CYBERHAND_TEST_KEY. Set CYBERHAND_TEST_URL to the
+model's base_url, omitting /v1 for Anthropic Messages.
+Run inside a disposable Xvfb with GTK, AT-SPI, Tk, Pillow, a window manager
+and a private session bus. The model can read the generated desktop,
+the synthetic fixtures and IANA's public page.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor

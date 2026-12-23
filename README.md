@@ -553,12 +553,14 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 | `chat` 或 `omni` | `qwen-realtime` | 完整 WebSocket 地址 | `audio` 接收完整录音，`live_audio` 输入和输出分别启用实时麦克风和流式播报 |
 | `asr` | `openai-asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
 | `asr` | `deepseek-asr` | `/tools/asr` | 只上传 `file` |
-| `asr` | `elevenlabs-asr` | `/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
+| `asr` | `elevenlabs-asr` | `/v1/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
 | `tts` | `openai-tts` | `/audio/speech` | 发送 `input`、`model`、`voice`，请求 PCM |
 | `tts` | `deepseek-tts` | `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
-| `tts` | `elevenlabs-tts` | `/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
+| `tts` | `elevenlabs-tts` | `/v1/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
 
-服务商名称和模型 ID 不决定协议。ElevenLabs 兼容协议使用 `xi-api-key`，表中其他协议使用 Bearer。远端服务须使用 HTTPS。本机回环服务可以使用 HTTP。修改后执行 `chh reload`。
+**ElevenLabs 的 `base_url` 填服务根地址**，例如 `https://api.elevenlabs.io`。转写和播报都会保留网关路径前缀，已有的 `/v1` 不会重复追加。OpenAI 兼容服务的版本前缀由网关地址提供。DeepSeek 内置语音模型使用 `https://api.deepseek.com/v1`。
+
+服务商名称和模型 ID 不决定协议。ElevenLabs 兼容协议使用 `xi-api-key`，表中其他协议使用 Bearer。远端 HTTP 接口须使用 HTTPS，实时连接使用 WSS。本机回环服务可用 HTTP 或 WS。修改后执行 `chh reload`。
 
 也可直接使用预置的 [DeepSeek 语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/) 和[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。在 `app.json` 中按需保留以下两项，设置 `DEEPSEEK_API_KEY` 或本机 `auth.json` 的 `deepseek` 凭据即可。
 
@@ -1214,7 +1216,7 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 
 ### 自定义模型目录
 
-下面的 `models.json` 修改一个内置模型的默认强度，并增加一组自定义模型。将示例回环地址改为实际服务的 API 根路径，保留服务要求的版本前缀。
+下面的 `models.json` 修改一个内置模型的默认强度，并增加一组自定义模型。示例使用 OpenAI 兼容协议，`base_url` 中保留服务要求的版本前缀。
 
 ```json
 {
@@ -1263,8 +1265,10 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 | --- | --- | --- | --- |
 | `openai-completions`（默认） | Chat Completions | `/chat/completions` | `reasoning_effort` |
 | `openai-responses` | Responses | `/responses` | `reasoning.effort` |
-| `anthropic-messages` | Messages | `/messages` | `output_config.effort`，同时启用自适应思考 |
+| `anthropic-messages` | Messages | `/v1/messages` | `output_config.effort`，同时启用自适应思考 |
 | `qwen-realtime` | [千问实时语音和桌面视频](#千问实时语音和桌面视频) | 使用完整 WSS 地址，追加 `model` 查询参数 | 不支持推理强度和托管搜索 |
+
+**Anthropic Messages 的 `base_url` 填服务根地址，省略 `/v1`。** 例如 `"base_url": "https://api.anthropic.com"`。使用网关时保留其路径前缀，填 `https://gateway.example.com/anthropic` 就会请求 `/anthropic/v1/messages`。多个模型共用一个以 `/v1` 结尾的网关地址时，版本段只会出现一次。
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
 - 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。
@@ -1448,7 +1452,7 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 无障碍测试会比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行无障碍测试时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。传输测试使用内置编码器和本地回环对端，无需在线模型或 API 密钥。连续启动多个 CLI 进程时，建议给 Xvfb 传入 `-noreset`，避免最后一个客户端断开时重置显示服务。
 
-真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务根路径（含版本前缀），用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api openai-completions`、`--api openai-responses` 或 `--api anthropic-messages` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。
+真实模型测试会产生 API 费用。将 `CYBERHAND_TEST_URL` 设为兼容 DeepSeek V4.1 Flash 的服务地址，按[自定义模型目录](#自定义模型目录)中的 `base_url` 规则填写。用 `CYBERHAND_TEST_KEY` 提供测试密钥，然后运行 `python tests/exec_live.py target/release/cyberhand --live`。默认依次测试三种协议，可加 `--api openai-completions`、`--api openai-responses` 或 `--api anthropic-messages` 单独验证。Linux 通过 `xvfb-run` 创建独立桌面，用 Tk 按钮回调核对点击次数并测试恢复会话。Windows 只发送指定测试窗口的控件树，核对复选框和文本框的最终值。
 
 在上述命令后加 `--compact` 可验证长任务恢复。每种协议先在临时配置中通过 `use connect` 执行 420 次 `wait 0`，再让 `exec --session` 用 8,192 token 的本地窗口预算继续任务。测试同时核对实际控件状态、摘要记录、压缩次数及原始操作记录。
 

@@ -287,7 +287,7 @@ fn endpoint(model: &Model, api: Api, route: Route) -> Result<(Url, bool)> {
                 Api::QwenRealtime => return realtime::endpoint(model),
                 Api::OpenaiCompletions => "chat/completions",
                 Api::OpenaiResponses => "responses",
-                Api::AnthropicMessages => "messages",
+                Api::AnthropicMessages => "v1/messages",
             });
             &model.base_url
         }
@@ -316,7 +316,16 @@ fn destination(raw: &str, suffix: Option<&str>, websocket: bool) -> Result<(Url,
         "model endpoint requires {scheme}s outside loopback"
     );
     if let Some(path) = suffix {
-        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
+        let base = url.path().trim_end_matches('/');
+        // Anthropic and ElevenLabs own the version in their routes. A gateway
+        // shared with an OpenAI-compatible model may already supply it.
+        // Match whole segments so custom prefixes and unversioned routes survive.
+        let path = if base.ends_with("/v1") {
+            path.strip_prefix("v1/").unwrap_or(path)
+        } else {
+            path
+        };
+        url.set_path(&format!("{base}/{path}"));
     }
     Ok((url, local))
 }

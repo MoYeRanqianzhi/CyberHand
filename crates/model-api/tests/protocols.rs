@@ -56,6 +56,26 @@ fn hard_capability_and_local_policy() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn messages_keeps_the_gateway_prefix_and_one_version_segment() -> Result<()> {
+    // A single gateway can expose both Messages and OpenAI-compatible
+    // deployments. Only Messages supplies its own version segment.
+    for (api, base, expected) in [
+        ("anthropic-messages", "", "/v1/messages"),
+        ("anthropic-messages", "/relay/", "/relay/v1/messages"),
+        ("anthropic-messages", "/relay/v1/", "/relay/v1/messages"),
+        ("anthropic-messages", "/team-v1", "/team-v1/v1/messages"),
+        ("openai-completions", "/relay", "/relay/chat/completions"),
+        ("openai-responses", "/relay", "/relay/responses"),
+    ] {
+        let cfg = config(api, &format!("https://gateway.test{base}"))?;
+        let (model, effort) = cfg.select(Some("test/flash"), None)?;
+        let client = Client::new(model, effort, None)?;
+        assert_eq!(client.endpoint().path(), expected, "{api} with {base:?}");
+    }
+    Ok(())
+}
+
 async fn receive(server: &TcpListener) -> Result<(tokio::net::TcpStream, String, Value)> {
     let (socket, _) = server.accept().await?;
     let mut reader = BufReader::new(socket);
@@ -224,13 +244,13 @@ async fn redirects_and_incomplete_streams_never_deliver_a_call() -> Result<()> {
 
 #[tokio::test]
 async fn send_one_image_then_replay_a_complete_batch_with_one_continuation() -> Result<()> {
-    for api in [
-        "openai-completions",
-        "openai-responses",
-        "anthropic-messages",
+    for (api, base) in [
+        ("openai-completions", "/v1/"),
+        ("openai-responses", "/v1/"),
+        ("anthropic-messages", ""),
     ] {
         let server = TcpListener::bind("127.0.0.1:0").await?;
-        let cfg = config(api, &format!("http://{}/v1/", server.local_addr()?))?;
+        let cfg = config(api, &format!("http://{}{base}", server.local_addr()?))?;
         let (model, effort) = cfg.select(Some("test/flash"), None)?;
         let client = Client::new(model, effort, Some("test-value"))?;
         let tools = [Tool {
