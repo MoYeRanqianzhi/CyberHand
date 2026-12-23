@@ -8,13 +8,103 @@
 
 **CyberHand 是为 AI Agent 打造的高性能电脑操作引擎。** 已有 Agent 可以调用 CLI，通过 Rust 或 C 接口直接嵌入桌面核心。你也可以按 **Alt+X** 唤出桌面浮窗，用文字、语音或附件把任务交给内置 Agent。
 
-[安装与试用](#安装与试用)　[桌面浮窗](#cyberhand-harness)　[Rust 嵌入](crates/computer-use/README.md#进程内调用)　[C 和 Python 嵌入](crates/computer-use-ffi/README.md)　[Agent Skills](#给其他-agent-使用的-skill)　[实机绘画](#实机示例)　[性能实测](#性能实测)
+[安装 CyberHand](#安装与试用)　[安装 Skill](#给其他-agent-使用的-skill)　[使用方式](#选择使用方式)　[桌面浮窗](#cyberhand-harness)　[Rust 嵌入](crates/computer-use/README.md#进程内调用)　[C 和 Python 嵌入](crates/computer-use-ffi/README.md)　[实机绘画](#实机示例)　[性能实测](#性能实测)
 
 - **极简部署，功能齐全**　一个 CLI 可执行文件就能截图、操作键鼠和无障碍控件。接入模型后，还能委托任务、调度子代理、使用 MCP 和 Skill。
 - **低延迟读屏**　[双屏实测](#直接控制与常驻服务)中，从逐次启动 CLI 改为复用长连接，2560 × 1600 主屏截图的中位耗时从 111.10 ms 降至 **20.38 ms**，含 JPEG 编码和写盘。
 - **为了极致性能，我们不惜手写汇编。** x86-64 上的 JPEG 编码由 libjpeg-turbo 的 NASM 汇编加速。为了加快连续截图时的像素比对，我们在 [15 种场景下逐帧对比](docs/jpeg-avx2.md)了手写汇编和 Rust AVX2，最终保留了 Rust 版。虽然手写版未能稳定胜出，但是我们仍会不断尝试用汇编优化关键路径，进一步缩短每一帧的处理时间。
 - **多 Agent 并行操作**　不同任务可同时操作独立的无障碍控件，用[不同颜色的光标](#agent-光标)标出各自的目标。坐标任务共用输入锁。[停止方式](#停止操作)随桌面环境而异。
 - **语音唤醒**　为 Harness 配置[唤醒服务](#语音播报和语音唤醒)后，浮窗收起时也能用声音唤出。原声模式可接入话轮判断，在你说完后自动提交。还可让 Agent 朗读结果。
+
+## 安装与试用
+
+**从旧版升级**时，请先检查[语言模型的 `api` 名称](#自定义模型目录)和[专用语音模型的协议](#选择转写和播报模型)。旧的 `api` 名称会报错，`type` 字段保持不变。
+
+### 通过 Agent 安装
+
+把下面这句话发给能读取网页并执行本地命令的 Agent，让它帮你安装或更新 CyberHand。
+
+```text
+Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.4/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
+```
+
+### 手动安装
+
+用 npm 同时安装 CLI 和桌面浮窗 Harness。`@next` 跟随预发布版。
+
+```sh
+npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next
+```
+
+<details>
+<summary>按组件安装，查看 npm、Cargo 和下载脚本命令</summary>
+
+下载脚本和 Cargo 示例固定到 `v0.1.0-alpha.4`。npm 入口包的 `0.0.0-alpha.0` 只提供文档。
+
+| 组件 | Cargo 和 npm 包名 | 命令 | 短命令 |
+| --- | --- | --- | --- |
+| CLI + Harness | `cyberhand` | `cyberhand`、`cyberhand-harness` | `ch`、`chh` |
+| CLI | `cyberhand-cli` | `cyberhand` | `ch` |
+| Harness | `cyberhand-harness` | `cyberhand-harness` | `chh` |
+
+Linux 的短命令使用相对符号链接。Windows 使用小型转发文件，支持 PowerShell、cmd 和 Git Bash，无需 Python。将安装目录加入 `PATH`，运行 `ch --version` 或 `chh --version` 验证。
+
+下表任选一条命令。使用脚本前先[下载对应脚本](#直接安装)。用 Cargo 安装时，先[设置编译环境](#npm-和-cargo)，安装后再创建短命令。
+
+| 方式 | 只装 CLI | 只装 Harness | 两者都装 |
+| --- | --- | --- | --- |
+| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.4` | `sh install.sh harness --version v0.1.0-alpha.4` | `sh install.sh both --version v0.1.0-alpha.4` |
+| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.4` | `.\install.ps1 harness -Version v0.1.0-alpha.4` | `.\install.ps1 both -Version v0.1.0-alpha.4` |
+| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
+| Cargo | `cargo install --locked --version 0.1.0-alpha.4 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.4 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.4 cyberhand` |
+
+</details>
+
+运行 `ch use screenshot` 截取桌面并查看图片路径，无需配置模型。运行 `chh` 打开浮窗，配置模型后即可[发送第一个任务](#第一个任务)。
+
+### 给其他 Agent 使用的 Skill
+
+这一步可选。CLI 和 Harness 都内置了与程序版本匹配的两份使用指南。用下面的命令将它们离线安装到 `~/.agents/skills`。只装了 Harness 时，用 `chh skill install both`。
+
+```sh
+ch skill install both
+```
+
+| 英文 Skill | 用途 | 单独安装 |
+| --- | --- | --- |
+| [`cyberhand-cli`](.agents/skills/cyberhand-cli/SKILL.md) | 操作桌面、使用常驻服务、委托任务、配置模型 | `ch skill install cli` |
+| [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 控制浮窗、会话、附件、语音和快捷键 | `chh skill install harness` |
+| [`cyberhand-install`](.agents/skills/cyberhand-install/SKILL.md) | 安装或升级程序，检查 `PATH` 和短命令冲突 | 复制单个 `SKILL.md`，详见下方 |
+
+<details>
+<summary>独立安装 Skill、自定义目录或固定项目版本</summary>
+
+三份 Skill 均以 MIT 许可开源。运行 CyberHand 无需安装 Skill。Harness 主模型可以按需读取 `builtin://cyberhand-harness/SKILL.md`，优先使用同名本地版本。详见[搜索、MCP 和 Skill](#搜索mcp-和-skill)。
+
+**自定义安装目录**　`ch skill install both --dir ./my-skills` 将两份使用指南装入指定的父目录。省略 `both` 同样安装两份。重复安装相同内容会保留原文件，遇到本地修改会停止并提示备份。
+
+**只安装使用指南**　还没安装 CyberHand 时，可用 npm 的 `skills` 工具从指定版本安装到 `~/.agents/skills`。只需要一份时，在 `--skill` 后保留对应名称。
+
+```sh
+npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.4/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
+```
+
+**安装 `cyberhand-install`**　将 [`SKILL.md`](.agents/skills/cyberhand-install/SKILL.md) 保存到 `~/.agents/skills/cyberhand-install/SKILL.md`，或在仓库根目录执行以下命令。
+
+```sh
+npx skills add ./.agents/skills --skill cyberhand-install -g -a universal
+```
+
+装好后可对 Agent 说「`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`」。如果手动复制 `cyberhand-cli` 或 `cyberhand-harness`，请保留各自的完整目录和参考资料。
+
+**为项目固定版本**　在项目根目录执行下列命令，将 npm 文档预览包中的 Skill 同步到项目的 `.agents/skills`。这组命令只安装文档和管理工具。
+
+```sh
+npm install -D --save-exact --ignore-scripts skills@1.11.0 cyberhand-cli@0.0.0-alpha.0 cyberhand-harness@0.0.0-alpha.0
+npx skills sync -a universal -y
+```
+
+</details>
 
 ## 选择使用方式
 
@@ -34,82 +124,13 @@
 
 需要自行实现 Agent 时，可以单独使用 [cyberhand-agent-core](crates/agent-core/src/lib.rs)。它负责逐轮请求模型、关联工具调用和结果、管理上下文预算。宿主通过 `Runtime` 提供观察、执行工具、检查取消并保存摘要。`Runtime::respond` 接收一轮的全部调用。宿主可以用 `schedule` 指定并发上限和两个操作之间的冲突条件，按模型发出调用的顺序取回结果。[纯文字宿主示例](crates/agent-core/tests/loop.rs) 无需桌面环境。`agent` 和 HTTP 模式下的 `exec` 复用同一套循环，各自定义工具和上下文。
 
-## 给其他 Agent 使用的 Skill
-
-仓库提供三份独立的英文 Skill，均以 MIT 许可开源。安装指南只需一个 [`SKILL.md`](.agents/skills/cyberhand-install/SKILL.md)，手动安装时将它保存到 `~/.agents/skills/cyberhand-install/SKILL.md`。CLI 和 Harness 的使用指南另有参考资料，请复制各自的完整目录。
-
-| Skill | 适用场景 |
-| --- | --- |
-| [`cyberhand-install`](.agents/skills/cyberhand-install/SKILL.md) | 选择安装方式，安装或升级 CLI、Harness 和使用指南，检查 `PATH` 和短命令冲突 |
-| [`cyberhand-cli`](.agents/skills/cyberhand-cli/SKILL.md) | 通过命令行操作桌面、接入常驻服务、委托任务、调用内置 Agent，配置模型和控制策略 |
-| [`cyberhand-harness`](.agents/skills/cyberhand-harness/SKILL.md) | 通过命令行控制常驻程序，使用浮窗、固定会话、附件和语音，设置模型与快捷键 |
-
-也可以在仓库根目录用 npm 单独安装指南，然后对 Agent 说「`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`」。
-
-```sh
-npx skills add ./.agents/skills --skill cyberhand-install -g -a universal
-```
-
-CLI 和 Harness 都内置了与自身版本匹配的两份使用指南，可离线安装到 `~/.agents/skills`。只安装 Harness 时可用 `chh` 代替 `ch`。省略组件或选择 `both` 会安装两份使用指南，`--dir` 指定的是存放各个 Skill 的父目录。重复安装相同内容会保留原文件，遇到本地修改会停止并提示备份。
-
-```sh
-ch skill install cli
-chh skill install harness
-ch skill install both
-ch skill install both --dir ./my-skills
-```
-
-也可以用 npm 的 `skills` 工具单独安装，无需先装 CyberHand。下面的命令固定到本版标签，`-g -a universal` 选择用户级 `~/.agents/skills`。如只需要一份，在 `--skill` 后保留对应名称。
-
-```sh
-npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.4/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
-```
-
-如果想把 Skill 版本固定在项目依赖里，现有的 npm 文档预览包也可以直接使用。在项目根目录执行下面的命令，`skills sync` 会把依赖提供的 Skill 同步到项目的 `.agents/skills`。这组命令只安装文档和管理工具。
-
-```sh
-npm install -D --save-exact --ignore-scripts skills@1.11.0 cyberhand-cli@0.0.0-alpha.0 cyberhand-harness@0.0.0-alpha.0
-npx skills sync -a universal -y
-```
-
-运行 CLI 和 Harness 均无需安装 Skill。Harness 内的主模型可以按需读取 `builtin://cyberhand-harness/SKILL.md`，无需把整份文档放进每轮提示。配置同名本地 Skill 时优先使用本地版本。其他指南的加载方式见[搜索、MCP 和 Skill](#搜索mcp-和-skill)。
-
 ## 实机示例
 
 ![湖畔落日，雪山和松林环绕湖面，一艘帆船驶过夕阳的倒影](docs/paint-demo.png)
 
 《湖畔落日》由 Agent 通过 `cyberhand use` 在画图软件里逐笔绘制。Agent 根据截图选取颜色和工具，用点击、拖动和连续笔画完成画面。上图裁自实际画布截图。
 
-## 安装与试用
-
-**从旧版升级时**，请先检查[语言模型的 `api` 名称](#自定义模型目录)和[专用语音模型的协议](#选择转写和播报模型)。本版不再接受旧的 `api` 名称，`type` 字段保持不变。
-
-### 通过 Agent 安装
-
-把下面这句话粘贴给任意 Agent，即可安装或更新 CyberHand。
-
-```text
-Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.4/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
-```
-
-### 手动安装
-
-以下命令安装预发布版 `v0.1.0-alpha.4`。npm 使用 `next`，Cargo 和下载脚本需要指定版本。入口包的 `0.0.0-alpha.0` 只提供文档。
-
-| 组件 | Cargo 和 npm 包名 | 命令 | 短命令 |
-| --- | --- | --- | --- |
-| CLI + Harness | `cyberhand` | `cyberhand`、`cyberhand-harness` | `ch`、`chh` |
-| CLI | `cyberhand-cli` | `cyberhand` | `ch` |
-| Harness | `cyberhand-harness` | `cyberhand-harness` | `chh` |
-
-每个组件只安装一份原生程序。Linux 的短命令使用相对符号链接。Windows 使用小型转发文件，支持 PowerShell、cmd 和 Git Bash，无需 Python。把安装目录加入 `PATH`，用 `ch --version` 或 `chh --version` 验证。下表任选一种方式和一种组件组合。使用 Cargo 时还需按下文创建短命令。
-
-| 方式 | 只装 CLI | 只装 Harness | 两者都装 |
-| --- | --- | --- | --- |
-| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.4` | `sh install.sh harness --version v0.1.0-alpha.4` | `sh install.sh both --version v0.1.0-alpha.4` |
-| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.4` | `.\install.ps1 harness -Version v0.1.0-alpha.4` | `.\install.ps1 both -Version v0.1.0-alpha.4` |
-| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
-| Cargo | `cargo install --locked --version 0.1.0-alpha.4 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.4 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.4 cyberhand` |
+## 安装选项与源码构建
 
 ### 直接安装
 
@@ -159,7 +180,7 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/download/
 
 确认目标机器支持相应档位后，也可直接安装[对应的程序包](#持续集成与发布)，例如 `npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3@next`。这种方式不运行安装脚本，会跳过 CPU 检测。入口包和程序包提供相同的长短命令，每个组件任选一种安装。
 
-Cargo 需要下文的原生构建工具。从注册表安装时，Cargo 不读取本仓库的 `.cargo/config.toml`。为了静态链接运行库，在专用终端先设置下列平台变量，再执行表中的 Cargo 命令。
+Cargo 需要[原生构建工具](#从源码构建)。从注册表安装时，Cargo 不读取本仓库的 `.cargo/config.toml`。为了静态链接运行库，在专用终端先设置下列平台变量，再执行[手动安装](#手动安装)表中的 Cargo 命令。
 
 ```sh
 # Linux x86-64 GNU
@@ -238,7 +259,7 @@ cyberhand use --once --display eDP-1 screenshot
 
 ## CyberHand Harness
 
-Harness 是独立的桌面程序，直接运行[内置 Agent](#内置-agent)。它使用同一套主模型、工具、权限和工作目录。桌面输入框、麦克风和图形依赖只随 Harness 构建。可以[单独安装](#安装与试用)后运行 `chh`，也可以从源码运行。
+Harness 是独立的桌面程序，直接运行[内置 Agent](#内置-agent)。它使用同一套主模型、工具、权限和工作目录。桌面输入框、麦克风和图形依赖只随 Harness 构建。可以[单独安装](#手动安装)后运行 `chh`，也可以从源码运行。
 
 ```sh
 cargo build --release --locked -p cyberhand-harness
