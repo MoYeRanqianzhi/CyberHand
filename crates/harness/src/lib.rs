@@ -804,6 +804,24 @@ impl Preview {
                         self.panel.step(n == NamedKey::ArrowDown);
                     }
                     _ if key.repeat => {}
+                    Key::Named(NamedKey::F1) if self.input.sky.is_some() => {
+                        self.panel = Panel::default();
+                        self.update();
+                    }
+                    Key::Named(
+                        NamedKey::Escape
+                        | NamedKey::F2
+                        | NamedKey::F3
+                        | NamedKey::F4
+                        | NamedKey::F5
+                        | NamedKey::F6,
+                    ) if self.input.sky.is_some() => {
+                        // The menu advertises these keys. Use the current
+                        // device state even if it changed while open.
+                        self.panel = Panel::default();
+                        self.update();
+                        self.skydive_key(key, clipboard);
+                    }
                     Key::Named(NamedKey::Escape) => {
                         self.panel = Panel::default();
                         self.update();
@@ -812,7 +830,9 @@ impl Preview {
                     Key::Named(NamedKey::Tab) if plain => {
                         self.request = self.panel.switch_scope();
                     }
-                    Key::Character("s" | "S") if plain && !self.panel.is_timeline() => {
+                    Key::Character("s" | "S")
+                        if plain && !self.panel.is_timeline() && !self.panel.call_controls() =>
+                    {
                         self.choose();
                         if let Some(Command::Apply(_, save)) = &mut self.request {
                             *save = false;
@@ -1432,8 +1452,12 @@ impl App {
         if v.showcase.take().is_some() {
             v.focus();
         }
+        // Recreating an XIM context between key-down and key-up can
+        // strand the next shortcut at the input method. Keep the text
+        // context alive for transient call menus. While the list owns
+        // focus its input filter still ignores composition and commits.
         v.window
-            .set_ime_allowed(!panel.settings && !v.input.native());
+            .set_ime_allowed((!panel.settings || panel.call_controls()) && !v.input.native());
         v.panel = panel;
         v.refresh = false;
         v.window.request_redraw();

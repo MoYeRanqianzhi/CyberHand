@@ -179,6 +179,17 @@ impl Panel {
         self.timeline_scope().is_some()
     }
 
+    // Screen selection and live controls borrow the settings list's
+    // navigation, without its single-letter shortcut for applying a
+    // setting. Only an explicit choice may start a share or unmute.
+    pub fn call_controls(&self) -> bool {
+        self.settings
+            && matches!(
+                self.rows.first().and_then(|row| row.command.as_ref()),
+                Some(Command::Skydive(_) | Command::CallOn(..))
+            )
+    }
+
     pub fn timeline_scope(&self) -> Option<&'static str> {
         match self.caption {
             Caption::Timeline { all: true } => Some("all"),
