@@ -230,7 +230,14 @@ impl Preview {
                 panel.caption = crate::palette::Caption::Input;
                 // Keep the screen-sharing notice visible at confirmation,
                 // even when the command is typed above a parked draft.
-                if query.strip_prefix(LIVE_COMMAND).is_some_and(|arg| {
+                if panel.confirms_skydive() {
+                    // Leave room for both audio flags and the editable caret.
+                    panel.title = format!(
+                        "{}  {}",
+                        controls.tr("共享屏幕控制权和通话记忆", "Screen control & call history"),
+                        self.picker.caption()
+                    );
+                } else if query.strip_prefix(LIVE_COMMAND).is_some_and(|arg| {
                     arg.starts_with(char::is_whitespace) && !arg.trim().is_empty()
                 }) {
                     panel.title = format!("{}  {}", panel.title, self.picker.caption());

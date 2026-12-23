@@ -923,10 +923,7 @@ impl Controls {
             if !self.skydive_profiles.is_empty() {
                 items.push((
                     "skydive account",
-                    self.tr(
-                        "Skydive 账号、登录与额度",
-                        "Skydive profiles, sign-in and usage",
-                    ),
+                    self.tr("Skydive 账号与额度", "Skydive account"),
                     Account(crate::account::Action::Menu),
                 ));
             }
@@ -938,23 +935,13 @@ impl Controls {
                         microphone,
                         system_audio,
                     };
+                    // The shared permissions fit in the panel heading. Keep
+                    // both audio choices visible in each narrow hint column.
                     let notice = match (microphone, system_audio) {
-                        (true, false) => self.tr(
-                            "Skydive 通话，持续上传麦克风和所选屏幕，允许操作电脑",
-                            "Skydive call with live mic, screen sharing and computer control",
-                        ),
-                        (false, false) => self.tr(
-                            "Skydive 文字通话，共享所选屏幕并允许操作，麦克风关闭",
-                            "Skydive with typing, screen sharing and control, mic off",
-                        ),
-                        (true, true) => self.tr(
-                            "Skydive 共享麦克风、系统声音和所选屏幕，允许操作电脑",
-                            "Skydive with mic, system audio, shared screen and control",
-                        ),
-                        (false, true) => self.tr(
-                            "Skydive 共享系统声音和所选屏幕，允许操作，麦克风关闭",
-                            "Skydive with system audio, shared screen and control, mic off",
-                        ),
+                        (true, false) => self.tr("麦克风开 · 系统音关", "Mic on · PC audio off"),
+                        (false, false) => self.tr("麦克风关 · 系统音关", "Mic off · PC audio off"),
+                        (true, true) => self.tr("麦克风开 · 系统音开", "Mic on · PC audio on"),
+                        (false, true) => self.tr("麦克风关 · 系统音开", "Mic off · PC audio on"),
                     };
                     items.push((mode.command(), notice, Call(mode)));
                 }

@@ -3,7 +3,7 @@
 //! explicit selection. The original input window retains keyboard focus.
 use crate::{
     Preview,
-    controls::{Command, Controls, Item, LIVE_COMMAND},
+    controls::{CallMode, Command, Controls, Item, LIVE_COMMAND},
     input::{Line, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
@@ -414,7 +414,24 @@ impl Panel {
             }
         }
         panel.source = Some(query.into());
+        if panel.confirms_skydive() {
+            panel.title = c
+                .tr(
+                    "共享屏幕和本会话的通话记忆，允许操作电脑",
+                    "Share screen and call history, allow computer control",
+                )
+                .into();
+        }
         panel
+    }
+
+    // A profile selection and partial command can never start a call.
+    // The notice belongs on both editors at the exact point of consent.
+    pub(super) fn confirms_skydive(&self) -> bool {
+        matches!(
+            self.selected_item().and_then(|row| row.command.as_ref()),
+            Some(Command::Call(CallMode::Skydive { .. }))
+        ) && self.accept().is_some()
     }
 
     pub fn active(&self) -> bool {
@@ -1007,7 +1024,6 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controls::CallMode;
     use crate::input::Input;
 
     #[test]
@@ -1036,31 +1052,33 @@ mod tests {
             "https://example.invalid/rtc"
         );
         let command = "skydive";
-        assert_eq!(
-            Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Call(CallMode::Skydive {
-                microphone: true,
-                system_audio: false
-            }))
-        );
-        assert_eq!(
-            Panel::query(&c, Task::Idle, "skydive --muted").accept(),
-            Some(Command::Call(CallMode::Skydive {
-                microphone: false,
-                system_audio: false
-            }))
-        );
-        for (query, microphone) in [
-            ("skydive --system-audio", true),
-            ("skydive --muted --system-audio", false),
-        ] {
-            assert_eq!(
-                Panel::query(&c, Task::Idle, query).accept(),
-                Some(Command::Call(CallMode::Skydive {
-                    microphone,
-                    system_audio: true
-                }))
-            );
+        for chinese in [true, false] {
+            c.chinese = chinese;
+            for (query, mic, system) in [
+                ("skydive", true, false),
+                ("skydive --muted ", false, false),
+                ("skydive --system-audio", true, true),
+                ("skydive --muted --system-audio", false, true),
+            ] {
+                let panel = Panel::query(&c, Task::Idle, query);
+                assert!(panel.title.contains(c.tr("屏幕", "screen")));
+                assert!(panel.title.contains(c.tr("操作", "control")));
+                assert!(panel.title.contains(c.tr("记忆", "history")));
+                let hint = &panel.selected_item().unwrap().hint;
+                assert_eq!(hint.contains(c.tr("麦克风开", "Mic on")), mic);
+                assert_eq!(hint.contains(c.tr("麦克风关", "Mic off")), !mic);
+                assert_eq!(hint.contains(c.tr("系统音开", "PC audio on")), system);
+                assert_eq!(hint.contains(c.tr("系统音关", "PC audio off")), !system);
+                assert_eq!(
+                    panel.accept(),
+                    Some(Command::Call(CallMode::Skydive {
+                        microphone: mic,
+                        system_audio: system
+                    }))
+                );
+            }
+            let account = Panel::query(&c, Task::Idle, "skydive account");
+            assert!(!account.title.contains(c.tr("屏幕", "screen")));
         }
         for query in [
             "duplex",

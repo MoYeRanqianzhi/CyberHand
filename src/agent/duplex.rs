@@ -71,9 +71,11 @@ pub async fn run(
     start(home, config, options, ui, Some(voice), device).await
 }
 
-/// Start an explicitly authorized desktop call. Skydive receives only
-/// this call's media and computer receipts. A conversation pin is never
-/// permission to send its earlier attachments or speech to an RTC peer.
+/// Start an explicitly authorized desktop call. The selected peer receives
+/// this conversation's Skydive checkpoint, tasks and file records and can
+/// request call history, attachments and notes, even after a change of
+/// account or service. Start a new conversation to share no previous state.
+/// Ordinary model messages, attachments and recordings stay out of the offer.
 pub async fn skydive(
     home: PathBuf,
     config: Config,

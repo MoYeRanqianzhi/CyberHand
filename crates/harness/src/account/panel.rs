@@ -236,10 +236,10 @@ fn menu(c: &Controls, state: Status, usage: Option<Usage>) -> Panel {
         ));
     }
     if c.skydive_profiles.len() > 1 {
-        rows.push(item(
-            c.tr("切换账号配置", "Switch profile"),
-            Action::Profiles,
-        ));
+        rows.push(Item {
+            hint: c.tr("下次通话沿用记忆", "Keeps call history").into(),
+            ..item(c.tr("切换账号配置", "Switch profile"), Action::Profiles)
+        });
     }
     if oauth && state != Status::SignedOut {
         rows.push(item(c.tr("退出登录", "Sign out"), Action::ConfirmLogout));
@@ -417,7 +417,10 @@ impl App {
             return self.panel(
                 events,
                 panel(
-                    c.tr("清除此配置的本机登录？", "Forget this local sign-in?"),
+                    c.tr(
+                        "退出本机登录？通话记忆会保留",
+                        "Sign out on this device? Call history stays here",
+                    ),
                     vec![
                         item(c.tr("取消", "Cancel"), Action::Menu),
                         item(c.tr("退出登录", "Sign out"), Action::Logout),
