@@ -46,7 +46,6 @@ pub(super) struct Commands {
     bytes: usize,
     last_memory: Option<Value>,
     inspection: Option<Arc<Value>>,
-    pub paused: bool,
 }
 
 fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
@@ -205,6 +204,10 @@ fn updates(input: &Value) -> Result<Vec<Update<'_>>> {
         .collect()
 }
 
+fn cancelled() -> Arc<Value> {
+    Arc::new(json!({"status":"failed","code":"cancelled"}))
+}
+
 impl Commands {
     fn remember(&mut self, id: &str, receipt: Arc<Value>) -> Option<Finish> {
         // Charge the encoded result even if its page is shared. No entry
@@ -227,7 +230,6 @@ impl Commands {
         generation: &mut watch::Receiver<u64>,
         epoch: u64,
     ) -> Result<(ResultBatch<'a>, Option<Finish>)> {
-        ensure!(!self.paused, "desktop control is paused for review");
         let size = turn.operator.desktop()?.size();
         let mut results = vec![];
         let mut finish = None;
@@ -249,132 +251,119 @@ impl Commands {
                 continue;
             }
             let started = self.previews.remove(id).unwrap_or(epoch);
-            if op == "cancelled" && !self.receipts.contains_key(id) {
-                let receipt = Arc::new(json!({"status":"failed","code":"cancelled"}));
-                if let Some(limit) = self.remember(id, receipt) {
-                    finish = Some(limit);
-                    break;
+            if op == "cancelled" {
+                if !self.receipts.contains_key(id) {
+                    finish = self.remember(id, cancelled());
+                    if finish.is_some() {
+                        break;
+                    }
                 }
-            }
-            if op != "ready" {
                 continue;
             }
             if let Some(saved) = self.receipts.get(id) {
                 results.push((id, saved.clone()));
                 continue;
             }
-            // Cancellation drops the in-flight operation, releasing any
-            // held input through its native guard. Earlier receipts stay
-            // intact and a redelivery cannot replay an ambiguous action.
-            let cancelled = || Arc::new(json!({"status":"failed","code":"cancelled"}));
-            if started != *generation.borrow() {
-                let receipt = cancelled();
-                finish = self.remember(id, receipt.clone());
-                results.push((id, receipt));
-                if finish.is_some() {
-                    break;
-                }
-                continue;
-            }
-            let mut receipt = json!({"status":"succeeded"});
-            match kind {
-                "inspect" => {
-                    if self.inspection.is_none() {
-                        receipt["output"] =
-                            json!({"width":size[0],"height":size[1],"os":std::env::consts::OS});
-                        if let Some(result) = self.last_memory.take() {
-                            receipt["output"]["memory"] = result;
-                        }
-                        self.inspection = Some(Arc::new(receipt.take()));
-                    }
-                }
-                // Only the reserved label is intercepted. Normal computer.text
-                // input, even text resembling JSON, remains ordinary typing.
-                "label"
-                    if c["text"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("@memory ")) =>
-                {
-                    let raw = c["text"].as_str().unwrap().trim_start_matches("@memory ");
-                    let result = match serde_json::from_str::<Value>(raw) {
-                        Ok(input) if input["type"].as_str().is_some_and(memory::is_tool) => {
-                            tokio::select! {
-                                biased;
-                                _ = generation.wait_for(|&g| g != started) => {
-                                    let receipt = cancelled();
-                                    finish = self.remember(id, receipt.clone());
-                                    results.push((id, receipt));
-                                    if finish.is_some() { break; }
-                                    continue;
-                                }
-                                output = turn.memory.call(input) => output,
-                            }
-                        }
-                        _ => json!({"error":"invalid memory call"}),
-                    };
-                    receipt["output"] = result.clone();
-                    self.last_memory = Some(result);
-                    self.inspection = None;
-                }
-                "task.activate" | "task.dismiss" => (),
-                "stop" | "hangup" | "task.finish" => {
-                    let message = c["text"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| c["title"].as_str())
-                        .unwrap_or("");
-                    finish = Some(Finish {
-                        status: "done",
-                        message: message.into(),
-                    });
-                }
-                _ => match action(kind, c, size) {
-                    Ok(a) => {
-                        tokio::select! {
-                            biased;
-                            _ = generation.wait_for(|&g| g != started) => {
-                                receipt = json!({"status":"failed","code":"cancelled"});
-                                turn.session.record("interrupted",
-                                    "A voice interruption cut off a desktop action. Check partial effects before repeating it.")?;
-                            }
-                            result = turn.act(serde_json::to_value(a)?) => result?,
-                        }
-                    }
-                    Err(_) => {
-                        let (code, message) = if kind == "confirm" {
-                            (
-                                "needs_confirmation",
-                                "The desktop task requires confirmation.",
-                            )
-                        } else {
-                            (
-                                "unsupported_action",
-                                "The requested desktop action requires direct control.",
-                            )
-                        };
-                        receipt["status"] = json!("failed");
-                        receipt["code"] = json!(code);
-                        finish = Some(Finish {
-                            status: "handoff",
-                            message: message.into(),
-                        });
-                    }
-                },
-            }
-            let receipt = if kind == "inspect" {
-                self.inspection.as_ref().unwrap().clone()
+            // One gate covers desktop input, task memory and termination.
+            // Dropping an operation releases held input. Never re-run an
+            // ambiguous operation even if the peer redelivers it as ready.
+            let (receipt, completed) = if started != *generation.borrow() {
+                (cancelled(), None)
             } else {
-                Arc::new(receipt)
+                tokio::select! {
+                    biased;
+                    _ = generation.wait_for(|&g| g != started) => {
+                        turn.session.record("interrupted",
+                            "A Skydive interruption cut off a command. Check partial effects before repeating it.")?;
+                        (cancelled(), None)
+                    }
+                    result = self.execute(turn, kind, c, size) => result?,
+                }
             };
-            if finish.is_none() {
-                finish = self.remember(id, receipt.clone());
-            }
+            finish = completed.or_else(|| self.remember(id, receipt.clone()));
             results.push((id, receipt));
             if finish.is_some() {
                 break;
             }
         }
         Ok((ResultBatch(results), finish))
+    }
+
+    async fn execute(
+        &mut self,
+        turn: &mut Turn<'_>,
+        kind: &str,
+        c: &Value,
+        size: Point,
+    ) -> Result<(Arc<Value>, Option<Finish>)> {
+        let mut finish = None;
+        let mut receipt = json!({"status":"succeeded"});
+        match kind {
+            "inspect" => {
+                if self.inspection.is_none() {
+                    receipt["output"] =
+                        json!({"width":size[0],"height":size[1],"os":std::env::consts::OS});
+                    if let Some(result) = self.last_memory.take() {
+                        receipt["output"]["memory"] = result;
+                    }
+                    self.inspection = Some(Arc::new(receipt));
+                }
+                return Ok((self.inspection.as_ref().unwrap().clone(), None));
+            }
+            // Only the reserved label is intercepted. Normal computer.text
+            // input, even text resembling JSON, remains ordinary typing.
+            "label"
+                if c["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("@memory ")) =>
+            {
+                let raw = c["text"].as_str().unwrap().trim_start_matches("@memory ");
+                let result = match serde_json::from_str::<Value>(raw) {
+                    Ok(input) if input["type"].as_str().is_some_and(memory::is_tool) => {
+                        turn.memory.call(input).await
+                    }
+                    _ => json!({"error":"invalid memory call"}),
+                };
+                receipt["output"] = result.clone();
+                self.last_memory = Some(result);
+                self.inspection = None;
+            }
+            "task.activate" | "task.dismiss" => (),
+            "stop" | "hangup" | "task.finish" => {
+                let message = c["text"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| c["title"].as_str())
+                    .unwrap_or("");
+                finish = Some(Finish {
+                    status: "done",
+                    message: message.into(),
+                });
+            }
+            _ => match action(kind, c, size) {
+                Ok(a) => turn.act(serde_json::to_value(a)?).await?,
+                Err(_) => {
+                    let (code, message) = if kind == "confirm" {
+                        (
+                            "needs_confirmation",
+                            "The desktop task requires confirmation.",
+                        )
+                    } else {
+                        (
+                            "unsupported_action",
+                            "The requested desktop action requires direct control.",
+                        )
+                    };
+                    receipt["status"] = json!("failed");
+                    receipt["code"] = json!(code);
+                    finish = Some(Finish {
+                        status: "handoff",
+                        message: message.into(),
+                    });
+                }
+            },
+        }
+        Ok((Arc::new(receipt), finish))
     }
 }
 

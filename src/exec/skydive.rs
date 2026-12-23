@@ -243,11 +243,13 @@ async fn events(
     }
     let commands = async {
         let mut state = Commands::default();
+        let mut review = None;
         loop {
             let (epoch, v) = rx.recv().await.context("Skydive channel closed")?;
             match v["type"].as_str().unwrap() {
                 "session.created" => bail!("duplicate Skydive session creation"),
                 "computer.commands" => {
+                    ensure!(review.is_none(), "desktop control is paused for review");
                     let (results, finish) =
                         state.apply(turn, &v["updates"], generation, epoch).await?;
                     let mut packet = Packet::default();
@@ -265,10 +267,19 @@ async fn events(
                         return Ok(result);
                     }
                 }
-                "computer.safety.started" => state.paused = true,
+                "computer.safety.started" => {
+                    ensure!(
+                        review.is_none() && !v["check_id"].is_null(),
+                        "invalid Skydive review"
+                    );
+                    review = Some(v["check_id"].clone());
+                }
                 "computer.safety.finished" => {
-                    ensure!(v["outcome"] == "allowed", "desktop action was not approved");
-                    state.paused = false;
+                    ensure!(
+                        review.as_ref() == Some(&v["check_id"]) && v["outcome"] == "allowed",
+                        "desktop action was not approved"
+                    );
+                    review = None;
                 }
                 "error" | "session.closed" => bail!("Skydive session ended before completion"),
                 _ => (),
@@ -352,8 +363,17 @@ async fn connect(
         } else if let Ok(event) = serde_json::from_slice::<Value>(&m.data)
             && event["type"].is_string()
         {
-            if duplex && event["type"] == "audio_clear" {
+            let clear = duplex && event["type"] == "audio_clear";
+            if clear || event["type"] == "computer.safety.started" {
                 interrupt.send_modify(|epoch| *epoch += 1);
+            }
+            // A terminal event must preempt a pending desktop action.
+            // Also forward it to any text-only stop report, which no
+            // longer has an active media loop watching the failure path.
+            if matches!(event["type"].as_str(), Some("session.closed" | "error")) {
+                let _ = failed.try_send("Skydive session ended before completion");
+            }
+            if clear {
                 Ok(())
             } else {
                 tx.try_send((*interrupt.borrow(), event))

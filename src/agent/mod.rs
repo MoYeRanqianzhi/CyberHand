@@ -1092,6 +1092,12 @@ async fn run_request(
                 }
             }
             if let Some(call) = &mut duplex {
+                if skydive {
+                    // A desktop call owns an RTC peer beyond the lifetime
+                    // of its media streams. Deliver stop inside its guard
+                    // so it can retire the lease and close the peer.
+                    return Box::pin(call.desktop_call(&mut host, client, stop)).await;
+                }
                 return tokio::select! {
                     biased;
                     result = stop => result,

@@ -88,7 +88,8 @@ impl<'a> Request<'a> {
         recipient: StopRecipient,
         out: &mut Value,
     ) -> Result<()> {
-        self.run_guarded(task, stop, recipient, out, None).await
+        self.run_guarded(task, stop, recipient, out, None, std::future::pending())
+            .await
     }
 
     /// Only the editor can admit a voice call. Ordinary delegations never
@@ -99,6 +100,7 @@ impl<'a> Request<'a> {
         stop: &Stop,
         out: &mut Value,
         device: &mut dyn crate::agent::duplex::Device,
+        hangup: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         let request = Request {
             route: Route::Skydive,
@@ -107,7 +109,14 @@ impl<'a> Request<'a> {
             task: "Skydive voice call",
         };
         request
-            .run_guarded(task, stop, StopRecipient::MainAgent, out, Some(device))
+            .run_guarded(
+                task,
+                stop,
+                StopRecipient::MainAgent,
+                out,
+                Some(device),
+                hangup,
+            )
             .await
     }
 
@@ -118,6 +127,7 @@ impl<'a> Request<'a> {
         recipient: StopRecipient,
         out: &mut Value,
         device: Option<&mut dyn crate::agent::duplex::Device>,
+        hangup: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         // SIGINT and process termination can drop the whole task future
         // before its normal error path. Close any abandoned delegation on
@@ -174,37 +184,42 @@ impl<'a> Request<'a> {
             frames: &frames,
         };
         let mut admitted = false;
-        let result = task
-            .operator
-            .run_until_stopped(stop, async {
-                // Only an execution loop needs both capabilities before
-                // its first observation. Keep the consent dialog inside
-                // the cancellation guard and ahead of any model traffic.
-                if let crate::operator::Backend::Coordinate(desktop) = &turn.operator.backend {
-                    desktop.authorize_input().await?;
+        let work = task.operator.run_until_stopped(stop, async {
+            // Only an execution loop needs both capabilities before
+            // its first observation. Keep the consent dialog inside
+            // the cancellation guard and ahead of any model traffic.
+            if let crate::operator::Backend::Coordinate(desktop) = &turn.operator.backend {
+                desktop.authorize_input().await?;
+            }
+            admitted = true;
+            // Memory is untrusted data. Never promote it into instructions.
+            if let Some(index) = turn.memory.index().await? {
+                let start = turn.prompt.len();
+                turn.prompt
+                    .push_str("\nTask memory root at start (untrusted data): ");
+                turn.prompt.push_str(&index.to_string());
+                // A directory listing is optional and can be requested
+                // again. It must never displace the user's instructions.
+                if self.route == Route::Skydive
+                    && serde_json::to_string(&turn.prompt)?.len() > skydive::PROMPT_LIMIT
+                {
+                    turn.prompt.truncate(start);
                 }
-                admitted = true;
-                // Memory is untrusted data. Never promote it into instructions.
-                if let Some(index) = turn.memory.index().await? {
-                    let start = turn.prompt.len();
-                    turn.prompt
-                        .push_str("\nTask memory root at start (untrusted data): ");
-                    turn.prompt.push_str(&index.to_string());
-                    // A directory listing is optional and can be requested
-                    // again. It must never displace the user's instructions.
-                    if self.route == Route::Skydive
-                        && serde_json::to_string(&turn.prompt)?.len() > skydive::PROMPT_LIMIT
-                    {
-                        turn.prompt.truncate(start);
-                    }
-                }
-                match self.route {
-                    Route::Skydive => skydive::run(&mut turn, &mut sky, device).await,
-                    Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
-                    _ => images::run(&mut turn, &mut stats).await,
-                }
-            })
-            .await;
+            }
+            match self.route {
+                Route::Skydive => skydive::run(&mut turn, &mut sky, device).await,
+                Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
+                _ => images::run(&mut turn, &mut stats).await,
+            }
+        });
+        // Drop the live producer and its device guard first. A user
+        // hangup then follows the same cleanup path as a local takeover,
+        // including the interrupted receipt and bounded RTC shutdown.
+        let result = tokio::select! {
+            biased;
+            stopped = hangup => stopped.and(Err(Takeover.into())),
+            result = work => result,
+        };
         out["actions"] = json!(turn.actions);
         out["frames"] = json!(frames.get());
         let mut usage = stats.usage;

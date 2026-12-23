@@ -1069,7 +1069,17 @@ struct Peer {
     speaker: Option<Arc<VoiceTrack>>,
 }
 
-async fn answer(server: &TcpListener, call: bool) -> Result<Peer> {
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    Desktop,
+    Call,
+    ReceiveOnly,
+    WrongSession,
+}
+
+async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
+    let call = offer_kind != Offer::Desktop;
+    let return_audio = call && offer_kind != Offer::ReceiveOnly;
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
     let mut settings = webrtc::api::setting_engine::SettingEngine::default();
@@ -1095,9 +1105,14 @@ async fn answer(server: &TcpListener, call: bool) -> Result<Peer> {
     dc.on_open(Box::new(move || {
         Box::pin(async move {
             if let Some(dc) = weak.upgrade() {
-                dc.send_text(r#"{"type":"session.created","session":{"id":"loop"}}"#)
-                    .await
-                    .unwrap();
+                let id = if offer_kind == Offer::WrongSession {
+                    "other"
+                } else {
+                    "loop"
+                };
+                let event = json!({"type":"session.created","session":{"id":id}});
+                // A rejected offer can close before this callback runs.
+                let _ = dc.send_text(event.to_string()).await;
             }
         })
     }));
@@ -1171,7 +1186,7 @@ async fn answer(server: &TcpListener, call: bool) -> Result<Peer> {
     );
     // Bind the return track before applying the offer. A receiver-only
     // transceiver created for the offer has no matching initial track ID.
-    let speaker = if call {
+    let speaker = if return_audio {
         let track = Arc::new(VoiceTrack::new(
             webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
                 mime_type: "audio/opus".into(),
@@ -1198,9 +1213,13 @@ async fn answer(server: &TcpListener, call: bool) -> Result<Peer> {
     // The data channel also has a direction. It says nothing about the
     // microphone or speaker. Check the audio media section in isolation.
     let audio_sdp = local.sdp.split("\r\nm=").find(|m| m.starts_with("audio "));
+    let expected = if return_audio {
+        "a=sendrecv"
+    } else {
+        "a=recvonly"
+    };
     ensure!(
-        audio_sdp.is_some() == call
-            && audio_sdp.is_none_or(|m| m.lines().any(|l| l == "a=sendrecv")),
+        audio_sdp.is_some() == call && audio_sdp.is_none_or(|m| m.lines().any(|l| l == expected)),
         "peer did not negotiate the expected audio direction"
     );
     respond(
@@ -1229,7 +1248,7 @@ async fn rtc(
         mut rx,
         mut video,
         ..
-    } = answer(server, false).await?;
+    } = answer(server, Offer::Desktop).await?;
     let prompt = rx.recv().await.context("no task")?;
     ensure!(
         prompt["type"] == "input.text.append" && prompt["text"] == "inspect test desktop",
@@ -1382,7 +1401,7 @@ mod skydive_call {
         agent::{
             Options,
             duplex::{self, Device},
-            interaction::{Event, Interaction},
+            interaction::{Control, Event, Interaction},
         },
         config::Config,
         session::Session,
@@ -1508,6 +1527,192 @@ mod skydive_call {
         Ok(())
     }
 
+    fn admit() -> (Control, Interaction) {
+        let (control, ui) = Interaction::new(false, |event| {
+            if let Event::Ready { accept, .. } = event {
+                accept.send(Ok(())).unwrap();
+            }
+            Ok(())
+        });
+        (control, ui.with_live_screen())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires an idle desktop, no media may reach the loopback peer"]
+    async fn skydive_refuses_incomplete_or_mismatched_calls_before_capture() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        for (scenario, reason) in [
+            (Offer::ReceiveOnly, "refused bidirectional audio"),
+            (Offer::WrongSession, "unexpected Skydive session ID"),
+        ] {
+            let home = tempfile::tempdir()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = setup(home.path(), &server)?;
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let (_control, ui) = admit();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui,
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let (result, peer) = timeout(Duration::from_secs(15), async {
+                tokio::join!(client, answer(&server, scenario))
+            })
+            .await
+            .context("rejected call did not close")?;
+            let mut peer = peer?;
+            peer.pc.close().await?;
+            let error = result.unwrap_err();
+            ensure!(format!("{error:#}").contains(reason), "{error:#}");
+            ensure!(rx.try_recv().is_err(), "opened a microphone before consent");
+            ensure!(peer.video.try_recv().is_err() && peer.audio.try_recv().is_err());
+            ensure!(
+                peer.rx.try_recv().is_err(),
+                "sent data to the wrong session"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
+    async fn skydive_hangup_closes_both_media_and_control_during_a_wait() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        for case in [
+            "stop",
+            "force-stop",
+            "session.closed",
+            "error",
+            "disconnect",
+            "blocked",
+        ] {
+            let home = tempfile::tempdir()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = setup(home.path(), &server)?;
+            let id = options.session.clone().unwrap();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let (control, ui) = admit();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui,
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let peer = async {
+                let mut peer = answer(&server, Offer::Call).await?;
+                let (closed, mut done) = mpsc::channel(1);
+                peer.dc.on_close(Box::new(move || {
+                    let _ = closed.try_send(());
+                    Box::pin(async {})
+                }));
+                ensure!(rx.recv().await == Some("opened"));
+                ensure!(peer.video.recv().await.is_some());
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                    {"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":10000}},
+                    {"id":"tail","op":"ready","command":{"type":"computer.sleep","ms":1}}
+                ]}).to_string()).await?;
+                // Establish that the microphone remains live during the
+                // wait and leave time for the client to consume the batch.
+                while peer.audio.try_recv().is_ok() {}
+                for _ in 0..4 {
+                    ensure!(peer.audio.recv().await.is_some());
+                }
+                match case {
+                    "stop" => control.stop(),
+                    "force-stop" => control.force_stop(),
+                    "disconnect" => peer.pc.close().await?,
+                    "blocked" => {
+                        peer.dc
+                            .send_text(
+                                json!({"type":"computer.safety.started","check_id":"a"})
+                                    .to_string(),
+                            )
+                            .await?;
+                        peer.dc.send_text(json!({"type":"computer.safety.finished","check_id":"a","outcome":"blocked"}).to_string()).await?;
+                    }
+                    _ => {
+                        peer.dc.send_text(json!({"type":case}).to_string()).await?;
+                    }
+                }
+                timeout(Duration::from_secs(2), async {
+                    while let Some(event) = rx.recv().await {
+                        if event == "closed" {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        ensure!(event == "cut" && case == "blocked");
+                    }
+                    anyhow::bail!("device dropped without stop")
+                })
+                .await
+                .context("microphone outlived the call")??;
+                if case != "disconnect" {
+                    timeout(Duration::from_secs(2), done.recv())
+                        .await
+                        .context("peer never received close")?
+                        .context("missing RTC close")?;
+                    // Drain only datagrams already on the wire. A closed
+                    // microphone must not be followed by new frames.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    while peer.audio.try_recv().is_ok() {}
+                    while peer.video.try_recv().is_ok() {}
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    ensure!(peer.audio.try_recv().is_err() && peer.video.try_recv().is_err());
+                    peer.pc.close().await?;
+                }
+                while let Ok(event) = peer.rx.try_recv() {
+                    ensure!(
+                        case == "blocked"
+                            && event["results"]
+                                .as_array()
+                                .is_some_and(|r| r.iter().all(|v| v["code"] == "cancelled")),
+                        "late action or reconnect after hangup"
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, peer) = timeout(Duration::from_secs(15), async {
+                tokio::join!(client, peer)
+            })
+            .await
+            .with_context(|| format!("timed out on {case}"))?;
+            peer.with_context(|| format!("teardown failed on {case}"))?;
+            let local = matches!(case, "stop" | "force-stop");
+            ensure!(
+                result.is_ok() == local,
+                "unexpected outcome on {case}: {result:?}"
+            );
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            let records = log
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let desktop = records
+                .iter()
+                .find(|e| e["role"] == "skydive")
+                .context("missing call marker")?["details"]["desktop"]
+                .as_str()
+                .context("missing desktop journal ID")?;
+            let journal =
+                fs::read_to_string(home.path().join(format!("sessions/{desktop}.jsonl")))?;
+            let end: Value = serde_json::from_str(journal.lines().last().unwrap())?;
+            ensure!(end["role"] == if local { "interrupted" } else { "failed" });
+            ensure!(
+                !journal.contains("\"role\":\"action\""),
+                "executed a stale command"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
     async fn skydive_barge_in_during_desktop_wait() -> Result<()> {
@@ -1516,17 +1721,12 @@ mod skydive_call {
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let (config, options) = setup(home.path(), &server)?;
         let (events, mut rx) = mpsc::unbounded_channel();
-        let (_control, ui) = Interaction::new(false, |event| {
-            if let Event::Ready { accept, .. } = event {
-                accept.send(Ok(())).unwrap();
-            }
-            Ok(())
-        });
+        let (_control, ui) = admit();
         let client = duplex::skydive(
             home.path().into(),
             config,
             options,
-            ui.with_live_screen(),
+            ui,
             Box::new(Headset {
                 clock: None,
                 events,
@@ -1534,7 +1734,7 @@ mod skydive_call {
         );
         let server =
             async {
-                let mut peer = answer(&server, true).await?;
+                let mut peer = answer(&server, Offer::Call).await?;
                 ensure!(rx.recv().await == Some("opened"));
                 let (codec, _, picture) = peer.video.recv().await.context("video missing")?;
                 let (picture, gaps) = picture.context("missing H264 keyframe")?;

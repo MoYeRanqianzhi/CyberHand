@@ -1,6 +1,6 @@
-//! Hands-free voice uses one pinned main host. Capture, playback,
-//! provider events and tool execution all
-//! remain interruptible. A child never receives either audio endpoint.
+//! Hands-free voice uses one pinned main host. Capture, playback, provider
+//! events and tool execution remain interruptible. A child never receives
+//! either audio endpoint.
 use super::{
     Client, Config, History, Host, Modality, Options, Part, Runtime, Stats, Step, ToolCall, core,
     desktop, interaction, voice,
@@ -231,7 +231,12 @@ impl Conversation {
         self.voice.is_none()
     }
 
-    async fn desktop_call(&mut self, host: &mut Host, client: Client) -> Result<Value> {
+    pub(super) async fn desktop_call(
+        &mut self,
+        host: &mut Host,
+        client: Client,
+        stop: impl Future<Output = Result<Value>>,
+    ) -> Result<Value> {
         // Give the peer an isolated desktop journal. In particular the
         // caller's CYBERHAND_SESSION must never select another task's notes.
         let env = &host.env;
@@ -249,16 +254,18 @@ impl Conversation {
         drop(desktop);
         let origin = options.resolve()?;
         let mut report = json!({});
-        let task = env
-            .computer
-            .begin(
+        tokio::pin!(stop);
+        let task = tokio::select! {
+            biased;
+            result = &mut stop => return result,
+            task = env.computer.begin(
                 &options,
                 origin,
                 env.config.cursor.clone(),
                 Some("Skydive"),
                 &mut report,
-            )
-            .await?;
+            ) => task?,
+        };
         host.request_id = host.log.next_id();
         host.log.record_event(
             "skydive",
@@ -271,6 +278,16 @@ impl Conversation {
             &env.config.stop,
             &mut report,
             self.device.as_mut(),
+            async {
+                // A listener failure also ends the call, but must not
+                // be reported as a deliberate hangup by the user.
+                let result = stop.await;
+                if env.user_stopped() {
+                    Ok(())
+                } else {
+                    result.map(drop)
+                }
+            },
         )
         .await?;
         let stopped = report["reason"] == "user_stop";
@@ -326,9 +343,6 @@ impl Conversation {
         client: Client,
         history: History,
     ) -> Result<Value> {
-        if self.is_skydive() {
-            return self.desktop_call(host, client).await;
-        }
         let screen = host.interaction.as_ref().unwrap().live_screen.is_some();
         let model = &host.env.config.models[&host.profile];
         ensure!(
