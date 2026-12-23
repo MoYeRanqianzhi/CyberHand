@@ -227,9 +227,11 @@ pub struct Window {
 }
 
 fn window(data: &Value) -> Option<Window> {
-    let used_percent = data["used_percent"].as_f64()?;
-    (0.0..=100.0).contains(&used_percent).then(|| Window {
-        used_percent,
+    // Overage consumes the whole bar. Negative or absent readings still
+    // mean unknown, and only the backend can declare a spending limit.
+    let used_percent = data["used_percent"].as_f64().filter(|p| *p >= 0.0)?;
+    Some(Window {
+        used_percent: used_percent.min(100.0),
         seconds: data["limit_window_seconds"].as_u64(),
         reset_at: data["reset_at"].as_u64(),
         reset_after_seconds: data["reset_after_seconds"].as_u64(),
@@ -366,7 +368,10 @@ mod tests {
         let trial = value.primary.unwrap();
         assert!(trial.trial);
         assert_eq!(trial.used_percent, 34.5);
-        assert!(value.secondary.is_none());
+        assert_eq!(value.secondary.unwrap().used_percent, 100.0);
+        for invalid in [json!(-1), json!("12"), Value::Null] {
+            assert!(window(&json!({"used_percent":invalid})).is_none());
+        }
         assert_eq!(usage(&json!({})).limited, None);
         assert_eq!(
             usage(&json!({"rate_limit":{"allowed":false,"limit_reached":false}})).limited,
