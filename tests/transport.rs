@@ -1078,7 +1078,7 @@ enum Offer {
     Call,
     Dual,
     Mixed,
-    Switch,
+    Pictures,
     ReceiveOnly,
     WrongSession,
 }
@@ -1168,7 +1168,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
                 if packet.header.marker && !packet.payload.is_empty() {
                     let frame = first.take().map(|(_, bytes)| (bytes, gaps));
                     let _ = frames.try_send((codec.clone(), packet.header.timestamp, frame));
-                    if offer_kind == Offer::Switch {
+                    if offer_kind == Offer::Pictures {
                         first = Some((H264Packet::default(), Vec::new()));
                         expected = None;
                         gaps = 0;
@@ -2613,7 +2613,7 @@ mod skydive_call {
             }),
         );
         let server = async {
-            let mut peer = answer(&server, Offer::Switch).await?;
+            let mut peer = answer(&server, Offer::Pictures).await?;
             ensure!(peer.session["computer"]["reasoning_effort"] == "medium");
             let dc = &peer.dc;
             ensure!(matches!(
@@ -2914,6 +2914,91 @@ mod skydive_call {
             result["completed"] == true && result["actions"] == 1,
             "{result}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
+    async fn skydive_repairs_lost_video_while_the_microphone_keeps_streaming() -> Result<()> {
+        use peer_webrtc::{
+            rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
+            rtp_transceiver::rtp_codec::RTPCodecType,
+        };
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server = async {
+            let mut peer = answer(&server, Offer::Pictures).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            // Discard both the startup keyframe and its successor. An
+            // empty decoder cannot use any of the following deltas.
+            for _ in 0..2 {
+                peer.video.recv().await.context("no initial picture")?;
+            }
+            let receiver = peer
+                .pc
+                .get_receivers()
+                .await
+                .into_iter()
+                .find(|r| r.kind() == RTPCodecType::Video)
+                .context("missing video receiver")?;
+            let tracks = receiver.tracks().await;
+            let screen = tracks.first().context("screen missing")?;
+            ensure!(
+                screen
+                    .codec()
+                    .capability
+                    .rtcp_feedback
+                    .iter()
+                    .any(|f| f.typ == "nack" && f.parameter == "pli"),
+                "PLI was not negotiated"
+            );
+            let start = peer.audio.recv().await.context("no microphone")?;
+            peer.pc
+                .write_rtcp(&[Box::new(PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: screen.ssrc(),
+                })])
+                .await?;
+            // Stop before the original periodic IDR. Waiting for the
+            // fallback would hide an ignored or misrouted loss report.
+            let mut decoder = Decoder::new()?;
+            for n in 1..=10 {
+                let (_, _, picture) = peer.video.recv().await.context("no recovery")?;
+                let (bytes, gaps) = picture.context("missing picture bytes")?;
+                ensure!(gaps == 0);
+                if let Ok(Some(_)) = decoder.decode(&bytes) {
+                    println!("Fresh decoder recovered after {n} pictures");
+                    break;
+                }
+                ensure!(n < 10, "peer ignored picture loss indication");
+            }
+            while peer.audio.try_recv().is_ok() {}
+            let next = peer.audio.recv().await.context("mic stalled after PLI")?;
+            ensure!(next.header.timestamp != start.header.timestamp);
+            peer.dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+        ensure!(result["completed"] == true);
         Ok(())
     }
 

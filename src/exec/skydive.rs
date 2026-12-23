@@ -30,9 +30,7 @@ use tokio::{
 use uuid::Uuid;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
-    media_stream::{
-        MediaStreamTrack, track_local::static_rtp::TrackLocalStaticRTP, track_remote::TrackRemote,
-    },
+    media_stream::{MediaStreamTrack, track_remote::TrackRemote},
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry,
@@ -369,7 +367,7 @@ impl Submission {
 async fn events(
     turn: &mut Turn<'_>,
     channel: &mut Channel,
-    track: &TrackLocalStaticRTP,
+    screen: &video::Screen,
     remote: &str,
     mut call: Option<(audio::Audio, Call<'_>)>,
     mut history: Option<history::History>,
@@ -623,7 +621,7 @@ async fn events(
                 None => std::future::pending().await,
             }
         } => return result,
-        r=video::stream(source,track,frames,latest)=>return r,
+        r=video::stream(source,screen,frames,latest)=>return r,
         r=&mut service=>{r?;bail!("Skydive history stopped")},
         r=commands=>r?,
     };
@@ -646,7 +644,7 @@ async fn events(
 async fn connect(
     turn: &mut Turn<'_>,
     connection: &mut Connection,
-    track: Arc<TrackLocalStaticRTP>,
+    screen: video::Screen,
     voice: Option<(Call<'_>, oneshot::Receiver<Remote>)>,
     signal: Arc<Signals>,
     mut failure: mpsc::Receiver<&'static str>,
@@ -654,7 +652,7 @@ async fn connect(
     let pc = connection.pc.as_ref();
     let tr = pc
         .add_transceiver_from_track(
-            track.clone(),
+            screen.track.clone(),
             Some(RTCRtpTransceiverInit {
                 direction: RTCRtpTransceiverDirection::Sendonly,
                 ..Default::default()
@@ -771,7 +769,7 @@ async fn connect(
             if let Some((audio,_)) = &call {
                 ensure!(audio.accepted().await?, "Skydive refused bidirectional audio");
             }
-            events(turn,channel,&track,&remote,call,history).await
+            events(turn,channel,&screen,&remote,call,history).await
         } => result
     }?;
     // A queued send is not yet a receipt. Wait for the final SCTP bytes
@@ -827,6 +825,7 @@ pub(super) async fn run(
     if device.is_some() {
         audio::register(&mut media)?;
     }
+    let screen = video::Screen::new(media_track("screen", RtpCodecKind::Video, codec));
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
     // A loopback endpoint should see only loopback candidates. Wildcard
     // binds enumerate routable addresses for remote deployments without
@@ -848,17 +847,12 @@ pub(super) async fn run(
         .with_udp_addrs(addresses)
         .with_handler(signal.clone())
         .with_media_engine(media)
-        .with_interceptor_registry(registry)
+        .with_interceptor_registry(screen.register(registry))
         // Include writes awaiting packetization. Let the SCTP sender
         // wake stalled producers, including large attachment transfers.
         .with_data_channel_send_buffer_limit(4 * MAX_EVENT)
         .build()
         .await?;
-    let track = Arc::new(TrackLocalStaticRTP::new(media_track(
-        "screen",
-        RtpCodecKind::Video,
-        codec,
-    )));
     let connection = link.insert(Connection {
         pc: Box::new(pc),
         channel: None,
@@ -866,7 +860,7 @@ pub(super) async fn run(
     connect(
         turn,
         connection,
-        track,
+        screen,
         device.map(|call| (call, remote)),
         signal,
         failure,
