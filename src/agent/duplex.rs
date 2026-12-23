@@ -244,11 +244,10 @@ impl Conversation {
         &mut self,
         host: &mut Host,
         client: Client,
-        login_partition: Option<[u8; 16]>,
         stop: impl Future<Output = Result<Value>>,
     ) -> Result<Value> {
-        // Give the peer an isolated desktop journal. In particular the
-        // caller's CYBERHAND_SESSION must never select another task's notes.
+        // A new desktop journal tracks physical actions for this call.
+        // Notes and recall belong to the local pinned conversation.
         let env = &host.env;
         let desktop = crate::session::Session::open(
             &env.home,
@@ -300,8 +299,6 @@ impl Conversation {
                 device: self.device.as_mut(),
                 interface,
                 journal: &host.log,
-                profile: &host.profile,
-                login_partition,
             },
             async {
                 // A listener failure also ends the call, but must not

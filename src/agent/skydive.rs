@@ -191,8 +191,6 @@ pub(crate) struct Call<'d> {
     pub device: &'d mut dyn Device,
     pub interface: Option<Interface>,
     pub journal: &'d crate::session::Session,
-    pub profile: &'d str,
-    pub login_partition: Option<[u8; 16]>,
 }
 
 impl Interface {

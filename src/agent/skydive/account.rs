@@ -277,7 +277,7 @@ async fn authorized<T>(
     );
     let mut access = oauth::access(home, model, None).await?;
     let mut result = lookup(&Backend::new(model, access.key())?).await;
-    if access.partition.is_some() && result.as_ref().is_err_and(|e| e.is::<Unauthorized>()) {
+    if access.grant_id.is_some() && result.as_ref().is_err_and(|e| e.is::<Unauthorized>()) {
         access = oauth::access(home, model, Some(&access)).await?;
         result = lookup(&Backend::new(model, access.key())?).await;
     }
@@ -296,11 +296,7 @@ pub async fn probe(home: &Path, model: &Model) -> Result<Usage> {
     Ok(usage)
 }
 
-pub(crate) async fn connect(
-    home: &Path,
-    model: &Model,
-    effort: Option<&str>,
-) -> Result<(Client, Option<[u8; 16]>)> {
+pub(crate) async fn connect(home: &Path, model: &Model, effort: Option<&str>) -> Result<Client> {
     let mut resolved;
     let (target, access) = if model.skydive_backend_url.is_empty() {
         (model, oauth::access(home, model, None).await?)
@@ -311,10 +307,7 @@ pub(crate) async fn connect(
         resolved.id = name.unwrap_or_default();
         (&resolved, access)
     };
-    Ok((
-        Client::for_route(target, Route::Skydive, effort, access.key())?,
-        access.partition,
-    ))
+    Client::for_route(target, Route::Skydive, effort, access.key())
 }
 
 #[cfg(test)]

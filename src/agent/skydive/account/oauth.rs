@@ -384,7 +384,7 @@ fn grant(data: &Value, previous: Option<&Login>) -> Result<Login> {
     };
     // Only the configured issuer can assert these fields. Treat access
     // tokens as opaque. In particular an unverified JWT payload cannot
-    // establish an identity or a workspace for a history partition.
+    // establish an identity or authorize a workspace change during renewal.
     let claims = ["sub", "account_id", "workspace_id"].map(|name| data.get(name));
     let identity = if claims.iter().any(Option::is_some) {
         for field in claims.iter().flatten() {
@@ -403,7 +403,7 @@ fn grant(data: &Value, previous: Option<&Login>) -> Result<Login> {
         expires_at,
         refresh_at,
         identity,
-        partition: previous.map_or_else(|| *Uuid::new_v4().as_bytes(), |p| p.partition),
+        grant_id: previous.map_or_else(|| *Uuid::new_v4().as_bytes(), |p| p.grant_id),
     })
 }
 
@@ -436,7 +436,7 @@ pub async fn login(
 
 pub(super) struct Access {
     pub key: Option<Zeroizing<String>>,
-    pub partition: Option<[u8; 16]>,
+    pub grant_id: Option<[u8; 16]>,
 }
 
 impl Access {
@@ -460,7 +460,7 @@ pub(super) async fn access(
                 .ok()
                 .context("Skydive API key unavailable")?
                 .map(Zeroizing::new),
-            partition: None,
+            grant_id: None,
         });
     };
     let store = Store::new(home, model)?;
@@ -468,7 +468,7 @@ pub(super) async fn access(
     let mut grant = store.load()?.context("Skydive sign-in required")?;
     let force = if let Some(old) = rejected {
         ensure!(
-            old.partition == Some(grant.partition),
+            old.grant_id == Some(grant.grant_id),
             "Skydive account changed"
         );
         old.key() == Some(grant.access.as_str())
@@ -486,6 +486,6 @@ pub(super) async fn access(
     }
     Ok(Access {
         key: Some(Zeroizing::new(std::mem::take(&mut grant.access))),
-        partition: Some(grant.partition),
+        grant_id: Some(grant.grant_id),
     })
 }

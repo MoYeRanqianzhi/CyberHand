@@ -220,10 +220,10 @@ async fn browser_pkce_rotation_and_sign_out_do_not_share_another_login() -> Resu
     assert_eq!(status(home, &s.model)?, Status::SignedOut);
     s.browser(true).await?;
     let store = Store::new(home, &s.model)?;
-    let first = store.load()?.unwrap().partition;
+    let first = store.load()?.unwrap().grant_id;
     assert_eq!(status(home, &s.model)?, Status::SignedIn);
     s.browser(false).await?;
-    assert_eq!(store.load()?.unwrap().partition, first);
+    assert_eq!(store.load()?.unwrap().grant_id, first);
     let backend = async {
         s.accept("GET /api/tbo/primary", Some("initial"))
             .await?
@@ -232,18 +232,17 @@ async fn browser_pkce_rotation_and_sign_out_do_not_share_another_login() -> Resu
         s.renew("initial", s.grant("replacement")).await?;
         s.assign("replacement").await
     };
-    let ((client, partition), ()) = tokio::try_join!(connect(home, &s.model, None), backend)?;
+    let (client, ()) = tokio::try_join!(connect(home, &s.model, None), backend)?;
     assert_eq!(client.model(), "service-assignment");
     assert_eq!(
         client.headers("test")?["authorization"],
         "Bearer replacement"
     );
-    assert_eq!(partition, Some(first));
     let saved = store.load()?.unwrap();
     assert_eq!(saved.refresh.as_deref(), Some("r-replacement"));
-    assert_eq!(saved.partition, first);
+    assert_eq!(saved.grant_id, first);
     s.browser(true).await?;
-    assert_ne!(store.load()?.unwrap().partition, first);
+    assert_ne!(store.load()?.unwrap().grant_id, first);
     logout(home, &s.model).await?;
     assert_eq!(status(home, &s.model)?, Status::SignedOut);
     let result = connect(home, &s.model, None).await;
@@ -277,7 +276,9 @@ async fn concurrent_refresh_is_single_use_and_changed_workspace_fails_closed() -
         connect(home, &s.model, None),
         backend
     )?;
-    assert!(a.1.is_some() && a.1 == b.1);
+    for client in [a, b] {
+        assert_eq!(client.headers("test")?["authorization"], "Bearer next");
+    }
     expire().await?;
     let mut changed = s.grant("untrusted");
     changed["account_id"] = "other".into();
@@ -313,7 +314,7 @@ async fn cancelled_lookup_finishes_only_the_in_flight_refresh() -> Result<()> {
     let _lease = timeout(Duration::from_secs(4), store.lock(true)).await??;
     let saved = store.load()?.unwrap();
     assert_eq!(saved.refresh.as_deref(), Some("r-rotated"));
-    assert_eq!(saved.partition, previous.partition);
+    assert_eq!(saved.grant_id, previous.grant_id);
     // Neither service discovery nor usage may continue after dismissal.
     assert!(
         timeout(Duration::from_millis(100), s.listener.accept())
@@ -366,7 +367,7 @@ async fn oidc_fallback_ends_an_expired_device_prompt_without_polling_or_losing_l
     let home = s.tmp.path();
     s.browser(true).await?;
     let store = Store::new(home, &s.model)?;
-    let partition = store.load()?.unwrap().partition;
+    let grant_id = store.load()?.unwrap().grant_id;
     let mut prompts = 0;
     let client = login(home, &s.model, false, |prompt| {
         prompts += 1;
@@ -402,7 +403,7 @@ async fn oidc_fallback_ends_an_expired_device_prompt_without_polling_or_losing_l
     served?;
     assert_eq!(prompts, 1);
     assert_eq!(result.unwrap_err().to_string(), "Skydive sign-in expired");
-    assert_eq!(store.load()?.unwrap().partition, partition);
+    assert_eq!(store.load()?.unwrap().grant_id, grant_id);
     Ok(())
 }
 
@@ -468,7 +469,7 @@ async fn metadata_mismatch_and_cancelled_login_never_replace_a_grant() -> Result
     let home = s.tmp.path();
     s.browser(true).await?;
     let store = Store::new(home, &s.model)?;
-    let partition = store.load()?.unwrap().partition;
+    let grant_id = store.load()?.unwrap().grant_id;
     for key in [
         "issuer",
         "authorization_endpoint",
@@ -510,7 +511,7 @@ async fn metadata_mismatch_and_cancelled_login_never_replace_a_grant() -> Result
             .await
             .is_ok()
     );
-    assert_eq!(store.load()?.unwrap().partition, partition);
+    assert_eq!(store.load()?.unwrap().grant_id, grant_id);
     store.lock(false).await?;
     Ok(())
 }

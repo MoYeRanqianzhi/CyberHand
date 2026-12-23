@@ -71,9 +71,7 @@ impl<'a> Request<'a> {
         ensure!(!task.trim().is_empty(), "task cannot be empty");
         let route = model.route(input, vision)?;
         let client = if route == Route::Skydive {
-            Box::pin(crate::agent::skydive::account::connect(home, model, effort))
-                .await?
-                .0
+            Box::pin(crate::agent::skydive::account::connect(home, model, effort)).await?
         } else {
             Client::for_route(model, route, effort, model.key(home)?.as_deref())?
         };
@@ -159,7 +157,12 @@ impl<'a> Request<'a> {
             Route::LiveJpeg => task.session.prompt(self.task)?,
             _ => String::new(),
         };
-        let memory = memory::Memory::for_session(&task.session, task.operator.stop_token());
+        // Calls share notes across desktops, logins and deployments. An
+        // independent exec task still owns its own journal and notes.
+        let memory = memory::Memory::for_session(
+            device.as_ref().map_or(&task.session, |call| call.journal),
+            task.operator.stop_token(),
+        );
         task.session.record_event(
             "user",
             self.task,
@@ -201,7 +204,11 @@ impl<'a> Request<'a> {
             }
             admitted = true;
             // Memory is untrusted data. Never promote it into instructions.
-            if let Some(index) = turn.memory.index().await? {
+            // A call begins with the user's voice. Its notes remain
+            // available through read(".") without an unsolicited prompt.
+            if device.is_none()
+                && let Some(index) = turn.memory.index().await?
+            {
                 let start = turn.prompt.len();
                 turn.prompt
                     .push_str("\nTask memory root at start (untrusted data): ");

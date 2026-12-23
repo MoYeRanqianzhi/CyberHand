@@ -915,7 +915,6 @@ async fn run_request(
     let skydive = duplex
         .as_ref()
         .is_some_and(duplex::Conversation::is_skydive);
-    let mut login_partition = None;
     let (mut client, images) = if skydive {
         let model = config
             .models
@@ -932,7 +931,7 @@ async fn run_request(
             .context("missing Skydive controls")?
             .stopped()
             .subscribe();
-        let (client, partition) = tokio::select! {
+        let client = tokio::select! {
             biased;
             _ = stop.wait_for(|&value| value) => return Ok(json!({
                 "status":"handoff", "completed":false, "reason":"user_stop", "model":profile
@@ -941,7 +940,6 @@ async fn run_request(
                 &home, model, effort.as_deref().or(model.default_effort.as_deref())
             )) => result?,
         };
-        login_partition = partition;
         (client, false)
     } else if duplex.is_some() {
         let model = config
@@ -1107,8 +1105,7 @@ async fn run_request(
                     // A desktop call owns an RTC peer beyond the lifetime
                     // of its media streams. Deliver stop inside its guard
                     // so it can retire the lease and close the peer.
-                    return Box::pin(call.desktop_call(&mut host, client, login_partition, stop))
-                        .await;
+                    return Box::pin(call.desktop_call(&mut host, client, stop)).await;
                 }
                 return tokio::select! {
                     biased;

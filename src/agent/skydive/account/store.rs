@@ -25,9 +25,9 @@ pub(super) fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-// Keep credentials out of Debug, session events and errors. A fresh
-// interactive sign-in creates a new history partition. Refreshing a
-// grant may rotate both tokens without changing that partition.
+// Keep credentials out of Debug, session events and errors. A new
+// interactive sign-in changes the grant ID so an outstanding 401
+// cannot rotate credentials for a different concurrent login.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Login {
@@ -36,7 +36,7 @@ pub(super) struct Login {
     pub expires_at: Option<u64>,
     pub refresh_at: Option<u64>,
     pub identity: Option<[u8; 32]>,
-    pub partition: [u8; 16],
+    pub grant_id: [u8; 16],
 }
 
 impl Drop for Login {
@@ -239,7 +239,7 @@ mod tests {
             expires_at: Some(9),
             refresh_at: Some(8),
             identity: None,
-            partition: [91; 16],
+            grant_id: [91; 16],
         }
     }
 

@@ -63,9 +63,18 @@ async fn execute_task(home: &Path, args: &[&str], task: &str) -> Result<Value> {
 // Accept one loopback HTTP/1 request per connection. Production signaling
 // emits a JSON body with a known length. No screen data enters diagnostics.
 async fn request(server: &TcpListener) -> Result<(TcpStream, Value)> {
+    let (socket, _, bytes) = post(server).await?;
+    Ok((socket, serde_json::from_slice(&bytes)?))
+}
+
+// The test issuer accepts form bodies while signaling uses JSON. Keep
+// headers separate from the payload to check the selected grant on each
+// call without putting it in the peer's conversation state.
+async fn post(server: &TcpListener) -> Result<(TcpStream, String, Vec<u8>)> {
     let (socket, _) = server.accept().await?;
     let mut reader = BufReader::new(socket);
     let mut n = 0;
+    let mut headers = String::new();
     loop {
         let mut line = String::new();
         ensure!(
@@ -78,11 +87,12 @@ async fn request(server: &TcpListener) -> Result<(TcpStream, Value)> {
         if let Some(s) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             n = s.trim().parse::<usize>()?;
         }
+        headers.push_str(&line);
     }
     ensure!((1..64 << 20).contains(&n), "unexpected body length");
     let mut bytes = vec![0; n];
     reader.read_exact(&mut bytes).await?;
-    Ok((reader.into_inner(), serde_json::from_slice(&bytes)?))
+    Ok((reader.into_inner(), headers, bytes))
 }
 
 async fn respond(socket: &mut TcpStream, value: Value) -> Result<()> {
@@ -1077,6 +1087,10 @@ struct Peer {
 enum Offer {
     Desktop,
     Call,
+    SignedIn {
+        model: &'static str,
+        token: &'static str,
+    },
     Assigned,
     Dual,
     Mixed,
@@ -1192,13 +1206,22 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
         });
         Box::pin(async {})
     }));
-    let (mut socket, offer) = request(server).await?;
+    let (mut socket, headers, bytes) = post(server).await?;
+    let offer: Value = serde_json::from_slice(&bytes)?;
+    if let Offer::SignedIn { token, .. } = offer_kind {
+        ensure!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {token}")))
+        );
+        ensure!(!offer.to_string().contains(token));
+    }
     ensure!(
         offer["session"]["type"] == "skydive"
-            && (if offer_kind == Offer::Assigned {
-                offer["session"].get("model").is_none()
-            } else {
-                offer["session"]["model"] == "gpt-6.1-terra"
+            && (match offer_kind {
+                Offer::Assigned => offer["session"].get("model").is_none(),
+                Offer::SignedIn { model, .. } => offer["session"]["model"] == model,
+                _ => offer["session"]["model"] == "gpt-6.1-terra",
             })
             && offer["session"]["context"]
                 .as_str()
@@ -1530,15 +1553,23 @@ mod skydive_call {
     }
 
     fn setup(home: &Path, server: &TcpListener) -> Result<(Config, Options)> {
-        let model = json!({"providers":{"test":{"models":[{
-            "id":"gpt-6.1-terra","supports_skydive":true,
-            "skydive_url":format!("http://{}/rtc",server.local_addr()?),
-            "input":["text","live_video","live_audio"],"output":["text","live_audio"]
-        }]}}});
-        fs::write(home.join("models.json"), model.to_string())?;
+        configured(
+            home,
+            json!({
+                "id":"gpt-6.1-terra","supports_skydive":true,
+                "skydive_url":format!("http://{}/rtc",server.local_addr()?),
+                "input":["text","live_video","live_audio"],"output":["text","live_audio"]
+            }),
+        )
+    }
+
+    fn configured(home: &Path, model: Value) -> Result<(Config, Options)> {
+        let profile = format!("test/{}", model["id"].as_str().unwrap());
+        let catalog = json!({"providers":{"test":{"models":[model]}}});
+        fs::write(home.join("models.json"), catalog.to_string())?;
         let mut config = Config::read(home)?;
         config.cursor.enabled = Some(false);
-        config.agent.model = "test/gpt-6.1-terra".into();
+        config.agent.model = profile;
         let mut log = Session::open(
             &home.join("agent"),
             None,
@@ -2537,19 +2568,92 @@ mod skydive_call {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    // A real sign-in and sign-out must leave the local journal intact.
+    // The two issuers have no shared server state or history service.
+    async fn sign_in(
+        home: &Path,
+        config: &Config,
+        server: &TcpListener,
+        token: &str,
+    ) -> Result<()> {
+        let model = &config.models[&config.agent.model];
+        let login = cyberhand::agent::skydive::account::login(home, model, true, |_| Ok(true));
+        let issuer = async {
+            let base = format!("http://{}", server.local_addr()?);
+            let (mut socket, path) = lookup(server).await?;
+            ensure!(path == "/.well-known/oauth-authorization-server");
+            respond(
+                &mut socket,
+                json!({"issuer":base,"token_endpoint":format!("{base}/token"),
+                "device_authorization_endpoint":format!("{base}/device")}),
+            )
+            .await?;
+            for (path, reply) in [
+                (
+                    "/device",
+                    json!({"device_code":"local","user_code":"ABC","verification_uri":format!("{base}/confirm"),"interval":1,"expires_in":30}),
+                ),
+                (
+                    "/token",
+                    json!({"access_token":token,"token_type":"Bearer","sub":token}),
+                ),
+            ] {
+                let (mut socket, headers, form) = post(server).await?;
+                ensure!(headers.starts_with(&format!("POST {path} ")));
+                ensure!(!headers.to_ascii_lowercase().contains("authorization:"));
+                let form = std::str::from_utf8(&form)?;
+                ensure!(
+                    form.contains("client_id=registered")
+                        && !form.contains("sealed")
+                        && !form.contains("private-note")
+                );
+                respond(&mut socket, reply).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(8), async {
+            tokio::try_join!(login, issuer)
+        })
+        .await??;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "uses an isolated idle desktop and two loopback RTC endpoints"]
-    async fn skydive_resumes_only_its_own_history_and_opaque_attachments() -> Result<()> {
+    async fn skydive_resumes_local_conversation_across_accounts_and_endpoints() -> Result<()> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use cyberhand::agent::skydive::account;
         let _lease = DESKTOP.lock().await;
         let home = tempfile::tempdir()?;
         let first = TcpListener::bind("127.0.0.1:0").await?;
         let second = TcpListener::bind("127.0.0.1:0").await?;
         let mut pinned = None;
         let mut history = None;
-        for (i, server) in [&first, &first, &second, &first].into_iter().enumerate() {
-            let (config, mut options) = setup(home.path(), server)?;
-            options.session = Some(pinned.get_or_insert(options.session.unwrap()).clone());
+        for (i, (server, model, token)) in [
+            (&first, "primary", "first-grant"),
+            (&second, "other", "second-grant"),
+            (&second, "other", "second-grant"),
+            (&first, "primary", "third-grant"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = format!("http://{}", server.local_addr()?);
+            let (config, mut options) = configured(
+                home.path(),
+                json!({
+                    "id":model, "type":"skydive", "skydive_url":format!("{base}/rtc"),
+                    "skydive_oauth":{"issuer":base,"client_id":"registered"},
+                    "input":["text","live_video","live_audio"],"output":["text","live_audio"]
+                }),
+            )?;
+            // On the very same account /new must start empty. The last
+            // reconnect returns to the original journal with a new grant.
+            if i != 2 {
+                sign_in(home.path(), &config, server, token).await?;
+                options.session = Some(pinned.get_or_insert(options.session.unwrap()).clone());
+            }
+            let selected = config.models[&config.agent.model].clone();
             let (events, _rx) = mpsc::unbounded_channel();
             let (_control, ui) = admit();
             let client = duplex::skydive(
@@ -2563,7 +2667,7 @@ mod skydive_call {
                 }),
             );
             let peer = async {
-                let mut peer = answer(server, Offer::Call).await?;
+                let mut peer = answer(server, Offer::SignedIn { model, token }).await?;
                 let dc = &peer.dc;
                 peer.video.recv().await.context("no video")?;
                 let session = &peer.session;
@@ -2759,6 +2863,21 @@ mod skydive_call {
                         );
                     }
                 }
+                // Notes are a second local store. Neither the ephemeral
+                // desktop task nor the provider selects it.
+                let (name, args) = if i == 0 {
+                    ("write", json!({"path":"note","content":"private-note"}))
+                } else {
+                    ("read", json!({"path":"note"}))
+                };
+                send(json!({"type":"tool.call","call_id":"note","name":name,"arguments":args}))
+                    .await?;
+                let result = peer.rx.recv().await.context("no note reply")?;
+                ensure!(result["type"] == "tool.result.submit" && result["call_id"] == "note");
+                ensure!(result["status"] == if i == 2 { "failed" } else { "succeeded" });
+                if i == 1 || i == 3 {
+                    ensure!(result["output"]["result"]["content"] == "private-note");
+                }
                 for name in ["test-opaque", "../../models.json"] {
                     send(json!({"type":"memory.attachment.request","transfer_id":"missing","attachment_id":name})).await?;
                     ensure!(
@@ -2783,12 +2902,37 @@ mod skydive_call {
             })
             .await??;
             ensure!(report["completed"] == true);
+            if i != 1 {
+                account::logout(home.path(), &selected).await?;
+                ensure!(account::status(home.path(), &selected)? == account::Status::SignedOut);
+            }
         }
-        let log = fs::read_to_string(
-            home.path()
-                .join(format!("agent/sessions/{}.jsonl", pinned.unwrap())),
-        )?;
-        ensure!(!log.contains("sealed-") && !log.contains("test-opaque"));
+        let store = home.path().join("agent/sessions");
+        let id = pinned.unwrap();
+        ensure!(store.join(format!("{id}.skydive.sqlite")).is_file());
+        ensure!(store.join(format!("{id}.sqlite")).is_file());
+        for entry in fs::read_dir(store)? {
+            let path = entry?.path();
+            ensure!(
+                !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".skydive-")
+            );
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                let log = fs::read_to_string(path)?;
+                for private in [
+                    "sealed-",
+                    "sealed file",
+                    "test-opaque",
+                    "private-note",
+                    "-grant",
+                ] {
+                    ensure!(!log.contains(private));
+                }
+            }
+        }
         Ok(())
     }
 

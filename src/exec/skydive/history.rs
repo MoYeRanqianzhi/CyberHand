@@ -1,12 +1,10 @@
-//! Provider-owned Skydive state. A desktop task and an agent conversation
-//! have distinct journals. Neither journal is a source of replayable
-//! items for this protocol. All records originate at the same RTC peer,
-//! including opaque attachments, and are never interpreted as commands.
+//! The pinned local conversation owns the call archive. Only a call
+//! can exchange these records. Account management has no access to it.
+//! Opaque attachments and previous actions are never executable commands.
 use super::{RTCDataChannel, memory, send};
 use crate::session::{Session, SessionWriter};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cyberhand_model_api::Client;
 use flate2::{Compression, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -49,37 +47,11 @@ fn id(v: &Value) -> Result<String> {
 }
 
 impl History {
-    pub fn new(
-        journal: &Session,
-        profile: &str,
-        client: &Client,
-        login_partition: Option<[u8; 16]>,
-    ) -> Result<Self> {
-        // Rotating an OAuth token preserves the grant's local partition.
-        // A new interactive sign-in or a different fixed key starts fresh.
-        // The per-journal digest is a local partition identifier, never a
-        // bearer token, wire session ID or item in the conversation log.
-        let mut scope = Sha256::new();
-        for part in [
-            &journal.id,
-            profile,
-            client.model(),
-            client.endpoint().as_str(),
-        ] {
-            scope.update((part.len() as u64).to_le_bytes());
-            scope.update(part.as_bytes());
-        }
-        if let Some(partition) = login_partition {
-            scope.update(b"oauth\0");
-            scope.update(partition);
-        } else if let Some(key) = client.headers(&journal.id)?.get("authorization") {
-            scope.update(key.as_bytes());
-        }
-        let path = journal
-            .log_path()
-            .with_extension(format!("skydive-{:x}.sqlite", scope.finalize()));
-        Ok(Self {
-            path,
+    pub fn new(journal: &Session) -> Self {
+        // The session writer owns the local lifetime. Neither a service
+        // assignment nor a browser login selects the archive.
+        Self {
+            path: journal.log_path().with_extension("skydive.sqlite"),
             lease: journal.writer_lease(),
             db: None,
             revision: 0,
@@ -89,7 +61,7 @@ impl History {
                 "retention_days":RETENTION_DAYS,"remaining_items":MAX_ITEMS}),
             fragments: Fragments::default(),
             transfers: HashMap::new(),
-        })
+        }
     }
 
     // Only the ordered history consumer schedules database work. Keep
@@ -959,25 +931,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotating_the_grant_preserves_history_only_until_a_new_login() -> Result<()> {
-        use crate::config::{Config, Route};
+    async fn archive_belongs_to_the_local_conversation_and_survives_reopening() -> Result<()> {
         let home = tempfile::tempdir()?;
         let root = home.path();
-        std::fs::write(
-            root.join("models.json"),
-            r#"{"providers":{"lab":{"models":[{
-            "id":"work", "type":"skydive", "skydive_url":"https://server.invalid/rtc",
-            "input":["text","live_video","live_audio"],"output":["text","live_audio"]
-        }]}}}"#,
-        )?;
-        let cfg = Config::read(root)?;
         let session = Session::open(root, None, false, String::new(), String::new())?;
-        let history = |key: &str, partition| {
-            let client =
-                Client::for_route(&cfg.models["lab/work"], Route::Skydive, None, Some(key))?;
-            History::new(&session, "lab/work", &client, partition)
-        };
-        let mut first = history("before", Some([1; 16]))?;
+        let id = session.id.clone();
+        let mut first = History::new(&session);
+        assert_eq!(
+            first.path,
+            root.join("sessions").join(format!("{id}.skydive.sqlite"))
+        );
         assert!(
             first
                 .validate(&json!({"history":{"id":"unexpected"}}))
@@ -998,13 +961,17 @@ mod tests {
             })
             .await?;
         drop(first);
-        for (key, partition, resume) in [
-            ("after", Some([1; 16]), true),
-            ("before", Some([2; 16]), false),
-            ("before", None, false),
-        ] {
+        drop(session);
+        for resume in [true, false] {
+            let session = Session::open(
+                root,
+                resume.then(|| id.clone()),
+                false,
+                String::new(),
+                String::new(),
+            )?;
             let mut offer = json!({});
-            history(key, partition)?.bootstrap(&mut offer).await?;
+            History::new(&session).bootstrap(&mut offer).await?;
             assert_eq!(offer["history"]["resume"], resume);
             assert!(!offer.to_string().contains("sealed"));
             assert_eq!(offer["state_snapshot"]["revision"], u64::from(resume));
@@ -1016,25 +983,11 @@ mod tests {
         Ok(())
     }
 
-    fn empty_archive(session: &Session) -> History {
-        History {
-            path: session.log_path().with_extension("test.sqlite"),
-            lease: session.writer_lease(),
-            db: None,
-            revision: 0,
-            origin: 0,
-            paged: None,
-            session: Value::Null,
-            fragments: Fragments::default(),
-            transfers: HashMap::new(),
-        }
-    }
-
     #[tokio::test]
     async fn pinned_items_expire_with_their_own_timestamps_and_ties_sort_by_id() -> Result<()> {
         let home = tempfile::tempdir()?;
         let session = Session::open(home.path(), None, false, String::new(), String::new())?;
-        let mut history = empty_archive(&session);
+        let mut history = History::new(&session);
         history
             .transact(|db| {
                 // Include seconds, milliseconds and equivalent ISO timestamps.
@@ -1090,7 +1043,7 @@ mod tests {
     async fn failed_batch_rollback_expiry_and_writer_lifetime() -> Result<()> {
         let home = tempfile::tempdir()?;
         let session = Session::open(home.path(), None, false, String::new(), String::new())?;
-        let mut history = empty_archive(&session);
+        let mut history = History::new(&session);
         history
             .transact(|db| {
                 apply(
