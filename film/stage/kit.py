@@ -287,10 +287,18 @@ def letter(key, contours, depth, bevel=0.05, center=(0, 0), detail=5):
     return me
 
 
-def tube(key, points, radius, sides=20, closed=False):
+def tube(key, points, radius, sides=20, closed=False, caps=0):
     """A round rod along a polyline, with an attribute that runs from 0 to 1
-    so a material can reveal it as it is being drawn."""
+    so a material can reveal it as it is being drawn. `caps` adds that many
+    rings at both ends to close them with a dome."""
     p = np.asarray(points, float)
+    thick = np.full(len(p), float(radius))
+    if caps:
+        a = np.linspace(0, pi / 2, caps + 1)[1:]
+        ends = [(p[0], p[0] - p[1]), (p[-1], p[-1] - p[-2])]
+        first, last = [q + d / np.linalg.norm(d) * (radius * np.sin(a))[:, None] for q, d in ends]
+        dome = np.maximum(radius * np.cos(a), 1e-4)
+        p, thick = np.vstack([first[::-1], p, last]), np.concatenate([dome[::-1], thick, dome])
     n = len(p)
     tangent = np.gradient(p, axis=0) if not closed else np.roll(p, -1, 0) - np.roll(p, 1, 0)
     tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-9)
@@ -300,11 +308,48 @@ def tube(key, points, radius, sides=20, closed=False):
     lift = np.cross(side, tangent)
     a = np.linspace(0, 2 * pi, sides, endpoint=False)
     along = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-    v = (p[:, None] + radius * (np.cos(a)[None, :, None] * side[:, None] + np.sin(a)[None, :, None] * lift[:, None])).reshape(-1, 3)
+    v = (p[:, None] + thick[:, None, None] * (np.cos(a)[None, :, None] * side[:, None] + np.sin(a)[None, :, None] * lift[:, None])).reshape(-1, 3)
     f = [(i * sides + j, i * sides + (j + 1) % sides, (i + 1) * sides + (j + 1) % sides, (i + 1) * sides + j) for i in range(n - 1) for j in range(sides)]
     me = mesh(key, v, f)
     path = me.attributes.new("along", "FLOAT", "POINT")
     path.data.foreach_set("value", np.repeat(along / along[-1], sides).astype(np.float32))
+    return me
+
+
+def bundle(key, parts, **values):
+    """Many small meshes as one object. Each keyword is a list with one
+    array of point values per part, stored as an attribute of that name."""
+    v, f, at = [], [], 0
+    for me in parts:
+        co, idx = np.empty(3 * len(me.vertices), np.float32), np.empty(len(me.loops), np.int32)
+        me.vertices.foreach_get("co", co)
+        me.loops.foreach_get("vertex_index", idx)
+        v.append(co.reshape(-1, 3))
+        f.append(idx.reshape(len(me.polygons), -1) + at)
+        at += len(me.vertices)
+    whole = mesh(key, np.vstack(v), np.vstack(f))
+    for name, rows in values.items():
+        whole.attributes.new(name, "FLOAT", "POINT").data.foreach_set("value", np.concatenate(rows).astype(np.float32))
+    for me in parts:
+        bpy.data.meshes.remove(me)
+    return whole
+
+
+def ribbon(key, points, half, up=(0, 1, 0)):
+    """A flat strip along a polyline that faces `up`, for light with a soft
+    edge. "along" runs from 0 to 1 and "across" is the distance to the
+    middle in stage units."""
+    p = np.asarray(points, float)
+    n = len(p)
+    tangent = np.gradient(p, axis=0)
+    side = np.cross(tangent, up)
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-9)
+    path = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
+    v = np.stack([p - side * half, p + side * half], 1).reshape(-1, 3)
+    f = [(2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2) for i in range(n - 1)]
+    me = mesh(key, v, f)
+    for name, values in (("along", np.repeat(path / path[-1], 2)), ("across", np.tile([-half, half], n))):
+        me.attributes.new(name, "FLOAT", "POINT").data.foreach_set("value", values.astype(np.float32))
     return me
 
 
@@ -488,7 +533,7 @@ class Pointer:
     """
 
     def __init__(self, stage, name="Pointer", wake=None, solid="pointer", hue=None, glow=1.0,
-                 core=True, flow=0.0, abbe=16.0, clear=0.42, scale=1.0, bead=None):
+                 core=True, flow=0.0, abbe=16.0, clear=0.42, scale=1.0, bead=None, veil=None):
         self.stage = stage
         self.root = add(name)
         self.root.rotation_mode = "QUATERNION"
@@ -497,7 +542,7 @@ class Pointer:
         self.shell = add(name + ".Shell", load(solid), self.body, self._shell(name, wake, abbe), loc=offset)
         self.core = None
         if core:
-            self.core = add(name + ".Core", load("core"), self.body, self._core(name, wake, hue, glow, flow, clear), loc=offset)
+            self.core = add(name + ".Core", load("core"), self.body, self._core(name, wake, hue, glow, flow, clear, veil), loc=offset)
         self.bead = None
         if bead is not None:
             # The hotspot is a pearl of light set into the very tip.
@@ -533,7 +578,7 @@ class Pointer:
         n.surface(n("AddShader", i0=n("MixShader", Fac=asleep, i1=glass, i2=flat), i1=line))
         return mat
 
-    def _core(self, name, wake, hue, strength, flow, clear):
+    def _core(self, name, wake, hue, strength, flow, clear, veil=None):
         """Light held inside the glass: a sheet of color with currents in it.
 
         Two warped waves cross each other. Where a crest is thin and bright
@@ -571,6 +616,8 @@ class Pointer:
         if wake is not None:
             front = n.value(np.interp(wake, [0, 1], [-0.25, 1.25]))
             cover = n.math("MULTIPLY", cover, n.remap(n.math("SUBTRACT", front, along), 0.0, 0.10))
+        if veil is not None:
+            cover = n.math("MULTIPLY", cover, n.value(veil))
         n.surface(n("MixShader", Fac=cover, i1=n("BsdfTransparent"), i2=n("Emission", Color=color, Strength=level)))
         return mat
 

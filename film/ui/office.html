@@ -1,0 +1,170 @@
+<!doctype html>
+<!-- Six small apps that change when an agent clicks. film/prep/crew.py
+     decides who clicks what on which frame. `seek(f)` sets every element to
+     its state on frame f, so frames can be captured in any order. -->
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: Inter; src: url(../../assets/fonts/Inter.ttf); font-weight: 100 900; }
+  @font-face { font-family: Han; src: local("Noto Sans SC"), local("NotoSansSC-Regular"), url(../../assets/fonts/NotoSansSC.ttf); font-weight: 100 900; }
+  :root { --ink: #10131b; --soft: #7c8497; }
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 500 9px/1.35 Inter, Han, sans-serif; color: var(--ink); letter-spacing: -.01em; background: #fdfdff; overflow: hidden; -webkit-font-smoothing: antialiased; }
+  .win { position: absolute; inset: 0; display: none; }
+  .abs, .win > * { position: absolute; }
+  .bar { left: 12px; top: 11px; font-weight: 660; font-size: 10px; display: flex; gap: 6px; align-items: center; }
+  .bar i { width: 13px; height: 13px; border-radius: 4.2px; }
+  .pill { border-radius: 7px; height: 20px; display: grid; place-items: center; padding: 0 9px; font-weight: 620; font-size: 8.6px; background: #f1f3f9; color: #424a5e; }
+  .soft { color: var(--soft); }
+  .bump { transform-origin: 50% 50%; }
+  /* slides */
+  .thumb { left: 12px; width: 56px; height: 36px; border-radius: 6px; background: #eef1f9; overflow: hidden; }
+  .thumb b { position: absolute; left: 6px; top: 6px; width: 26px; height: 4px; border-radius: 2px; background: #b9c3da; }
+  .thumb u { position: absolute; right: 5px; bottom: 5px; width: 18px; height: 16px; border-radius: 3px; background: #cdd6ea; }
+  .stage { left: 78px; top: 38px; width: 230px; height: 160px; border-radius: 10px; overflow: hidden; background: linear-gradient(135deg, #0d1330, #2a2f8f 60%, #7b4fe0); color: #fff; }
+  .stage h1 { position: absolute; left: 18px; top: 22px; font-size: 20px; line-height: 23px; letter-spacing: -.03em; font-weight: 690; white-space: pre; }
+  .stage p { position: absolute; left: 18px; top: 76px; font-size: 8.4px; opacity: .72; white-space: pre; }
+  .photo { position: absolute; right: 14px; top: 24px; width: 84px; height: 84px; border-radius: 12px; overflow: hidden; background: url(../../assets/lakeside-sunset.png) 62% 45% / 260%; }
+  /* sheet */
+  .grid { left: 12px; top: 36px; width: 246px; }
+  .cell { position: absolute; width: 60px; height: 15.4px; line-height: 15.4px; font-size: 8.2px; text-align: right; padding-right: 7px; font-feature-settings: "tnum"; box-shadow: inset 0 0 0 .35px #dfe3ec; }
+  .cell.h { background: #f3f5fa; color: #6a7286; font-weight: 600; } .cell.n { text-align: left; padding-left: 7px; color: #495064; }
+  .pick { border: 1.3px solid #16a36a; border-radius: 2px; width: 60px; height: 15.4px; box-shadow: 0 0 0 2.5px #16a36a22; }
+  /* mail */
+  .chip { height: 15px; border-radius: 7.5px; padding: 0 7px 0 3px; background: #fff1e6; color: #a94d0c; display: flex; align-items: center; gap: 4px; font-size: 7.8px; font-weight: 600; white-space: nowrap; }
+  .chip i { width: 10px; height: 10px; border-radius: 5px; background: linear-gradient(135deg, #ffb37b, #ff6f61); }
+  /* dates */
+  .slot { width: 33px; border-radius: 5px; padding: 3.5px 4px; font-size: 6.8px; font-weight: 640; line-height: 8.6px; overflow: hidden; white-space: pre; }
+  /* poster */
+  .print { left: 10px; top: 10px; width: 148px; height: 204px; border-radius: 9px; overflow: hidden; }
+  .print div, .print svg { position: absolute; }
+</style>
+<body>
+<div class="win" id="slides">
+  <div class="bar"><i style="background:linear-gradient(135deg,#9a6bff,#4f7bff)"></i><span data-t="slides"></span></div>
+  <div class="pill" id="theme" style="right:12px;top:11px"></div>
+  <div class="thumb" id="t1" style="top:38px"><b></b><u></u></div>
+  <div class="thumb" id="t2" style="top:80px"><b></b><u></u></div>
+  <div class="thumb" id="t3" style="top:122px"><b></b><u></u></div>
+  <div class="stage" id="stage"><h1 id="h1"></h1><p id="sub"></p><div class="photo" id="photo"></div><div id="chart" class="abs" style="left:18px;right:18px;bottom:16px;height:62px;display:flex;gap:7px;align-items:end"></div></div>
+</div>
+<div class="win" id="sheet">
+  <div class="bar"><i style="background:linear-gradient(135deg,#35d39a,#0d9b6c)"></i><span data-t="sheet"></span></div>
+  <div class="pill" id="tochart" style="right:12px;top:10px"></div>
+  <div class="grid" id="grid"></div><div class="pick" id="pick"></div>
+  <div id="spark" class="abs" style="right:12px;top:36px;width:84px;height:52px;border-radius:9px;background:#fff;box-shadow:0 6px 18px #1b2a5533,0 0 0 .6px #e3e8f2;padding:8px;display:flex;gap:4px;align-items:end"></div>
+</div>
+<div class="win" id="mail">
+  <div class="bar"><i style="background:linear-gradient(135deg,#ffb15c,#f0662f)"></i><span data-t="mail"></span></div>
+  <div class="abs soft" style="left:14px;top:41px" data-t="to"></div><div id="chips" class="abs" style="left:40px;top:39px;display:flex;gap:4px"></div>
+  <div class="abs" style="left:14px;right:14px;top:61px;height:.7px;background:#e8ebf3"></div>
+  <div class="abs" id="subject" style="left:14px;top:70px;font-size:12.5px;font-weight:670;letter-spacing:-.02em"></div>
+  <div class="abs" id="body" style="left:14px;top:93px;width:208px;color:#4b5266;font-size:8.6px;line-height:13.4px;white-space:pre-wrap"></div>
+  <div class="abs" id="clip" style="left:14px;top:142px;width:92px;height:28px;border-radius:8px;background:#f4f6fb;display:flex;align-items:center;gap:7px;padding:0 7px;font-size:7.8px;font-weight:600"><i style="width:20px;height:18px;border-radius:4px;background:url(../../assets/lakeside-sunset.png) 60% 40%/230%"></i><span data-t="file"></span></div>
+  <div class="abs" id="post" style="right:14px;bottom:13px;height:23px;border-radius:8px;padding:0 13px;display:grid;place-items:center;color:#fff;font-weight:640;overflow:hidden;background:#e6e9f2"><span id="posttext" style="position:relative"></span></div>
+  <div class="abs soft" id="sent" style="left:14px;bottom:19px;font-size:8.2px"></div>
+</div>
+<div class="win" id="dates">
+  <div class="bar"><i style="background:linear-gradient(135deg,#43c9e8,#0a7fb0)"></i><span data-t="dates"></span></div>
+  <div id="week"></div>
+</div>
+<div class="win" id="poster"><div class="print" id="print">
+  <div id="p-sky" style="inset:0"></div><div id="p-sun" style="left:48px;top:34px;width:62px;height:62px;border-radius:31px;background:#f75b42"></div>
+  <svg id="p-hill" viewBox="0 0 148 90" style="left:0;top:78px;width:148px;height:90px"><path d="M0 48L34 18l22 20 26-32 34 38 32-16v62H0z" fill="#515987"/><path d="M82 6l11 12-7 5-5-6-7 5z" fill="#fff2d2"/><path d="M0 62l40-14 46 12 62-14v44H0z" fill="#275471"/></svg>
+  <div id="p-sea" style="left:0;right:0;top:140px;bottom:0;background:#6ebdc2"></div>
+  <svg id="p-boat" viewBox="0 0 60 60" style="left:82px;top:108px;width:52px;height:52px"><path d="M28 4v38H8z" fill="#fff2d2"/><path d="M32 12v30h18z" fill="#f75b42"/><path d="M4 46h52l-8 10H13z" fill="#122e46"/></svg>
+  <div id="p-words" style="left:14px;right:10px;bottom:30px;color:#fff;font-size:19px;line-height:21px;font-weight:720;letter-spacing:-.03em;white-space:pre"></div>
+  <div id="p-date" style="left:14px;bottom:14px;color:#fff;font-size:8.4px;font-weight:600"></div>
+</div></div>
+</body>
+<script>
+const Q = new URLSearchParams(location.search), lang = Q.get("lang") || "zh", win = Q.get("win") || "slides";
+const at = JSON.parse(Q.get("at") || "{}"), $ = id => document.getElementById(id), E = 15;
+const T = {
+  zh: { slides: "主题演讲", sheet: "预算表", mail: "邀请函", dates: "本周日程", to: "收件人", file: "海报.png",
+    theme: "换个主题", chart: "生成图表", h1: ["你好，\n新产品。", "报名人数\n翻了一番", "周五见。"], sub: ["一场关于双手的发布会", "", "19:00，滨江艺术中心"],
+    head: ["项目", "预算", "实际", "结余"], rows: ["场地", "灯光", "音响", "餐饮", "直播", "物料", "交通", "嘉宾"], sum: "合计", people: ["全体嘉宾", "媒体", "伙伴"],
+    subject: "周五见，给你留了座位", body: "我们准备了一场特别的发布会。\n周五 19:00，滨江艺术中心。\n带上好奇心就行。", post: "发送", done: "已发送", sent: n => `${n} 封邀请已送达`,
+    days: ["一", "二", "三", "四", "五"], slots: ["选场地", "彩排", "灯光\n调试", "媒体\n预览", "发布会"], words: "周五\n发布会", date: "19:00，滨江艺术中心" },
+  en: { slides: "Keynote", sheet: "Budget", mail: "Invitation", dates: "This week", to: "To", file: "poster.png",
+    theme: "New theme", chart: "Make a chart", h1: ["Hello,\nnew thing.", "Signups\ndoubled", "See you Friday."], sub: ["A launch about hands", "", "7:00 PM, Riverside Hall"],
+    head: ["Item", "Budget", "Actual", "Left"], rows: ["Venue", "Lighting", "Sound", "Catering", "Stream", "Print", "Travel", "Guests"], sum: "Total", people: ["All guests", "Press", "Partners"],
+    subject: "See you Friday. We saved you a seat", body: "We’re putting on something special.\nFriday 7:00 PM, Riverside Hall.\nJust bring your curiosity.", post: "Send", done: "Sent", sent: n => `${n} invitations delivered`,
+    days: ["Mon", "Tue", "Wed", "Thu", "Fri"], slots: ["Site\nvisit", "Rehear-\nsal", "Lights", "Press\nday", "Launch"], words: "Friday\nlaunch", date: "7:00 PM, Riverside Hall" },
+}[lang];
+document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+document.querySelectorAll("[data-t]").forEach(e => e.textContent = T[e.dataset.t]);
+$(win).style.display = "block";
+const clamp = x => Math.min(1, Math.max(0, x)), ramp = (f, a, n) => clamp((f - a) / n), out = x => 1 - (1 - x) ** 3;
+const pop = (f, a) => { const s = Math.max(0, f - a) / 5.2; return f < a ? 0 : 1 - Math.exp(-.62 * s) * Math.cos(1.05 * s); };
+const typed = (s, f, a, per) => f < a ? "" : [...s].slice(0, Math.floor((f - a) / per) + 1).join("");
+const show = (e, x, dy = 8, s = .9) => { e.style.opacity = clamp(x * 1.6); e.style.transform = `translateY(${(1 - x) * dy}px) scale(${s + (1 - s) * x})`; };
+const tap = (e, f, a) => { const x = f - a; e.style.scale = x >= -1 && x < 9 ? 1 - .07 * Math.exp(-((x - 2) ** 2) / 8) : 1; };
+const money = n => n.toLocaleString("en-US");
+const D = { plan: [12000, 6800, 5200, 9400, 3600, 2800, 1900, 7500], real: [11400, 6350, 5480, 8900, 3200, 2650, 1720, 7100] };
+const S = {
+  slides(f) {
+    const n = f >= at.page3 ? 2 : f >= at.page2 ? 1 : 0, start = [0, at.page2, at.page3][n], hue = f >= at.theme ? 1 : 0;
+    $("theme").textContent = T.theme; tap($("theme"), f, at.theme);
+    ["t1", "t2", "t3"].forEach((id, i) => { const on = i === n; $(id).style.boxShadow = on ? "0 0 0 1.8px #5b7bff" : "none"; $(id).style.background = i <= n ? (hue ? "linear-gradient(135deg,#ff8d6b,#ff4f8b)" : "linear-gradient(135deg,#1c2466,#7b4fe0)") : "#eef1f9"; tap($(id), f, [-99, at.page2, at.page3][i]); });
+    $("stage").style.background = hue ? "linear-gradient(135deg,#ff9a6b,#ff5a7e 55%,#b24bf3)" : "linear-gradient(135deg,#0d1330,#2a2f8f 60%,#7b4fe0)";
+    const t0 = [at.title, at.title2, at.title3][n];
+    $("h1").textContent = typed(T.h1[n], f, t0, lang === "zh" ? 7 : 3.4); $("h1").style.fontSize = n === 2 ? "27px" : "20px"; $("h1").style.top = n === 2 ? "52px" : "22px";
+    $("sub").textContent = T.sub[n]; $("sub").style.top = n === 2 ? "92px" : "76px"; $("sub").style.opacity = .75 * ramp(f, n === 2 ? at.sub3 : t0 + 40, 20);
+    const p = $("photo"); p.style.display = n === 0 ? "block" : "none"; const m = pop(f, at.photo); show(p, m, 30, .5);
+    const c = $("chart"); c.style.display = n === 1 ? "flex" : "none";
+    if (!c.children.length) c.innerHTML = [28, 36, 33, 47, 58, 74, 100].map(h => `<i data-h="${h}" style="flex:1;border-radius:4px;background:#ffffffd9"></i>`).join("");
+    [...c.children].forEach((e, i) => e.style.height = e.dataset.h * pop(f, at.bars + i * 2.5) + "%");
+  },
+  sheet(f) {
+    const g = $("grid"), w = [57, 63, 63, 63], x = [0, 57, 120, 183];
+    if (!g.children.length) {
+      let html = ""; const put = (r, c, k, id, t) => html += `<div class="cell ${k}" id="${id}" style="left:${x[c]}px;top:${r * 15.4}px;width:${w[c]}px">${t}</div>`;
+      T.head.forEach((h, c) => put(0, c, "h" + (c ? "" : " n"), `h${c}`, h));
+      T.rows.forEach((h, r) => { put(r + 1, 0, "n", `n${r}`, h); for (let c = 1; c < 4; c++) put(r + 1, c, "", `c${r}${c}`, ""); });
+      put(9, 0, "h n", "s0", T.sum); for (let c = 1; c < 4; c++) put(9, c, "h", `s${c}`, ""); g.innerHTML = html;
+    }
+    // The selection frame sits wherever something was entered last.
+    let last = [0, x[1], 15.4];
+    const enter = (a, px, py) => { if (f >= a && a >= last[0]) last = [a, px, py]; };
+    for (let c = 1; c < 4; c++) {
+      for (let r = 0; r < 8; r++) {
+        const a = at["fill" + c] + r * 9, v = c === 1 ? D.plan[r] : c === 2 ? D.real[r] : D.plan[r] - D.real[r], on = f >= a, e = $(`c${r}${c}`);
+        e.textContent = on ? money(Math.round(v * out(ramp(f, a, 12)))) : ""; e.style.background = on ? `rgba(53,211,154,${.38 * (1 - ramp(f, a, 40))})` : "";
+        e.style.color = c === 3 && v < 0 ? "#d8433b" : ""; enter(a, x[c], (r + 1) * 15.4);
+      }
+      const a = at["sum" + c], e = $("s" + c); e.textContent = f >= a ? money(Math.round([49200, 46800, 2400][c - 1] * out(ramp(f, a, 18)))) : ""; e.style.color = "#0d8f63"; enter(a, x[c], 9 * 15.4);
+    }
+    $("pick").style.left = 12 + last[1] + "px"; $("pick").style.top = 36 + last[2] + "px"; $("pick").style.width = "63px";
+    $("tochart").textContent = T.chart; tap($("tochart"), f, at.chart);
+    const s = $("spark"), k = pop(f, at.chart + 6) * (1 - ramp(f, at.fill3 - 24, 10)); show(s, k, -10, .7);
+    if (!s.children.length) s.innerHTML = [40, 62, 48, 80, 100].map(h => `<i data-h="${h}" style="flex:1;border-radius:3px;background:linear-gradient(#35d39a,#0d9b6c)"></i>`).join("");
+    [...s.children].forEach((e, i) => e.style.height = e.dataset.h * pop(f, at.chart + 10 + i * 3) + "%");
+  },
+  mail(f) {
+    const c = $("chips"); if (!c.children.length) c.innerHTML = T.people.map(p => `<div class="chip"><i></i>${p}</div>`).join("");
+    [...c.children].forEach((e, i) => show(e, pop(f, at.to + i * 9), 6, .6));
+    $("subject").textContent = typed(T.subject, f, at.subject, lang === "zh" ? 5 : 1.6);
+    const lines = typed(T.body, f, at.body + 6, lang === "zh" ? 4.6 : 2.1).split("\n"), mark = ramp(f, at.mark, 16);
+    $("body").innerHTML = lines.map((l, i) => i === 1 && f >= at.mark ? `<span style="font-weight:660;color:#c24a12;background:linear-gradient(#ffd9bd,#ffd9bd) 0 78%/${100 * out(mark)}% 45% no-repeat">${l}</span>` : l).join("\n");
+    show($("clip"), pop(f, at.attach), 14, .8);
+    const go = f >= at.post, x = out(ramp(f, at.post + 2, 90)); $("post").style.background = f >= at.body + 60 ? "linear-gradient(105deg,#ffa24d,#f0562f)" : "#d9deea";
+    $("posttext").textContent = f >= at.post + 88 ? T.done : T.post; tap($("post"), f, at.post); $("sent").textContent = go ? T.sent(money(Math.round(1996 * x))) : "";
+  },
+  dates(f) {
+    const w = $("week"), hue = [["#dff3fb", "#0a6c95"], ["#e9e4ff", "#5a3cc4"], ["#fff0d9", "#9a5b00"], ["#ffe3ec", "#b3225e"], ["", "#fff"]];
+    if (!w.children.length) w.innerHTML = T.days.map((d, i) => `<div class="abs soft" style="left:${44 + i * 40}px;top:36px;width:33px;text-align:center;font-size:8px;font-weight:600;${i === 4 ? "color:#0a7fb0" : ""}">${d}</div>`).join("") +
+      [0, 1, 2, 3, 4, 5].map(i => `<div class="abs" style="left:40px;right:10px;top:${56 + i * 24}px;height:.6px;background:#e9edf4"></div><div class="abs soft" style="left:12px;top:${51 + i * 24}px;font-size:6.8px">${10 + i * 2}:00</div>`).join("") +
+      [[62, 40], [98, 38], [60, 46], [118, 40], [78, 74]].map(([y, h], i) => `<div class="slot abs" id="slot${i}" style="left:${44 + i * 40}px;top:${y}px;height:${h}px;background:${hue[i][0] || "linear-gradient(160deg,#18cdf5,#2f6bff 60%,#9a6bff)"};color:${hue[i][1]}">${T.slots[i]}</div>`).join("");
+    ["a", "b", "c", "d", "e"].forEach((k, i) => show($("slot" + i), pop(f, at[k]), 10, .5));
+    $("slot2").style.height = 46 + 18 * out(ramp(f, at.grow, 26)) + "px";
+  },
+  poster(f) {
+    const warm = f >= at.color; $("p-sky").style.background = warm ? "linear-gradient(#5b3fd6,#ff6f8f 70%)" : "linear-gradient(#ffb07a,#ffd3a6)"; tap($("print"), f, at.color);
+    $("p-sun").style.background = warm ? "#ffd76a" : "#f75b42"; show($("p-sun"), pop(f, at.sun), 46, .3); show($("p-hill"), pop(f, at.hill), 60, .9); $("p-sea").style.transform = `translateY(${(1 - out(ramp(f, at.hill + 8, 24))) * 70}px)`; $("p-sea").style.background = warm ? "#3a2c9c" : "#6ebdc2";
+    const b = pop(f, at.boat); $("p-boat").style.opacity = clamp(b * 2); $("p-boat").style.transform = `translateX(${(1 - b) * 60 + 2.2 * Math.sin(f / 14)}px) rotate(${3 * Math.sin(f / 17)}deg)`;
+    $("p-words").textContent = typed(T.words, f, at.words, lang === "zh" ? 8 : 4); $("p-words").style.transformOrigin = "0 100%"; $("p-words").style.transform = `scale(${1 + .24 * out(ramp(f, at.big, 24))})`; $("p-date").textContent = typed(T.date, f, at.date, 2.4);
+  },
+};
+window.seek = f => S[win](f);
+seek(+Q.get("f") || 0);
+</script>

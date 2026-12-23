@@ -40,7 +40,7 @@
   .switch { width: 23px; height: 13px; border-radius: 7px; background: linear-gradient(100deg, #17d0f6, #3f6bff); position: relative; }
   .switch::after { content: ""; position: absolute; right: 1.5px; top: 1.5px; width: 10px; height: 10px; border-radius: 5px; background: #fff; box-shadow: 0 1px 2px #1238; }
   .slide { width: 54px; height: 4px; border-radius: 2px; background: linear-gradient(90deg, #17d0f6, #6b68ff 62%, #dce1ee 62%); position: relative; }
-  .slide::after { content: ""; position: absolute; left: 58%; top: -3.5px; width: 11px; height: 11px; border-radius: 6px; background: #fff; box-shadow: 0 .8px 3px #1c2b5a66, 0 0 0 .5px #cfd6e6; }
+  .slide::after { content: ""; position: absolute; left: var(--at, 53%); top: -3.5px; width: 11px; height: 11px; border-radius: 6px; background: #fff; box-shadow: 0 .8px 3px #1c2b5a66, 0 0 0 .5px #cfd6e6; }
   .face { width: 17px; height: 17px; border-radius: 9px; top: 15px; box-shadow: 0 0 0 1.4px #fdfdff; }
   [data-only] .hide { visibility: hidden !important; }
 </style>
@@ -80,5 +80,21 @@
     return { id: e.dataset.part, x: r.x, y: r.y, w: r.width, h: r.height, r: parseFloat(s.borderTopLeftRadius) || 0,
              lift: +e.dataset.lift, role: e.dataset.role || "", name: e.innerText.trim().split("\n")[0], plain: s.backgroundColor === "rgba(0, 0, 0, 0)" && s.backgroundImage === "none" };
   });
+  // The same window at work. Each change waits for the click that causes it.
+  const at = JSON.parse(new URLSearchParams(location.search).get("at") || "{}");
+  window.seek = f => {
+    const part = id => document.querySelector(`[data-part="${id}"]`), ramp = (a, n) => Math.min(1, Math.max(0, (f - a) / n));
+    const third = part("check3"), box = third.querySelector("i"), on = f >= at.check3;
+    if (on && !box.firstChild) box.innerHTML = part("check1").querySelector("svg").outerHTML;
+    third.classList.toggle("on", on);
+    const live = part("live").querySelector(".switch"); live.style.filter = f >= at.live ? "none" : "grayscale(1) opacity(.45)"; live.style.transform = f >= at.live ? "none" : "scaleX(-1)";
+    const word = lang === "zh" ? "周" : "Morgan", field = part("field").querySelector("span"); field.style.color = f >= at.field ? "#10131b" : "";
+    field.textContent = f >= at.field ? word.slice(0, 1 + Math.floor((f - at.field) / 6)) : T[lang].field;
+    const v = 38 + 42 * (1 - (1 - ramp(at.volume, 40)) ** 3), bar = part("volume").querySelector(".slide");
+    bar.style.background = `linear-gradient(90deg,#17d0f6,#6b68ff ${v}%,#dce1ee ${v}%)`; bar.style.setProperty("--at", v - 9 + "%");
+    const count = Math.round(1284 + 712 * ramp(0, 600)); part("chart").querySelector("b").textContent = count.toLocaleString("en-US");
+    part("chart").querySelectorAll(".bars i").forEach((e, i) => { e.dataset.h ??= parseFloat(e.style.height); e.style.height = e.dataset.h * (.62 + .38 * Math.min(1, ramp(i * 34, 200) + .12 * Math.sin(f / 13 + i))) + "%"; });
+    for (const id of ["send", "ghost"]) { const x = f - at[id]; part(id).style.scale = x >= -1 && x < 9 ? 1 - .07 * Math.exp(-((x - 2) ** 2) / 8) : 1; }
+  };
   window.only = id => document.querySelectorAll("[data-part]").forEach(e => e.style.visibility = !id || e.dataset.part === id ? "visible" : "hidden");
 </script>

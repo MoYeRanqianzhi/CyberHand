@@ -90,11 +90,24 @@ def pearl():
 def night():
     """Dark field. Only thin strips, so black stays black and rims burn."""
     sky = np.full((H, W, 3), (0.0015, 0.002, 0.005))
-    sky = sky + lobe(90, 10, 40)[..., None] * np.array([0.01, 0.018, 0.05])
+    sky = sky + lobe(90, 10, 40)[..., None] * np.array([0.003, 0.005, 0.014])
     sky = lay(sky, box(178, 24, 9, 86, 0.10, fall=0.1), CYAN, 7.0)
     sky = lay(sky, box(2, 30, 9, 86, 0.10, fall=0.1), LILAC, 7.0)
     sky = lay(sky, box(90, 62, 60, 9, 0.12), WHITE, 3.6)
     sky = lay(sky, box(-90, 78, 40, 8, 0.12), WHITE, 1.6)
+    return sky
+
+
+def dusk():
+    """Blue hour. A warm horizon, a deep zenith and three long lamps."""
+    e = np.clip(np.degrees(elevation) / 90, -1, 1)[..., None]
+    sky = np.array([0.010, 0.016, 0.07]) + np.array([0.30, 0.13, 0.46]) * np.exp(-((e - 0.04) / 0.20) ** 2)
+    sky = sky + lobe(90, 6, 34)[..., None] * np.array([0.95, 0.36, 0.50]) * 0.9
+    sky = sky + lobe(150, 24, 30)[..., None] * np.array([0.08, 0.36, 1.0]) * 0.7
+    sky = sky + lobe(30, 24, 30)[..., None] * np.array([0.62, 0.22, 1.0]) * 0.7
+    sky = lay(sky, box(-120, 40, 9, 70, 0.08, fall=0.1), CYAN, 5.0)
+    sky = lay(sky, box(-62, 40, 9, 70, 0.08, fall=0.1), PINK, 4.2)
+    sky = lay(sky, box(-90, 66, 60, 8, 0.10), WHITE, 5.0)
     return sky
 
 
@@ -106,6 +119,6 @@ def write(name, sky):
 
 
 if __name__ == "__main__":
-    for make in (pearl, night):
+    for make in (pearl, night, dusk):
         write(make.__name__, make())
     print("environments written")

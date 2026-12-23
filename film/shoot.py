@@ -2,7 +2,7 @@
 
     python film/shoot.py page zh              every frame at full quality
     python film/shoot.py page zh --test 8     a contact sheet of 8 frames
-    python film/shoot.py page zh --rough      a small, fast motion proof
+    python film/shoot.py page zh --rough      a small motion proof at 30 fps
 
 The steps always run in this order: artwork that Python can draw, poses for
 the photon tracer, traced light, and finally the picture. Finished frames
@@ -59,7 +59,6 @@ if __name__ == "__main__":
     p.add_argument("--rough", action="store_true")
     p.add_argument("--scale", type=int, default=50)
     p.add_argument("--columns", type=int, default=2)
-    p.add_argument("--knee", type=float, default=0.86)
     p.add_argument("--ready", action="store_true", help="skip preparation")
     a = p.parse_args()
     length = plan.SHOTS[a.shot][1]
@@ -70,15 +69,15 @@ if __name__ == "__main__":
         out = CACHE / "test" / f"{a.shot}-{a.lang}"
         shutil.rmtree(out, ignore_errors=True)
         blender(a.shot, a.lang, "--frames", ",".join(map(str, frames)) + ",", "--scale", a.scale, "--out", out)
-        import tone
+        import grade
 
-        tone.sheet([out / f"{f:04d}.exr" for f in frames], out.with_suffix(".jpg"), a.columns, 1920 // a.columns, knee=a.knee)
+        grade.sheet([out / f"{f:04d}.exr" for f in frames], a.shot, out.with_suffix(".jpg"), a.columns, 1920 // a.columns)
     elif a.rough:
         if not a.ready:
             ready(a.shot, a.lang)
         out = CACHE / "rough" / f"{a.shot}-{a.lang}"
         shutil.rmtree(out, ignore_errors=True)
-        blender(a.shot, a.lang, "--scale", 25, "--samples", 20, "--out", out, quiet=True)
+        blender(a.shot, a.lang, "--frames", f"0:{length}:2", "--scale", 25, "--samples", 20, "--out", out, quiet=True)
     else:
         if not a.ready:
             ready(a.shot, a.lang)

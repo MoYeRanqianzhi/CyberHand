@@ -28,12 +28,12 @@ def build(stage):
     open_ = ease.swing(ease.ramp(t, NAMES - 46, NAMES + 34))
     close = ease.swing(ease.ramp(t, 428, 474))
     heights = {}
-    for key, p in desk.parts.items():
+    for seed, (key, p) in enumerate(desk.parts.items()):
         if key == "window":
             continue
         passed = np.interp(p["at"][0], [-21.5, 27.0], SWEEP)
         hop = ease.spring(t, passed, 40, 0.42) * 0.34 * (p["lift"] > 0)
-        breath = 0.05 * open_ * ease.drift(t, hash(key) % 97, 200)
+        breath = 0.05 * open_ * ease.drift(t, seed, 200)
         up = (hop * (1 - open_) + (0.45 + 1.72 * p["lift"]) * open_ + breath) * (1 - close)
         heights[key] = np.where(t < passed, 0, up) if p["lift"] else 0 * t
     desk.lift(heights)

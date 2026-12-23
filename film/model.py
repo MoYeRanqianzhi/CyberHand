@@ -12,7 +12,7 @@ import sys
 import numpy as np
 from scipy import ndimage, sparse
 from scipy.sparse.linalg import spsolve
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely import contains_xy, distance, points, prepare
 from skimage.measure import marching_cubes
 
@@ -134,6 +134,13 @@ def build():
     save("core", *inflate(core, 0.06, 0.42, 0.55))
     # Agents appear small and many at a time. A lighter mesh is enough.
     save("agent", *inflate(outline(), 0.16, 1.9, 3.2, 0.12))
+
+
+    # The input bar in voice mode: 352 by 64 pixels with full round ends.
+    # film/stage/ask.py slides the ends together to grow it from a drop.
+    bar = LineString([(-144, 0), (144, 0)]).buffer(32, quad_segs=96)
+    save("pill", *inflate(bar, 0.6, 8.5, 15.0, 0.22))
+    save("button", *inflate(Point(0, 0).buffer(17, quad_segs=96), 0.25, 4.6, 9.0, 0.35))
 
 
 if __name__ == "__main__":

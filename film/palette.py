@@ -10,6 +10,21 @@ LILAC = (0.60, 0.27, 1.0)
 PINK = (1.0, 0.22, 0.62)
 STOPS = [(0.0, CYAN), (0.36, AZURE), (0.70, LILAC), (1.0, PINK)]
 
+# The ten colors CyberHand assigns to agents (cursor/mod.rs), put in rainbow
+# order. A cursor on white needs ink, a beam in the dark needs light, so
+# `AGENTS` raises each one to full brightness and keeps its hue.
+_CODES = ["af3542", "c2410c", "986300", "498023", "007963", "007b9d", "2563eb", "4656ae", "8743d2", "c52b65"]
+
+
+def _light(code, vivid=1.35):
+    c = np.array([int(code[i : i + 2], 16) for i in (0, 2, 4)]) / 255
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    c = (c / c.max()) ** vivid
+    return tuple(c)
+
+
+AGENTS = [_light(c) for c in _CODES]
+
 
 def sweep(x):
     """The gradient from the tip of the pointer (0) to its tail (1)."""

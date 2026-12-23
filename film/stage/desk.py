@@ -17,13 +17,14 @@ def light_line(n, front, width=0.35, tail=5.0, gain=2.2):
     return n("Emission", Color=hue, Strength=n.math("MULTIPLY", n.math("ADD", core, wake), gain))
 
 
-def card(name, path, scan=None, rough=0.34, shade=1.0, alpha=False, glow=0.0):
-    """Glazed ceramic with the control printed on its face."""
+def card(name, path, scan=None, rough=0.34, shade=1.0, alpha=False, glow=0.0, sequence=0, gloss=0.22):
+    """Glazed ceramic with the control printed on its face. A low `gloss`
+    keeps lamps from washing out small type on a large face."""
     mat, n = material(name)
-    tex = picture(n, path, n("TexCoord").outputs["UV"], extension="EXTEND")
+    tex = picture(n, path, n("TexCoord").outputs["UV"], sequence, extension="EXTEND")
     color = tex.outputs["Color"]
     body = n("BsdfPrincipled", Base_Color=n("Mix", {"data_type": "RGBA", "blend_type": "MULTIPLY"}, i0=1.0, i6=color, i7=(shade,) * 3).outputs[2],
-             Roughness=rough, Specular_IOR_Level=0.22, Coat_Weight=0.12, Coat_Roughness=0.12)
+             Roughness=rough, Specular_IOR_Level=gloss, Coat_Weight=0.12 if gloss > 0.1 else 0.0, Coat_Roughness=0.12)
     if glow:
         n.set(body, "Emission_Color", color)
         n.set(body, "Emission_Strength", glow)
