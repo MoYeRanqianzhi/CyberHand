@@ -6,6 +6,7 @@ use crate::desktop::{Action, Point};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
+use tokio::sync::watch;
 
 // An evicted command ID would make an old click executable again. End the
 // delegation at a bounded ledger instead. The limits apply independently
@@ -38,6 +39,10 @@ impl ResultBatch<'_> {
 #[derive(Default)]
 pub(super) struct Commands {
     receipts: HashMap<String, Arc<Value>>,
+    // A command can begin before a voice interruption and arrive ready
+    // afterwards. Remember the generation of its first preview, even
+    // across unrelated batches, until it is completed or cancelled.
+    previews: HashMap<String, u64>,
     bytes: usize,
     last_memory: Option<Value>,
     inspection: Option<Arc<Value>>,
@@ -219,6 +224,8 @@ impl Commands {
         &mut self,
         turn: &mut Turn<'_>,
         input: &'a Value,
+        generation: &mut watch::Receiver<u64>,
+        epoch: u64,
     ) -> Result<(ResultBatch<'a>, Option<Finish>)> {
         ensure!(!self.paused, "desktop control is paused for review");
         let size = turn.operator.desktop()?.size();
@@ -231,6 +238,17 @@ impl Commands {
             command: c,
         } in updates(input)?
         {
+            if matches!(op, "begin" | "delta") {
+                if !self.receipts.contains_key(id) {
+                    self.previews.entry(id.into()).or_insert(epoch);
+                    ensure!(
+                        self.previews.len() <= 1024,
+                        "too many pending Skydive commands"
+                    );
+                }
+                continue;
+            }
+            let started = self.previews.remove(id).unwrap_or(epoch);
             if op == "cancelled" && !self.receipts.contains_key(id) {
                 let receipt = Arc::new(json!({"status":"failed","code":"cancelled"}));
                 if let Some(limit) = self.remember(id, receipt) {
@@ -243,6 +261,19 @@ impl Commands {
             }
             if let Some(saved) = self.receipts.get(id) {
                 results.push((id, saved.clone()));
+                continue;
+            }
+            // Cancellation drops the in-flight operation, releasing any
+            // held input through its native guard. Earlier receipts stay
+            // intact and a redelivery cannot replay an ambiguous action.
+            let cancelled = || Arc::new(json!({"status":"failed","code":"cancelled"}));
+            if started != *generation.borrow() {
+                let receipt = cancelled();
+                finish = self.remember(id, receipt.clone());
+                results.push((id, receipt));
+                if finish.is_some() {
+                    break;
+                }
                 continue;
             }
             let mut receipt = json!({"status":"succeeded"});
@@ -267,7 +298,17 @@ impl Commands {
                     let raw = c["text"].as_str().unwrap().trim_start_matches("@memory ");
                     let result = match serde_json::from_str::<Value>(raw) {
                         Ok(input) if input["type"].as_str().is_some_and(memory::is_tool) => {
-                            turn.memory.call(input).await
+                            tokio::select! {
+                                biased;
+                                _ = generation.wait_for(|&g| g != started) => {
+                                    let receipt = cancelled();
+                                    finish = self.remember(id, receipt.clone());
+                                    results.push((id, receipt));
+                                    if finish.is_some() { break; }
+                                    continue;
+                                }
+                                output = turn.memory.call(input) => output,
+                            }
                         }
                         _ => json!({"error":"invalid memory call"}),
                     };
@@ -288,7 +329,17 @@ impl Commands {
                     });
                 }
                 _ => match action(kind, c, size) {
-                    Ok(a) => turn.act(serde_json::to_value(a)?).await?,
+                    Ok(a) => {
+                        tokio::select! {
+                            biased;
+                            _ = generation.wait_for(|&g| g != started) => {
+                                receipt = json!({"status":"failed","code":"cancelled"});
+                                turn.session.record("interrupted",
+                                    "A voice interruption cut off a desktop action. Check partial effects before repeating it.")?;
+                            }
+                            result = turn.act(serde_json::to_value(a)?) => result?,
+                        }
+                    }
                     Err(_) => {
                         let (code, message) = if kind == "confirm" {
                             (

@@ -52,6 +52,8 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 globset = { version = "0.4", default-features = false }
 openh264 = "0.9.10"
+# The RTC microphone and speaker use the bundled, statically linked codec.
+opusic-c = "1.6.1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled", "limits"] }
@@ -84,6 +86,10 @@ debug = 0
 # Debug build of libjpeg-turbo selects /MTd on MSVC, mixing two runtimes.
 # Keep the codec in Release while the Rust application remains debuggable.
 [profile.dev.package.turbojpeg-sys]
+opt-level = 3
+
+# Both CMake codecs must use the same non-debug CRT as Rust on Windows.
+[profile.dev.package.opusic-sys]
 opt-level = 3
 
 [profile.release]

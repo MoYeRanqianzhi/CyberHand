@@ -1,5 +1,5 @@
-//! Hands-free voice uses one pinned main host and one bidirectional
-//! connection. Capture, playback, provider events and tool execution all
+//! Hands-free voice uses one pinned main host. Capture, playback,
+//! provider events and tool execution all
 //! remain interruptible. A child never receives either audio endpoint.
 use super::{
     Client, Config, History, Host, Modality, Options, Part, Runtime, Stats, Step, ToolCall, core,
@@ -43,7 +43,9 @@ pub trait Device: Send {
 }
 
 pub(super) struct Conversation {
-    voice: String,
+    // Only the language-model transport chooses a synthesis voice.
+    // The WebRTC peer owns its own voice and online conversation.
+    voice: Option<String>,
     device: Box<dyn Device>,
 }
 
@@ -55,6 +57,34 @@ pub async fn run(
     options: Options,
     ui: interaction::Interaction,
     voice: String,
+    device: Box<dyn Device>,
+) -> Result<Value> {
+    start(home, config, options, ui, Some(voice), device).await
+}
+
+/// Start an explicitly authorized desktop call. Skydive receives only
+/// this call's media and computer receipts. A conversation pin is never
+/// permission to send its earlier attachments or speech to an RTC peer.
+pub async fn skydive(
+    home: PathBuf,
+    config: Config,
+    options: Options,
+    ui: interaction::Interaction,
+    device: Box<dyn Device>,
+) -> Result<Value> {
+    ensure!(
+        ui.live_screen.is_some(),
+        "Skydive requires live screen sharing"
+    );
+    start(home, config, options, ui, None, device).await
+}
+
+async fn start(
+    home: PathBuf,
+    config: Config,
+    options: Options,
+    ui: interaction::Interaction,
+    voice: Option<String>,
     device: Box<dyn Device>,
 ) -> Result<Value> {
     ensure!(
@@ -197,6 +227,72 @@ struct Route {
 }
 
 impl Conversation {
+    pub(super) fn is_skydive(&self) -> bool {
+        self.voice.is_none()
+    }
+
+    async fn desktop_call(&mut self, host: &mut Host, client: Client) -> Result<Value> {
+        // Give the peer an isolated desktop journal. In particular the
+        // caller's CYBERHAND_SESSION must never select another task's notes.
+        let env = &host.env;
+        let desktop = crate::session::Session::open(
+            &env.home,
+            None,
+            false,
+            format!("agent:{}", host.log.id),
+            String::new(),
+        )?;
+        let mut options = cyberhand_computer_use::Options {
+            session: Some(desktop.id.clone()),
+            ..Default::default()
+        };
+        drop(desktop);
+        let origin = options.resolve()?;
+        let mut report = json!({});
+        let task = env
+            .computer
+            .begin(
+                &options,
+                origin,
+                env.config.cursor.clone(),
+                Some("Skydive"),
+                &mut report,
+            )
+            .await?;
+        host.request_id = host.log.next_id();
+        host.log.record_event(
+            "skydive",
+            "Live Skydive desktop call. Audio and video stay out of the journal.",
+            json!({"desktop":task.session.id, "model":host.profile}),
+        )?;
+        crate::exec::Request::call(
+            client,
+            task,
+            &env.config.stop,
+            &mut report,
+            self.device.as_mut(),
+        )
+        .await?;
+        let stopped = report["reason"] == "user_stop";
+        let status = if stopped {
+            "interrupted"
+        } else if report["status"] == "done" {
+            "done"
+        } else {
+            "handoff"
+        };
+        host.log.record_event(
+            status,
+            report["message"].as_str().unwrap_or_default(),
+            json!({"transport":"skydive", "desktop":report["session"],
+                "frames":report["frames"], "actions":report["actions"]}),
+        )?;
+        report["session"] = json!(host.log.id);
+        report["model"] = json!(host.profile);
+        report["completed"] = json!(status == "done");
+        Ok(report)
+    }
+
     /// A local stop drops the receive future immediately. The device still
     /// owns the exact playback cursor, so freeze it before dropping the
     /// call and record it without opening a closing connection.
@@ -205,7 +301,13 @@ impl Conversation {
             // Admission or negotiation can fail before either device opens.
             return Ok(());
         }
-        let played = self.device.interrupt();
+        // WebRTC has no item timestamps or transcript acknowledgements.
+        // Its interrupted output must never become a fabricated utterance.
+        let played = if self.is_skydive() {
+            None
+        } else {
+            self.device.interrupt()
+        };
         drop(self);
         if let Some(wav) = played {
             record_playback(host, wav)?;
@@ -224,6 +326,9 @@ impl Conversation {
         client: Client,
         history: History,
     ) -> Result<Value> {
+        if self.is_skydive() {
+            return self.desktop_call(host, client).await;
+        }
         let screen = host.interaction.as_ref().unwrap().live_screen.is_some();
         let model = &host.env.config.models[&host.profile];
         ensure!(
@@ -248,7 +353,7 @@ impl Conversation {
             client,
             prompt,
             tools,
-            voice: std::mem::take(&mut self.voice),
+            voice: std::mem::take(self.voice.as_mut().unwrap()),
             screen,
             fixed,
             threshold: window.saturating_mul(3) / 4,

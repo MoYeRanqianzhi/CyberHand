@@ -83,10 +83,41 @@ impl<'a> Request<'a> {
     /// provider response has no operator on which it could execute.
     pub async fn run(
         &self,
+        task: Task<'_>,
+        stop: &Stop,
+        recipient: StopRecipient,
+        out: &mut Value,
+    ) -> Result<()> {
+        self.run_guarded(task, stop, recipient, out, None).await
+    }
+
+    /// Only the editor can admit a voice call. Ordinary delegations never
+    /// own a microphone, even when the selected deployment accepts Opus.
+    pub(crate) async fn call(
+        client: Client,
+        task: Task<'_>,
+        stop: &Stop,
+        out: &mut Value,
+        device: &mut dyn crate::agent::duplex::Device,
+    ) -> Result<()> {
+        let request = Request {
+            route: Route::Skydive,
+            line_actions: false,
+            client,
+            task: "Skydive voice call",
+        };
+        request
+            .run_guarded(task, stop, StopRecipient::MainAgent, out, Some(device))
+            .await
+    }
+
+    async fn run_guarded(
+        &self,
         mut task: Task<'_>,
         stop: &Stop,
         recipient: StopRecipient,
         out: &mut Value,
+        device: Option<&mut dyn crate::agent::duplex::Device>,
     ) -> Result<()> {
         // SIGINT and process termination can drop the whole task future
         // before its normal error path. Close any abandoned delegation on
@@ -168,7 +199,7 @@ impl<'a> Request<'a> {
                     }
                 }
                 match self.route {
-                    Route::Skydive => skydive::run(&mut turn, &mut sky).await,
+                    Route::Skydive => skydive::run(&mut turn, &mut sky, device).await,
                     Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
                     _ => images::run(&mut turn, &mut stats).await,
                 }

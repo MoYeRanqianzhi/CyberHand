@@ -911,7 +911,28 @@ async fn run_request(
         .any(|p| matches!(p, Part::Text { .. }));
     // A voice call has no synthetic opening message. The first user
     // record is admitted only on an actual server-confirmed utterance.
-    let (mut client, images) = if duplex.is_some() {
+    let skydive = duplex
+        .as_ref()
+        .is_some_and(duplex::Conversation::is_skydive);
+    let (mut client, images) = if skydive {
+        let model = config
+            .models
+            .get(&profile)
+            .context("unknown Skydive model")?;
+        ensure!(
+            model.skydive_call_endpoint().is_some(),
+            "unsupported Skydive call"
+        );
+        (
+            Client::for_route(
+                model,
+                crate::config::Route::Skydive,
+                effort.as_deref(),
+                model.key(&home)?.as_deref(),
+            )?,
+            false,
+        )
+    } else if duplex.is_some() {
         let model = config
             .models
             .get(&profile)
@@ -1039,7 +1060,14 @@ async fn run_request(
                 return result;
             }
             host.recover()?;
-            let history = host.history()?;
+            // A desktop-only peer cannot restore a language conversation.
+            // In particular do not load private speech or check its format
+            // against a WebRTC endpoint which will never receive it.
+            let history = if skydive {
+                History::default()
+            } else {
+                host.history()?
+            };
             host.check()?;
             if let Some(ui) = &host.interaction {
                 // The call has its own speech boundaries. Do not admit

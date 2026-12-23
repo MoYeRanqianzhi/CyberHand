@@ -1057,14 +1057,26 @@ async fn memory_loopback() -> Result<()> {
     Ok(())
 }
 
-async fn rtc(
-    server: &TcpListener,
-    display: &Display,
-    stop: Option<fn() -> Result<()>>,
-) -> Result<()> {
+type Frame = (String, u32, Option<(Vec<u8>, usize)>);
+type VoiceTrack = webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+
+struct Peer {
+    pc: webrtc::peer_connection::RTCPeerConnection,
+    dc: Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: mpsc::Receiver<Value>,
+    video: mpsc::Receiver<Frame>,
+    audio: mpsc::Receiver<webrtc::rtp::packet::Packet>,
+    speaker: Option<Arc<VoiceTrack>>,
+}
+
+async fn answer(server: &TcpListener, call: bool) -> Result<Peer> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
+    let mut settings = webrtc::api::setting_engine::SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
     let pc = APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(media)
         .build()
         .new_peer_connection(Default::default())
@@ -1089,16 +1101,26 @@ async fn rtc(
             }
         })
     }));
-    let (events, mut rx) = mpsc::channel(16);
+    let (events, rx) = mpsc::channel(16);
     dc.on_message(Box::new(move |msg| {
         let _ = events.try_send(serde_json::from_slice::<Value>(&msg.data).unwrap());
         Box::pin(async {})
     }));
-    let (frames, mut video) = mpsc::channel(8);
+    let (frames, video) = mpsc::channel(8);
+    let (packets, audio) = mpsc::channel(64);
     pc.on_track(Box::new(move |track, _, _| {
         let frames = frames.clone();
-        Box::pin(async move {
+        let packets = packets.clone();
+        // The callback holds a single lock across all tracks. Returning
+        // immediately lets the other receiver start while this one reads.
+        tokio::spawn(async move {
             let codec = track.codec().capability.mime_type;
+            if codec.eq_ignore_ascii_case("audio/opus") {
+                while let Ok((p, _)) = track.read_rtp().await {
+                    let _ = packets.try_send(p);
+                }
+                return;
+            }
             // Decode the first complete picture at the peer. A marker bit
             // alone cannot detect a stream bound to a different monitor.
             let mut first = Some((H264Packet::default(), Vec::new()));
@@ -1122,7 +1144,8 @@ async fn rtc(
                     let _ = frames.try_send((codec.clone(), packet.header.timestamp, frame));
                 }
             }
-        })
+        });
+        Box::pin(async {})
     }));
     let (mut socket, offer) = request(server).await?;
     ensure!(
@@ -1136,9 +1159,35 @@ async fn rtc(
     );
     let sdp = offer["transport"]["sdp"].as_str().unwrap();
     ensure!(
-        sdp.contains("a=sendonly") && sdp.contains("H264/90000") && !sdp.contains("m=audio"),
+        sdp.contains("a=sendonly")
+            && sdp.contains("H264/90000")
+            && sdp.contains("m=audio") == call
+            && (!call || sdp.contains("opus/48000/2") && sdp.contains("a=sendrecv")),
         "wrong media"
     );
+    ensure!(
+        !offer.to_string().contains("prior-private-request"),
+        "prior history leaked"
+    );
+    // Bind the return track before applying the offer. A receiver-only
+    // transceiver created for the offer has no matching initial track ID.
+    let speaker = if call {
+        let track = Arc::new(VoiceTrack::new(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
+                mime_type: "audio/opus".into(),
+                channels: 2,
+                clock_rate: 48000,
+                ..Default::default()
+            },
+            "reply".into(),
+            "test".into(),
+        ));
+        let sender = pc.add_track(track.clone()).await?;
+        tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+        Some(track)
+    } else {
+        None
+    };
     pc.set_remote_description(RTCSessionDescription::offer(sdp.into())?)
         .await?;
     let mut gathered = pc.gathering_complete_promise().await;
@@ -1146,11 +1195,41 @@ async fn rtc(
         .await?;
     gathered.recv().await;
     let local = pc.local_description().await.unwrap();
+    // The data channel also has a direction. It says nothing about the
+    // microphone or speaker. Check the audio media section in isolation.
+    let audio_sdp = local.sdp.split("\r\nm=").find(|m| m.starts_with("audio "));
+    ensure!(
+        audio_sdp.is_some() == call
+            && audio_sdp.is_none_or(|m| m.lines().any(|l| l == "a=sendrecv")),
+        "peer did not negotiate the expected audio direction"
+    );
     respond(
         &mut socket,
         json!({"session":{"id":"loop"},"transport":{"type":"answer","sdp":local.sdp}}),
     )
     .await?;
+    Ok(Peer {
+        pc,
+        dc,
+        rx,
+        video,
+        audio,
+        speaker,
+    })
+}
+
+async fn rtc(
+    server: &TcpListener,
+    display: &Display,
+    stop: Option<fn() -> Result<()>>,
+) -> Result<()> {
+    let Peer {
+        pc,
+        dc,
+        mut rx,
+        mut video,
+        ..
+    } = answer(server, false).await?;
     let prompt = rx.recv().await.context("no task")?;
     ensure!(
         prompt["type"] == "input.text.append" && prompt["text"] == "inspect test desktop",
@@ -1293,6 +1372,270 @@ async fn rtc(
     );
     pc.close().await?;
     Ok(())
+}
+
+// A real WebRTC connection, but synthetic microphone and speaker. No
+// audio hardware, external service, user input or physical actions.
+mod skydive_call {
+    use super::*;
+    use cyberhand::{
+        agent::{
+            Options,
+            duplex::{self, Device},
+            interaction::{Event, Interaction},
+        },
+        config::Config,
+        session::Session,
+    };
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::time::Interval;
+    use webrtc::media::Sample;
+
+    struct Headset {
+        clock: Option<Interval>,
+        events: mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl Device for Headset {
+        fn start(&mut self) -> Result<()> {
+            assert!(self.clock.is_none());
+            let mut clock = tokio::time::interval(Duration::from_millis(40));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            self.clock = Some(clock);
+            self.events.send("opened")?;
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            if self.clock.take().is_some() {
+                let _ = self.events.send("closed");
+            }
+        }
+
+        fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+            std::task::ready!(self.clock.as_mut().unwrap().poll_tick(cx));
+            Poll::Ready(Ok(Some(std::array::from_fn(|i| {
+                let angle = (i / 2) as f32 * std::f32::consts::TAU / 40.;
+                ((angle.sin() * 12000.) as i16).to_le_bytes()[i % 2]
+            }))))
+        }
+        fn play(&mut self, pcm: Vec<u8>) -> Result<()> {
+            assert_eq!(pcm.len(), 960);
+            assert!(
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|&x| i16::from_le_bytes(x).unsigned_abs() > 1000)
+            );
+            self.events.send("playing")?;
+            Ok(())
+        }
+        fn finish(&mut self) {
+            self.events.send("drained").unwrap();
+        }
+        fn interrupt(&mut self) -> Option<Vec<u8>> {
+            self.events.send("cut").unwrap();
+            None
+        }
+        // WebRTC never fabricates item boundaries or replays local audio.
+        fn buffer(&mut self) {
+            unreachable!()
+        }
+        fn resume(&mut self) -> Vec<u8> {
+            unreachable!()
+        }
+        fn speaking(&mut self, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn commit(&mut self, _: u64) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    fn setup(home: &Path, server: &TcpListener) -> Result<(Config, Options)> {
+        let model = json!({"providers":{"test":{"models":[{
+            "id":"gpt-6.1-terra","supports_skydive":true,
+            "skydive_url":format!("http://{}/rtc",server.local_addr()?),
+            "input":["text","live_video","live_audio"],"output":["text","live_audio"]
+        }]}}});
+        fs::write(home.join("models.json"), model.to_string())?;
+        let mut config = Config::read(home)?;
+        config.cursor.enabled = Some(false);
+        config.agent.model = "test/gpt-6.1-terra".into();
+        let mut log = Session::open(
+            &home.join("agent"),
+            None,
+            false,
+            String::new(),
+            String::new(),
+        )?;
+        log.record("user", "prior-private-request")?;
+        log.record("done", "prior-private-request")?;
+        Ok((
+            config,
+            Options {
+                session: Some(log.id.clone()),
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn skydive_requires_a_separate_screen_grant_before_admission() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (_, ui) = Interaction::new(false, |_| panic!("unexpected admission"));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let result = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("live screen"));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            timeout(Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
+    async fn skydive_barge_in_during_desktop_wait() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = Interaction::new(false, |event| {
+            if let Event::Ready { accept, .. } = event {
+                accept.send(Ok(())).unwrap();
+            }
+            Ok(())
+        });
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_live_screen(),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server =
+            async {
+                let mut peer = answer(&server, true).await?;
+                ensure!(rx.recv().await == Some("opened"));
+                let (codec, _, picture) = peer.video.recv().await.context("video missing")?;
+                let (picture, gaps) = picture.context("missing H264 keyframe")?;
+                ensure!(codec.eq_ignore_ascii_case("video/H264") && gaps == 0);
+                ensure!(Decoder::new()?.decode(&picture)?.is_some());
+                ensure!(peer.rx.try_recv().is_err(), "unexpected initial text");
+                // Keep a partially streamed operation and a ready operation
+                // behind a long wait. A clear must invalidate all three.
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"preview","op":"begin"},
+                {"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":10000}},
+                {"id":"tail","op":"ready","command":{"type":"computer.sleep","ms":1}}
+            ]}).to_string()).await?;
+                while peer.audio.try_recv().is_ok() {}
+                let first = peer.audio.recv().await.context("mic missing")?;
+                let second = peer
+                    .audio
+                    .recv()
+                    .await
+                    .context("second mic packet missing")?;
+                ensure!(second.header.timestamp.wrapping_sub(first.header.timestamp) == 960);
+                // Echo the first microphone payload. This checks both codecs
+                // and both RTP clocks through the actual negotiated tracks.
+                let speaker = peer.speaker.as_ref().unwrap();
+                speaker
+                    .write_sample(&Sample {
+                        data: first.payload,
+                        duration: Duration::from_millis(20),
+                        ..Default::default()
+                    })
+                    .await?;
+                ensure!(rx.recv().await == Some("playing"));
+                while peer.audio.try_recv().is_ok() {}
+                ensure!(
+                    peer.audio.recv().await.is_some(),
+                    "mic stalled during playback"
+                );
+                let start = std::time::Instant::now();
+                peer.dc.send_text(r#"{"type":"audio_clear"}"#).await?;
+                ensure!(rx.recv().await == Some("cut"));
+                let a = peer.rx.recv().await.context("cancelled batch missing")?;
+                ensure!(
+                    a["results"][0]["code"] == "cancelled"
+                        && a["results"][1]["code"] == "cancelled",
+                    "{a}"
+                );
+                ensure!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "clear waited for desktop"
+                );
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":1}},
+                {"id":"preview","op":"ready","command":{"type":"computer.sleep","ms":1}},
+                {"id":"new","op":"ready","command":{"type":"computer.sleep","ms":1}}
+            ]}).to_string()).await?;
+                let b = peer.rx.recv().await.context("missing command results")?;
+                ensure!(
+                    b["results"][0]["code"] == "cancelled"
+                        && b["results"][1]["code"] == "cancelled"
+                        && b["results"][2]["status"] == "succeeded",
+                    "{b}"
+                );
+                speaker
+                    .write_sample(&Sample {
+                        data: second.payload,
+                        duration: Duration::from_millis(20),
+                        ..Default::default()
+                    })
+                    .await?;
+                ensure!(rx.recv().await == Some("playing"));
+                ensure!(rx.recv().await == Some("drained"));
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"end","op":"ready","command":{"type":"computer.hangup","text":"call ended"}}
+            ]}).to_string()).await?;
+                ensure!(rx.recv().await == Some("closed"));
+                let end = peer.rx.recv().await.context("final receipt missing")?;
+                ensure!(end["results"][0]["command_id"] == "end");
+                peer.pc.close().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+        let (result, ()) = timeout(Duration::from_secs(40), async {
+            tokio::try_join!(client, server)
+        })
+        .await
+        .context("Skydive call timed out")??;
+        ensure!(
+            result["completed"] == true
+                && result["actions"] == 1
+                && result["message"] == "call ended",
+            "{result}"
+        );
+        let log = fs::read_to_string(
+            home.path()
+                .join("agent/sessions")
+                .join(format!("{}.jsonl", result["session"].as_str().unwrap())),
+        )?;
+        ensure!(
+            log.contains("call ended") && !log.contains("audio/wav") && !log.contains("image/jpeg")
+        );
+        Ok(())
+    }
 }
 
 // Refuse to generate test keystrokes on a normal interactive display even
