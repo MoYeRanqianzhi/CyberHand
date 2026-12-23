@@ -1,0 +1,126 @@
+"""Turn the pointer CyberHand draws on a desktop into a solid piece of glass.
+
+The outline is the one in crates/harness/src/pointer.rs, in logical pixels:
+a tip, two wings, two notches and a tail, grown by a round 1.35 pixel join.
+Blender has no shapely or scikit-image, so the solids are built here and
+saved as plain arrays that a stage script can load without extra packages.
+"""
+
+from pathlib import Path
+import sys
+
+import numpy as np
+from scipy import ndimage, sparse
+from scipy.sparse.linalg import spsolve
+from shapely.geometry import Polygon
+from shapely import contains_xy, distance, points, prepare
+from skimage.measure import marching_cubes
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / ".cache" / "mesh"
+
+# Half of the outline, mirrored about the shaft. The y axis points down in
+# the product and up on the stage, so the sign flips once, here.
+HALF = [(0.0, -12.0), (8.2, 5.5), (1.9, 3.25), (1.9, 11.2)]
+JOIN = 1.35
+
+
+def outline(fillet=0.9):
+    """The product silhouette. A small fillet rounds the inner notches,
+    where a sharp crease in glass would collect noise instead of light."""
+    right = [(x, -y) for x, y in HALF]
+    left = [(-x, y) for x, y in reversed(right) if x]
+    body = Polygon(right + left)
+    return body.buffer(JOIN + fillet, quad_segs=64).buffer(-fillet, quad_segs=64)
+
+
+def inflate(shape, step=0.06, depth=1.9, roll=1.0):
+    """Solve for a soap film over the outline, then harden it into a lens.
+
+    The film height rises linearly from the rim, so its square root meets
+    the rim vertically: a full round edge with no seam and no medial ridge.
+    `roll` sets how quickly that edge reaches the gently domed face.
+    """
+    x0, y0, x1, y1 = shape.bounds
+    pad = 6 * step
+    xs = np.arange(x0 - pad, x1 + pad, step)
+    ys = np.arange(y0 - pad, y1 + pad, step)
+    gx, gy = np.meshgrid(xs, ys)
+    inside = contains_xy(shape, gx, gy)
+
+    # A coarse direct solve is exact enough for a smooth interior and takes
+    # a second. The rim itself comes from the true distance field below.
+    skip = 3
+    cx, cy = xs[::skip], ys[::skip]
+    mask = contains_xy(shape, *np.meshgrid(cx, cy))
+    index = -np.ones(mask.shape, int)
+    index[mask] = np.arange(mask.sum())
+    n = mask.sum()
+    j, i = np.nonzero(mask)
+    rows, cols, vals = [index[j, i]], [index[j, i]], [np.full(n, 4.0)]
+    for dj, di in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        k = index[j + dj, i + di]
+        ok = k >= 0
+        rows.append(index[j, i][ok])
+        cols.append(k[ok])
+        vals.append(np.full(ok.sum(), -1.0))
+    system = sparse.csc_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols)))
+    )
+    film = np.zeros(mask.shape)
+    film[mask] = spsolve(system, np.full(n, (skip * step) ** 2))
+    zoom = [len(ys) / len(cy), len(xs) / len(cx)]
+    grid = np.meshgrid(
+        np.arange(len(ys)) / skip, np.arange(len(xs)) / skip, indexing="ij"
+    )
+    film = ndimage.map_coordinates(film, grid, order=3, mode="nearest")
+    # The coarse mask has steps along the slanted sides. Each one would act
+    # as a tiny prism and draw its own line of light on the floor.
+    film = ndimage.gaussian_filter(film, 0.55 / step)
+
+    # An exact distance to the outline. A distance transform of the pixel
+    # mask would leave steps along the slanted sides, and polished glass
+    # shows a step of a hundredth of a pixel as a ripple in its highlight.
+    boundary = shape.boundary
+    prepare(boundary)
+    rim = distance(points(gx.ravel(), gy.ravel()), boundary).reshape(gx.shape)
+    rim = np.where(inside, rim, -rim)
+
+    edge = 1 - np.exp(-np.maximum(rim, 0) / (0.62 * roll))
+    dome = 0.74 + 0.26 * np.clip(film / film.max(), 0, 1) ** 0.6
+    square = np.where(rim > 0, depth**2 * edge * dome, depth**2 * rim / (0.62 * roll))
+
+    zs = np.arange(-depth - 4 * step, depth + 5 * step, step)
+    field = square[None] - (zs**2)[:, None, None]
+    v, f, normal, _ = marching_cubes(field.astype(np.float32), 0.0, spacing=(step,) * 3)
+    # skimage orders axes z, y, x. The stage wants x right, y up, z front.
+    v = v[:, ::-1] + [xs[0], ys[0], zs[0]]
+    normal = -normal[:, ::-1]
+    f = f[:, ::-1]
+    face = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    if (face * normal[f[:, 0]]).sum() < 0:
+        f = f[:, ::-1]
+    # The photon tracer reads the same field, so light bends in exactly the
+    # surface that the camera sees.
+    lens = dict(field=square.astype(np.float32), x0=xs[0], y0=ys[0], step=step, depth=depth)
+    return v.astype(np.float32), f.astype(np.int32), normal.astype(np.float32), lens
+
+
+def save(name, v, f, n, lens):
+    OUT.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(OUT / f"{name}.npz", v=v, f=f, n=n, **lens)
+    print(f"{name}: {len(v)} vertices, {len(f)} triangles, "
+          f"bounds {v.min(0).round(2)} {v.max(0).round(2)}")
+
+
+def build():
+    save("pointer", *inflate(outline(), 0.075, 1.9, 1.15))
+    # The colored sheet suspended inside: the same silhouette, drawn in.
+    core = outline().buffer(-0.95, quad_segs=48)
+    save("core", *inflate(core, 0.09, 0.42, 0.55))
+    # Agents appear small and many at a time. A lighter mesh is enough.
+    save("agent", *inflate(outline(), 0.16, 1.9, 1.15))
+
+
+if __name__ == "__main__":
+    sys.exit(build())
