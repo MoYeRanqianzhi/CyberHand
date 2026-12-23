@@ -2,7 +2,7 @@
 //! event. Give it the glass silhouette, independent of animated opacity,
 //! so another application can receive the very first click in the margins.
 use super::Frame;
-use crate::placement::{Footprint, GLASS_HEIGHT, Glass, center_y};
+use crate::placement::{Footprint, GLASS_HEIGHT, Glass, HistoryBar, center_y};
 use anyhow::Result;
 use std::sync::Arc;
 use winit::{dpi::PhysicalSize, window::Window};
@@ -57,6 +57,7 @@ struct Outline {
     scale: f32,
     popup: bool,
     pages: usize,
+    history: Option<HistoryBar>,
     cards: Vec<Footprint>,
     bands: Vec<Band>,
 }
@@ -66,9 +67,13 @@ impl Outline {
         let scale = frame.scale;
         let popup = frame.popup();
         let cards = frame.cards.iter().map(|c| c.footprint(frame.hovered));
+        // On a history card a longer counter or a missing player changes
+        // where a click lands. Hover and playback only repaint the same
+        // controls, so they need no native region update.
         if self.scale == scale
             && self.popup == popup
             && self.pages == frame.pages.count
+            && self.history == frame.history
             && self.cards.iter().copied().eq(cards.clone())
         {
             return None;
@@ -76,13 +81,26 @@ impl Outline {
         self.scale = scale;
         self.popup = popup;
         self.pages = frame.pages.count;
+        self.history = frame.history;
         self.cards.clear();
         self.cards.extend(cards);
-        let (glass, strip) = Glass::new(size, scale, popup).with_pages(frame.pages, scale);
+        let (glass, lenses) =
+            Glass::new(size, scale, popup).with_header(frame.pages, frame.history, scale);
         let mut bands: Vec<Band> = Vec::with_capacity(self.bands.len());
         let center = center_y(size.height, scale);
-        for y in 0..size.height as i32 {
-            if let Some(row) = glass.row(y).or_else(|| strip?.row(y)) {
+        let top = (frame.card_top() * scale).round() as i32;
+        // A single span across the header would intercept clicks in the
+        // clear space between buttons, including the absent player on
+        // text cards. Emit each lens separately in scanline order.
+        for y in 0..top {
+            for lens in lenses.iter().flatten() {
+                if let Some(row) = lens.row(y) {
+                    bands.push([row.start, y, row.end, y + 1]);
+                }
+            }
+        }
+        for y in top..size.height as i32 {
+            if let Some(row) = glass.row(y) {
                 if let Some(previous) = bands.last_mut()
                     && previous[0] == row.start
                     && previous[2] == row.end
@@ -279,6 +297,37 @@ mod tests {
             assert!(contains(wider, (scale * 185.) as i32, (scale * 15.) as i32));
             frame.pages.index = 4;
             assert!(outline.update(size, &frame).is_none());
+        }
+    }
+
+    #[test]
+    fn history_controls_leave_independent_gaps_and_keep_the_card_in_place() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let size = PhysicalSize::new((456. * scale) as u32, (280. * scale) as u32);
+            let mut outline = Outline::default();
+            let mut frame = Frame {
+                scale,
+                info: [1., 0.],
+                ..Default::default()
+            };
+            for (width, audio) in [(27., false), (27., true), (HistoryBar::MAX_TEXT, true)] {
+                frame.history = Some(HistoryBar::new(width, audio));
+                let bands = outline.update(size, &frame).unwrap();
+                let inside =
+                    |x: f32, y: f32| contains(bands, (x * scale) as i32, (y * scale) as i32);
+                // Empty playback space, corners and both gaps belong to
+                // the application behind the glass, even on first click.
+                assert!(inside(39., 23.) && inside(73., 23.) && inside(107., 23.));
+                assert!(inside(145., 23.) && inside(394., 23.));
+                assert_eq!(inside(230., 23.), width == HistoryBar::MAX_TEXT);
+                assert_eq!(inside(306., 23.), audio);
+                assert!(!inside(262., 23.) && !inside(350., 23.));
+                assert!(!inside(23., 8.) && !inside(433., 8.));
+                assert!(!inside(73., 46.) && !inside(394., 46.));
+                assert!(inside(228., 54.) && inside(416., 84.) && inside(228., 272.));
+                frame.exhibit[1] = 12.;
+                assert!(outline.update(size, &frame).is_none());
+            }
         }
     }
 

@@ -2,6 +2,12 @@
 //! It turns the blurred pixels directly beneath the type into high-contrast
 //! ink. Text contrast follows the desktop independently of the lens,
 //! including while the application waits for a fresh sample.
+//!
+//! A single letter or icon can intentionally be black on one side and
+//! white on the other. A glass surface may straddle two windows, and a
+//! color chosen for the whole glyph could disappear over either window.
+//! Evaluate the backdrop per pixel so both sides remain readable even
+//! while the underlying windows move and the UI thread is idle.
 use windows::{
     Foundation::{IPropertyValue, PropertyValue},
     Graphics::Effects::{

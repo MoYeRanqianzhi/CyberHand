@@ -5,7 +5,9 @@ use crate::{
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
     messages::{Player, Position, Review, View},
-    placement::{BOTTOM_GAP, GLASS_HEIGHT, Pages, SHADOW, monitor_at, usable},
+    placement::{
+        BOTTOM_GAP, BUTTON_RADIUS, GLASS_HEIGHT, HistoryBar, Pages, SHADOW, monitor_at, usable,
+    },
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
     thumbnail,
@@ -38,6 +40,9 @@ type Label = (Buffer, f32, f32);
 /// Shape once. Scrolling reuses glyphs and clips the body independently
 /// of the title, reply, options and footer.
 struct Document {
+    // These labels are in window coordinates. Keep them out of the
+    // card's file rows, whose final pair always belongs to the last file.
+    toolbar: Vec<Label>,
     fixed: Vec<Label>,
     close_all: Option<Label>,
     footer: Option<[Label; 2]>,
@@ -190,6 +195,7 @@ impl Document {
             top += 29.;
         }
         Self {
+            toolbar: Vec::new(),
             fixed,
             close_all: None,
             footer: wait.then(|| Hint::Ready.footer(line, scale, submit, false)),
@@ -231,7 +237,10 @@ impl Document {
     fn paint(&self, line: &mut Line, frame: &mut Frame) {
         let scale = frame.scale;
         let width = (WIDTH * scale).round() as u32;
-        let top = frame.pages.top();
+        // All card geometry, including pinned files and the scroll
+        // thumb, is body-relative. Offset the rasterized text just once
+        // so an extra strip cannot move the text off its hit targets.
+        let top = frame.card_top();
         let height = ((self.total + top) * scale).round() as u32;
         line.width = width;
         line.height = height;
@@ -245,7 +254,8 @@ impl Document {
                     .iter()
                     .chain(self.close_all.iter())
                     .chain(self.footer.iter().flatten())
-                    .map(|(b, x, y)| (b, *x, y + top)),
+                    .map(|(b, x, y)| (b, *x, y + top))
+                    .chain(self.toolbar.iter().map(|(b, x, y)| (b, *x, *y))),
             )
             .mask;
         if self.height > 0. {
@@ -279,34 +289,51 @@ impl Document {
         (self.height * self.height / (self.limit + self.height)).max(14.)
     }
 
-    fn review_footer(&mut self, line: &mut Line, frame: &mut Frame, review: &Review) {
+    fn review_toolbar(&mut self, line: &mut Line, frame: &mut Frame, review: &Review) {
+        // The shaper reports physical pixels. Use the measured width in
+        // logical units for both the lens and its native input region:
+        // font fallback and the optional session ID change that width.
         let playing = review.player.is_some();
-        let counter = review.at.label();
-        let action = match (line.chinese, review.failed, playing) {
-            (_, _, _) if !review.playable => "",
-            (true, true, _) => "重试",
-            (true, _, true) => "停止",
-            (true, _, _) => "播放",
-            (false, true, _) => "Retry",
-            (false, _, true) => "Stop",
-            (false, _, _) => "Play",
-        };
-        frame.exhibit[0] = if !review.playable {
-            -2.
-        } else if playing {
-            -4.
-        } else {
-            -3.
-        };
+        let scale = frame.scale;
+        let counter = label(
+            line,
+            scale,
+            &review.at.label(),
+            12.,
+            HistoryBar::MAX_TEXT,
+            false,
+        );
+        let width = |text: &Buffer| text.layout_runs().next().map_or(0., |r| r.line_w / scale);
+        frame.history = Some(HistoryBar::new(width(&counter), review.playable));
+        frame.exhibit[0] = if playing { -2. } else { -1. };
         // Unavailable arrows stay in place so the timeline and playback
         // buttons never move when a reader reaches either end.
         frame.exhibit[3] = f32::from(review.at.neighbor(true).is_some())
             + 2. * f32::from(review.at.neighbor(false).is_some());
-        let y = self.submit - 12.;
-        self.footer = Some([
-            (label(line, frame.scale, &counter, 12., 99., false), 145., y),
-            (label(line, frame.scale, action, 13., 55., false), 375., y),
-        ]);
+        let y = HistoryBar::HEIGHT * 0.5 - 12.;
+        self.toolbar.clear();
+        self.toolbar.push((counter, HistoryBar::COUNTER, y));
+        let zh = line.chinese;
+        // Center the caption in the remaining space to the right of the
+        // symbol. Play, Stop and Retry have different widths, but a
+        // second click at the same point must still reach the player.
+        let mut button = |x: f32, text: &str| {
+            let caption = label(line, scale, text, 13., 46., false);
+            let left = x + 9. - width(&caption) * 0.5;
+            self.toolbar.push((caption, left, y));
+        };
+        button(HistoryBar::QUOTE, if zh { "引用" } else { "Quote" });
+        if review.playable {
+            let action = match (zh, review.failed, playing) {
+                (true, true, _) => "重试",
+                (true, _, true) => "停止",
+                (true, _, _) => "播放",
+                (false, true, _) => "Retry",
+                (false, _, true) => "Stop",
+                (false, _, _) => "Play",
+            };
+            button(HistoryBar::PLAY, action);
+        }
     }
 
     fn hit(&self, [x, y]: [f32; 2], voice: bool) -> Hit {
@@ -361,17 +388,30 @@ enum Hit {
 }
 
 impl Review {
-    fn hit(&self, x: f32, dy: f32) -> Hit {
-        if (x - 44.).hypot(dy) <= 16. && self.at.neighbor(true).is_some() {
-            Hit::Older
-        } else if (x - 83.).hypot(dy) <= 16. {
-            Hit::Timeline
-        } else if (x - 122.).hypot(dy) <= 16. && self.at.neighbor(false).is_some() {
-            Hit::Newer
-        } else if (x - x.clamp(267., 308.)).hypot(dy) <= 16. {
+    fn hit(&self, x: f32, y: f32) -> Hit {
+        // The action lenses have rounded ends. Inside the shared
+        // navigation lens each icon owns its full cell so the reader
+        // can click the space between thin strokes. The counter is
+        // informational and must never advance a page.
+        let dy = y - HistoryBar::HEIGHT * 0.5;
+        let button = |center: f32| {
+            let dx = ((x - center).abs() - (HistoryBar::HALF - BUTTON_RADIUS)).max(0.);
+            dx.hypot(dy) <= BUTTON_RADIUS
+        };
+        let dx = x - HistoryBar::TIMELINE;
+        let left_cap = (dx + HistoryBar::STEP).min(0.);
+        if button(HistoryBar::QUOTE) {
             Hit::Attach
-        } else if self.playable && (x - x.clamp(348., 410.)).hypot(dy) <= 16. {
+        } else if self.playable && button(HistoryBar::PLAY) {
             Hit::Replay
+        } else if left_cap.hypot(dy) > BUTTON_RADIUS || dx > HistoryBar::STEP + BUTTON_RADIUS {
+            Hit::None
+        } else if dx.abs() <= BUTTON_RADIUS {
+            Hit::Timeline
+        } else if dx < 0. && self.at.neighbor(true).is_some() {
+            Hit::Older
+        } else if dx > 0. && self.at.neighbor(false).is_some() {
+            Hit::Newer
         } else {
             Hit::None
         }
@@ -777,27 +817,21 @@ impl Window {
             } else {
                 0.
             };
-        let extra = if review.is_some() { 46. } else { pages.top() };
+        // Size the document with the strip already reserved. Adding the
+        // strip after wrapping could put the first row above the monitor
+        // on a small display. History has no answer row or submit footer.
+        let extra = if review.is_some() {
+            HistoryBar::HEIGHT
+        } else {
+            pages.top()
+        };
         let available = (b - t) as f32 / scale - bottom - extra;
         let mut page = Document::new(&mut line, scale, card, wait, photo_height, available);
         if (page.total + extra + bottom) * scale > (b - t) as f32 {
             scale = (b - t) as f32 / (page.total + extra + bottom + 1.);
             page = Document::new(&mut line, scale, card, wait, photo_height, available);
         }
-        if review.is_some() {
-            page.total += extra;
-            page.submit = page.total - 35.;
-            let (title, x) = if line.chinese {
-                ("引用", 282.)
-            } else {
-                ("Quote", 277.)
-            };
-            page.fixed.push((
-                label(&mut line, scale, title, 13., 45., false),
-                x,
-                page.submit - 12.,
-            ));
-        } else {
+        if review.is_none() {
             page.header(&mut line, scale, pages);
         }
         page.offset = offset.min(page.limit);
@@ -815,12 +849,12 @@ impl Window {
             ..Default::default()
         };
         if let Some(review) = &review {
-            page.review_footer(&mut line, &mut frame, review);
+            page.review_toolbar(&mut line, &mut frame, review);
         }
         page.paint(&mut line, &mut frame);
         let mut editor = Reply::new(&mut line, scale);
         let last_row = page.first + (page.rows.saturating_sub(1) as f32) * ROW_STEP;
-        editor.origin[1] = ((pages.top() + last_row - 13.) * scale).round() as u32;
+        editor.origin[1] = ((frame.card_top() + last_row - 13.) * scale).round() as u32;
         Ok(Self {
             previous: None,
             surface: None,
@@ -928,8 +962,11 @@ impl Window {
 
     fn refresh_replay(&mut self) {
         if let Some(review) = &self.review {
+            // Reuse the surface and scroll position through playback
+            // changes. Remapping glass here would also recapture the
+            // desktop and disturb keyboard focus on every toggle.
             self.page
-                .review_footer(&mut self.line, &mut self.frame, review);
+                .review_toolbar(&mut self.line, &mut self.frame, review);
             self.repaint_body();
         }
     }
@@ -1082,6 +1119,9 @@ impl Window {
         } else {
             &mut self.page.body
         };
+        // Both layouts end in (file name, action) pairs. Counting back
+        // avoids depending on how many text or table rows preceded them.
+        // Toolbar captions live separately so feedback stays on this file.
         let action = labels.len() - 2 * (self.page.files.len() - index) + 1;
         labels[action].0 = label(&mut self.line, self.frame.scale, text, 12., 98., false);
         self.repaint_body();
@@ -1160,7 +1200,10 @@ impl Window {
                 self.x = position.x as f32;
                 let pages = self.frame.pages;
                 let y = position.y as f32 / self.frame.scale;
-                self.y = y - pages.top();
+                // Preserve the window position for the floating strip.
+                // A negative body y still matters during a scrollbar drag
+                // that leaves the card and crosses the gap above it.
+                self.y = y - self.frame.card_top();
                 if self.pressed == Hit::Scroll {
                     self.drag_scrollbar();
                     return Ok(Decision::Stay);
@@ -1173,9 +1216,9 @@ impl Window {
                 } else if pages.count > 1 && (x - x.clamp(285., 339.)).hypot(self.y - 38.) <= 14. {
                     Hit::CloseAll
                 } else if let Some(review) = &self.review
-                    && (self.y - self.page.submit).abs() <= 16.
+                    && self.y < 0.
                 {
-                    review.hit(x, self.y - self.page.submit)
+                    review.hit(x, y)
                 } else {
                     self.page.hit([x, self.y], self.voice != Voice::Unavailable)
                 };

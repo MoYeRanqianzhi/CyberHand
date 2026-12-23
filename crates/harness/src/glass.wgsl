@@ -18,6 +18,7 @@ struct Frame {
     light: vec3f, stale: f32,
     viewport: vec2f, matte: f32, pageTop: f32,
     pages: vec4f, // visible cells, local selection, overflow bits, pitch
+    history: vec4f, // navigation bounds, optional playback center, action half-width
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -63,6 +64,16 @@ fn bell(x: f32) -> f32 {
 
 fn luminance(c: vec3f) -> f32 {
     return dot(c, vec3f(.2126, .7152, .0722));
+}
+
+// A single glyph or icon may deliberately be partly white and partly
+// dark. The glass has no solid text background, so a stroke can cross
+// from a bright window into a dark one. A single color chosen for the
+// whole control would hide part of the stroke. Use the same .47 midpoint
+// as the live desktop contrast brush. Smooth the mask edges independently
+// so thin strokes need not fade through gray at a background boundary.
+fn popupInk(transmitted: vec3f) -> vec3f {
+    return select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(transmitted) > .47);
 }
 
 fn behind(uv: vec2f) -> vec3f {
@@ -715,28 +726,79 @@ fn options(q: vec2f, base: vec4f, rows: f32, preview: bool) -> vec4f {
     return layer;
 }
 
-// Nodes and chevrons share the same scale as the native click regions.
-// The two endpoint bits correspond to older and newer respectively.
-fn historyNavigation(q: vec2f, base: vec4f) -> vec4f {
-    let delta = q - vec2f(83., u.gesture.y);
-    let col = clamp(round(delta.x / 39.), -1., 1.);
-    let pt = delta - vec2f(col * 39., 0.);
-    if length(pt) > 19. { return base; }
-    let isList = col == 0.;
-    let enabled = isList || (u32(u.exhibit.w) & select(1u, 2u, col > 0.)) != 0u;
-    let index = select(select(10., 11., col > 0.), 8., isList);
-    let lit = u.exhibit.y == index;
-    let lens = highlight(base, length(pt)-16., .5-pt.y/32., lit);
-    var layer = mix(base, lens, select(.4, 1., enabled));
-    var glyph = segment(vec2f(pt.x * col,abs(pt.y)),vec2f(-2.5,5.), vec2f(2.5,0.)) - 1.;
-    if isList {
-        let line = pt - vec2f(0., clamp(round(pt.y / 5.5), -1., 1.) * 5.5);
-        let node = length(line + vec2f(6.,0.)) - 1.45;
-        let bar = segment(line, vec2f(-1.9,0.), vec2f(6.5,0.)) - .86;
-        glyph = min(node, bar);
+// The navigation lens and the two action lenses share the card's
+// contrast mask. Their silhouettes also bound the native input region.
+// The counter can grow without displacing the arrows or the actions.
+fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
+    let point = pixel / u.scale;
+    // The two outer controls mirror each other's inset. The optional
+    // player grows inward so the quote target stays under the pointer
+    // when the reader alternates between pictures and recordings.
+    let radius = u.buttonRadius;
+    let actionWidth = u.history.w;
+    let quoteX = u.pixels.x / u.scale - u.history.x - actionWidth;
+    let nav = point.x < u.history.y + 1.;
+    let quote = point.x > quoteX - actionWidth - 1.;
+    if !nav && !quote && u.history.z == 0. { return vec4f(0.); }
+    let center = select(select(u.history.z, quoteX, quote), (u.history.x + u.history.y)*.5, nav);
+    let halfWidth = select(actionWidth, (u.history.y - u.history.x)*.5, nav);
+    let p = point - vec2f(center, u.pageTop*.5);
+    let normal = p - vec2f(clamp(p.x, radius - halfWidth, halfWidth - radius), 0.);
+    let d = length(normal) - radius;
+    if d > 1. { return vec4f(0.); }
+    var coverage = textureLoad(ink, vec2i(pixel), 0).r;
+    var hover = 0.;
+    var accent = 0.;
+    let playing = u.exhibit.x == -2.;
+    if nav {
+        let dx = point.x - u.history.x;
+        let col = clamp(floor(dx / (2.*radius)), 0., 2.) - 1.;
+        let pt = vec2f(dx - (3. + col * 2.)*radius, p.y);
+        let isList = col == 0.;
+        let enabled = isList || (u32(u.exhibit.w) & select(1u, 2u, col > 0.)) != 0u;
+        let index = select(select(10., 11., col > 0.), 8., isList);
+        if enabled && u.exhibit.y == index { hover = inside(length(pt) - 13.); }
+        var glyph = segment(vec2f(pt.x * col, abs(pt.y)), vec2f(-2.3, 4.6), vec2f(2.3, 0.)) - .96;
+        if isList {
+            let line = pt - vec2f(0., clamp(round(pt.y / 5.), -1., 1.) * 5.);
+            let node = length(line + vec2f(5.8, 0.)) - 1.24;
+            let bar = segment(line, vec2f(-1.9, 0.), vec2f(6., 0.)) - .82;
+            glyph = min(node, bar);
+        }
+        let divider = box(vec2f(dx - radius * 6., p.y), vec2f(.48, 7.), .48);
+        coverage = max(max(coverage * .90, inside(divider)*.20),
+                       inside(glyph) * select(.26, .93, enabled));
+    } else {
+        let icon = p + vec2f(20., 0.);
+        if quote {
+            coverage = max(coverage, .91 * inside(quoteMark(icon/.55)*.55));
+        } else {
+            let triangle = max(-icon.x-3.1, .49*icon.x + .87*abs(icon.y)-2.7);
+            accent = inside(select(triangle, box(icon, vec2f(4.4), 1.45), playing));
+        }
+        if u.exhibit.y == select(9., 12., quote) { hover = 1.; }
     }
-    layer = coat(layer, vec3f(.07,.14,.31), .62*bell(glyph/1.6));
-    return coat(layer, vec3f(.89,.96,1.), inside(glyph) * select(.28,.98,enabled));
+    // The live compositor supplies contrast for the mask. Leave the
+    // colored play/stop symbol in the glass pass so the mask cannot
+    // replace its state color when a window moves underneath it.
+    if mask { return vec4f(coverage); }
+    let uv = pixel / u.pixels;
+    let n = normal / max(.001, length(normal));
+    var transmitted = vec3f(0.);
+    if u.desktopBlend < .5 {
+        // The smaller lens rolls off over a shorter distance than the card.
+        transmitted = behind(uv - (n * bell(d / 3.5) * 6. + p * .02) * u.scale / u.pixels);
+    }
+    let base = vec4f(transmitted, 1.) * select(.88, 0., u.desktopBlend > .5);
+    var lens = polishedRim(base, p, n, d, vec3f(0.));
+    lens = coat(lens, vec3f(.86,.93,1.), .065 + .17 * hover);
+    lens = coat(lens, vec3f(.09,.13,.26), .07 * hover);
+    let tone = select(vec3f(.26,.47,.92), vec3f(.96,.32,.44), playing);
+    lens = coat(lens, tone, accent);
+    if u.desktopBlend < .5 {
+        lens = coat(lens, popupInk(transmitted), coverage);
+    }
+    return resolveGlass(lens * inside(d), uv, inside(d));
 }
 
 // A separate little lens sits above the card. Its end markers shrink
@@ -816,28 +878,6 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
         let pos = q - vec2f(436., u.exhibit.z);
         layer = coat(layer,shadow,.34*inside(box(pos,vec2f(1.5,u.gesture.w),1.5)));
     }
-    // History reuses the result glass and never the live answer controls.
-    // Navigation stays fixed while the document scrolls underneath.
-    if u.exhibit.x <= -2. {
-        layer = historyNavigation(q, layer);
-        let quote = q - vec2f(287.5, u.gesture.y);
-        layer = highlight(layer, box(quote, vec2f(36.5,16.),16.),
-                          clamp(.5 - quote.y/32.,0.,1.), u.exhibit.y == 12.);
-        let mark = quoteMark((quote + vec2f(20.5,0.)) / .58) * .58;
-        layer = coat(layer, shadow, .42*bell(mark/1.6));
-        layer = coat(layer, vec3f(.57,.75,1.), inside(mark));
-        if u.exhibit.x <= -3. {
-            let play = q - vec2f(379., u.gesture.y);
-            let playing = u.exhibit.x == -4.;
-            layer = highlight(layer, box(play, vec2f(47.,16.),16.),
-                              clamp(.5 - play.y/32.,0.,1.), playing || u.exhibit.y == 9.);
-            let point = play + vec2f(24.,0.);
-            let triangle = max(-point.x-3.6, .49*point.x+.87*abs(point.y)-2.85);
-            let icon = select(triangle, box(point,vec2f(4.6),1.5), playing);
-            layer = coat(layer,shadow,.35*bell(icon/1.6));
-            layer = coat(layer,select(vec3f(.23,.49,.88),vec3f(.95,.39,.5),playing),inside(icon));
-        }
-    }
     return layer;
 }
 
@@ -847,8 +887,12 @@ fn details(frag: vec2f) -> vec4f {
     let extent = u.pixels / u.scale - vec2f(0.,u.pageTop);
     let mask = frag.y >= u.pixels.y;
     let pixel = frag - vec2f(0., select(0., u.pixels.y, mask));
+    // The lower half of a live surface stores coverage for the same
+    // desktop pixels as the upper half. Remove that offset before testing
+    // the header, or the compositor would lose its text and arrow masks.
     let q = pixel / u.scale - vec2f(0.,u.pageTop);
     if q.y < 0. {
+        if u.history.y > 0. { return historyBar(pixel, mask); }
         if mask { return vec4f(0.); }
         return pageStrip(q - vec2f(extent.x*.5,-u.pageTop*.5),pixel/u.pixels);
     }
@@ -936,8 +980,7 @@ fn details(frag: vec2f) -> vec4f {
         }
     }
     if u.desktopBlend > .5 { return layer; }
-    let inkColor = select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(split) > .47);
-    return coat(layer, inkColor, coverage);
+    return coat(layer, popupInk(split), coverage);
 }
 
 // A frozen desktop stays at 1:1. Selection and crosshair use physical

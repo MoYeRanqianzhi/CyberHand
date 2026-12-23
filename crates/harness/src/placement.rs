@@ -39,6 +39,9 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    // An odd number keeps the selected marker centered while there are
+    // pages on both sides. Cap the strip at nine so its hit areas can
+    // keep the same pitch even with hundreds of open notices.
     const SLOTS: usize = 9;
     const STEP: f32 = 22.;
 
@@ -46,6 +49,8 @@ impl Pages {
         if self.count > 1 { 30. } else { 0. }
     }
 
+    // Pin the range at either end instead of leaving blank cells. This
+    // is the index in the complete stack, shared by painting and clicks.
     fn first(self) -> usize {
         self.index
             .saturating_sub(Self::SLOTS / 2)
@@ -78,6 +83,8 @@ impl Pages {
 
     pub fn uniforms(self) -> [f32; 4] {
         let first = self.first();
+        // The shader sees only the visible cells. Distinguish a true
+        // endpoint from an edge with more notices beyond the viewport.
         let clipped = u8::from(first > 0) + 2 * u8::from(first + self.slots() < self.count);
         [
             self.slots() as f32,
@@ -89,6 +96,51 @@ impl Pages {
 
     pub fn hover(self, index: usize) -> f32 {
         100. + (index - self.first()) as f32
+    }
+}
+
+/// History has its own floating controls. Both ends stay anchored when
+/// a recording adds a playback button or the counter gains a session ID.
+/// Only the right end of the navigation capsule follows the shaped text.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct HistoryBar {
+    end: f32,
+    playable: bool,
+}
+
+impl HistoryBar {
+    // Leave space on both sides of a 34-DIP lens. The lower clearance
+    // and the card's own inset create an actual click-through gap.
+    pub const HEIGHT: f32 = 46.;
+    const LEFT: f32 = 22.;
+    const GAP: f32 = 8.;
+    pub const HALF: f32 = 40.;
+    pub const QUOTE: f32 = crate::show::WIDTH - Self::LEFT - Self::HALF;
+    pub const PLAY: f32 = Self::QUOTE - Self::HALF * 2. - Self::GAP;
+    pub const TIMELINE: f32 = Self::LEFT + BUTTON_RADIUS * 3.;
+    pub const STEP: f32 = BUTTON_RADIUS * 2.;
+    pub const COUNTER: f32 = Self::LEFT + Self::STEP * 3. + 12.;
+    // Reserve the playback slot even for text. A wide translated label
+    // or a long cross-session counter must never cover a neighboring
+    // action. Keep the trailing padding outside the text shaper's budget.
+    pub const MAX_TEXT: f32 = Self::PLAY - Self::HALF - Self::GAP - Self::COUNTER - 14.;
+
+    pub fn new(width: f32, playable: bool) -> Self {
+        Self {
+            end: Self::COUNTER + width.min(Self::MAX_TEXT) + 14.,
+            playable,
+        }
+    }
+
+    pub fn uniforms(self) -> [f32; 4] {
+        // Zero is outside the glass and therefore unambiguous for a
+        // missing recording. A text-only narration has no play target.
+        [
+            Self::LEFT,
+            self.end,
+            if self.playable { Self::PLAY } else { 0. },
+            Self::HALF,
+        ]
     }
 }
 
@@ -122,25 +174,49 @@ pub struct Glass {
 }
 
 impl Glass {
-    /// Both silhouettes use the same physical origin as the shader. Keep
-    /// the main card bottom fixed when the second notice adds the strip.
-    pub fn with_pages(mut self, pages: Pages, scale: f32) -> (Self, Option<Self>) {
-        if pages.count < 2 {
-            return (self, None);
-        }
-        let lift = pages.top() * 0.5 * scale;
+    /// Keep the card bottom fixed. Separate lenses are ordered by x so
+    /// the native region can leave the desktop between them interactive.
+    pub fn with_header(
+        mut self,
+        pages: Pages,
+        history: Option<HistoryBar>,
+        scale: f32,
+    ) -> (Self, [Option<Self>; 3]) {
+        let mut lenses = [None; 3];
+        let lift = if let Some(bar) = history {
+            let y = HistoryBar::HEIGHT * 0.5 * scale;
+            let capsule = |center: f32, half: f32| Self {
+                center: [center * scale, y],
+                half: [half * scale, BUTTON_RADIUS * scale],
+                radius: BUTTON_RADIUS * scale,
+            };
+            lenses[0] = Some(capsule(
+                (HistoryBar::LEFT + bar.end) * 0.5,
+                (bar.end - HistoryBar::LEFT) * 0.5,
+            ));
+            lenses[1] = bar
+                .playable
+                .then(|| capsule(HistoryBar::PLAY, HistoryBar::HALF));
+            lenses[2] = Some(capsule(HistoryBar::QUOTE, HistoryBar::HALF));
+            y
+        } else if pages.count > 1 {
+            let y = pages.top() * 0.5 * scale;
+            lenses[0] = Some(Self {
+                center: [self.center[0], y],
+                half: [
+                    (pages.slots() as f32 * Pages::STEP * 0.5 + 6.) * scale,
+                    12. * scale,
+                ],
+                radius: 12. * scale,
+            });
+            y
+        } else {
+            return (self, lenses);
+        };
         self.center[1] += lift;
         self.half[1] -= lift;
         self.radius = self.radius.min(self.half[1]);
-        let strip = Self {
-            center: [self.center[0], lift],
-            half: [
-                (pages.slots() as f32 * Pages::STEP * 0.5 + 6.) * scale,
-                12. * scale,
-            ],
-            radius: 12. * scale,
-        };
-        (self, Some(strip))
+        (self, lenses)
     }
 
     pub fn new(size: PhysicalSize<u32>, scale: f32, popup: bool) -> Self {

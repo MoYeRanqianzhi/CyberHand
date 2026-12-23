@@ -834,6 +834,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     assert control("messages", "--all-sessions")["messages"] == entries
     assert control("messages", message_id, "--all-sessions")["message"] == original
     if isinstance(desk, Xvfb):
+        def click_card(x, y):
+            assert focused(card)
+            left, top, width, _ = desk.editor()
+            scale = width / 456
+            assert send("--no-cursor", "click", str(left + round(x * scale)),
+                        str(top + round(y * scale)))["status"] == "ok"
+
         # The scope selector stays usable on an empty pin. Moving through
         # older questions must never reopen a reply or change that pin.
         control("shortcut", "attach", "default", "--temporary")
@@ -853,6 +860,22 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert not control("status")["waiting_for_reply"] and pin() == fresh
         gesture("press", "esc", card)
         until(lambda: control("status")["timeline"] == "all" and focused(), "lost timeline scope")
+        # The floating controls stay above both short and tall messages.
+        # A quoted past question is an attachment, never a new reply.
+        gesture("press", "enter")
+        until(lambda: focused(card), "selected history card did not reopen")
+        for x, expected in [(39, message_id), (107, newest)]:
+            click_card(x, 23)
+            until(lambda: control("status")["message_id"] == expected and focused(card),
+                  "floating arrow did not navigate")
+        click_card(394, 23)
+        until(lambda: control("status")["attachments"] == 1 and focused(), "quote did not attach")
+        gesture("press", "ctrl+z")
+        until(lambda: not control("status")["attachments"], "could not undo floating quote")
+        control("messages", newest, "--open", "--all-sessions")
+        until(lambda: focused(card), "missing history detail")
+        click_card(73, 23)
+        until(lambda: control("status")["timeline"] == "all" and focused(), "lost timeline on click")
         gesture("press", "tab")
         until(lambda: control("status")["timeline"] == "current", "did not return to the empty pin")
         gesture("press", "alt+shift+x")
@@ -1190,13 +1213,6 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
                 return (s["show_count"], s["show_index"], s["show_hidden"], s["show_visible"]) == (
                     count, page, hidden, bool(count) and not hidden)
             until(matches, f"expected {count} open cards, page {page}, hidden={hidden}")
-
-        def click_card(x, y):
-            assert focused(card)
-            left, top, width, _ = desk.editor()
-            scale = width / 456
-            assert send("--no-cursor", "click", str(left + round(x * scale)),
-                        str(top + round(y * scale)))["status"] == "ok"
 
         # Arrivals stay passive until the user starts reading. A new
         # result must not move a reader off the middle of the stack.
@@ -1830,6 +1846,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
             assert control("messages", speech["id"], "--play")["replaying"]
             until(lambda: focused(card), "replay card did not open")
             until(lambda: not control("status")["replaying"], "replay did not finish")
+            click_card(306, 23)
+            until(lambda: control("status")["replaying"], "floating play button missed")
+            click_card(306, 23)
+            until(lambda: not control("status")["replaying"], "floating stop button missed")
             gesture("press", "space", card)
             until(lambda: control("status")["replaying"], "space did not replay")
             gesture("press", "alt+h", card)

@@ -561,6 +561,71 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn history_lenses_keep_their_gaps_and_follow_local_contrast() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Rgba8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let (w, h) = (crate::show::WIDTH as u32, 180);
+    let mut line = Line::new(w, 1.);
+    line.width = w;
+    line.height = h;
+    line.mask = vec![0; (w * h) as usize];
+    // A solid stroke straddles a desktop edge. Both halves should remain
+    // legible, even though they belong to the same letter.
+    let at = |x: u32, y: u32| (y * w + x) as usize;
+    for y in 17..30 {
+        line.mask[at(400, y)] = 255;
+    }
+    let bg = Backdrop {
+        width: 1,
+        height: h,
+        rgba: (0..h)
+            .flat_map(|y| if y < 22 { [0, 0, 0, 255] } else { [255; 4] })
+            .collect(),
+    };
+    let renderer = Renderer::new(gpu, &line, &bg);
+    for blend in [DesktopBlend::Alpha, DesktopBlend::Live] {
+        let height = if blend == DesktopBlend::Live {
+            h * 2
+        } else {
+            h
+        };
+        let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, height, format);
+        let mut frame = Frame {
+            scale: 1.,
+            blend,
+            info: [1., 0.],
+            exhibit: [-1., 0., 0., 3.],
+            history: Some(HistoryBar::new(27., false)),
+            ..Default::default()
+        };
+        let card = target.draw(&renderer, &frame)?.to_vec();
+        let alpha = |x, y| card[at(x, y) * 4 + 3];
+        assert!(alpha(73, 23) > 0 && alpha(394, 23) > 0);
+        assert!(alpha(228, 23) == 0 && alpha(306, 23) == 0 && alpha(394, 43) == 0);
+        if blend == DesktopBlend::Live {
+            // The system compositor colors the entire stroke in real time.
+            assert!((17..30).all(|y| alpha(400, h + y) == 255));
+        } else {
+            assert!(card[at(400, 18) * 4] > 220 && card[at(400, 28) * 4] < 36);
+        }
+        frame.history = Some(HistoryBar::new(27., true));
+        let speech = target.draw(&renderer, &frame)?;
+        assert!(speech[at(306, 23) * 4 + 3] > 0 && speech[at(350, 23) * 4 + 3] == 0);
+        // Only the header knows whether this message has a recording.
+        // A byte comparison catches even a one-pixel shift of the body.
+        let body = at(0, HistoryBar::HEIGHT as u32) * 4;
+        let bottom = at(0, h) * 4;
+        assert_eq!(card[body..bottom], speech[body..bottom]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());

@@ -4,8 +4,8 @@ use crate::{
     glass::Backdrop,
     input::{Action, Line, MAX_FILES, VoiceUi},
     placement::{
-        BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, MAX_CARDS,
-        POPUP_CORNER, POPUP_INSET, SHADOW, SPEECH_OFFSET, center_y, text_origin,
+        BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, HistoryBar,
+        MAX_CARDS, POPUP_CORNER, POPUP_INSET, SHADOW, SPEECH_OFFSET, center_y, text_origin,
     },
     thumbnail::SIDE,
 };
@@ -527,10 +527,18 @@ pub struct Frame {
     // Only live results carry page state. The history browser has its
     // own navigation and never participates in the unread count.
     pub pages: crate::placement::Pages,
+    pub history: Option<HistoryBar>,
+    // Popups share two uniform rows because only one surface type is
+    // drawn per pass. In a result, exhibit holds the mode (-1 for a
+    // document, -2 during replay), hover ID, thumb center and enabled
+    // arrow bits. Gesture holds the reply row count, submit y, microphone
+    // state and thumb half-height. Zero rows keep even an archived
+    // question read-only. Playback changes the icon without moving it.
+    //
     // The preview uses logical pixels relative to its own window. A
     // separate press origin keeps an expanding ring fixed during motion.
-    pub exhibit: [f32; 4], // selected option, hovered target, tip x/y
-    pub gesture: [f32; 4], // press x/y, remaining life, pointer visible
+    pub exhibit: [f32; 4], // preview: selected option, hovered target, tip x/y
+    pub gesture: [f32; 4], // preview: press x/y, remaining life, pointer visible
     // Light coordinates are relative to the center of the visible
     // capsule. A stale sample must never follow a moving window.
     pub light: [f32; 3],
@@ -538,6 +546,17 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The floating strip is outside the document. Use one logical origin
+    /// for the glyph mask, photo, scrollbar and pointer so switching between
+    /// a live notice and a history card cannot offset clicks by a strip.
+    pub fn card_top(&self) -> f32 {
+        if self.history.is_some() {
+            HistoryBar::HEIGHT
+        } else {
+            self.pages.top()
+        }
+    }
+
     // The first coordinate is the content inset in popups. A zero
     // selects the editor path in both the shader and the native region.
     fn popup(&self) -> bool {
@@ -558,9 +577,10 @@ pub struct Renderer {
     photos: Texture,
 }
 
-// Thirteen aligned rows followed by eight vec4s of microphone levels precede
-// the per-attachment array in the shader.
-const PARAMS: usize = 52;
+// Keep the floating controls in fixed, aligned rows even when absent.
+// WGSL locates the eight microphone vectors and all attachment records
+// by byte offset, so omitting an empty row would shift every later field.
+const PARAMS: usize = 56;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
 
@@ -1043,7 +1063,7 @@ impl Renderer {
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
         let mut data = [0.; FRAME_FLOATS];
-        data[..PARAMS - 4].copy_from_slice(&[
+        data[..PARAMS - 8].copy_from_slice(&[
             width as f32,
             height as f32,
             f.scale,
@@ -1095,9 +1115,12 @@ impl Renderer {
             x as f32,
             y as f32,
             u8::from(f.matte) as f32,
-            f.pages.top(),
+            f.card_top(),
         ]);
-        data[PARAMS - 4..PARAMS].copy_from_slice(&f.pages.uniforms());
+        data[PARAMS - 8..PARAMS - 4].copy_from_slice(&f.pages.uniforms());
+        if let Some(bar) = f.history {
+            data[PARAMS - 4..PARAMS].copy_from_slice(&bar.uniforms());
+        }
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
             .queue
