@@ -53,6 +53,7 @@ struct Record<T> {
     login: T,
 }
 
+#[derive(Clone)]
 pub(super) struct Store {
     path: PathBuf,
     binding: [u8; 32],
@@ -121,7 +122,7 @@ impl Store {
     // Serializing the read-refresh-replace sequence across processes
     // prevents two consumers from redeeming a rotating refresh token.
     // Interactive changes fail promptly when another sign-in is active.
-    pub async fn lock(&self, wait: bool) -> Result<Writer<'_>> {
+    pub async fn lock(&self, wait: bool) -> Result<Writer> {
         let dir = self.path.parent().unwrap();
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -138,8 +139,8 @@ impl Store {
             match lock.try_lock() {
                 Ok(()) => {
                     return Ok(Writer {
-                        store: self,
-                        _lease: lock,
+                        store: self.clone(),
+                        lease: lock,
                     });
                 }
                 Err(fs::TryLockError::WouldBlock) if wait && Instant::now() < deadline => {
@@ -176,12 +177,20 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Writer<'a> {
-    store: &'a Store,
-    _lease: File,
+pub(super) struct Writer {
+    store: Store,
+    lease: File,
 }
 
-impl Writer<'_> {
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // Release explicitly. On Unix a child between fork and exec may
+        // still hold a duplicate of the underlying open file description.
+        let _ = self.lease.unlock();
+    }
+}
+
+impl Writer {
     /// Sign-out atomically replaces the selected record with JSON null.
     /// Never truncate a live file or follow a link while writing a token.
     pub fn save(&self, login: Option<&Login>) -> Result<()> {

@@ -2850,6 +2850,14 @@ enum Operation {
 /// Run Harness on the main thread. Handle aliases and skills before
 /// connecting to the display or touching a running instance.
 pub fn run() -> Result<()> {
+    let result = run_app();
+    // Drop the editor and its cancellation senders before waiting for a
+    // refresh that may have outlived a dismissed profile check or call.
+    cyberhand::agent::skydive::account::finish_refreshes();
+    result
+}
+
+fn run_app() -> Result<()> {
     let Args {
         background,
         command,

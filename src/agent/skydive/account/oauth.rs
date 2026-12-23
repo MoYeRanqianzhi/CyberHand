@@ -1,14 +1,23 @@
 //! Native public-client grants. Authorization, device and token URLs
 //! come from a pinned issuer. Neither login nor refresh uses a browser
 //! session, cookies, or credentials imported from another application.
-use super::{Model, Store, body, callback::Browser, http, http_endpoint, now, store::Login};
+use super::{
+    HTTP_TIMEOUT, Model, Store, body,
+    callback::Browser,
+    http, http_endpoint, now,
+    store::{Login, Writer},
+};
 use crate::config::SkydiveOAuth;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    runtime::Builder,
+    sync::{Semaphore, oneshot},
+    time::{sleep, timeout},
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -115,9 +124,8 @@ impl<'a> Issuer<'a> {
         })
     }
 
-    async fn post(&self, url: &Url, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
-        let response = self
-            .client
+    async fn post(client: &Client, url: &Url, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
+        let response = client
             .post(url.clone())
             .form(fields)
             .send()
@@ -145,18 +153,18 @@ impl<'a> Issuer<'a> {
                         device_available: self.device.is_some(),
                     })? {
                         let code = browser.code(self).await?;
-                        let response = self
-                            .post(
-                                &self.token,
-                                &[
-                                    ("grant_type", "authorization_code"),
-                                    ("client_id", &self.registration.client_id),
-                                    ("redirect_uri", &browser.redirect),
-                                    ("code", &code),
-                                    ("code_verifier", &browser.verifier),
-                                ],
-                            )
-                            .await?;
+                        let response = Self::post(
+                            &self.client,
+                            &self.token,
+                            &[
+                                ("grant_type", "authorization_code"),
+                                ("client_id", &self.registration.client_id),
+                                ("redirect_uri", &browser.redirect),
+                                ("code", &code),
+                                ("code_verifier", &browser.verifier),
+                            ],
+                        )
+                        .await?;
                         return token_response(response);
                     }
                     ensure!(self.device.is_some(), "Skydive browser unavailable");
@@ -173,7 +181,7 @@ impl<'a> Issuer<'a> {
         if !self.registration.scope.is_empty() {
             fields.push(("scope", &self.registration.scope));
         }
-        let (status, challenge) = self.post(url, &fields).await?;
+        let (status, challenge) = Self::post(&self.client, url, &fields).await?;
         ensure!(status == 200, "Skydive device login refused");
         let verify = endpoint(
             &self.base,
@@ -246,29 +254,88 @@ impl<'a> Issuer<'a> {
         .context("Skydive sign-in expired")?
     }
 
-    async fn renew(&self, previous: &Login) -> Result<Option<Login>> {
+    async fn renew(self, previous: Login, writer: Writer) -> Result<Login> {
+        // A refresh grant can be consumed before the response arrives.
+        // From dispatch to atomic replacement the lease must survive
+        // cancellation of the lookup and destruction of its Tokio runtime.
+        // No discovery, usage query or call runs on this worker.
+        let permit = REFRESHES.acquire().await?;
+        let (send, receive) = oneshot::channel();
+        let token = self.token;
+        let client_id = self.registration.client_id.clone();
+        std::thread::Builder::new()
+            .name("skydive-refresh".into())
+            .spawn(move || {
+                let _permit = permit;
+                if send.is_closed() {
+                    return;
+                }
+                let result = Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|rt| rt.block_on(Self::exchange(token, client_id, previous, writer)));
+                let _ = send.send(result);
+            })?;
+        receive.await.context("Skydive refresh stopped")?
+    }
+
+    async fn exchange(
+        token: Url,
+        client_id: String,
+        previous: Login,
+        writer: Writer,
+    ) -> Result<Login> {
+        // A pooled connection from metadata discovery would depend on the
+        // caller's reactor. Create this one on the independent runtime.
+        let (_, local) = http_endpoint(token.as_str())?;
         let refresh = previous
             .refresh
             .as_deref()
             .context("Skydive sign-in required")?;
-        let response = self
-            .post(
-                &self.token,
-                &[
-                    ("grant_type", "refresh_token"),
-                    ("client_id", &self.registration.client_id),
-                    ("refresh_token", refresh),
-                ],
-            )
-            .await?;
+        let response = Self::post(
+            &http(local)?,
+            &token,
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &client_id),
+                ("refresh_token", refresh),
+            ],
+        )
+        .await?;
         // Only an explicit rejection of the refresh grant invalidates
         // the saved login. A timeout, issuer outage, or malformed reply
         // leaves it in place for a later attempt.
         if matches!(response.0, 400 | 401) && response.1["error"] == "invalid_grant" {
-            return Ok(None);
+            writer.save(None)?;
+            bail!("Skydive sign-in required");
         }
         let data = token_response(response)?;
-        grant(&data, Some(previous)).map(Some)
+        let renewed = grant(&data, Some(&previous))?;
+        writer.save(Some(&renewed))?;
+        Ok(renewed)
+    }
+}
+
+// A profile's file lease prevents parallel redemptions of the same grant.
+// Bound the total number of independent runtimes across different profiles.
+const MAX_REFRESHES: usize = 4;
+static REFRESHES: Semaphore = Semaphore::const_new(MAX_REFRESHES);
+
+/// After cancelling all account and call tasks, let an already submitted
+/// refresh finish before the host process exits. Run outside an async
+/// runtime. Idle shutdown allocates nothing and does not create a thread.
+pub fn finish_refreshes() {
+    if REFRESHES.available_permits() < MAX_REFRESHES
+        && let Ok(runtime) = Builder::new_current_thread().enable_time().build()
+    {
+        runtime.block_on(async {
+            let _ = timeout(
+                HTTP_TIMEOUT + Duration::from_secs(1),
+                REFRESHES.acquire_many(MAX_REFRESHES as u32),
+            )
+            .await;
+        });
     }
 }
 
@@ -415,15 +482,7 @@ pub(super) async fn access(
     {
         ensure!(grant.refresh.is_some(), "Skydive sign-in required");
         let issuer = Issuer::read(registration).await?;
-        let Some(renewed) = issuer.renew(&grant).await? else {
-            // The lease still covers this exact login. Subsequent
-            // probes must ask for sign-in instead of retrying a grant
-            // that the issuer has already declared invalid.
-            writer.save(None)?;
-            bail!("Skydive sign-in required");
-        };
-        grant = renewed;
-        writer.save(Some(&grant))?;
+        grant = issuer.renew(grant, writer).await?;
     }
     Ok(Access {
         key: Some(Zeroizing::new(std::mem::take(&mut grant.access))),

@@ -289,6 +289,41 @@ async fn concurrent_refresh_is_single_use_and_changed_workspace_fails_closed() -
 }
 
 #[tokio::test]
+async fn cancelled_lookup_finishes_only_the_in_flight_refresh() -> Result<()> {
+    let s = Server::start().await?;
+    let home = s.tmp.path();
+    s.browser(true).await?;
+    let store = Store::new(home, &s.model)?;
+    let mut previous = store.load()?.unwrap();
+    previous.expires_at = Some(1);
+    previous.refresh_at = Some(1);
+    store.lock(false).await?.save(Some(&previous))?;
+
+    // The issuer has consumed its single-use refresh token. Cancel the
+    // caller before it has received the new one, then let the issuer reply.
+    let request = tokio::select! {
+        _ = probe(home, &s.model) => bail!("probe ended before refresh"),
+        request = async {
+            s.discovery().await?;
+            s.accept("POST /exchange", None).await
+        } => request?,
+    };
+    assert_eq!(request.form["refresh_token"], "r-initial");
+    request.reply(200, s.grant("rotated")).await?;
+    let _lease = timeout(Duration::from_secs(4), store.lock(true)).await??;
+    let saved = store.load()?.unwrap();
+    assert_eq!(saved.refresh.as_deref(), Some("r-rotated"));
+    assert_eq!(saved.partition, previous.partition);
+    // Neither service discovery nor usage may continue after dismissal.
+    assert!(
+        timeout(Duration::from_millis(100), s.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_a_rejected_refresh_grant_signs_the_profile_out() -> Result<()> {
     let s = Server::start().await?;
     let home = s.tmp.path();

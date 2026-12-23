@@ -370,6 +370,7 @@ pub fn run_cli() {
     // Stdio is a protocol stream throughout the MCP process lifetime.
     // In particular, do not emit a CLI receipt at EOF or on interruption.
     if entry.as_deref() == Some("mcp") {
+        agent::skydive::account::finish_refreshes();
         if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);
@@ -391,6 +392,7 @@ pub fn run_cli() {
         }
     }
     if out.is_null() {
+        agent::skydive::account::finish_refreshes();
         return;
     }
     // A blocking accessibility provider may outlive its cancelled future.
@@ -398,6 +400,9 @@ pub fn run_cli() {
     let mut stdout = std::io::stdout().lock();
     let written = writeln!(stdout, "{out}").and_then(|()| stdout.flush());
     drop(stdout);
+    // Account rotation may outlive cancellation of an exec request.
+    // Flush the receipt before waiting for the private write at exit.
+    agent::skydive::account::finish_refreshes();
     let failed = written.is_err() || result.is_err() || out["status"] == "error";
     if (failed || out["reason"] == "user_stop")
         && let Some(runtime) = runtime

@@ -7,7 +7,7 @@ mod oauth;
 mod sign_in_tests;
 mod store;
 
-pub use oauth::{Prompt, login};
+pub use oauth::{Prompt, finish_refreshes, login};
 
 use crate::config::{Model, Route};
 use anyhow::{Context, Result, bail, ensure};
@@ -70,12 +70,14 @@ pub async fn logout(home: &Path, model: &Model) -> Result<()> {
     Ok(())
 }
 
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn http(local: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("CyberHand/", env!("CARGO_PKG_VERSION")))
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(15));
+        .timeout(HTTP_TIMEOUT);
     if local {
         builder = builder.no_proxy();
     }
