@@ -178,7 +178,7 @@ Cargo 只安装正式命令。装好后运行一次 `cyberhand install-aliases`�
 
 ### 从源码构建
 
-在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
+在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264、Opus 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
 
 - Windows 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。CI 和发布包保留 `x86_64-pc-windows-msvc` 目标和静态 C 运行库，原生 C/C++ 代码用 `clang-cl` 编译，JPEG 使用 Ninja 和 NASM。参见[复现 Clang 构建和宿主链接设置](crates/computer-use/README.md)。本机也可使用 MSVC 的 `cl.exe`，若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将 `CMAKE` 指向配套的 `cmake.exe`。
 - Linux x86-64 GNU 构建需要提供静态 `libstdc++.a` 的 C++ 工具链。CI 和发布包用 Clang 编译原生代码。在 Ubuntu 上可安装 `build-essential clang cmake nasm`，再用 `CC=clang CXX=clang++ cargo build --release --locked --target-dir target/clang-release --bin cyberhand` 复现。CLI 内置 X11、Wayland、D-Bus 和 PipeWire 协议客户端。
@@ -282,7 +282,7 @@ Wayland 下窗口的位置和焦点由合成器决定。半透明底色不采样
 | `/dismiss`、`/hide-all` | 关闭展示卡片，或暂时收起所有窗口。收起时保留问题和草稿 |
 | `/context`、`/usage`、`/compact` | 查看上下文或用量，按需[压缩会话](#固定会话的闲时压缩) |
 | `/live 任务内容` | 在本次任务中向[千问实时模型](#千问实时语音和桌面视频)实时共享主屏。等待回答时暂停 |
-| `/duplex`、`/duplex --live-screen` | 开始[全双工语音通话](#全双工语音通话)，持续上传麦克风。加 `--live-screen` 才同时共享主屏。浮窗内按 Esc 结束 |
+| `/duplex`、`/duplex --live-screen` | 开始[千问全双工通话](#全双工语音通话)，加 `--live-screen` 才共享主屏。[Skydive 桌面通话](#skydive-桌面通话)只接受第二条命令，同时开启麦克风、主屏共享和桌面控制。浮窗内按 Esc 结束 |
 | `/settings`、`/shortcuts`、`/mic` | 调整连续输入、外观、快捷键、麦克风和已配置的语音唤醒。`/mic` 直接打开设备列表 |
 | `/show` | 本地试用展示浮窗、选项、自由输入和图上的指针效果。样例回答不会提交给模型 |
 | `/status`、`/reload` | 查看任务、模型、固定会话和语音唤醒状态，或重读设置并清除临时选择 |
@@ -612,6 +612,39 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 **共享会把整个选定屏幕发给当前部署，可能产生费用。** 连续采样目标为每秒一帧。普通任务通过 WebSocket 发送 JPEG 和用作时间基准的合成静音，无需打开麦克风。桌面预览的长边最多 1920 像素、短边最多 1080 像素，单帧最多 180 KiB，动作坐标仍以原屏像素为准。画面在操作中上传，模型在下一轮推理时判断结果。需要中途决策时请拆分动作批次。
 
 普通任务每轮推理使用独立连接。根据上下文预算，本地内存为当前视频保留最多 2 至 8 帧，JPEG 合计最多 1,440 KiB。窗口满时优先保留参考画面、近期变化和最新帧。压缩只总结文字证据，待查看的画面在下一轮重新提供。重发可能再次计费，服务端缓存命中以实际回执为准。桌面帧不写入会话日志，也不会在重启后恢复。采样间隙和较早的细节可能丢失，关键结果请用新截图、控件状态或其他回执核实。
+
+#### Skydive 桌面通话
+
+需要边说边操作电脑时，在 Harness 中选择支持 Skydive 的主模型。**输入完整的 `/duplex --live-screen` 并按 Enter，就会授权本次通话持续上传麦克风和整个主屏，并允许对端操作电脑。** 只想委托文字任务时，用 [`exec`](#画面传输) 发送屏幕即可。`exec` 不会打开麦克风。
+
+将下面的配置合入 `models.json`，用你的部署 ID、完整的 HTTPS 信令地址和模型自己的密钥环境变量替换示例值。本机回环服务可用 HTTP，无需认证时可省略 `api_key_env`。信令服务须支持 Skydive 的 WebRTC 协商和桌面命令。
+
+```json
+{
+  "providers": {
+    "desktop": {
+      "models": [{
+        "id": "screen-assistant",
+        "type": "omni",
+        "tools": true,
+        "supports_skydive": true,
+        "skydive_url": "https://rtc.example.com/session",
+        "api_key_env": "SKYDIVE_API_KEY",
+        "input": ["text", "live_video", "live_audio"],
+        "output": ["text", "live_audio"]
+      }]
+    }
+  }
+}
+```
+
+1. 用 `/reload` 重载设置，再用 `/model desktop/screen-assistant` 选择该配置。请勿设置推理强度。通话无需 `speech.model`、音色、听写或唤醒服务。若同一部署还提供普通文本对话，另配对应的 HTTP `api` 和 `base_url`。
+2. 在空闲的文字浮窗启动 `/duplex --live-screen`，看到“请说话”后开口。客户端通过 WebRTC 发送 H.264 主屏视频（目标 15 FPS），同时用 Opus 收发语音。`/duplex`、`/live` 和手动录音都不会启动 Skydive 通话。
+3. 在浮窗按 **Esc**、点击停止、隐藏浮窗，或执行 `cyberhand-harness stop` 挂断。用 `cyberhand-harness status` 核对 `live_audio`、`live_screen` 和 `duplex`。挂断后前两项为 `false`，`duplex` 为 `null`。
+
+**插话由服务端识别。** 播放回复时麦克风保持开启。收到 `audio_clear` 后，客户端停播并取消正在执行和排队的旧命令。已执行的动作可能留下部分结果，请先核对再重试。建议使用耳机。双向协商成功只表明对端可以发声音，实际是否返回语音取决于部署。客户端不合成缺失的回答，也不支持绘图指令。
+
+**每次通话使用独立的桌面会话。** 在线上下文由对端管理。主会话只记通话标记和结束结果，桌面日志保留操作摘要和回执。客户端不记录这路音视频，也不把之前的对话、录音或附件发给 Skydive。连接失败或中断会结束通话，不会重放操作或自动切换服务。重新拨打时请说明当前目标和已完成的步骤。
 
 #### 整段和流式转写
 
@@ -1204,14 +1237,14 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 | `qwen-realtime` | [千问实时语音和桌面视频](#千问实时语音和桌面视频) | 使用完整 WSS 地址，追加 `model` 查询参数 | 不支持推理强度和托管搜索 |
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
-- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。
+- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持 `live_video` 输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。
 - 可另填显示名 `name`、上下文窗口 `context_window`、输出上限 `max_tokens`，以及每百万 token 的 `cost.input`、`cost.output`、`cost.cache_read`、`cost.cache_write`。未填价格表示未知。
 - 密钥优先取 `api_key_env` 指定的环境变量。变量未设置时，可在仅本人可读的 `auth.json` 中按服务商配置，例如 `{"local":{"api_key":"在本机填写"}}`。无需认证的本机服务可同时省略这两项。不要把密钥放进 URL 或提交到仓库。
 - 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向。自动重试的范围见[暂时性故障重试](#暂时性故障重试)。
 
 ### 画面传输
 
-支持 Skydive 的部署应在模型中设置 `"supports_skydive": true`、包含 `"video"` 的 `input` 和完整的 `skydive_url`。CLI 无法覆盖这项能力。连接失败会报错，避免将画面自动转发到其他服务。
+支持 Skydive 的部署应在模型中设置 `"supports_skydive": true`、包含 `"live_video"` 的 `input` 和完整的 `skydive_url`。若旧配置用 `video` 表示屏幕流，请改为 `live_video`。`video` 仅用于视频文件。连接失败会报错，避免将画面自动转发到其他服务。[Skydive 桌面通话](#skydive-桌面通话)还需要在输入和输出中声明 `live_audio`。
 
 | `exec --vision` | 画面如何发送 |
 | --- | --- |
@@ -1349,7 +1382,9 @@ Wayland 使用系统指针。结果中的 `cursor: false` 表示没有额外绘�
 
 `agent` 将本次文字和附件交给主模型。同一请求内的多轮推理可能重复发送附件。普通附件只在日志中保留类型，已提交的[原声历史](#原声历史)写入 JSONL 并可跨请求发送。压缩请求可以包含归档段的原声、本次任务中工具调用和文本结果的有限摘录，排除普通附件正文和临时媒体。交接文字、子任务说明、子任务报告和模型生成的摘要仍可能引用原文。个人指令会发送给主模型及子代理。配置的模型、搜索、抓取和 MCP 服务都可能接收任务数据。请保护好本地会话目录。
 
-Harness 会把主动提交的内容和回答交给主模型。启用 `live_audio` 输入后，主模型还会在手动录音期间收到系统指令、工具定义和麦克风声音。[全双工通话](#全双工语音通话)持续采集并上传麦克风声音，显式开启主屏共享时还包括整个主屏。恢复时可能补传暂存的声音和画面。原声与语音附件可能在当前请求的多轮推理中重复发送。启用转写后，识别服务只收到录音。语音合成服务会收到需朗读的文字。启用[语音唤醒](#语音播报和语音唤醒)后，待命和话轮检测服务也会收到音频。请按数据敏感程度选择服务。
+Harness 会把主动提交的内容和回答交给主模型。千问启用 `live_audio` 输入后，主模型还会在手动录音期间收到系统指令、工具定义和麦克风声音。[千问全双工通话](#全双工语音通话)持续上传麦克风声音，显式开启主屏共享时还包括整个主屏。恢复时可能补传暂存的声音和画面。[Skydive 桌面通话](#skydive-桌面通话)会向协商的对端发送麦克风声音、整个主屏和操作回执，并接受桌面命令。
+
+原声与语音附件可能在当前请求的多轮推理中重复发送。启用转写后，识别服务只收到录音。语音合成服务会收到需朗读的文字。启用[语音唤醒](#语音播报和语音唤醒)后，待命和话轮检测服务也会收到音频。请按数据敏感程度选择服务。
 
 `exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。会话日志和压缩输入使用动作摘要、工具名和执行状态，省略原始工具参数、记忆正文、截图、控件树、模型推理和过程旁白。用户指令、模型交接结果、停止说明和压缩摘要按原文保存，仍可能包含敏感内容。JSONL 和 SQLite 笔记都在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
 

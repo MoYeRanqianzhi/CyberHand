@@ -51,7 +51,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
 | `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
-| `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
+| `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the entire primary screen. [Skydive](voice.md#skydive-desktop-calls) requires the second command and allows desktop control. Press Esc in the editor to hang up |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
 | `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |

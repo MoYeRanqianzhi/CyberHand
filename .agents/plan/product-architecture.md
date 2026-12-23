@@ -129,6 +129,10 @@ Xvfb 中复现过切换为德式布局后 Alt+Y 错误触发 Alt+Z，另在俄�
 
 `crates/model-api/src/speech/` 按模型的 `api` 处理鉴权、请求和响应格式。Harness 的 `transcription/segments.rs` 按协议上限切分录音，`transcription.rs` 在全部成功后合并结果。Linux Release 在隔离桌面用合成语音和虚拟麦克风实测 DeepSeek 官方 ASR，识别内容插入光标处，手动提交后主模型才收到文字。`transcription/stream.rs` 通过自备 WebSocket 服务处理增量结果，沿用原配置。虚拟麦克风与回环服务覆盖原声优先、整段和流式转写、取消、暂停、撤销、手动发送和回答。用户所用流式识别服务的质量、长停顿与超时仍需独立验收。
 
+### Skydive 桌面通话
+
+Harness 通过 `/duplex --live-screen` 单独授权主屏、麦克风与桌面控制。`src/exec/skydive.rs` 与文字委托共用 H.264、命令回执和接管保护。仅通话协商双向 Opus。远端用 `audio_clear` 打断播放和旧命令，客户端没有可信的语音话轮边界。每次通话单独建桌面会话，主会话只记录通话元数据和结果。真实部署的发声与打断行为见[手动验收](manual-testing.md)。
+
 ### 全双工外放回声消除
 
 作为独立工作评估和实现声学回声消除算法。用实际播放的采样作为参考，处理输入输出设备的时钟漂移、延时变化和切换。保留同时说话的近端人声，不能用播放时静音麦克风来避免误打断。

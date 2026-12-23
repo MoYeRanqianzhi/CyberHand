@@ -51,7 +51,9 @@ Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` o
 
 If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 
-For continuous video set `"supports_skydive":true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.
+For Skydive, set `"supports_skydive":true`, include `live_video` in `input` and set `skydive_url` to the complete HTTPS signaling endpoint on the model. Replace `video` in old screen profiles with `live_video`. Keep `video` for video files. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.
+
+`exec` sends screen video and receives desktop commands. It never opens the microphone. Harness requires `live_audio` in both `input` and `output` as well as `live_video` input for an explicit Skydive screen call.
 
 ## Extend `agent` in `config.json`
 

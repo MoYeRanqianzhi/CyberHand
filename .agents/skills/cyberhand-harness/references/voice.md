@@ -51,7 +51,7 @@ For a custom service, add the relevant entries to the provider's `models` array 
 
 For Qwen Realtime, use the complete WSS endpoint without a query string. The client appends the model ID. A profile such as `qwen3.8-omni-flash-realtime` can use `Tina` if the deployment provides it. Declare `audio` in `input` for completed 16 kHz mono PCM16 WAV recordings, attachments and dictation. Use `live_audio` in `output` for 24 kHz streamed speech. Add `live_video` to `input` only for live desktop frames. This protocol cannot upload video files.
 
-**Live microphone** requires `live_audio` in the main model's `input`. Manual recording then sends the agent instructions, tool definitions and 40 ms microphone packets before submission. The Live label and `status.live_audio` indicate active transmission. Send commits the recording and starts inference. History and attachments wait for submission. This applies to spoken requests, guidance and answers. Wake recordings wait for acceptance or a manual send. During a task started with `/live`, speech waits for submission because the display uses the same buffer.
+**Live microphone** for manual recording requires `live_audio` in a `qwen-realtime` main model's `input`. Manual recording then sends the agent instructions, tool definitions and 40 ms microphone packets before submission. The Live label and `status.live_audio` indicate active transmission. Send commits the recording and starts inference. History and attachments wait for submission. This applies to spoken requests, guidance and answers. Wake recordings wait for acceptance or a manual send. During a task started with `/live`, speech waits for submission because the display uses the same buffer.
 
 Esc, retake and pause close the connection. Previously uploaded samples cannot be recalled. Resume resends the earlier samples. Sending a paused take, a connection loss or a change to the inference budget can require a complete upload. To keep manual recordings local until Send, use only `audio` for audio input.
 
@@ -64,6 +64,8 @@ Use `/messages` for earlier narration and its original text. Harness stores the 
 **Dictation** runs only when the main model cannot take native audio. Finish the recording to upload it. Harness splits long takes for `deepseek-asr` and language models into segments of up to 120 seconds. The complete transcript is one undoable edit. Press Esc to cancel a pending transcription.
 
 ## Full-duplex calls
+
+Use [Skydive](#skydive-desktop-calls) for a WebRTC desktop call. The following instructions cover Qwen Realtime.
 
 Select the same `qwen-realtime` profile for the main model and `speech.model`. Declare `live_audio` in both `input` and `output`, and set `speech.voice` to a supported voice. Dictation and voice wake are optional.
 
@@ -78,6 +80,29 @@ Harness uses device playback progress to estimate how much of an interrupted rep
 Near 75% of the token or media limits, Harness summarizes earlier exchanges in batches and tries to keep the last interrupted request, played audio and follow-up together. After a disconnection it attempts up to three consecutive reconnects. Recovery resends uncommitted microphone samples and can resume an unsent reply. An ambiguous request is never automatically repeated. New speech can supersede an outstanding reply.
 
 The service receives instructions, tools, active history and continuous room audio. Accepted utterances and played fragments from interrupted replies remain in the unencrypted conversation log. Screen sharing keeps a budget of 2 to 8 recent distinct reference frames in memory. They can be stale or incomplete and stay out of summaries and logs. Verify the current screen before acting. Summaries, corrections and replay can incur charges.
+
+## Skydive desktop calls
+
+Only start a call with explicit permission to upload the microphone and entire primary screen and let the peer operate the desktop. Add a model like this to the provider in `models.json`. Substitute the authorized deployment ID, full HTTPS signaling URL and a key variable on the model itself. Loopback signaling can use HTTP. Omit the key variable for an unauthenticated local peer.
+
+```json
+{
+  "id": "screen-assistant",
+  "type": "omni",
+  "tools": true,
+  "supports_skydive": true,
+  "skydive_url": "https://rtc.example.com/session",
+  "api_key_env": "SKYDIVE_API_KEY",
+  "input": ["text", "live_video", "live_audio"],
+  "output": ["text", "live_audio"]
+}
+```
+
+Use `/reload` and `/model` to select the profile. Omit reasoning effort. A separate speech model, voice and dictation service are optional. Only the exact command `/duplex --live-screen` in an idle text editor starts this call. Manual recording, `/live` and `/duplex` alone never open this route. `exec` uses screen video alone.
+
+Wait for Listening. The call sends H.264 screen video at up to 15 FPS and carries Opus in both directions. The server decides whether to speak and when to interrupt. Receiving `audio_clear` cuts playback and retires pending old actions. Check for partial effects before retrying. Use a headset. Press Esc in the editor, click Stop, hide the editor or run `cyberhand-harness stop`. Check that `live_audio` and `live_screen` are false and `duplex` is null.
+
+Each connection uses a separate desktop journal. The main conversation records call metadata and the result. Earlier messages and attachments stay out of signaling. Harness stores no call recordings or screen frames. On disconnect, start a new call only if requested and restate the goal. There is no automatic replay, fallback or local reconstruction of the peer's conversation.
 
 ## Custom dictation endpoints
 
