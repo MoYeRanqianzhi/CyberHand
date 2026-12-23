@@ -1718,8 +1718,8 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
-            Duplex(screen) => {
-                if self.call(screen).is_err()
+            Call(mode) => {
+                if self.call(mode).is_err()
                     && let Some(v) = &mut self.preview
                 {
                     v.notice(

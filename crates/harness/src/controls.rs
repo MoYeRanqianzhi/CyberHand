@@ -18,6 +18,8 @@ use std::{collections::BTreeMap, path::Path};
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
     pub model: Option<String>,
+    // A call has its own destination even when no main model is selected.
+    pub skydive: Option<String>,
     // Absence inherits the shared setting for this profile. An explicit
     // null requests the model default even if the CLI sets an override.
     pub efforts: BTreeMap<String, Option<String>>,
@@ -55,6 +57,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             model: None,
+            skydive: None,
             efforts: BTreeMap::new(),
             idle_compact: None,
             wake: Some(Wake::default()),
@@ -178,15 +181,32 @@ impl AppSettings {
 // Use the same token for completion, the sharing notice and the exact
 // command match that authorizes streaming the primary screen.
 pub const LIVE_COMMAND: &str = "live";
-pub const CALL: &str = "duplex";
-pub const SCREEN_CALL: &str = "duplex --live-screen";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallMode {
+    Duplex(bool),
+    Skydive,
+}
+
+impl CallMode {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Duplex(false) => "duplex",
+            Self::Duplex(true) => "duplex --live-screen",
+            Self::Skydive => "skydive",
+        }
+    }
+
+    pub fn screen(self) -> bool {
+        !matches!(self, Self::Duplex(false))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
     Send,
     Live(String),
-    Duplex(bool),
+    Call(CallMode),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -261,7 +281,6 @@ pub struct Menu {
 struct Profile {
     audio: bool,
     duplex: bool,
-    skydive: Option<crate::audio::Route>,
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
     live_screen_endpoint: Option<String>,
@@ -277,6 +296,7 @@ struct Profile {
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
+    skydive: Option<crate::audio::Route>,
     transcription: bool,
     pub selected: String,
     pub level: Option<String>,
@@ -345,6 +365,22 @@ impl Controls {
                 .ok_or_else(|| anyhow::anyhow!("unknown speech model"))?;
             cyberhand::model_api::Speech::validate(model, &speech.voice)?;
         }
+        let skydive = if let Some(id) = &app.skydive {
+            let endpoint = config
+                .models
+                .get(id)
+                .and_then(|m| m.skydive_call_endpoint())
+                .ok_or_else(|| anyhow::anyhow!("invalid Skydive profile"))?;
+            Some(crate::audio::Route {
+                home: home.to_owned(),
+                profile: id.clone(),
+                endpoint: endpoint.into(),
+                session: None,
+                speech: false,
+            })
+        } else {
+            None
+        };
         let profiles = config
             .models
             .into_iter()
@@ -368,15 +404,6 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
-                        skydive: m
-                            .skydive_call_endpoint()
-                            .map(|endpoint| crate::audio::Route {
-                                home: home.to_owned(),
-                                profile: format!("{}/{}", m.provider, m.id),
-                                endpoint: endpoint.to_owned(),
-                                session: None,
-                                speech: false,
-                            }),
                         duplex: m.supports_input(Modality::LiveAudio)
                             && m.output.contains(&Modality::LiveAudio)
                             && !m.web_search,
@@ -432,6 +459,7 @@ impl Controls {
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
+        self.skydive = skydive;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
@@ -475,7 +503,7 @@ impl Controls {
     /// A screen call is the only editor command that can open the RTC
     /// microphone. Neither manual dictation nor /live sees this endpoint.
     pub fn skydive(&self) -> Option<&crate::audio::Route> {
-        self.profiles.get(&self.selected)?.skydive.as_ref()
+        self.skydive.as_ref()
     }
 
     /// Resolve the fallback only for text dictation. A native audio
@@ -830,30 +858,31 @@ impl Controls {
         if !task.active() {
             if self.skydive().is_some() {
                 items.push((
-                    SCREEN_CALL,
+                    CallMode::Skydive.command(),
                     self.tr(
                         "Skydive 通话，持续上传麦克风和主屏，允许操作电脑",
                         "Skydive call with live mic, primary screen and computer control",
                     ),
-                    Duplex(true),
+                    Call(CallMode::Skydive),
                 ));
-            } else if self.duplex().is_some() {
+            }
+            if self.duplex().is_some() {
                 items.push((
-                    CALL,
+                    CallMode::Duplex(false).command(),
                     self.tr(
                         "全双工语音通话，持续上传麦克风",
                         "Voice call with continuous microphone upload",
                     ),
-                    Duplex(false),
+                    Call(CallMode::Duplex(false)),
                 ));
                 if self.live_screen_endpoint().is_some() {
                     items.push((
-                        SCREEN_CALL,
+                        CallMode::Duplex(true).command(),
                         self.tr(
                             "全双工通话，持续上传麦克风和主屏",
                             "Voice call with live mic and primary screen",
                         ),
-                        Duplex(true),
+                        Call(CallMode::Duplex(true)),
                     ));
                 }
             }

@@ -211,7 +211,7 @@ struct Snapshot {
 pub struct Input {
     pub task: Task,
     pub live_audio: bool,
-    pub duplex: Option<(crate::audio::duplex::State, bool)>,
+    pub duplex: Option<(crate::audio::duplex::State, crate::controls::CallMode)>,
     voice: Voice,
     mode: Mode,
     // A native recording can be parked while editing text. The recorder
@@ -1031,8 +1031,20 @@ impl Input {
     }
 
     fn hint(&self, chinese: bool) -> &'static str {
-        if let Some((phase, screen)) = self.duplex {
-            return phase.label(screen, chinese);
+        if let Some((phase, mode)) = self.duplex {
+            if mode == crate::controls::CallMode::Skydive {
+                return match (phase, chinese) {
+                    (crate::audio::duplex::State::Connecting, true) => {
+                        "正在连接 Skydive    Esc 退出"
+                    }
+                    (crate::audio::duplex::State::Connecting, false) => {
+                        "Connecting to Skydive    Esc to end"
+                    }
+                    (_, true) => "Skydive    麦克风、主屏与控制已开启    Esc 退出",
+                    (_, false) => "Skydive    Mic, screen and control live    Esc to end",
+                };
+            }
+            return phase.label(mode.screen(), chinese);
         }
         if self.hovering_files {
             return if chinese {

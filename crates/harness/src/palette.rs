@@ -809,15 +809,10 @@ impl Panel {
         let command = self.selected_item()?.command.clone()?;
         // A fuzzy match or arrow navigation can only complete a call
         // command. Require an exact second gesture for continuous capture.
-        if let Command::Duplex(screen) = command {
-            let literal = if screen {
-                crate::controls::SCREEN_CALL
-            } else {
-                crate::controls::CALL
-            };
-            if self.source.as_deref().map(str::trim_end) != Some(literal) {
-                return None;
-            }
+        if let Command::Call(mode) = command
+            && self.source.as_deref().map(str::trim_end) != Some(mode.command())
+        {
+            return None;
         }
         if let Some(s) = &self.source
             && !self.navigated
@@ -997,6 +992,7 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::CallMode;
     use crate::input::Input;
 
     #[test]
@@ -1005,7 +1001,7 @@ mod tests {
         std::fs::write(
             home.path().join("models.json"),
             r#"{"providers":{"local":{
-            "models":[{"id":"rtc","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
+            "models":[{"id":"rtc","type":"skydive","skydive_url":"https://example.invalid/rtc",
                 "input":["text","live_audio","live_video"],"output":["text","live_audio"]},
                 {"id":"files","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
                  "input":["text","audio","video"],"output":["text","audio"]}]
@@ -1013,33 +1009,41 @@ mod tests {
         )?;
         let mut c = Controls::default();
         c.load(home.path())?;
-        c.select(&Setting::Model("local/rtc".into()), None)?;
+        assert!(c.skydive().is_none());
+        assert!(c.select(&Setting::Model("local/rtc".into()), None).is_err());
+        std::fs::write(home.path().join("app.json"), r#"{"skydive":"local/rtc"}"#)?;
+        c.load(home.path())?;
+        assert!(c.selected.is_empty());
         assert!(c.live_audio().is_none() && c.live_screen_endpoint().is_none());
         assert!(c.duplex().is_none());
         assert_eq!(c.skydive().unwrap().endpoint, "https://example.invalid/rtc");
-        let command = "duplex --live-screen";
+        let command = "skydive";
         assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Duplex(true))
+            Some(Command::Call(CallMode::Skydive))
         );
         for query in [
             "duplex",
+            "duplex --live-screen",
+            "sky",
+            "skydive extra",
             "duplex --live",
             "duplex --live-screen extra",
             "live test",
         ] {
             assert!(!matches!(
                 Panel::query(&c, Task::Idle, query).accept(),
-                Some(Command::Duplex(_) | Command::Live(_))
+                Some(Command::Call(_) | Command::Live(_))
             ));
         }
         assert_eq!(Panel::query(&c, Task::Running, command).accept(), None);
         c.select(&Setting::Model("local/files".into()), None)?;
-        assert!(c.skydive().is_none());
-        assert!(!matches!(
+        assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Duplex(_))
-        ));
+            Some(Command::Call(CallMode::Skydive))
+        );
+        std::fs::write(home.path().join("app.json"), r#"{"skydive":"local/files"}"#)?;
+        assert!(c.load(home.path()).is_err());
         Ok(())
     }
 
@@ -1063,7 +1067,7 @@ mod tests {
         for (query, screen) in [("duplex", false), ("duplex --live-screen", true)] {
             assert_eq!(
                 Panel::query(&c, Task::Idle, query).accept(),
-                Some(Command::Duplex(screen))
+                Some(Command::Call(CallMode::Duplex(screen)))
             );
             assert_eq!(Panel::query(&c, Task::Running, query).accept(), None);
         }
@@ -1075,12 +1079,12 @@ mod tests {
         ] {
             let mut panel = Panel::query(&c, Task::Idle, query);
             panel.navigated = true;
-            assert!(!matches!(panel.accept(), Some(Command::Duplex(_))));
+            assert!(!matches!(panel.accept(), Some(Command::Call(_))));
         }
         c.app.speech.as_mut().unwrap().model = "local/manual".into();
         assert!(!matches!(
             Panel::query(&c, Task::Idle, "duplex").accept(),
-            Some(Command::Duplex(_))
+            Some(Command::Call(_))
         ));
         c.select(&Setting::Model("local/manual".into()), None)?;
         assert!(c.duplex().is_none());

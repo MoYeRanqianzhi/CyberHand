@@ -3,7 +3,7 @@
 //! carries a monotonically increasing request number.
 use crate::{
     audio::{Recording, Spoken},
-    controls::{AppSettings, Controls},
+    controls::{AppSettings, CallMode, Controls},
     transcription::Transcription,
     tray::Event,
 };
@@ -89,6 +89,7 @@ pub enum Signal {
 pub struct Run {
     pub id: u64,
     pub live_screen: bool,
+    pub call: Option<CallMode>,
     pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
@@ -164,10 +165,16 @@ pub enum Submission {
     Start,
     Steer,
     LiveScreen,
-    Duplex(bool),
+    Call(CallMode),
 }
 
 impl Engine {
+    pub fn skydive(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.call == Some(CallMode::Skydive))
+    }
+
     pub fn duplex(&self) -> Option<crate::audio::duplex::State> {
         self.run.as_ref()?.duplex
     }
@@ -199,25 +206,35 @@ impl Engine {
         } else {
             ensure!(self.run.is_none(), "wait for the current request to finish");
             ensure!(!controls.failed, "check settings and /reload");
-            ensure!(!controls.selected.is_empty(), "choose a model with /model");
-            let model = controls.selected.clone();
-            let duplex = if let Submission::Duplex(screen) = mode {
-                let (voice, route) = if let Some(rtc) = controls.skydive() {
-                    ensure!(screen, "Skydive requires live screen sharing");
-                    (None, rtc.clone())
-                } else {
-                    let (speech, route) = controls.duplex().context("invalid duplex profile")?;
-                    (Some(speech.voice.clone()), route)
-                };
-                Some((voice, route, controls.app.microphone.clone()))
-            } else {
-                None
+            let call = match mode {
+                Submission::Call(call) => Some(call),
+                _ => None,
             };
+            let skydive = call == Some(CallMode::Skydive);
+            let duplex = match call {
+                Some(CallMode::Skydive) => {
+                    let route = controls.skydive().context("missing Skydive profile")?;
+                    Some((None, route.clone(), controls.app.microphone.clone()))
+                }
+                Some(CallMode::Duplex(_)) => {
+                    let (speech, route) = controls.duplex().context("invalid duplex profile")?;
+                    Some((
+                        Some(speech.voice.clone()),
+                        route,
+                        controls.app.microphone.clone(),
+                    ))
+                }
+                None => None,
+            };
+            let model = duplex
+                .as_ref()
+                .map_or(&controls.selected, |(_, r, _)| &r.profile)
+                .clone();
+            ensure!(!model.is_empty(), "choose a model with /model");
             let phase = duplex
                 .as_ref()
                 .map(|_| crate::audio::duplex::State::Connecting);
-            let live_screen = matches!(mode, Submission::LiveScreen | Submission::Duplex(true));
-            let skydive = matches!(&duplex, Some((None, _, _)));
+            let live_screen = mode == Submission::LiveScreen || call.is_some_and(CallMode::screen);
             let endpoint = (live_screen && !skydive)
                 .then(|| {
                     controls
@@ -226,7 +243,11 @@ impl Engine {
                         .map(str::to_owned)
                 })
                 .transpose()?;
-            let effort = controls.level.clone();
+            let effort = if skydive {
+                None
+            } else {
+                controls.level.clone()
+            };
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
@@ -298,7 +319,7 @@ impl Engine {
                                 // language endpoint and of any configured TTS service.
                                 ensure!(
                                     home == route.home
-                                        && config.agent.model == route.profile
+                                        && app.skydive.as_ref() == Some(&route.profile)
                                         && app.microphone == mic
                                         && config
                                             .models
@@ -353,6 +374,7 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                call,
                 live_screen,
                 duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -427,7 +449,7 @@ use crate::{
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
-    pub(super) fn call(&mut self, screen: bool) -> Result<()> {
+    pub(super) fn call(&mut self, mode: CallMode) -> Result<()> {
         ensure!(
             self.preview.is_some()
                 && self.input().empty()
@@ -449,11 +471,11 @@ impl App {
                 parts: vec![],
                 recording: None,
             },
-            Submission::Duplex(screen),
+            Submission::Call(mode),
         )?;
         self.engine.preserve_draft = true;
         let v = self.preview.as_mut().unwrap();
-        v.input.duplex = Some((crate::audio::duplex::State::Connecting, screen));
+        v.input.duplex = Some((crate::audio::duplex::State::Connecting, mode));
         v.update();
         Ok(())
     }
@@ -790,7 +812,7 @@ impl App {
                 }
                 run.duplex = Some(state);
                 if let Some(v) = &mut self.preview {
-                    v.input.duplex = Some((state, run.live_screen));
+                    v.input.duplex = run.call.map(|mode| (state, mode));
                     v.update();
                 }
             }

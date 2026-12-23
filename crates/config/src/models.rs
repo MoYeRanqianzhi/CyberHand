@@ -267,6 +267,11 @@ fn recommended_effort(model: &Model) -> Option<String> {
 fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     let kind = fields.entry("type").or_insert(json!("chat"));
     let tools = matches!(kind.as_str(), Some("chat" | "omni"));
+    // A dedicated RTC profile needs neither a language URL nor native
+    // function tools. Media still requires an explicit live modality.
+    if kind == "skydive" {
+        fields.entry("supports_skydive").or_insert(json!(true));
+    }
     fields.entry("tools").or_insert(json!(tools));
     // Old image_url profiles predate the explicit modality lists. New entries
     // default to text only, so missing metadata cannot cause an image upload.
@@ -285,6 +290,19 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
         model.default_effort = recommended_effort(&model);
     }
     model.provider = provider.into();
+    if model.kind == "skydive" {
+        ensure!(
+            model.supports_skydive
+                && !model.skydive_url.is_empty()
+                && !model.tools
+                && !model.web_search
+                && model.input.contains(&Modality::LiveVideo)
+                && model.input.contains(&Modality::Text)
+                && model.output.contains(&Modality::Text)
+                && matches!(model.api, Api::Language(api) if api != LanguageApi::QwenRealtime),
+            "skydive requires a skydive_url, text input/output and live_video without language tools"
+        );
+    }
     // Realtime accepts completed recordings, still frames and local function
     // definitions. Server search and reasoning levels have no wire fields.
     if model.api == Api::Language(LanguageApi::QwenRealtime) {
