@@ -207,6 +207,19 @@ impl Model {
                 }
             }
     }
+
+    /// Skydive is a separate WebRTC destination. Its media grants do not
+    /// enable uploads to the profile's ordinary language or dictation API.
+    /// A Qwen profile keeps its own full-duplex route unambiguously.
+    pub fn skydive_call_endpoint(&self) -> Option<&str> {
+        (self.supports_skydive
+            && !self.skydive_url.is_empty()
+            && matches!(self.api, Api::Language(api) if api != LanguageApi::QwenRealtime)
+            && self.input.contains(&Modality::LiveVideo)
+            && self.input.contains(&Modality::LiveAudio)
+            && self.output.contains(&Modality::LiveAudio))
+        .then_some(&self.skydive_url)
+    }
 }
 
 fn unique<T: PartialEq>(values: &[T]) -> bool {

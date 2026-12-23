@@ -6,6 +6,43 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn skydive_audio_grants_are_separate_from_files_and_language_apis() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("models.json"),
+        r#"{"providers":{"lab":{"models":[
+        {"id":"rtc","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
+         "input":["text","live_video","live_audio"],"output":["text","live_audio"]}
+    ]}}}"#,
+    )?;
+    let mut config = Config::read(dir.path())?;
+    let model = config.models.get_mut("lab/rtc").unwrap();
+    assert_eq!(model.route(Input::Coordinate, None)?, Route::Skydive);
+    assert_eq!(
+        model.skydive_call_endpoint(),
+        Some("https://example.invalid/rtc")
+    );
+    for modality in [Video, Audio, LiveVideo, LiveAudio] {
+        assert!(!model.supports_input(modality));
+    }
+    for (from, to) in [(LiveVideo, Video), (LiveAudio, Audio)] {
+        let mut files = model.clone();
+        files.input.retain(|m| *m != from);
+        files.input.push(to);
+        assert!(files.skydive_call_endpoint().is_none());
+    }
+    model.output = vec![Text, Audio];
+    assert!(model.skydive_call_endpoint().is_none());
+    model.output.push(LiveAudio);
+    model.supports_skydive = false;
+    assert!(model.skydive_call_endpoint().is_none());
+    model.supports_skydive = true;
+    model.api = Api::Language(LanguageApi::QwenRealtime);
+    assert!(model.skydive_call_endpoint().is_none());
+    Ok(())
+}
+
+#[test]
 fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

@@ -280,7 +280,10 @@ impl Model {
             (_, Vision::OnDemand) => Route::OnDemand,
         };
         if route == Route::Skydive {
-            ensure!(self.input.contains(&Video), "Skydive requires video input");
+            ensure!(
+                self.input.contains(&LiveVideo) || self.input.contains(&Video),
+                "Skydive requires live_video input"
+            );
         } else if route != Route::Accessibility {
             ensure!(
                 self.input.contains(&Image),
