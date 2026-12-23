@@ -26,14 +26,14 @@ ORDER = [
     ("done", 2),
     ("craft", 3),
     ("agents", 2),
-    ("end", 4),
+    ("end", 4.5),
 ]
 
 SHOTS = {}
 _at = 0
 for _name, _bars in ORDER:
-    SHOTS[_name] = (_at, _bars * BAR)
-    _at += _bars * BAR
+    SHOTS[_name] = (_at, int(_bars * BAR))
+    _at += int(_bars * BAR)
 TOTAL = _at
 
 LANGUAGES = ("zh", "en")

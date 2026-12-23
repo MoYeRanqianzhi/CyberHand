@@ -6,8 +6,8 @@ import dusk
 from desk import card
 from keys import ink, keycap, legend
 
-FOLD = 184  # the line is drawn into one point
-BLOCK = 198
+FOLD = 181  # the line is drawn into one point
+BLOCK = 195
 ARRIVE = {"screen": 210, "key": 225, "paint": 240, "slides": 255, "crew": 285}
 SEAL = 315
 HOME = np.array([0.0, 0.0, 6.6])
@@ -56,7 +56,7 @@ def build(stage):
     off = ease.swing(ease.ramp(t, last + 4, BLOCK + 8))
     rest = np.array([SIDE / 2 - 0.1, -DEEP / 2 - 0.5, HOME[2] - 0.6])
     tip = np.column_stack([pen[:, 0], -0.12 - hop, LINE + pen[:, 1]])
-    wait = np.array([11.5, -5.0, HOME[2] + 3.4])
+    wait = np.array([8.4, -4.5, HOME[2] + 3.0])
     go = ease.swing(ease.ramp(t, SEAL - 34, SEAL - 1))[:, None]
     back = ease.swing(ease.ramp(t, SEAL + 3, SEAL + 40))[:, None]
     goal = wait * (1 - go) + rest * go + np.array([0.7, -0.9, -0.2]) * back
@@ -159,10 +159,10 @@ def build(stage):
     pull = ease.bezier(ease.ramp(t, last - 34, FOLD - 6), 0.45, 0.0, 0.18, 1.0)
     dive = ease.bezier(ease.ramp(t, FOLD - 8, BLOCK + 26), 0.5, 0.0, 0.16, 1.0)
     u = ease.ramp(t, BLOCK, stage.length)
-    look = np.column_stack([ride + 1.6, 0 * t, 0 * t + LINE - 0.35]) * (1 - pull[:, None]) + np.array([0, 0, LINE - 1.4]) * pull[:, None]
+    look = np.column_stack([ride + 1.6, 0 * t, 0 * t + LINE + 0.70]) * (1 - pull[:, None]) + np.array([0, 0, LINE - 1.4]) * pull[:, None]
     look = look * (1 - dive[:, None]) + (HOME + [1.0, 0, -1.8]) * dive[:, None]
     camera(stage, look,
-           distance=(33 * (1 - pull) + 128 * pull) * (1 - dive) + (63 - 6 * ease.smooth(u)) * dive,
+           distance=(38 * (1 - pull) + 128 * pull) * (1 - dive) + (63 - 6 * ease.smooth(u)) * dive,
            elevation=(7 + 2 * ease.ramp(t, 0, last)) * (1 - pull) + 3.5 * pull * (1 - dive) + 7 * dive,
            azimuth=(16 - 9 * ease.ramp(t, 0, last)) * (1 - pull) * (1 - dive) + (-7 + 10 * u) * dive,
            lens=80, fstop=0.16, focus=np.column_stack([ride, 0 * t, 0 * t + LINE]) * (1 - dive[:, None]) + (HOME + [0, -DEEP / 2, 0]) * dive[:, None])

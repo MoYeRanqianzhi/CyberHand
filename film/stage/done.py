@@ -6,9 +6,9 @@ import pearl
 from keys import legend
 from office import CENTER, Office
 
-PACK = (58, 116)
-MERGE = (66, 118)
-LAND = 116
+PACK = (62, 120)
+MERGE = (70, 122)
+LAND = 120
 
 
 def build(stage):

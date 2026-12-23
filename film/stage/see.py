@@ -4,17 +4,9 @@ calls every control by its name."""
 from kit import *
 import pearl
 from desk import Planner, ring
+from prep.tour import NAMES, TOUR, visits
 
 SWEEP = (30, 66)
-NAMES = 240
-# The order in which the pointer visits the controls, one every eighth note.
-TOUR = ["head", "nav1", "field", "chart", "volume", "live", "check1", "ghost", "send"]
-STEP = 15
-
-
-def visits():
-    return {key: NAMES + 12 + i * STEP for i, key in enumerate(TOUR)}
-
 
 def build(stage):
     t = stage.t

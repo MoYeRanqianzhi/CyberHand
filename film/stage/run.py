@@ -14,7 +14,8 @@ from kit import *  # noqa: E402
 
 
 def dump(stage):
-    """Record poses for the photon tracer, one matrix per frame."""
+    """Record what other programs need to know about the set: poses for the
+    photon tracer and screen positions for labels."""
     out = CACHE / "caustic" / f"{stage.name}-{stage.lang}"
     out.mkdir(parents=True, exist_ok=True)
     poses = {r["name"]: [] for r in stage.rigs}
@@ -22,6 +23,17 @@ def dump(stage):
         stage.scene.frame_set(f)
         for r in stage.rigs:
             poses[r["name"]].append(np.array(r["ob"].matrix_world @ Matrix.Scale(UNIT, 4)))
+    marks = getattr(stage, "anchors", {})
+    if marks:
+        from bpy_extras.object_utils import world_to_camera_view
+
+        track = {key: [] for key in marks}
+        for f in range(stage.length):
+            stage.scene.frame_set(f)
+            for key, (ob, point) in marks.items():
+                x, y, _ = world_to_camera_view(stage.scene, stage.scene.camera, ob.matrix_world @ Vector(point))
+                track[key].append((x, 1 - y))
+        np.savez(CACHE / "cue" / f"anchors-{stage.name}-{stage.lang}.npz", **{k: np.array(v) for k, v in track.items()})
     for r in stage.rigs:
         np.savez(out / f"{r['name']}.npz", model=np.array(poses[r["name"]]),
                  **{k: r[k] for k in ("light", "strength", "center", "half", "angle", "solid", "soul")})

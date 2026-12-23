@@ -40,8 +40,10 @@ def ready(shot, lang, frames=None):
     """Everything the camera needs before the first frame."""
     if (ROOT / "film" / "prep" / f"{shot}.py").exists():
         importlib.import_module(f"prep.{shot}").prepare(lang)
-    if "caustics(" in (ROOT / "film" / "stage" / f"{shot}.py").read_text("utf-8"):
+    source = (ROOT / "film" / "stage" / f"{shot}.py").read_text("utf-8")
+    if "anchors" in source or "caustics(" in source:
         blender(shot, lang, "--dump")
+    if "caustics(" in source:
         import caustic
 
         folder = CACHE / "caustic" / f"{shot}-{lang}"

@@ -8,6 +8,7 @@ path and position, because titles animate letter by letter.
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+import os
 import re
 
 import numpy as np
@@ -40,7 +41,10 @@ def face(family, weight):
         if "opsz" in axes:
             where["opsz"] = 32
         instancer.instantiateVariableFont(font, where, inplace=True)
-        font.save(cache)
+        # Another process must never see half a font.
+        draft = cache.with_suffix(f".{os.getpid()}")
+        font.save(draft)
+        os.replace(draft, cache)
     # Load from the file on both sides. Skia would otherwise keep a pointer
     # into a Python buffer that is gone by the time the first glyph draws.
     shaper = hb.Font(hb.Face(hb.Blob.from_file_path(str(cache))))
@@ -119,7 +123,7 @@ def canvas(width, height, scale=1.0, clear=0):
 
 def pixels(surface):
     """Premultiplied RGBA, float, row 0 at the top."""
-    a = surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType)
+    a = surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)
     return a.astype(np.float32) / 255
 
 
