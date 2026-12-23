@@ -39,6 +39,5 @@ if __name__ == "__main__":
                     run("shoot.py", shot, lang)
             run("score.py", lang)
             run("cut.py", lang)
-            run("cut.py", lang, "--uhd")
         run("cover.py")
     run("check.py", *sorted(cut.RELEASE.glob("CyberHand-*.mp4")))

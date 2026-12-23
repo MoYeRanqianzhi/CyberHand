@@ -1,7 +1,6 @@
 """The final cut: every frame graded, titled and written to a file.
 
-    python film/cut.py zh                 1080p60 for the web
-    python film/cut.py zh --uhd           2160p60, HEVC with 10 bits
+    python film/cut.py zh                 1080p60 H.264 and 2160p60 HEVC
     python film/cut.py zh --proof         a quick look at the motion proofs
     python film/cut.py zh --still 3420    one frame of the film as a PNG
 
@@ -10,7 +9,8 @@ so titles stay razor sharp in both versions.
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -45,10 +45,15 @@ def source(shot, lang, frame, proof=False):
     return folder / f"{frame // 2 * 2 if proof else frame:04d}.exr"
 
 
-def picture(frame, lang, width, height, proof=False):
-    """One finished frame as display values from 0 to 1."""
+def scene(frame, lang, proof=False):
+    """The graded picture at the size it was rendered."""
     shot, local = where(frame)
-    img = grade.develop(tone.read(source(shot, lang, local, proof)), shot, local)
+    return grade.develop(tone.read(source(shot, lang, local, proof)), shot, local)
+
+
+def picture(frame, lang, width, height, img):
+    """One finished frame at output size, display values from 0 to 1."""
+    shot, local = where(frame)
     if img.shape[1] != width:
         up = width > img.shape[1]
         img = cv2.resize(img, (width, height), interpolation=cv2.INTER_LANCZOS4 if up else cv2.INTER_AREA)
@@ -85,76 +90,115 @@ def planes(img, bits, seed):
     return y, np.ascontiguousarray(uv[..., 0]), np.ascontiguousarray(uv[..., 1])
 
 
-def _job(args):
-    frame, lang, width, height, bits, proof = args
-    cv2.setNumThreads(1)
-    return planes(picture(frame, lang, width, height, proof), bits, frame)
+class Reel:
+    """One output file: a video stream, the soundtrack and their settings."""
 
+    def __init__(self, path, width, height, codec, bits, **options):
+        self.path, self.width, self.height, self.bits = path, width, height, bits
+        self.codec, self.options = codec, {k.replace("_", "-"): v for k, v in options.items()}
 
-def export(lang, out, width, height, codec, options, bits=8, proof=False, frames=None, workers=20):
-    frames = range(plan.TOTAL) if frames is None else frames
-    missing = [f for f in frames if not source(*_place(f, lang), proof).exists()]
-    if missing:
-        raise SystemExit(f"{lang}: {len(missing)} frames are not rendered yet, first {source(*_place(missing[0], lang), proof)}")
-    titles.warm(lang, {where(f)[0] for f in frames})
-    out.parent.mkdir(parents=True, exist_ok=True)
-    rate = plan.FPS
-    with av.open(str(out), "w", options={"movflags": "+faststart"}) as box, ProcessPoolExecutor(workers) as pool:
-        video = box.add_stream(codec, rate=rate, options=options)
-        video.width, video.height = width, height
-        video.pix_fmt = "yuv420p" if bits == 8 else "yuv420p10le"
-        video.time_base = Fraction(1, rate)
+    def open(self, sound, sample_rate):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.box = av.open(str(self.path), "w", options={"movflags": "+faststart"})
+        self.video = video = self.box.add_stream(self.codec, rate=plan.FPS, options=self.options)
+        video.width, video.height = self.width, self.height
+        video.pix_fmt = "yuv420p" if self.bits == 8 else "yuv420p10le"
+        video.time_base = Fraction(1, plan.FPS)
         video.codec_context.color_range = 1
         video.codec_context.colorspace = video.codec_context.color_primaries = video.codec_context.color_trc = 1
-        if codec == "libx265":
+        if self.codec == "libx265":
             video.codec_context.codec_tag = "hvc1"
-        sound, sample_rate = sf.read(CACHE / "audio" / f"{lang}.wav", dtype="float32")
-        first = frames[0]
-        sound = sound[round(first / rate * sample_rate) : round((frames[-1] + 1) / rate * sample_rate)]
-        audio = box.add_stream("aac", rate=sample_rate, options={"b": "320k"})
+        audio = self.box.add_stream("aac", rate=sample_rate, options={"b": "320k"})
         audio.layout = "stereo"
-
         for start in range(0, len(sound), 1024):
             part = av.AudioFrame.from_ndarray(np.ascontiguousarray(sound[start : start + 1024].T), "fltp", "stereo")
             part.sample_rate, part.pts, part.time_base = sample_rate, start, Fraction(1, sample_rate)
-            box.mux(audio.encode(part))
-        box.mux(audio.encode(None))
+            self.box.mux(audio.encode(part))
+        self.box.mux(audio.encode(None))
 
-        jobs = ((f, lang, width, height, bits, proof) for f in frames)
-        for i, parts in enumerate(pool.map(_job, jobs, chunksize=2)):
-            image = av.VideoFrame(width, height, video.pix_fmt)
-            for plane, data in zip(image.planes, parts):
-                rows = np.frombuffer(plane, data.dtype).reshape(-1, plane.line_size // data.itemsize)
-                rows[: data.shape[0], : data.shape[1]] = data
-            image.pts, image.time_base = i, Fraction(1, rate)
-            image.colorspace, image.color_range = 1, 1
-            box.mux(video.encode(image))
-        box.mux(video.encode(None))
-    print(f"{out.name}: {len(frames)} frames, {out.stat().st_size / 1e6:.1f} MB", flush=True)
+    def add(self, i, parts):
+        image = av.VideoFrame(self.width, self.height, self.video.pix_fmt)
+        for plane, data in zip(image.planes, parts):
+            rows = np.frombuffer(plane, data.dtype).reshape(-1, plane.line_size // data.itemsize)
+            rows[: data.shape[0], : data.shape[1]] = data
+        image.pts, image.time_base = i, Fraction(1, plan.FPS)
+        image.colorspace, image.color_range = 1, 1
+        self.box.mux(self.video.encode(image))
+
+    def close(self):
+        self.box.mux(self.video.encode(None))
+        self.box.close()
 
 
-def _place(frame, lang):
-    shot, local = where(frame)
-    return shot, lang, local
+def _job(args):
+    frame, lang, sizes, proof = args
+    cv2.setNumThreads(1)
+    img = scene(frame, lang, proof)
+    return [planes(picture(frame, lang, w, h, img), bits, frame) for w, h, bits in sizes]
+
+
+def export(lang, reels, proof=False, frames=None, workers=20):
+    """Write several versions of the same cut in one pass."""
+    frames = range(plan.TOTAL) if frames is None else frames
+    lost = [f for f in frames if not source(where(f)[0], lang, where(f)[1], proof).exists()]
+    if lost:
+        shot, local = where(lost[0])
+        raise SystemExit(f"{lang}: {len(lost)} frames are not rendered yet, first {source(shot, lang, local, proof)}")
+    titles.warm(lang, {where(f)[0] for f in frames})
+    sound, rate = sf.read(CACHE / "audio" / f"{lang}.wav", dtype="float32")
+    sound = sound[round(frames[0] / plan.FPS * rate) : round((frames[-1] + 1) / plan.FPS * rate)]
+    for reel in reels:
+        reel.open(sound, rate)
+    sizes = [(r.width, r.height, r.bits) for r in reels]
+    jobs = ((f, lang, sizes, proof) for f in frames)
+    # Every encoder has one thread of its own: frames stay in order and no
+    # encoder waits for another. Only a few seconds may queue up in memory.
+    writers = [ThreadPoolExecutor(1) for _ in reels]
+    waiting = deque()
+    with ProcessPoolExecutor(workers) as pool:
+        for i, versions in enumerate(ahead(pool, _job, jobs, 3 * workers)):
+            waiting.append([w.submit(r.add, i, v) for w, r, v in zip(writers, reels, versions)])
+            while len(waiting) > 60:
+                for done in waiting.popleft():
+                    done.result()
+    for group in waiting:
+        for done in group:
+            done.result()
+    for reel in reels:
+        reel.close()
+        print(f"{reel.path.name}: {len(frames)} frames, {reel.path.stat().st_size / 1e6:.1f} MB", flush=True)
+
+
+def ahead(pool, work, jobs, depth):
+    """Results in order, with a bounded number of jobs in flight."""
+    flight = deque()
+    for job in jobs:
+        flight.append(pool.submit(work, job))
+        if len(flight) >= depth:
+            yield flight.popleft().result()
+    while flight:
+        yield flight.popleft().result()
+
+
+def versions(lang, folder=RELEASE, workers=20):
+    hd = Reel(folder / f"CyberHand-{lang}-1080p60.mp4", 1920, 1080, "libx264", 8, crf="15", preset="slow", profile="high")
+    uhd = Reel(folder / f"CyberHand-{lang}-4k60.mp4", 3840, 2160, "libx265", 10, crf="17", preset="medium", x265_params="log-level=error")
+    return hd, uhd
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("lang", choices=plan.LANGUAGES)
-    p.add_argument("--uhd", action="store_true")
     p.add_argument("--proof", action="store_true")
     p.add_argument("--still", type=int)
-    p.add_argument("--shots", default="", help="a proof of some shots only, separated by commas")
+    p.add_argument("--shots", default="", help="only these shots, separated by commas, into .cache/proof")
     a = p.parse_args()
+    chosen = [f for s in a.shots.split(",") for f in range(plan.SHOTS[s][0], sum(plan.SHOTS[s]))] if a.shots else None
     if a.still is not None:
-        img = picture(a.still, a.lang, 3840, 2160, a.proof)
+        img = picture(a.still, a.lang, 3840, 2160, scene(a.still, a.lang, a.proof))
         cv2.imwrite(str(CACHE / "test" / f"still-{a.lang}-{a.still}.png"), (img[..., ::-1] * 255 + 0.5).astype(np.uint8))
     elif a.proof:
-        chosen = None
-        if a.shots:
-            chosen = [f for s in a.shots.split(",") for f in range(plan.SHOTS[s][0], sum(plan.SHOTS[s]))]
-        export(a.lang, CACHE / "proof" / f"{a.lang}{'-' + a.shots if a.shots else ''}.mp4", 1280, 720, "libx264", {"crf": "20", "preset": "veryfast"}, proof=True, frames=chosen)
-    elif a.uhd:
-        export(a.lang, RELEASE / f"CyberHand-{a.lang}-4k60.mp4", 3840, 2160, "libx265", {"crf": "17", "preset": "medium", "x265-params": "log-level=error"}, bits=10, workers=14)
+        name = f"{a.lang}{'-' + a.shots if a.shots else ''}.mp4"
+        export(a.lang, [Reel(CACHE / "proof" / name, 1280, 720, "libx264", 8, crf="20", preset="veryfast")], True, chosen)
     else:
-        export(a.lang, RELEASE / f"CyberHand-{a.lang}-1080p60.mp4", 1920, 1080, "libx264", {"crf": "15", "preset": "slow", "profile": "high"})
+        export(a.lang, versions(a.lang, CACHE / "proof" if a.shots else RELEASE), False, chosen)
