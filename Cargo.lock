@@ -1017,6 +1017,7 @@ dependencies = [
  "cyberhand-model-api",
  "futures-util",
  "globset",
+ "httparse",
  "libc",
  "openh264",
  "opusic-c",
@@ -1037,6 +1038,7 @@ dependencies = [
  "webrtc 0.21.5",
  "windows-sys 0.61.2",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,6 +1,8 @@
 //! Resolve a Skydive deployment without touching the desktop. Discovery
 //! and usage requests contain neither an SDP offer nor conversation data.
 //! Only the selected deployment can receive the credential used here.
+mod store;
+
 use crate::config::{Model, Route};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_model_api::{Client, http_endpoint};
@@ -12,6 +14,55 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{path::Path, time::Duration};
+use store::{Store, now};
+
+/// Offline status exposes neither server identities nor any part of the
+/// grant. A locally usable login still needs a successful service probe.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Anonymous,
+    Environment,
+    MissingKey,
+    SignedOut,
+    SignedIn,
+    RefreshDue,
+    Expired,
+}
+
+pub fn status(home: &Path, model: &Model) -> Result<Status> {
+    if model.skydive_oauth.is_none() {
+        return Ok(match model.key(home) {
+            Ok(Some(_)) => Status::Environment,
+            Ok(None) => Status::Anonymous,
+            Err(_) => Status::MissingKey,
+        });
+    }
+    let Some(login) = Store::new(home, model)?.load()? else {
+        return Ok(Status::SignedOut);
+    };
+    let time = now()?;
+    Ok(
+        if login.refresh.is_some() && login.refresh_at.is_some_and(|t| t <= time) {
+            Status::RefreshDue
+        } else if login.expires_at.is_some_and(|t| t <= time) {
+            Status::Expired
+        } else {
+            Status::SignedIn
+        },
+    )
+}
+
+/// Remove only this profile's local OAuth grant. A system browser may
+/// remain signed in, and an already established RTC connection is separate.
+pub async fn logout(home: &Path, model: &Model) -> Result<()> {
+    let store = Store::new(home, model)?;
+    let writer = store.lock(false).await?;
+    if store.load()?.is_some() {
+        writer.save(None)?;
+    }
+    Ok(())
+}
 
 fn http(local: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
