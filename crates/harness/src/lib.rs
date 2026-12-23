@@ -776,6 +776,9 @@ impl Preview {
                 self.tooltip.aim(None);
                 self.panel.popup = None;
             }
+            // The challenge belongs to the login UI. A file dragged
+            // from the browser must not become an attachment to a draft.
+            WindowEvent::HoveredFile(_) | WindowEvent::DroppedFile(_) if self.panel.account => {}
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
             // at the next paint instead of once for every file.
@@ -1466,6 +1469,12 @@ impl App {
         if v.showcase.take().is_some() {
             v.focus();
         }
+        if panel.account {
+            // A release from before the picker opened must not operate
+            // a control beneath it, especially the microphone button.
+            v.pressed = None;
+            v.dragging = false;
+        }
         // Recreating an XIM context between key-down and key-up can
         // strand the next shortcut at the input method. Keep the text
         // context alive for transient call menus. While the list owns
@@ -1486,7 +1495,9 @@ impl App {
     }
 
     fn shortcut_scope(&self) -> Scope {
-        let (state, voice) = if self.engine.duplex().is_some() {
+        let (state, voice) = if self.engine.duplex().is_some()
+            || self.preview.as_ref().is_some_and(|v| v.panel.account)
+        {
             (audio::State::Off, false)
         } else if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting()) {
             (question.recording(), question.supports_voice())
@@ -1732,6 +1743,26 @@ impl App {
             }
         }
         self.menu = None;
+        // The tray and global shortcuts bypass the editor's key filter.
+        // Keep them from capturing a login challenge or submitting a draft
+        // while the browser is active. Escape and ordinary menu choices
+        // dismiss the panel before dispatch. Copy and Open keep it alive.
+        if let Some(view) = self.preview.as_ref().filter(|v| v.panel.account) {
+            match cmd {
+                Show | Key(Shortcut::Focus | Shortcut::Wake) => {
+                    view.focus();
+                    return Ok(());
+                }
+                Account(account::Action::CopyCode | account::Action::Open)
+                | Hide
+                | Key(Shortcut::HideAll | Shortcut::ForceStop)
+                | Stop
+                | Quit
+                | ConfirmExit
+                | Apply(Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false), _) => {}
+                _ => return Ok(()),
+            }
+        }
         // Keep an explicit, visible way out of continuous capture. Tray
         // and global shortcut events must not open a second input path.
         if self.engine.duplex().is_some() {
