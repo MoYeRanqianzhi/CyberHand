@@ -205,6 +205,8 @@ pub enum Command {
     Hide,
     Help,
     Settings,
+    Shortcuts,
+    SettingsBack,
     Microphones,
     Showcase,
     Capture(Shortcut, Option<Chord>),
@@ -733,7 +735,7 @@ impl Controls {
             (
                 "shortcuts",
                 self.tr("设置快捷键", "Keyboard shortcuts"),
-                Settings,
+                Shortcuts,
             ),
             (
                 "settings",
@@ -887,6 +889,9 @@ impl Controls {
         ]);
         items
             .into_iter()
+            // The compositor owns global bindings on Wayland. Keep the
+            // direct command in sync with the settings menu there.
+            .filter(|(_, _, command)| *command != Shortcuts || !crate::wayland())
             .map(|(name, hint, command)| Item {
                 hint: hint.into(),
                 ..Item::new(format!("/{name}"), command)
@@ -946,7 +951,7 @@ impl Controls {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
         for item in self.commands(task) {
-            if matches!(item.label.as_str(), "/retry" | "/shortcuts") {
+            if item.label == "/retry" {
                 continue;
             }
             if let Some(

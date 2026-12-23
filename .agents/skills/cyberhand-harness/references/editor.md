@@ -51,7 +51,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/model`, `/effort` | Choose with Enter to save or S for this process. Also accepts `/model provider/id`, `/effort high` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
-| `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
+| `/settings`, `/shortcuts`, `/mic` | Open [settings](settings.md), jump to **Keyboard shortcuts** or choose a microphone |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |

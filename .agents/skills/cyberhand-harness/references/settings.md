@@ -4,7 +4,9 @@ Use `~/.cyberhand` or the absolute `CYBERHAND_HOME` directory. Choose `.json` or
 
 ## Desktop preferences
 
-Use `/settings`, `/shortcuts` or `/mic`. The options to keep the editor open after sending and to [record after a reply](voice.md) are independent. Both default to off.
+Open `/settings` from the editor or choose **Settings** in the tray. Use `/mic` for the microphone list. The options to keep the editor open after sending and to [record after a reply](voice.md) are independent. Both default to off.
+
+On Windows and X11, choose **Keyboard shortcuts** or enter `/shortcuts` directly. Select an action with Up or Down, press Enter or Right, then press a new combination and choose a single or double press. Esc, Left or **Back** returns one level with the same action selected.
 
 For saved preferences, click or press Enter to save. Press S to apply until reload or exit. These are the `app.json` defaults.
 

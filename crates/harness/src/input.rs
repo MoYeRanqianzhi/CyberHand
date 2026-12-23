@@ -1661,12 +1661,12 @@ impl Line {
         caption: crate::palette::Caption,
         min_rows: usize,
     ) -> crate::tooltip::Contents {
-        use crate::palette::{Caption, ROW, TOP};
+        use crate::palette::{BACK_END, Caption, ROW, TOP};
         let height = (Caption::height(rows.len().max(min_rows)) * scale).round() as u32;
         // Snap the footer from the physical bottom edge. Rounding the
         // changing list height first avoids a one-pixel bob at fractional DPI.
         let title_y = match caption {
-            Caption::Heading | Caption::Timeline { .. } => 10.,
+            Caption::Heading | Caption::Submenu | Caption::Timeline { .. } => 10.,
             Caption::Input => (height as f32 - (TOP * scale).round()) / scale,
         };
         let mut lines = Vec::new();
@@ -1688,7 +1688,22 @@ impl Line {
             b.shape_until_scroll(&mut self.fonts, true);
             lines.push((b, x, y));
         };
-        if let Caption::Timeline { all } = caption {
+        if let Caption::Submenu = caption {
+            let back = if self.chinese {
+                "← 返回"
+            } else {
+                "← Back"
+            };
+            add(back, 24., title_y, 12.5, BACK_END - 24., Align::Left);
+            add(
+                title,
+                BACK_END + 8.,
+                title_y,
+                12.5,
+                width - BACK_END - 32.,
+                Align::Left,
+            );
+        } else if let Caption::Timeline { all } = caption {
             let scope = match (self.chinese, all) {
                 (true, false) => "当前会话    Tab",
                 (true, true) => "全部会话    Tab",

@@ -18,6 +18,9 @@ use winit::{
 
 pub const ROW: f32 = 34.;
 pub const TOP: f32 = 44.;
+// Keep the Back link in the fixed heading, reachable even at the end
+// of a long list. The title starts beyond this hit area at every scale.
+pub const BACK_END: f32 = 84.;
 // Show the entire root menu whenever the display has room for it.
 const VISIBLE: usize = 11;
 const BOTTOM: f32 = 14.;
@@ -29,6 +32,7 @@ pub const MAX_HEIGHT: f32 = TOP + VISIBLE as f32 * ROW + BOTTOM;
 pub enum Caption {
     #[default]
     Heading,
+    Submenu,
     Input,
     Timeline {
         all: bool,
@@ -38,7 +42,7 @@ pub enum Caption {
 impl Caption {
     pub fn top(self) -> f32 {
         match self {
-            Self::Heading | Self::Timeline { .. } => TOP,
+            Self::Heading | Self::Submenu | Self::Timeline { .. } => TOP,
             Self::Input => BOTTOM,
         }
     }
@@ -134,7 +138,7 @@ pub struct Panel {
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
     pressed: Option<usize>,
-    scope_pressed: bool,
+    header_pressed: bool,
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
@@ -163,6 +167,29 @@ impl Panel {
         };
         panel.center_selection();
         panel
+    }
+
+    pub fn is_submenu(&self) -> bool {
+        matches!(self.caption, Caption::Submenu)
+    }
+
+    // Rebuild from the active bindings instead of keeping hidden popup
+    // windows, cached textures or a pending key candidate on a back stack.
+    // Restore the action by identity so order and translation don't matter.
+    pub fn settings_parent(&self, c: &Controls) -> Self {
+        let (mut parent, focus) = match self.capture {
+            Some(kind) => (c.shortcuts(), Command::Capture(kind, None)),
+            None => (c.settings(crate::wayland()), Command::Shortcuts),
+        };
+        if let Some(index) = parent
+            .rows
+            .iter()
+            .position(|row| row.command.as_ref() == Some(&focus))
+        {
+            parent.selected = index;
+            parent.center_selection();
+        }
+        parent
     }
 
     // The scope switch is a fixed control above the scrolling rows.
@@ -660,19 +687,23 @@ impl Panel {
     }
 
     fn click(&mut self, pressed: bool, scale: f32) -> bool {
-        if self.is_timeline() {
+        if self.is_timeline() || self.is_submenu() {
             let over = self.last_pointer.is_some_and(|[x, y]| {
+                if self.is_submenu() {
+                    return (16. ..BACK_END).contains(&(x as f32 / scale))
+                        && (13. ..41.).contains(&(y as f32 / scale));
+                }
                 let dx = x as f32 / scale - (self.width - 96.);
                 (dx - dx.clamp(-60., 60.)).hypot(y as f32 / scale - 27.) <= 14.
             });
             if pressed {
-                self.scope_pressed = over;
+                self.header_pressed = over;
                 if over {
                     self.pressed = None;
                     return false;
                 }
-            } else if self.scope_pressed {
-                self.scope_pressed = over;
+            } else if self.header_pressed {
+                self.header_pressed = over;
                 return over;
             }
         }
@@ -751,7 +782,7 @@ impl Panel {
                 self.pointed = None;
                 self.last_pointer = None;
                 self.pressed = None;
-                self.scope_pressed = false;
+                self.header_pressed = false;
                 self.grab = None;
             }
             WindowEvent::MouseInput {
@@ -797,12 +828,14 @@ impl Panel {
         (text != format!("/{source}")).then_some(text)
     }
 
-    pub fn take_scope_click(&mut self) -> Option<Command> {
-        if std::mem::take(&mut self.scope_pressed) {
-            self.switch_scope()
-        } else {
-            None
+    pub fn take_header_click(&mut self) -> Option<Command> {
+        if !std::mem::take(&mut self.header_pressed) {
+            return None;
         }
+        if self.is_submenu() {
+            return Some(Command::SettingsBack);
+        }
+        self.switch_scope()
     }
 
     pub fn accept(&self) -> Option<Command> {
@@ -876,7 +909,7 @@ impl Panel {
 
     pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
         self.width = width;
-        self.scope_pressed = false;
+        self.header_pressed = false;
         self.pointed = None;
         self.last_pointer = None;
         self.pressed = None;
@@ -1167,10 +1200,7 @@ mod tests {
         panel.point(at, 1.);
         assert_eq!(panel.accept(), Some(Command::Microphones));
         panel.point([at[0] + 1, at[1]], 1.);
-        assert_eq!(
-            panel.accept(),
-            Some(Command::Capture(crate::wake::Shortcut::Wake, None))
-        );
+        assert_eq!(panel.accept(), Some(Command::Shortcuts));
     }
 
     fn long_picker() -> Panel {
@@ -1222,6 +1252,96 @@ mod tests {
             panel.rows[3].command,
             Some(Command::Apply(Setting::SmoothPointer(false), true))
         );
+    }
+
+    #[test]
+    fn settings_group_every_binding_once_and_keep_the_direct_command() {
+        use crate::wake::Shortcut;
+        let mut c = Controls::default();
+        for chinese in [true, false] {
+            c.chinese = chinese;
+            let root = c.settings(false);
+            assert!(
+                !root
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.command, Some(Command::Capture(..))))
+            );
+            let links: Vec<_> = root
+                .rows
+                .iter()
+                .filter(|r| r.command == Some(Command::Shortcuts))
+                .collect();
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].hint, "›");
+            let list = c.shortcuts();
+            assert!(list.is_submenu() && list.capture.is_none());
+            assert_eq!(list.rows.len(), Shortcut::ALL.len());
+            for kind in Shortcut::ALL {
+                let target = Command::Capture(kind, None);
+                let row = list
+                    .rows
+                    .iter()
+                    .find(|r| r.command.as_ref() == Some(&target))
+                    .unwrap();
+                let expected = c
+                    .app
+                    .shortcut(kind)
+                    .map_or_else(|| c.tr("关闭", "Off").into(), |binding| binding.label());
+                assert_eq!(row.hint, expected);
+            }
+            for task in [Task::Idle, Task::Stopped, Task::Running] {
+                assert_eq!(
+                    Panel::query(&c, task, "settings").accept(),
+                    Some(Command::Settings)
+                );
+                assert_eq!(
+                    Panel::query(&c, task, "shortcuts").accept(),
+                    (!crate::wayland()).then_some(Command::Shortcuts)
+                );
+                let tray = c.menu(task, true);
+                assert_eq!(
+                    tray.items
+                        .iter()
+                        .filter(|i| i.command == Some(Command::Settings))
+                        .count(),
+                    1
+                );
+                assert!(
+                    !tray
+                        .items
+                        .iter()
+                        .any(|i| i.command == Some(Command::Shortcuts))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortcut_back_restores_a_scrolled_selection_and_discards_the_candidate() {
+        use crate::wake::Shortcut;
+        let c = Controls::default();
+        let editing = c.shortcut_editor(Shortcut::Snip, Some("ctrl+k".parse().unwrap()));
+        assert!(editing.is_submenu());
+        let mut list = editing.settings_parent(&c);
+        assert_eq!(list.accept(), Some(Command::Capture(Shortcut::Snip, None)));
+        assert_eq!(list.selected_item().unwrap().hint, c.tr("关闭", "Off"));
+        assert!(list.offset > 0.);
+        // Moving away before release must neither go back nor edit a row.
+        list.point([60, 40], 1.5);
+        assert!(!list.click(true, 1.5));
+        list.point([160, 40], 1.5);
+        assert!(!list.click(false, 1.5));
+        assert_eq!(list.take_header_click(), None);
+        list.point([60, 40], 1.5);
+        assert!(!list.click(true, 1.5));
+        assert!(list.click(false, 1.5));
+        assert_eq!(list.take_header_click(), Some(Command::SettingsBack));
+        let parent = list.settings_parent(&c);
+        assert!(!parent.is_submenu());
+        if !crate::wayland() {
+            assert_eq!(parent.accept(), Some(Command::Shortcuts));
+        }
     }
 
     #[test]
@@ -1490,14 +1610,9 @@ mod tests {
                     .any(|item| item.command == Some(Command::Microphones))
             );
             let mut settings = c.settings(false);
-            for _ in 0..3 {
-                settings.step(true);
-            }
-            assert_eq!(
-                settings.accept(),
-                Some(Command::Capture(crate::wake::Shortcut::Attach, None))
-            );
-            settings.step(false);
+            settings.step(true);
+            assert_eq!(settings.accept(), Some(Command::Shortcuts));
+            settings.step(true);
             assert_eq!(settings.accept(), Some(Command::Microphones));
         }
     }

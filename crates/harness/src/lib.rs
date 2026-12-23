@@ -568,8 +568,8 @@ impl Preview {
     }
 
     fn click_choice(&mut self) {
-        if let Some(scope) = self.panel.take_scope_click() {
-            self.request = Some(scope);
+        if let Some(action) = self.panel.take_header_click() {
+            self.request = Some(action);
         } else {
             self.choose();
         }
@@ -794,15 +794,32 @@ impl Preview {
                         self.panel.step(n == NamedKey::ArrowDown);
                     }
                     _ if key.repeat => {}
+                    Key::Named(NamedKey::Escape | NamedKey::ArrowLeft)
+                        if plain && self.panel.is_submenu() =>
+                    {
+                        self.request = Some(Command::SettingsBack);
+                    }
                     Key::Named(NamedKey::Escape) => {
                         self.panel = Panel::default();
                         self.update();
                     }
                     Key::Named(NamedKey::Enter) if plain => self.choose(),
+                    // Like the tray, Right only enters a child page. It
+                    // must never toggle a setting or accept a candidate.
+                    Key::Named(NamedKey::ArrowRight) if plain => {
+                        if matches!(
+                            self.panel.accept(),
+                            Some(Command::Shortcuts | Command::Capture(..) | Command::Microphones)
+                        ) {
+                            self.choose();
+                        }
+                    }
                     Key::Named(NamedKey::Tab) if plain => {
                         self.request = self.panel.switch_scope();
                     }
-                    Key::Character("s" | "S") if plain && !self.panel.is_timeline() => {
+                    Key::Character("s" | "S")
+                        if plain && matches!(self.panel.accept(), Some(Command::Apply(..))) =>
+                    {
                         self.choose();
                         if let Some(Command::Apply(_, save)) = &mut self.request {
                             *save = false;
@@ -1391,8 +1408,8 @@ impl App {
             self.controls.chinese = v.line.chinese;
             if self.controls.wake_failed {
                 v.panel = Panel::notice(self.controls.tr(
-                    "快捷键不可用，请用 /settings 更改",
-                    "Shortcut unavailable. Change it in /settings",
+                    "快捷键不可用，请用 /shortcuts 更改",
+                    "Shortcut unavailable. Change it in /shortcuts",
                 ));
                 v.refresh = false;
             } else if self.controls.failed {
@@ -1946,6 +1963,12 @@ impl App {
                 tooltip::Popup::focus(&window)?;
             }
             Settings => self.panel(events, c.settings(wayland()))?,
+            Shortcuts => self.panel(events, c.shortcuts())?,
+            SettingsBack => {
+                if let Some(v) = &self.preview {
+                    self.panel(events, v.panel.settings_parent(c))?;
+                }
+            }
             Microphones => {
                 // Enumerate only when requested. Opening the picker
                 // rapidly shares a single in-flight driver query.
@@ -1964,7 +1987,7 @@ impl App {
                 panel.settings = true;
                 self.panel(events, panel)?;
             }
-            Capture(which, candidate) => self.panel(events, c.shortcuts(which, candidate))?,
+            Capture(which, candidate) => self.panel(events, c.shortcut_editor(which, candidate))?,
             Apply(Setting::Model(_) | Setting::Effort(..), _) | Reload => {
                 if self.engine.run.is_some() {
                     return self.panel(

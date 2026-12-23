@@ -3,7 +3,7 @@
 use crate::{
     audio::Inputs,
     controls::{AppSettings, Command, Controls, Item, clean},
-    palette::Panel,
+    palette::{Caption, Panel},
     wake::{Chord, Shortcut, Wake},
 };
 use anyhow::{Context, Result, ensure};
@@ -100,48 +100,33 @@ impl Controls {
 
     pub fn settings(&self, wayland: bool) -> Panel {
         let tr = |zh, en| self.tr(zh, en);
-        let toggle = if self.app.glass_cursor {
-            tr("关闭流光光标", "Turn off glass cursor")
-        } else {
-            tr("开启流光光标", "Turn on glass cursor")
-        };
-        let mut rows = vec![
-            Item::new(
+        let mut rows = Vec::new();
+        // The compositor owns both the shared cursor and global bindings
+        // on Wayland. Do not offer a submenu with no usable actions.
+        if !wayland {
+            let toggle = if self.app.glass_cursor {
+                tr("关闭流光光标", "Turn off glass cursor")
+            } else {
+                tr("开启流光光标", "Turn on glass cursor")
+            };
+            rows.push(Item::new(
                 toggle,
                 Command::Apply(Setting::Glass(!self.app.glass_cursor), true),
-            ),
-            Item {
-                hint: self
-                    .app
-                    .wake
-                    .as_ref()
-                    .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
-                ..Item::new(
-                    tr("修改唤醒键", "Change wake shortcut"),
-                    Command::Capture(Shortcut::Wake, None),
-                )
-            },
-            Item {
-                hint: if self.app.microphone.is_none() {
-                    tr("跟随系统", "System default")
-                } else {
-                    tr("指定设备", "Custom device")
-                }
-                .into(),
-                ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
-            },
-            Item {
-                hint: self
-                    .app
-                    .attach
-                    .as_ref()
-                    .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
-                ..Item::new(
-                    tr("附加所选文件或历史消息", "Attach files or past messages"),
-                    Command::Capture(Shortcut::Attach, None),
-                )
-            },
-        ];
+            ));
+            rows.push(Item {
+                hint: "›".into(),
+                ..Item::new(tr("快捷键", "Keyboard shortcuts"), Command::Shortcuts)
+            });
+        }
+        rows.push(Item {
+            hint: if self.app.microphone.is_none() {
+                tr("跟随系统", "System default")
+            } else {
+                tr("指定设备", "Custom device")
+            }
+            .into(),
+            ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
+        });
         for (label, enabled, setting) in [
             (
                 tr("发送后保留浮窗", "Keep open after sending"),
@@ -166,42 +151,6 @@ impl Controls {
                 }
                 .into(),
                 ..Item::new(label, Command::Apply(setting, true))
-            });
-        }
-        for (kind, zh, en) in [
-            (Shortcut::Focus, "聚焦输入框", "Focus the editor"),
-            (Shortcut::Dismiss, "关闭当前卡片", "Dismiss current card"),
-            (Shortcut::DismissAll, "关闭全部通知", "Dismiss all notices"),
-            (
-                Shortcut::HideAll,
-                "收起窗口或恢复卡片",
-                "Hide windows or restore cards",
-            ),
-            (Shortcut::ForceStop, "强制停止任务", "Emergency stop"),
-            (Shortcut::ToggleInput, "切换输入方式", "Switch input mode"),
-            (Shortcut::VoiceOnce, "单次语音输入", "Voice once"),
-            (Shortcut::Pause, "暂停录音", "Pause recording"),
-            (Shortcut::Resume, "继续录音", "Resume recording"),
-            (Shortcut::Retake, "重录", "Record again"),
-            (Shortcut::Quote, "引用所选文字", "Quote selected text"),
-            (Shortcut::Snip, "截取屏幕选区", "Attach a screen region"),
-        ] {
-            rows.push(Item {
-                hint: self
-                    .app
-                    .shortcut(kind)
-                    .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
-                ..Item::new(tr(zh, en), Command::Capture(kind, None))
-            });
-        }
-        if wayland {
-            // A shared compositor cursor has no overlay options, and
-            // local keyboard events cannot implement global shortcuts.
-            rows.retain(|item| {
-                !matches!(
-                    item.command,
-                    Some(Command::Capture(..) | Command::Apply(Setting::Glass(_), _))
-                )
             });
         }
         if let Some(service) = &self.app.voice_wake {
@@ -299,7 +248,53 @@ impl Controls {
         panel
     }
 
-    pub fn shortcuts(&self, shortcut: Shortcut, candidate: Option<Chord>) -> Panel {
+    pub fn shortcuts(&self) -> Panel {
+        let tr = |zh, en| self.tr(zh, en);
+        // Include disabled and contextual bindings even when their action
+        // is unavailable. A user can configure recording keys before a take.
+        let rows = Shortcut::ALL
+            .into_iter()
+            .map(|kind| {
+                let label = match kind {
+                    Shortcut::Wake => tr("唤醒或发送", "Wake or send"),
+                    Shortcut::Attach => {
+                        tr("附加所选文件或历史消息", "Attach files or past messages")
+                    }
+                    Shortcut::Focus => tr("聚焦输入框", "Focus the editor"),
+                    Shortcut::Dismiss => tr("关闭当前卡片", "Dismiss current card"),
+                    Shortcut::DismissAll => tr("关闭全部通知", "Dismiss all notices"),
+                    Shortcut::HideAll => tr("收起窗口或恢复卡片", "Hide windows or restore cards"),
+                    Shortcut::ForceStop => tr("强制停止任务", "Emergency stop"),
+                    Shortcut::ToggleInput => tr("切换输入方式", "Switch input mode"),
+                    Shortcut::VoiceOnce => tr("单次语音输入", "Voice once"),
+                    Shortcut::Pause => tr("暂停录音", "Pause recording"),
+                    Shortcut::Resume => tr("继续录音", "Resume recording"),
+                    Shortcut::Retake => tr("重录", "Record again"),
+                    Shortcut::Quote => tr("引用所选文字", "Quote selected text"),
+                    Shortcut::Snip => tr("截取屏幕选区", "Attach a screen region"),
+                };
+                Item {
+                    hint: self
+                        .app
+                        .shortcut(kind)
+                        .map_or_else(|| tr("关闭", "Off").into(), Wake::label),
+                    ..Item::new(label, Command::Capture(kind, None))
+                }
+            })
+            .collect();
+        let mut panel = Panel::choices(
+            tr(
+                "快捷键     Enter 修改",
+                "Keyboard shortcuts     Enter to edit",
+            ),
+            rows,
+        );
+        panel.settings = true;
+        panel.caption = Caption::Submenu;
+        panel
+    }
+
+    pub fn shortcut_editor(&self, shortcut: Shortcut, candidate: Option<Chord>) -> Panel {
         let mut rows = Vec::new();
         let apply = |wake| Command::Apply(Setting::Shortcut(shortcut, wake), true);
         let interval = self.app.shortcut(shortcut).map_or(400, |w| w.interval_ms);
@@ -336,6 +331,7 @@ impl Controls {
             rows,
         );
         panel.settings = true;
+        panel.caption = Caption::Submenu;
         panel.capture = Some(shortcut);
         panel
     }
