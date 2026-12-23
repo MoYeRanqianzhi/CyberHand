@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- The app that the whole film works in: a plan for Friday's launch.
+     One CSS pixel is a tenth of a stage unit. Every element with a
+     data-part becomes its own solid card on stage, in the position it has
+     here. data-lift is how high it floats when the window comes apart. -->
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: Inter; src: url(../../assets/fonts/Inter.ttf); font-weight: 100 900; }
+  @font-face { font-family: Han; src: local("Noto Sans SC"), local("NotoSansSC-Regular"), url(../../assets/fonts/NotoSansSC.ttf); font-weight: 100 900; }
+  :root { --ink: #10131b; --soft: #7c8497; --line: #e6e9f1; --cyan: #12d6f5; --azure: #2f6bff; --lilac: #b07bff; }
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 360px; height: 224px; font: 500 9px/1.3 Inter, Han, sans-serif; color: var(--ink);
+         -webkit-font-smoothing: antialiased; letter-spacing: -.01em; background: transparent; }
+  [data-part] { position: absolute; }
+  .window { inset: 0; border-radius: 14px; background: #fdfdff; }
+  .side { left: 10px; width: 80px; height: 22px; border-radius: 8px; display: flex; align-items: center; gap: 7px; padding: 0 8px; color: #535b6e; background: #f3f5fa; }
+  .side.on { color: #fff; background: linear-gradient(100deg, #1fb8ff, #3f6bff 60%, #7a68ff); }
+  .side svg { width: 10px; height: 10px; flex: none; }
+  .brand { left: 12px; top: 12px; width: 80px; height: 20px; display: flex; gap: 6px; align-items: center; font-weight: 650; font-size: 9.5px; }
+  .brand i { width: 14px; height: 14px; border-radius: 4.5px; background: conic-gradient(from 210deg, #15e0ff, #3a6cff, #b07bff, #ff7bbf, #15e0ff); }
+  .head { left: 104px; top: 13px; width: max-content; height: 26px; font-size: 19px; font-weight: 680; letter-spacing: -.025em; line-height: 26px; }
+  .date { left: 104px; top: 40px; width: max-content; height: 13px; color: var(--soft); font-size: 8.5px; line-height: 13px; }
+  .field { left: 104px; top: 60px; width: 116px; height: 25px; border-radius: 9px; background: #f3f5fa; box-shadow: inset 0 0 0 .8px #e1e5ee; color: #99a1b3; display: flex; align-items: center; gap: 6px; padding: 0 9px; }
+  .field svg { width: 9.5px; height: 9.5px; }
+  .ghost { left: 226px; top: 60px; width: 44px; height: 25px; border-radius: 9px; background: #fff; box-shadow: inset 0 0 0 .9px #d9deea; display: grid; place-items: center; font-weight: 600; color: #333b4d; }
+  .send { left: 276px; top: 60px; width: 72px; height: 25px; border-radius: 9px; color: #fff; font-weight: 640; display: grid; place-items: center; background: linear-gradient(105deg, #16cdf6, #2f6bff 55%, #8b63ff); }
+  .card { background: #f6f7fb; border-radius: 12px; padding: 10px 11px; }
+  .chart { left: 104px; top: 94px; width: 122px; height: 118px; }
+  .chart b { display: block; font-size: 22px; font-weight: 680; letter-spacing: -.03em; line-height: 26px; }
+  .chart small, .note { color: var(--soft); font-size: 8px; }
+  .bars { position: absolute; left: 11px; right: 11px; bottom: 11px; height: 50px; display: flex; align-items: end; gap: 4.5px; }
+  .bars i { flex: 1; border-radius: 3px; background: linear-gradient(#b9c9ff, #dfe6ff); }
+  .bars i.hot { background: linear-gradient(#18d2f7, #2f6bff 60%, #a274ff); }
+  .check { left: 234px; width: 114px; height: 22px; border-radius: 8px; background: #f6f7fb; display: flex; align-items: center; gap: 7px; padding: 0 8px; font-size: 8.6px; }
+  .check i { width: 12px; height: 12px; border-radius: 4px; box-shadow: inset 0 0 0 1px #c4cbdb; background: #fff; display: grid; place-items: center; flex: none; }
+  .check.on i { box-shadow: none; background: linear-gradient(135deg, #16cdf6, #3f6bff); }
+  .check svg { width: 8px; height: 8px; display: none; } .check.on svg { display: block; }
+  .check.on { color: #565e70; }
+  .row { left: 234px; width: 114px; height: 22px; border-radius: 8px; background: #f6f7fb; display: flex; align-items: center; justify-content: space-between; padding: 0 8px; font-size: 8.6px; }
+  .switch { width: 23px; height: 13px; border-radius: 7px; background: linear-gradient(100deg, #17d0f6, #3f6bff); position: relative; }
+  .switch::after { content: ""; position: absolute; right: 1.5px; top: 1.5px; width: 10px; height: 10px; border-radius: 5px; background: #fff; box-shadow: 0 1px 2px #1238; }
+  .slide { width: 54px; height: 4px; border-radius: 2px; background: linear-gradient(90deg, #17d0f6, #6b68ff 62%, #dce1ee 62%); position: relative; }
+  .slide::after { content: ""; position: absolute; left: 58%; top: -3.5px; width: 11px; height: 11px; border-radius: 6px; background: #fff; box-shadow: 0 .8px 3px #1c2b5a66, 0 0 0 .5px #cfd6e6; }
+  .face { width: 17px; height: 17px; border-radius: 9px; top: 15px; box-shadow: 0 0 0 1.4px #fdfdff; }
+  [data-only] .hide { visibility: hidden !important; }
+</style>
+<body>
+  <div class="window" data-part="window" data-lift="0"></div>
+  <div class="brand" data-part="brand" data-lift="0"><i></i><span data-t="brand"></span></div>
+  <div class="side on" data-part="nav1" data-lift="1.5" data-role="tab" style="top:42px"><svg viewBox="0 0 20 20" fill="currentColor"><rect x="2" y="2" width="7" height="9" rx="2"/><rect x="11" y="2" width="7" height="5" rx="2"/><rect x="2" y="13" width="7" height="5" rx="2"/><rect x="11" y="9" width="7" height="9" rx="2"/></svg><span data-t="nav1"></span></div>
+  <div class="side" data-part="nav2" data-lift="1.25" style="top:69px"><svg viewBox="0 0 20 20" fill="currentColor"><circle cx="10" cy="6" r="4"/><path d="M2 18c0-4 3.6-6 8-6s8 2 8 6z"/></svg><span data-t="nav2"></span></div>
+  <div class="side" data-part="nav3" data-lift="1.05" style="top:96px"><svg viewBox="0 0 20 20" fill="currentColor"><rect x="1.5" y="3" width="17" height="12" rx="2.5"/><rect x="6" y="16.5" width="8" height="1.8" rx=".9"/></svg><span data-t="nav3"></span></div>
+  <div class="side" data-part="nav4" data-lift="0.85" style="top:123px"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M3 2h14a1 1 0 011 1v14a1 1 0 01-1 1H3a1 1 0 01-1-1V3a1 1 0 011-1zm2 4v2h10V6zm0 5v2h6v-2z"/></svg><span data-t="nav4"></span></div>
+  <div class="head" data-part="head" data-lift="0" data-role="heading"><span data-t="head"></span></div>
+  <div class="date" data-part="date" data-lift="0"><span data-t="date"></span></div>
+  <div class="face" data-part="face1" data-lift="0.8" style="left:299px;background:linear-gradient(135deg,#ffb37b,#ff6f91)"></div>
+  <div class="face" data-part="face2" data-lift="1.0" style="left:312px;background:linear-gradient(135deg,#8be3c9,#2fa7d6)"></div>
+  <div class="face" data-part="face3" data-lift="1.2" style="left:325px;background:linear-gradient(135deg,#c3a4ff,#5b7bff)"></div>
+  <div class="field" data-part="field" data-lift="0.9" data-role="field"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="6"/><path d="M13.2 13.2L18 18"/></svg><span data-t="field"></span></div>
+  <div class="ghost" data-part="ghost" data-lift="2.1" data-role="button"><span data-t="ghost"></span></div>
+  <div class="send" data-part="send" data-lift="2.7" data-role="button"><span data-t="send"></span></div>
+  <div class="card chart" data-part="chart" data-lift="1.35" data-role="figure"><small data-t="chart"></small><b>1,284</b><div class="bars"><i style="height:34%"></i><i style="height:46%"></i><i style="height:41%"></i><i style="height:58%"></i><i style="height:66%"></i><i style="height:80%"></i><i class="hot" style="height:100%"></i></div></div>
+  <div class="check on" data-part="check1" data-lift="2.0" data-role="check" style="top:94px"><i><svg viewBox="0 0 20 20" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5l4.2 4L16 6"/></svg></i><span data-t="check1"></span></div>
+  <div class="check on" data-part="check2" data-lift="1.85" style="top:118px"><i><svg viewBox="0 0 20 20" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5l4.2 4L16 6"/></svg></i><span data-t="check2"></span></div>
+  <div class="check" data-part="check3" data-lift="1.7" style="top:142px"><i></i><span data-t="check3"></span></div>
+  <div class="row" data-part="live" data-lift="1.6" data-role="switch" style="top:166px"><span data-t="live"></span><div class="switch"></div></div>
+  <div class="row" data-part="volume" data-lift="1.45" data-role="slider" style="top:190px"><span data-t="volume"></span><div class="slide"></div></div>
+</body>
+<script>
+  const T = {
+    zh: { brand: "发布计划", nav1: "总览", nav2: "嘉宾", nav3: "演示", nav4: "预算", head: "周五发布会", date: "周五 19:00，滨江艺术中心", field: "搜索嘉宾", ghost: "导出", send: "发送邀请", chart: "报名人数", check1: "场地已确认", check2: "演示文稿定稿", check3: "灯光调试", live: "现场直播", volume: "音量" },
+    en: { brand: "Launch plan", nav1: "Overview", nav2: "Guests", nav3: "Slides", nav4: "Budget", head: "Friday launch", date: "Fri 7:00 PM, Riverside Hall", field: "Search guests", ghost: "Export", send: "Send invites", chart: "RSVPs", check1: "Venue confirmed", check2: "Slides are final", check3: "Lighting check", live: "Livestream", volume: "Volume" },
+  };
+  const lang = new URLSearchParams(location.search).get("lang") || "zh";
+  document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+  document.querySelectorAll("[data-t]").forEach(e => e.textContent = T[lang][e.dataset.t]);
+  // Take the window apart: report where each part sits, then show one at a time.
+  window.parts = () => [...document.querySelectorAll("[data-part]")].map(e => {
+    const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+    return { id: e.dataset.part, x: r.x, y: r.y, w: r.width, h: r.height, r: parseFloat(s.borderTopLeftRadius) || 0,
+             lift: +e.dataset.lift, role: e.dataset.role || "", name: e.innerText.trim().split("\n")[0], plain: s.backgroundColor === "rgba(0, 0, 0, 0)" && s.backgroundImage === "none" };
+  });
+  window.only = id => document.querySelectorAll("[data-part]").forEach(e => e.style.visibility = !id || e.dataset.part === id ? "visible" : "hidden");
+</script>

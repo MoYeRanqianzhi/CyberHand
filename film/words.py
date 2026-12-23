@@ -1,0 +1,50 @@
+"""Every word in the film. The two languages share a storyboard, not a
+translation: each one is written to land on its own."""
+
+ZH = {
+    "page.before": "没有人在动这个光标。",
+    "page.pick": "没有人",
+    "page.tail": "在动这个光标。",
+    "tag": "给 AI 一双手。",
+    "see.speed": "20 毫秒，看清一整屏。",
+    "see.names": "每个控件，都叫得出名字。",
+    "see.note": "Windows 双屏实测，长连接截取 2560 × 1600 主屏的中位耗时为 20.38 毫秒，含 JPEG 编码和写盘。",
+    "verbs": ["点。", "拖。", "写。", "画。"],
+    "paint": "这幅画，是它一笔一笔画的。",
+    "ask.key": "按下 Alt + X。",
+    "ask.say": "说出来就行。",
+    "ask.voice": "准备好周五的发布会。",
+    "prism": "一句话，许多双手。",
+    "esc.keys": "双击 Esc，全部停下。",
+    "esc.you": "一切，你说了算。",
+    "done": "发布会已就绪",
+    "craft.asm": "为了极致性能，\n我们不惜手写汇编。",
+    "craft.file": "一个文件，装下全部。",
+    "agents": "你常用的 Agent，\n现在都有手了。",
+    "end.open": "开源，今天就能用。",
+}
+
+EN = {
+    "page.before": "No one is moving this cursor.",
+    "page.pick": "No one",
+    "page.tail": " is moving this cursor.",
+    "tag": "Give AI a hand.",
+    "see.speed": "Sees your whole screen in 20 ms.",
+    "see.names": "Knows every control by name.",
+    "see.note": "20.38 ms median on Windows for a 2560 × 1600 display over a persistent connection, including JPEG encoding and the disk write.",
+    "verbs": ["Click.", "Drag.", "Type.", "Draw."],
+    "paint": "It painted this. Stroke by stroke.",
+    "ask.key": "Press Alt + X.",
+    "ask.say": "Just say it.",
+    "ask.voice": "Get Friday’s launch ready.",
+    "prism": "Many hands make light work.",
+    "esc.keys": "Double-tap Esc. Everything stops.",
+    "esc.you": "You always have the last word.",
+    "done": "Friday’s launch is ready",
+    "craft.asm": "For speed, we’ll write\nassembly by hand.",
+    "craft.file": "One file. Everything inside.",
+    "agents": "The agents you use.\nNow with hands.",
+    "end.open": "Open source. Available now.",
+}
+
+WORDS = {"zh": ZH, "en": EN}

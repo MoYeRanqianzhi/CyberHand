@@ -34,7 +34,7 @@ def outline(fillet=0.9):
     return body.buffer(JOIN + fillet, quad_segs=64).buffer(-fillet, quad_segs=64)
 
 
-def inflate(shape, step=0.06, depth=1.9, roll=1.0):
+def inflate(shape, step=0.06, depth=1.9, roll=1.0, crown=0.10):
     """Solve for a soap film over the outline, then harden it into a lens.
 
     The film height rises linearly from the rim, so its square root meets
@@ -87,7 +87,9 @@ def inflate(shape, step=0.06, depth=1.9, roll=1.0):
     rim = np.where(inside, rim, -rim)
 
     edge = 1 - np.exp(-np.maximum(rim, 0) / (0.62 * roll))
-    dome = 0.74 + 0.26 * np.clip(film / film.max(), 0, 1) ** 0.6
+    # Nearly flat faces pass light straight through, so the bright shape on
+    # the floor is still an arrow. A deeper dome would focus it to a knot.
+    dome = 1 - crown + crown * np.clip(film / film.max(), 0, 1) ** 0.6
     square = np.where(rim > 0, depth**2 * edge * dome, depth**2 * rim / (0.62 * roll))
 
     zs = np.arange(-depth - 4 * step, depth + 5 * step, step)
@@ -100,9 +102,14 @@ def inflate(shape, step=0.06, depth=1.9, roll=1.0):
     face = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
     if (face * normal[f[:, 0]]).sum() < 0:
         f = f[:, ::-1]
+    # How far each vertex lies inside the outline. The sleeping cursor uses
+    # it to paint its white border without a second mesh.
+    at = [(v[:, 1] - ys[0]) / step, (v[:, 0] - xs[0]) / step]
+    border = ndimage.map_coordinates(rim, at, order=1, mode="nearest")
     # The photon tracer reads the same field, so light bends in exactly the
     # surface that the camera sees.
-    lens = dict(field=square.astype(np.float32), x0=xs[0], y0=ys[0], step=step, depth=depth)
+    lens = dict(rim=border.astype(np.float32), field=square.astype(np.float32),
+                x0=xs[0], y0=ys[0], step=step, depth=depth)
     return v.astype(np.float32), f.astype(np.int32), normal.astype(np.float32), lens
 
 

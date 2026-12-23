@@ -21,13 +21,20 @@ FONTS = ROOT / "assets" / "fonts"
 CJK = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
 
 
+def source(family):
+    """The bundled font, or the Windows copy while the wording still moves.
+    `film/subset.py` bundles just the Chinese characters the film uses."""
+    path = FONTS / f"{family}.ttf"
+    return path if path.exists() else Path("C:/Windows/Fonts/NotoSansSC-VF.ttf")
+
+
 @lru_cache(None)
 def face(family, weight):
     """A static instance at one weight, cached on disk after the first use."""
     cache = ROOT / ".cache" / "fonts" / f"{family}-{weight}.ttf"
     if not cache.exists():
         cache.parent.mkdir(parents=True, exist_ok=True)
-        font = TTFont(FONTS / f"{family}.ttf")
+        font = TTFont(source(family))
         axes = {a.axisTag for a in font["fvar"].axes}
         where = {"wght": weight}
         if "opsz" in axes:

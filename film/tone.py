@@ -13,26 +13,27 @@ def read(path):
         return parts[key].pixels[..., :3].astype(np.float32)
 
 
-def curve(x, white=5.0, toe=0.0):
+def curve(x, knee=0.6, white=5.0):
     """A filmic shoulder that leaves midtones alone.
 
-    Values up to 0.6 pass through unchanged, so a title color stays the
-    color that was asked for. Above that the curve bends toward one and
-    reaches it at `white`, which keeps the glint on glass from clipping.
+    Values up to the knee pass through unchanged. Above it the curve bends
+    toward one and gets there at `white`, so a glint on glass never clips.
+    White sets use a high knee to keep paper white. Dark sets use a low one
+    to give the highlights more room.
     """
-    k = 0.6
+    k = knee
     s = (x - k) / (1 - k)
     m = (white - k) / (1 - k)
     roll = s * (1 + s / (m * m)) / (1 + s)
     return np.where(x <= k, x, k + (1 - k) * np.clip(roll, 0, 1))
 
 
-def display(rgb, exposure=0.0, white=5.0, keep=0.75):
+def display(rgb, exposure=0.0, knee=0.6, white=5.0, keep=0.75):
     """Roll off by the brightest channel, then let hot colors turn pearly."""
     rgb = np.maximum(rgb, 0) * 2.0**exposure
     peak = rgb.max(-1, keepdims=True)
-    hue = rgb * (curve(peak, white) / np.maximum(peak, 1e-6))
-    each = curve(rgb, white)
+    hue = rgb * (curve(peak, knee, white) / np.maximum(peak, 1e-6))
+    each = curve(rgb, knee, white)
     return encode(keep * hue + (1 - keep) * each)
 
 

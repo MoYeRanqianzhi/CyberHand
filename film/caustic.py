@@ -217,3 +217,47 @@ class Tracer:
         texel = 4 * np.linalg.norm(np.cross(u, v)) / self.size**2
         img = img / texel
         return cv2.GaussianBlur(img, (0, 0), blur) if blur else img
+
+
+def sequence(folder, name, frames=None, photons=40_000_000, size=1280):
+    """Trace the poses that film/stage/run.py --dump recorded for a shot."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import OpenEXR
+
+    from palette import stained
+
+    rig = np.load(folder / f"{name}.npz")
+    out = folder / name
+    out.mkdir(exist_ok=True)
+    tracer = Tracer(str(rig["solid"]), size=size, tint=None)
+    soul = float(rig["soul"])
+    if soul:
+        tint = stained(tracer.origin, tracer.extent)
+        tracer.tint = tracer.gl.texture(tint.shape[1::-1], 4, tint.tobytes(), dtype="f4")
+        tracer.tint.repeat_x = tracer.tint.repeat_y = False
+    far = 400.0
+    head = {"type": OpenEXR.scanlineimage, "compression": OpenEXR.DWAA_COMPRESSION}
+
+    def save(img, path):
+        OpenEXR.File(head, {"RGB": np.ascontiguousarray(img[::-1].astype(np.float16))}).write(str(path))
+
+    model, half = rig["model"], float(rig["half"])
+    with ThreadPoolExecutor(8) as pool:
+        for f in range(len(model)) if frames is None else frames:
+            c = np.array([*rig["center"][f], 0.0])
+            img = tracer.trace(
+                model[f], c + rig["light"] * far, far * np.tan(np.radians(float(rig["angle"])) / 2),
+                float(rig["strength"]) * far**2, c, (half, 0, 0), (0, half, 0), photons, soul,
+            )
+            pool.submit(save, img, out / f"{f:04d}.exr")
+
+
+if __name__ == "__main__":
+    import sys
+
+    folder = ROOT / ".cache" / "caustic" / sys.argv[1]
+    chosen = [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else None
+    for rig in sorted(folder.glob("*.npz")):
+        sequence(folder, rig.stem, chosen)
+        print("caustic", sys.argv[1], rig.stem, flush=True)
