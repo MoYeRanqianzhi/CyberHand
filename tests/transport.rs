@@ -1360,7 +1360,7 @@ async fn rtc(
     let rejected =
         json!({"op":"ready","id":"cancelled","command":{"type":"computer.sleep","ms":1}});
     for _ in 0..2 {
-        let updates = json!([{"op":"begin","id":"same"},{"op":"delta","id":"same"},ready,{"op":"cancelled","id":"cancelled"},rejected]);
+        let updates = json!([{"op":"begin","id":"same"},{"op":"delta","id":"same","append":"preview"},ready,{"op":"cancelled","id":"cancelled"},rejected]);
         dc.send_text(json!({"type":"computer.commands","updates":updates}).to_string())
             .await?;
         let result = rx.recv().await.context("no command acknowledgement")?;
@@ -1710,6 +1710,108 @@ mod skydive_call {
                 "executed a stale command"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires isolated Xvfb and a system font"]
+    async fn skydive_ink_only_replies_survive_task_boundaries_and_clear_on_hangup() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        require_xvfb()?;
+        let desktop = cyberhand_computer_use::desktop::Desktop::open()?;
+        let sample = || -> Result<Vec<u8>> {
+            let pixels = desktop.pixels()?;
+            let offset = (60 * desktop.size()[0] as usize + 120) * 4;
+            Ok(pixels[offset..offset + 3].to_vec())
+        };
+        let before = sample()?;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let remote = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            peer.video.recv().await.context("no frame")?;
+            // A partial pen is visible before ready but remains reversible.
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":1,"updates":[
+                {"command_id":"p","op":"begin","command":{"type":"computer.ink","tool":"pen","color":"#ff8833","size":8}},
+                {"command_id":"p","op":"delta","field":"points","append":["80,60",[200,60]]},
+                {"command_id":"a","op":"ready","command":{"type":"computer.inspect"}}
+            ]}).to_string()).await?;
+            ensure!(
+                peer.rx.recv().await.context("no inspection")?["results"][0]["status"]
+                    == "succeeded"
+            );
+            ensure!(sample()? == [51, 136, 255]);
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":2,"updates":[
+                {"command_id":"p","op":"cancelled"},
+                {"command_id":"b","op":"ready","command":{"type":"computer.task.activate","task_id":42}},
+                {"command_id":"c","op":"ready","command":{"type":"computer.ink","tool":"text1","points":["150,140"],"text":"Answer"}},
+                {"command_id":"d","op":"ready","command":{"type":"computer.task.finish","task_id":42,"text":"Done"}},
+                {"command_id":"e","op":"ready","command":{"type":"computer.canvas.list"}}
+            ]}).to_string()).await?;
+            let r = peer.rx.recv().await.context("missing task results")?;
+            ensure!(
+                r["results"].as_array().unwrap().len() == 4
+                    && r["results"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v["status"] == "succeeded"),
+                "{r}"
+            );
+            ensure!(sample()? == before && r["results"][3]["output"]["active"] == "default");
+            // No RTP reply is necessary. A new request on this same peer
+            // can erase earlier work and leave one visible stroke at exit.
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.label.updated","label_id":"task","title":"Next"})
+                        .to_string(),
+                )
+                .await?;
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":3,"updates":[
+                {"command_id":"f","op":"ready","command":{"type":"computer.annotations.clear"}},
+                {"command_id":"g","op":"ready","command":{"type":"computer.line","from":[80,60],"to":[200,60],"color":"#fd7722"}}
+            ]}).to_string()).await?;
+            ensure!(
+                peer.rx.recv().await.context("missing stroke receipt")?["results"][1]["status"]
+                    == "succeeded"
+            );
+            ensure!(sample()? == [34, 119, 253]);
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":4,"updates":[
+                        {"command_id":"h","op":"ready","command":{"type":"computer.hangup"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(rx.recv().await == Some("closed"));
+            ensure!(peer.rx.recv().await.context("no hangup")?["results"][0]["command_id"] == "h");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(35), async {
+            tokio::try_join!(client, remote)
+        })
+        .await??;
+        ensure!(
+            report["completed"] == true && report["actions"] == 0 && sample()? == before,
+            "{report}"
+        );
         Ok(())
     }
 

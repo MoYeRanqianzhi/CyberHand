@@ -1,6 +1,8 @@
 //! Skydive sends previews and deltas before a command becomes executable.
 //! Cache the receipt, including cancellation, so a redelivery cannot repeat
 //! a physical input. Command IDs only have meaning within one RTC connection.
+mod drawing;
+
 use super::{Finish, Turn, memory};
 use crate::desktop::{Action, Point};
 use anyhow::{Context, Result, bail, ensure};
@@ -38,6 +40,9 @@ impl ResultBatch<'_> {
 
 #[derive(Default)]
 pub(super) struct Commands {
+    call: bool,
+    drawing: drawing::Drawing,
+    active_task: Option<String>,
     receipts: HashMap<String, Arc<Value>>,
     // A command can begin before a voice interruption and arrive ready
     // afterwards. Remember the generation of its first preview, even
@@ -163,6 +168,7 @@ fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
 }
 
 struct Update<'a> {
+    wire: &'a Value,
     id: &'a str,
     op: &'a str,
     kind: &'a str,
@@ -191,10 +197,12 @@ fn updates(input: &Value) -> Result<Vec<Update<'_>>> {
             let kind = command["type"].as_str().unwrap_or_default();
             match op {
                 "ready" => ensure!(!kind.is_empty(), "missing ready command"),
-                "begin" | "delta" | "cancelled" => (),
+                "delta" => drawing::validate_append(u["field"].as_str(), &u["append"])?,
+                "begin" | "cancelled" => (),
                 _ => bail!("unknown command operation"),
             }
             Ok(Update {
+                wire: u,
                 id,
                 op,
                 kind: kind.strip_prefix("computer.").unwrap_or(kind),
@@ -209,6 +217,26 @@ fn cancelled() -> Arc<Value> {
 }
 
 impl Commands {
+    pub fn new(call: bool) -> Self {
+        Self {
+            call,
+            ..Self::default()
+        }
+    }
+
+    pub async fn interrupt(&mut self, turn: &Turn<'_>) -> Result<()> {
+        self.drawing
+            .discard(turn.operator.desktop()?.capture_display(), None)
+            .await
+    }
+
+    pub async fn label(&mut self, turn: &Turn<'_>, event: &Value) -> Result<()> {
+        self.drawing
+            .apply(turn.operator.desktop()?.capture_display(), "label", event)
+            .await?;
+        Ok(())
+    }
+
     fn remember(&mut self, id: &str, receipt: Arc<Value>) -> Option<Finish> {
         // Charge the encoded result even if its page is shared. No entry
         // can be forgotten while another update is eligible to execute.
@@ -234,6 +262,7 @@ impl Commands {
         let mut results = vec![];
         let mut finish = None;
         for Update {
+            wire,
             id,
             op,
             kind,
@@ -242,14 +271,22 @@ impl Commands {
         {
             if matches!(op, "begin" | "delta") {
                 if !self.receipts.contains_key(id) {
-                    self.previews.entry(id.into()).or_insert(epoch);
+                    let started = *self.previews.entry(id.into()).or_insert(epoch);
                     ensure!(
                         self.previews.len() <= 1024,
                         "too many pending Skydive commands"
                     );
+                    if started == *generation.borrow() {
+                        self.drawing
+                            .preview(turn.operator.desktop()?.capture_display(), id, wire)
+                            .await?;
+                    }
                 }
                 continue;
             }
+            self.drawing
+                .discard(turn.operator.desktop()?.capture_display(), Some(id))
+                .await?;
             let started = self.previews.remove(id).unwrap_or(epoch);
             if op == "cancelled" {
                 if !self.receipts.contains_key(id) {
@@ -327,6 +364,39 @@ impl Commands {
                 receipt["output"] = result.clone();
                 self.last_memory = Some(result);
                 self.inspection = None;
+            }
+            kind if drawing::supported(kind) => {
+                match self
+                    .drawing
+                    .apply(turn.operator.desktop()?.capture_display(), kind, c)
+                    .await
+                {
+                    Ok(Some(output)) => receipt["output"] = output,
+                    Ok(None) => (),
+                    Err(_) => {
+                        receipt["status"] = json!("failed");
+                        receipt["code"] = json!("execution_failed");
+                    }
+                }
+            }
+            "task.activate" | "task.dismiss" | "task.finish" if self.call => {
+                // The desktop call can contain many tasks. A completion
+                // retires one objective without closing either media track.
+                let task = c.get("task_id").map(Value::to_string);
+                if kind == "task.activate" {
+                    self.active_task = task;
+                } else if task.is_none() || task == self.active_task {
+                    self.active_task = None;
+                }
+                let text = c["title"]
+                    .as_str()
+                    .or_else(|| c["text"].as_str())
+                    .unwrap_or_default();
+                turn.session.record(kind, text)?;
+                if !text.is_empty() || kind != "task.activate" {
+                    self.label(turn, &json!({"label_id":"task", "title":text}))
+                        .await?;
+                }
             }
             "task.activate" | "task.dismiss" => (),
             "stop" | "hangup" | "task.finish" => {
@@ -408,7 +478,7 @@ mod tests {
 
     #[test]
     fn validate_whole_envelope_and_distinguish_previews() {
-        let mut batch = json!([{"op":"begin","command_id":"a"},{"op":"delta","id":"a"},
+        let mut batch = json!([{"op":"begin","command_id":"a"},{"op":"delta","id":"a","append":"note"},
             {"op":"ready","id":"a","command":{"type":"computer.click"}}]);
         assert_eq!(updates(&batch).unwrap()[2].kind, "click");
         batch
@@ -417,5 +487,8 @@ mod tests {
             .push(json!({"op":"ready","id":"b"}));
         assert!(updates(&batch).is_err());
         assert!(updates(&json!([{"op":"begin","id":"x","command_id":"y"}])).is_err());
+        assert!(
+            updates(&json!([{"op":"delta","id":"x","field":"points","append":"1,2"}])).is_err()
+        );
     }
 }
