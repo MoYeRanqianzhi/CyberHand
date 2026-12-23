@@ -20,6 +20,7 @@ pub enum Shortcut {
     Snip,
     Focus,
     Dismiss,
+    DismissAll,
     HideAll,
     ForceStop,
     ToggleInput,
@@ -30,12 +31,13 @@ pub enum Shortcut {
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Wake,
         Self::Attach,
         Self::ForceStop,
         Self::Focus,
         Self::Dismiss,
+        Self::DismissAll,
         Self::HideAll,
         Self::ToggleInput,
         Self::VoiceOnce,
@@ -55,6 +57,7 @@ impl Shortcut {
             Self::ForceStop => "force_stop",
             Self::Focus => "focus",
             Self::Dismiss => "dismiss",
+            Self::DismissAll => "dismiss_all",
             Self::HideAll => "hide_all",
             Self::ToggleInput => "toggle_input",
             Self::VoiceOnce => "voice_once",
@@ -71,6 +74,10 @@ impl Shortcut {
             Self::Wake => b'X',
             Self::Focus => b'Z',
             Self::Dismiss => b'D',
+            Self::DismissAll => {
+                chord.modifiers |= SHIFT;
+                b'D'
+            }
             Self::HideAll => b'H',
             Self::ForceStop => {
                 chord.modifiers |= CTRL;
@@ -105,6 +112,7 @@ pub struct Scope {
     pub recording: State,
     pub voice: bool,
     pub dismiss: bool,
+    pub dismiss_all: bool,
     pub hide: bool,
 }
 
@@ -118,6 +126,7 @@ impl Scope {
             | Shortcut::Quote
             | Shortcut::Snip => true,
             Shortcut::Dismiss => self.dismiss,
+            Shortcut::DismissAll => self.dismiss_all,
             Shortcut::HideAll => self.hide,
             Shortcut::ToggleInput | Shortcut::VoiceOnce => {
                 self.voice || self.recording != State::Off
@@ -377,6 +386,7 @@ mod tests {
             recording: State::Listening,
             voice: true,
             dismiss: true,
+            dismiss_all: true,
             hide: true,
         };
         state.sync(&app, listening, |keys| {
@@ -391,6 +401,7 @@ mod tests {
             Shortcut::Retake,
             Shortcut::Focus,
             Shortcut::Dismiss,
+            Shortcut::DismissAll,
             Shortcut::HideAll,
         ] {
             let chord = key.preset().keys[0];
@@ -402,6 +413,7 @@ mod tests {
             recording: State::Off,
             voice: false,
             dismiss: false,
+            dismiss_all: false,
             hide: false,
         };
         state.sync(&app, hidden, |keys| {
@@ -411,6 +423,7 @@ mod tests {
         assert!(!active.contains(&Shortcut::Retake.preset().keys[0]));
         assert!(!active.contains(&Shortcut::ToggleInput.preset().keys[0]));
         assert!(!active.contains(&Shortcut::Dismiss.preset().keys[0]));
+        assert!(!active.contains(&Shortcut::DismissAll.preset().keys[0]));
         assert!(!active.contains(&Shortcut::HideAll.preset().keys[0]));
         assert!(active.contains(&Shortcut::Focus.preset().keys[0]));
         assert!(state.unavailable.is_empty());
@@ -430,6 +443,8 @@ mod tests {
     #[test]
     fn wake_chords_preserve_typing_and_have_unambiguous_labels() {
         assert_eq!(Wake::default().label(), "Alt+X");
+        assert_eq!(Shortcut::Dismiss.preset().label(), "Alt+D");
+        assert_eq!(Shortcut::DismissAll.preset().label(), "Alt+Shift+D");
         for text in [
             "alt+x",
             "Ctrl + SHIFT + Space",

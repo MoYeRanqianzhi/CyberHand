@@ -29,6 +29,69 @@ pub const FONT_SIZE: f32 = 16.;
 pub const LINE_HEIGHT: f32 = 32.;
 pub const BOTTOM_GAP: f32 = 72.;
 
+/// The page strip floats above a live result, with a real gap through
+/// which the application behind it can still receive pointer events.
+/// A sliding range keeps the targets large even for a long conversation.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Pages {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl Pages {
+    const SLOTS: usize = 9;
+    const STEP: f32 = 22.;
+
+    pub fn top(self) -> f32 {
+        if self.count > 1 { 30. } else { 0. }
+    }
+
+    fn first(self) -> usize {
+        self.index
+            .saturating_sub(Self::SLOTS / 2)
+            .min(self.count.saturating_sub(Self::SLOTS))
+    }
+
+    fn slots(self) -> usize {
+        self.count.min(Self::SLOTS)
+    }
+
+    pub fn neighbor(self, older: bool) -> Option<usize> {
+        if older {
+            self.index.checked_sub(1)
+        } else {
+            (self.index + 1 < self.count).then_some(self.index + 1)
+        }
+    }
+
+    // Each square owns its whole cell. Shrinking the marker at an
+    // overflow edge must not shrink the area the user can click.
+    pub fn hit(self, dx: f32, y: f32) -> Option<usize> {
+        if self.count < 2 || (y - self.top() * 0.5).abs() > 12. {
+            return None;
+        }
+        let slot = (dx / Self::STEP + self.slots() as f32 * 0.5).floor();
+        (0. ..self.slots() as f32)
+            .contains(&slot)
+            .then(|| self.first() + slot as usize)
+    }
+
+    pub fn uniforms(self) -> [f32; 4] {
+        let first = self.first();
+        let clipped = u8::from(first > 0) + 2 * u8::from(first + self.slots() < self.count);
+        [
+            self.slots() as f32,
+            (self.index - first) as f32,
+            clipped as f32,
+            Self::STEP,
+        ]
+    }
+
+    pub fn hover(self, index: usize) -> f32 {
+        100. + (index - self.first()) as f32
+    }
+}
+
 pub fn center_y(height: u32, scale: f32) -> f32 {
     height as f32 * 0.5 - LIFT * scale
 }
@@ -59,6 +122,27 @@ pub struct Glass {
 }
 
 impl Glass {
+    /// Both silhouettes use the same physical origin as the shader. Keep
+    /// the main card bottom fixed when the second notice adds the strip.
+    pub fn with_pages(mut self, pages: Pages, scale: f32) -> (Self, Option<Self>) {
+        if pages.count < 2 {
+            return (self, None);
+        }
+        let lift = pages.top() * 0.5 * scale;
+        self.center[1] += lift;
+        self.half[1] -= lift;
+        self.radius = self.radius.min(self.half[1]);
+        let strip = Self {
+            center: [self.center[0], lift],
+            half: [
+                (pages.slots() as f32 * Pages::STEP * 0.5 + 6.) * scale,
+                12. * scale,
+            ],
+            radius: 12. * scale,
+        };
+        (self, Some(strip))
+    }
+
     pub fn new(size: PhysicalSize<u32>, scale: f32, popup: bool) -> Self {
         let x = size.width as f32 * 0.5;
         if popup {
@@ -578,6 +662,39 @@ pub fn skip_taskbar(window: &winit::window::Window) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_slots_follow_the_selected_page_and_map_to_the_original_index() {
+        for count in [0, 1] {
+            let pages = Pages { index: 0, count };
+            assert_eq!(pages.top(), 0.);
+            assert_eq!(pages.hit(0., 15.), None);
+            assert_eq!(pages.neighbor(true), None);
+            assert_eq!(pages.neighbor(false), None);
+        }
+        for count in [2, 3, 9, 10, 32, 257] {
+            for index in 0..count {
+                let pages = Pages { count, index };
+                let [slots, selection, overflow, pitch] = pages.uniforms();
+                assert_eq!(slots, count.min(9) as f32);
+                assert!((0. ..slots).contains(&selection));
+                assert_eq!(pages.neighbor(true), index.checked_sub(1));
+                assert_eq!(
+                    pages.neighbor(false),
+                    (index + 1 < count).then_some(index + 1)
+                );
+                let first = index - selection as usize;
+                assert_eq!(overflow as u8 & 1 != 0, first > 0);
+                assert_eq!(overflow as u8 & 2 != 0, first + (slots as usize) < count);
+                for slot in 0..slots as usize {
+                    let x = (slot as f32 + 0.5 - slots / 2.) * pitch;
+                    assert_eq!(pages.hit(x, 15.), Some(first + slot));
+                    assert_eq!(pages.hover(first + slot), 100. + slot as f32);
+                    assert_eq!(pages.hit(x, 29.), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn visible_edge_excludes_the_shadow_and_taskbar_on_each_screen() {

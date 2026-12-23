@@ -716,6 +716,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         enter("effort high")
         until(lambda: control("status")["effort"] == "high", "Enter did not restore high")
         assert "keep this comment" in settings.read_text()
+        # The sample and the live stack have similar command names.
+        gesture("press", "ctrl+/")
+        enter("show")
+        until(lambda: focused(card), "sample command did not open the local preview")
+        assert control("status")["show_count"] == 0
+        gesture("press", "alt+d", card)
+        until(focused, "sample kept focus")
     assert not control("hide")["visible"]
     until(restored, "remote hide did not return focus")
     times = []
@@ -775,13 +782,14 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     if isinstance(desk, Xvfb):
         switch_away()
         assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
-        until(lambda: focused(card), "Alt+Z failed to return to the pending question")
+        until(focused, "Alt+Z must focus the editor even with a pending question")
         assert control("status")["waiting_for_reply"]
+        assert not control("hide")["visible"]
         switch_away()
         desk.lib.XDestroyWindow(desk.display, other)
         desk.lib.XSync(desk.display, False)
         if not focused(card):
-            assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
+            assert control("shows")["show_index"] == 1
             until(lambda: focused(card), "lost question after closing the competing editor")
         log(unfocused_submit="ok", draft_commands="ok", temporary_effort="ok", question_focus="ok")
     gesture("press", "down", card)
@@ -802,7 +810,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         until(lambda: not control("status")["show_visible"], "question remained visible")
         assert control("question")["id"] == ident
         assert not control("status")["confirming_skip"]
-        assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
+        assert send("--no-cursor", "press", "alt+h")["status"] == "ok"
         until(lambda: focused(card), "hidden question did not return")
         assert control("question")["id"] == ident
     gesture("press", "enter", card)
@@ -1172,15 +1180,105 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
                       if m["role"] == "tool")
         assert answer == {"status": "cancelled"}, answer
-        turn.call("show", title="Notice", text="Read me", wait_for_reply=False)
+        def notice(request, title):
+            request.call("show", title=title, text="Details for " + title, wait_for_reply=False)
+            return next_request()
+
+        def stack(count, page, hidden=False):
+            def matches():
+                s = control("status")
+                return (s["show_count"], s["show_index"], s["show_hidden"], s["show_visible"]) == (
+                    count, page, hidden, bool(count) and not hidden)
+            until(matches, f"expected {count} open cards, page {page}, hidden={hidden}")
+
+        def click_card(x, y):
+            assert focused(card)
+            left, top, width, _ = desk.editor()
+            scale = width / 456
+            assert send("--no-cursor", "click", str(left + round(x * scale)),
+                        str(top + round(y * scale)))["status"] == "ok"
+
+        # Arrivals stay passive until the user starts reading. A new
+        # result must not move a reader off the middle of the stack.
+        for caption in ("First notice", "Second notice", "Third notice"):
+            turn = notice(turn, caption)
+        stack(3, 3)
+        control("shows", "0", error="show_unavailable")
+        control("shows", "4", error="show_unavailable")
+        control("shows")
+        until(lambda: focused(card), "notice did not take focus")
+        gesture("press", "left", card)
+        stack(3, 2)
+        original_window = desk.foreground()
+        turn = notice(turn, "Fourth notice")
+        stack(4, 2)
+        assert desk.foreground() == original_window
+        click_card(228 - 33, 15)
+        stack(4, 1)
+        gesture("press", "right", card)
+        stack(4, 2)
+        gesture("press", "alt+d", card)
+        stack(3, 2)
+        click_card(378, 30 + 38)
+        stack(3, 2, hidden=True)
+        turn = notice(turn, "While hidden")
+        stack(4, 2, hidden=True)
+        assert send("--no-cursor", "press", "alt+z")["status"] == "ok"
+        until(focused, "Alt+Z did not restore the draft")
+        stack(4, 2, hidden=True)
+        gesture("press", "alt+h")
+        stack(4, 2)
+        until(lambda: focused(card), "hidden stack did not regain focus")
+        gesture("press", "alt+z", card)
+        until(focused, "Alt+Z did not move focus back to the editor")
+        gesture("press", "ctrl+/")
+        enter("hide-shows")
+        stack(4, 2, hidden=True)
+        gesture("press", "ctrl+/")
+        enter("shows")
+        stack(4, 2)
+        until(lambda: focused(card), "live stack command did not restore the selected page")
+        gesture("press", "alt+shift+d", card)
+        stack(0, None)
+        control("shows", error="show_unavailable")
+        control("hide")
+
+        # The reply keeps its own caret and channel. Bulk dismissal may
+        # acknowledge all notices, but must never answer a question.
+        turn = notice(turn, "Reference")
+        turn.call("show", title="Pending reply", text="What changed?", wait_for_reply=True)
+        until(lambda: focused(card), "question did not appear above the earlier notice")
+        stack(2, 2)
+        ident = control("question")["id"]
+        gesture("text", "ac", card)
+        gesture("press", "left", card)
+        gesture("text", "b", card)
+        stack(2, 2)
+        gesture("press", "alt+left", card)
+        stack(2, 1)
+        assert control("question")["id"] == ident
+        gesture("press", "right", card)
+        stack(2, 2)
+        assert control("hide-shows")["show_hidden"]
+        assert control("shows", "1")["show_index"] == 1
+        until(lambda: focused(card), "earlier notice did not return")
+        click_card(312, 30 + 38)
+        stack(1, 1)
+        assert control("question")["id"] == ident and server.pending.empty()
+        gesture("press", "enter", card)
         turn = next_request()
-        assert control("status")["show_visible"]
+        answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
+                      if m["role"] == "tool")
+        assert answer == {"status": "answered", "answer": "abc"}, answer
+        stack(0, None)
+        turn = notice(turn, "Last notice")
         assert not control("hide-all")["show_visible"]
         assert control("focus")["show_visible"]
         until(lambda: focused(card), "notice did not return")
         gesture("press", "alt+d", card)
-        until(lambda: not control("status")["show_visible"], "notice required a second dismissal")
-        log(dismiss="ok", hide_all="ok", skip_question="ok")
+        stack(0, None)
+        turn = notice(turn, "Across turns")
+        log(show_stack="paging, hide, focus, close current and close all", skip_question="ok")
         turn.finish("answer-581")
         settled()
         final = control("result", receipt["request_id"])
@@ -1190,6 +1288,11 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         control("result", receipt["request_id"], error="stale_request")
         turn = next_request()
         assert "local-only-1732" in turn.text
+        stack(1, 1)
+        assert control("dismiss-all")["show_count"] == 0
+        previews = [m["preview"] for m in control("messages")["messages"]]
+        for caption in ("First notice", "Second notice", "While hidden", "Across turns"):
+            assert previews.count(caption) == 1, previews
         turn.finish("ok")
         settled()
         control("send", "--draft", error="draft_unavailable")

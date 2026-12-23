@@ -524,6 +524,9 @@ pub struct Frame {
     pub matte: bool,
     pub backdrop_fraction: f32,
     pub info: [f32; 2],
+    // Only live results carry page state. The history browser has its
+    // own navigation and never participates in the unread count.
+    pub pages: crate::placement::Pages,
     // The preview uses logical pixels relative to its own window. A
     // separate press origin keeps an expanding ring fixed during motion.
     pub exhibit: [f32; 4], // selected option, hovered target, tip x/y
@@ -555,9 +558,9 @@ pub struct Renderer {
     photos: Texture,
 }
 
-// Twelve aligned rows followed by eight vec4s of microphone levels precede
+// Thirteen aligned rows followed by eight vec4s of microphone levels precede
 // the per-attachment array in the shader.
-const PARAMS: usize = 48;
+const PARAMS: usize = 52;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
 
@@ -1040,7 +1043,7 @@ impl Renderer {
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
         let mut data = [0.; FRAME_FLOATS];
-        data[..PARAMS].copy_from_slice(&[
+        data[..PARAMS - 4].copy_from_slice(&[
             width as f32,
             height as f32,
             f.scale,
@@ -1092,8 +1095,9 @@ impl Renderer {
             x as f32,
             y as f32,
             u8::from(f.matte) as f32,
-            0.,
+            f.pages.top(),
         ]);
+        data[PARAMS - 4..PARAMS].copy_from_slice(&f.pages.uniforms());
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
             .queue

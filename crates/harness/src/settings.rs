@@ -169,9 +169,14 @@ impl Controls {
             });
         }
         for (kind, zh, en) in [
-            (Shortcut::Focus, "恢复焦点", "Restore focus"),
-            (Shortcut::Dismiss, "关闭展示窗口", "Dismiss the result"),
-            (Shortcut::HideAll, "收起所有窗口", "Hide all windows"),
+            (Shortcut::Focus, "聚焦输入框", "Focus the editor"),
+            (Shortcut::Dismiss, "关闭当前卡片", "Dismiss current card"),
+            (Shortcut::DismissAll, "关闭全部通知", "Dismiss all notices"),
+            (
+                Shortcut::HideAll,
+                "收起窗口或恢复卡片",
+                "Hide windows or restore cards",
+            ),
             (Shortcut::ForceStop, "强制停止任务", "Emergency stop"),
             (Shortcut::ToggleInput, "切换输入方式", "Switch input mode"),
             (Shortcut::VoiceOnce, "单次语音输入", "Voice once"),

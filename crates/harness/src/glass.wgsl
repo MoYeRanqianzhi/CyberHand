@@ -16,7 +16,8 @@ struct Frame {
     textWidth: f32, speechOffset: f32, wave: vec2f,
     exhibit: vec4f, gesture: vec4f,
     light: vec3f, stale: f32,
-    viewport: vec2f, matte: f32, padding: f32,
+    viewport: vec2f, matte: f32, pageTop: f32,
+    pages: vec4f, // visible cells, local selection, overflow bits, pitch
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -738,6 +739,36 @@ fn historyNavigation(q: vec2f, base: vec4f) -> vec4f {
     return coat(layer, vec3f(.89,.96,1.), inside(glyph) * select(.28,.98,enabled));
 }
 
+// A separate little lens sits above the card. Its end markers shrink
+// when more pages exist beyond the visible range. Marker size changes
+// inside each cell, so the other targets never move on hover or selection.
+fn pageStrip(p: vec2f, uv: vec2f) -> vec4f {
+    let width = u.pages.x * u.pages.w * .5;
+    let normal = p - vec2f(clamp(p.x, 6. - width, width - 6.), 0.);
+    let d = length(normal) - 12.;
+    if d > 1. { return vec4f(0.); }
+    let pearl = vec3f(.94,.98,1.);
+    let inkBlue = vec3f(.065,.11,.25);
+    let n = normal / max(.001,length(normal));
+    var lens = vec4f(0.);
+    if u.desktopBlend < .5 { lens = vec4f(behind(uv),1.) * .85; }
+    lens = polishedRim(coat(lens,inkBlue,.18),p,n,d,vec3f(0.));
+    let slot = clamp(floor((p.x + width) / u.pages.w), 0., u.pages.x - 1.);
+    let local = p - vec2f((slot + .5) * u.pages.w - width, 0.);
+    let clipped = (slot == 0. && (u32(u.pages.z) & 1u) != 0u) ||
+                  (slot == u.pages.x - 1. && (u32(u.pages.z) & 2u) != 0u);
+    let current = slot == u.pages.y;
+    let hover = u.exhibit.y == 100. + slot;
+    let size = select(select(select(3.65,2.45,clipped),4.9,hover),6.55,current);
+    let tile = box(local,vec2f(size),size*.58);
+    let tone = smoothstep(-7.,7.,local.y + local.x * .57);
+    let color = mix(vec3f(.25,.89,1.),vec3f(.55,.42,1.),tone);
+    lens = coat(lens,inkBlue,.56*bell((tile-.35)/1.2));
+    lens = coat(lens,select(pearl,color,current),inside(tile)*select(.65,.98,current || hover));
+    lens = coat(lens,pearl,(.19+.62*(1.-tone))*bell((tile+.58)/.77));
+    return resolveGlass(lens*inside(d),uv,inside(d));
+}
+
 // The result surface sizes itself around the content. Its picture is
 // fitted as a whole and is never recolored by the sample palette.
 fn resultCard(q: vec2f, base: vec4f) -> vec4f {
@@ -747,6 +778,17 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
     let cross = segment(abs(cap), vec2f(0.), vec2f(3.8)) - .86;
     layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==4.) * inside(length(cap) - 13.));
     layer = coat(layer, vec3f(.98,.99,1.), inside(cross));
+    if u.pages.x > 0. && q.y < 56. {
+        let hide = q - vec2f(378.,38.);
+        let dash = segment(hide,vec2f(-4.5,0.),vec2f(4.5,0.)) - .95;
+        layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==2.) * inside(length(hide) - 13.));
+        layer = coat(layer, vec3f(.98,.99,1.), inside(dash));
+        if u.pages.x > 1. {
+            let clear = q - vec2f(312.,38.);
+            layer = highlight(layer,box(clear,vec2f(41.,14.),14.),
+                              clamp(.5-clear.y/28.,0.,1.),u.exhibit.y==3.);
+        }
+    }
     if u.info.y > 0. {
         let dims = vec2f(textureDimensions(photos));
         let size = dims * min(398./dims.x, u.info.y/dims.y);
@@ -802,10 +844,14 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
 // Popups and the editor transmit the desktop through their centers.
 // Reserve refraction for the curved edge and light for the upper lip.
 fn details(frag: vec2f) -> vec4f {
-    let extent = u.pixels / u.scale;
+    let extent = u.pixels / u.scale - vec2f(0.,u.pageTop);
     let mask = frag.y >= u.pixels.y;
     let pixel = frag - vec2f(0., select(0., u.pixels.y, mask));
-    let q = pixel / u.scale;
+    let q = pixel / u.scale - vec2f(0.,u.pageTop);
+    if q.y < 0. {
+        if mask { return vec4f(0.); }
+        return pageStrip(q - vec2f(extent.x*.5,-u.pageTop*.5),pixel/u.pixels);
+    }
     let p = q - extent * .5;
     let exhibit = u.exhibit.x > 0.;
     let result = u.exhibit.x < 0.;

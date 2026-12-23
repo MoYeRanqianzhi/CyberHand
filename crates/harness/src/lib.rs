@@ -1251,7 +1251,10 @@ struct App {
     context: context::State,
     clipboard: clipboard::Clipboard,
     pasting: Option<(WindowId, Instant)>,
+    // A question keeps its reply channel even while an earlier notice
+    // occupies the screen. History never takes ownership of that channel.
     delivery: Option<delivery::Window>,
+    shows: delivery::Stack,
     loading_messages: bool,
     shortcuts: wake::Shortcuts,
     selecting: bool,
@@ -1301,6 +1304,14 @@ impl App {
             menu.title.push_str(
                 self.controls
                     .tr("    共享主屏", "    Sharing primary screen"),
+            );
+        }
+        let pages = self.show_pages();
+        if pages.count > 0 {
+            let label = self.controls.tr("未关闭的卡片", "Open cards");
+            menu.items.insert(
+                1,
+                Item::new(format!("{label}    {}", pages.count), Command::Shows),
             );
         }
         if let Some(status) = self.voice_status() {
@@ -1447,8 +1458,10 @@ impl App {
             recording: state,
             voice,
             dismiss,
+            dismiss_all: self.shows.has_notices() && !self.shows_hidden(),
             hide: self.controls.available
                 && (dismiss
+                    || self.shows_hidden()
                     || self.preview.is_some()
                     || self.menu.is_some()
                     || self.input().next_take_pending()),
@@ -1456,7 +1469,7 @@ impl App {
     }
 
     fn show_visible(&self) -> bool {
-        self.delivery.as_ref().is_some_and(|view| view.visible())
+        self.result_window().is_some_and(|view| view.visible())
             || self
                 .preview
                 .as_ref()
@@ -1483,6 +1496,9 @@ impl App {
                 || !window.focused())
         {
             return self.focus_delivery(events);
+        }
+        if self.delivery.is_none() && self.shows.has_notices() {
+            return self.restore_shows(events);
         }
         if let Some(view) = &self.preview {
             if let Some(card) = &view.showcase {
@@ -1520,8 +1536,18 @@ impl App {
                 self.emergency_stop();
                 return Ok(());
             }
-            Shortcut::Focus => return self.focus_surface(events),
-            Shortcut::Dismiss => return self.dismiss(),
+            // This shortcut always addresses the editor. A question has
+            // its own activation gesture and must not consume editor input.
+            Shortcut::Focus => {
+                if let Some(v) = &mut self.preview {
+                    v.showcase = None;
+                    v.focus();
+                    return Ok(());
+                }
+                return self.show(events);
+            }
+            Shortcut::Dismiss => return self.dismiss(events),
+            Shortcut::DismissAll => return self.dismiss_all(events),
             Shortcut::Snip => return self.begin_snip(events),
             // One configurable attachment gesture follows keyboard focus.
             // A background card must never steal a file-manager selection.
@@ -1681,9 +1707,16 @@ impl App {
         if self.engine.duplex().is_some() {
             match cmd {
                 Hide | Key(Shortcut::HideAll) => self.stop_request(),
-                Show | Key(Shortcut::Focus | Shortcut::Wake) => return self.focus_surface(events),
+                Show | Key(Shortcut::Wake) => return self.focus_surface(events),
                 Stop
-                | Key(Shortcut::ForceStop)
+                | Shows
+                | HideShows
+                | Key(
+                    Shortcut::ForceStop
+                    | Shortcut::Focus
+                    | Shortcut::Dismiss
+                    | Shortcut::DismissAll,
+                )
                 | Quit
                 | ConfirmExit
                 | Apply(Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false), _) => {}
@@ -1700,7 +1733,10 @@ impl App {
                     | Key(Shortcut::ForceStop
                         | Shortcut::Focus
                         | Shortcut::HideAll
-                        | Shortcut::Dismiss)
+                        | Shortcut::Dismiss
+                        | Shortcut::DismissAll)
+                    | Shows
+                    | HideShows
                     | ConfirmExit
                     | Apply(
                         Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false),
@@ -1776,6 +1812,8 @@ impl App {
             Path(_, _) => {}
             History(menu) => self.recall(events, menu)?,
             Messages(target) => self.browse(events, target, false, None),
+            Shows => self.restore_shows(events)?,
+            HideShows => self.hide_shows()?,
             Recall(text) => {
                 if let Some(view) = &mut self.preview {
                     if view.input.native() {
@@ -1791,7 +1829,8 @@ impl App {
                     // user hides everything. Do not rearm on admission.
                     self.engine.submitting_voice = false;
                     self.cancel_spoken_turn();
-                    if let Some(view) = &mut self.delivery {
+                    self.hide_shows()?;
+                    if let Some(view) = self.delivery.as_mut().filter(|v| v.reviewing()) {
                         view.hide()?;
                     }
                 }
@@ -2129,6 +2168,7 @@ impl App {
             self.engine.conversation = Default::default();
             self.listener = None;
             self.delivery = None;
+            self.shows = Default::default();
             self.engine.dictation = None;
             let input = self
                 .preview
@@ -2188,6 +2228,7 @@ impl App {
             self.engine.last_result = None;
             self.engine.conversation = Default::default();
             self.delivery = None;
+            self.shows = Default::default();
             if let Some(v) = &mut self.preview {
                 v.recall = Default::default();
                 if v.panel.is_timeline() {
@@ -2322,8 +2363,7 @@ impl App {
             }
         }
         if self
-            .delivery
-            .as_ref()
+            .result_window()
             .is_some_and(|view| view.id() == Some(id))
         {
             return self.delivery_event(events, event);
@@ -2556,6 +2596,15 @@ impl ApplicationHandler<Event> for App {
                     .and_then(|v| v.panel.capture)
                 {
                     Some(Command::Capture(kind, Some(key)))
+                } else if matched == Some(Shortcut::HideAll)
+                    && !self.show_visible()
+                    && self.snip.is_none()
+                    && self.engine.duplex().is_none()
+                    && self.shows_hidden()
+                {
+                    // Only the physical shortcut toggles. Explicit hide
+                    // commands stay idempotent for scripts and retries.
+                    Some(Command::Shows)
                 } else {
                     matched.map(Command::Key)
                 }
@@ -2642,6 +2691,7 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() {
+            self.settle_shows(events);
             // Manual microphone controls always take precedence over
             // replay. A history clip must never enter a new voice turn.
             if self.input().device_state() == audio::State::Listening
@@ -2662,7 +2712,7 @@ impl ApplicationHandler<Event> for App {
             } else {
                 self.idle_deadline(now)
             },
-            self.delivery.as_mut().and_then(|window| window.tick(now)),
+            self.result_window_mut().and_then(|window| window.tick(now)),
             self.menu.as_ref().and_then(|menu| menu.tick(now)),
             self.preview.as_ref().and_then(|view| view.panel.tick(now)),
         ]

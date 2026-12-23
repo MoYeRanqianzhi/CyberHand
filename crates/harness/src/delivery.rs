@@ -5,7 +5,7 @@ use crate::{
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
     messages::{Player, Position, Review, View},
-    placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, monitor_at, usable},
+    placement::{BOTTOM_GAP, GLASS_HEIGHT, Pages, SHADOW, monitor_at, usable},
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
     thumbnail,
@@ -29,6 +29,9 @@ use winit::{
     window::{CursorIcon, WindowId},
 };
 
+mod stack;
+pub(crate) use stack::Stack;
+
 type ReplyChannel = oneshot::Sender<Result<Answer>>;
 type Label = (Buffer, f32, f32);
 
@@ -36,6 +39,7 @@ type Label = (Buffer, f32, f32);
 /// of the title, reply, options and footer.
 struct Document {
     fixed: Vec<Label>,
+    close_all: Option<Label>,
     footer: Option<[Label; 2]>,
     body: Vec<Label>,
     // Each file owns one ellipsized label and one copy action. Never
@@ -187,6 +191,7 @@ impl Document {
         }
         Self {
             fixed,
+            close_all: None,
             footer: wait.then(|| Hint::Ready.footer(line, scale, submit, false)),
             body,
             files: card.files.clone(),
@@ -203,10 +208,31 @@ impl Document {
         }
     }
 
+    // Keep the title clear of the live controls. A question can outlive
+    // every notice behind it, so the full width must be recoverable
+    // without rebuilding its editable answer or changing its selection.
+    fn header(&mut self, line: &mut Line, scale: f32, pages: Pages) {
+        let width = if pages.count > 1 { 232. } else { 322. };
+        let title = &mut self.fixed[0].0;
+        title.set_size(&mut line.fonts, Some(width * scale), None);
+        title.shape_until_scroll(&mut line.fonts, true);
+        self.close_all = (pages.count > 1).then(|| {
+            let caption = if line.chinese {
+                "全部关闭"
+            } else {
+                "Close all"
+            };
+            let text = label(line, scale, caption, 12., 76., false);
+            let width = text.layout_runs().next().map_or(0., |run| run.line_w);
+            (text, 312. - width / (2. * scale), 26.)
+        });
+    }
+
     fn paint(&self, line: &mut Line, frame: &mut Frame) {
         let scale = frame.scale;
         let width = (WIDTH * scale).round() as u32;
-        let height = (self.total * scale).round() as u32;
+        let top = frame.pages.top();
+        let height = ((self.total + top) * scale).round() as u32;
         line.width = width;
         line.height = height;
         line.mask = line
@@ -217,8 +243,9 @@ impl Document {
                 frame.info,
                 self.fixed
                     .iter()
+                    .chain(self.close_all.iter())
                     .chain(self.footer.iter().flatten())
-                    .map(|(b, x, y)| (b, *x, *y)),
+                    .map(|(b, x, y)| (b, *x, y + top)),
             )
             .mask;
         if self.height > 0. {
@@ -237,7 +264,7 @@ impl Document {
                     })
                     .map(|(b, x, y)| (b, *x, *y - self.offset)),
             );
-            let offset = (self.start * scale).round() as usize * width as usize;
+            let offset = ((self.start + top) * scale).round() as usize * width as usize;
             line.mask[offset..offset + body.mask.len()].copy_from_slice(&body.mask);
         }
         if self.limit > 0. {
@@ -321,6 +348,9 @@ enum Hit {
     File(usize),
     Scroll,
     Close,
+    Hide,
+    CloseAll,
+    Page(usize),
     Submit,
     Mic,
     Timeline,
@@ -351,6 +381,9 @@ impl Review {
 enum Decision {
     Stay,
     Close,
+    Hide,
+    CloseAll,
+    Page(usize),
     Submit,
     Microphone,
     CancelVoice,
@@ -445,11 +478,21 @@ struct Surface {
     canvas: Canvas,
 }
 
+// Image paths are read once at delivery. Repainting another page uses
+// the very same bounded pixels that went into the session journal.
+#[derive(Default)]
+struct Contents {
+    photo: Option<Arc<image::RgbaImage>>,
+    review: Option<Review>,
+    pages: Pages,
+    offset: f32,
+}
+
 pub struct Window {
     previous: Option<crate::focus::Previous>,
     surface: Option<Surface>,
     gpu: Option<Graphics>,
-    photo: Option<image::RgbaImage>,
+    photo: Option<Arc<image::RgbaImage>>,
     bottom: f32,
     review: Option<Review>,
     // A skip confirmation belongs to one question. Keep its ordinary
@@ -585,6 +628,11 @@ impl Window {
             self.recording = audio::State::Paused;
             self.hint(Hint::Paused);
         }
+        self.unmount();
+        Ok(())
+    }
+
+    fn unmount(&mut self) {
         self.restore_focus();
         if let Some(surface) = self.surface.take() {
             surface.window.set_visible(false);
@@ -595,10 +643,52 @@ impl Window {
         self.frame.exhibit[1] = 0.;
         self.modifiers = ModifiersState::empty();
         self.editor.input.pending.clear();
-        Ok(())
     }
 
-    fn focus(&self) -> Result<()> {
+    fn update_pages(&mut self, pages: Pages) {
+        if self.frame.pages == pages {
+            return;
+        }
+        self.frame.pages = pages;
+        let scale = self.frame.scale;
+        self.page.header(&mut self.line, scale, pages);
+        let last_row = self.page.first + (self.page.rows - 1) as f32 * ROW_STEP;
+        self.editor.origin[1] = ((pages.top() + last_row - 13.) * scale).round() as u32;
+        self.page.paint(&mut self.line, &mut self.frame);
+    }
+
+    /// Another notice can arrive between a pointer press and release.
+    /// Changing the slot spacing under a stationary pointer must not
+    /// commit the press to a different page.
+    fn update_strip(&mut self, pages: Pages) {
+        if pages == self.frame.pages {
+            return;
+        }
+        self.frame.pages = pages;
+        if matches!(self.pressed, Hit::Page(_)) {
+            self.pressed = Hit::None;
+        }
+        let window = &self.surface.as_ref().unwrap().window;
+        if self.y < 0. {
+            let dx = self.x / self.frame.scale - WIDTH * 0.5;
+            let hit = pages.hit(dx, self.y + pages.top());
+            self.hovered = hit.map_or(Hit::None, Hit::Page);
+            self.frame.exhibit[1] = hit.map_or(0., |index| pages.hover(index));
+            window.set_cursor(if hit.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        window.request_redraw();
+    }
+
+    fn focus(&mut self) -> Result<()> {
+        // A passive notice has no previous window until the user
+        // explicitly brings it forward for keyboard navigation.
+        if !self.focused() && self.previous.is_none() {
+            self.previous = crate::focus::Previous::capture();
+        }
         Popup::focus(&self.surface.as_ref().unwrap().window)
     }
 
@@ -638,39 +728,41 @@ impl Window {
         review: Review,
         gpu: &Graphics,
     ) -> Result<Self> {
-        Self::open(
+        let mut view = Self::prepare(
             events,
             card,
             false,
             Voice::Unavailable,
             Some(gpu),
             true,
-            Some((review, photo)),
-        )
+            Contents {
+                review: Some(review),
+                photo: photo.map(Arc::new),
+                ..Default::default()
+            },
+        )?;
+        view.mount(events, true)?;
+        Ok(view)
     }
 
-    fn open(
+    fn prepare(
         events: &ActiveEventLoop,
         card: &Card,
         wait: bool,
         voice: Voice,
         gpu: Option<&Graphics>,
         editor_visible: bool,
-        archive: Option<(Review, Option<image::RgbaImage>)>,
+        contents: Contents,
     ) -> Result<Self> {
         let point = crate::placement::pointer();
         let monitor = monitor_at(events, point).context("missing result display")?;
         let [l, t, r, b] = usable(&monitor);
-        let (review, photo) = match archive {
-            Some((review, photo)) => (Some(review), photo),
-            None => (
-                None,
-                card.image
-                    .as_deref()
-                    .map(|path| thumbnail::picture(path).context("cannot preview image"))
-                    .transpose()?,
-            ),
-        };
+        let Contents {
+            review,
+            photo,
+            pages,
+            offset,
+        } = contents;
         let photo_height = photo.as_ref().map_or(0., |p| {
             (398. * p.height() as f32 / p.width() as f32).min(190.)
         });
@@ -685,7 +777,7 @@ impl Window {
             } else {
                 0.
             };
-        let extra = if review.is_some() { 46. } else { 0. };
+        let extra = if review.is_some() { 46. } else { pages.top() };
         let available = (b - t) as f32 / scale - bottom - extra;
         let mut page = Document::new(&mut line, scale, card, wait, photo_height, available);
         if (page.total + extra + bottom) * scale > (b - t) as f32 {
@@ -705,9 +797,13 @@ impl Window {
                 x,
                 page.submit - 12.,
             ));
+        } else {
+            page.header(&mut line, scale, pages);
         }
+        page.offset = offset.min(page.limit);
         let mut frame = Frame {
             scale,
+            pages,
             info: [page.first, photo_height],
             exhibit: [-1., 0., 0., 0.],
             gesture: [
@@ -724,8 +820,8 @@ impl Window {
         page.paint(&mut line, &mut frame);
         let mut editor = Reply::new(&mut line, scale);
         let last_row = page.first + (page.rows.saturating_sub(1) as f32) * ROW_STEP;
-        editor.origin[1] = ((last_row - 13.) * scale).round() as u32;
-        let mut view = Self {
+        editor.origin[1] = ((pages.top() + last_row - 13.) * scale).round() as u32;
+        Ok(Self {
             previous: None,
             surface: None,
             gpu: gpu.cloned(),
@@ -754,17 +850,13 @@ impl Window {
             transcription: None,
             blink: Instant::now(),
             copied: None,
-        };
-        view.mount(events, [l, t, r, b], wait || view.review.is_some())?;
-        Ok(view)
+        })
     }
 
-    fn mount(
-        &mut self,
-        events: &ActiveEventLoop,
-        [l, t, r, b]: [i32; 4],
-        active: bool,
-    ) -> Result<()> {
+    fn mount(&mut self, events: &ActiveEventLoop, active: bool) -> Result<()> {
+        let monitor =
+            monitor_at(events, crate::placement::pointer()).context("missing result display")?;
+        let [l, t, r, b] = usable(&monitor);
         let wait = self.page.rows > 0;
         let size = PhysicalSize::new(self.line.width, self.line.height);
         let origin = PhysicalPosition::new(
@@ -818,6 +910,13 @@ impl Window {
     }
 
     fn navigate(&self, older: bool) -> Decision {
+        if !self.reviewing() {
+            return self
+                .frame
+                .pages
+                .neighbor(older)
+                .map_or(Decision::Stay, Decision::Page);
+        }
         self.position()
             .and_then(|at| at.neighbor(older))
             .map_or(Decision::Stay, |at| Decision::Browse(View::At(at)))
@@ -1059,13 +1158,21 @@ impl Window {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.x = position.x as f32;
-                self.y = position.y as f32 / self.frame.scale;
+                let pages = self.frame.pages;
+                let y = position.y as f32 / self.frame.scale;
+                self.y = y - pages.top();
                 if self.pressed == Hit::Scroll {
                     self.drag_scrollbar();
                     return Ok(Decision::Stay);
                 }
                 let x = self.x / self.frame.scale;
-                let hit = if let Some(review) = &self.review
+                let hit = if let Some(i) = pages.hit(x - WIDTH * 0.5, y) {
+                    Hit::Page(i)
+                } else if pages.count > 0 && (x - 378.).hypot(self.y - 38.) <= 16. {
+                    Hit::Hide
+                } else if pages.count > 1 && (x - x.clamp(285., 339.)).hypot(self.y - 38.) <= 14. {
+                    Hit::CloseAll
+                } else if let Some(review) = &self.review
                     && (self.y - self.page.submit).abs() <= 16.
                 {
                     review.hit(x, self.y - self.page.submit)
@@ -1076,6 +1183,9 @@ impl Window {
                     self.hovered = hit;
                     self.frame.exhibit[1] = match hit {
                         Hit::Row(i) => 10. + i as f32,
+                        Hit::Page(i) => pages.hover(i),
+                        Hit::Hide => 2.,
+                        Hit::CloseAll => 3.,
                         Hit::Close => 4.,
                         Hit::Mic => 7.,
                         Hit::Timeline => 8.,
@@ -1114,6 +1224,11 @@ impl Window {
                 ..
             } => {
                 if state.is_pressed() {
+                    // Notifications arrive without taking focus. Clicking
+                    // the document lets the reader page with the keyboard.
+                    if self.frame.pages.count > 0 && !self.waiting() && self.hovered == Hit::None {
+                        self.focus()?;
+                    }
                     self.pressed = self.hovered;
                     if self.pressed == Hit::Scroll {
                         // Grab the thumb at the original contact, or jump
@@ -1149,6 +1264,9 @@ impl Window {
                         }
                         Hit::Mic => return Ok(Decision::Microphone),
                         Hit::Close => return Ok(Decision::Close),
+                        Hit::Hide => return Ok(Decision::Hide),
+                        Hit::CloseAll => return Ok(Decision::CloseAll),
+                        Hit::Page(index) => return Ok(Decision::Page(index)),
                         Hit::Replay => return Ok(Decision::Replay),
                         Hit::Timeline => {
                             return Ok(Decision::Browse(self.position().unwrap().timeline()));
@@ -1175,8 +1293,14 @@ impl Window {
                 ..
             } if key.state.is_pressed() && self.editor.input.pending.is_empty() => {
                 match key.logical_key.as_ref() {
+                    // Plain arrows remain caret movement in a nonempty
+                    // reply. Alt+arrows can still consult the other pages.
                     Key::Named(n @ (NamedKey::ArrowLeft | NamedKey::ArrowRight))
-                        if self.modifiers.is_empty() && self.reviewing() =>
+                        if (self.modifiers.is_empty() && self.reviewing())
+                            || (self.frame.pages.count > 1
+                                && (self.modifiers == ModifiersState::ALT
+                                    || (self.modifiers.is_empty()
+                                        && (!self.other() || self.editor.input.empty())))) =>
                     {
                         return Ok(self.navigate(n == NamedKey::ArrowLeft));
                     }
@@ -1292,7 +1416,7 @@ impl App {
     // after drawing the hidden surface but before it can receive text.
     fn map_delivery(&mut self, activate: bool) -> Result<()> {
         self.sync_shortcuts();
-        let view = self.delivery.as_ref().unwrap();
+        let view = self.result_window_mut().unwrap();
         view.surface.as_ref().unwrap().window.set_visible(true);
         if activate {
             view.focus()?;
@@ -1311,13 +1435,14 @@ impl App {
     }
 
     pub(super) fn focus_delivery(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if self.delivery.as_ref().is_some_and(Window::waiting) {
+            return self.open_page(events, self.show_pages().count - 1, true);
+        }
         let view = self.delivery.as_mut().unwrap();
         if view.visible() {
             return view.focus();
         }
-        let monitor =
-            monitor_at(events, crate::placement::pointer()).context("missing result display")?;
-        view.mount(events, usable(&monitor), true)?;
+        view.mount(events, true)?;
         self.map_delivery(true)
     }
 
@@ -1364,7 +1489,10 @@ impl App {
 
     /// Closing a notice acknowledges it immediately. Only two deliberate
     /// gestures on the same visible question can discard a pending answer.
-    pub(super) fn dismiss(&mut self) -> Result<()> {
+    pub(super) fn dismiss(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if self.shows.window.is_some() {
+            return self.close_notice(events);
+        }
         if self.delivery.as_ref().is_some_and(|v| v.automatic()) {
             self.cancel_spoken_turn();
         }
@@ -1516,24 +1644,20 @@ impl App {
             let _ = reply.send(Err(anyhow!("empty presentation")));
             return Ok(());
         };
-        self.delivery = None;
-        let gpu = self
-            .resources
-            .as_ref()
-            .map(|r| &r.gpu)
-            .or_else(|| self.preview.as_ref().map(|v| &v.canvas.renderer.gpu));
-        let window = Window::open(
-            events,
-            &card,
-            wait_for_reply,
-            self.controls.voice(),
-            gpu,
-            self.preview.is_some(),
-            None,
-        );
-        match window.and_then(|view| self.install_delivery(view, wait_for_reply)) {
-            Ok(()) => {
-                let view = self.delivery.as_mut().unwrap();
+        let photo = card
+            .image
+            .as_deref()
+            .map(|path| {
+                thumbnail::picture(path)
+                    .map(Arc::new)
+                    .context("cannot preview image")
+            })
+            .transpose();
+        match photo.and_then(|photo| {
+            self.add_show(events, &card, photo.clone(), wait_for_reply)?;
+            Ok(photo)
+        }) {
+            Ok(photo) => {
                 // Persist the exact bounded preview on the card. Reopening
                 // history never follows a file path which may have changed.
                 if shown && let Some(history) = history {
@@ -1541,7 +1665,7 @@ impl App {
                     let text = std::mem::take(&mut archived.text);
                     let mut details = serde_json::json!({"kind":"show","card":archived});
                     let mut payload = Vec::new();
-                    if let Some(photo) = &view.photo {
+                    if let Some(photo) = &photo {
                         details["rgba"] = serde_json::json!(photo.dimensions());
                         payload.clone_from(photo.as_raw());
                     }
@@ -1561,6 +1685,7 @@ impl App {
                         editor.input.pause_recording();
                         editor.update();
                     }
+                    let view = self.delivery.as_mut().unwrap();
                     view.reply = Some(reply);
                     view.question = Some((uuid::Uuid::new_v4().to_string(), card));
                 } else if let Some(job) = &mut self.engine.playback {
@@ -1580,17 +1705,25 @@ impl App {
     }
 
     pub fn delivery_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
-        let decision = self
-            .delivery
-            .as_mut()
-            .unwrap()
-            .event(event, &self.clipboard)?;
-        if let Decision::Browse(target) = decision {
-            self.delivery.as_mut().unwrap().stop_replay();
-            self.browse(events, target, false, None);
-            return Ok(());
+        let view = self
+            .shows
+            .window
+            .as_deref_mut()
+            .or(self.delivery.as_mut())
+            .unwrap();
+        match view.event(event, &self.clipboard)? {
+            Decision::Browse(target) => {
+                view.stop_replay();
+                self.browse(events, target, false, None);
+                Ok(())
+            }
+            Decision::Hide => self.hide_shows(),
+            Decision::CloseAll => self.dismiss_all(events),
+            Decision::Page(index) => self.open_page(events, index, true),
+            Decision::Close if self.shows.window.is_some() => self.close_notice(events),
+            Decision::Stay => Ok(()),
+            decision => self.delivery_decision(decision),
         }
-        self.delivery_decision(decision)
     }
 
     // A focused editor and an answer can coexist. Global recording keys
@@ -1643,7 +1776,9 @@ impl App {
     fn delivery_decision(&mut self, decision: Decision) -> Result<()> {
         let view = self.delivery.as_mut().unwrap();
         match decision {
-            Decision::Browse(_) => unreachable!("handled by the history browser"),
+            Decision::Browse(_) | Decision::Page(_) | Decision::Hide | Decision::CloseAll => {
+                unreachable!("handled by the result window")
+            }
             Decision::Replay => {
                 if self.toggle_replay().is_err()
                     && let Some(view) = &mut self.delivery

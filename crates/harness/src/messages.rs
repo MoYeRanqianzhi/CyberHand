@@ -689,10 +689,10 @@ impl App {
             error(remote, "window_unavailable");
             return;
         }
+        let previous = self.result_window().and_then(Window::id);
         let view = self.preview.as_mut().unwrap();
         let pin = self.controls.app.pinned_session.clone();
         let window = view.window.id();
-        let previous = self.delivery.as_ref().and_then(Window::id);
         let changed = view.changed;
         let zh = self.controls.chinese;
         let proxy = self.engine.proxy.clone().unwrap();
@@ -736,7 +736,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|v| v.window.id() != window || v.changed != changed)
             || self.controls.app.pinned_session != pin
-            || self.delivery.as_ref().and_then(Window::id) != previous
+            || self.result_window().and_then(Window::id) != previous
             || self.history_busy(play)
         {
             Err("busy")
@@ -792,6 +792,7 @@ impl App {
         all: bool,
         selected: Option<String>,
     ) -> Result<()> {
+        self.hide_shows()?;
         let view = self.preview.as_mut().unwrap();
         self.delivery = None;
         view.end_picker();
@@ -828,10 +829,11 @@ impl App {
         detail: Detail,
         play: bool,
     ) -> Result<()> {
-        let view = self.preview.as_mut().unwrap();
         if play && !detail.review.playable {
             bail!("no playable audio");
         }
+        self.hide_shows()?;
+        let view = self.preview.as_mut().unwrap();
         // A new glass surface samples the desktop before mapping.
         // Unmap the old card first or its lettering becomes part
         // of the next card's blurred backdrop.

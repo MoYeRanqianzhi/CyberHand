@@ -56,6 +56,7 @@ pub(super) type Band = [i32; 4];
 struct Outline {
     scale: f32,
     popup: bool,
+    pages: usize,
     cards: Vec<Footprint>,
     bands: Vec<Band>,
 }
@@ -67,19 +68,21 @@ impl Outline {
         let cards = frame.cards.iter().map(|c| c.footprint(frame.hovered));
         if self.scale == scale
             && self.popup == popup
+            && self.pages == frame.pages.count
             && self.cards.iter().copied().eq(cards.clone())
         {
             return None;
         }
         self.scale = scale;
         self.popup = popup;
+        self.pages = frame.pages.count;
         self.cards.clear();
         self.cards.extend(cards);
-        let glass = Glass::new(size, scale, popup);
+        let (glass, strip) = Glass::new(size, scale, popup).with_pages(frame.pages, scale);
         let mut bands: Vec<Band> = Vec::with_capacity(self.bands.len());
         let center = center_y(size.height, scale);
         for y in 0..size.height as i32 {
-            if let Some(row) = glass.row(y) {
+            if let Some(row) = glass.row(y).or_else(|| strip?.row(y)) {
                 if let Some(previous) = bands.last_mut()
                     && previous[0] == row.start
                     && previous[2] == row.end
@@ -251,6 +254,31 @@ mod tests {
                 frame.cards.clear();
                 assert_eq!(outline.update(size, &frame).unwrap(), plain);
             }
+        }
+    }
+
+    #[test]
+    fn live_marker_strip_never_intercepts_the_gap_or_empty_sides() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut outline = Outline::default();
+            let size = PhysicalSize::new((456. * scale) as u32, (280. * scale) as u32);
+            let mut frame = Frame {
+                scale,
+                info: [1., 0.],
+                pages: crate::placement::Pages { index: 0, count: 2 },
+                ..Default::default()
+            };
+            let bands = outline.update(size, &frame).unwrap();
+            let inside = |x: f32, y: f32| contains(bands, (scale * x) as i32, (scale * y) as i32);
+            assert!(inside(217., 15.) && inside(239., 15.));
+            assert!(!inside(185., 15.) && !inside(271., 15.));
+            assert!(!inside(228., 1.) && !inside(228., 31.));
+            assert!(inside(228., 40.) && inside(416., 68.));
+            frame.pages.count = 5;
+            let wider = outline.update(size, &frame).unwrap();
+            assert!(contains(wider, (scale * 185.) as i32, (scale * 15.) as i32));
+            frame.pages.index = 4;
+            assert!(outline.update(size, &frame).is_none());
         }
     }
 

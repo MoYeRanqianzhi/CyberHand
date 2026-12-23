@@ -54,6 +54,12 @@ pub enum Operation {
     HideAll,
     /// Acknowledge a visible notice. Use answer ID --cancel to skip a question.
     Dismiss,
+    /// Acknowledge all open notices without cancelling a pending reply.
+    DismissAll,
+    /// Restore the live stack, optionally selecting a one-based page.
+    Shows { page: Option<usize> },
+    /// Temporarily hide the live stack without hiding the input editor.
+    HideShows,
     /// Exit an idle instance. Refuse to discard drafts, recordings or tasks.
     Quit,
     /// Read the final answer and files for the most recently admitted request.
@@ -749,6 +755,10 @@ impl App {
             .filter(|v| v.visible())
             .and_then(|v| v.position());
         status["viewing_message"] = json!(message.is_some());
+        let pages = self.show_pages();
+        status["show_count"] = json!(pages.count);
+        status["show_index"] = json!((pages.count > 0).then_some(pages.index + 1));
+        status["show_hidden"] = json!(self.shows_hidden());
         status["message_id"] = json!(message.map(|at| at.key()));
         status["timeline"] = json!(self.preview.as_ref().and_then(|v| v.panel.timeline_scope()));
         status["replaying"] = json!(self.replaying());
@@ -885,8 +895,21 @@ impl App {
                 }
             }
             Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
-            Operation::Dismiss if self.pending_question() => Ok(error("reply_required")),
-            Operation::Dismiss => self.dismiss().map(|_| self.remote_status()),
+            Operation::Dismiss if self.pending_question() && !self.notice_visible() => {
+                Ok(error("reply_required"))
+            }
+            Operation::Dismiss => self.dismiss(events).map(|_| self.remote_status()),
+            Operation::DismissAll => self.dismiss_all(events).map(|_| self.remote_status()),
+            Operation::HideShows => self.hide_shows().map(|_| self.remote_status()),
+            Operation::Shows { page } => {
+                let pages = self.show_pages();
+                if pages.count == 0 || page.is_some_and(|n| n == 0 || n > pages.count) {
+                    Ok(error("show_unavailable"))
+                } else {
+                    self.restore_page(events, page.map_or(pages.index, |n| n - 1))
+                        .map(|_| self.remote_status())
+                }
+            }
             Operation::HideAll if !self.controls.available => Ok(error("cannot_hide")),
             Operation::HideAll => self
                 .execute(events, Command::Key(Shortcut::HideAll))
@@ -942,6 +965,9 @@ impl App {
             | Hide
             | HideAll
             | Dismiss
+            | DismissAll
+            | Shows { .. }
+            | HideShows
             | Quit
             | Send { .. }
             | Attach { .. }
@@ -1227,6 +1253,11 @@ mod tests {
         let cases = [
             (vec!["status"], Operation::Status),
             (vec!["show"], Operation::Focus),
+            (vec!["shows"], Operation::Shows { page: None }),
+            (vec!["shows", "2"], Operation::Shows { page: Some(2) }),
+            (vec!["hide-shows"], Operation::HideShows),
+            (vec!["dismiss"], Operation::Dismiss),
+            (vec!["dismiss-all"], Operation::DismissAll),
             (
                 vec!["messages", "id", "--attach", "--all-sessions"],
                 Operation::Messages {
@@ -1443,6 +1474,14 @@ mod tests {
         };
         assert_eq!(wake.interval_ms, 350);
         assert_eq!(wake.label(), "Alt+X  →  Alt+X");
+        assert_eq!(
+            shortcut_setting("dismiss_all", &["off".into()], None)?,
+            Setting::Shortcut(Shortcut::DismissAll, None)
+        );
+        assert_eq!(
+            shortcut_setting("dismiss_all", &["default".into()], None)?,
+            Setting::Shortcut(Shortcut::DismissAll, Some(Shortcut::DismissAll.preset()))
+        );
         assert_eq!(
             shortcut_setting("snip", &["default".into()], None)?,
             Setting::Shortcut(Shortcut::Snip, None)
