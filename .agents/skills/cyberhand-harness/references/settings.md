@@ -16,6 +16,7 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
   "snip": null,
   "focus": {"keys": ["alt+z"], "interval_ms": 400},
   "dismiss": {"keys": ["alt+d"], "interval_ms": 400},
+  "dismiss_all": {"keys": ["alt+shift+d"], "interval_ms": 400},
   "hide_all": {"keys": ["alt+h"], "interval_ms": 400},
   "force_stop": {"keys": ["ctrl+alt+x"], "interval_ms": 400},
   "toggle_input": {"keys": ["alt+s"], "interval_ms": 400},

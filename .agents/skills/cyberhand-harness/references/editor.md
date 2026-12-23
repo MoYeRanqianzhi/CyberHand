@@ -8,7 +8,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | --- | --- |
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for sharing with the main model. During a call, sharing includes audio buffered for upload |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
-| `hide-all`, `dismiss` | Hide all windows while preserving pending replies, or acknowledge a notice. If `dismiss` returns `reply_required`, use `question` to inspect the pending request |
+| `shows [PAGE]` | Restore the open cards at the last selection or a one-based page, oldest first. Check `show_count`, `show_index` and `show_hidden` in `status` |
+| `hide-shows`, `hide-all` | Temporarily hide the cards alone or all windows. Repeating a hide command keeps them hidden |
+| `dismiss`, `dismiss-all` | Close the current notice or all notices. A pending question survives `dismiss-all`. If `dismiss` returns `reply_required`, inspect `question` and use `answer ID --cancel` only for an intentional skip |
 | `messages`, `messages --before ID` | Read up to 64 card and speech summaries in reverse order. If `more` is true, use the last ID to read older messages |
 | `messages ID` | Read text and card metadata with a full ID. Each `messages` command defaults to the pin. Add `--all-sessions` to include other local conversations without switching the pin |
 | `messages --timeline`, `messages [ID] --open`, `messages ID --play` | Open the timeline, show a specific or the latest message, or play its recording. Check `timeline`, `message_id` and `replaying` in `status` |
@@ -53,7 +55,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
-| `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
+| `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or focus the editor |
 | `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |
 | `/timeline` | Use Up and Down to select a message and Enter to view it. Tab switches between the pin and all local conversations |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
@@ -63,13 +65,16 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
 | `/hide`, `/quit` | Hide with the draft intact or exit and discard it |
-| `/hide-all`, `/dismiss` | Put away every window or dismiss the current result |
+| `/shows`, `/hide-shows`, `/hide-all` | Restore open cards, hide the cards or hide every window |
+| `/dismiss`, `/dismiss-all` | Close the current card or all notices |
 
 ## Run a task
 
-On Windows and X11, Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores focus to the question, result or editor without sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
+On Windows and X11, Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores only the editor without starting a recording or sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
 
-Alt+H hides all windows, pauses manual recording and keeps the draft and question. Alt+D closes a notification. On a question it shows a warning. Press it again within three seconds to skip. Editing the reply or hiding the question clears the warning.
+Open cards stay together until dismissed, the pin changes or Harness exits. Click the square markers above a card or focus it with `/shows` and press Left or Right. Use Alt+Left or Alt+Right when editing an answer. Closed cards remain available through `/messages`.
+
+Alt+H hides all windows and pauses manual recording. During a full-duplex call it ends the call. The minus button hides just the cards. Press Alt+H again to restore hidden cards, including notices that arrived while hidden. Alt+D closes the current card. On a question it warns first. Press it again within three seconds to skip. Editing or hiding the question clears the warning. Alt+Shift+D closes all notices and preserves the pending question and reply.
 
 With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 
