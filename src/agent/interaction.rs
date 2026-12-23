@@ -3,7 +3,7 @@
 //! both requests belong to the same conversation.
 pub use super::conversation::Conversation;
 use super::{Host, Message, Output, Part, files, voice};
-use crate::config::Model;
+use crate::config::{FileAccess, Model};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
 use cyberhand_model_api::ToolCall;
@@ -82,8 +82,8 @@ pub struct Metrics {
     pub turns: usize,
 }
 
-/// User-visible content. File paths are checked within the session workspace
-/// before the host receives them. No network URLs or executable markup.
+/// User-visible content. Check local files against the same access policy
+/// as the file tools before the host displays them.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Card {
@@ -673,10 +673,10 @@ impl Card {
         Ok(())
     }
 
-    fn check(&mut self, root: &std::path::Path) -> Result<()> {
+    fn check(&mut self, root: &std::path::Path, access: FileAccess) -> Result<()> {
         self.validate_contents()?;
         for path in self.files.iter_mut().chain(&mut self.image) {
-            *path = files::deliverable(root, path.to_str().context("invalid file path")?)?;
+            *path = files::deliverable(root, access, path.to_str().context("invalid file path")?)?;
         }
         Ok(())
     }
@@ -834,7 +834,7 @@ impl Host {
             match call.name.as_str() {
                 "show" => {
                     let mut display: Card = serde_json::from_str(&call.arguments)?;
-                    display.check(&self.env.root)?;
+                    display.check(&self.env.root, self.env.config.agent.file_access)?;
                     wait |= display.wait_for_reply;
                     card = Some(display);
                 }

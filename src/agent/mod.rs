@@ -16,7 +16,7 @@ mod voice;
 mod web;
 
 use crate::{
-    config::{Config, Modality},
+    config::{Config, FileAccess, Modality},
     session::{self, Session},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -50,8 +50,8 @@ pub struct Options {
     pub session: Option<String>,
     pub resume: bool,
     pub no_shell: bool,
-    /// Only the host can choose a destination outside the session workspace.
-    /// Export one regular file on successful handoff, without overwriting.
+    /// Export one regular workspace file on successful handoff. The host
+    /// chooses the destination and the export never replaces an existing file.
     pub output: Option<PathBuf>,
 }
 
@@ -563,8 +563,15 @@ impl Host {
             );
         }
         let mut paths = vec![];
+        // An explicit export retains its workspace-only source contract
+        // even when ordinary file tools can access other directories.
+        let access = if self.output.is_some() {
+            FileAccess::Workspace
+        } else {
+            self.env.config.agent.file_access
+        };
         for file in &finish.files {
-            match files::deliverable(&self.env.root, file) {
+            match files::deliverable(&self.env.root, access, file) {
                 Ok(path) => paths.push(path),
                 Err(e) => {
                     return self.reject(

@@ -46,7 +46,9 @@ def voice_env(api, home):
     provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
                     api_key_env="CYBERHAND_TEST_KEY", models=[dict(id=model, input=["text", "audio"])])
     (home / "models.json").write_text(json.dumps({"providers": {"live": provider}}))
-    (home / "config.json").write_text(json.dumps({"agent": {"model": "live/" + model, "shell": False}}))
+    # The disposable workspace is the only file-tool grant for live fixtures.
+    (home / "config.json").write_text(json.dumps({
+        "agent": {"model": "live/" + model, "shell": False, "file_access": "workspace"}}))
     env = dict(os.environ, CYBERHAND_HOME=str(home), HOME=str(home), USERPROFILE=str(home), PATH="")
     env.pop("CYBERHAND_SESSION", None)
     return env
@@ -121,7 +123,7 @@ def exercise(binary, api, pump, home, workspace, target, check):
         provider["models"] = [{"id": model, "input": ["text"]}]
     (home / "models.json").write_text(json.dumps({"providers": {"opencode-go": provider}}))
     (home / "config.json").write_text(json.dumps({
-        "agent": {"model": profile, "shell": False},
+        "agent": {"model": profile, "shell": False, "file_access": "workspace"},
         "exec": {"model": profile, "vision": "single"},
     }))
     env = dict(os.environ, CYBERHAND_HOME=str(home), HOME=str(home), USERPROFILE=str(home), PATH="")

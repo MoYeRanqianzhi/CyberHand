@@ -73,6 +73,16 @@ pub struct McpServer {
     pub args: Vec<String>,
 }
 
+/// Scope of the built-in file tools. Processes launched by shell or MCP
+/// have their own operating-system permissions regardless of this setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileAccess {
+    #[default]
+    Full,
+    Workspace,
+}
+
 /// No implicit choice of main model. In particular, a desktop-only profile
 /// need not have permission to receive the main conversation.
 #[derive(Deserialize)]
@@ -81,6 +91,7 @@ pub struct Agent {
     pub model: String,
     pub effort: Option<String>,
     pub shell: bool,
+    pub file_access: FileAccess,
     /// One limit for all live descendants of a request. Zero disables
     /// delegation without affecting shell or desktop background jobs.
     pub max_subagents: usize,
@@ -96,6 +107,7 @@ impl Default for Agent {
             model: String::new(),
             effort: None,
             shell: true,
+            file_access: FileAccess::Full,
             max_subagents: 4,
             search: None,
             fetch: None,

@@ -29,7 +29,7 @@ The session JSONL contains submitted speech, including recordings behind a check
 
 ## Tools available to the model
 
-- Use `read` for files, media, the session journal and skills. Use `write` and `edit` in the workspace.
+- Use `read` for files, media, the session journal and skills. Use `write` or `edit` for text in an existing directory. Relative paths start in the session workspace. Absolute paths are allowed by default. For `--output`, deliver exactly one workspace file.
 - To revisit speech, read the current journal and find an event with `details.speech`. Read the same path with `"modality":"audio"` and the event's numeric `id` as `offset` to hear that recording once.
 - Use `computer_use` for ordered actions or `computer_exec` to delegate with `exec.model`. Use native search or `websearch`, `webfetch` and `mcp` as configured.
 - For more text from `webfetch`, keep the original URL and pass `next_offset` as `offset` in the same task. Omitting it or using zero opens the page again and may incur another charge.

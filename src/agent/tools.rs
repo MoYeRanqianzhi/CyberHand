@@ -1,6 +1,7 @@
 //! Expose only the tools available to this particular model and principal.
 //! Tool names are fixed. An MCP server cannot replace a local function.
 use super::{Host, Output, Part, UnsupportedModality, files, mcp, shell, web};
+use crate::config::FileAccess;
 use anyhow::{Result, bail};
 use cyberhand_agent_core::{Runtime, schedule};
 use cyberhand_model_api::{Tool, ToolCall};
@@ -20,10 +21,20 @@ impl super::prompt::Setup<'_> {
     pub(super) fn tools(&self) -> Vec<Tool> {
         let s = json!({"type":"string"});
         let offset = json!({"type":"integer","minimum":0});
+        // Keep scope in the tool schemas so both live and ordinary requests
+        // describe exactly the file permissions granted for this session.
+        let restricted = self.config.agent.file_access == FileAccess::Workspace;
+        let file_path = if restricted {
+            json!({"type":"string","description":"File in the session workspace."})
+        } else {
+            json!({"type":"string","description":"Local file path, absolute or relative to the session workspace."})
+        };
         let delivery = if self.export {
             "The user requested a file. When completed, provide exactly one workspace file to export. The host handles the destination."
-        } else {
+        } else if restricted {
             "Workspace files to deliver as absolute paths."
+        } else {
+            "Local files to deliver as absolute paths."
         };
         // A selector is exclusive. Explain the fields on both tools so a
         // model can reuse an exact window without also guessing its title.
@@ -82,20 +93,20 @@ impl super::prompt::Setup<'_> {
             ),
             tool(
                 "read",
-                "Read text, images, audio or video, or list a directory. Supports workspace files, the current session log and listed skills. The log shows speech metadata. To hear one recording, read that log with modality audio and offset set to the event's id.",
-                json!({"path":s,"offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
+                "Read text, images, audio or video, or list a directory. Also accepts the current session log and listed skills. The log shows speech metadata. To hear one recording, read that log with modality audio and offset set to the event's id.",
+                json!({"path":file_path,"offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
                 &["path"],
             ),
             tool(
                 "write",
-                "Create or overwrite a text file in the session workspace.",
-                json!({"path":s,"content":s}),
+                "Create or overwrite a text file in an existing directory.",
+                json!({"path":file_path,"content":s}),
                 &["path", "content"],
             ),
             tool(
                 "edit",
                 "Modify a file by replacing a unique exact text match.",
-                json!({"path":s,"old_text":s,"new_text":s}),
+                json!({"path":file_path,"old_text":s,"new_text":s}),
                 &["path", "old_text", "new_text"],
             ),
             tool(
@@ -124,9 +135,9 @@ impl super::prompt::Setup<'_> {
         if let Some(speech) = self.speech {
             let wait = json!({"type":"boolean","default":false,"description":"Wait for one user reply. Adjacent show and speak can share a reply."});
             tools.push(tool(
-                "show", "Display content or ask a question in a floating window. Use local workspace paths for images and files. A question always accepts free input.",
-                json!({"title":s,"text":s,"image":s,
-                    "files":{"type":"array","items":s,"maxItems":16},
+                "show", "Display content or ask a question in a floating window. A question always accepts free input.",
+                json!({"title":s,"text":s,"image":file_path,
+                    "files":{"type":"array","items":file_path,"maxItems":16},
                     "table":{"type":"array","items":{"type":"array","items":s,"maxItems":8},"maxItems":64},
                     "options":{"type":"array","items":s,"maxItems":8,"description":"Choices when waiting for a reply. The app adds Other."},
                     "wait_for_reply":wait}), &[],
@@ -416,10 +427,15 @@ impl Host {
                 let root = env.root.clone();
                 let skills = env.skills.clone();
                 let log = self.log.log_path().to_owned();
-                tokio::task::spawn_blocking(move || files::read(&root, &log, &skills, &args))
-                    .await?
+                let access = env.config.agent.file_access;
+                tokio::task::spawn_blocking(move || {
+                    files::read(&root, access, &log, &skills, &args)
+                })
+                .await?
             }
-            "edit" | "write" => files::write(&env.root, &call.name, &args),
+            "edit" | "write" => {
+                files::write(&env.root, env.config.agent.file_access, &call.name, &args)
+            }
             _ => bail!("unavailable tool or invalid control call"),
         }
     }

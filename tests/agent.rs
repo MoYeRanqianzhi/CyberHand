@@ -610,12 +610,14 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         let request = peer.request().await?;
         assert!(request.body.to_string().contains("update the question"));
         assert_eq!(request.last()?["status"], "guidance");
+        let attachment = home.join("report.txt");
+        fs::write(&attachment, "summary")?;
         request
             .calls(&[
                 ("stop", json!({"id":id})),
                 (
                     "show",
-                    json!({"title":"Select","options":["A","B"],"wait_for_reply":true}),
+                    json!({"title":"Select","files":[attachment],"options":["A","B"],"wait_for_reply":true}),
                 ),
                 ("speak", json!({"text":"Choose one","wait_for_reply":true})),
             ])
@@ -624,7 +626,9 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
             anyhow::bail!("missing question")
         };
         assert_eq!(display.speech.as_deref(), Some("Choose one"));
-        assert_eq!(display.card.unwrap().options, ["A", "B"]);
+        let card = display.card.unwrap();
+        assert_eq!(card.options, ["A", "B"]);
+        assert_eq!(card.files, [attachment]);
         assert!(display.wait_for_reply);
         assert!(display.reply.send(Ok(Answer::Choice(1))).is_ok());
         let request = peer.request().await?;
@@ -1845,6 +1849,9 @@ async fn read_can_recall_one_archived_answer_without_exposing_base64_as_text() -
     damaged.handoff("unavailable").await?;
     end(proc, true).await?;
 
+    // Restrict the new request explicitly. Its own log grant must never
+    // expand to a sibling recording in the same directory.
+    peer.configure(json!({"model":"local/main","file_access":"workspace"}))?;
     let proc = peer.start(&["independent"], None).await?;
     peer.request()
         .await?
@@ -2001,6 +2008,7 @@ async fn instructions_are_per_request_and_the_workspace_is_per_session() -> Resu
     assert!(!log_contents.contains("metric units") && !log_contents.contains("new data"));
 
     fs::write(&personal, "Updated preferences")?;
+    p.configure(json!({"model":"local/main","file_access":"workspace"}))?;
     let proc = p.start(&["fresh"], None).await?;
     let r = p.request().await?;
     assert!(r.system().contains("Updated preferences") && !r.system().contains("metric units"));
@@ -2018,6 +2026,83 @@ async fn instructions_are_per_request_and_the_workspace_is_per_session() -> Resu
 }
 
 #[tokio::test]
+async fn file_access_controls_external_paths_independently_of_shell_and_inherits_on_resume()
+-> Result<()> {
+    let p = Peer::new().await?;
+    let outside = p.root.path().join("workspace").join("外部 report.txt");
+    let relative = "../../../workspace/外部 report.txt";
+    let proc = p.start(&["--no-shell", "edit external file"], None).await?;
+    let r = p.request().await?;
+    let log = r.journal();
+    assert!(!r.has("shell"));
+    r.calls(&[
+        ("write", json!({"path":outside,"content":"one two"})),
+        (
+            "edit",
+            json!({"path":relative,"old_text":"two","new_text":"three"}),
+        ),
+        ("read", json!({"path":outside})),
+    ])
+    .await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["text"], "one three");
+    assert_eq!(fs::read_to_string(&outside)?, "one three");
+    r.calls(&[("write", json!({"path":log,"content":"invalid journal"}))])
+        .await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["error"], "session storage is read-only");
+    let finish = (
+        "handoff",
+        json!({"completed":true,"text":"saved","files":[outside]}),
+    );
+    r.calls(std::slice::from_ref(&finish)).await?;
+    assert_eq!(end(proc, true).await?["files"], json!([outside]));
+
+    // A new policy applies to every host, even when the old conversation
+    // contains successful tool calls using this exact same absolute path.
+    p.configure(json!({"model":"local/main","file_access":"workspace"}))?;
+    let proc = p.start(&["--continue", "restrict"], None).await?;
+    let r = p.request().await?;
+    assert_eq!(r.journal(), log);
+    assert!(r.has("shell"));
+    r.calls(&[("subagent", json!({"action":"start","task":"check scope"}))])
+        .await?;
+    let (mut parent, mut child) = (p.request().await?, p.request().await?);
+    if !parent.is_main() {
+        std::mem::swap(&mut parent, &mut child);
+    }
+    parent.calls(&[("wait", json!({}))]).await?;
+    child
+        .calls(&[
+            ("read", json!({"path":outside})),
+            (
+                "edit",
+                json!({"path":outside,"old_text":"one","new_text":"two"}),
+            ),
+            ("write", json!({"path":outside,"content":"overwrite"})),
+        ])
+        .await?;
+    let child = p.request().await?;
+    assert_eq!(
+        child.body.to_string().matches("outside workspace").count(),
+        3
+    );
+    child.handoff("denied").await?;
+    p.request().await?.calls(&[finish]).await?;
+    let r = p.request().await?;
+    assert!(
+        r.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside workspace")
+    );
+    r.handoff("closed").await?;
+    end(proc, true).await?;
+    assert_eq!(fs::read_to_string(&outside)?, "one three");
+    Ok(())
+}
+
+#[tokio::test]
 async fn export_only_the_requested_workspace_file_without_overwriting() -> Result<()> {
     let peer = Peer::new().await?;
     let args = ["--no-shell", "--output", "final.md", "create report"];
@@ -2031,6 +2116,20 @@ async fn export_only_the_requested_workspace_file_without_overwriting() -> Resul
     peer.request().await?.handoff("missing file").await?;
     let r = peer.request().await?;
     assert!(r.last()?["error"].is_string() && !dest.exists());
+    let external = peer.root.path().join("config.json");
+    r.calls(&[(
+        "handoff",
+        json!({"completed":true,"text":"outside","files":[external]}),
+    )])
+    .await?;
+    let r = peer.request().await?;
+    assert!(
+        r.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside workspace")
+    );
+    assert!(!dest.exists());
     let finish = [(
         "handoff",
         json!({"completed":true,"text":"saved","files":["report.md"]}),
@@ -3668,7 +3767,7 @@ async fn shell_skills_and_workspace_boundaries() -> Result<()> {
         "---\nname: example\ndescription: demo-skill\n---\nread-on-demand",
     )?;
     fs::write(root.join("original.txt"), "unchanged")?;
-    p.configure(json!({"model":"local/main","skills":["skill"]}))?;
+    p.configure(json!({"model":"local/main","skills":["skill"],"file_access":"workspace"}))?;
     let proc = p.start(&["tools"], None).await?;
     let r = p.request().await?;
     let workspace = r.workspace();

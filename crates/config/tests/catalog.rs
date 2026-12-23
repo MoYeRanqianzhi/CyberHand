@@ -1,6 +1,6 @@
 use anyhow::Result;
 use cyberhand_config::{
-    Api, AsrApi, Config, Cursor, Input, LanguageApi, Modality::*, Route, TtsApi, Vision,
+    Api, AsrApi, Config, Cursor, FileAccess, Input, LanguageApi, Modality::*, Route, TtsApi, Vision,
 };
 use std::fs;
 use tempfile::tempdir;
@@ -18,10 +18,12 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let settings = Config::read(home)?;
     assert!(settings.agent.shell && settings.agent.model.is_empty());
     assert_eq!(settings.agent.max_subagents, 4);
+    assert_eq!(settings.agent.file_access, FileAccess::Full);
     assert_eq!(settings.agent.skills, [home.join("skills")]);
     fs::write(
         &config,
         r#"{"agent":{"model":"lab/main","shell":false,"max_subagents":0,
+        "file_access":"workspace",
         "search":{"base_url":"https://example.org/v1/tools","api_key_env":"KEY"},
         "mcp":{"docs":{"command":"docs"}}}}"#,
     )?;
@@ -33,6 +35,7 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let settings = Config::read(home)?;
     assert!(!settings.agent.shell && settings.exec.model.is_empty());
     assert_eq!(settings.agent.max_subagents, 0);
+    assert_eq!(settings.agent.file_access, FileAccess::Workspace);
     assert!(settings.models[&settings.agent.model].web_search);
     assert!(!settings.models["lab/fast"].web_search);
     assert!(settings.agent.mcp["docs"].args.is_empty());
@@ -43,6 +46,7 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
         r#"{"shell":"true"}"#,
         r#"{"max_subagents":-1}"#,
         r#"{"max_subagents":1.5}"#,
+        r#"{"file_access":"any"}"#,
         r#"{"skills": [""]}"#,
     ] {
         fs::write(&config, format!(r#"{{"agent":{invalid}}}"#))?;

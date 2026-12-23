@@ -50,6 +50,8 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 }
 ```
 
+File tools and Show cards accept local paths by default (`agent.file_access` is `full`). Use `workspace` to restrict them to the session directory. The current journal and listed skills remain readable. Shell, MCP and desktop permissions are independent.
+
 Set `agent.max_subagents` in `config.json` to limit concurrent workers across all levels of a request. The default is 4, excluding the main agent. Set it to 0 to disable delegation. Stopping a worker also cancels its descendants.
 
 For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search. In `input`, `audio` accepts finished recordings and files, `live_audio` sends the microphone while recording and `live_video` allows desktop sharing. Enable [live microphone input](voice.md) only when the user wants audio sent before submission. In `output`, `live_audio` enables streamed speech independently.

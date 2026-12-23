@@ -1,7 +1,11 @@
-//! Built-in file tools operate inside the chosen workspace. They never use
-//! the execution model's notebook or launch a shell to interpret a path.
+//! Paths are resolved by the filesystem, independently of shell access.
+//! The session directory is always the relative base. Only the workspace
+//! policy also treats it as a boundary.
 use super::{Output, Part, voice::Recording};
-use crate::{config::Modality, session};
+use crate::{
+    config::{FileAccess, Modality},
+    session,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -153,6 +157,7 @@ pub(super) fn workspace(root: &Path) -> Result<PathBuf> {
 
 fn resolve(
     root: &Path,
+    access: FileAccess,
     skills: &[(PathBuf, String, String)],
     path: &str,
     write: bool,
@@ -162,10 +167,12 @@ fn resolve(
         "embedded resources are read-only"
     );
     let input = Path::new(path);
+    let restricted = access == FileAccess::Workspace;
     ensure!(
-        !input
-            .components()
-            .any(|c| matches!(c, Component::ParentDir)),
+        !restricted
+            || !input
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
         "parent traversal is not allowed"
     );
     #[cfg(windows)]
@@ -180,13 +187,19 @@ fn resolve(
     // create. Inspect the directory entry itself before resolving parents.
     let dest = match path.symlink_metadata() {
         Ok(meta) => {
-            ensure!(!meta.is_symlink(), "file links are not allowed");
+            // With full access resolve an existing link to its target.
+            // Replacing the link itself would silently disconnect it from
+            // the edited file. A dangling link still fails canonicalization.
+            ensure!(
+                !restricted || !meta.is_symlink(),
+                "file links are not allowed"
+            );
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
                 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
                 ensure!(
-                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    !restricted || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
                     "file reparse points are not allowed"
                 );
             }
@@ -198,6 +211,16 @@ fn resolve(
         }
         Err(e) => return Err(e.into()),
     };
+    if !restricted {
+        // A journal is append-only and its byte offsets identify recordings.
+        // Replacing it or its lock would split a running session between two
+        // files. This check uses the resolved target, including link aliases.
+        ensure!(
+            !write || !session_storage(root, &dest),
+            "session storage is read-only"
+        );
+        return Ok(dest);
+    }
     ensure!(
         dest.starts_with(root)
             || (!write
@@ -214,9 +237,45 @@ fn resolve(
     Ok(dest)
 }
 
+/// The canonical root is `<home>/agent/workspaces/<id>`. Match only the
+/// managed directories, never an unrelated project's sessions folder.
+fn session_storage(root: &Path, path: &Path) -> bool {
+    let Some(agent) = root.ancestors().nth(2) else {
+        return false;
+    };
+    let Some(dir) = path.parent().filter(|dir| dir.ends_with("sessions")) else {
+        return false;
+    };
+    dir == agent.join("sessions")
+        || dir == agent.join("children/sessions")
+        || agent
+            .parent()
+            .is_some_and(|home| dir == home.join("sessions"))
+}
+
+/// Keep the stable spelling of the session root in receipts. On Windows
+/// ordinary drive paths also need to work in programs without support for
+/// the verbatim prefix added by canonicalize.
+fn reported(root: &Path, canonical: &Path, path: PathBuf) -> PathBuf {
+    if let Ok(relative) = path.strip_prefix(canonical) {
+        return root.join(relative);
+    }
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && Path::new(plain).is_absolute()
+    {
+        return PathBuf::from(plain);
+    }
+    path
+}
+
 /// Validate the opened file, not only its name. In particular an apparently
 /// local hard link may alias data outside the workspace on the same volume.
 pub(super) fn regular(path: &Path) -> Result<fs::File> {
+    open_regular(path, FileAccess::Workspace)
+}
+
+fn open_regular(path: &Path, access: FileAccess) -> Result<fs::File> {
     ensure!(
         path.symlink_metadata()?.is_file(),
         "expected an existing regular file"
@@ -237,10 +296,13 @@ pub(super) fn regular(path: &Path) -> Result<fs::File> {
     let file = options.open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular file");
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(meta.nlink() == 1, "hard links are not allowed");
+        ensure!(
+            access == FileAccess::Full || meta.nlink() == 1,
+            "hard links are not allowed"
+        );
     }
     #[cfg(windows)]
     {
@@ -257,7 +319,10 @@ pub(super) fn regular(path: &Path) -> Result<fs::File> {
             info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
             "reparse points are not allowed"
         );
-        ensure!(info.nNumberOfLinks == 1, "hard links are not allowed");
+        ensure!(
+            access == FileAccess::Full || info.nNumberOfLinks == 1,
+            "hard links are not allowed"
+        );
     }
     Ok(file)
 }
@@ -430,10 +495,11 @@ impl Media {
     }
 }
 
-/// The only extra read grant is the host's own journal. In particular,
-/// another UUID in the same directory never grants access to its log.
+/// Only the current journal has an explicit grant in workspace mode.
+/// Its recording offsets remain separate from normal text file offsets.
 pub(super) fn read(
     root: &Path,
+    access: FileAccess,
     log: &Path,
     skills: &[(PathBuf, String, String)],
     args: &Value,
@@ -471,7 +537,8 @@ pub(super) fn read(
         );
         return journal_page(regular(log)?, id);
     }
-    let path = resolve(&workspace(root)?, skills, input, false)?;
+    let canonical = workspace(root)?;
+    let path = resolve(&canonical, access, skills, input, false)?;
     if path.is_dir() {
         let entries = fs::read_dir(path)?
             .take(513)
@@ -481,7 +548,16 @@ pub(super) fn read(
             json!({"entries":&entries[..entries.len().min(512)],"truncated":entries.len()>512}),
         ));
     }
-    let file = regular(&path)?;
+    // Keep large recording payloads out of plain text even when the model
+    // reads a different journal or uses another spelling of this path.
+    if session_storage(&canonical, &path) && path.extension().is_some_and(|ext| ext == "jsonl") {
+        ensure!(
+            args.get("modality").is_none(),
+            "use the current session log for speech"
+        );
+        return journal_page(regular(&path)?, offset(args)?);
+    }
+    let file = open_regular(&path, access)?;
     let hint: Option<Modality> = args
         .get("modality")
         .cloned()
@@ -506,11 +582,11 @@ pub(super) fn read(
     })
 }
 
-pub(super) fn write(root: &Path, name: &str, args: &Value) -> Result<Output> {
+pub(super) fn write(root: &Path, access: FileAccess, name: &str, args: &Value) -> Result<Output> {
     let canonical = workspace(root)?;
-    let path = resolve(&canonical, &[], string(args, "path")?, true)?;
+    let path = resolve(&canonical, access, &[], string(args, "path")?, true)?;
     let text = if name == "edit" {
-        let content = read_text(regular(&path)?)?;
+        let content = read_text(open_regular(&path, access)?)?;
         let old = string(args, "old_text")?;
         let replacement = args["new_text"].as_str().context("missing new_text")?;
         ensure!(
@@ -528,24 +604,23 @@ pub(super) fn write(root: &Path, name: &str, args: &Value) -> Result<Output> {
     // leave the destination truncated or follow a replaced symlink.
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
     if path.try_exists()? {
-        let permissions = regular(&path)?.metadata()?.permissions();
+        let permissions = open_regular(&path, access)?.metadata()?.permissions();
         ensure!(!permissions.readonly(), "file is read-only");
         file.as_file().set_permissions(permissions)?;
     }
     file.write_all(text.as_bytes())?;
     file.persist(&path).map_err(|e| e.error)?;
-    // Canonical paths on Windows have a verbatim prefix that ordinary
-    // tools may reject. Report the same root spelling as the prompt.
-    let reported = root.join(path.strip_prefix(&canonical)?);
-    Ok(Output::data(json!({"bytes":text.len(), "path":reported})))
+    Ok(Output::data(
+        json!({"bytes":text.len(), "path":reported(root, &canonical, path)}),
+    ))
 }
 
 /// A handoff can publish files by name without listing unrelated work files.
-pub(super) fn deliverable(root: &Path, input: &str) -> Result<PathBuf> {
+pub(super) fn deliverable(root: &Path, access: FileAccess, input: &str) -> Result<PathBuf> {
     let canonical = workspace(root)?;
-    let path = resolve(&canonical, &[], input, false)?;
-    regular(&path)?;
-    Ok(root.join(path.strip_prefix(&canonical)?))
+    let path = resolve(&canonical, access, &[], input, false)?;
+    open_regular(&path, access)?;
+    Ok(reported(root, &canonical, path))
 }
 
 /// Fail early on an unusable caller-selected destination. This check is
@@ -589,23 +664,22 @@ mod tests {
         assert!(cli.is_empty());
         assert_eq!(harness.len(), 1);
         assert_eq!(harness[0].1, "cyberhand-harness");
+        let read_guide =
+            |skills: &[_], args: &Value| read(&root, FileAccess::Full, &log, skills, args);
         let args = json!({"path":GUIDE});
-        assert!(read(&root, &log, &cli, &args).is_err());
-        let entry = read(&root, &log, &harness, &args)?;
+        assert!(read_guide(&cli, &args).is_err());
+        let entry = read_guide(&harness, &args)?;
         assert_eq!(entry.data["text"], crate::install::HARNESS.1[0].1);
         for (key, content) in crate::install::HARNESS.1 {
             let args = json!({"path":format!("{GUIDE_ROOT}{key}"), "offset": 1});
-            assert_eq!(
-                read(&root, &log, &harness, &args)?.data["text"],
-                &content[1..]
-            );
+            assert_eq!(read_guide(&harness, &args)?.data["text"], &content[1..]);
         }
         for page in ["../secret", "references/../SKILL.md", "missing.md", ""] {
             let args = json!({"path":format!("{GUIDE_ROOT}{page}")});
-            assert!(read(&root, &log, &harness, &args).is_err());
+            assert!(read_guide(&harness, &args).is_err());
         }
         assert!(!root.exists());
-        assert!(resolve(&root, &[], GUIDE, true).is_err());
+        assert!(resolve(&root, FileAccess::Full, &[], GUIDE, true).is_err());
         let custom = dir.path().join("custom");
         fs::create_dir(&custom)?;
         fs::write(
@@ -615,7 +689,32 @@ mod tests {
         let selected = discover(&[custom], true)?;
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].2, "Custom guide");
-        assert!(read(&root, &log, &selected, &args).is_err());
+        assert!(read_guide(&selected, &args).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editing_through_a_symlink_keeps_the_link_and_respects_the_resolved_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let agent = dir.path().join("agent");
+        let root = agent.join("workspaces/session");
+        let log = agent.join("sessions/session.jsonl");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(log.parent().unwrap())?;
+        fs::write(&log, "record")?;
+        let outside = dir.path().join("note");
+        fs::write(&outside, "before")?;
+        std::os::unix::fs::symlink(&outside, root.join("note"))?;
+        std::os::unix::fs::symlink(&log, root.join("journal"))?;
+        let edit = json!({"path":"note","old_text":"before","new_text":"after"});
+        assert!(write(&root, FileAccess::Workspace, "edit", &edit).is_err());
+        write(&root, FileAccess::Full, "edit", &edit)?;
+        assert!(root.join("note").is_symlink());
+        assert_eq!(fs::read_to_string(outside)?, "after");
+        let replace = json!({"path":"journal","content":"replace"});
+        assert!(write(&root, FileAccess::Full, "write", &replace).is_err());
+        assert_eq!(fs::read_to_string(log)?, "record");
         Ok(())
     }
 }

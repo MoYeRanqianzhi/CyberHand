@@ -59,7 +59,10 @@ def run(args, root, gui):
                     api_key_env="CYBERHAND_TEST_KEY",
                     models=[dict(id=model, input=["text", "image"])])
     (root / "models.json").write_text(json.dumps({"providers": {"live": provider}}))
-    (root / "config.json").write_text(json.dumps({"agent": {"model": "live/" + model, "shell": False}}))
+    # Keep the external model's file tools inside the disposable fixture.
+    (root / "config.json").write_text(json.dumps({
+        "agent": {"model": "live/" + model, "shell": False,
+                  "file_access": "workspace", "max_subagents": 2}}))
     # The SKU appears only in the attachment. The code appears only in
     # the second application. Neither enters the task description.
     sku, code = map(str, secrets.SystemRandom().sample(range(100000, 1000000), 2))
