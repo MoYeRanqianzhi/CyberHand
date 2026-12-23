@@ -22,20 +22,13 @@ FONTS = ROOT / "assets" / "fonts"
 CJK = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
 
 
-def source(family):
-    """The bundled font, or the Windows copy while the wording still moves.
-    `film/subset.py` bundles just the Chinese characters the film uses."""
-    path = FONTS / f"{family}.ttf"
-    return path if path.exists() else Path("C:/Windows/Fonts/NotoSansSC-VF.ttf")
-
-
 @lru_cache(None)
 def face(family, weight):
     """A static instance at one weight, cached on disk after the first use."""
     cache = ROOT / ".cache" / "fonts" / f"{family}-{weight}.ttf"
     if not cache.exists():
         cache.parent.mkdir(parents=True, exist_ok=True)
-        font = TTFont(source(family))
+        font = TTFont(FONTS / f"{family}.ttf")
         axes = {a.axisTag for a in font["fvar"].axes}
         where = {"wght": weight}
         if "opsz" in axes:
@@ -103,9 +96,12 @@ def line(text, size, weight=600, tracking=None, latin="Inter", han="NotoSansSC",
         sk.setHinting(skia.FontHinting.kNone)
         sk.setSubpixel(True)
         extra = (0 if is_han else (-22 if tracking is None else tracking)) / 1000 * size
-        if k and part[0] != " " and not parts[k - 1][1].endswith(" "):
+        # A little air between scripts, but none before a comma or full stop.
+        if k and part[0] not in " ，。、：；？！）" and not parts[k - 1][1].endswith(" "):
             x += gap * size
         for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
+            if info.codepoint == 0:
+                raise ValueError(f"{family} has no glyph for {part[info.cluster]!r}, run film/subset.py")
             path = sk.getPath(info.codepoint) or skia.Path()
             glyphs.append(Glyph(path, x + pos.x_offset * k_em, -pos.y_offset * k_em,
                                 pos.x_advance * k_em + extra, start + info.cluster, part[info.cluster]))

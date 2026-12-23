@@ -25,7 +25,7 @@ def build(stage):
         stage,
         prints=[dict(path=art / "mark.png", center=(0, 1.55), size=(30, 9)),
                 dict(path=art / "tag.png", center=(0, -3.0), size=(16, 3.2), shown=ease.smooth(ease.ramp(t, TAG, TAG + 26))),
-                dict(path=art / "open.png", center=(0, -6.2), size=(16, 2.0), shown=0.8 * ease.smooth(ease.ramp(t, OPEN, OPEN + 26)))],
+                dict(path=art / "open.png", center=(0, -6.2), size=(16, 2.0), shown=0.88 * ease.smooth(ease.ramp(t, OPEN, OPEN + 26)))],
         lights=[dict(light, gain=1.9)],
         rings=[((13.15, 0.15), TAP, 5.0, 60)],
         fade=(40, 130), spec=0.05,

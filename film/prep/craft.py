@@ -9,8 +9,9 @@ Digits and brackets are redrawn, because that font doubles their lines.
 from pathlib import Path
 import sys
 
-import numpy as np
+import cv2
 from HersheyFonts import HersheyFonts
+import numpy as np
 from scipy.interpolate import splev, splprep
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -77,6 +78,14 @@ def write_line():
 
 
 def prepare(lang):
+    # The block has a square window for the painting: the sun and the boat.
+    art = ROOT / ".cache" / "art" / "craft"
+    art.mkdir(parents=True, exist_ok=True)
+    whole = cv2.imread(str(ROOT / "assets" / "lakeside-sunset.png"))
+    h, w = whole.shape[:2]
+    left = round(w * 0.345)
+    cv2.imwrite(str(art / "paint.png"), whole[:, left : left + h])
+
     strokes = write_line()
     points = np.vstack(strokes)
     middle = (points[:, 0].min() + points[:, 0].max()) / 2

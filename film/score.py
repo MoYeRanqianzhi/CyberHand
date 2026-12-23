@@ -519,6 +519,7 @@ class Score:
         # One card, one hand, one chord.
         self.boom(bar(32), -4.5, 36.7)
         self.kick(bar(32), -4)
+        self.key(bar(32), -4, 0.0, 1.7, 0.2)
         self.stab(bar(32), D9, -8.5, 1.7)
         self.pad(bar(32), D9, 1.8, -13.5, 0.8, attack=0.01, release=0.5)
         self.low(bar(32), 38, 1.8, -8, 0.3)

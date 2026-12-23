@@ -72,8 +72,8 @@ def prepare(lang, shot=None, workers=14):
     cue.write_text(json.dumps({
         "names": [pack(typeset.line(name, 1.05, 650, tracking=-6)) for name in NAMES[lang]],
         "esc": pack(typeset.line("esc", 0.50, 600, tracking=-10)),
-        "done": pack(typeset.line(WORDS[lang]["done"], 3.5 if lang == "zh" else 3.2, 680, tracking=-26)),
-        "sum": pack(typeset.line(WORDS[lang]["done.sum"], 1.5, 500, tracking=-4)),
+        "done": pack(typeset.line(WORDS[lang]["done"], 3.5 if lang == "zh" else 2.9, 680, tracking=-26)),
+        "sum": pack(typeset.line(WORDS[lang]["done.sum"], 1.5 if lang == "zh" else 1.42, 500, tracking=-4)),
     }), "utf-8")
     if shot:
         film(lang, shot)

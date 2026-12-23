@@ -77,10 +77,10 @@ def build(stage):
     hero.move(tip, q)
 
     pearl.floor(stage, fade=(30, 110), spec=0.1, paper=pearl.MIST, blush=(0.66, 0.55, 0.90), backdrop=haze)
-    look = ease.flow(t, [(-1, (0.3, 6.6, 0.0)), (190, (0.2, 6.0, 0.4)), (300, (1.0, 5.2, 1.6)), (412, (1.9, 4.9, 1.8)), (stage.length + 26, (*(last[:2] + [0.2, -0.3]), 1.6))])
+    look = ease.flow(t, [(-1, (0.3, 3.7, 0.0)), (190, (0.4, 3.5, 0.4)), (300, (2.4, 3.8, 1.4)), (412, (3.1, 3.7, 1.6)), (stage.length + 26, (*(last[:2] + [0.2, -0.3]), 1.6))])
     camera(stage, look,
-           distance=ease.flow(t, [(-1, 112), (190, 105), (300, 104), (412, 98), (stage.length + 26, 30)]),
-           elevation=ease.flow(t, [(-1, 57), (190, 53), (300, 40), (412, 37), (stage.length + 26, 40)]),
-           azimuth=ease.flow(t, [(-1, 8), (190, 2), (300, -15), (412, -24), (stage.length + 26, -18)]),
+           distance=ease.flow(t, [(-1, 134), (190, 128), (300, 121), (412, 114), (stage.length + 26, 30)]),
+           elevation=ease.flow(t, [(-1, 58), (190, 55), (300, 44), (412, 41), (stage.length + 26, 40)]),
+           azimuth=ease.flow(t, [(-1, 8), (190, 2), (300, -12), (412, -19), (stage.length + 26, -18)]),
            lens=80, fstop=0.16, focus=look * [1, 0, 1])
     stage.anchors = {k: (desk.objects[k], (0.5 * desk.parts[k]["w"] * UNIT * 0.86, 0.5 * desk.parts[k]["h"] * UNIT, 0.13)) for k in TOUR}

@@ -73,9 +73,11 @@ def build(stage):
     Office(stage, mood=hush, lights=[dict(light, gain=1.7 * ease.ramp(t, LAND, LAND + 12))], pack=PACK, merge=MERGE,
            rings=[((0.0, 0.0), LAND, 46.0, 84, 1.3), ((0.0, 0.0), LAND + 9, 30.0, 84, 0.8)])
 
+    # A longer sentence makes a wider card and asks for a step back.
+    back = max(1.0, (wide + 9) / 46)
     look = ease.flow(t, [(-1, (-0.5, -1.0, 1.0)), (60, (-0.3, -0.6, 2.0)), (LAND, (0.0, -0.3, 3.2)), (stage.length + 30, (0.5, -0.6, 3.2))])
     camera(stage, look,
-           distance=ease.flow(t, [(-1, 134), (60, 122), (LAND, 78), (170, 68), (stage.length + 30, 63)]),
+           distance=ease.flow(t, [(-1, 134), (60, 122), (LAND, 78 * back), (170, 68 * back), (stage.length + 30, 63 * back)]),
            elevation=ease.flow(t, [(-1, 58), (60, 58), (LAND, 54), (stage.length + 30, 47)]),
            azimuth=ease.flow(t, [(-1, 4), (60, 3), (LAND, -4), (stage.length + 30, -13)]),
            lens=45, fstop=0.16, focus=look)

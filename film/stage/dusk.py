@@ -20,7 +20,7 @@ def aurora(n, stage, u, v, level, speed=1.0):
 def set_up(stage, level, distance=95.0, size=(230.0, 54.0), rise=-5.0):
     """`level` dims the whole evening, one value per frame."""
     studio(stage, "dusk", 0.75 * np.asarray(level) + 0.10)
-    mat, n = material("Aurora")
+    mat, n = material("Aurora", lamp=True)
     uv = n("SeparateXYZ", Vector=n("TexCoord").outputs["Generated"])
     n.surface(aurora(n, stage, uv.outputs["X"], uv.outputs["Z"], n.value(np.asarray(level) * 0.92)))
     w, h = size
@@ -30,7 +30,7 @@ def set_up(stage, level, distance=95.0, size=(230.0, 54.0), rise=-5.0):
 
 
 def floor(stage, rings=(), gloss=0.16, color=(0.012, 0.012, 0.03), haze=(22, 92)):
-    mat, n = material("Floor")
+    mat, n = material("Floor", lamp=True)
     at = n("NewGeometry").outputs["Position"]
     # A trace of unevenness keeps the reflection from looking like a mirror.
     grain = n("TexNoise", Vector=at, Scale=0.22, Detail=2.0).outputs[0]

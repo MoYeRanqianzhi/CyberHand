@@ -5,7 +5,7 @@
 <meta charset="utf-8">
 <style>
   @font-face { font-family: Inter; src: url(../../assets/fonts/Inter.ttf); font-weight: 100 900; }
-  @font-face { font-family: Han; src: local("Noto Sans SC"), local("NotoSansSC-Regular"), url(../../assets/fonts/NotoSansSC.ttf); font-weight: 100 900; }
+  @font-face { font-family: Han; src: url(../../assets/fonts/NotoSansSC.ttf); font-weight: 100 900; }
   :root { --ink: #10131b; --soft: #7c8497; }
   * { box-sizing: border-box; margin: 0; }
   body { font: 500 9px/1.35 Inter, Han, sans-serif; color: var(--ink); letter-spacing: -.01em; background: #fdfdff; overflow: hidden; -webkit-font-smoothing: antialiased; }
@@ -89,7 +89,7 @@ const T = {
     theme: "New theme", chart: "Make a chart", h1: ["Hello,\nnew thing.", "Signups\ndoubled", "See you Friday."], sub: ["A launch about hands", "", "7:00 PM, Riverside Hall"],
     head: ["Item", "Budget", "Actual", "Left"], rows: ["Venue", "Lighting", "Sound", "Catering", "Stream", "Print", "Travel", "Guests"], sum: "Total", people: ["All guests", "Press", "Partners"],
     subject: "See you Friday. We saved you a seat", body: "We’re putting on something special.\nFriday 7:00 PM, Riverside Hall.\nJust bring your curiosity.", post: "Send", done: "Sent", sent: n => `${n} invitations delivered`,
-    days: ["Mon", "Tue", "Wed", "Thu", "Fri"], slots: ["Site\nvisit", "Rehear-\nsal", "Lights", "Press\nday", "Launch"], words: "Friday\nlaunch", date: "7:00 PM, Riverside Hall" },
+    days: ["Mon", "Tue", "Wed", "Thu", "Fri"], slots: ["Site\nvisit", "Dry\nrun", "Lights", "Press\nday", "Launch"], words: "Friday\nlaunch", date: "7:00 PM, Riverside Hall" },
 }[lang];
 document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
 document.querySelectorAll("[data-t]").forEach(e => e.textContent = T[e.dataset.t]);

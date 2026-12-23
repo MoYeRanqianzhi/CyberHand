@@ -59,7 +59,7 @@ def floor(stage, prints=(), lights=(), rings=(), fade=(26, 90), rough=0.42, spec
     optional reach, life and strength.
     `blush` is a second paper color that takes over toward the right.
     """
-    mat, n = material("Paper")
+    mat, n = material("Paper", lamp=True)
     at = n("NewGeometry").outputs["Position"]
     x = n("SeparateXYZ", Vector=at).outputs["X"]
     paper, backdrop = n.tint(paper), n.tint(backdrop)

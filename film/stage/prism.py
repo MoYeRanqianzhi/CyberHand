@@ -85,7 +85,7 @@ def build(stage):
         # Then the team peels off past the lens, one after another.
         off = ease.into(ease.ramp(t, LEAVE + 4.0 * ((i * 7) % 10), LEAVE + 4.0 * ((i * 7) % 10) + 62), 2.3)
         drift = np.column_stack([0.14 * ease.drift(t, 80 + i, 170), 0 * t, 0.18 * ease.drift(t, 90 + i, 190)])
-        side = np.array([-26 + 5.2 * i, -92, 15 - 3.0 * i])
+        side = np.array([-26 + 5.2 * i if i < 4 else 4 + 4.4 * i, -92, 15 - 3.0 * i])
         tip = ride + drift + off[:, None] * side + np.column_stack([0 * t, 0 * t, 5 * np.sin(np.pi * off)])
         whirl = np.radians(230 * (1 - ease.out(ease.ramp(t, start + 4, start + 46), 2.6)))
         qa = mul(upright, LEAN, quat("y", whirl + np.radians(-14 + 10 * ease.drift(t, 70 + i, 200)) + off * 2.4), quat("x", np.radians(10 * off * 3)))

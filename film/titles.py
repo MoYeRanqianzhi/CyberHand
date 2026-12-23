@@ -6,7 +6,7 @@ the whole film. Everything is a function of the frame number, so frames can
 be drawn in any order.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -39,16 +39,17 @@ class Title:
     weight: int = 640
     accent: str = "sweep"
     alpha: float = 1.0
+    fit: float = 1440  # shrink the type when a line would run wider
 
 
 TITLES = {
-    "see": [Title("see.speed", 62, 214), Title("see.names", 246, 414), Title("see.note", 92, 214, y=1024, size=19.5, weight=450, alpha=0.62)],
+    "see": [Title("see.speed", 62, 214), Title("see.names", 246, 414), Title("see.note", 92, 214, y=1040, size=20, weight=450, alpha=0.62)],
     "paint": [Title("paint", 118, 230)],
     "ask": [Title("ask.key", 2, 62, ink=LIGHT), Title("ask.say", 92, 330, ink=LIGHT)],
     "prism": [Title("prism", 34, 132, x=150, y=900, align="left", ink=LIGHT, accent="crew")],
     "esc": [Title("esc.keys", 54, 190, ink=LIGHT), Title("esc.you", 208, 350, ink=LIGHT)],
     "craft": [Title("craft.asm", 26, 172, ink=LIGHT), Title("craft.file", 232, 352, y=930, ink=LIGHT), Title("craft.size", 256, 352, y=1012, size=27, weight=450, ink=LIGHT, alpha=0.66)],
-    "agents": [Title("agents", 132, 400, x=150, y=462, size=88, align="left")],
+    "agents": [Title("agents", 132, 400, x=150, y=462, size=88, align="left", fit=680)],
 }
 
 
@@ -95,6 +96,10 @@ def layout(text, size, weight):
 def draw_title(canvas, t, lang, frame):
     text = WORDS[lang][t.key]
     rows = layout(text, t.size, t.weight)
+    widest = max(r[2] for r in rows)
+    if widest > t.fit:
+        t = replace(t, size=t.size * t.fit / widest)
+        rows = layout(text, t.size, t.weight)
     count = sum(len(r[0].glyphs) for r in rows)
     out = ease.ramp(frame, t.last, t.last + 15)
     if frame < t.first or out >= 1:
@@ -154,7 +159,7 @@ def tags(lang):
     return [(ROLES[lang][parts[k]["role"]], parts[k]["name"], when[k], track[k]) for k in TOUR]
 
 
-OFFSET = {"head": (-20, -62), "nav1": (-60, -58), "field": (18, -54), "chart": (30, -46), "volume": (34, 40), "live": (40, 4), "check1": (44, -14), "ghost": (-44, -64), "send": (30, -52)}
+OFFSET = {"head": (-20, -62), "nav1": (-60, -58), "field": (18, -54), "chart": (30, -46), "volume": (34, 40), "live": (40, 4), "check1": (44, -14), "ghost": (-44, -64), "send": (58, -26)}
 
 
 def draw_tags(canvas, lang, frame):
@@ -165,8 +170,8 @@ def draw_tags(canvas, lang, frame):
             continue
         x, y = path[min(frame, len(path) - 1)] * [1920, 1080]
         dx, dy = OFFSET[key]
-        a, b = typeset.line(role, 19, 480, tracking=0), typeset.line(name, 21, 640, tracking=-6)
-        w, h = a.width + b.width + 44, 42
+        a, b = typeset.line(role, 23, 480, tracking=0), typeset.line(name, 26, 640, tracking=-6)
+        w, h = a.width + b.width + 52, 52
         alpha = min(1.0, on * 1.4) * (1 - gone)
         cx, cy = x + dx, y + dy
         left = cx - 14 if dx >= 0 else cx - w + 14
@@ -181,7 +186,7 @@ def draw_tags(canvas, lang, frame):
         canvas.translate(cx, cy)
         canvas.scale(0.6 + 0.4 * on, 0.6 + 0.4 * on)
         canvas.translate(-cx, -cy)
-        box = skia.RRect.MakeRectXY(skia.Rect.MakeXYWH(left, cy - h / 2, w, h), 13, 13)
+        box = skia.RRect.MakeRectXY(skia.Rect.MakeXYWH(left, cy - h / 2, w, h), 16, 16)
         shade = skia.Paint(AntiAlias=True, Color=skia.Color(40, 52, 110), MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 11))
         shade.setAlphaf(0.24 * alpha)
         canvas.save()
@@ -191,7 +196,7 @@ def draw_tags(canvas, lang, frame):
         plate = skia.Paint(AntiAlias=True, Color=0xFFFFFFFF)
         plate.setAlphaf(0.97 * alpha)
         canvas.drawRRect(box, plate)
-        for line, px, color in ((a, left + 17, 0xFF2F6BFF), (b, left + 27 + a.width, INK)):
+        for line, px, color in ((a, left + 20, 0xFF2F6BFF), (b, left + 32 + a.width, INK)):
             ink = skia.Paint(AntiAlias=True, Color=color)
             ink.setAlphaf(alpha)
             canvas.save()
@@ -204,7 +209,7 @@ def draw_tags(canvas, lang, frame):
 # --- what is being said ---------------------------------------------------------
 
 
-def draw_speech(canvas, lang, frame, y=742, size=47):
+def draw_speech(canvas, lang, frame, y=744, size=52):
     """The sentence appears as it is spoken, then rises into the bar."""
     line, _, width = layout(WORDS[lang]["ask.voice"], size, 540)[0]
     away = float(ease.into(ease.ramp(frame, 350, 368), 2.2))

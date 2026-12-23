@@ -54,7 +54,7 @@ def build(stage):
             hop = np.maximum(hop, np.sin(np.pi * ease.ramp(t, a[-1], b[0])) * min(0.25 + 0.12 * (b[0] - a[-1]), 0.7))
     last = float(when.max())
     off = ease.swing(ease.ramp(t, last + 4, BLOCK + 8))
-    rest = np.array([SIDE / 2 - 0.1, -DEEP / 2 - 0.5, HOME[2] - 0.6])
+    rest = np.array([SIDE / 2 - 0.1, -DEEP / 2 - 0.5, HOME[2] + 0.7])
     tip = np.column_stack([pen[:, 0], -0.12 - hop, LINE + pen[:, 1]])
     wait = np.array([8.4, -4.5, HOME[2] + 3.0])
     go = ease.swing(ease.ramp(t, SEAL - 34, SEAL - 1))[:, None]
@@ -121,7 +121,7 @@ def build(stage):
         fly(ob, name, seat, small, 0.42, start, spin)
 
     tablet("screen", 36, 22.4, art / "plan" / "0470.jpg", (-0.75, 1.75, -0.55), 0.118, (-26, 7, 9), (30, 70, -20))
-    tablet("paint", 28, 28, ROOT / "assets" / "lakeside-sunset.png", (-1.75, -1.72, 0.0), 0.098, (-20, -16, 12), (-50, 40, 30))
+    tablet("paint", 28, 28, CACHE / "art" / "craft" / "paint.png", (-1.75, -1.72, 0.0), 0.098, (-20, -16, 12), (-50, 40, 30))
     tablet("slides", 32, 21, art / "slides" / "0470.jpg", (1.42, -0.32, -0.25), 0.100, (24, 12, 7), (40, -60, 24))
     key = add("key")
     key.parent = whole

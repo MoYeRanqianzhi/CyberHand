@@ -448,9 +448,14 @@ class Nodes:
         self("OutputMaterial", Surface=shader)
 
 
-def material(name):
+def material(name, lamp=False):
+    """A new material and its node writer. Only a `lamp` is sampled as a
+    light source. Everything else that glows is still seen and reflected,
+    but does not add a million triangles to the light tree on every frame.
+    """
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
+    mat.cycles.emission_sampling = "AUTO" if lamp else "NONE"
     return mat, Nodes(mat.node_tree)
 
 
