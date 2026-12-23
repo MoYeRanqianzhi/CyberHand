@@ -814,7 +814,8 @@ impl Preview {
                         | NamedKey::F3
                         | NamedKey::F4
                         | NamedKey::F5
-                        | NamedKey::F6,
+                        | NamedKey::F6
+                        | NamedKey::F7,
                     ) if self.input.sky.is_some() => {
                         // The menu advertises these keys. Use the current
                         // device state even if it changed while open.

@@ -5,9 +5,12 @@ use super::{App, Command, Item, Panel, Preview, clipboard, controls::CallMode};
 use anyhow::Result;
 use cyberhand::agent::{
     interaction::{Card, Presentation},
-    skydive::{Command as Request, Event},
+    skydive::{Annotation, AnnotationKind, Command as Request, Event},
 };
-use cyberhand_computer_use::desktop::{Display, displays};
+use cyberhand_computer_use::{
+    cursor::annotations::LayerId,
+    desktop::{Display, displays},
+};
 use winit::{
     event::KeyEvent,
     event_loop::ActiveEventLoop,
@@ -21,9 +24,47 @@ pub enum Action {
     Microphone(bool),
     SystemAudio(bool),
     Pause(bool),
+    Annotations,
+    Remove(LayerId),
     Clear,
     Displays,
     Display(Display),
+}
+
+// Keep the selection stable while new ink arrives. Item text contains
+// only local categories and display pixels, never untrusted peer strings.
+fn annotation_menu(c: &crate::controls::Controls, layers: Vec<Annotation>) -> Panel {
+    if layers.is_empty() {
+        return Panel::notice(c.tr("没有可移除的标注", "No visible annotations"));
+    }
+    let rows = layers
+        .into_iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            let name = match layer.kind {
+                AnnotationKind::Text => c.tr("文字", "Text"),
+                AnnotationKind::Stroke => c.tr("笔画", "Stroke"),
+                AnnotationKind::Shape => c.tr("图形", "Shape"),
+                AnnotationKind::Selection => c.tr("选区", "Selection"),
+                AnnotationKind::Background => c.tr("背景", "Background"),
+            };
+            let [x, y] = layer.region.at;
+            let [w, h] = layer.region.size;
+            Item::new(
+                format!("{}    {name}    ({x}, {y})    {w} × {h}", index + 1),
+                Command::Skydive(Action::Remove(layer.id)),
+            )
+        })
+        .collect();
+    let mut panel = Panel::choices(
+        c.tr(
+            "移除单条标注（上层优先）",
+            "Remove one annotation (top first)",
+        ),
+        rows,
+    );
+    panel.settings = true;
+    panel
 }
 
 // Mirrored only on the window thread. Capture indicators follow device
@@ -101,6 +142,7 @@ impl Preview {
             Key::Named(NamedKey::F6) if sky.system_audio_granted => {
                 Action::SystemAudio(!sky.system_audio)
             }
+            Key::Named(NamedKey::F7) => Action::Annotations,
             _ if sky.sending => return,
             Key::Named(NamedKey::Enter) => {
                 if !key.repeat {
@@ -266,7 +308,7 @@ impl App {
                     Item::new(mic, Command::Skydive(Action::Microphone(!sky.microphone))),
                     Item::new(pause, Command::Skydive(Action::Pause(!sky.paused))),
                     Item::new(
-                        c.tr("F4    清除标注", "F4    Clear ink"),
+                        c.tr("F4    清除全部标注", "F4    Clear all annotations"),
                         Command::Skydive(Action::Clear),
                     ),
                     Item::new(c.tr("Esc    结束通话", "Esc    End call"), Command::Stop),
@@ -289,6 +331,10 @@ impl App {
                         Command::Skydive(Action::SystemAudio(!sky.system_audio)),
                     ));
                 }
+                rows.push(Item::new(
+                    c.tr("F7    移除单条标注", "F7    Remove one annotation"),
+                    Command::Skydive(Action::Annotations),
+                ));
                 let mut panel = Panel::choices(c.tr("Skydive 通话", "Skydive call"), rows);
                 panel.settings = true;
                 return self.panel(events, panel);
@@ -332,6 +378,21 @@ impl App {
             Action::Pause(true) => Request::Interrupt,
             Action::Pause(false) if !sky.reviewing => Request::Resume,
             Action::Pause(false) => return Ok(()),
+            Action::Annotations => {
+                return self.panel(events, annotation_menu(c, control.annotations()));
+            }
+            Action::Remove(id) => {
+                if !control.annotations().iter().any(|layer| layer.id == id) {
+                    return self.panel(
+                        events,
+                        Panel::notice(c.tr(
+                            "标注已变化，按 F7 重新选择",
+                            "Annotation changed. Press F7 to select again",
+                        )),
+                    );
+                }
+                Request::Remove(id)
+            }
             Action::Clear => Request::Clear,
             Action::Displays => {
                 if !sky.paused && control.send(Request::Interrupt).is_err() {
@@ -453,6 +514,35 @@ impl App {
 mod tests {
     use crate::input::{Action, Input, Task};
     use winit::event::Ime;
+
+    #[test]
+    fn annotation_picker_uses_local_layer_ids_in_display_order() {
+        use super::{Annotation, AnnotationKind, Command, annotation_menu};
+        use cyberhand_computer_use::{cursor::annotations::Canvas, desktop::Region};
+        let controls = crate::controls::Controls::default();
+        assert!(!annotation_menu(&controls, vec![]).call_controls());
+        let layer = || Annotation {
+            id: Canvas::new([100, 100]).unwrap().id(),
+            kind: AnnotationKind::Stroke,
+            region: Region {
+                at: [10, 20],
+                size: [30, 40],
+            },
+        };
+        let top = layer();
+        let bottom = layer();
+        let mut panel = annotation_menu(&controls, vec![top, bottom]);
+        assert!(panel.call_controls());
+        assert_eq!(
+            panel.accept(),
+            Some(Command::Skydive(super::Action::Remove(top.id)))
+        );
+        panel.step(true);
+        assert_eq!(
+            panel.accept(),
+            Some(Command::Skydive(super::Action::Remove(bottom.id)))
+        );
+    }
 
     #[test]
     fn skydive_draft_is_literal_and_only_consumed_by_its_receipt() {
