@@ -1,6 +1,6 @@
 //! Skydive coordinates refer to the unpadded video image. Decode ink and
 //! geometry here, keeping the desktop renderer independent of the wire.
-use crate::agent::skydive::{Annotation, AnnotationKind, AnnotationList, Host};
+use crate::agent::skydive::{Annotation, AnnotationKind, Command, Host};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::{
     cursor::annotations::{Annotations, Brush, Canvas, LayerId, Selection},
@@ -514,7 +514,8 @@ struct Preview {
 
 #[derive(Default)]
 pub(super) struct Drawing {
-    catalog: Option<AnnotationList>,
+    host: Option<Host>,
+    suspended: bool,
     overlay: Option<Annotations>,
     sheets: BTreeMap<String, Sheet>,
     active: String,
@@ -525,20 +526,33 @@ pub(super) struct Drawing {
 impl Drawing {
     pub(super) fn new(host: Option<&Host>) -> Self {
         Self {
-            catalog: host.map(|h| h.annotations.clone()),
+            host: host.cloned(),
             ..Self::default()
         }
     }
 
     pub(super) fn reset(&mut self) {
-        let catalog = self.catalog.take();
-        if let Some(items) = &catalog {
-            items.lock().unwrap().clear();
+        let host = self.host.take();
+        if let Some(ui) = &host {
+            ui.annotations.lock().unwrap().clear();
         }
         *self = Self {
-            catalog,
+            host,
+            suspended: self.suspended,
             ..Self::default()
         };
+    }
+
+    // A visible close button must not become the target of an
+    // automated click. Wait for the native surface to retire before input.
+    pub(super) async fn suspend(&mut self, suspended: bool) -> Result<()> {
+        if self.host.is_some() && self.suspended != suspended {
+            self.suspended = suspended;
+            if let Some(overlay) = &mut self.overlay {
+                overlay.enable_controls(!suspended).await?;
+            }
+        }
+        Ok(())
     }
 
     // An old menu or native close button may outlive a display, sheet
@@ -589,17 +603,23 @@ impl Drawing {
             self.reset();
             bail!("annotation memory limit");
         }
-        let sheet = self.sheets.get(&self.active).filter(|_| self.visible);
-        if let Some(items) = &self.catalog {
-            let mut items = items.lock().unwrap();
+        // Publish the menu only after the native window accepts the
+        // pixels. Never advertise a failed or cancelled presentation.
+        self.present(display).await?;
+        if let Some(ui) = &self.host {
+            let mut items = ui.annotations.lock().unwrap();
             items.clear();
-            if let Some(s) = sheet {
-                items.extend(s.layers().rev().filter_map(Mark::annotation));
+            if let Some(sheet) = self.sheets.get(&self.active).filter(|_| self.visible) {
+                items.extend(sheet.layers().rev().filter_map(Mark::annotation));
             }
         }
+        Ok(())
+    }
+
+    async fn present(&mut self, display: &Display) -> Result<()> {
         let mut layers = Vec::new();
         if self.visible {
-            if let Some(sheet) = sheet {
+            if let Some(sheet) = self.sheets.get(&self.active) {
                 layers.extend(sheet.layers().map(|mark| &mark.layer));
             }
             if let Some(p) = &self.preview {
@@ -613,10 +633,28 @@ impl Drawing {
         }
         if self.overlay.is_none() {
             let target = display.clone();
-            self.overlay =
-                Some(tokio::task::spawn_blocking(move || Annotations::open(&target)).await??);
+            let mut overlay =
+                tokio::task::spawn_blocking(move || Annotations::open(&target)).await??;
+            if self.suspended {
+                overlay.enable_controls(false).await?;
+            }
+            self.overlay = Some(overlay);
         }
-        self.overlay.as_mut().unwrap().present(&layers).await
+        let overlay = self.overlay.as_mut().unwrap();
+        if let Some(ui) = &self.host
+            && self.preview.is_none()
+        {
+            let local = ui.local.clone();
+            overlay
+                .present_dismissible(&layers, move |target| {
+                    if let Some(sender) = local.upgrade() {
+                        let _ = sender.try_send(Command::Remove(target));
+                    }
+                })
+                .await
+        } else {
+            overlay.present(&layers).await
+        }
     }
 
     fn sheet(&mut self) -> Result<&mut Sheet> {

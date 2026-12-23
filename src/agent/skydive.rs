@@ -232,6 +232,7 @@ impl Interface {
             system: system_tx,
         };
         let annotations = control.annotations.clone();
+        let local = control.tx.downgrade();
         (
             control,
             Self {
@@ -244,6 +245,7 @@ impl Interface {
                 output: None,
                 host: Host {
                     annotations,
+                    local,
                     post: Arc::new(post),
                     pending: Arc::default(),
                 },
@@ -255,6 +257,8 @@ impl Interface {
 #[derive(Clone)]
 pub(crate) struct Host {
     pub annotations: AnnotationList,
+    // Native controls must not keep a call alive if its owner disappears.
+    pub local: mpsc::WeakSender<Command>,
     post: Arc<dyn Fn(Event) -> Result<()> + Send + Sync>,
     pending: Arc<Mutex<HashMap<String, Option<oneshot::Sender<()>>>>>,
 }

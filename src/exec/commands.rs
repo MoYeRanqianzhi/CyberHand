@@ -340,7 +340,8 @@ impl<'d> Commands<'d> {
         self.release()?;
         self.drawing
             .discard(turn.operator.desktop()?.capture_display(), None)
-            .await
+            .await?;
+        self.drawing.suspend(false).await
     }
 
     pub fn pause(&mut self, paused: bool) -> Result<()> {
@@ -642,6 +643,11 @@ impl<'d> Commands<'d> {
                 break;
             }
         }
+        // A multi-batch drag keeps the native close control disabled
+        // until the button and held modifiers have actually been released.
+        if !self.holding() {
+            self.drawing.suspend(false).await?;
+        }
         Ok((ResultBatch(results), finish))
     }
 
@@ -686,6 +692,9 @@ impl<'d> Commands<'d> {
                     None,
                 ));
             }
+        }
+        if matches!(kind, "move" | "click" | "double" | "scroll" | "drag") {
+            self.drawing.suspend(true).await?;
         }
         match kind {
             "confirm.cancel" => (),

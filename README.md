@@ -684,7 +684,7 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 
 `/new` 可以隔离后续通话。若要清理本机数据，先退出 Harness，核对主会话的 `agent/sessions/<主会话 UUID>.jsonl` 所记的桌面会话 ID，再按需删除对应的 `agent/sessions/<主会话 UUID>.skydive-<摘要>.sqlite` 记忆库和 `sessions/<桌面 UUID>.jsonl`、`sessions/<桌面 UUID>.sqlite` 桌面日志与笔记。主会话日志另含普通对话及通话结果。对端提供的记忆和附件可能含敏感信息，请保护本地目录。服务端留存由部署方管理。
 
-Windows 和 X11 支持屏幕标注。Wayland 需要合成器提供 `wlr-layer-shell`，缩放输出还需要 `wp_viewporter`。X11 输入法在确认卡出现时可能取消尚未选定的候选词，已经输入到草稿中的文字会保留。
+Windows 和支持指针跟踪的 X11 上，还可以将鼠标停在标注上，点击左上角的 × 移除这一条。除关闭按钮外，点击仍会落在下方应用。对端操作指针时会临时隐藏按钮。Wayland 的标注需要合成器提供 `wlr-layer-shell`，缩放输出还需要 `wp_viewporter`，移除单条请用 F7。单条移除只改变本机显示，对端可以重新绘制。换屏会清除原屏标注。X11 输入法在确认卡出现时可能取消尚未选定的候选词，已经输入到草稿中的文字会保留。
 
 本模式已使用本地 WebRTC 对端测试。分页回复（如 `memory.history.page`）等消息按本地互通约定实现。接入其他服务前请核对其信令、授权、记忆和回执格式。
 
