@@ -470,14 +470,22 @@ impl Client {
             .headers(self.headers(session)?)
             .json(&payload);
         drop(payload);
-        let response = request.send().await.map_err(retry::transport)?;
-        retry::check_status(response).await
+        request.send().await.map_err(retry::transport)
     }
 
-    /// Small request/response signaling messages share the same endpoint
-    /// protections and body limit as ordinary inference.
+    /// A signaling rejection can arrive before a data channel exists.
+    /// Distinguish missing credentials from lack of access or a spent
+    /// allowance without printing the server's body or replaying the offer.
     pub async fn signal(&self, session: &str, payload: Value) -> Result<Value> {
-        stream::body(self.post(session, payload).await?).await
+        let response = self.post(session, payload).await?;
+        match response.status().as_u16() {
+            400 | 422 => anyhow::bail!("Skydive refused the session parameters"),
+            401 => anyhow::bail!("Skydive authentication failed"),
+            403 => anyhow::bail!("Skydive access denied"),
+            404 => anyhow::bail!("Skydive endpoint unavailable"),
+            429 => anyhow::bail!("Skydive rate limit reached"),
+            _ => stream::body(retry::check_status(response).await?).await,
+        }
     }
 
     pub async fn stream(&self, session: &str, prompt: &Prompt<'_>) -> Result<Stream> {
@@ -503,6 +511,6 @@ impl Client {
             return Box::pin(realtime::turn(self, session, prompt, limit)).await;
         }
         let response = self.post(session, self.payload(prompt, limit)?).await?;
-        Stream::new(self.api, response).await
+        Stream::new(self.api, retry::check_status(response).await?).await
     }
 }

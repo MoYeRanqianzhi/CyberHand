@@ -81,6 +81,42 @@ async fn receive(server: &TcpListener) -> Result<(tokio::net::TcpStream, String,
     Ok((reader.into_inner(), headers, request))
 }
 
+// HTTP rejection happens before the peer can send an RTC error event.
+// A signaling gateway can echo the user's authorization or SDP in its
+// response. Only a locally classified status may reach the application.
+#[tokio::test]
+async fn skydive_rejections_do_not_expose_the_offer_or_credential() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = config("openai-completions", "https://unused.invalid/")?;
+    let m = cfg.models.get_mut("test/flash").unwrap();
+    m.skydive_url = format!("http://{}/signal", server.local_addr()?);
+    let client = Client::for_route(m, Route::Skydive, None, Some("local-test"))?;
+    for (status, reason) in [
+        (400, "Skydive refused the session parameters"),
+        (401, "Skydive authentication failed"),
+        (403, "Skydive access denied"),
+        (404, "Skydive endpoint unavailable"),
+        (429, "Skydive rate limit reached"),
+    ] {
+        let answer = async {
+            let (mut socket, headers, _) = receive(&server).await?;
+            assert!(headers.starts_with("post /signal "));
+            assert!(headers.contains("authorization: bearer local-test\r\n"));
+            let body = r#"{"error":{"message":"private offer and local-test"}}"#;
+            let reply = format!(
+                "HTTP/1.1 {status} Refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, sent) = tokio::join!(client.signal("task", json!({})), answer);
+        sent?;
+        assert_eq!(format!("{:#}", result.unwrap_err()), reason);
+    }
+    Ok(())
+}
+
 async fn peer(server: &TcpListener, api: Api, second: bool) -> Result<Value> {
     let (mut socket, headers, request) = receive(server).await?;
     assert!(headers.contains("x-test-session: task-id"));

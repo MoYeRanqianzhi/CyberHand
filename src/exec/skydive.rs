@@ -136,11 +136,12 @@ fn terminal(event: &Value) -> &'static str {
         Some("invalid_api_key" | "unauthorized" | "authentication_error") => {
             "Skydive authentication failed"
         }
-        Some("invalid_request_error" | "invalid_request") => {
+        Some("forbidden" | "permission_denied" | "access_denied") => "Skydive access denied",
+        Some("invalid_request_error" | "invalid_request" | "invalid_session") => {
             "Skydive refused the session parameters"
         }
         Some("rate_limit_exceeded" | "rate_limit_error") => "Skydive rate limit reached",
-        Some("insufficient_quota") => "Skydive quota exhausted",
+        Some("insufficient_quota" | "usage_limit_exceeded") => "Skydive quota exhausted",
         Some("model_not_found") => "Skydive model unavailable",
         Some("server_error") => "Skydive server error",
         _ => "Skydive service reported an error",
@@ -982,6 +983,14 @@ mod tests {
         assert_eq!(
             terminal(&json!({"type":"session.closed","reason":"expired"})),
             "Skydive session expired"
+        );
+        assert_eq!(
+            terminal(&json!({"error":{"code":"permission_denied","message":"private"}})),
+            "Skydive access denied"
+        );
+        assert_eq!(
+            terminal(&json!({"code":"invalid_session","param":"private"})),
+            "Skydive refused the session parameters"
         );
         assert!(
             !terminal(&json!({"type":"error","code":"private","message":"private"}))

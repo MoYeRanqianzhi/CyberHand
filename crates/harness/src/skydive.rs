@@ -199,8 +199,24 @@ impl App {
                 "Check system audio or omit --system-audio",
             ),
             "Skydive authentication failed" => c.tr(
-                "请检查 Skydive 模型的密钥",
-                "Check the Skydive model credential",
+                "Skydive 身份验证失败，请更新登录或检查密钥",
+                "Skydive authentication failed. Sign in again or check the key",
+            ),
+            "Skydive access denied" => c.tr(
+                "当前账号或工作区没有 Skydive 使用权限",
+                "This account or workspace does not have Skydive access",
+            ),
+            "Skydive endpoint unavailable" => c.tr(
+                "找不到 Skydive 服务，请核对信令地址",
+                "Skydive service unavailable. Check the signaling URL",
+            ),
+            "Skydive rate limit reached" | "Skydive quota exhausted" => c.tr(
+                "已达到 Skydive 用量或频率限制，请检查额度",
+                "Skydive rate or usage limit reached. Check the allowance",
+            ),
+            "Skydive model unavailable" | "Skydive refused the session parameters" => c.tr(
+                "Skydive 不接受当前模型或通话参数",
+                "Skydive rejected the model or call settings",
             ),
             "Skydive refused bidirectional audio" | "Skydive refused screen sharing" => c.tr(
                 "Skydive 对端未接受屏幕或双向音频",
@@ -211,8 +227,8 @@ impl App {
                 "Skydive settings changed. Use /reload",
             ),
             _ if detail.contains("API key") || detail.contains("provider key") => c.tr(
-                "请检查 Skydive 密钥环境变量或 auth.json",
-                "Check the Skydive key environment variable or auth.json",
+                "请检查 Skydive 模型的 api_key_env 环境变量",
+                "Check the Skydive model's api_key_env variable",
             ),
             _ if c.session_format_notice(&error).is_some() => {
                 return self.request_problem(events, error);
