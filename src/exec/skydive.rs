@@ -451,10 +451,7 @@ async fn events(
     let (storage, mut requests) = mpsc::channel::<Value>(256);
     let service = async {
         if let Some(history) = &mut history {
-            history.resume(dc).await?;
-            while let Some(event) = requests.recv().await {
-                history.handle(event, dc).await?;
-            }
+            history.serve(dc, &mut requests).await?;
         } else {
             std::future::pending::<()>().await;
         }

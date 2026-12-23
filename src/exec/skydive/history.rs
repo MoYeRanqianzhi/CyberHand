@@ -7,24 +7,34 @@ use crate::session::{Session, SessionWriter};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cyberhand_model_api::Client;
+use flate2::{Compression, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::PathBuf, sync::Weak};
-use tokio::sync::oneshot;
+use std::{collections::HashMap, io::Write, path::PathBuf, sync::Weak, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, timeout},
+};
 use uuid::Uuid;
 
 const CHUNK: usize = 42 * 1024;
 const MAX_BLOB: usize = 8 << 20;
+const MAX_UPDATE: usize = 7 << 20;
 const MAX_ROWS: i64 = 16_384;
 const RECENT: i64 = 128;
-const PAGE: usize = 32;
+const MAX_ITEMS: i64 = 10_000;
+const RETENTION_DAYS: u64 = 30;
+const PAGE: i64 = 200;
+const PAGE_CHUNK: usize = 32 * 1024;
 
 pub(super) struct History {
     path: PathBuf,
     lease: Weak<SessionWriter>,
     db: Option<Connection>,
     revision: u64,
+    origin: u64,
+    paged: Option<u64>,
     session: Value,
     fragments: Fragments,
     transfers: HashMap<String, String>,
@@ -73,7 +83,10 @@ impl History {
             lease: journal.writer_lease(),
             db: None,
             revision: 0,
-            session: json!({"id":Uuid::new_v4().to_string(),"number":1,"resume":false}),
+            origin: 0,
+            paged: None,
+            session: json!({"id":Uuid::new_v4().to_string(),"number":1,"resume":false,
+                "retention_days":RETENTION_DAYS,"remaining_items":MAX_ITEMS}),
             fragments: Fragments::default(),
             transfers: HashMap::new(),
         })
@@ -103,6 +116,12 @@ impl History {
                         PRAGMA max_page_count=16384;
                         PRAGMA foreign_keys=ON;
                         PRAGMA secure_delete=ON;
+                        PRAGMA temp_store=MEMORY;
+                        CREATE TEMP TABLE pages(
+                            slot INTEGER NOT NULL, position INTEGER NOT NULL, item TEXT NOT NULL,
+                            created REAL, expires REAL, prior TEXT,
+                            PRIMARY KEY(slot,position), UNIQUE(item,slot)
+                        ) STRICT;
                         CREATE TABLE IF NOT EXISTS checkpoint(
                             slot INTEGER PRIMARY KEY CHECK(slot=1), revision INTEGER NOT NULL,
                             last_update TEXT NOT NULL, next_task INTEGER, history TEXT NOT NULL,
@@ -115,6 +134,20 @@ impl History {
                         CREATE TABLE IF NOT EXISTS records(
                             kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,UNIQUE(kind,id)
                         ) STRICT;
+                        CREATE TEMP VIEW dates AS
+                            WITH stamps AS (
+                                SELECT id, json_extract(body,'$.created') AS start,
+                                       json_extract(body,'$.expires_at') AS end
+                                FROM records WHERE kind='items'
+                            )
+                            SELECT id,
+                                CASE WHEN instr(start,'-')>1 THEN unixepoch(start,'subsec')
+                                     WHEN CAST(start AS REAL)>100000000000 THEN CAST(start AS REAL)/1000
+                                     ELSE CAST(start AS REAL) END AS created,
+                                CASE WHEN instr(end,'-')>1 THEN unixepoch(end,'subsec')
+                                     WHEN CAST(end AS REAL)>100000000000 THEN CAST(end AS REAL)/1000
+                                     ELSE CAST(end AS REAL) END AS expires
+                            FROM stamps;
                         CREATE TABLE IF NOT EXISTS attachments(
                             id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, body BLOB
                         ) STRICT;
@@ -146,10 +179,14 @@ impl History {
             self.revision = snapshot["revision"]
                 .as_u64()
                 .context("missing Skydive revision")?;
+            self.origin = self.revision;
             self.session = history;
             session["state_checkpoint"] =
                 json!({"revision":self.revision,"last_update_id":snapshot["last_update_id"]});
             session["state_snapshot"] = snapshot;
+        } else {
+            session["state_snapshot"] = json!({"version":1,"revision":0,
+                "next_task_id":1,"tasks":[],"files":[],"items":[]});
         }
         session["history"] = self.session.clone();
         Ok(())
@@ -166,12 +203,14 @@ impl History {
             if let Some(value) = meta.get("id") {
                 let assigned = id(value)?;
                 ensure!(
-                    self.revision == 0 || self.session["id"] == assigned,
+                    self.session["id"] == assigned,
                     "Skydive history identity changed"
                 );
-                self.session["id"] = json!(assigned);
             }
-            for key in ["number", "retention_days", "last_item_sequence"] {
+            if let Some(days) = meta["retention_days"].as_u64() {
+                self.session["retention_days"] = json!(days.min(RETENTION_DAYS));
+            }
+            for key in ["number", "last_item_sequence"] {
                 if let Some(n) = meta[key].as_u64() {
                     self.session[key] = json!(n);
                 }
@@ -182,7 +221,7 @@ impl History {
 
     // Transfer IDs belong to one connection. Request unfinished blobs
     // again only after the peer accepts the checkpoint on the new one.
-    pub async fn resume(&mut self, dc: &RTCDataChannel) -> Result<()> {
+    async fn resume(&mut self, dc: &RTCDataChannel) -> Result<()> {
         if self.revision != 0 {
             let history = self.session.clone();
             let (last, missing) = self
@@ -230,16 +269,133 @@ impl History {
         Ok(())
     }
 
-    pub async fn handle(&mut self, mut v: Value, dc: &RTCDataChannel) -> Result<()> {
+    // An empty archive may be asked for its first page immediately before
+    // the first update. Keep the ordered consumer available for that update
+    // and bound the wait independently of unrelated incoming events.
+    pub async fn serve(
+        &mut self,
+        dc: &RTCDataChannel,
+        requests: &mut mpsc::Receiver<Value>,
+    ) -> Result<()> {
+        self.resume(dc).await?;
+        let mut pending: Option<(Instant, Value)> = None;
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = async { tokio::time::sleep_until(pending.as_ref().unwrap().0).await }, if pending.is_some() => {
+                    self.history_page(&pending.take().unwrap().1, dc).await?;
+                    continue;
+                }
+                event = requests.recv() => event,
+            };
+            let Some(event) = event else {
+                return Ok(());
+            };
+            if self.revision == 0 && event["type"] == "memory.history.request" {
+                ensure!(
+                    pending.is_none(),
+                    "duplicate initial Skydive history request"
+                );
+                pending = Some((Instant::now() + Duration::from_secs(3), event));
+                continue;
+            }
+            self.handle(event, dc).await?;
+            if self.revision != 0
+                && let Some((_, event)) = pending.take()
+            {
+                self.history_page(&event, dc).await?;
+            }
+        }
+    }
+
+    // Slot zero represents the revision offered during signaling. Slot
+    // one represents the latest page-zero request for the live archive.
+    // Later pages use that exact selection even if an update intervenes.
+    async fn history_page(&mut self, request: &Value, dc: &RTCDataChannel) -> Result<()> {
+        let index = request["page_index"]
+            .as_u64()
+            .context("missing history page")?;
+        let revision = request["origin_revision"]
+            .as_u64()
+            .context("missing history revision")?;
+        let binary = match request.get("stream") {
+            None | Some(Value::Null) => false,
+            Some(v) if v == "json" => false,
+            Some(v) if v == "gzip-binary-v1" => true,
+            _ => bail!("unsupported Skydive history stream"),
+        };
+        let original = revision != 0 && revision == self.origin;
+        let begin = index == 0 || self.paged.is_none();
+        let current = revision == self.revision || (revision == 0 && self.origin == 0);
+        if index > (MAX_ITEMS / PAGE) as u64
+            || (begin && !original && !current)
+            || (!begin && self.paged != Some(revision))
+        {
+            return send(
+                dc,
+                json!({"type":"memory.history.unavailable",
+                "origin_revision":revision, "page_index":index}),
+            )
+            .await;
+        }
+        let history = self.session.clone();
+        let slot = i64::from(!original);
+        let data = self
+            .transact(move |db| {
+                prune(db, &history)?;
+                if begin && !original {
+                    pin(db, slot)?;
+                }
+                page(db, slot, index as i64, binary)
+            })
+            .await?;
+        self.paged = Some(revision);
+        let count = data.len().div_ceil(PAGE_CHUNK);
+        for (part, bytes) in data.chunks(PAGE_CHUNK).enumerate() {
+            if binary {
+                // The binary envelope uses network byte order. Only the
+                // array is compressed, once for the entire page.
+                let mut frame = Vec::with_capacity(24 + bytes.len());
+                frame.extend_from_slice(&revision.to_be_bytes());
+                frame.extend_from_slice(&index.to_be_bytes());
+                frame.extend_from_slice(&(part as u32).to_be_bytes());
+                frame.extend_from_slice(&(count as u32).to_be_bytes());
+                frame.extend_from_slice(bytes);
+                timeout(Duration::from_secs(15), dc.send(frame.as_slice().into()))
+                    .await
+                    .context("Skydive history send timed out")??;
+            } else {
+                send(
+                    dc,
+                    json!({"type":"memory.history.page",
+                    "origin_revision":revision, "page_index":index,
+                    "chunk_index":part,"chunk_count":count,"data":STANDARD.encode(bytes)}),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle(&mut self, mut v: Value, dc: &RTCDataChannel) -> Result<()> {
         match v["type"].as_str() {
             Some("memory.update" | "memory.update.chunk") => {
-                let (name, data) = match (v["update"].is_null(), v["chunk"].is_null()) {
-                    (false, true) => (id(&v["update"]["update_id"])?, None),
-                    (true, false) => {
+                let (name, data) = match (
+                    v["type"].as_str(),
+                    v["update"].is_null(),
+                    v["chunk"].is_null(),
+                ) {
+                    (Some("memory.update"), false, true) => {
+                        ensure!(
+                            self.fragments.next_update.is_none(),
+                            "incomplete Skydive update"
+                        );
+                        (id(&v["update"]["update_id"])?, None)
+                    }
+                    (Some("memory.update.chunk"), true, false) => {
                         let chunk = &v["chunk"];
                         let name = id(&chunk["update_id"])?;
-                        let Some(bytes) = self.fragments.push(&format!("update/{name}"), chunk)?
-                        else {
+                        let Some(bytes) = self.fragments.update(&name, chunk)? else {
                             return Ok(());
                         };
                         (name, Some(bytes))
@@ -283,38 +439,7 @@ impl History {
                 .await?;
                 self.request(dc, &name, missing).await?;
             }
-            Some("memory.history.request") => {
-                let index = v["page_index"].as_u64().context("missing history page")?;
-                let revision = v["origin_revision"]
-                    .as_u64()
-                    .context("missing history revision")?;
-                let mut response = json!({"type":"memory.history.page","origin_revision":revision,"page_index":index});
-                if let Some(stream) = v.get("stream").filter(|s| !s.is_null()) {
-                    response["stream"] = json!(id(stream)?);
-                }
-                if revision != self.revision || index > MAX_ROWS as u64 / PAGE as u64 {
-                    response["type"] = json!("memory.history.unavailable");
-                    return send(dc, response).await;
-                }
-                let history = self.session.clone();
-                let mut header = response.clone();
-                header["type"] = json!("memory.history.page.chunk");
-                let bytes = self
-                    .transact(move |db| {
-                        prune(db, &history)?;
-                        let (items, remaining) = page(db, index as usize)?;
-                        response["items"] = Value::Array(items);
-                        response["remaining_items"] = json!(remaining);
-                        response["event_id"] = json!(Uuid::new_v4().to_string());
-                        Ok(serde_json::to_string(&response)?)
-                    })
-                    .await?;
-                if bytes.len() <= super::MAX_EVENT {
-                    super::send_encoded(dc, bytes).await?;
-                } else {
-                    send_chunks(dc, header, bytes.as_bytes()).await?;
-                }
-            }
+            Some("memory.history.request") => self.history_page(&v, dc).await?,
             Some("memory.attachment.request") => {
                 let transfer = id(&v["transfer_id"])?;
                 let attachment = id(&v["attachment_id"])?;
@@ -398,22 +523,26 @@ fn checkpoint(db: &Connection) -> Result<Option<Checkpoint>> {
         .optional()?)
 }
 
-// Providers can use Unix seconds, milliseconds or an ISO date. SQLite
-// owns the wall clock for both expiry checks in a single transaction.
+// The dates view normalizes Unix seconds, milliseconds and ISO strings.
+// Each pinned position keeps its own deadlines. Replacing a record with
+// the same ID cannot extend the lifetime of an earlier page's contents.
 fn prune(db: &Connection, history: &Value) -> Result<()> {
-    let retention = history["retention_days"]
+    let days = history["retention_days"]
         .as_u64()
-        .and_then(|d| i64::try_from(d).ok());
-    db.execute("DELETE FROM records WHERE kind='items' AND rowid IN (
-        WITH bounds AS (SELECT rowid AS seq, json_extract(body,'$.expires_at') AS expiry,
-            json_extract(body,'$.created') AS created FROM records WHERE kind='items')
-        SELECT seq FROM bounds WHERE
-            (expiry IS NOT NULL AND (CASE WHEN CAST(expiry AS REAL)>100000000000 THEN CAST(expiry AS REAL)/1000
-              WHEN CAST(expiry AS REAL)>10000000 THEN CAST(expiry AS REAL) ELSE unixepoch(expiry) END)<=unixepoch())
-            OR (?1 IS NOT NULL AND created IS NOT NULL AND
-            (CASE WHEN CAST(created AS REAL)>100000000000 THEN CAST(created AS REAL)/1000
-              WHEN CAST(created AS REAL)>10000000 THEN CAST(created AS REAL) ELSE unixepoch(created) END)<=unixepoch()-?1*86400)
-        )",[retention])?;
+        .unwrap_or(RETENTION_DAYS)
+        .min(RETENTION_DAYS);
+    let now: f64 = db.query_row("SELECT unixepoch('subsec')", [], |r| r.get(0))?;
+    let cutoff = now - (days * 86400) as f64;
+    db.execute(
+        "DELETE FROM records WHERE kind='items' AND id IN
+            (SELECT id FROM dates WHERE expires<=?1 OR created<=?2)",
+        params![now, cutoff],
+    )?;
+    db.execute(
+        "DELETE FROM pages WHERE expires<=?1 OR created<=?2
+            OR (prior IS NULL AND item NOT IN (SELECT id FROM records WHERE kind='items'))",
+        params![now, cutoff],
+    )?;
     db.execute_batch(
         "DELETE FROM links WHERE item NOT IN (SELECT id FROM records WHERE kind='items');
         DELETE FROM attachments WHERE id NOT IN (SELECT attachment FROM links);",
@@ -421,28 +550,73 @@ fn prune(db: &Connection, history: &Value) -> Result<()> {
     Ok(())
 }
 
-fn rows(db: &Connection, kind: &str, limit: usize, offset: usize) -> Result<Vec<Value>> {
-    let mut statement =
-        db.prepare("SELECT body FROM records WHERE kind=? ORDER BY rowid DESC LIMIT ? OFFSET ?")?;
-    let mut values = statement
-        .query_map(params![kind, limit as i64, offset as i64], |r| {
-            r.get::<_, String>(0)
-        })?
+fn rows(db: &Connection, kind: &str) -> Result<Vec<Value>> {
+    let mut statement = db.prepare("SELECT body FROM records WHERE kind=? ORDER BY rowid")?;
+    statement
+        .query_map([kind], |r| r.get::<_, String>(0))?
         .map(|row| Ok(serde_json::from_str(&row?)?))
-        .collect::<Result<Vec<_>>>()?;
-    values.reverse();
-    Ok(values)
+        .collect()
 }
 
-fn page(db: &Connection, index: usize) -> Result<(Vec<Value>, usize)> {
-    let offset = index * PAGE;
-    let n: i64 = db.query_row("SELECT COUNT(*) FROM records WHERE kind='items'", [], |r| {
-        r.get(0)
-    })?;
-    Ok((
-        rows(db, "items", PAGE, offset)?,
-        (n as usize).saturating_sub(offset + PAGE),
-    ))
+// A connection pins at most the original and the currently requested
+// ordering. Keep IDs only until a mutation would change a pinned item.
+// Both views disappear with the SQLite connection. A pruned, expired
+// item must never be replaced by a different record at the same offset.
+fn pin(db: &Connection, slot: i64) -> Result<()> {
+    db.execute("DELETE FROM pages WHERE slot=?", [slot])?;
+    db.execute(
+        "INSERT INTO pages(slot,position,item,created,expires)
+         SELECT ?1, ROW_NUMBER() OVER (ORDER BY created DESC, id ASC) - 1,
+                id, created, expires FROM dates",
+        [slot],
+    )?;
+    Ok(())
+}
+
+fn retain_item(db: &Connection, item: &str) -> Result<()> {
+    db.execute(
+        "UPDATE pages SET prior=(SELECT body FROM records WHERE kind='items' AND id=?1)
+         WHERE item=?1 AND prior IS NULL",
+        [item],
+    )?;
+    Ok(())
+}
+
+// Records were validated and serialized on insertion. Stream those
+// bytes directly through the encoder on the database worker. In particular,
+// a large page never becomes a second tree of serde_json values.
+fn page(db: &Connection, slot: i64, index: i64, binary: bool) -> Result<Vec<u8>> {
+    let write = |out: &mut dyn Write| -> Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT COALESCE(p.prior,r.body)
+             FROM pages p LEFT JOIN records r ON r.kind='items' AND r.id=p.item
+             WHERE p.slot=?1 AND p.position>=?2 AND p.position<?3
+               AND (p.prior IS NOT NULL OR r.body IS NOT NULL)
+             ORDER BY p.position",
+        )?;
+        let offset = index * PAGE;
+        let mut rows = stmt.query(params![slot, offset, offset + PAGE])?;
+        out.write_all(b"[")?;
+        let mut first = true;
+        while let Some(row) = rows.next()? {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            out.write_all(row.get_ref(0)?.as_str()?.as_bytes())?;
+        }
+        out.write_all(b"]")?;
+        Ok(())
+    };
+    if binary {
+        let mut stream = GzEncoder::new(Vec::new(), Compression::fast());
+        write(&mut stream)?;
+        Ok(stream.finish()?)
+    } else {
+        let mut bytes = Vec::new();
+        write(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 fn snapshot(db: &Connection) -> Result<Option<(Value, Value)>> {
@@ -450,16 +624,22 @@ fn snapshot(db: &Connection) -> Result<Option<(Value, Value)>> {
         return Ok(None);
     };
     let mut history: Value = serde_json::from_str(&meta)?;
+    ensure!(history.is_object(), "invalid Skydive history metadata");
     prune(db, &history)?;
-    let tasks = rows(db, "tasks", MAX_ROWS as usize, 0)?;
-    let files = rows(db, "files", MAX_ROWS as usize, 0)?;
-    let (items, remaining) = page(db, 0)?;
-    let mut snapshot =
-        json!({"version":1,"revision":revision,"last_update_id":last,"files":files,"items":items});
-    snapshot["tasks"] = Value::Array(tasks);
-    if let Some(next) = next {
-        snapshot["next_task_id"] = json!(next);
+    let tasks = rows(db, "tasks")?;
+    let files = rows(db, "files")?;
+    // Only live work retains a stream ID. Completed tasks and their
+    // revision remain available as context for a fresh conversation.
+    let resume = tasks
+        .iter()
+        .any(|task| matches!(task["state"].as_str(), Some("active" | "queued")));
+    if !resume {
+        history["id"] = json!(Uuid::new_v4().to_string());
+        if let Some(object) = history.as_object_mut() {
+            object.remove("last_item_sequence");
+        }
     }
+    history["resume"] = json!(resume);
     history["number"] = json!(
         history["number"]
             .as_u64()
@@ -467,12 +647,15 @@ fn snapshot(db: &Connection) -> Result<Option<(Value, Value)>> {
             .checked_add(1)
             .context("Skydive history exhausted")?
     );
-    history["remaining_items"] = json!(remaining);
-    history["resume"] = json!(true);
-    db.execute(
-        "UPDATE checkpoint SET history=? WHERE slot=1",
-        [history.to_string()],
-    )?;
+    pin(db, 0)?;
+    let total: i64 = db.query_row("SELECT COUNT(*) FROM pages WHERE slot=0", [], |r| r.get(0))?;
+    history["remaining_items"] = json!(MAX_ITEMS.saturating_sub(total));
+    // Leave item contents for explicit page requests. A failed handshake
+    // does not commit a speculative identity or advance the call number.
+    let mut snapshot = json!({"version":1,"revision":revision,"last_update_id":last,
+        "next_task_id":next.unwrap_or(1),"items":[]});
+    snapshot["files"] = Value::Array(files);
+    snapshot["tasks"] = Value::Array(tasks);
     Ok(Some((snapshot, history)))
 }
 
@@ -543,21 +726,33 @@ fn apply(
         }
     }
     let revision = current.checked_add(1).context("Skydive state exhausted")?;
+    let mut next = next.unwrap_or(1);
     for (kind, deletions, upserts) in [
         ("tasks", "delete_task_ids", "upsert_tasks"),
         ("files", "delete_file_ids", "upsert_files"),
         ("items", "delete_item_ids", "upsert_items"),
     ] {
         for remove in array(&update, deletions)? {
+            let key = id(remove)?;
+            if kind == "items" {
+                retain_item(db, &key)?;
+            }
             db.execute(
                 "DELETE FROM records WHERE kind=? AND id=?",
-                params![kind, id(remove)?],
+                params![kind, key],
             )?;
         }
         for value in array(&update, upserts)? {
             let key = id(&value["id"])?;
             let body = serde_json::to_string(value)?;
             ensure!(body.len() <= 1 << 20, "Skydive record too large");
+            if kind == "items" {
+                retain_item(db, &key)?;
+            } else if kind == "tasks"
+                && let Ok(task) = key.parse::<i64>()
+            {
+                next = next.max(task.checked_add(1).context("Skydive task IDs exhausted")?);
+            }
             db.execute(
                 "INSERT INTO records(kind,id,body) VALUES(?,?,?)
                     ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
@@ -588,13 +783,14 @@ fn apply(
         }
     }
     prune(db, &history)?;
-    let (count, bulk): (i64, i64) = db.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM records",
+    let (count, items, bulk, metadata): (i64, i64, i64, i64) = db.query_row(
+        "SELECT COUNT(*),COUNT(*) FILTER (WHERE kind='items'),COALESCE(SUM(length(CAST(body AS BLOB))),0),
+          COALESCE(SUM(length(CAST(body AS BLOB))) FILTER (WHERE kind!='items'),0) FROM records",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     ensure!(
-        count <= MAX_ROWS && bulk <= 6 << 20,
+        count <= MAX_ROWS && items <= MAX_ITEMS && bulk <= 32 << 20 && metadata <= 6 << 20,
         "Skydive history is full"
     );
     let next = update
@@ -606,7 +802,7 @@ fn apply(
                 .context("invalid next Skydive task")
         })
         .transpose()?
-        .or(next);
+        .map_or(next, |n| next.max(n));
     db.execute(
         "INSERT INTO receipts(revision,update_id,digest)
             SELECT revision,last_update,digest FROM checkpoint WHERE slot=1",
@@ -649,9 +845,33 @@ async fn send_chunks(dc: &RTCDataChannel, mut header: Value, bytes: &[u8]) -> Re
 struct Fragments {
     partial: HashMap<String, Vec<Option<Vec<u8>>>>,
     bytes: usize,
+    next_update: Option<(String, u64)>,
 }
 
 impl Fragments {
+    // Mutations share a single revision chain on an ordered channel.
+    // Attachments have separate transfer IDs and may arrive in parallel.
+    fn update(&mut self, name: &str, packet: &Value) -> Result<Option<Vec<u8>>> {
+        let index = packet["index"]
+            .as_u64()
+            .context("missing Skydive chunk index")?;
+        ensure!(
+            match &self.next_update {
+                None => index == 0,
+                Some((pending, next)) => name == pending && index == *next,
+            },
+            "out-of-order Skydive update chunk"
+        );
+        let data = self.push(&format!("update/{name}"), packet)?;
+        if let Some(bytes) = &data {
+            ensure!(bytes.len() <= MAX_UPDATE, "Skydive update too large");
+            self.next_update = None;
+        } else {
+            self.next_update = Some((name.to_owned(), index + 1));
+        }
+        Ok(data)
+    }
+
     fn discard(&mut self, key: &str) {
         if let Some(parts) = self.partial.remove(key) {
             self.bytes -= parts.iter().flatten().map(Vec::len).sum::<usize>();
@@ -706,6 +926,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn update_fragments_are_ordered_even_when_attachments_are_interleaved() -> Result<()> {
+        let mut parts = Fragments::default();
+        let first = json!({"count":2,"index":0,"data":"YQ=="});
+        let last = json!({"count":2,"index":1,"data":"Yg=="});
+        assert!(parts.update("u", &last).is_err());
+        assert!(parts.update("u", &first)?.is_none());
+        assert!(parts.update("u", &first).is_err());
+        assert!(parts.update("v", &last).is_err());
+        assert!(parts.push("attachment", &last)?.is_none());
+        assert_eq!(parts.update("u", &last)?.unwrap(), b"ab");
+        assert_eq!(parts.push("attachment", &first)?.unwrap(), b"ab");
+        assert_eq!(parts.bytes, 0);
+        assert!(parts.next_update.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn malformed_and_conflicting_fragments_cannot_allocate_or_replace_a_transfer() -> Result<()> {
         let mut fragments = Fragments::default();
         let mut chunk = json!({"index":0,"count":999999,"data":"YQ=="});
@@ -741,11 +978,20 @@ mod tests {
             History::new(&session, "lab/work", &client, partition)
         };
         let mut first = history("before", Some([1; 16]))?;
+        assert!(
+            first
+                .validate(&json!({"history":{"id":"unexpected"}}))
+                .is_err()
+        );
+        assert!(first.validate(&json!({"state_revision":1})).is_err());
+        first.validate(&json!({"history":{"retention_days":365}}))?;
+        assert_eq!(first.session["retention_days"], RETENTION_DAYS);
         first
             .transact(|db| {
                 apply(
                     db,
                     json!({"base_revision":0,"update_id":"keep",
+            "upsert_tasks":[{"id":4,"state":"queued"}],
             "upsert_items":[{"id":1,"ciphertext":"sealed"}]}),
                     json!({"id":"provider"}),
                 )
@@ -760,8 +1006,83 @@ mod tests {
             let mut offer = json!({});
             history(key, partition)?.bootstrap(&mut offer).await?;
             assert_eq!(offer["history"]["resume"], resume);
-            assert_eq!(offer.to_string().contains("sealed"), resume);
+            assert!(!offer.to_string().contains("sealed"));
+            assert_eq!(offer["state_snapshot"]["revision"], u64::from(resume));
+            assert_eq!(offer["state_snapshot"]["items"], json!([]));
+            if resume {
+                assert_eq!(offer["state_snapshot"]["next_task_id"], 5);
+            }
         }
+        Ok(())
+    }
+
+    fn empty_archive(session: &Session) -> History {
+        History {
+            path: session.log_path().with_extension("test.sqlite"),
+            lease: session.writer_lease(),
+            db: None,
+            revision: 0,
+            origin: 0,
+            paged: None,
+            session: Value::Null,
+            fragments: Fragments::default(),
+            transfers: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_items_expire_with_their_own_timestamps_and_ties_sort_by_id() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let session = Session::open(home.path(), None, false, String::new(), String::new())?;
+        let mut history = empty_archive(&session);
+        history
+            .transact(|db| {
+                // Include seconds, milliseconds and equivalent ISO timestamps.
+                // The old value of b expires while a newer b is still current.
+                let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+                let before = now - 2 * 86400;
+                let iso: String =
+                    db.query_row("SELECT datetime(?1,'unixepoch')", [before], |r| r.get(0))?;
+                let records = [
+                    json!({"id":3}),
+                    json!({"id":"z","created":iso}),
+                    json!({"id":"b","created":before*1000}),
+                    json!({"id":"a","created":before.to_string()}),
+                    json!({"id":"recent","created":now}),
+                ];
+                apply(
+                    db,
+                    json!({"base_revision":0,"update_id":"insert","upsert_items":records}),
+                    json!({"id":"test"}),
+                )?;
+                pin(db, 1)?;
+                let ids = || -> Result<Vec<Value>> {
+                    let items: Vec<Value> = serde_json::from_slice(&page(db, 1, 0, false)?)?;
+                    Ok(items.into_iter().map(|item| item["id"].clone()).collect())
+                };
+                assert_eq!(
+                    ids()?,
+                    [
+                        json!("recent"),
+                        json!("a"),
+                        json!("b"),
+                        json!("z"),
+                        json!(3)
+                    ]
+                );
+                apply(
+                    db,
+                    json!({"base_revision":1,"update_id":"edit",
+                    "upsert_items":[{"id":"b","created":now}]}),
+                    json!({"id":"test"}),
+                )?;
+                prune(db, &json!({"retention_days":1}))?;
+                assert_eq!(ids()?, [json!("recent"), json!(3)]);
+                pin(db, 1)?;
+                assert_eq!(ids()?, [json!("b"), json!("recent"), json!(3)]);
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 
@@ -769,15 +1090,7 @@ mod tests {
     async fn failed_batch_rollback_expiry_and_writer_lifetime() -> Result<()> {
         let home = tempfile::tempdir()?;
         let session = Session::open(home.path(), None, false, String::new(), String::new())?;
-        let mut history = History {
-            path: session.log_path().with_extension("test.sqlite"),
-            lease: session.writer_lease(),
-            db: None,
-            revision: 0,
-            session: Value::Null,
-            fragments: Fragments::default(),
-            transfers: HashMap::new(),
-        };
+        let mut history = empty_archive(&session);
         history
             .transact(|db| {
                 apply(
@@ -805,7 +1118,10 @@ mod tests {
         let (snapshot, _) = history.transact(snapshot).await?.unwrap();
         assert_eq!(snapshot["revision"], 1);
         assert_eq!(snapshot["files"], json!([{"id":"keep"}]));
-        assert_eq!(snapshot["items"], json!([{"id":3}]));
+        assert_eq!(snapshot["items"], json!([]));
+        let values = history.transact(|db| page(db, 0, 0, false)).await?;
+        assert_eq!(serde_json::from_slice::<Value>(&values)?, json!([{"id":3}]));
+
         history
             .transact(|db| {
                 let batch = |n: i64| json!({"update_id":format!("event-{n}"),"base_revision":n});

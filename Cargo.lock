@@ -1015,6 +1015,7 @@ dependencies = [
  "cyberhand-computer-use",
  "cyberhand-config",
  "cyberhand-model-api",
+ "flate2",
  "futures-util",
  "globset",
  "httparse",

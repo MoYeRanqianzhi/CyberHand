@@ -50,6 +50,8 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+# History pages use gzip on the existing ordered WebRTC channel.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 globset = { version = "0.4", default-features = false }
 httparse = "1"

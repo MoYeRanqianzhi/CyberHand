@@ -1066,6 +1066,7 @@ struct Peer {
     pc: peer_webrtc::peer_connection::RTCPeerConnection,
     dc: Arc<peer_webrtc::data_channel::RTCDataChannel>,
     rx: mpsc::Receiver<Value>,
+    binary: mpsc::Receiver<Vec<u8>>,
     video: mpsc::Receiver<Frame>,
     audio: mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
     system: mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
@@ -1082,6 +1083,8 @@ enum Offer {
     Pictures,
     ReceiveOnly,
     WrongSession,
+    WrongHistory,
+    WrongRevision,
 }
 
 async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
@@ -1117,15 +1120,25 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
                 } else {
                     "loop"
                 };
-                let event = json!({"type":"session.created","session":{"id":id}});
+                let mut event = json!({"type":"session.created","session":{"id":id}});
+                if offer_kind == Offer::WrongHistory {
+                    event["session"]["history"] = json!({"id":"not-the-offered-archive"});
+                } else if offer_kind == Offer::WrongRevision {
+                    event["session"]["state_revision"] = json!(7);
+                }
                 // A rejected offer can close before this callback runs.
                 let _ = dc.send_text(event.to_string()).await;
             }
         })
     }));
     let (events, rx) = mpsc::channel(16);
+    let (frames, binary) = mpsc::channel(16);
     dc.on_message(Box::new(move |msg| {
-        let _ = events.try_send(serde_json::from_slice::<Value>(&msg.data).unwrap());
+        if msg.is_string {
+            let _ = events.try_send(serde_json::from_slice::<Value>(&msg.data).unwrap());
+        } else {
+            let _ = frames.try_send(msg.data.to_vec());
+        }
         Box::pin(async {})
     }));
     let (frames, video) = mpsc::channel(8);
@@ -1274,6 +1287,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
         pc,
         dc,
         rx,
+        binary,
         video,
         audio,
         system,
@@ -1999,6 +2013,8 @@ mod skydive_call {
         for (scenario, reason) in [
             (Offer::ReceiveOnly, "refused bidirectional audio"),
             (Offer::WrongSession, "unexpected Skydive session ID"),
+            (Offer::WrongHistory, "Skydive history identity changed"),
+            (Offer::WrongRevision, "Skydive state revision differs"),
         ] {
             let home = tempfile::tempdir()?;
             let server = TcpListener::bind("127.0.0.1:0").await?;
@@ -2465,6 +2481,62 @@ mod skydive_call {
         Ok(())
     }
 
+    // Decode at the independent peer. Check the raw SCTP message type,
+    // byte order and fragment boundaries before inspecting page contents.
+    async fn compressed_history(
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        revision: u64,
+        page: u64,
+    ) -> Result<Vec<Value>> {
+        let mut bytes = vec![];
+        let mut count = None;
+        for index in 0_u32.. {
+            let frame = rx.recv().await.context("missing binary history")?;
+            ensure!((25..=32792).contains(&frame.len()));
+            ensure!(frame[..8] == revision.to_be_bytes() && frame[8..16] == page.to_be_bytes());
+            ensure!(frame[16..20] == index.to_be_bytes());
+            let total = u32::from_be_bytes(frame[20..24].try_into()?);
+            ensure!((1..=16).contains(&total) && count.is_none_or(|n| n == total));
+            count = Some(total);
+            bytes.extend_from_slice(&frame[24..]);
+            if index + 1 == total {
+                break;
+            }
+        }
+        ensure!(count.unwrap() > 1, "expected multi-part gzip page");
+        Ok(serde_json::from_reader(flate2::read::GzDecoder::new(
+            bytes.as_slice(),
+        ))?)
+    }
+
+    async fn json_history(
+        rx: &mut mpsc::Receiver<Value>,
+        revision: u64,
+        page: u64,
+    ) -> Result<Vec<Value>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut bytes = vec![];
+        let mut count = None;
+        for index in 0_u64.. {
+            let event = rx.recv().await.context("missing history chunk")?;
+            ensure!(event["type"] == "memory.history.page" && event["event_id"].is_string());
+            ensure!(event["origin_revision"] == revision && event["page_index"] == page);
+            let total = event["chunk_count"]
+                .as_u64()
+                .context("missing chunk count")?;
+            ensure!((1..=16).contains(&total) && count.is_none_or(|n| n == total));
+            count = Some(total);
+            ensure!(event["chunk_index"] == index);
+            let chunk = STANDARD.decode(event["data"].as_str().context("missing chunk")?)?;
+            ensure!((1..=32768).contains(&chunk.len()));
+            bytes.extend_from_slice(&chunk);
+            if index + 1 == total {
+                break;
+            }
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "uses an isolated idle desktop and two loopback RTC endpoints"]
     async fn skydive_resumes_only_its_own_history_and_opaque_attachments() -> Result<()> {
@@ -2500,19 +2572,37 @@ mod skydive_call {
                 match i {
                     0 => {
                         history = Some(session["history"]["id"].clone());
-                        ensure!(session.get("state_snapshot").is_none());
-                        let items=(0..42).map(|n|json!({"id":n,"kind":"assistant_text","ciphertext":format!("sealed-{n}")})).collect::<Vec<_>>();
-                        let mut update = json!({"update_id":"part","base_revision":0,"next_task_id":2,
-                            "upsert_tasks":[{"id":1,"title":"active"}],"upsert_files":[{"id":"one","ciphertext":"sealed file"}],
+                        ensure!(
+                            session["state_snapshot"]["revision"] == 0
+                                && session["history"]["resume"] == false
+                        );
+                        // Opaque test records force multiple chunks even when compressed.
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_secs();
+                        let items=(0..210).map(|n| {
+                            let bytes: Vec<_>=(0..8).flat_map(|_|rand::random::<[u8;32]>()).collect();
+                            json!({"id":n,"created":now+n,"kind":"assistant_text","ciphertext":format!("sealed-{n}-{}",STANDARD.encode(bytes))})
+                        }).collect::<Vec<_>>();
+                        let mut update = json!({"update_id":"part","base_revision":0,"next_task_id":2,"last_item_sequence":210,
+                            "upsert_tasks":[{"id":1,"state":"active"}],"upsert_files":[{"id":"one","ciphertext":"sealed file"}],
                             "upsert_items":items});
                         update["upsert_items"][41]["attachments"] =
                             json!([{"id":"test-opaque","media_type":"wav","byte_count":50000}]);
-                        let bytes = serde_json::to_vec(&update)?;
-                        let halves = bytes.chunks(bytes.len().div_ceil(2)).collect::<Vec<_>>();
-                        for index in [1, 1, 0] {
-                            send(json!({"type":"memory.update","chunk":{"update_id":"part","index":index,"count":2,
-                                "data":STANDARD.encode(halves[index])}})).await?;
-                        }
+                        send(json!({"type":"memory.history.request","origin_revision":0,
+                            "page_index":0,"stream":"gzip-binary-v1"}))
+                        .await?;
+                        let transmit = async || -> Result<()> {
+                            let bytes = serde_json::to_vec(&json!({"update":update}))?;
+                            let chunks = bytes.chunks(24576);
+                            let count = chunks.len();
+                            for (index, part) in chunks.enumerate() {
+                                send(json!({"type":"memory.update.chunk","chunk":{"update_id":"part","index":index,
+                                    "count":count,"data":STANDARD.encode(part)}})).await?;
+                            }
+                            Ok(())
+                        };
+                        transmit().await?;
                         let committed = peer.rx.recv().await.context("missing update receipt")?;
                         ensure!(
                             committed["type"] == "memory.updated"
@@ -2529,7 +2619,9 @@ mod skydive_call {
                             send(json!({"type":"memory.attachment.chunk","transfer_id":fetch["transfer_id"],
                                 "attachment_id":"test-opaque","index":index,"count":2,"data":STANDARD.encode(part)})).await?;
                         }
-                        send(json!({"type":"memory.update","update":update})).await?;
+                        let page = compressed_history(&mut peer.binary, 0, 0).await?;
+                        ensure!(page.len() == 200 && page[0]["id"] == 209 && page[199]["id"] == 10);
+                        transmit().await?;
                         let replay = peer.rx.recv().await.context("missing retry receipt")?;
                         ensure!(
                             replay["type"] == "memory.updated"
@@ -2537,25 +2629,30 @@ mod skydive_call {
                                 && replay["update_id"] == "part"
                                 && replay["event_id"] != committed["event_id"]
                         );
-                        send(json!({"type":"memory.history.request","origin_revision":1,"page_index":1,"stream":"older"})).await?;
-                        let older = peer.rx.recv().await.context("no history page")?;
-                        ensure!(
-                            older["type"] == "memory.history.page"
-                                && older["items"].as_array().unwrap().len() == 10
-                                && older["stream"] == "older"
-                                && older["items"][9]["ciphertext"] == "sealed-9"
-                        );
+                        send(json!({"type":"memory.history.request","origin_revision":1,"page_index":0,"stream":"json"})).await?;
+                        ensure!(page == json_history(&mut peer.rx, 1, 0).await?);
                         // The remaining transfer is interrupted by hangup.
                         // Its identity is persistent, partial bytes are not.
                         send(json!({"type":"memory.update","update":{
                             "update_id":"unfinished","base_revision":1,
-                            "upsert_items":[{"id":40,"attachments":[{"id":"resume","byte_count":2}]}]}})).await?;
+                            "delete_item_ids":[3],"upsert_items":[
+                                {"id":40,"created":now+40,"attachments":[{"id":"resume","byte_count":2}]},
+                                {"id":300,"created":now+300},{"id":4,"created":now+4,"text":"edited"}]}})).await?;
                         let next = peer.rx.recv().await.context("missing next receipt")?;
                         ensure!(next["type"] == "memory.updated" && next["revision"] == 2);
                         let request = peer.rx.recv().await.context("no first request")?;
                         ensure!(request["attachment_id"] == "resume");
                         send(json!({"type":"memory.attachment.chunk","transfer_id":request["transfer_id"],
                             "attachment_id":"resume","index":0,"count":2,"data":"YQ=="})).await?;
+                        send(json!({"type":"memory.history.request","origin_revision":1,"page_index":1})).await?;
+                        let older = json_history(&mut peer.rx, 1, 1).await?;
+                        ensure!(older.len() == 10);
+                        for (n, item) in older.iter().enumerate() {
+                            ensure!(
+                                *item == update["upsert_items"][9 - n],
+                                "page shifted after a concurrent update"
+                            );
+                        }
                     }
                     1 => {
                         ensure!(
@@ -2564,11 +2661,12 @@ mod skydive_call {
                         );
                         let state = &session["state_snapshot"];
                         ensure!(
-                            state["items"][0]["id"] == 10
+                            state["items"] == json!([])
                                 && state["files"][0]["ciphertext"] == "sealed file"
                                 && state["tasks"][0]["id"] == 1
                                 && state["next_task_id"] == 2
-                                && session["history"]["remaining_items"] == 10
+                                && session["history"]["remaining_items"] == 9790
+                                && session["history"]["last_item_sequence"] == 210
                         );
                         ensure!(
                             session["state_checkpoint"]
@@ -2597,13 +2695,34 @@ mod skydive_call {
                             "delete_task_ids":[1],"delete_file_ids":["one"],"delete_item_ids":[41]}})).await?;
                         let removed = peer.rx.recv().await.context("missing removal receipt")?;
                         ensure!(removed["type"] == "memory.updated" && removed["revision"] == 3);
+                        // The origin remains available even after subsequent
+                        // updates. The next revision must omit the deletion.
+                        for (revision, contains) in [(2, true), (3, false)] {
+                            send(
+                                json!({"type":"memory.history.request","origin_revision":revision,
+                                "page_index":0,"stream":"gzip-binary-v1"}),
+                            )
+                            .await?;
+                            let items = compressed_history(&mut peer.binary, revision, 0).await?;
+                            ensure!(items.iter().any(|item| item["id"] == 41) == contains);
+                        }
                     }
                     2 => {
                         ensure!(Some(&session["history"]["id"]) != history.as_ref());
                         ensure!(
-                            session.get("state_snapshot").is_none()
+                            session["state_snapshot"]["revision"] == 0
                                 && !session.to_string().contains("sealed-")
                         );
+                        // No initial update arrives. Media and unrelated requests
+                        // must still make progress during the first-page grace period.
+                        let start = tokio::time::Instant::now();
+                        send(json!({"type":"memory.history.request","origin_revision":0,"page_index":0})).await?;
+                        send(json!({"type":"memory.attachment.request","transfer_id":"early","attachment_id":"test-opaque"})).await?;
+                        let reply = peer.rx.recv().await.context("no response while waiting")?;
+                        ensure!(reply["type"] == "memory.attachment.unavailable");
+                        ensure!(json_history(&mut peer.rx, 0, 0).await?.is_empty());
+                        ensure!(start.elapsed() >= Duration::from_secs(3));
+                        ensure!(peer.video.try_recv().is_ok() && peer.audio.try_recv().is_ok());
                     }
                     _ => {
                         let state = &session["state_snapshot"];
@@ -2612,7 +2731,24 @@ mod skydive_call {
                                 && state["files"] == json!([])
                                 && state["tasks"] == json!([])
                         );
-                        ensure!(state["items"][31]["id"] == 40);
+                        ensure!(
+                            state["items"] == json!([]) && session["history"]["resume"] == false
+                        );
+                        ensure!(session["history"].get("last_item_sequence").is_none());
+                        ensure!(Some(&session["history"]["id"]) != history.as_ref());
+                        send(json!({"type":"memory.history.request","origin_revision":2,"page_index":0})).await?;
+                        let missing = peer.rx.recv().await.context("no revision response")?;
+                        ensure!(
+                            missing["type"] == "memory.history.unavailable"
+                                && missing["origin_revision"] == 2
+                        );
+                        send(json!({"type":"memory.history.request","origin_revision":3,"page_index":0})).await?;
+                        let recent = json_history(&mut peer.rx, 3, 0).await?;
+                        ensure!(
+                            recent.len() == 200
+                                && recent[0]["id"] == 300
+                                && recent.iter().any(|item| item["id"] == 40)
+                        );
                         send(json!({"type":"memory.attachment.request","transfer_id":"check","attachment_id":"resume"})).await?;
                         ensure!(
                             peer.rx
