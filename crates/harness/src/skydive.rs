@@ -436,7 +436,7 @@ impl App {
                 );
             }
             Event::DismissConfirmation => {
-                self.delivery = None;
+                self.close_delivery();
                 self.sync_tray();
             }
         }

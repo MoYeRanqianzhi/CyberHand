@@ -465,6 +465,10 @@ struct Surface {
 
 pub struct Window {
     previous: Option<crate::focus::Previous>,
+    // An X11 approval may temporarily borrow the editor's keyboard.
+    // Closing or hiding the card must also restore text composition.
+    #[cfg(target_os = "linux")]
+    keyboard: Option<std::sync::Weak<winit::window::Window>>,
     surface: Option<Surface>,
     gpu: Option<Graphics>,
     photo: Option<image::RgbaImage>,
@@ -625,6 +629,10 @@ impl Window {
     }
 
     fn restore_focus(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(editor) = self.keyboard.take().and_then(|w| w.upgrade()) {
+            editor.set_ime_allowed(true);
+        }
         if let (Some(previous), Some(surface)) = (self.previous.take(), &self.surface) {
             previous.restore(&surface.window);
         }
@@ -746,6 +754,8 @@ impl Window {
         editor.origin[1] = ((last_row - 13.) * scale).round() as u32;
         let mut view = Self {
             previous: None,
+            #[cfg(target_os = "linux")]
+            keyboard: None,
             surface: None,
             gpu: gpu.cloned(),
             photo,
@@ -1317,14 +1327,39 @@ impl Window {
 }
 
 impl App {
+    #[cfg(target_os = "linux")]
+    pub(super) fn confirmation_in_editor(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .and_then(|v| v.keyboard.as_ref()?.upgrade())
+            .is_some_and(|w| w.has_focus())
+    }
+
     // A keyboard can deliver its first chord as soon as the window maps,
     // before the next event-loop sleep. Register contextual shortcuts
     // after drawing the hidden surface but before it can receive text.
     fn map_delivery(&mut self, activate: bool) -> Result<()> {
         self.sync_shortcuts();
-        let view = self.delivery.as_ref().unwrap();
+        let view = self.delivery.as_mut().unwrap();
         view.surface.as_ref().unwrap().window.set_visible(true);
         if activate {
+            // Focusing an override-redirect window and unmapping it
+            // can leave the managed editor without keyboard focus.
+            // Borrow its focus for read-only approvals only if the
+            // editor has no reported preedit. While deciding, prevent
+            // the IME from consuming the arrow keys and Enter.
+            #[cfg(target_os = "linux")]
+            if !crate::wayland()
+                && self.engine.skydive()
+                && view.page.rows > 0
+                && let Some(editor) = self.preview.as_ref()
+                && editor.window.has_focus()
+                && editor.input.pending.is_empty()
+            {
+                editor.window.set_ime_allowed(false);
+                view.keyboard = Some(Arc::downgrade(&editor.window));
+                return Ok(());
+            }
             view.focus()?;
         }
         Ok(())
@@ -1341,6 +1376,10 @@ impl App {
     }
 
     pub(super) fn focus_delivery(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.confirmation_in_editor() {
+            return Ok(());
+        }
         let view = self.delivery.as_mut().unwrap();
         if view.visible() {
             return view.focus();
@@ -1775,18 +1814,26 @@ impl App {
             }
             Decision::Microphone => return Ok(()),
         }
+        self.close_delivery();
+        self.sync_tray();
+        Ok(())
+    }
+
+    // A remote revocation or an expired question must retire the native
+    // focus context just like a locally submitted or dismissed answer.
+    pub(super) fn close_delivery(&mut self) {
+        let Some(mut view) = self.delivery.take() else {
+            return;
+        };
+        view.restore_focus();
         #[cfg(target_os = "linux")]
         if !crate::wayland() && view.focused() {
             // The next question can also be submitted with Enter. Let
             // the event loop finish processing this window's focus loss.
-            view.restore_focus();
             let surface = view.surface.as_ref().unwrap();
             surface.window.set_visible(false);
             self.unmapping = Some(surface.window.clone());
         }
-        self.delivery = None;
-        self.sync_tray();
-        Ok(())
     }
 }
 

@@ -2305,6 +2305,24 @@ impl App {
         if self.engine.duplex().is_some()
             && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
         {
+            // The visible confirmation owns these keys even when X11
+            // retains the editor's focus. A paste or Enter must never
+            // fall through to the call draft while deciding.
+            #[cfg(target_os = "linux")]
+            if matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::ModifiersChanged(_)
+            ) && self.confirmation_in_editor()
+            {
+                // There is no FocusOut to reset a chord released while
+                // the card was visible. Keep both modifier states current.
+                if let WindowEvent::ModifiersChanged(state) = &event {
+                    self.preview.as_mut().unwrap().modifiers = state.state();
+                }
+                return self.delivery_event(events, event);
+            }
             match &event {
                 WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
                     if v.input.sky.is_some() => {}

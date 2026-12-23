@@ -648,7 +648,7 @@ impl App {
         }
         self.listener = None;
         self.engine.stop();
-        self.delivery = None;
+        self.close_delivery();
         if let Some(view) = &mut self.preview {
             view.input.pause_recording();
         }
@@ -993,7 +993,7 @@ impl App {
                         {
                             self.engine.dictation = None;
                         }
-                        self.delivery = None;
+                        self.close_delivery();
                     }
                     self.set_task(if stopped && !duplex {
                         Task::Stopped
