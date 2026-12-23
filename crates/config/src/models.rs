@@ -273,7 +273,7 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     let input = if !legacy {
         json!(["text"])
     } else if fields.get("supports_skydive") == Some(&Value::Bool(true)) {
-        json!(["text", "image", "video"])
+        json!(["text", "image", "live_video"])
     } else {
         json!(["text", "image"])
     };

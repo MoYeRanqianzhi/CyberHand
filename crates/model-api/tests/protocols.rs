@@ -27,6 +27,8 @@ fn hard_capability_and_local_policy() -> Result<()> {
     m.supports_skydive = true;
     assert!(m.route(Input::Coordinate, None).is_err());
     m.input.push(cyberhand_config::Modality::Video);
+    assert!(m.route(Input::Coordinate, None).is_err());
+    m.input.push(cyberhand_config::Modality::LiveVideo);
     assert_eq!(m.route(Input::Coordinate, None)?, Route::Skydive);
     assert!(Client::for_route(m, Route::Skydive, None, None).is_err());
     m.skydive_url = "https://adapter.test/rtc".into();

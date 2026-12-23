@@ -280,8 +280,10 @@ impl Model {
             (_, Vision::OnDemand) => Route::OnDemand,
         };
         if route == Route::Skydive {
+            // A video attachment grant does not cover a continuous
+            // capture, even when the peer advertises Skydive support.
             ensure!(
-                self.input.contains(&LiveVideo) || self.input.contains(&Video),
+                self.input.contains(&LiveVideo),
                 "Skydive requires live_video input"
             );
         } else if route != Route::Accessibility {

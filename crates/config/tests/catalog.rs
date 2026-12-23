@@ -30,6 +30,11 @@ fn skydive_audio_grants_are_separate_from_files_and_language_apis() -> Result<()
         files.input.retain(|m| *m != from);
         files.input.push(to);
         assert!(files.skydive_call_endpoint().is_none());
+        if from == LiveVideo {
+            assert!(files.route(Input::Coordinate, None).is_err());
+        } else {
+            assert_eq!(files.route(Input::Coordinate, None)?, Route::Skydive);
+        }
     }
     model.output = vec![Text, Audio];
     assert!(model.skydive_call_endpoint().is_none());
@@ -141,7 +146,7 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
             {"id":"film","type":"video","input":["text","image","audio"],"output":["video","audio"]},
             {"id":"paint","type":"image","output":["image"]},
             {"id":"chooser","type":"decision","input":["text","image"],"output":["text"]},
-            {"id":"omni","type":"omni","input":["text","video","audio","image"],"output":["text","audio","video","image"],
+            {"id":"omni","type":"omni","input":["text","live_video","audio","image"],"output":["text","audio","video","image"],
              "api":"anthropic-messages","base_url":"https://other.invalid","supports_skydive":true}
         ]}}}"#,
     )?;
