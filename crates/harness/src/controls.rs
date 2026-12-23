@@ -184,7 +184,7 @@ pub const LIVE_COMMAND: &str = "live";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallMode {
     Duplex(bool),
-    Skydive,
+    Skydive { microphone: bool },
 }
 
 impl CallMode {
@@ -192,7 +192,8 @@ impl CallMode {
         match self {
             Self::Duplex(false) => "duplex",
             Self::Duplex(true) => "duplex --live-screen",
-            Self::Skydive => "skydive",
+            Self::Skydive { microphone: true } => "skydive",
+            Self::Skydive { microphone: false } => "skydive --muted",
         }
     }
 
@@ -207,6 +208,7 @@ pub enum Command {
     Send,
     Live(String),
     Call(CallMode),
+    Skydive(crate::skydive::Action),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -857,14 +859,21 @@ impl Controls {
         }
         if !task.active() {
             if self.skydive().is_some() {
-                items.push((
-                    CallMode::Skydive.command(),
-                    self.tr(
-                        "Skydive 通话，持续上传麦克风和主屏，允许操作电脑",
-                        "Skydive call with live mic, primary screen and computer control",
-                    ),
-                    Call(CallMode::Skydive),
-                ));
+                for microphone in [true, false] {
+                    let mode = CallMode::Skydive { microphone };
+                    let notice = if microphone {
+                        self.tr(
+                            "Skydive 通话，持续上传麦克风和主屏，允许操作电脑",
+                            "Skydive call with live mic, primary screen and computer control",
+                        )
+                    } else {
+                        self.tr(
+                            "Skydive 文字通话，共享主屏并允许操作，麦克风关闭",
+                            "Skydive with typing, primary screen and control, mic off",
+                        )
+                    };
+                    items.push((mode.command(), notice, Call(mode)));
+                }
             }
             if self.duplex().is_some() {
                 items.push((

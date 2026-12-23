@@ -1419,6 +1419,11 @@ impl App {
         choice: Option<usize>,
         cancel: bool,
     ) -> Result<(), &'static str> {
+        // Skydive can operate a terminal. Never let it approve its own
+        // action through the local process-control endpoint.
+        if self.engine.skydive() {
+            return Err("local_confirmation_required");
+        }
         let answer = match (text, choice, cancel) {
             (Some(text), None, false) if !text.trim().is_empty() && text.len() <= 16384 => {
                 Answer::Text(text)
@@ -1526,7 +1531,11 @@ impl App {
             events,
             &card,
             wait_for_reply,
-            self.controls.voice(),
+            if self.engine.skydive() {
+                crate::input::Voice::Unavailable
+            } else {
+                self.controls.voice()
+            },
             gpu,
             self.preview.is_some(),
             None,

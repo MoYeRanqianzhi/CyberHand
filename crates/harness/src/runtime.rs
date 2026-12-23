@@ -81,6 +81,7 @@ impl Draft {
 
 pub enum Signal {
     Duplex(crate::audio::duplex::State),
+    Skydive(agent::skydive::Event),
     Interaction(interaction::Event),
     Guidance(Result<Message>),
     Finished(Result<serde_json::Value>),
@@ -90,6 +91,7 @@ pub struct Run {
     pub id: u64,
     pub live_screen: bool,
     pub call: Option<CallMode>,
+    pub skydive: Option<agent::skydive::Control>,
     pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
@@ -170,9 +172,7 @@ pub enum Submission {
 
 impl Engine {
     pub fn skydive(&self) -> bool {
-        self.run
-            .as_ref()
-            .is_some_and(|r| r.call == Some(CallMode::Skydive))
+        self.run.as_ref().is_some_and(|r| r.skydive.is_some())
     }
 
     pub fn duplex(&self) -> Option<crate::audio::duplex::State> {
@@ -210,9 +210,9 @@ impl Engine {
                 Submission::Call(call) => Some(call),
                 _ => None,
             };
-            let skydive = call == Some(CallMode::Skydive);
+            let skydive = matches!(call, Some(CallMode::Skydive { .. }));
             let duplex = match call {
-                Some(CallMode::Skydive) => {
+                Some(CallMode::Skydive { .. }) => {
                     let route = controls.skydive().context("missing Skydive profile")?;
                     Some((None, route.clone(), controls.app.microphone.clone()))
                 }
@@ -261,6 +261,17 @@ impl Engine {
             let ui = ui
                 .with_harness_skill()
                 .with_conversation(self.conversation.clone());
+            let (sky, ui) = if let Some(CallMode::Skydive { microphone }) = call {
+                let signal = proxy.clone();
+                let (sky, interface) = agent::skydive::Interface::new(microphone, move |message| {
+                    signal
+                        .send_event(Event::Agent(id, Signal::Skydive(message)))
+                        .map_err(|_| anyhow!("desktop event loop closed"))
+                });
+                (Some(sky), ui.with_skydive(interface))
+            } else {
+                (None, ui)
+            };
             #[cfg(target_os = "linux")]
             let ui = match &self.wayland_access {
                 Some(access) => ui.with_wayland_access(access.clone()),
@@ -375,6 +386,7 @@ impl Engine {
             self.run = Some(Run {
                 id,
                 call,
+                skydive: sky,
                 live_screen,
                 duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -475,6 +487,9 @@ impl App {
         )?;
         self.engine.preserve_draft = true;
         let v = self.preview.as_mut().unwrap();
+        if matches!(mode, CallMode::Skydive { .. }) {
+            v.input.begin_skydive();
+        }
         v.input.duplex = Some((crate::audio::duplex::State::Connecting, mode));
         v.update();
         Ok(())
@@ -806,6 +821,11 @@ impl App {
             return Ok(());
         };
         match signal {
+            Signal::Skydive(message) => {
+                if !run.stopping && run.skydive.is_some() {
+                    self.skydive_event(events, message)?;
+                }
+            }
             Signal::Duplex(state) => {
                 if run.stopping || run.duplex.is_none() {
                     return Ok(());
@@ -890,8 +910,13 @@ impl App {
                 let duplex = run.duplex.is_some();
                 if duplex {
                     self.parked.duplex = None;
+                    self.parked.sky = None;
                     if let Some(v) = &mut self.preview {
                         v.input.duplex = None;
+                        if v.input.sky.take().is_some() {
+                            v.panel = Panel::default();
+                            v.window.set_ime_allowed(true);
+                        }
                         v.update();
                     }
                 }

@@ -19,6 +19,7 @@ mod runtime;
 mod selection;
 mod settings;
 mod show;
+mod skydive;
 mod snip;
 mod speech;
 mod thumbnail;
@@ -606,6 +607,14 @@ impl Preview {
     }
 
     fn activate(&mut self, enter: bool) {
+        if self.input.sky.is_some() && !self.panel.settings {
+            self.request = match self.input.intent(enter) {
+                Some(Action::Send) => Some(Command::Skydive(skydive::Action::Send)),
+                Some(Action::Stop) if !enter => Some(Command::Stop),
+                _ => None,
+            };
+            return;
+        }
         if self.picker.line.is_some()
             || self.input.command().is_some()
             || (self.panel.active() && self.panel.expires.is_none())
@@ -828,6 +837,15 @@ impl Preview {
                 self.modifiers = ModifiersState::empty();
                 self.window.request_redraw();
             }
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } if self.input.sky.is_some() && key.state.is_pressed() => {
+                self.skydive_key(key, clipboard);
+            }
+            WindowEvent::KeyboardInput { .. } if self.input.sky.is_some() => {}
+            WindowEvent::Ime(_) if self.input.sky.is_some_and(|s| s.sending) => {}
             // Disabling the IME does not retract events already queued
             // for the old editor. The voice strip has its own byte offsets.
             WindowEvent::Ime(event) if self.picker.line.is_some() => {
@@ -1178,6 +1196,9 @@ impl Preview {
                             Target::Card(id) => {
                                 self.input.select_file(id);
                                 self.update();
+                            }
+                            Target::Speech if self.input.sky.is_some() => {
+                                self.request = Some(Command::Skydive(skydive::Action::Menu));
                             }
                             Target::Speech
                                 if !self.panel.active() || self.panel.expires.is_some() =>
@@ -1676,6 +1697,9 @@ impl App {
         // and global shortcut events must not open a second input path.
         if self.engine.duplex().is_some() {
             match cmd {
+                Skydive(action) if self.engine.skydive() => {
+                    return self.skydive_action(events, action);
+                }
                 Hide | Key(Shortcut::HideAll) => self.stop_request(),
                 Show | Key(Shortcut::Focus | Shortcut::Wake) => return self.focus_surface(events),
                 Stop
@@ -1712,6 +1736,7 @@ impl App {
         let task = self.input().task;
         let c = &self.controls;
         match cmd {
+            Skydive(_) => (),
             Submit(action) => self.submit(events, Some(action))?,
             Compact(focus) => self.compact(events, focus)?,
             CancelCompaction(id) => self.cancel_compaction(id),
@@ -2251,6 +2276,12 @@ impl App {
             && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
         {
             match &event {
+                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+                    if v.input.sky.is_some() => {}
+                WindowEvent::MouseInput {
+                    button: MouseButton::Left,
+                    ..
+                } if v.input.sky.is_some() => (),
                 WindowEvent::KeyboardInput {
                     event: key,
                     is_synthetic: false,
@@ -2293,6 +2324,7 @@ impl App {
             let editor = self.preview.as_ref().filter(|v| {
                 v.window.id() == id
                     && v.modifiers.control_key()
+                    && !v.input.sky.is_some_and(|s| s.sending)
                     && v.input.pending.is_empty()
                     && !v.panel.settings
                     && v.showcase.is_none()
@@ -2309,10 +2341,11 @@ impl App {
                 }
                 let proxy = self.engine.proxy.clone().unwrap();
                 let clipboard = self.clipboard.clone();
+                let text_only = reply || self.engine.skydive();
                 std::thread::Builder::new()
                     .name("paste".into())
                     .spawn(move || {
-                        let _ = proxy.send_event(Event::Paste(id, clipboard.read(reply)));
+                        let _ = proxy.send_event(Event::Paste(id, clipboard.read(text_only)));
                     })?;
                 return Ok(());
             }
@@ -2517,6 +2550,11 @@ impl ApplicationHandler<Event> for App {
                         .filter(|v| v.window.id() == id && v.changed == before)
                     {
                         let pasted = match result {
+                            _ if v.input.sky.is_some_and(|s| s.sending) => false,
+                            Ok(clipboard::Clip::Text(text)) if v.input.sky.is_some() => {
+                                v.input.insert_literal(&text)
+                            }
+                            _ if v.input.sky.is_some() => false,
                             Ok(clipboard::Clip::Text(text)) if v.picker.line.is_some() => {
                                 v.picker.line.as_mut().unwrap().insert_plain(&text)
                             }

@@ -216,6 +216,9 @@ impl Preview {
     }
 
     pub fn refresh_picker(&mut self, controls: &Controls) {
+        if self.input.sky.is_some() {
+            return;
+        }
         if let Some(line) = &self.picker.line {
             let value = line.value();
             if let Some(query) = value.strip_prefix('@') {

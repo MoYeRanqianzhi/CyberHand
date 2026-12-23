@@ -1020,13 +1020,19 @@ mod tests {
         let command = "skydive";
         assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Call(CallMode::Skydive))
+            Some(Command::Call(CallMode::Skydive { microphone: true }))
+        );
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "skydive --muted").accept(),
+            Some(Command::Call(CallMode::Skydive { microphone: false }))
         );
         for query in [
             "duplex",
             "duplex --live-screen",
             "sky",
             "skydive extra",
+            "skydive --mute",
+            "skydive --muted extra",
             "duplex --live",
             "duplex --live-screen extra",
             "live test",
@@ -1040,7 +1046,7 @@ mod tests {
         c.select(&Setting::Model("local/files".into()), None)?;
         assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Call(CallMode::Skydive))
+            Some(Command::Call(CallMode::Skydive { microphone: true }))
         );
         std::fs::write(home.path().join("app.json"), r#"{"skydive":"local/files"}"#)?;
         assert!(c.load(home.path()).is_err());

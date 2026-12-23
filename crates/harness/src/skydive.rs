@@ -1,0 +1,298 @@
+//! The floating editor remains the local boundary for one RTC call.
+//! Keep controls out of command completion, ordinary agent submissions,
+//! dictation and IPC. Only typed text travels to the remote peer.
+use super::{App, Command, Item, Panel, Preview, clipboard};
+use anyhow::Result;
+use cyberhand::agent::{
+    interaction::{Card, Presentation},
+    skydive::{Command as Request, Event},
+};
+use winit::{
+    event::KeyEvent,
+    event_loop::ActiveEventLoop,
+    keyboard::{Key, NamedKey},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Menu,
+    Send,
+    Microphone(bool),
+    Pause(bool),
+    Clear,
+}
+
+// Mirrored only on the window thread. Capture indicators follow device
+// acknowledgements, including when a muted call has never opened a mic.
+#[derive(Default, Clone, Copy, serde::Serialize)]
+pub struct State {
+    pub connected: bool,
+    pub microphone: bool,
+    pub paused: bool,
+    pub reviewing: bool,
+    pub sending: bool,
+}
+
+impl State {
+    pub fn hint(self, zh: bool) -> &'static str {
+        match (
+            self.connected,
+            self.reviewing,
+            self.paused,
+            self.microphone,
+            zh,
+        ) {
+            (false, _, _, _, true) => "正在连接 Skydive    Esc 退出",
+            (false, _, _, _, false) => "Connecting to Skydive    Esc to end",
+            (_, true, _, true, true) => "安全检查中    正共享麦克风和屏幕    F1 菜单",
+            (_, true, _, true, false) => "Checking safety · Mic + screen · F1 menu",
+            (_, true, _, false, true) => "安全检查中    仅共享屏幕    F1 菜单",
+            (_, true, _, false, false) => "Checking safety · Mic off · F1 menu",
+            (_, _, true, true, true) => "操作已暂停    麦克风和屏幕共享中    F3 恢复",
+            (_, _, true, true, false) => "Paused · Mic + screen · F3 resume",
+            (_, _, true, false, true) => "操作已暂停    麦克风关闭，仍共享屏幕    F3 恢复",
+            (_, _, true, false, false) => "Paused · Screen live · Mic off · F3 resume",
+            (_, _, _, true, true) => "Skydive 麦克风与屏幕共享中    F1 菜单    Esc 退出",
+            (_, _, _, true, false) => "Skydive · Mic + screen · F1 menu · Esc end",
+            (_, _, _, false, true) => "Skydive 屏幕共享中，麦克风关闭    F1 菜单    Esc 退出",
+            (_, _, _, false, false) => "Skydive · Screen live · Mic off · F1 menu · Esc end",
+        }
+    }
+}
+
+impl Preview {
+    pub(super) fn skydive_key(&mut self, key: KeyEvent, clipboard: &clipboard::Clipboard) {
+        let sky = self.input.sky.unwrap();
+        let logical = key.logical_key.as_ref();
+        if logical == Key::Named(NamedKey::Escape) && !key.repeat {
+            self.request = Some(Command::Stop);
+            return;
+        }
+        if !self.input.pending.is_empty() {
+            return;
+        }
+        let action = match logical {
+            Key::Named(NamedKey::F1) => Action::Menu,
+            Key::Named(NamedKey::F2) => Action::Microphone(!sky.microphone),
+            Key::Named(NamedKey::F3) => Action::Pause(!sky.paused),
+            Key::Named(NamedKey::F4) => Action::Clear,
+            _ if sky.sending => return,
+            Key::Named(NamedKey::Enter) => {
+                if !key.repeat {
+                    self.activate(true);
+                }
+                return;
+            }
+            Key::Character("c" | "C" | "x" | "X") if self.modifiers.control_key() => {
+                if !key.repeat
+                    && self.input.copy_selection(
+                        clipboard,
+                        &self.window,
+                        matches!(logical, Key::Character("x" | "X")),
+                    )
+                {
+                    self.update();
+                }
+                return;
+            }
+            _ => {
+                if self.input.edit_key(&key, self.modifiers) {
+                    self.update();
+                }
+                return;
+            }
+        };
+        if !key.repeat {
+            self.request = Some(Command::Skydive(action));
+        }
+    }
+}
+
+impl App {
+    pub(super) fn skydive_action(
+        &mut self,
+        events: &ActiveEventLoop,
+        action: Action,
+    ) -> Result<()> {
+        let Some(sky) = self.input().sky else {
+            return Ok(());
+        };
+        let Some(control) = self
+            .engine
+            .run
+            .as_ref()
+            .filter(|r| !r.stopping)
+            .and_then(|r| r.skydive.as_ref())
+        else {
+            return Ok(());
+        };
+        let c = &self.controls;
+        let request = match action {
+            Action::Menu => {
+                let mic = if sky.microphone {
+                    c.tr("F2    关闭麦克风", "F2    Mute mic")
+                } else {
+                    c.tr("F2    打开麦克风", "F2    Enable mic")
+                };
+                let pause = if sky.paused {
+                    c.tr("F3    恢复操作", "F3    Resume control")
+                } else {
+                    c.tr(
+                        "F3    停止操作，继续通话",
+                        "F3    Pause control, stay connected",
+                    )
+                };
+                let mut panel = Panel::choices(
+                    c.tr("Skydive 通话", "Skydive call"),
+                    vec![
+                        Item::new(mic, Command::Skydive(Action::Microphone(!sky.microphone))),
+                        Item::new(pause, Command::Skydive(Action::Pause(!sky.paused))),
+                        Item::new(
+                            c.tr("F4    清除标注", "F4    Clear ink"),
+                            Command::Skydive(Action::Clear),
+                        ),
+                        Item::new(c.tr("Esc    结束通话", "Esc    End call"), Command::Stop),
+                    ],
+                );
+                panel.settings = true;
+                return self.panel(events, panel);
+            }
+            Action::Send
+                if !sky.sending && self.input().pending.is_empty() && !self.pending_question() =>
+            {
+                Request::Text(self.input().value().to_owned())
+            }
+            Action::Send => return Ok(()),
+            // A keyboard-capable peer must never be able to turn a muted
+            // call into a microphone upload. Suspend its input lease first
+            // and require a second local gesture with no remote input.
+            Action::Microphone(true) if !sky.paused => {
+                if control.send(Request::Interrupt).is_ok() {
+                    return self.panel(
+                        events,
+                        Panel::notice(c.tr(
+                            "先暂停操作，再按 F2 打开麦克风",
+                            "Pausing control. Press F2 again to enable mic",
+                        )),
+                    );
+                }
+                return Ok(());
+            }
+            Action::Microphone(on) => Request::Microphone(on),
+            Action::Pause(true) => Request::Interrupt,
+            Action::Pause(false) if !sky.reviewing => Request::Resume,
+            Action::Pause(false) => return Ok(()),
+            Action::Clear => Request::Clear,
+        };
+        if control.send(request).is_err() {
+            return self.panel(
+                events,
+                Panel::notice(c.tr(
+                    "无法发送，请检查通话或文字长度",
+                    "Check the call or shorten the text",
+                )),
+            );
+        }
+        if action == Action::Send {
+            self.input_mut().sky.as_mut().unwrap().sending = true;
+            if let Some(view) = &mut self.preview {
+                view.update();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn skydive_event(&mut self, events: &ActiveEventLoop, event: Event) -> Result<()> {
+        let Some(sky) = &mut self.input_mut().sky else {
+            return Ok(());
+        };
+        match event {
+            Event::Connected => {
+                sky.connected = true;
+                let run = self.engine.run.as_mut().unwrap();
+                let phase = crate::audio::duplex::State::Listening;
+                run.duplex = Some(phase);
+                self.input_mut().duplex = Some((phase, run.call.unwrap()));
+            }
+            Event::Microphone(on) => sky.microphone = on,
+            Event::Paused(paused) => sky.paused = paused,
+            Event::Review(active) => sky.reviewing = active,
+            Event::TextAccepted => {
+                sky.sending = false;
+                self.input_mut().accept_skydive();
+            }
+            Event::Inspecting => {
+                if let Some(v) = self.preview.as_mut().filter(|v| !v.panel.active()) {
+                    v.notice("Skydive 正在查看屏幕", "Skydive is inspecting the screen");
+                }
+                return Ok(());
+            }
+            Event::Confirm { text, reply } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let c = &self.controls;
+                let card = Card {
+                    title: c
+                        .tr("允许 Skydive 继续操作吗？", "Allow Skydive to proceed?")
+                        .into(),
+                    text,
+                    options: vec![c.tr("拒绝", "Deny").into(), c.tr("允许", "Allow").into()],
+                    wait_for_reply: true,
+                    ..Default::default()
+                };
+                return self.present(
+                    events,
+                    Presentation {
+                        card: Some(card),
+                        speech: None,
+                        wait_for_reply: true,
+                        reply,
+                        history: None,
+                    },
+                );
+            }
+            Event::DismissConfirmation => {
+                self.delivery = None;
+                self.sync_tray();
+            }
+        }
+        if let Some(v) = &mut self.preview {
+            v.update();
+            // A device acknowledgement must not close a live menu.
+            v.refresh = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::input::{Action, Input, Task};
+    use winit::event::Ime;
+
+    #[test]
+    fn skydive_draft_is_literal_and_only_consumed_by_its_receipt() {
+        let mut input = Input::default();
+        input.begin_skydive();
+        input.task = Task::Running;
+        input.replace("/quit");
+        assert_eq!(input.command(), None);
+        assert_eq!(input.intent(true), Some(Action::Send));
+        input.sky.as_mut().unwrap().sending = true;
+        assert_ne!(input.intent(true), Some(Action::Send));
+        assert_eq!(input.value(), "/quit");
+        input.sky = None;
+        assert_eq!(input.command(), None);
+        input.begin_skydive();
+        assert!(input.ime(Ime::Preedit("输入".into(), None)));
+        assert_eq!(input.intent(true), None);
+        assert!(input.ime(Ime::Commit("输入".into())));
+        assert_eq!(input.intent(true), Some(Action::Send));
+        input.accept_skydive();
+        input.undo();
+        assert!(input.empty());
+        assert_eq!(input.intent(true), None);
+        assert_eq!(input.intent(false), Some(Action::Stop));
+    }
+}
