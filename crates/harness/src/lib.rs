@@ -544,6 +544,15 @@ impl Preview {
 
     fn choose(&mut self) {
         if let Some(cmd) = self.panel.accept() {
+            // These two local actions keep the same verification challenge
+            // pending. Dismissing the panel would cancel its OAuth worker.
+            if matches!(
+                cmd,
+                Command::Account(account::Action::CopyCode | account::Action::Open)
+            ) {
+                self.request = Some(cmd);
+                return;
+            }
             if let Command::Path(path, folder) = cmd {
                 self.pick_path(path, folder);
                 return;

@@ -21,6 +21,8 @@ pub(crate) enum Action {
     Select(String),
     Browser,
     Device,
+    CopyCode,
+    Open,
     Probe,
     ConfirmLogout,
     Logout,
@@ -29,11 +31,14 @@ pub(crate) enum Action {
 pub(crate) struct Wait {
     id: u64,
     _cancel: oneshot::Sender<()>,
+    prompt: Option<Prompt>,
+    opening: bool,
 }
 
 pub(crate) enum Update {
-    Browser,
-    Device { code: String, uri: String },
+    Prompt(Prompt),
+    Opened(bool),
+    Copied(bool),
     Finished(Result<(Status, Option<Usage>)>),
 }
 
@@ -212,24 +217,13 @@ async fn work(
         Action::Menu => {}
         Action::Browser | Action::Device => {
             account::login(&root, model, action == Action::Device, |prompt| {
-                match prompt {
-                    Prompt::Browser { url, .. } => {
-                        send(Update::Browser)?;
-                        Ok(open(&url))
-                    }
-                    Prompt::Device {
-                        verification_uri,
-                        user_code,
-                    } => {
-                        // The URL has no credential or device code in it.
-                        // Keep the short verification code on this panel.
-                        send(Update::Device {
-                            uri: verification_uri.to_string(),
-                            code: user_code,
-                        })?;
-                        Ok(true)
-                    }
+                if let Prompt::Browser { url, .. } = &prompt
+                    && !open(url)
+                {
+                    return Ok(false);
                 }
+                send(Update::Prompt(prompt))?;
+                Ok(true)
             })
             .await?;
         }
@@ -241,6 +235,49 @@ async fn work(
 }
 
 impl App {
+    fn challenge_action(&mut self, events: &ActiveEventLoop, action: Action) -> Result<()> {
+        let Some(v) = &mut self.preview else {
+            return Ok(());
+        };
+        let Some(wait) = v.panel.account_wait.as_mut() else {
+            return Ok(());
+        };
+        let id = wait.id;
+        let url = match wait.prompt.as_ref() {
+            Some(Prompt::Device { user_code, .. }) if action == Action::CopyCode => {
+                let ok = self.clipboard.copy(&v.window, user_code).is_ok();
+                return self.account_event(events, id, Update::Copied(ok));
+            }
+            Some(Prompt::Device {
+                verification_uri, ..
+            }) => verification_uri,
+            Some(Prompt::Browser { url, .. }) => url,
+            None => return Ok(()),
+        };
+        if wait.opening || action != Action::Open {
+            return Ok(());
+        }
+        let url = url.clone();
+        let proxy = self
+            .engine
+            .proxy
+            .clone()
+            .context("missing desktop event loop")?;
+        wait.opening = true;
+        // An OS chooser can block. Allow at most one pending launch and
+        // leave the keyboard, including Esc, available to the user.
+        if thread::Builder::new()
+            .name("skydive-browser".into())
+            .spawn(move || {
+                let _ = proxy.send_event(Event::Account(id, Update::Opened(open(&url))));
+            })
+            .is_err()
+        {
+            return self.account_event(events, id, Update::Opened(false));
+        }
+        Ok(())
+    }
+
     pub(crate) fn account_action(
         &mut self,
         events: &ActiveEventLoop,
@@ -263,6 +300,9 @@ impl App {
                     "Finish the task or recording first",
                 )),
             );
+        }
+        if matches!(action, Action::Open | Action::CopyCode) {
+            return self.challenge_action(events, action);
         }
         self.clear_listener();
         let action = match action {
@@ -304,7 +344,12 @@ impl App {
             c.tr("正在读取 Skydive 账号", "Checking Skydive account"),
             vec![Item::new(c.tr("取消", "Cancel"), Command::Cancel)],
         );
-        progress.account_wait = Some(Wait { id, _cancel: tx });
+        progress.account_wait = Some(Wait {
+            id,
+            _cancel: tx,
+            prompt: None,
+            opening: false,
+        });
         self.panel(events, progress)?;
         let task = thread::Builder::new()
             .name("skydive-account".into())
@@ -340,37 +385,56 @@ impl App {
         let Some(v) = &mut self.preview else {
             return Ok(());
         };
-        if v.panel
-            .account_wait
-            .as_ref()
-            .is_none_or(|wait| wait.id != id)
-        {
+        let Some(wait) = v.panel.account_wait.as_mut().filter(|wait| wait.id == id) else {
             // Late completions must not reopen a dismissed panel or
             // replace a newer account selection with stale information.
             return Ok(());
-        }
+        };
         let c = &self.controls;
-        let cancel = Item::new(c.tr("取消", "Cancel"), Command::Cancel);
-        let mut next = match update {
-            Update::Browser => panel(
-                c.tr("请在浏览器中完成登录", "Finish sign-in in your browser"),
-                vec![cancel],
-            ),
-            Update::Device { code, uri } => panel(
-                &format!("{}   {code}", c.tr("设备码", "Device code")),
-                vec![
-                    cancel,
-                    Item {
-                        label: uri,
-                        ..Item::default()
-                    },
-                ],
-            ),
+        let notice = match update {
+            Update::Prompt(prompt) => {
+                wait.prompt = Some(prompt);
+                ""
+            }
+            Update::Opened(ok) => {
+                wait.opening = false;
+                if ok {
+                    c.tr("已请求打开浏览器", "Browser requested")
+                } else {
+                    c.tr("无法打开浏览器", "Browser unavailable")
+                }
+            }
+            Update::Copied(true) => c.tr("已复制", "Copied"),
+            Update::Copied(false) => c.tr("复制失败", "Copy failed"),
             Update::Finished(Ok((state, usage))) => {
                 return self.panel(events, menu(c, state, usage));
             }
             Update::Finished(Err(error)) => return self.skydive_problem(events, error),
         };
+        // The challenge is never part of a command, accelerator or
+        // remote status. Only an explicit local choice can copy the short
+        // code. The private device credential stays in the OAuth worker.
+        let mut rows = vec![];
+        let title = match wait.prompt.as_ref() {
+            Some(Prompt::Browser { .. }) => c
+                .tr("请在浏览器中完成登录", "Finish sign-in in your browser")
+                .to_owned(),
+            Some(Prompt::Device {
+                verification_uri,
+                user_code,
+            }) => {
+                rows.push(item(c.tr("复制设备码", "Copy code"), Action::CopyCode));
+                rows.push(Item {
+                    label: verification_uri.to_string(),
+                    ..Item::default()
+                });
+                format!("{}   {user_code}", c.tr("设备码", "Device code"))
+            }
+            None => return Ok(()),
+        };
+        rows.insert(0, item(c.tr("打开浏览器", "Open browser"), Action::Open));
+        rows.push(Item::new(c.tr("取消", "Cancel"), Command::Cancel));
+        let mut next = panel(&format!("{title}   {notice}"), rows);
         next.account_wait = v.panel.account_wait.take();
         self.panel(events, next)
     }
@@ -466,6 +530,8 @@ mod tests {
         loading.account_wait = Some(Wait {
             id: 1,
             _cancel: keep,
+            prompt: None,
+            opening: false,
         });
         let mut challenge = panel("verify", vec![]);
         challenge.account_wait = loading.account_wait.take();
