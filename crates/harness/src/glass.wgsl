@@ -739,6 +739,14 @@ fn timelineIcon(p: vec2f) -> f32 {
     return max(1.5 - length(p), min(min(rail, nodes), min(outer, middle)));
 }
 
+// Both floating headers sit above the card in the same desktop texture.
+// Bend the sample over a shorter distance at these small rounded ends.
+// Live popups get their blur from the compositor and have no local sample.
+fn headerLight(p: vec2f, uv: vec2f, n: vec2f, d: f32) -> vec3f {
+    if u.desktopBlend > .5 { return vec3f(0.); }
+    return behind(uv - (n * bell(d / 3.5) * 6. + p * .02) * u.scale / u.pixels);
+}
+
 // The navigation lens and the two action lenses share the card's
 // contrast mask. Their silhouettes also bound the native input region.
 // The counter can grow without displacing the arrows or the actions.
@@ -796,11 +804,7 @@ fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
     if mask { return vec4f(coverage); }
     let uv = pixel / u.pixels;
     let n = normal / max(.001, length(normal));
-    var transmitted = vec3f(0.);
-    if u.desktopBlend < .5 {
-        // The smaller lens rolls off over a shorter distance than the card.
-        transmitted = behind(uv - (n * bell(d / 3.5) * 6. + p * .02) * u.scale / u.pixels);
-    }
+    let transmitted = headerLight(p, uv, n, d);
     let base = vec4f(transmitted, 1.) * select(.88, 0., u.desktopBlend > .5);
     var lens = polishedRim(base, p, n, d, vec3f(0.));
     lens = coat(lens, vec3f(.86,.93,1.), .065 + .17 * hover);
@@ -823,10 +827,12 @@ fn pageStrip(p: vec2f, uv: vec2f) -> vec4f {
     if d > 1. { return vec4f(0.); }
     let pearl = vec3f(.94,.98,1.);
     let inkBlue = vec3f(.065,.11,.25);
-    let n = normal / max(.001,length(normal));
-    var lens = vec4f(0.);
-    if u.desktopBlend < .5 { lens = vec4f(behind(uv),1.) * .85; }
-    lens = polishedRim(coat(lens,inkBlue,.18),p,n,d,vec3f(0.));
+    let n = normal / max(.001, length(normal));
+    // Keep the gaps as clear as the card. Only the little squares need
+    // a dark return for contrast on white, so confine it to their edges.
+    let transmitted = headerLight(p, uv, n, d);
+    let base = vec4f(transmitted, 1.) * select(.88, 0., u.desktopBlend > .5);
+    var lens = polishedRim(base, p, n, d, vec3f(0.));
     let slot = clamp(floor((p.x + width) / u.pages.w), 0., u.pages.x - 1.);
     let local = p - vec2f((slot + .5) * u.pages.w - width, 0.);
     let clipped = (slot == 0. && (u32(u.pages.z) & 1u) != 0u) ||

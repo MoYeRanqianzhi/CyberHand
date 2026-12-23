@@ -561,6 +561,63 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Rgba8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let scale = 1.5;
+    let (w, h) = ((crate::show::WIDTH * scale) as u32, 216);
+    let mut line = Line::new(w, scale);
+    line.width = w;
+    line.height = h;
+    line.mask = vec![0; (w * h) as usize];
+    let white = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![255; 4],
+    };
+    let renderer = Renderer::new(gpu, &line, &white);
+    for blend in [DesktopBlend::Live, DesktopBlend::Alpha] {
+        let mut frame = Frame {
+            scale,
+            blend,
+            info: [1., 0.],
+            exhibit: [-1., 0., 0., 0.],
+            ..Default::default()
+        };
+        let height = if frame.live() { h * 2 } else { h };
+        let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, height, format);
+        // Two notices leave a gap at the center. With overflow the selected
+        // square sits there, so sample half a cell to its right instead.
+        for (count, index, gap, selected_x) in [(2, 1, 0., 11.), (40, 20, 11., 0.)] {
+            frame.pages = crate::placement::Pages { index, count };
+            let image = target.draw(&renderer, &frame)?;
+            let pixel = |dx: f32, y: f32| {
+                let x = (w as f32 * 0.5 + dx * scale) as u32;
+                let i = (4 * ((y * scale) as u32 * w + x)) as usize;
+                &image[i..i + 4]
+            };
+            // Compare both premultiplied color and coverage. A dark wash dims
+            // sampled white and also obscures a native compositor's blur.
+            let clear = pixel(gap, 15.);
+            let body = pixel(gap, 80.);
+            assert!(
+                clear.iter().zip(body).all(|(a, b)| a.abs_diff(*b) <= 2),
+                "{count} pages: strip {clear:?}, card {body:?}"
+            );
+            assert!(pixel(gap, 4.)[3] > 75);
+            let selected = pixel(selected_x, 15.);
+            assert!(selected[3] > 225 && selected[2] > selected[0]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn history_lenses_keep_their_gaps_and_follow_local_contrast() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
