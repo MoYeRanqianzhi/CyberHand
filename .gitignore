@@ -1,0 +1,9 @@
+# Private session notes, rendered frames, simulation caches and local masters.
+/.agents/**/*.local.*
+/.agents/**/*.local
+/.worktrees/
+/.cache/
+/.venv/
+/node_modules/
+/release/*-4K.*
+__pycache__/
