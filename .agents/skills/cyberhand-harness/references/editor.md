@@ -84,7 +84,9 @@ Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Le
 
 Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files or paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
-Press Left in an empty editor to see the latest model message. Click the list icon between the arrows for the timeline. Click **Quote** on a past message or use the same `attach` shortcut while a card or timeline row has focus. A quote behaves like one file in the draft, including while recording. On submission a card contributes its text, table, choices and file names, plus one image part for any saved preview. Attach the actual files separately if needed. A speech quote contributes only its script.
+Press Left in an empty editor to see the latest model message. Use the arrows above the card to browse. Click the vertical timeline icon between them or press Esc to open the timeline. Recorded speech also has a **Play** button beside **Quote**.
+
+Click **Quote** above a past message or use the same `attach` shortcut while a card or timeline row has focus. A quote behaves like one file in the draft, including while recording. On submission a card contributes its text, table, choices and file names, plus one image part for any saved preview. Attach the actual files separately if needed. A speech quote contributes only its script.
 
 On X11, direct file selection requires the active view to offer local file URIs through PRIMARY. For Thunar and PCManFM, use a file manager action with `cyberhand-harness attach --focus -- %F` or copy and paste explicitly. Pass each file as a separate argument.
 

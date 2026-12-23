@@ -609,6 +609,15 @@ fn history_lenses_keep_their_gaps_and_follow_local_contrast() -> Result<()> {
         if blend == DesktopBlend::Live {
             // The system compositor colors the entire stroke in real time.
             assert!((17..30).all(|y| alpha(400, h + y) == 255));
+            // Check the coverage mask rather than the tinted button.
+            // At 1x the ring must stay open and the rail must still reach
+            // both events. Three disconnected bullets would fail here.
+            assert_eq!(alpha(73, h + 23), 0);
+            assert!(
+                [16, 18, 20, 25, 27, 29]
+                    .iter()
+                    .all(|&y| alpha(73, h + y) > 128)
+            );
         } else {
             assert!(card[at(400, 18) * 4] > 220 && card[at(400, 28) * 4] < 36);
         }

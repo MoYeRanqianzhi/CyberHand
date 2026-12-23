@@ -726,6 +726,19 @@ fn options(q: vec2f, base: vec4f, rows: f32, preview: bool) -> vec4f {
     return layer;
 }
 
+// Echo the timeline's vertical rail. Alternating the event marks keeps
+// the small silhouette distinct from a bulleted list and from the row
+// of live page markers. Cut the center out of the whole shape so neither
+// the rail nor a branch fills the ring at the smallest display scale.
+fn timelineIcon(p: vec2f) -> f32 {
+    let end = vec2f(p.x, abs(p.y) - 6.5);
+    let rail = max(abs(p.x) - .75, end.y);
+    let nodes = min(length(end) - 1.9, length(p) - 3.1);
+    let outer = segment(end, vec2f(0.), vec2f(6.9, 0.)) - .8;
+    let middle = segment(p, vec2f(-6.9, 0.), vec2f(0.)) - .8;
+    return max(1.5 - length(p), min(min(rail, nodes), min(outer, middle)));
+}
+
 // The navigation lens and the two action lenses share the card's
 // contrast mask. Their silhouettes also bound the native input region.
 // The counter can grow without displacing the arrows or the actions.
@@ -754,16 +767,15 @@ fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
         let dx = point.x - u.history.x;
         let col = clamp(floor(dx / (2.*radius)), 0., 2.) - 1.;
         let pt = vec2f(dx - (3. + col * 2.)*radius, p.y);
-        let isList = col == 0.;
-        let enabled = isList || (u32(u.exhibit.w) & select(1u, 2u, col > 0.)) != 0u;
-        let index = select(select(10., 11., col > 0.), 8., isList);
+        let timeline = col == 0.;
+        let enabled = timeline || (u32(u.exhibit.w) & select(1u, 2u, col > 0.)) != 0u;
+        let index = select(select(10., 11., col > 0.), 8., timeline);
         if enabled && u.exhibit.y == index { hover = inside(length(pt) - 13.); }
-        var glyph = segment(vec2f(pt.x * col, abs(pt.y)), vec2f(-2.3, 4.6), vec2f(2.3, 0.)) - .96;
-        if isList {
-            let line = pt - vec2f(0., clamp(round(pt.y / 5.), -1., 1.) * 5.);
-            let node = length(line + vec2f(5.8, 0.)) - 1.24;
-            let bar = segment(line, vec2f(-1.9, 0.), vec2f(6., 0.)) - .82;
-            glyph = min(node, bar);
+        var glyph: f32;
+        if timeline {
+            glyph = timelineIcon(pt);
+        } else {
+            glyph = segment(vec2f(pt.x * col, abs(pt.y)), vec2f(-2.3, 4.6), vec2f(2.3, 0.)) - .96;
         }
         let divider = box(vec2f(dx - radius * 6., p.y), vec2f(.48, 7.), .48);
         coverage = max(max(coverage * .90, inside(divider)*.20),
