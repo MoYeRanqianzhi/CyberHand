@@ -1815,6 +1815,152 @@ mod skydive_call {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires isolated Xvfb, holds F8, Ctrl and the left button"]
+    async fn skydive_interrupted_drag_and_untrusted_batch_never_replay() -> Result<()> {
+        use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+        let _lease = DESKTOP.lock().await;
+        let held = xvfb_f8()?;
+        let (conn, root, _) = xvfb_key(0xffc5)?;
+        let pointer = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?);
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let remote = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            let key =
+                json!({"id":"f8","op":"ready","command":{"type":"computer.hold","character":"f8"}});
+            // Even a valid first instruction must be rejected if a later
+            // delta is malformed. No partial key transition may escape.
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":1,"updates":[key,
+                        {"id":"bad","op":"delta","field":"points","append":"1,2"}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(
+                peer.rx.recv().await.context("missing nack")?["type"] == "computer.input.nack"
+                    && !held()?
+            );
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":2,"updates":[key,
+                {"id":"mod","op":"ready","command":{"type":"computer.hold","key":"control"}},
+                {"id":"drag","op":"ready","command":{"type":"computer.drag","from":[120,168]}}
+            ]}).to_string()).await?;
+            let first = peer.rx.recv().await.context("missing holds")?;
+            ensure!(
+                first["held_modifiers"] == json!(["ctrl"]) && held()?,
+                "{first}"
+            );
+            ensure!(first["results"][2]["timestamp"].is_u64());
+            ensure!(
+                pointer()?
+                    .mask
+                    .contains(KeyButMask::BUTTON1 | KeyButMask::CONTROL)
+            );
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":3,"updates":[
+                {"id":"move","op":"ready","command":{"type":"computer.move","x":{"relative":12},"y":{"relative":-9}}}
+            ]}).to_string()).await?;
+            ensure!(
+                peer.rx.recv().await.context("missing move")?["results"][0]["status"]
+                    == "succeeded"
+            );
+            let position = pointer()?;
+            ensure!((position.root_x, position.root_y) == (132, 159));
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":4,"updates":[
+                        {"id":"wait","op":"ready","command":{"type":"computer.wait","seconds":20}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            peer.dc.send_text(r#"{"type":"audio_clear"}"#).await?;
+            ensure!(rx.recv().await == Some("cut"));
+            let cut = peer.rx.recv().await.context("missing cancellation")?;
+            ensure!(
+                cut["results"][0]["code"] == "cancelled" && cut["held_modifiers"] == json!([]),
+                "{cut}"
+            );
+            ensure!(
+                !held()?
+                    && !pointer()?
+                        .mask
+                        .intersects(KeyButMask::BUTTON1 | KeyButMask::CONTROL)
+            );
+            // Redelivery of an old command can return only its original
+            // receipt. A stale batch introducing another ID must be nacked.
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":2,"updates":[key]}).to_string(),
+                )
+                .await?;
+            ensure!(
+                peer.rx.recv().await.context("missing duplicate")?["results"][0]["status"]
+                    == "succeeded"
+                    && !held()?
+            );
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":3,"updates":[
+                        {"id":"stale","op":"ready","command":{"type":"computer.hold","key":"f8"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(
+                peer.rx.recv().await.context("missing stale nack")?["type"]
+                    == "computer.input.nack"
+                    && !held()?
+            );
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":5,"updates":[
+                        {"id":"again","op":"ready","command":{"type":"computer.hold","key":"f8"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(peer.rx.recv().await.is_some() && held()?);
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":6,"updates":[
+                        {"id":"end","op":"ready","command":{"type":"computer.hangup"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(peer.rx.recv().await.is_some() && !held()?);
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(35), async {
+            tokio::try_join!(client, remote)
+        })
+        .await??;
+        ensure!(
+            report["completed"] == true && report["actions"] == 5,
+            "{report}"
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
     async fn skydive_barge_in_during_desktop_wait() -> Result<()> {

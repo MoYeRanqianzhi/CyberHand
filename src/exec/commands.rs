@@ -4,10 +4,14 @@
 mod drawing;
 
 use super::{Finish, Turn, memory};
-use crate::desktop::{Action, Point};
+use crate::desktop::{Action, Button, Desktop, InputSequence, Point};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::watch;
 
 // An evicted command ID would make an old click executable again. End the
@@ -19,27 +23,32 @@ const RECEIPT_BYTES: usize = 8 << 20;
 #[derive(serde::Serialize)]
 struct ResultItem<'a> {
     command_id: &'a str,
+    timestamp: u64,
     #[serde(flatten)]
     receipt: &'a Value,
 }
 
 /// Store only references in the outgoing batch. Hundreds of repeated
 /// inspections can otherwise expand one small packet into many megabytes.
-pub(super) struct ResultBatch<'a>(Vec<(&'a str, Arc<Value>)>);
+pub(super) struct ResultBatch<'a>(Vec<(&'a str, Arc<Value>, u64)>);
 
 impl ResultBatch<'_> {
     pub fn encoded(&self) -> impl Iterator<Item = Result<String>> {
-        self.0.iter().map(|(command_id, receipt)| {
+        self.0.iter().map(|(command_id, receipt, timestamp)| {
             Ok(serde_json::to_string(&ResultItem {
                 command_id,
+                timestamp: *timestamp,
                 receipt,
             })?)
         })
     }
 }
 
-#[derive(Default)]
-pub(super) struct Commands {
+pub(super) struct Commands<'d> {
+    input: Option<InputSequence<'d>>,
+    start: Instant,
+    frame: watch::Receiver<Option<Instant>>,
+    batch_seq: Option<u64>,
     call: bool,
     drawing: drawing::Drawing,
     active_task: Option<String>,
@@ -53,7 +62,12 @@ pub(super) struct Commands {
     inspection: Option<Arc<Value>>,
 }
 
-fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
+fn location(
+    c: &Value,
+    key: &str,
+    size: Point,
+    pointer: impl FnOnce() -> Result<Point>,
+) -> Result<Point> {
     let point = match c.get(key) {
         Some(v) => v,
         None if key != "to" => c,
@@ -70,6 +84,37 @@ fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
         .get("absolute")
         .map(|v| v.as_bool().context("invalid absolute flag"))
         .transpose()?;
+    let relative = c
+        .get("relative")
+        .map(|v| v.as_bool().context("invalid relative flag"))
+        .transpose()?;
+    let offset =
+        relative == Some(true) || x.get("relative").is_some() || y.get("relative").is_some();
+    if offset {
+        ensure!(
+            absolute != Some(true) && relative != Some(false),
+            "conflicting axis modes"
+        );
+        let origin = pointer()?;
+        let mut dest = origin;
+        for (i, v) in [x, y].into_iter().enumerate() {
+            let delta = if axes {
+                ensure!(v.get("absolute").is_none(), "mixed axes");
+                v["relative"].as_f64()
+            } else {
+                v.as_f64()
+            }
+            .context("missing relative axis")?;
+            dest[i] = origin[i]
+                .checked_add(delta.round() as i32)
+                .context("coordinate overflow")?;
+            ensure!(
+                (0..size[i]).contains(&dest[i]),
+                "relative movement outside display"
+            );
+        }
+        return Ok(dest);
+    }
     let mut xy = [0.; 2];
     for (i, v) in [x, y].into_iter().enumerate() {
         xy[i] = if axes {
@@ -99,18 +144,47 @@ fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
     Ok(p)
 }
 
-fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
-    ensure!(
-        c.get("relative").is_none_or(|v| v == false),
-        "relative movement is unsupported"
-    );
-    let button = || {
-        c.get("button")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map(|b| b.unwrap_or_default())
-    };
+fn button(c: &Value) -> Result<Button> {
+    Ok(c.get("button")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn key(c: &Value) -> Result<String> {
+    let value = ["key", "character", "name"]
+        .iter()
+        .find_map(|k| c[*k].as_str().filter(|s| !s.is_empty()))
+        .context("missing key")?;
+    let lower = value.to_ascii_lowercase();
+    Ok(lower
+        .split('+')
+        .map(|part| match part.trim() {
+            "cmd" | "command" | "win" | "meta" | "windows" => "super",
+            "option" => "alt",
+            "control" => "ctrl",
+            "arrowup" => "up",
+            "arrowdown" => "down",
+            "arrowleft" => "left",
+            "arrowright" => "right",
+            "return" => "enter",
+            "escape" => "esc",
+            "spotlight" => "super",
+            "" if value == " " => "space",
+            name => name,
+        })
+        .collect::<Vec<_>>()
+        .join("+"))
+}
+
+fn action(
+    kind: &str,
+    c: &Value,
+    size: Point,
+    pointer: impl Fn() -> Result<Point>,
+) -> Result<Action> {
+    let positioned = ["x", "y", "at"].iter().any(|k| c.get(k).is_some());
     let delta = |key: &str| -> Result<i32> {
         Ok(c.get(key)
             .map(|v| v.as_f64().context("invalid scroll delta"))
@@ -120,25 +194,33 @@ fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
     };
     let a = match kind {
         "move" => Action::Move {
-            at: location(c, "at", size)?,
+            at: location(c, "at", size, pointer)?,
         },
         "click" | "double" => {
-            let at = location(c, "at", size)?;
-            let button = button()?;
-            if kind == "double" {
+            let at = if positioned {
+                location(c, "at", size, pointer)?
+            } else {
+                pointer()?
+            };
+            let button = button(c)?;
+            ensure!(
+                c.get("count").is_none_or(|v| v == 1 || v == 2),
+                "invalid click count"
+            );
+            if kind == "double" || c["count"] == 2 {
                 Action::Double { at, button }
             } else {
                 Action::Click { at, button }
             }
         }
         "drag" => Action::Drag {
-            at: location(c, "from", size)?,
-            to: location(c, "to", size)?,
-            button: button()?,
+            at: location(c, "from", size, &pointer)?,
+            to: location(c, "to", size, pointer)?,
+            button: button(c)?,
         },
         "scroll" => {
-            let at = if ["x", "y", "at"].iter().any(|k| c.get(k).is_some()) {
-                Some(location(c, "at", size)?)
+            let at = if positioned {
+                Some(location(c, "at", size, pointer)?)
             } else {
                 None
             };
@@ -148,18 +230,22 @@ fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
                 dy: delta("dy")?,
             }
         }
-        "hotkey" | "press" => Action::Press {
-            key: ["key", "name", "character"]
-                .iter()
-                .find_map(|k| c[*k].as_str().filter(|s| !s.is_empty()))
-                .context("missing key")?
-                .into(),
-        },
+        "hotkey" | "press" => Action::Press { key: key(c)? },
         "text" => Action::Text {
             text: c["text"].as_str().context("missing text")?.into(),
         },
         "sleep" | "wait" => Action::Wait {
-            ms: c["ms"].as_u64().context("missing duration")?,
+            ms: match (c.get("ms"), c.get("seconds")) {
+                (Some(n), None) => n.as_u64().context("invalid duration")?,
+                (None, Some(n)) => (n
+                    .as_f64()
+                    .filter(|v| (0. ..=60.).contains(v))
+                    .context("invalid seconds")?
+                    * 1000.)
+                    .round() as u64,
+                (None, None) if kind == "wait" => 0,
+                _ => bail!("missing or ambiguous duration"),
+            },
         },
         _ => bail!("unsupported command"),
     };
@@ -167,7 +253,7 @@ fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
     Ok(a)
 }
 
-struct Update<'a> {
+pub(super) struct Update<'a> {
     wire: &'a Value,
     id: &'a str,
     op: &'a str,
@@ -216,18 +302,84 @@ fn cancelled() -> Arc<Value> {
     Arc::new(json!({"status":"failed","code":"cancelled"}))
 }
 
-impl Commands {
-    pub fn new(call: bool) -> Self {
+impl<'d> Commands<'d> {
+    pub fn new(call: bool, frame: watch::Receiver<Option<Instant>>) -> Self {
         Self {
             call,
-            ..Self::default()
+            start: Instant::now(),
+            frame,
+            input: None,
+            batch_seq: None,
+            active_task: None,
+            drawing: drawing::Drawing::default(),
+            receipts: HashMap::new(),
+            previews: HashMap::new(),
+            bytes: 0,
+            last_memory: None,
+            inspection: None,
         }
     }
 
     pub async fn interrupt(&mut self, turn: &Turn<'_>) -> Result<()> {
+        self.release()?;
         self.drawing
             .discard(turn.operator.desktop()?.capture_display(), None)
             .await
+    }
+
+    pub fn holding(&self) -> bool {
+        self.input.as_ref().is_some_and(InputSequence::active)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if let Some(input) = &self.input {
+            input.check()?;
+        }
+        Ok(())
+    }
+
+    pub fn modifiers(&self) -> Vec<&str> {
+        self.input
+            .iter()
+            .flat_map(InputSequence::keys)
+            .filter(|k| matches!(*k, "ctrl" | "alt" | "shift" | "super"))
+            .collect()
+    }
+
+    fn held(&mut self, desktop: &'d Desktop) -> Result<&mut InputSequence<'d>> {
+        if self.input.is_none() {
+            self.input = Some(desktop.input_sequence()?);
+        }
+        Ok(self.input.as_mut().unwrap())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if let Some(input) = &mut self.input {
+            input.release()?;
+        }
+        Ok(())
+    }
+
+    // Ordered delivery allows a single forward sequence. Known command
+    // IDs are safe to repeat, but a stale batch cannot introduce a new ID.
+    pub fn accept<'a>(&mut self, batch: &'a Value) -> Result<Vec<Update<'a>>> {
+        let parsed = updates(&batch["updates"])?;
+        if let Some(seq) = batch.get("batch_seq") {
+            let seq = seq.as_u64().context("invalid batch sequence")?;
+            if self.batch_seq.is_some_and(|last| seq <= last) {
+                ensure!(
+                    parsed.iter().all(|u| self.receipts.contains_key(u.id)),
+                    "stale command batch"
+                );
+            } else {
+                self.batch_seq = Some(seq);
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn timestamp(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
     }
 
     pub async fn label(&mut self, turn: &Turn<'_>, event: &Value) -> Result<()> {
@@ -253,8 +405,8 @@ impl Commands {
 
     pub async fn apply<'a>(
         &mut self,
-        turn: &mut Turn<'_>,
-        input: &'a Value,
+        turn: &mut Turn<'d>,
+        input: Vec<Update<'a>>,
         generation: &mut watch::Receiver<u64>,
         epoch: u64,
     ) -> Result<(ResultBatch<'a>, Option<Finish>)> {
@@ -267,7 +419,7 @@ impl Commands {
             op,
             kind,
             command: c,
-        } in updates(input)?
+        } in input
         {
             if matches!(op, "begin" | "delta") {
                 if !self.receipts.contains_key(id) {
@@ -298,7 +450,7 @@ impl Commands {
                 continue;
             }
             if let Some(saved) = self.receipts.get(id) {
-                results.push((id, saved.clone()));
+                results.push((id, saved.clone(), self.timestamp()));
                 continue;
             }
             // One gate covers desktop input, task memory and termination.
@@ -317,8 +469,11 @@ impl Commands {
                     result = self.execute(turn, kind, c, size) => result?,
                 }
             };
+            if receipt["status"] != "succeeded" || completed.is_some() {
+                self.release()?;
+            }
             finish = completed.or_else(|| self.remember(id, receipt.clone()));
-            results.push((id, receipt));
+            results.push((id, receipt, self.timestamp()));
             if finish.is_some() {
                 break;
             }
@@ -328,14 +483,69 @@ impl Commands {
 
     async fn execute(
         &mut self,
-        turn: &mut Turn<'_>,
+        turn: &mut Turn<'d>,
         kind: &str,
         c: &Value,
         size: Point,
     ) -> Result<(Arc<Value>, Option<Finish>)> {
         let mut finish = None;
         let mut receipt = json!({"status":"succeeded"});
+        let desktop = turn.operator.desktop()?;
+        if kind != "release" {
+            self.check()?;
+        }
+        if matches!(
+            kind,
+            "hold" | "press" | "hotkey" | "text" | "move" | "drag" | "click" | "double" | "scroll"
+        ) {
+            // Waiting for the first picture must leave the media loop
+            // runnable. Check again for each command after a long sleep.
+            let frame = &mut self.frame;
+            let fresh = tokio::time::timeout(
+                Duration::from_secs(2),
+                frame.wait_for(|last| last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))),
+            )
+            .await;
+            if !matches!(fresh, Ok(Ok(_))) {
+                return Ok((
+                    Arc::new(json!({"status":"failed","code":"stale_frame"})),
+                    None,
+                ));
+            }
+        }
         match kind {
+            "hold" => {
+                let name = key(c)?;
+                self.held(desktop)?.hold(&name).await?;
+                turn.actions += 1;
+                turn.session.record("action", "hold key")?;
+            }
+            "drag" if c.get("to").is_none() => {
+                let at = if c.get("from").is_some() {
+                    location(c, "from", size, || desktop.pointer_position())?
+                } else if ["x", "y", "at"].iter().any(|k| c.get(k).is_some()) {
+                    location(c, "at", size, || desktop.pointer_position())?
+                } else {
+                    desktop.pointer_position()?
+                };
+                self.held(desktop)?.drag(at, button(c)?).await?;
+                turn.actions += 1;
+                turn.session.record("action", "begin drag")?;
+            }
+            "release" => {
+                if c.get("button").is_some() {
+                    self.held(desktop)?.release_button(button(c)?)?;
+                } else if ["key", "character", "name"]
+                    .iter()
+                    .any(|k| c.get(k).is_some())
+                {
+                    self.held(desktop)?.release_key(&key(c)?)?;
+                } else {
+                    self.release()?;
+                }
+                turn.actions += 1;
+                turn.session.record("action", "release input")?;
+            }
             "inspect" => {
                 if self.inspection.is_none() {
                     receipt["output"] =
@@ -410,7 +620,22 @@ impl Commands {
                     message: message.into(),
                 });
             }
-            _ => match action(kind, c, size) {
+            _ => match action(kind, c, size, || desktop.pointer_position()) {
+                Ok(Action::Wait { ms }) if self.holding() => {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+                    loop {
+                        tokio::time::sleep_until(
+                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+                        )
+                        .await;
+                        self.check()?;
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    turn.actions += 1;
+                    turn.session.record("action", "wait with held input")?;
+                }
                 Ok(a) => turn.act(serde_json::to_value(a)?).await?,
                 Err(_) => {
                     let (code, message) = if kind == "confirm" {
@@ -443,7 +668,7 @@ mod tests {
 
     #[test]
     fn full_ledgers_hand_back_control_without_evicting_earlier_results() {
-        let mut commands = Commands::default();
+        let mut commands = Commands::new(false, watch::channel(None).1);
         let first = Arc::new(json!({"status":"failed","code":"cancelled"}));
         assert!(commands.remember("old", first.clone()).is_none());
         commands.bytes = RECEIPT_BYTES - 1;
@@ -457,7 +682,15 @@ mod tests {
 
     #[test]
     fn points_have_no_implicit_origin() {
-        let pos = |c: Value| location(&c, "at", [640, 480]);
+        let pos = |c: Value| location(&c, "at", [640, 480], || Ok([48, 72]));
+        assert_eq!(
+            pos(json!({"relative":true,"x":-8,"y":7})).unwrap(),
+            [40, 79]
+        );
+        assert_eq!(
+            pos(json!({"x":{"relative":4},"y":{"relative":-2}})).unwrap(),
+            [52, 70]
+        );
         assert_eq!(pos(json!({"at":{"x":0.5,"y":0.25}})).unwrap(), [320, 120]);
         assert_eq!(pos(json!({"at":[1,1]})).unwrap(), [639, 479]);
         assert_eq!(
@@ -473,7 +706,7 @@ mod tests {
         ] {
             assert!(pos(bad).is_err());
         }
-        assert!(action("drag", &json!({"x":0,"y":0}), [640, 480]).is_err());
+        assert!(action("drag", &json!({"x":0,"y":0}), [640, 480], || Ok([0, 0])).is_err());
     }
 
     #[test]

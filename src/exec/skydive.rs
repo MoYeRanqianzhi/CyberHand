@@ -125,7 +125,10 @@ async fn negotiate(turn: &Turn<'_>, pc: &RTCPeerConnection, call: bool) -> Resul
     let answer=turn.request.client.signal(&turn.session.id, json!({
         "session":{"type":"skydive","model":turn.request.client.model(),"context":context,
             "computer":{"platform":std::env::consts::OS,"command_extensions":["hangup"],"inspect":true,
-                "drawing":{"supported":["ink","annotations.clear"]},"previews":["label_text"]}},
+                "drawing":{"supported":["ink","annotations.clear"]},"previews":["label_text"],
+                "timing":{"sleep_mode":"relative","client_monotonic":true,"client_action_freshness":true},
+                "keyboard":{"keys":(1..=12).map(|i| format!("f{i}")).collect::<Vec<_>>(),
+                    "symbolic_hotkeys":["spotlight"]}}},
         "transport":{"type":"webrtc","dcid":0,"sdp":local.sdp}
     })).await?;
     let remote = answer["session"]["id"]
@@ -161,10 +164,13 @@ async fn send_encoded(dc: &RTCDataChannel, data: String) -> Result<()> {
 // Assemble only complete, already serialized results. Include the UUID,
 // delimiters and JSON escaping in the channel limit. At most one finished
 // packet and the next result are staged while SCTP accepts the write.
-#[derive(Default)]
-struct Packet(String);
+struct Packet(String, String);
 
 impl Packet {
+    fn new(modifiers: Vec<&str>) -> Self {
+        Self(String::new(), json!(modifiers).to_string())
+    }
+
     fn push(&mut self, item: &str) -> Result<Option<String>> {
         let full = if self.0.len() + item.len() + 3 > MAX_EVENT {
             self.finish()
@@ -173,8 +179,9 @@ impl Packet {
         };
         if self.0.is_empty() {
             self.0 = format!(
-                r#"{{"type":"computer.command.results","event_id":"{}","results":["#,
-                Uuid::new_v4()
+                r#"{{"type":"computer.command.results","event_id":"{}","held_modifiers":{},"results":["#,
+                Uuid::new_v4(),
+                self.1
             );
         } else {
             self.0.push(',');
@@ -243,11 +250,20 @@ async fn events(
         .await?;
     }
     let duplex = call.is_some();
+    let (latest, frame) = watch::channel(None);
     let commands = async {
-        let mut state = Commands::new(duplex);
+        let mut state = Commands::new(duplex, frame);
         let mut review = None;
         loop {
-            let (epoch, v) = rx.recv().await.context("Skydive channel closed")?;
+            // A held chord cannot outlive a lost source window, changed
+            // focus or human takeover while the peer is thinking.
+            let (epoch, v) = tokio::select! {
+                event=rx.recv()=>event.context("Skydive channel closed")?,
+                _=tokio::time::sleep(Duration::from_millis(50)), if state.holding()=>{
+                    state.check()?;
+                    continue;
+                }
+            };
             match v["type"].as_str().unwrap() {
                 "session.created" => bail!("duplicate Skydive session creation"),
                 "audio_clear" => state.interrupt(turn).await?,
@@ -256,9 +272,18 @@ async fn events(
                 }
                 "computer.commands" => {
                     ensure!(review.is_none(), "desktop control is paused for review");
-                    let (results, finish) =
-                        state.apply(turn, &v["updates"], generation, epoch).await?;
-                    let mut packet = Packet::default();
+                    let Ok(batch) = state.accept(&v) else {
+                        state.interrupt(turn).await?;
+                        send(
+                            dc,
+                            json!({"type":"computer.input.nack","nack":"invalid or stale batch",
+                            "held_modifiers":state.modifiers()}),
+                        )
+                        .await?;
+                        continue;
+                    };
+                    let (results, finish) = state.apply(turn, batch, generation, epoch).await?;
+                    let mut packet = Packet::new(state.modifiers());
                     for item in results.encoded() {
                         if let Some(data) = packet.push(&item?)? {
                             turn.operator.stop_token().check()?;
@@ -302,7 +327,7 @@ async fn events(
                 None => std::future::pending().await,
             }
         } => result,
-        r=video::stream(source,track,frames)=>r,
+        r=video::stream(source,track,frames,latest)=>r,
         r=commands=>r,
     }
 }
@@ -485,7 +510,7 @@ mod tests {
 
     #[test]
     fn split_escaped_receipts_without_dropping_or_reordering_any() -> Result<()> {
-        let mut packet = Packet::default();
+        let mut packet = Packet::new(vec!["ctrl", "alt"]);
         let mut events = vec![];
         for i in 0..30 {
             let item = json!({"command_id":i,"output":"中\"\n".repeat(1000)});

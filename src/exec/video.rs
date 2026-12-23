@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::MissedTickBehavior,
 };
 use webrtc::{
@@ -84,6 +84,7 @@ pub(super) async fn stream(
     source: CaptureSource,
     track: &TrackLocalStaticRTP,
     frames: &Cell<usize>,
+    latest: watch::Sender<Option<Instant>>,
 ) -> Result<super::Finish> {
     let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -125,6 +126,7 @@ pub(super) async fn stream(
         if track.all_binding_paused().await {
             continue;
         }
+        let requested = Instant::now();
         let timestamp =
             (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
         let (reply, frame) = oneshot::channel();
@@ -160,6 +162,9 @@ pub(super) async fn stream(
             }
         }
         frames.set(frames.get() + 1);
+        // Only a complete, written access unit can establish freshness.
+        // A slow capture counts against the age of this observation.
+        latest.send_replace(Some(requested));
     }
     worker.await.context("screen encoder thread failed")??;
     anyhow::bail!("screen encoder disconnected")
