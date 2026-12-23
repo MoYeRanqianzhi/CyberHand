@@ -808,6 +808,27 @@ async fn connect(
     Ok(finish)
 }
 
+// Keep the loopback service on loopback interfaces. The same bindings
+// apply to both transports. ICE needs a local TCP candidate to dial a
+// passive remote one when no UDP route is available.
+fn transport(host: Option<&str>) -> PeerConnectionBuilder<&'static str> {
+    let addresses = match host {
+        Some("[::1]") => vec!["[::1]:0"],
+        Some(host)
+            if host == "localhost"
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback()) =>
+        {
+            vec!["127.0.0.1:0"]
+        }
+        _ => vec!["0.0.0.0:0", "[::]:0"],
+    };
+    PeerConnectionBuilder::new()
+        .with_udp_addrs(addresses.clone())
+        .with_tcp_addrs(addresses)
+}
+
 pub(super) async fn run(
     turn: &mut Turn<'_>,
     link: &mut Option<Connection>,
@@ -841,24 +862,7 @@ pub(super) async fn run(
     }
     let screen = video::Screen::new(media_track("screen", RtpCodecKind::Video, codec));
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    // A loopback endpoint should see only loopback candidates. Wildcard
-    // binds enumerate routable addresses for remote deployments without
-    // contacting public discovery servers.
-    let endpoint = turn.request.client.endpoint();
-    let addresses = match endpoint.host_str() {
-        Some("[::1]") => vec!["[::1]:0"],
-        Some(host)
-            if host == "localhost"
-                || host
-                    .parse::<std::net::Ipv4Addr>()
-                    .is_ok_and(|ip| ip.is_loopback()) =>
-        {
-            vec!["127.0.0.1:0"]
-        }
-        _ => vec!["0.0.0.0:0", "[::]:0"],
-    };
-    let pc = PeerConnectionBuilder::new()
-        .with_udp_addrs(addresses)
+    let pc = transport(turn.request.client.endpoint().host_str())
         .with_handler(signal.clone())
         .with_media_engine(media)
         .with_interceptor_registry(screen.register(registry))
@@ -886,6 +890,66 @@ pub(super) async fn run(
 mod tests {
     use super::*;
 
+    // The answerer cannot initiate ICE checks against the stripped offer.
+    // Receiving the first event therefore requires an outbound TCP dial.
+    #[tokio::test]
+    async fn skydive_dials_a_passive_tcp_only_answer() -> Result<()> {
+        let signals = || {
+            Arc::new(Signals {
+                gathered: Notify::new(),
+                failed: mpsc::channel(1).0,
+                voice: std::sync::Mutex::new(None),
+            })
+        };
+        let local = signals();
+        let remote = signals();
+        let pc = transport(Some("localhost"))
+            .with_handler(local.clone())
+            .build()
+            .await?;
+        let peer = PeerConnectionBuilder::new()
+            .with_tcp_addrs(vec!["127.0.0.1:0"])
+            .with_handler(remote.clone())
+            .build()
+            .await?;
+        let result = timeout(Duration::from_secs(10), async {
+            let client = control_channel(&pc).await?;
+            let server = control_channel(&peer).await?;
+            pc.set_local_description(pc.create_offer(None).await?).await?;
+            local.gathered.notified().await;
+            let offer = pc.local_description().await.context("no offer")?.sdp;
+            let candidates = |line: &&str| line.starts_with("a=candidate:");
+            let offered: Vec<_> = offer.lines().filter(candidates).collect();
+            ensure!(offered.iter().all(|line| line.contains(" 127.0.0.1 ")));
+            for protocol in ["udp", "tcp"] {
+                ensure!(offered.iter().any(|line|line.split_whitespace().nth(2)
+                    .is_some_and(|p|p.eq_ignore_ascii_case(protocol))), "no {protocol} candidate");
+            }
+            let stripped = offer.split_inclusive('\n').filter(|line| !candidates(line)).collect();
+            peer.set_remote_description(RTCSessionDescription::offer(stripped)?).await?;
+            peer.set_local_description(peer.create_answer(None).await?).await?;
+            remote.gathered.notified().await;
+            let answer = peer.local_description().await.context("no answer")?.sdp;
+            // A TCP listener advertises both active and passive roles.
+            // Forward only the passive candidate, just like a fixed server.
+            let answer: String = answer.split_inclusive('\n')
+                .filter(|line| !candidates(line) || line.contains("tcptype passive"))
+                .collect();
+            ensure!(answer.contains("tcptype passive"));
+            pc.set_remote_description(RTCSessionDescription::answer(answer)?).await?;
+            ensure!(matches!(server.poll().await,Some(DataChannelEvent::OnOpen)));
+            server.send_text("ready").await?;
+            ensure!(matches!(client.poll().await,Some(DataChannelEvent::OnOpen)));
+            ensure!(matches!(client.poll().await,Some(DataChannelEvent::OnMessage(msg)) if msg.data[..]==*b"ready"));
+            client.send_text("received").await?;
+            ensure!(matches!(server.poll().await,Some(DataChannelEvent::OnMessage(msg)) if msg.data[..]==*b"received"));
+            Ok(())
+        }).await;
+        pc.close().await?;
+        peer.close().await?;
+        result.context("ICE-TCP channel timeout")?
+    }
+
     // Exercise channel registration without a desktop. Let the other
     // stack send its first JSON frame and a full-size second event,
     // and wait for SCTP acknowledgements before the first local poll.
@@ -901,8 +965,7 @@ mod tests {
             failed: mpsc::channel(1).0,
             voice: std::sync::Mutex::new(None),
         });
-        let pc = PeerConnectionBuilder::new()
-            .with_udp_addrs(vec!["127.0.0.1:0"])
+        let pc = transport(Some("127.0.0.1"))
             .with_handler(signal.clone())
             .build()
             .await?;
