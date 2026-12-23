@@ -1,9 +1,12 @@
 //! Click-through annotation layers in physical pixels on a single display.
 //! Drawing, selection and erasure operate on off-screen ink only. Nothing
 //! reads the underlying desktop, changes the OS clipboard or injects input.
+mod hover;
 use super::{Wake, Window, render};
 use crate::desktop::{Display, Point, Region};
 use anyhow::{Context, Result, ensure};
+pub(super) use hover::Click;
+use hover::{Controls, Hover};
 use std::{
     sync::{
         Arc, Mutex, Weak,
@@ -370,8 +373,13 @@ impl Canvas {
     }
 }
 
+enum Change {
+    Paint(Option<Raster>, Option<Controls>),
+    Enable(bool),
+}
+
 struct Update {
-    image: Option<Raster>,
+    change: Change,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -398,7 +406,7 @@ impl Annotations {
         let worker = thread::Builder::new()
             .name("desktop-annotations".into())
             .spawn(move || {
-                let mut window = match Surface::open(&target) {
+                let mut surface = match Surface::open(&target) {
                     Ok(window) => window,
                     Err(error) => {
                         let _ = started.send(Err(error));
@@ -408,15 +416,21 @@ impl Annotations {
                 if started.send(Ok(())).is_err() {
                     return;
                 }
+                let mut controls = Button::default();
                 loop {
                     match rx.try_recv() {
-                        Ok(Update { image, reply }) => {
+                        Ok(Update { change, reply }) => {
                             if !reply.is_closed() {
-                                let _ = reply.send(window.paint(&target, image));
+                                let result = controls.apply(&mut surface, &target, change);
+                                let _ = reply.send(result);
                             }
                         }
                         Err(mpsc::TryRecvError::Empty) => {
-                            if window.wait(&signal).is_err() {
+                            if let Some(h) = &mut controls.hover {
+                                if h.wait(&signal, &target).is_err() {
+                                    controls.hover = None;
+                                }
+                            } else if surface.wait(&signal).is_err() {
                                 return;
                             }
                         }
@@ -436,6 +450,30 @@ impl Annotations {
     /// Composite layers from back to front in one update. An empty slice
     /// hides the window. No borrowed bitmap survives a cancelled update.
     pub async fn present(&mut self, layers: &[&Canvas]) -> Result<()> {
+        self.render(layers, None).await
+    }
+
+    /// Present individually dismissible drawings. On Windows and X11
+    /// with pointer tracking, hovering reveals a small close control.
+    /// Its callback runs on the event thread and must not block. The host
+    /// validates the ID, removes the layer and presents the remaining ink.
+    /// Supply a keyboard alternative on desktops without hover support.
+    pub async fn present_dismissible(
+        &mut self,
+        layers: &[&Canvas],
+        dismiss: impl Fn(LayerId) + Send + 'static,
+    ) -> Result<()> {
+        self.render(layers, Some(Controls::new(layers, dismiss)))
+            .await
+    }
+
+    /// Suspend the button before sending pointer input. Ink stays
+    /// visible. Re-enabling waits for fresh motion before showing it.
+    pub async fn enable_controls(&mut self, enabled: bool) -> Result<()> {
+        self.submit(Change::Enable(enabled)).await
+    }
+
+    async fn render(&mut self, layers: &[&Canvas], controls: Option<Controls>) -> Result<()> {
         ensure!(
             layers.iter().all(|c| c.size == self.display.size()),
             "annotation display changed"
@@ -453,11 +491,16 @@ impl Annotations {
         } else {
             None
         };
+        let controls = controls.filter(|_| image.is_some());
+        self.submit(Change::Paint(image, controls)).await
+    }
+
+    async fn submit(&mut self, change: Change) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.tx
             .as_ref()
             .unwrap()
-            .try_send(Update { image, reply })
+            .try_send(Update { change, reply })
             .map_err(|_| anyhow::anyhow!("annotation surface is unavailable"))?;
         self.wake.notify();
         result.await.context("annotation window closed")?
@@ -471,6 +514,49 @@ impl Drop for Annotations {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+// An unavailable button must leave the ink transparent and the host's
+// keyboard controls usable. In particular, Wayland never opens an X11
+// window or requests a second screen capture just to observe the pointer.
+#[derive(Default)]
+struct Button {
+    hover: Option<Hover>,
+    suspended: bool,
+}
+
+impl Button {
+    fn apply(&mut self, surface: &mut Surface, display: &Display, change: Change) -> Result<()> {
+        match change {
+            Change::Enable(enabled) => {
+                self.suspended = !enabled;
+                if let Some(h) = &mut self.hover
+                    && h.enable(display, enabled).is_err()
+                {
+                    self.hover = None;
+                }
+            }
+            Change::Paint(image, controls) => {
+                let presented = surface.paint(display, image);
+                let Some(controls) =
+                    controls.filter(|_| presented.is_ok() && matches!(surface, Surface::Window(_)))
+                else {
+                    self.hover = None;
+                    return presented;
+                };
+                if let Some(h) = &mut self.hover {
+                    if h.replace(display, controls).is_err() {
+                        self.hover = None;
+                    }
+                } else if let Ok(mut h) = Hover::open(display, controls)
+                    && h.enable(display, !self.suspended).is_ok()
+                {
+                    self.hover = Some(h);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

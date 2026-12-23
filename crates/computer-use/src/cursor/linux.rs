@@ -55,6 +55,7 @@ impl Image {
 }
 
 pub struct Window {
+    pub(super) click: super::annotations::Click,
     conn: Rc<RustConnection>,
     root: u32,
     id: u32,
@@ -185,6 +186,7 @@ impl Window {
         input.check()?;
         graphics.check()?;
         Ok(Self {
+            click: Default::default(),
             conn: Rc::new(conn),
             root,
             id,
@@ -204,6 +206,48 @@ impl Window {
             backed: x11rb::NONE,
         })
     }
+    pub(super) fn enable_button(&mut self, icon: &Pixmap) -> Result<()> {
+        // Only the close symbol's visible disk accepts the left button.
+        // The separate ink surface never acquires an X11 input region.
+        let mut rows = Vec::new();
+        for (y, row) in icon
+            .pixels()
+            .chunks_exact(icon.width() as usize)
+            .enumerate()
+        {
+            let Some(left) = row.iter().position(|p| p.alpha() >= 128) else {
+                continue;
+            };
+            let right = row.iter().rposition(|p| p.alpha() >= 128).unwrap();
+            rows.push(Rectangle {
+                x: left as i16,
+                y: y as i16,
+                width: (right + 1 - left) as u16,
+                height: 1,
+            });
+        }
+        self.conn
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                self.id,
+                0,
+                0,
+                &rows,
+            )?
+            .check()?;
+        self.conn
+            .change_window_attributes(
+                self.id,
+                &ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::LEAVE_WINDOW,
+                ),
+            )?
+            .check()?;
+        self.track(true)
+    }
+
     pub fn alpha(&self) -> bool {
         self.alpha
     }
@@ -297,7 +341,16 @@ impl Window {
                 break;
             };
             received = true;
-            // This connection subscribes to just the compositor selection.
+            // Only a dedicated annotation button subscribes to clicks.
+            // X11 can deliver a release outside after an implicit grab.
+            match &event {
+                Event::ButtonPress(e) if e.detail == 1 && e.event == self.id => self.click.press(),
+                Event::ButtonRelease(e) if e.detail == 1 && e.event == self.id => {
+                    self.click.release(e.same_screen)
+                }
+                Event::LeaveNotify(e) if e.event == self.id => self.click.reset(),
+                _ => (),
+            }
             self.compositor_changed |= matches!(event, Event::XfixesSelectionNotify(_));
             changed |= matches!(
                 event,

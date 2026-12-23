@@ -3200,6 +3200,123 @@ mod skydive_call {
     }
 }
 
+// Exercise actual input routing over an application window on a private
+// display. A visible drawing must never become the target of an ordinary
+// click, even if the close control was just used or is suspended.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires isolated Xvfb, moves and clicks a test window"]
+async fn annotation_close_button_preserves_click_through_and_focus() -> Result<()> {
+    use cyberhand_computer_use::{
+        cursor::annotations::{Annotations, Brush, Canvas},
+        desktop::{Action, Button, Desktop},
+    };
+    use x11rb::{
+        connection::Connection,
+        protocol::{Event, xproto::*},
+    };
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    let (conn, root, _) = xvfb_key(0xffc5)?;
+    let app = conn.generate_id()?;
+    let attributes = CreateWindowAux::new()
+        .background_pixel(0x314055)
+        .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+    conn.create_window(
+        0,
+        app,
+        root,
+        20,
+        20,
+        300,
+        240,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &attributes,
+    )?
+    .check()?;
+    conn.map_window(app)?.check()?;
+    conn.set_input_focus(InputFocus::PARENT, app, x11rb::CURRENT_TIME)?
+        .check()?;
+    let mut desk = Desktop::open()?;
+    desk.set_smooth_pointer(false);
+    let mut ink = Canvas::new(desk.size())?;
+    let pen = Brush::Pen {
+        rgb: 0x0a88fa,
+        width: 10.,
+    };
+    ink.path(&[[100, 100], [220, 100]], pen)?;
+    let corner = ink.region().unwrap().at;
+    let mut overlay = Annotations::open(desk.capture_display())?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let request = move |id| {
+        let _ = tx.send(id);
+    };
+    overlay
+        .present_dismissible(&[&ink], request.clone())
+        .await?;
+
+    let hover = [190, 100];
+    let click = |at| Action::Click {
+        at,
+        button: Button::Left,
+    };
+    let under = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?.child);
+    let focus = || Ok::<_, anyhow::Error>(conn.get_input_focus()?.reply()?.focus);
+    let first = desk.pixels()?;
+    let offset = (corner[1] * desk.size()[0] + corner[0]) as usize * 4;
+    let shown =
+        || Ok::<_, anyhow::Error>(desk.pixels()?[offset..offset + 3] != first[offset..offset + 3]);
+    let wait_button = || async {
+        timeout(Duration::from_secs(2), async {
+            while !shown()? {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("no native close control")?
+    };
+    desk.act(&Action::Move { at: hover }).await?;
+    wait_button().await?;
+    ensure!(focus()? == app && under()? == app);
+    desk.act(&click(hover)).await?;
+    desk.act(&Action::Move { at: corner }).await?;
+    ensure!(under()? != app && focus()? == app);
+    overlay.enable_controls(false).await?;
+    ensure!(!shown()? && under()? == app);
+    desk.act(&click(corner)).await?;
+    overlay.enable_controls(true).await?;
+    ensure!(rx.try_recv().is_err());
+    let mut clicks = 0;
+    while let Some(event) = conn.poll_for_event()? {
+        if let Event::ButtonRelease(e) = event
+            && e.event == app
+        {
+            clicks += 1;
+        }
+    }
+    ensure!(clicks == 2, "expected both clicks in the application");
+    // Replacing a layer between button down and up invalidates the press.
+    desk.act(&Action::Move { at: hover }).await?;
+    wait_button().await?;
+    let mut held = desk.input_sequence()?;
+    held.drag(corner, Button::Left).await?;
+    ink.clear();
+    ink.path(&[[100, 100], [220, 100]], pen)?;
+    overlay.present_dismissible(&[&ink], request).await?;
+    held.release()?;
+    ensure!(!shown()? && rx.try_recv().is_err());
+    desk.act(&Action::Move { at: hover }).await?;
+    wait_button().await?;
+    desk.act(&click(corner)).await?;
+    ensure!(timeout(Duration::from_secs(2), rx.recv()).await? == Some(ink.id()));
+    ensure!(focus()? == app && under()? == app && !shown()?);
+    ensure!(rx.try_recv().is_err());
+    Ok(())
+}
+
 // Refuse to generate test keystrokes on a normal interactive display even
 // when the ignored integration tests were explicitly selected.
 #[cfg(target_os = "linux")]
