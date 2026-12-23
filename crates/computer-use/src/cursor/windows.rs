@@ -270,6 +270,17 @@ pub struct Window {
 
 impl Window {
     pub fn new() -> Result<Self> {
+        Self::create(true)
+    }
+
+    // The compositor supplies ink to desktop captures in its visible
+    // position and layer order. Only the pointer and dismissal control
+    // request capture exclusion, where the compositor supports it.
+    pub(super) fn ink() -> Result<Self> {
+        Self::create(false)
+    }
+
+    fn create(exclude_from_capture: bool) -> Result<Self> {
         let physical = PhysicalPixels::enter()?;
         // SAFETY: the built-in STATIC class needs no custom window procedure.
         // WS_EX_TRANSPARENT on a layered window passes clicks through every pixel.
@@ -294,7 +305,8 @@ impl Window {
                 null(),
             );
             ensure!(!hwnd.is_null(), "cannot create cursor window");
-            let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+            let excluded =
+                exclude_from_capture && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
             Ok(Self {
                 hwnd,
                 click: Default::default(),
@@ -616,7 +628,7 @@ fn private_desktop_annotation_button_does_not_activate_or_block_ink() -> Result<
     };
 
     fn check() -> Result<()> {
-        let mut ink = Window::new()?;
+        let mut ink = Window::ink()?;
         let mut close = Window::new()?;
         let mut pixels = Pixmap::new(80, 80).unwrap();
         pixels.fill(tiny_skia::Color::WHITE);

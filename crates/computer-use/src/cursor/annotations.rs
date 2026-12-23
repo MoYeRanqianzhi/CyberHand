@@ -386,6 +386,7 @@ struct Update {
 /// An input-transparent, non-activating native overlay. The window is
 /// owned by a sleeping event thread and destroyed synchronously on drop.
 /// Calls to present complete after the platform accepts the pixels.
+/// Visible ink may appear in screenshots and shared screen video.
 pub struct Annotations {
     display: Display,
     wake: Arc<Wake>,
@@ -569,7 +570,7 @@ enum Surface {
 impl Surface {
     fn open(_display: &Display) -> Result<Self> {
         #[cfg(windows)]
-        let window = Window::new()?;
+        let window = Window::ink()?;
         #[cfg(target_os = "linux")]
         let window = {
             if crate::desktop::is_wayland() {
@@ -736,6 +737,43 @@ mod tests {
         }
         window.present(&[]).await?;
         drop(window);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "draws a small test mark on each Windows display"]
+    async fn capture_includes_presented_ink_on_each_display() -> Result<()> {
+        use crate::desktop::{ScreenCapture, displays};
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+
+        let _lease = crate::session::coordinate_lock()?;
+        let outputs = displays()?;
+        ensure!(!outputs.is_empty());
+        for display in outputs {
+            let at = [display.width / 2, 48.min(display.height / 2)];
+            // Read just the center of the disposable mark. Changing its
+            // color distinguishes a current frame from a stale presentation.
+            let mut reader = ScreenCapture::for_region(
+                &display,
+                Region {
+                    at: display.desktop_point(at)?,
+                    size: [1, 1],
+                },
+            )?;
+            let mut ink = Annotations::open(&display)?;
+            let mut layer = Canvas::new(display.size())?;
+            for rgb in [0xb526d1, 0x55d183] {
+                layer.path(&[at], Brush::Pen { rgb, width: 12. })?;
+                ink.present(&[&layer]).await?;
+                // SAFETY: Wait for composition without changing focus or input.
+                ensure!(unsafe { DwmFlush() } >= 0, "desktop did not present");
+                ensure!(
+                    reader.frame()?[..3] == rgb.to_le_bytes()[..3],
+                    "the captured pixel does not match the visible annotation"
+                );
+            }
+        }
         Ok(())
     }
 }
