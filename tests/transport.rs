@@ -2534,10 +2534,15 @@ mod skydive_call {
                 break;
             }
         }
-        ensure!(count.unwrap() > 1, "expected multi-part gzip page");
-        Ok(serde_json::from_reader(flate2::read::GzDecoder::new(
-            bytes.as_slice(),
-        ))?)
+        let items: Vec<Value> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(bytes.as_slice()))?;
+        // The empty fixture fits one frame. Each populated fixture has
+        // enough independent random data to require multiple fragments.
+        ensure!(
+            (count == Some(1)) == items.is_empty(),
+            "unexpected gzip page fragmentation"
+        );
+        Ok(items)
     }
 
     async fn json_history(
@@ -2827,6 +2832,10 @@ mod skydive_call {
                         ensure!(json_history(&mut peer.rx, 0, 0).await?.is_empty());
                         ensure!(start.elapsed() >= Duration::from_secs(3));
                         ensure!(peer.video.try_recv().is_ok() && peer.audio.try_recv().is_ok());
+                        send(json!({"type":"memory.history.request","origin_revision":0,
+                            "page_index":0,"stream":"gzip-binary-v1"}))
+                        .await?;
+                        ensure!(compressed_history(&mut peer.binary, 0, 0).await?.is_empty());
                     }
                     _ => {
                         let state = &session["state_snapshot"];
@@ -2902,6 +2911,16 @@ mod skydive_call {
             })
             .await??;
             ensure!(report["completed"] == true);
+            if i == 2 {
+                let fresh = report["session"].as_str().context("missing new session")?;
+                ensure!(Some(fresh) != pinned.as_deref());
+                ensure!(
+                    !home
+                        .path()
+                        .join(format!("agent/sessions/{fresh}.skydive.sqlite"))
+                        .try_exists()?
+                );
+            }
             if i != 1 {
                 account::logout(home.path(), &selected).await?;
                 ensure!(account::status(home.path(), &selected)? == account::Status::SignedOut);

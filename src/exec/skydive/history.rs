@@ -310,17 +310,22 @@ impl History {
             )
             .await;
         }
-        let history = self.session.clone();
-        let slot = i64::from(!original);
-        let data = self
-            .transact(move |db| {
+        // Before the first committed update there is no archive to pin.
+        // An empty initial page must not create a persistent database.
+        let data = if self.revision == 0 {
+            encode_page(binary, |out| Ok(out.write_all(b"[]")?))?
+        } else {
+            let history = self.session.clone();
+            let slot = i64::from(!original);
+            self.transact(move |db| {
                 prune(db, &history)?;
                 if begin && !original {
                     pin(db, slot)?;
                 }
                 page(db, slot, index as i64, binary)
             })
-            .await?;
+            .await?
+        };
         self.paged = Some(revision);
         let count = data.len().div_ceil(PAGE_CHUNK);
         for (part, bytes) in data.chunks(PAGE_CHUNK).enumerate() {
@@ -415,7 +420,13 @@ impl History {
             Some("memory.attachment.request") => {
                 let transfer = id(&v["transfer_id"])?;
                 let attachment = id(&v["attachment_id"])?;
-                let key = attachment.clone();
+                let mut header = json!({"type":"memory.attachment.unavailable",
+                    "transfer_id":transfer,"attachment_id":attachment});
+                // Attachment IDs are introduced exclusively by committed
+                // items. A lookup on a fresh conversation cannot find one.
+                if self.revision == 0 {
+                    return send(dc, header).await;
+                }
                 let history = self.session.clone();
                 let bytes = self
                     .transact(move |db| {
@@ -423,18 +434,16 @@ impl History {
                         Ok(db
                             .query_row(
                                 "SELECT body FROM attachments WHERE id=? AND body IS NOT NULL",
-                                [key],
+                                [attachment],
                                 |r| r.get::<_, Vec<u8>>(0),
                             )
                             .optional()?)
                     })
                     .await?;
-                let mut header = json!({"transfer_id":transfer,"attachment_id":attachment});
                 if let Some(data) = bytes {
                     header["type"] = json!("memory.attachment.chunk");
                     send_chunks(dc, header, &data).await?;
                 } else {
-                    header["type"] = json!("memory.attachment.unavailable");
                     send(dc, header).await?;
                 }
             }
@@ -558,7 +567,7 @@ fn retain_item(db: &Connection, item: &str) -> Result<()> {
 // bytes directly through the encoder on the database worker. In particular,
 // a large page never becomes a second tree of serde_json values.
 fn page(db: &Connection, slot: i64, index: i64, binary: bool) -> Result<Vec<u8>> {
-    let write = |out: &mut dyn Write| -> Result<()> {
+    encode_page(binary, |out| {
         let mut stmt = db.prepare(
             "SELECT COALESCE(p.prior,r.body)
              FROM pages p LEFT JOIN records r ON r.kind='items' AND r.id=p.item
@@ -579,7 +588,12 @@ fn page(db: &Connection, slot: i64, index: i64, binary: bool) -> Result<Vec<u8>>
         }
         out.write_all(b"]")?;
         Ok(())
-    };
+    })
+}
+
+// A zero-item page still needs the same negotiated wire encoding as
+// a full one, including the final gzip checksum for a binary response.
+fn encode_page(binary: bool, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<Vec<u8>> {
     if binary {
         let mut stream = GzEncoder::new(Vec::new(), Compression::fast());
         write(&mut stream)?;
