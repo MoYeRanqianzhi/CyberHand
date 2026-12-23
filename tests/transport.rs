@@ -1739,9 +1739,10 @@ mod skydive_call {
         let _lease = DESKTOP.lock().await;
         let home = tempfile::tempdir()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let (mut config, mut options) = setup(home.path(), &listener)?;
-        config.models.get_mut(&config.agent.model).unwrap().efforts = vec!["medium".into()];
-        options.effort = Some("medium".into());
+        let (mut config, options) = setup(home.path(), &listener)?;
+        let model = config.models.get_mut(&config.agent.model).unwrap();
+        model.efforts = vec!["low".into(), "medium".into()];
+        model.default_effort = Some("medium".into());
         let sid = options.session.clone().unwrap();
         let (_control, ui) = admit();
         let (_actions, interface) = Interface::new(false, |_| Ok(()));
@@ -2584,7 +2585,11 @@ mod skydive_call {
         let _lease = DESKTOP.lock().await;
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
-        let (config, options) = setup(home.path(), &server)?;
+        let (mut config, mut options) = setup(home.path(), &server)?;
+        let model = config.models.get_mut(&config.agent.model).unwrap();
+        model.efforts = vec!["low".into(), "medium".into()];
+        model.default_effort = Some("low".into());
+        options.effort = Some("medium".into());
         let (events, mut rx) = mpsc::unbounded_channel();
         let (_control, ui) = admit();
         let (tx, mut notifications) = mpsc::unbounded_channel();
@@ -2609,6 +2614,7 @@ mod skydive_call {
         );
         let server = async {
             let mut peer = answer(&server, Offer::Switch).await?;
+            ensure!(peer.session["computer"]["reasoning_effort"] == "medium");
             let dc = &peer.dc;
             ensure!(matches!(
                 notifications.recv().await,

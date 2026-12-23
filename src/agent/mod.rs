@@ -928,7 +928,7 @@ async fn run_request(
             Client::for_route(
                 model,
                 crate::config::Route::Skydive,
-                effort.as_deref(),
+                effort.as_deref().or(model.default_effort.as_deref()),
                 model.key(&home)?.as_deref(),
             )?,
             false,
