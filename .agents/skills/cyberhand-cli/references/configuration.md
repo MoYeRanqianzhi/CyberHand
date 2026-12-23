@@ -51,7 +51,9 @@ Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` o
 
 If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 
-For a dedicated Skydive profile set `"type":"skydive"`, the model's full HTTPS `skydive_url`, text input and output and `live_video` input. This enables `supports_skydive` by default. Omit language tools and hosted search. A profile with an additional language API can set `"supports_skydive":true`. Reserve `video` for files. Set the model's own `api_key_env` for authenticated streams. Skydive accepts a listed effort level. Realtime JPEG uses `jpeg_stream_url` and takes no effort setting.
+For a dedicated Skydive profile set `"type":"skydive"`, text input and output, `live_video` input and either a full HTTPS signaling URL in `skydive_url` or a discovery base in `skydive_backend_url`. This enables `supports_skydive` by default. Omit language tools and hosted search. A profile with an additional language API can set `"supports_skydive":true` with a fixed signaling URL. Reserve `video` for files. Skydive accepts a listed effort level. Realtime JPEG uses `jpeg_stream_url` and takes no effort setting.
+
+Use the model's own `api_key_env` for a fixed bearer key. For native sign-in on a dedicated profile, replace that field with a `skydive_oauth` object containing the issuer's `issuer`, registered `client_id`, optional `scope` and `redirect_port` (0 for a temporary port). Sign in locally with `cyberhand-harness skydive login --model PROVIDER/MODEL`. Use `skydive status` with the same selector to check the saved login offline and `skydive probe` to check a discovery backend's assignment and usage. Leave login links, device codes and grants out of agent prompts.
 
 `exec` sends screen video and receives desktop commands without capturing microphone or system audio. Harness selects the `/skydive` profile separately with `skydive` in `app.json`. It also requires `live_audio` in both `input` and `output`.
 

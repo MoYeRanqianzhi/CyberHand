@@ -4,6 +4,8 @@
 
 Use `cyberhand-harness` or its installed alias `chh` under the same user, desktop and `CYBERHAND_HOME`. From the app's own shell tool, invoke `"$CYBERHAND_HARNESS_EXE" status` on Linux or `& $env:CYBERHAND_HARNESS_EXE status | Out-Host` in PowerShell. This works without an installed alias.
 
+The separate [Skydive account commands](voice.md#skydive-desktop-calls) work with the app closed. Use `chh skydive list` or `chh skydive status` for offline checks. Keep sign-in links and codes in the user's local terminal or account panel.
+
 | Arguments | Effect |
 | --- | --- |
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for mic sharing. Qwen can buffer audio for upload. Check `live_screen`, `shared_display` and `live_system_audio` for Skydive |
@@ -52,6 +54,7 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/duplex`, `/duplex --live-screen` | Start a [Qwen full-duplex call](voice.md#full-duplex-calls) with the microphone. Only the second command shares the entire primary screen |
+| `/skydive account` | Sign in, inspect usage, switch profiles or sign out without starting a call. Esc cancels the pending operation |
 | `/skydive`, `/skydive --muted` | Start a [Skydive desktop call](voice.md#skydive-desktop-calls) with control of the selected screen and an open or muted mic. Append ` --system-audio` only by explicit request. F1 opens call controls. Esc ends the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
