@@ -1,6 +1,6 @@
 //! A local picker owns both the visible sign-in challenge and its
 //! cancellation sender. No authorization is a standing consent to call.
-use super::{AppSettings, open};
+use super::{AppSettings, Readings, compare, open};
 use crate::{
     App, Event, Item, Panel,
     controls::{Command, Controls, SkydiveProfile, clean},
@@ -8,7 +8,7 @@ use crate::{
     settings::Setting,
 };
 use anyhow::{Context, Result, ensure};
-use cyberhand::agent::skydive::account::{self, Prompt, Status, Usage};
+use cyberhand::agent::skydive::account::{self, Prompt, Status, Usage, Window};
 use cyberhand_config::{Config, home, read_jsonc};
 use std::{path::Path, thread};
 use tokio::sync::oneshot;
@@ -24,6 +24,7 @@ pub(crate) enum Action {
     CopyCode,
     Open,
     Probe,
+    ProbeAll,
     ConfirmLogout,
     Logout,
 }
@@ -39,7 +40,12 @@ pub(crate) enum Update {
     Prompt(Prompt),
     Opened(bool),
     Copied(bool),
-    Finished(Result<(Status, Option<Usage>)>),
+    Finished(Result<Report>),
+}
+
+pub(crate) enum Report {
+    Current(Status, Option<Usage>),
+    Comparison(Readings),
 }
 
 fn item(label: &str, action: Action) -> Item {
@@ -53,21 +59,96 @@ fn panel(title: &str, rows: Vec<Item>) -> Panel {
     panel
 }
 
-fn profiles(c: &Controls) -> Panel {
-    let rows = c
+fn window_label<'a>(c: &Controls, window: &Window, fallback: &'a str) -> &'a str {
+    if window.trial {
+        return c.tr("试用额度", "Trial");
+    }
+    match window.seconds {
+        Some(18_000) => c.tr("5 小时", "5 hours"),
+        Some(604_800) => c.tr("每周", "Weekly"),
+        _ => fallback,
+    }
+}
+
+// Summarize only the explicit allowance fields. Provider error messages
+// and the account identifiers in a raw response never enter a panel.
+fn summary(c: &Controls, reading: &Result<Usage>) -> String {
+    let usage = match reading {
+        Ok(usage) => usage,
+        Err(e) => {
+            return match e.to_string().as_str() {
+                "Skydive sign-in required" | "Skydive authentication failed" => {
+                    c.tr("请登录", "Sign in")
+                }
+                "Skydive access denied" => c.tr("无权限", "Access denied"),
+                "Skydive rate limit reached" => c.tr("用量受限", "Usage limited"),
+                "Skydive API key unavailable" => c.tr("缺少密钥", "Missing key"),
+                _ => c.tr("检查失败", "Check failed"),
+            }
+            .into();
+        }
+    };
+    if usage.limited == Some(true) {
+        return c.tr("用量受限", "Usage limited").into();
+    }
+    let mut details = vec![];
+    for (name, window) in [("1", &usage.primary), ("2", &usage.secondary)] {
+        if let Some(w) = window {
+            // The narrow hint column has room for two short readings.
+            // Leave the full window labels and reset times to the detail view.
+            let label = match (w.trial, w.seconds) {
+                (true, _) => c.tr("试用", "Trial"),
+                (_, Some(18_000)) => "5h",
+                (_, Some(604_800)) => "7d",
+                _ => name,
+            };
+            details.push(format!("{label} {}%", (w.used_percent * 10.).floor() / 10.));
+        }
+    }
+    if details.is_empty() {
+        return if usage.limited == Some(false) {
+            c.tr("服务可用", "Available").into()
+        } else {
+            c.tr("未返回额度", "No usage reported").into()
+        };
+    }
+    details.join(" · ")
+}
+
+fn profiles(c: &Controls, readings: Option<Readings>) -> Panel {
+    let mut rows: Vec<_> = c
         .skydive_profiles
         .keys()
         .map(|id| {
             Item::choice(
                 clean(id),
-                String::new(),
+                readings
+                    .as_ref()
+                    .and_then(|r| r.get(id))
+                    .map(|reading| summary(c, reading))
+                    .unwrap_or_default(),
                 Command::Account(Action::Select(id.clone())),
                 c.app.skydive.as_ref() == Some(id),
             )
         })
         .collect();
+    if c.skydive_profiles
+        .values()
+        .filter(|p| p.discovery)
+        .nth(1)
+        .is_some()
+    {
+        rows.push(item(
+            c.tr("检查全部账号配置的额度", "Check usage for all profiles"),
+            Action::ProbeAll,
+        ));
+    }
     panel(
-        c.tr("选择 Skydive 账号配置", "Select Skydive profile"),
+        if readings.is_some() {
+            c.tr("Skydive 账号配置与已用额度", "Skydive profiles and usage")
+        } else {
+            c.tr("选择 Skydive 账号配置", "Select Skydive profile")
+        },
         rows,
     )
 }
@@ -91,11 +172,7 @@ fn allowance(c: &Controls, usage: &Usage) -> Vec<Item> {
         (c.tr("次额度", "Secondary"), &usage.secondary),
     ] {
         if let Some(w) = window {
-            let label = if w.trial {
-                c.tr("试用额度", "Trial")
-            } else {
-                label
-            };
+            let label = window_label(c, w, label);
             let reset = w.reset_after_seconds.or_else(|| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -121,7 +198,7 @@ fn allowance(c: &Controls, usage: &Usage) -> Vec<Item> {
 
 fn menu(c: &Controls, state: Status, usage: Option<Usage>) -> Panel {
     let Some(profile) = c.skydive() else {
-        return profiles(c);
+        return profiles(c, None);
     };
     let label = match state {
         Status::Anonymous => c.tr("未配置凭据", "No credential"),
@@ -201,14 +278,31 @@ fn select(c: &mut Controls, root: &Path, id: String) -> Result<()> {
 
 async fn work(
     action: Action,
-    profile: SkydiveProfile,
+    targets: Vec<SkydiveProfile>,
     send: impl Fn(Update) -> Result<()>,
-) -> Result<(Status, Option<Usage>)> {
+) -> Result<Report> {
     let root = home()?;
     let config = Config::read(&root)?;
+    if action == Action::ProbeAll {
+        // Check the complete displayed set before the first network call.
+        // Newly added or redirected destinations require a local reload.
+        let displayed = targets.iter().map(|p| &p.route.profile);
+        let current = config.models.iter().filter_map(|(id, model)| {
+            SkydiveProfile::for_model(&root, id, model).filter(|p| p.discovery)
+        });
+        ensure!(
+            current.eq(targets.iter().cloned()),
+            "Skydive profiles changed, reload settings"
+        );
+        let rows = compare(&root, displayed.map(|id| (id, &config.models[id]))).await;
+        return Ok(Report::Comparison(rows));
+    }
+    let [profile] = targets.as_slice() else {
+        anyhow::bail!("missing Skydive profile");
+    };
     let app: AppSettings = read_jsonc(&root, "app")?;
     ensure!(
-        SkydiveProfile::selected(&root, &app, &config)?.as_ref() == Some(&profile),
+        SkydiveProfile::selected(&root, &app, &config)?.as_ref() == Some(profile),
         "Skydive profile changed, reload settings"
     );
     let model = &config.models[&profile.route.profile];
@@ -231,7 +325,7 @@ async fn work(
         Action::Logout => account::logout(&root, model).await?,
         _ => unreachable!("local account menu selection"),
     }
-    Ok((account::status(&root, model)?, usage))
+    Ok(Report::Current(account::status(&root, model)?, usage))
 }
 
 impl App {
@@ -316,8 +410,8 @@ impl App {
             other => other,
         };
         let c = &self.controls;
-        if action == Action::Profiles || c.skydive().is_none() {
-            return self.panel(events, profiles(c));
+        if action == Action::Profiles || (action != Action::ProbeAll && c.skydive().is_none()) {
+            return self.panel(events, profiles(c, None));
         }
         if action == Action::ConfirmLogout {
             return self.panel(
@@ -331,7 +425,15 @@ impl App {
                 ),
             );
         }
-        let profile = c.skydive().context("missing Skydive profile")?.clone();
+        let targets = if action == Action::ProbeAll {
+            c.skydive_profiles
+                .values()
+                .filter(|p| p.discovery)
+                .cloned()
+                .collect()
+        } else {
+            vec![c.skydive().context("missing Skydive profile")?.clone()]
+        };
         let proxy = self
             .engine
             .proxy
@@ -364,7 +466,7 @@ impl App {
                         tokio::select! {
                             biased;
                             _=cancel=>anyhow::bail!("Skydive sign-in cancelled"),
-                            result=Box::pin(work(action,profile,&send))=>result,
+                            result=Box::pin(work(action,targets,&send))=>result,
                         }
                     })
                 });
@@ -406,7 +508,10 @@ impl App {
             }
             Update::Copied(true) => c.tr("已复制", "Copied"),
             Update::Copied(false) => c.tr("复制失败", "Copy failed"),
-            Update::Finished(Ok((state, usage))) => {
+            Update::Finished(Ok(Report::Comparison(readings))) => {
+                return self.panel(events, profiles(c, Some(readings)));
+            }
+            Update::Finished(Ok(Report::Current(state, usage))) => {
                 return self.panel(events, menu(c, state, usage));
             }
             Update::Finished(Err(error)) => return self.skydive_problem(events, error),
@@ -481,6 +586,35 @@ mod tests {
             Some(Command::Call(_))
         ));
         assert!(c.skydive().is_none());
+        let mut choices = profiles(&c, None);
+        choices.step(false);
+        assert_eq!(choices.accept(), Some(Command::Account(Action::ProbeAll)));
+        // A per-profile outage cannot change the user's selected model
+        // or place the server's free-form diagnostic in a menu row.
+        let failed = Err(anyhow::anyhow!("remote private diagnostic"));
+        assert!(!summary(&c, &failed).contains("private"));
+        let trial = Ok(Usage {
+            limited: Some(false),
+            primary: Some(Window {
+                used_percent: 26.5,
+                seconds: None,
+                reset_at: None,
+                reset_after_seconds: None,
+                trial: true,
+            }),
+            secondary: None,
+            credits: None,
+        });
+        assert!(summary(&c, &trial).contains("26.5%"));
+        let readings =
+            Readings::from([("lab/personal".into(), failed), ("lab/work".into(), trial)]);
+        let mut choices = profiles(&c, Some(readings));
+        choices.step(true);
+        assert_eq!(
+            choices.accept(),
+            Some(Command::Account(Action::Select("lab/work".into())))
+        );
+        assert!(c.app.skydive.is_none());
         assert!(
             c.menu(Task::Idle, true)
                 .items

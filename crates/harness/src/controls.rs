@@ -344,7 +344,11 @@ impl SkydiveProfile {
             .ok_or_else(invalid)
     }
 
-    fn for_model(home: &Path, id: &str, model: &cyberhand_config::Model) -> Option<Self> {
+    pub(crate) fn for_model(
+        home: &Path,
+        id: &str,
+        model: &cyberhand_config::Model,
+    ) -> Option<Self> {
         Some(Self {
             route: crate::audio::Route {
                 home: home.to_owned(),

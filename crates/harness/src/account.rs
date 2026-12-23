@@ -5,10 +5,10 @@ pub(crate) use panel::{Action, Update, Wait};
 
 use crate::{controls::AppSettings, runtime::runtime};
 use anyhow::{Context, Result, ensure};
-use cyberhand::agent::skydive::account::{self, Prompt};
+use cyberhand::agent::skydive::account::{self, Prompt, Usage};
 use cyberhand_config::{Config, Model, home, read_jsonc};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -47,6 +47,22 @@ enum Operation {
 fn eligible(model: &Model) -> bool {
     model.supports_skydive
         && (!model.skydive_url.is_empty() || !model.skydive_backend_url.is_empty())
+}
+
+type Readings = BTreeMap<String, Result<Usage>>;
+
+// A comparison can contact several operators and rotate their grants.
+// Keep it explicit, serial and cancellable. A failed lookup belongs to
+// that row and must not hide the successful readings for other profiles.
+async fn compare<'a>(
+    home: &Path,
+    profiles: impl Iterator<Item = (&'a String, &'a Model)>,
+) -> Readings {
+    let mut readings = BTreeMap::new();
+    for (id, model) in profiles.filter(|(_, m)| !m.skydive_backend_url.is_empty()) {
+        readings.insert(id.clone(), account::probe(home, model).await);
+    }
+    readings
 }
 
 fn local(home: &Path, id: &str, model: &Model) -> Result<Value> {
@@ -121,15 +137,14 @@ impl Args {
                 return Ok(json!({"profiles":rows}));
             }
             Operation::Probe { all: true } => {
-                // The explicit all-profiles command can contact several
-                // operators. Never fan out an unbounded set of requests.
-                let mut rows = Vec::new();
-                for (id, model) in profiles().filter(|(_, m)| !m.skydive_backend_url.is_empty()) {
-                    rows.push(match account::probe(home, model).await {
+                let rows = compare(home, profiles())
+                    .await
+                    .into_iter()
+                    .map(|(id, result)| match result {
                         Ok(usage) => json!({"profile":id,"usage":usage}),
                         Err(error) => json!({"profile":id,"error":error.to_string()}),
-                    });
-                }
+                    })
+                    .collect::<Vec<_>>();
                 return Ok(json!({"profiles":rows}));
             }
             _ => {}
