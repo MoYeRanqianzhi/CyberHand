@@ -2701,17 +2701,23 @@ mod skydive_call {
                         send(json!({"type":"memory.history.request","origin_revision":0,
                             "page_index":0,"stream":"gzip-binary-v1"}))
                         .await?;
-                        let transmit = async || -> Result<()> {
-                            let bytes = serde_json::to_vec(&json!({"update":update}))?;
+                        // The two wire envelopes must identify the same
+                        // mutation, even when a retry changes framing.
+                        let transmit = async |kind: &str, body: &Value| -> Result<()> {
+                            let bytes = serde_json::to_vec(body)?;
                             let chunks = bytes.chunks(24576);
                             let count = chunks.len();
+                            ensure!(count > 1);
                             for (index, part) in chunks.enumerate() {
-                                send(json!({"type":"memory.update.chunk","chunk":{"update_id":"part","index":index,
-                                    "count":count,"data":STANDARD.encode(part)}})).await?;
+                                send(
+                                    json!({"type":kind,"chunk":{"update_id":"part","index":index,
+                                    "count":count,"data":STANDARD.encode(part)}}),
+                                )
+                                .await?;
                             }
                             Ok(())
                         };
-                        transmit().await?;
+                        transmit("memory.update", &update).await?;
                         let committed = peer.rx.recv().await.context("missing update receipt")?;
                         ensure!(
                             committed["type"] == "memory.updated"
@@ -2730,7 +2736,7 @@ mod skydive_call {
                         }
                         let page = compressed_history(&mut peer.binary, 0, 0).await?;
                         ensure!(page.len() == 200 && page[0]["id"] == 209 && page[199]["id"] == 10);
-                        transmit().await?;
+                        transmit("memory.update.chunk", &json!({"update":update})).await?;
                         let replay = peer.rx.recv().await.context("missing retry receipt")?;
                         ensure!(
                             replay["type"] == "memory.updated"

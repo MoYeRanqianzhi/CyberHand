@@ -369,7 +369,10 @@ impl History {
                         );
                         (id(&v["update"]["update_id"])?, None)
                     }
-                    (Some("memory.update.chunk"), true, false) => {
+                    // Both event names can carry a chunk. A complete
+                    // update alongside it would leave the revision
+                    // ambiguous, so require exactly one payload.
+                    (_, true, false) => {
                         let chunk = &v["chunk"];
                         let name = id(&chunk["update_id"])?;
                         let Some(bytes) = self.fragments.update(&name, chunk)? else {
