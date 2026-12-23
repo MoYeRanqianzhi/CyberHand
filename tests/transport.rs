@@ -1061,6 +1061,7 @@ type Frame = (String, u32, Option<(Vec<u8>, usize)>);
 type VoiceTrack = webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 struct Peer {
+    session: Value,
     pc: webrtc::peer_connection::RTCPeerConnection,
     dc: Arc<webrtc::data_channel::RTCDataChannel>,
     rx: mpsc::Receiver<Value>,
@@ -1234,6 +1235,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
     )
     .await?;
     Ok(Peer {
+        session: offer["session"].clone(),
         pc,
         dc,
         rx,
@@ -1964,6 +1966,179 @@ mod skydive_call {
             report["completed"] == true && report["actions"] == 5,
             "{report}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "uses an isolated idle desktop and two loopback RTC endpoints"]
+    async fn skydive_resumes_only_its_own_history_and_opaque_attachments() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let second = TcpListener::bind("127.0.0.1:0").await?;
+        let mut pinned = None;
+        let mut history = None;
+        for (i, server) in [&first, &first, &second, &first].into_iter().enumerate() {
+            let (config, mut options) = setup(home.path(), server)?;
+            options.session = Some(pinned.get_or_insert(options.session.unwrap()).clone());
+            let (events, _rx) = mpsc::unbounded_channel();
+            let (_control, ui) = admit();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui,
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let peer = async {
+                let mut peer = answer(server, Offer::Call).await?;
+                let dc = &peer.dc;
+                peer.video.recv().await.context("no video")?;
+                let session = &peer.session;
+                let send = |v: Value| dc.send_text(v.to_string());
+                let attachment = vec![0x53; 50000];
+                match i {
+                    0 => {
+                        history = Some(session["history"]["id"].clone());
+                        ensure!(session.get("state_snapshot").is_none());
+                        let items=(0..42).map(|n|json!({"id":n,"kind":"assistant_text","ciphertext":format!("sealed-{n}")})).collect::<Vec<_>>();
+                        let mut update = json!({"update_id":"part","base_revision":0,"next_task_id":2,
+                            "upsert_tasks":[{"id":1,"title":"active"}],"upsert_files":[{"id":"one","ciphertext":"sealed file"}],
+                            "upsert_items":items});
+                        update["upsert_items"][41]["attachments"] =
+                            json!([{"id":"test-opaque","media_type":"wav","byte_count":50000}]);
+                        let bytes = serde_json::to_vec(&update)?;
+                        let halves = bytes.chunks(bytes.len().div_ceil(2)).collect::<Vec<_>>();
+                        for index in [1, 1, 0] {
+                            send(json!({"type":"memory.update","chunk":{"update_id":"part","index":index,"count":2,
+                                "data":STANDARD.encode(halves[index])}})).await?;
+                        }
+                        let fetch = peer.rx.recv().await.context("no attachment request")?;
+                        ensure!(
+                            fetch["type"] == "memory.attachment.request"
+                                && fetch["attachment_id"] == "test-opaque"
+                        );
+                        for (index, part) in attachment.chunks(25000).enumerate() {
+                            send(json!({"type":"memory.attachment.chunk","transfer_id":fetch["transfer_id"],
+                                "attachment_id":"test-opaque","index":index,"count":2,"data":STANDARD.encode(part)})).await?;
+                        }
+                        send(json!({"type":"memory.update","update":update})).await?;
+                        send(json!({"type":"memory.history.request","origin_revision":1,"page_index":1,"stream":"older"})).await?;
+                        let older = peer.rx.recv().await.context("no history page")?;
+                        ensure!(
+                            older["type"] == "memory.history.page"
+                                && older["items"].as_array().unwrap().len() == 10
+                                && older["stream"] == "older"
+                                && older["items"][9]["ciphertext"] == "sealed-9"
+                        );
+                        // The remaining transfer is interrupted by hangup.
+                        // Its identity is persistent, partial bytes are not.
+                        send(json!({"type":"memory.update","update":{
+                            "update_id":"unfinished","base_revision":1,
+                            "upsert_items":[{"id":40,"attachments":[{"id":"resume","byte_count":2}]}]}})).await?;
+                        let request = peer.rx.recv().await.context("no first request")?;
+                        ensure!(request["attachment_id"] == "resume");
+                        send(json!({"type":"memory.attachment.chunk","transfer_id":request["transfer_id"],
+                            "attachment_id":"resume","index":0,"count":2,"data":"YQ=="})).await?;
+                    }
+                    1 => {
+                        ensure!(
+                            Some(&session["history"]["id"]) == history.as_ref()
+                                && session["history"]["resume"] == true
+                        );
+                        let state = &session["state_snapshot"];
+                        ensure!(
+                            state["items"][0]["id"] == 10
+                                && state["files"][0]["ciphertext"] == "sealed file"
+                                && state["tasks"][0]["id"] == 1
+                                && state["next_task_id"] == 2
+                                && session["history"]["remaining_items"] == 10
+                        );
+                        ensure!(
+                            session["state_checkpoint"]
+                                == json!({"revision":2,"last_update_id":"unfinished"})
+                        );
+                        let retry = peer.rx.recv().await.context("no retry")?;
+                        ensure!(
+                            retry["type"] == "memory.attachment.request"
+                                && retry["attachment_id"] == "resume"
+                        );
+                        send(json!({"type":"memory.attachment.chunk","transfer_id":retry["transfer_id"],
+                            "attachment_id":"resume","index":0,"count":1,"data":"YWI="})).await?;
+                        send(json!({"type":"memory.attachment.request","transfer_id":"fetch","attachment_id":"test-opaque"})).await?;
+                        let mut received = vec![];
+                        for n in 0..2 {
+                            let part = peer.rx.recv().await.unwrap();
+                            ensure!(
+                                part["index"] == n
+                                    && part["count"] == 2
+                                    && part["transfer_id"] == "fetch"
+                            );
+                            received.extend(STANDARD.decode(part["data"].as_str().unwrap())?);
+                        }
+                        ensure!(received == attachment);
+                        send(json!({"type":"memory.update","update":{"update_id":"remove","base_revision":2,
+                            "delete_task_ids":[1],"delete_file_ids":["one"],"delete_item_ids":[41]}})).await?;
+                    }
+                    2 => {
+                        ensure!(Some(&session["history"]["id"]) != history.as_ref());
+                        ensure!(
+                            session.get("state_snapshot").is_none()
+                                && !session.to_string().contains("sealed-")
+                        );
+                    }
+                    _ => {
+                        let state = &session["state_snapshot"];
+                        ensure!(
+                            state["revision"] == 3
+                                && state["files"] == json!([])
+                                && state["tasks"] == json!([])
+                        );
+                        ensure!(state["items"][31]["id"] == 40);
+                        send(json!({"type":"memory.attachment.request","transfer_id":"check","attachment_id":"resume"})).await?;
+                        ensure!(
+                            peer.rx
+                                .recv()
+                                .await
+                                .context("missing restored attachment")?["data"]
+                                == "YWI="
+                        );
+                    }
+                }
+                for name in ["test-opaque", "../../models.json"] {
+                    send(json!({"type":"memory.attachment.request","transfer_id":"missing","attachment_id":name})).await?;
+                    ensure!(
+                        peer.rx.recv().await.unwrap()["type"]
+                            == if i == 0 && name == "test-opaque" {
+                                "memory.attachment.chunk"
+                            } else {
+                                "memory.attachment.unavailable"
+                            }
+                    );
+                    if i == 0 && name == "test-opaque" {
+                        ensure!(peer.rx.recv().await.unwrap()["index"] == 1);
+                    }
+                }
+                send(json!({"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]})).await?;
+                ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+                peer.pc.close().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (report, ()) = timeout(Duration::from_secs(20), async {
+                tokio::try_join!(client, peer)
+            })
+            .await??;
+            ensure!(report["completed"] == true);
+        }
+        let log = fs::read_to_string(
+            home.path()
+                .join(format!("agent/sessions/{}.jsonl", pinned.unwrap())),
+        )?;
+        ensure!(!log.contains("sealed-") && !log.contains("test-opaque"));
         Ok(())
     }
 

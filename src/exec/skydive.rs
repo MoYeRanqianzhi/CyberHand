@@ -2,6 +2,7 @@
 //! A separately authorized voice call adds one bidirectional Opus track.
 //! A local CyberHand session outlives the remote RTC connection.
 mod audio;
+mod history;
 mod opus;
 
 use super::{Finish, Turn, commands::Commands, memory, video};
@@ -110,6 +111,7 @@ async fn negotiate(
     pc: &RTCPeerConnection,
     call: bool,
     interactive: bool,
+    history: Option<&mut history::History>,
 ) -> Result<String> {
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_offer(None).await?)
@@ -131,7 +133,7 @@ async fn negotiate(
     if interactive {
         extensions.push("confirm");
     }
-    let answer=turn.request.client.signal(&turn.session.id, json!({
+    let mut offer = json!({
         "session":{"type":"skydive","model":turn.request.client.model(),"context":context,
             "computer":{"platform":std::env::consts::OS,"command_extensions":extensions,"inspect":true,
                 "drawing":{"supported":["ink","annotations.clear"]},"previews":["label_text"],
@@ -139,7 +141,19 @@ async fn negotiate(
                 "keyboard":{"keys":(1..=12).map(|i| format!("f{i}")).collect::<Vec<_>>(),
                     "symbolic_hotkeys":["spotlight"]}}},
         "transport":{"type":"webrtc","dcid":0,"sdp":local.sdp}
-    })).await?;
+    });
+    if let Some(history) = history {
+        history.bootstrap(&mut offer["session"]).await?;
+    }
+    ensure!(
+        serde_json::to_vec(&offer["session"])?.len() <= 8 << 20,
+        "Skydive session too large"
+    );
+    ensure!(
+        serde_json::to_vec(&offer)?.len() <= 10 << 20,
+        "Skydive offer too large"
+    );
+    let answer = turn.request.client.signal(&turn.session.id, offer).await?;
     let remote = answer["session"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -218,6 +232,7 @@ async fn events(
     track: &TrackLocalStaticRTP,
     remote: &str,
     mut call: Option<(audio::Audio, Call<'_>)>,
+    mut history: Option<history::History>,
 ) -> Result<Finish> {
     let Channel {
         dc,
@@ -234,6 +249,9 @@ async fn events(
                         v["session"]["id"] == remote,
                         "unexpected Skydive session ID"
                     );
+                    if let Some(history) = &mut history {
+                        history.validate(&v)?;
+                    }
                     *ready = true;
                     return Ok::<_, anyhow::Error>(());
                 }
@@ -274,6 +292,22 @@ async fn events(
     }
     let audio_host = host.clone();
     let (latest, frame) = watch::channel(None);
+    // Slow disks or a large attachment must not block a local pause,
+    // cancellation, confirmation or the held-input watchdog. Preserve
+    // mutation order and flush pending work before acknowledging hangup.
+    let (storage, mut requests) = mpsc::channel::<Value>(256);
+    let service = async {
+        if let Some(history) = &mut history {
+            history.resume(dc).await?;
+            while let Some(event) = requests.recv().await {
+                history.handle(event, dc).await?;
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::pin!(service);
     let commands = async {
         let mut state = Commands::new(duplex, frame, host.clone());
         let mut review = None;
@@ -322,6 +356,12 @@ async fn events(
             };
             match v["type"].as_str().unwrap() {
                 "session.created" => bail!("duplicate Skydive session creation"),
+                kind if duplex && kind.starts_with("memory.") => {
+                    storage
+                        .try_send(v)
+                        .ok()
+                        .context("Skydive history queue full")?;
+                }
                 "input.accepted"
                     if submitted.is_some()
                         && v["client_event_id"].as_str() == submitted.as_deref() =>
@@ -358,12 +398,12 @@ async fn events(
                             send_encoded(dc, data).await?;
                         }
                     }
+                    if let Some(result) = finish {
+                        return Ok::<_, anyhow::Error>((result, packet.finish()));
+                    }
                     if let Some(data) = packet.finish() {
                         turn.operator.stop_token().check()?;
                         send_encoded(dc, data).await?;
-                    }
-                    if let Some(result) = finish {
-                        return Ok(result);
                     }
                 }
                 "computer.safety.started" => {
@@ -398,16 +438,30 @@ async fn events(
     };
     // Video keeps flowing while an acknowledged action awaits its timer.
     // Cancellation releases held input and closes the capture request queue.
-    tokio::select! {
+    let (finish, receipt) = tokio::select! {
         result = async {
             match call {
                 Some((audio, call)) => audio.stream(call.device,microphone,audio_host).await,
                 None => std::future::pending().await,
             }
-        } => result,
-        r=video::stream(source,track,frames,latest)=>r,
-        r=commands=>r,
+        } => return result,
+        r=video::stream(source,track,frames,latest)=>return r,
+        r=&mut service=>{r?;bail!("Skydive history stopped")},
+        r=commands=>r?,
+    };
+    // The capture and playback futures must be dropped before any
+    // potentially slow storage or network work at the end of a call.
+    drop(storage);
+    if duplex {
+        timeout(Duration::from_secs(3), service)
+            .await
+            .context("Skydive history flush timed out")??;
     }
+    if let Some(data) = receipt {
+        turn.operator.stop_token().check()?;
+        send_encoded(dc, data).await?;
+    }
+    Ok(finish)
 }
 
 async fn connect(
@@ -448,6 +502,12 @@ async fn connect(
     let generation = interrupt.subscribe();
     let interactive = controls.is_some();
     let host = controls.map(|i| i.host.clone());
+    // Only a pinned call carries conversation state across connections.
+    // The one-way exec route keeps its existing task-note contract.
+    let mut history = voice
+        .as_ref()
+        .map(|(_, c)| history::History::new(c.journal, c.profile, &turn.request.client))
+        .transpose()?;
     let call = match voice {
         Some((track, device)) => Some((
             audio::Audio::offer(pc, track, generation.clone(), failed.clone()).await?,
@@ -513,10 +573,10 @@ async fn connect(
         biased;
         error=failure.recv()=>bail!("{}",error.unwrap_or("Skydive disconnected")),
         result=async {
-            let remote=timeout(STARTUP,negotiate(turn,pc,duplex,interactive)).await.context("Skydive signaling timed out")??;
+            let remote=timeout(STARTUP,negotiate(turn,pc,duplex,interactive,history.as_mut())).await.context("Skydive signaling timed out")??;
             ensure!(tr.current_direction() == RTCRtpTransceiverDirection::Sendonly, "Skydive refused screen sharing");
             ensure!(call.as_ref().is_none_or(|(audio,_)| audio.accepted()), "Skydive refused bidirectional audio");
-            events(turn,channel,&track,&remote,call).await
+            events(turn,channel,&track,&remote,call,history).await
         } => result
     }?;
     // send_text queues SCTP data. Closing the peer immediately can discard

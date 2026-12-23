@@ -298,6 +298,8 @@ impl Conversation {
             super::skydive::Call {
                 device: self.device.as_mut(),
                 interface,
+                journal: &host.log,
+                profile: &host.profile,
             },
             async {
                 // A listener failure also ends the call, but must not
