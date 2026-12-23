@@ -8,14 +8,14 @@ license: MIT
 
 For updates, keep the existing method and components. For guides alone, skip to [Skills](#skills). For a new install, download and inspect the matching script.
 
-- Windows x64 (SSE3, CX16, LAHF/SAHF) — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.5/install.ps1) installs to `%LOCALAPPDATA%\CyberHand\bin`.
+- Windows x64 (SSE3, CX16, LAHF/SAHF) — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.5/install.ps1) with the commands below installs to `%USERPROFILE%\.local\bin`.
 - Linux x64 glibc — [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.5/install.sh) installs to `~/.local/bin`.
 
 | Install | PowerShell | Linux | npm / Cargo | Commands |
 | --- | --- | --- | --- | --- |
-| CLI | `.\install.ps1 cli -Version v0.1.0-alpha.5` | `sh install.sh cli --version v0.1.0-alpha.5` | `cyberhand-cli` | `cyberhand`, `ch` |
-| Harness | `.\install.ps1 harness -Version v0.1.0-alpha.5` | `sh install.sh harness --version v0.1.0-alpha.5` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
-| Both (default) | `.\install.ps1 both -Version v0.1.0-alpha.5` | `sh install.sh both --version v0.1.0-alpha.5` | `cyberhand` | All four |
+| CLI | `.\install.ps1 cli -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"` | `sh install.sh cli --version v0.1.0-alpha.5` | `cyberhand-cli` | `cyberhand`, `ch` |
+| Harness | `.\install.ps1 harness -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"` | `sh install.sh harness --version v0.1.0-alpha.5` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
+| Both (default) | `.\install.ps1 both -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"` | `sh install.sh both --version v0.1.0-alpha.5` | `cyberhand` | All four |
 
 Scripts verify SHA-256, select the highest supported x86-64 level and leave PATH unchanged. Use `-Dir DIR` or `--dir DIR` for a custom directory. Use `-Force` or `--force` only for a known CyberHand upgrade. Check PATH for conflicts and verify matching `--version` output for each program and alias.
 

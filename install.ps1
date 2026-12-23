@@ -7,7 +7,9 @@ param(
     [ValidateSet('auto', 'v1', 'v2', 'v3', 'v4')]
     [string] $Cpu = 'auto',
     [string] $Version,
-    [string] $Dir = (Join-Path $env:LOCALAPPDATA 'CyberHand\bin'),
+    # Match the per-user command directory used by the Unix installer.
+    # Use the profile root so a Git Bash HOME override cannot split installs.
+    [string] $Dir = (Join-Path $env:USERPROFILE '.local\bin'),
     [string] $From,
     [switch] $Force
 )

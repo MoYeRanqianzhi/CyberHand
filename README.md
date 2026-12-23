@@ -59,7 +59,7 @@ Linux 的短命令使用相对符号链接。Windows 使用小型转发文件，
 | 方式 | 只装 CLI | 只装 Harness | 两者都装 |
 | --- | --- | --- | --- |
 | Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.5` | `sh install.sh harness --version v0.1.0-alpha.5` | `sh install.sh both --version v0.1.0-alpha.5` |
-| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.5` | `.\install.ps1 harness -Version v0.1.0-alpha.5` | `.\install.ps1 both -Version v0.1.0-alpha.5` |
+| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"` |
 | npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
 | Cargo | `cargo install --locked --version 0.1.0-alpha.5 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.5 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.5 cyberhand` |
 
@@ -143,7 +143,7 @@ npx skills sync -a universal -y
 
 | 平台 | 默认安装目录 | 自定义目录 | CLI 基线文件 | Harness 基线文件 |
 | --- | --- | --- | --- | --- |
-| Windows x64 | `%LOCALAPPDATA%\CyberHand\bin` | `-Dir "$HOME\bin"` | `cyberhand-windows-x64.exe` | `cyberhand-harness-windows-x64.exe` |
+| Windows x64 | `%USERPROFILE%\.local\bin` | `-Dir "$HOME\bin"` | `cyberhand-windows-x64.exe` | `cyberhand-harness-windows-x64.exe` |
 | Linux x86-64（glibc） | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-linux-x64` | `cyberhand-harness-linux-x64` |
 
 ```sh
@@ -153,7 +153,7 @@ sh install.sh both --version v0.1.0-alpha.5
 
 ```powershell
 Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.5/install.ps1 -OutFile install.ps1
-.\install.ps1 both -Version v0.1.0-alpha.5
+.\install.ps1 both -Version v0.1.0-alpha.5 -Dir "$HOME\.local\bin"
 ```
 
 指定版本用 `--version v0.1.0` 或 `-Version v0.1.0`，将示例版本换成已发布的标签。升级已有程序时加 `--force` 或 `-Force`，遇到其他同名短命令仍会停止。
