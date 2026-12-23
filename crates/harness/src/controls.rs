@@ -230,6 +230,7 @@ pub enum Command {
     Call(CallMode),
     CallOn(CallMode, cyberhand_computer_use::desktop::Display),
     Skydive(crate::skydive::Action),
+    Account(crate::account::Action),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -335,15 +336,20 @@ impl SkydiveProfile {
         };
         let invalid = || anyhow::anyhow!("invalid Skydive profile");
         let model = config.models.get(id).ok_or_else(invalid)?;
-        let endpoint = model.skydive_call_endpoint().ok_or_else(invalid)?;
         if let Some(Some(effort)) = app.efforts.get(id) {
             ensure!(model.efforts.contains(effort), "unsupported Skydive effort");
         }
-        Ok(Some(Self {
+        Self::for_model(home, id, model)
+            .map(Some)
+            .ok_or_else(invalid)
+    }
+
+    fn for_model(home: &Path, id: &str, model: &cyberhand_config::Model) -> Option<Self> {
+        Some(Self {
             route: crate::audio::Route {
                 home: home.to_owned(),
-                profile: id.clone(),
-                endpoint: endpoint.to_owned(),
+                profile: id.to_owned(),
+                endpoint: model.skydive_call_endpoint()?.to_owned(),
                 session: None,
                 speech: false,
             },
@@ -351,14 +357,14 @@ impl SkydiveProfile {
             oauth: model.skydive_oauth.clone(),
             key_env: model.api_key_env.clone(),
             session_header: model.session_header.clone(),
-        }))
+        })
     }
 }
 
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
-    skydive: Option<SkydiveProfile>,
+    pub skydive_profiles: BTreeMap<String, SkydiveProfile>,
     transcription: bool,
     pub selected: String,
     pub level: Option<String>,
@@ -427,7 +433,14 @@ impl Controls {
                 .ok_or_else(|| anyhow::anyhow!("unknown speech model"))?;
             cyberhand::model_api::Speech::validate(model, &speech.voice)?;
         }
-        let skydive = SkydiveProfile::selected(home, &app, &config)?;
+        SkydiveProfile::selected(home, &app, &config)?;
+        let skydive_profiles = config
+            .models
+            .iter()
+            .filter_map(|(id, m)| {
+                SkydiveProfile::for_model(home, id, m).map(|profile| (id.clone(), profile))
+            })
+            .collect();
         let profiles = config
             .models
             .into_iter()
@@ -506,7 +519,7 @@ impl Controls {
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
-        self.skydive = skydive;
+        self.skydive_profiles = skydive_profiles;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
@@ -550,7 +563,7 @@ impl Controls {
     /// A screen call is the only editor command that can open the RTC
     /// microphone. Neither manual dictation nor /live sees this endpoint.
     pub fn skydive(&self) -> Option<&SkydiveProfile> {
-        self.skydive.as_ref()
+        self.skydive_profiles.get(self.app.skydive.as_ref()?)
     }
 
     /// Resolve the fallback only for text dictation. A native audio
@@ -903,6 +916,16 @@ impl Controls {
             ));
         }
         if !task.active() {
+            if !self.skydive_profiles.is_empty() {
+                items.push((
+                    "skydive account",
+                    self.tr(
+                        "Skydive 账号、登录与额度",
+                        "Skydive profiles, sign-in and usage",
+                    ),
+                    Account(crate::account::Action::Menu),
+                ));
+            }
             if self.skydive().is_some() {
                 for (microphone, system_audio) in
                     [(true, false), (false, false), (true, true), (false, true)]
@@ -1046,8 +1069,8 @@ impl Controls {
                 continue;
             }
             if let Some(
-                command @ (Settings | Microphones | Reload | Help | Stop | CancelCompaction(_)
-                | Continue | Quit),
+                command @ (Settings | Account(_) | Microphones | Reload | Help | Stop
+                | CancelCompaction(_) | Continue | Quit),
             ) = item.command
             {
                 let label = if command == Settings {

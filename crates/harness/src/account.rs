@@ -1,5 +1,8 @@
 //! Skydive account operations are local to the invoking process. The
 //! resident control protocol never carries login prompts, URLs or tokens.
+mod panel;
+pub(crate) use panel::{Action, Update, Wait};
+
 use crate::{controls::AppSettings, runtime::runtime};
 use anyhow::{Context, Result, ensure};
 use cyberhand::agent::skydive::account::{self, Prompt};

@@ -14,6 +14,10 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
     Model(String),
+    Skydive {
+        previous: Option<String>,
+        id: String,
+    },
     Effort(String, Option<String>),
     Glass(bool),
     SmoothPointer(bool),
@@ -199,6 +203,12 @@ impl Controls {
                 )
             });
         }
+        if !self.skydive_profiles.is_empty() {
+            rows.push(Item::new(
+                tr("Skydive 账号", "Skydive account"),
+                Command::Account(crate::account::Action::Menu),
+            ));
+        }
         if let Some(service) = &self.app.voice_wake {
             let label = if service.enabled {
                 tr("关闭语音唤醒", "Turn off voice wake")
@@ -383,6 +393,13 @@ impl Setting {
         let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
         let (name, value) = match self {
             Self::Model(id) => ("model", serde_json::to_string(id)?),
+            Self::Skydive { previous, id } => {
+                ensure!(
+                    &parse(&updated)?.1.skydive == previous,
+                    "Skydive profile changed, reload settings"
+                );
+                ("skydive", serde_json::to_string(id)?)
+            }
             Self::Effort(_, level) => ("efforts", serde_json::to_string(level)?),
             Self::Session { previous, id } => {
                 // An external edit while the application was running wins.

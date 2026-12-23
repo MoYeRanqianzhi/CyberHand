@@ -833,7 +833,10 @@ impl Preview {
                         self.request = self.panel.switch_scope();
                     }
                     Key::Character("s" | "S")
-                        if plain && !self.panel.is_timeline() && !self.panel.call_controls() =>
+                        if plain
+                            && !self.panel.is_timeline()
+                            && !self.panel.call_controls()
+                            && !self.panel.account =>
                     {
                         self.choose();
                         if let Some(Command::Apply(_, save)) = &mut self.request {
@@ -1683,7 +1686,9 @@ impl App {
             self.controls.wake_failed = false;
         }
         match setting {
-            Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
+            Setting::Model(_) | Setting::Skydive { .. } | Setting::Effort(..) => {
+                unreachable!("catalog selection")
+            }
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
@@ -1761,6 +1766,7 @@ impl App {
         let task = self.input().task;
         let c = &self.controls;
         match cmd {
+            Account(action) => return self.account_action(events, action),
             Skydive(_) => (),
             Submit(action) => self.submit(events, Some(action))?,
             Compact(focus) => self.compact(events, focus)?,
@@ -2525,6 +2531,11 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
+            Event::Account(id, update) => {
+                let result = self.account_event(events, id, update);
+                self.check(events, result);
+                None
+            }
             Event::Control(request) => {
                 self.control(events, request);
                 None

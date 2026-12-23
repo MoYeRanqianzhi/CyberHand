@@ -198,7 +198,55 @@ impl App {
                 "请检查系统声音设备或移除 --system-audio",
                 "Check system audio or omit --system-audio",
             ),
-            "Skydive authentication failed" => c.tr(
+            "Skydive sign-in required" | "Skydive account changed" => c.tr(
+                "请用 /skydive account 登录并核对账号",
+                "Sign in and check the profile in /skydive account",
+            ),
+            "Skydive sign-in busy" => c.tr(
+                "请先完成或取消正在进行的登录",
+                "Finish or cancel the other sign-in first",
+            ),
+            "Skydive sign-in declined" => c.tr(
+                "登录未获批准，原账号未更改",
+                "Sign-in declined. The previous login was kept",
+            ),
+            "Skydive sign-in expired" => c.tr(
+                "登录已超时，请用 /skydive account 重试",
+                "Sign-in timed out. Retry in /skydive account",
+            ),
+            "Skydive callback unavailable" => c.tr(
+                "无法监听本机回调，请检查 redirect_port 设置",
+                "Cannot listen for sign-in. Check redirect_port",
+            ),
+            "Skydive browser unavailable" => c.tr(
+                "无法打开浏览器，请用 chh skydive login --manual",
+                "Browser sign-in unavailable. Try chh skydive login --manual",
+            ),
+            "Skydive device login unavailable" | "Skydive device login refused" => c.tr(
+                "授权服务未提供设备码，请尝试浏览器登录",
+                "No device code available. Try browser sign-in",
+            ),
+            "Skydive OAuth origin changed"
+            | "Skydive OAuth issuer mismatch"
+            | "Skydive service origin changed" => c.tr(
+                "登录或信令地址不符，已停止连接",
+                "Sign-in or signaling origin mismatch. Connection stopped",
+            ),
+            "Skydive issuer unavailable" | "Skydive backend unavailable" => c.tr(
+                "无法连接账号服务，请检查网络和服务地址",
+                "Cannot reach the account service. Check network and URL",
+            ),
+            "Skydive service not assigned" => c.tr(
+                "此账号未分配 Skydive 服务",
+                "No Skydive service assigned to this account",
+            ),
+            "Invalid Skydive login file"
+            | "Skydive login file must be private"
+            | "Skydive login directory must be private" => c.tr(
+                "本机登录文件异常，请检查 skydive 目录及权限",
+                "Check the local skydive directory and permissions",
+            ),
+            "Skydive authentication failed" | "Skydive authorization failed" => c.tr(
                 "Skydive 身份验证失败，请更新登录或检查密钥",
                 "Skydive authentication failed. Sign in again or check the key",
             ),

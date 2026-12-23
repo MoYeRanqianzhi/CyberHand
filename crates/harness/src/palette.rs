@@ -138,6 +138,10 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
+    // Replacing the panel, pressing Escape or hiding the window drops
+    // the only sender keeping a sign-in or access check alive.
+    pub account_wait: Option<crate::account::Wait>,
+    pub account: bool,
     pub move_origin: Option<winit::dpi::PhysicalPosition<i32>>,
 }
 

@@ -780,6 +780,33 @@ impl App {
         // winit reaches about_to_wait. Report a state that is already
         // usable, including any conflicts in its newly active shortcuts.
         self.sync_shortcuts();
+        // Local authorization is never continued or accepted through
+        // IPC. A remote submission must not start a capture or displace
+        // the account picker while the user verifies a device code.
+        if self.preview.as_ref().is_some_and(|v| v.panel.account)
+            && !matches!(
+                operation,
+                Operation::Status
+                    | Operation::Tasks
+                    | Operation::Context
+                    | Operation::Result { .. }
+                    | Operation::ForceStop
+                    | Operation::Stop { .. }
+                    | Operation::HideAll
+                    | Operation::Hide
+                    | Operation::VoiceWake {
+                        value: Switch::Off,
+                        ..
+                    }
+                    | Operation::AutoRecordNextTurn {
+                        value: Switch::Off,
+                        ..
+                    }
+            )
+        {
+            let _ = answer.send(error("busy"));
+            return;
+        }
         if self.snip.is_some() {
             match operation {
                 Operation::Status
