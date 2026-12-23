@@ -246,7 +246,7 @@ impl<'a> Issuer<'a> {
         .context("Skydive sign-in expired")?
     }
 
-    async fn renew(&self, previous: &Login) -> Result<Login> {
+    async fn renew(&self, previous: &Login) -> Result<Option<Login>> {
         let refresh = previous
             .refresh
             .as_deref()
@@ -261,8 +261,14 @@ impl<'a> Issuer<'a> {
                 ],
             )
             .await?;
+        // Only an explicit rejection of the refresh grant invalidates
+        // the saved login. A timeout, issuer outage, or malformed reply
+        // leaves it in place for a later attempt.
+        if matches!(response.0, 400 | 401) && response.1["error"] == "invalid_grant" {
+            return Ok(None);
+        }
         let data = token_response(response)?;
-        grant(&data, Some(previous))
+        grant(&data, Some(previous)).map(Some)
     }
 }
 
@@ -382,7 +388,11 @@ pub(super) async fn access(
 ) -> Result<Access> {
     let Some(registration) = &model.skydive_oauth else {
         return Ok(Access {
-            key: model.key(home)?.map(Zeroizing::new),
+            key: model
+                .key(home)
+                .ok()
+                .context("Skydive API key unavailable")?
+                .map(Zeroizing::new),
             partition: None,
         });
     };
@@ -405,7 +415,14 @@ pub(super) async fn access(
     {
         ensure!(grant.refresh.is_some(), "Skydive sign-in required");
         let issuer = Issuer::read(registration).await?;
-        grant = issuer.renew(&grant).await?;
+        let Some(renewed) = issuer.renew(&grant).await? else {
+            // The lease still covers this exact login. Subsequent
+            // probes must ask for sign-in instead of retrying a grant
+            // that the issuer has already declared invalid.
+            writer.save(None)?;
+            bail!("Skydive sign-in required");
+        };
+        grant = renewed;
         writer.save(Some(&grant))?;
     }
     Ok(Access {

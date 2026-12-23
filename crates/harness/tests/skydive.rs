@@ -28,6 +28,7 @@ fn account_commands_are_local_and_redact_connection_settings() -> Result<()> {
             .env("CYBERHAND_HOME", home)
             .env("PATH", "")
             .env("LOCAL_SKYDIVE_FIXTURE", "synthetic-private")
+            .env_remove("LOCAL_SKYDIVE_FIXTURE_MISSING")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
@@ -72,6 +73,18 @@ fn account_commands_are_local_and_redact_connection_settings() -> Result<()> {
     run(&["probe"], false)?;
     ensure!(run(&["probe", "--all"], true)?["profiles"][0]["error"] == "Skydive sign-in required");
     ensure!(run(&["logout"], true)? == work);
+    // A failed key lookup must not expose the configured variable or
+    // inherit a provider's credentials when checking multiple profiles.
+    let mut catalog: Value = serde_json::from_slice(&fs::read(home.join("models.json"))?)?;
+    catalog["providers"]["test"]["models"][1] = json!({
+        "id":"home","type":"skydive","skydive_backend_url":"https://private.invalid/backend",
+        "api_key_env":"LOCAL_SKYDIVE_FIXTURE_MISSING","input":["text","live_video"]
+    });
+    fs::write(home.join("models.json"), catalog.to_string())?;
+    ensure!(run(&["status", "--model", "test/home"], true)?["state"] == "missing_key");
+    ensure!(
+        run(&["probe", "--all"], true)?["profiles"][0]["error"] == "Skydive API key unavailable"
+    );
     ensure!(fs::read_to_string(home.join("app.json"))? == app);
     ensure!(!home.join("sessions").exists() && !home.join("agent").exists());
     Ok(())

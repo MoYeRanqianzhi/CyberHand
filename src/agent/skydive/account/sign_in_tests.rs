@@ -289,6 +289,89 @@ async fn concurrent_refresh_is_single_use_and_changed_workspace_fails_closed() -
 }
 
 #[tokio::test]
+async fn only_a_rejected_refresh_grant_signs_the_profile_out() -> Result<()> {
+    let s = Server::start().await?;
+    let home = s.tmp.path();
+    s.browser(true).await?;
+    let store = Store::new(home, &s.model)?;
+    let mut previous = store.load()?.unwrap();
+    previous.expires_at = Some(1);
+    previous.refresh_at = Some(1);
+    store.lock(false).await?.save(Some(&previous))?;
+    for (status_code, error, expected) in [
+        (503, "invalid_grant", "Skydive issuer unavailable"),
+        (400, "invalid_client", "Skydive authorization failed"),
+        (400, "invalid_grant", "Skydive sign-in required"),
+    ] {
+        assert_eq!(status(home, &s.model)?, Status::RefreshDue);
+        let issuer = async {
+            s.discovery().await?;
+            let req = s.accept("POST /exchange", None).await?;
+            assert_eq!(req.form["refresh_token"], "r-initial");
+            req.reply(
+                status_code,
+                json!({"error":error,"error_description":"private"}),
+            )
+            .await
+        };
+        let (result, served) = tokio::join!(connect(home, &s.model, None), issuer);
+        served?;
+        assert_eq!(format!("{:#}", result.err().unwrap()), expected);
+    }
+    assert_eq!(status(home, &s.model)?, Status::SignedOut);
+    let result = timeout(Duration::from_secs(1), probe(home, &s.model)).await?;
+    assert_eq!(result.unwrap_err().to_string(), "Skydive sign-in required");
+    Ok(())
+}
+
+#[tokio::test]
+async fn oidc_fallback_ends_an_expired_device_prompt_without_polling_or_losing_login() -> Result<()>
+{
+    let s = Server::start().await?;
+    let home = s.tmp.path();
+    s.browser(true).await?;
+    let store = Store::new(home, &s.model)?;
+    let partition = store.load()?.unwrap().partition;
+    let mut prompts = 0;
+    let client = login(home, &s.model, false, |prompt| {
+        prompts += 1;
+        assert!(matches!(prompt, Prompt::Device { .. }));
+        Ok(true)
+    });
+    let issuer = async {
+        s.accept("GET /.well-known/oauth-authorization-server/tenant", None)
+            .await?
+            .reply(404, json!({}))
+            .await?;
+        let mut metadata = s.metadata();
+        metadata["code_challenge_methods_supported"] = json!(["plain"]);
+        s.accept("GET /tenant/.well-known/openid-configuration", None)
+            .await?
+            .reply(200, metadata)
+            .await?;
+        s.accept("POST /device", None).await?.reply(200, json!({
+            "user_code":"ABC-DEF", "device_code":"private", "verification_uri":format!("{}/confirm",s.base),
+            "interval":5, "expires_in":1
+        })).await?;
+        ensure!(
+            timeout(Duration::from_millis(1200), s.listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, served) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, issuer)
+    })
+    .await?;
+    served?;
+    assert_eq!(prompts, 1);
+    assert_eq!(result.unwrap_err().to_string(), "Skydive sign-in expired");
+    assert_eq!(store.load()?.unwrap().partition, partition);
+    Ok(())
+}
+
+#[tokio::test]
 async fn device_fallback_uses_private_code_and_obeys_server_backoff() -> Result<()> {
     let s = Server::start().await?;
     let mut prompts = 0;
