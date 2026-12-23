@@ -42,7 +42,7 @@ Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.
 }
 ```
 
-For `qwen-realtime`, set `base_url` to the full WSS path without query parameters. The client appends `model`. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and files, `live_audio` lets Harness send microphone audio before submission and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech independently. Video files are unsupported.
+For `qwen-realtime`, use the deployment's full WSS path as `base_url` without query parameters. The client appends `model`. For Qwen3.8 Omni Realtime on Alibaba Cloud Model Studio, use the workspace-specific host for the key's region. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and files, `live_audio` lets Harness send microphone audio before submission and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech independently. Video files are unsupported.
 
 Use the actual deployment IDs. For `openai-completions` and `openai-responses`, include the provider's version prefix in `base_url` when required. For `anthropic-messages`, use the service root without `/v1`, such as `https://api.anthropic.com`. Keep any gateway prefix. CyberHand appends `/v1/messages`. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
 

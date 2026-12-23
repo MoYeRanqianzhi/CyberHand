@@ -575,7 +575,9 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 
 #### 千问实时语音和桌面视频
 
-下面的 `models.json` 示例使用北京部署。将密钥放在 `QWEN_REALTIME_API_KEY` 环境变量中。`base_url` 填写完整的 WSS 路径，客户端自行追加模型参数。使用其他部署时请核对 WebSocket 地址、模型 ID 和音色。
+下面的 `models.json` 示例使用阿里云百炼北京地域的 `qwen3.8-omni-flash-realtime`。把 `{WorkspaceId}` 换成该业务空间的 ID，并将同一空间的密钥放在 `QWEN_REALTIME_API_KEY` 环境变量中。模型和地域对应的域名见[百炼 WebSocket 接入说明](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access)。
+
+`qwen-realtime` 的 `base_url` 填写完整的 WSS 路径，省略 `?model=...`。CyberHand 只追加模型参数，保留部署或网关指定的域名和路径。
 
 **示例开启了实时麦克风。手动录音时，点击发送前声音就会上传。** 希望录完再发时，从 `input` 移除 `live_audio`，保留 `audio`。只需播报时可单独保留 `output` 中的 `live_audio`。
 
@@ -584,7 +586,7 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
   "providers": {
     "qwen": {
       "api": "qwen-realtime",
-      "base_url": "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime",
+      "base_url": "wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
       "api_key_env": "QWEN_REALTIME_API_KEY",
       "models": [{
         "id": "qwen3.8-omni-flash-realtime",
