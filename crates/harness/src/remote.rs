@@ -257,6 +257,7 @@ pub(super) fn public_result(mut report: Value) -> Value {
                     | "model"
                     | "effort"
                     | "usage"
+                    | "skydive_frame"
             )
         });
     }
@@ -718,6 +719,8 @@ impl App {
         // A network outage must never make the microphone look disabled.
         let calling = duplex.is_some_and(|s| s != audio::duplex::State::Connecting)
             && self.engine.run.as_ref().is_some_and(|run| !run.stopping);
+        let sky = self.input().sky;
+        let microphone = calling && sky.is_none_or(|s| s.microphone);
         let mut status = json!({
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
@@ -725,14 +728,17 @@ impl App {
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
-            "live_screen":self.engine.sharing_desktop() && !waiting && (duplex.is_none() || calling),
-            "live_audio":live_audio || calling, "duplex":duplex,
+            "live_screen":self.engine.sharing_desktop() && (!waiting || sky.is_some()) && (duplex.is_none() || calling),
+            "live_audio":live_audio || microphone, "duplex":duplex,
+            "skydive":sky,
+            "shared_display":self.engine.run.as_ref().and_then(|r|r.display.as_ref()),
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
-            "voice_input":voice, "input_mode":if duplex.is_some() {"duplex"}else{mode},
-            "recording":if calling {"listening"}else{recording}, "recording_ready":ready,
+            "voice_input":voice, "input_mode":if self.engine.skydive() {"skydive"}else if duplex.is_some() {"duplex"}else{mode},
+            "skydive_model":c.app.skydive,
+            "recording":if microphone {"listening"}else{recording}, "recording_ready":ready,
             "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
             "wake_state":self.wake_state(), "wake_failed":self.voice_failed,
             "transcribing":self.engine.dictation.is_some(),
@@ -741,6 +747,7 @@ impl App {
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
         });
+        status["live_system_audio"] = json!(calling && sky.is_some_and(|s| s.system_audio));
         // Expose enough editor state for keyboard and CLI clients to
         // coordinate actions without returning draft or presentation text.
         let message = self
@@ -773,6 +780,33 @@ impl App {
         // winit reaches about_to_wait. Report a state that is already
         // usable, including any conflicts in its newly active shortcuts.
         self.sync_shortcuts();
+        // Local authorization is never continued or accepted through
+        // IPC. A remote submission must not start a capture or displace
+        // the account picker while the user verifies a device code.
+        if self.preview.as_ref().is_some_and(|v| v.panel.account)
+            && !matches!(
+                operation,
+                Operation::Status
+                    | Operation::Tasks
+                    | Operation::Context
+                    | Operation::Result { .. }
+                    | Operation::ForceStop
+                    | Operation::Stop { .. }
+                    | Operation::HideAll
+                    | Operation::Hide
+                    | Operation::VoiceWake {
+                        value: Switch::Off,
+                        ..
+                    }
+                    | Operation::AutoRecordNextTurn {
+                        value: Switch::Off,
+                        ..
+                    }
+            )
+        {
+            let _ = answer.send(error("busy"));
+            return;
+        }
         if self.snip.is_some() {
             match operation {
                 Operation::Status

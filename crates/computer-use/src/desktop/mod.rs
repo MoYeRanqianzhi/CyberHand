@@ -1,6 +1,8 @@
 //! Common physical input boundary. Mouse and key events are only issued here,
 //! never by an accessibility target or an untrusted transport command.
 mod capture;
+mod sequence;
+pub use sequence::InputSequence;
 mod stop;
 #[cfg(windows)]
 #[doc(hidden)]
@@ -29,7 +31,11 @@ pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
 pub use linux::{ScreenCapture, displays, pointer};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, cell::Cell, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::{Cell, OnceCell},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep, sleep_until};
 #[cfg(target_os = "linux")]
 pub use wayland::{WaylandAccess, WaylandStatus, active as is_wayland};
@@ -581,7 +587,14 @@ impl CaptureSource {
 pub struct Desktop {
     native: Native,
     expected: Cell<State>,
+    sequence_active: Cell<bool>,
     selected: Option<Display>,
+    // Ordinary one-shot operations need no monitor enumeration. During
+    // a live session keep references stable even if a previously borrowed
+    // display or capture source outlives a switch to another output.
+    alternatives: OnceCell<Vec<Display>>,
+    current: Cell<Option<usize>>,
+    actions: Cell<usize>,
     smooth_pointer: bool,
     screenshots: Cell<Option<capture::Worker>>,
     #[cfg(windows)]
@@ -594,7 +607,11 @@ impl Desktop {
         let at = native.point()?;
         Ok(Self {
             native,
+            sequence_active: Cell::new(false),
             selected: None,
+            alternatives: OnceCell::new(),
+            current: Cell::new(None),
+            actions: Cell::new(0),
             smooth_pointer: false,
             screenshots: Cell::new(None),
             #[cfg(windows)]
@@ -638,14 +655,19 @@ impl Desktop {
         Ok(())
     }
     pub(crate) fn local_coordinates(&self) -> bool {
-        self.selected.is_some()
+        self.selection().is_some()
+    }
+
+    fn selection(&self) -> Option<&Display> {
+        self.current
+            .get()
+            .map(|i| &self.alternatives.get().unwrap()[i])
+            .or(self.selected.as_ref())
     }
     /// The image always describes one output, even when direct pointer
     /// operations are allowed to span the full physical desktop.
     pub fn capture_display(&self) -> &Display {
-        self.selected
-            .as_ref()
-            .unwrap_or_else(|| self.native.primary())
+        self.selection().unwrap_or_else(|| self.native.primary())
     }
     /// Authorize screen capture once and pass the binding to a video
     /// worker. Cancelling this future dismisses a pending portal request.
@@ -691,7 +713,7 @@ impl Desktop {
     // Bind the region to the same monitor identity used for live layout
     // checks. Only an explicit selection makes the incoming point local.
     pub(crate) fn resolve_region(&self, mut region: Region) -> Result<(Display, Region)> {
-        let output = if let Some(selected) = &self.selected {
+        let output = if let Some(selected) = self.selection() {
             region.at = selected.desktop_point(region.at)?;
             selected.clone()
         } else if self.native.primary().contains(region.at) {
@@ -713,12 +735,46 @@ impl Desktop {
             .find_display(id)?
             .context("unknown display. Run list-displays to see current IDs")?;
         self.selected = Some(display);
+        self.current.set(None);
+        Ok(())
+    }
+
+    /// Change the output under a running stop listener. Pass the complete
+    /// display the user selected from [displays]. Changed geometry, an
+    /// active action or an outstanding [InputSequence] prevents switching.
+    /// Existing readers remain pinned to their original source. Retire
+    /// those readers when switching to avoid observing two outputs.
+    pub fn switch_display(&self, display: &Display) -> Result<()> {
+        self.native.interrupt.check()?;
+        ensure!(
+            self.actions.get() == 0 && !self.sequence_active.get(),
+            "input in progress"
+        );
+        if self.alternatives.get().is_none() {
+            let outputs = displays()?;
+            self.alternatives.get_or_init(|| outputs);
+        }
+        let i = self
+            .alternatives
+            .get()
+            .unwrap()
+            .iter()
+            .position(|d| d == display)
+            .context("display selection changed")?;
+        ensure!(
+            self.native.find_display(&display.id)?.as_ref() == Some(display),
+            "display binding changed"
+        );
+        self.native.verify(display)?;
+        self.screenshots.take();
+        self.current.set(Some(i));
         Ok(())
     }
     /// Pin model actions to the observed monitor, including an implicit
     /// scroll at the current pointer. An X11 primary may have a nonzero origin.
     pub(crate) fn select_primary(&mut self) {
         self.selected = Some(self.native.primary().clone());
+        self.current.set(None);
     }
     // Reuse only the physical connection, never a previous gesture's state.
     pub(crate) fn refresh(&mut self) -> Result<()> {
@@ -726,6 +782,8 @@ impl Desktop {
         self.native.interrupt = StopSource::default();
         self.native.releases = ReleaseErrors::default();
         self.selected = None;
+        self.current.set(None);
+        self.alternatives.take();
         self.expected.set(State {
             at,
             ..State::default()
@@ -799,7 +857,7 @@ impl Desktop {
     // Move only after checking the input state. A stroke can use the
     // snapshot taken together with its output and source checks.
     fn move_ready(&self, at: Point) -> Result<()> {
-        let at = match &self.selected {
+        let at = match self.selection() {
             Some(display) => display.desktop_point(at)?,
             None => at,
         };
@@ -820,7 +878,7 @@ impl Desktop {
     // that into a stream of hover events on an unobserved display, or
     // interpolate from a compositor's unknown pointer sentinel.
     async fn approach(&self, from: Point, target: Point) -> Result<()> {
-        let to = match &self.selected {
+        let to = match self.selection() {
             Some(display) => display.desktop_point(target)?,
             None => target,
         };
@@ -829,7 +887,7 @@ impl Desktop {
             return self.move_screen(to);
         }
         #[cfg(target_os = "linux")]
-        if self.selected.is_none() && self.wayland().is_some_and(|n| !n.single_output()) {
+        if self.selection().is_none() && self.wayland().is_some_and(|n| !n.single_output()) {
             return self.move_screen(to);
         }
         let primary = self.capture_display();
@@ -837,7 +895,7 @@ impl Desktop {
         let outputs = if primary.contains(from) && primary.contains(to) {
             std::slice::from_ref(primary)
         } else {
-            if self.selected.is_some() {
+            if self.selection().is_some() {
                 return self.move_screen(to);
             }
             #[cfg(target_os = "linux")]
@@ -884,7 +942,7 @@ impl Desktop {
         self.native.move_to(
             at,
             #[cfg(target_os = "linux")]
-            self.selected.as_ref(),
+            self.selection(),
         )
     }
     // A user can move between a targeted move and the next button press,
@@ -904,7 +962,7 @@ impl Desktop {
             if self.wayland().is_some() {
                 return Err(Takeover.into());
             }
-            if let Some(display) = &self.selected {
+            if let Some(display) = self.selection() {
                 self.native.verify(display)?;
             }
             self.move_absolute(at)?;
@@ -913,6 +971,7 @@ impl Desktop {
         Ok(())
     }
     fn down(&self, button: Button) -> Result<Hold<'_>> {
+        ensure!(self.expected.get().buttons == 0, "a drag is already active");
         self.native.button(button, true)?;
         self.expected.set(State {
             buttons: 1 << (button as u8),
@@ -934,19 +993,7 @@ impl Desktop {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
         self.target().await?;
-        #[cfg(windows)]
-        let (source, hold) = (self.native.pointer_window()?, self.down(button)?);
-        #[cfg(target_os = "linux")]
-        let (source, hold) = match &self.native {
-            Native::X11(native) => (native.pointer_window()?, self.down(button)?),
-            Native::Wayland(native) => {
-                // A foreign toplevel reports keyboard focus, not the window
-                // under the pointer. A press can activate a different window.
-                // Pin that focus only after the seat acknowledges the press.
-                let hold = self.down(button)?;
-                (native.keyboard_target()?.0, hold)
-            }
-        };
+        let (source, hold) = self.begin_drag(button)?;
         let start = Instant::now();
         let mut next_window_check = 100;
         let mut previous = points[0];
@@ -1035,6 +1082,16 @@ impl Desktop {
 
     pub async fn act(&self, a: &Action) -> Result<()> {
         self.native.interrupt.check()?;
+        // A switch may share the listener's immutable borrow, but must
+        // never retarget an in-flight gesture, including across awaits.
+        struct Active<'a>(&'a Cell<usize>);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.actions.set(self.actions.get() + 1);
+        let _active = Active(&self.actions);
         let (a, modifiers) = a.gesture()?;
         let endpoints;
         let (path, duration): (&[Point], u64) = match a {
@@ -1051,7 +1108,7 @@ impl Desktop {
         };
         let desktop_outputs;
         let mut outputs = std::slice::from_ref(self.capture_display());
-        if let Some(display) = &self.selected {
+        if let Some(display) = self.selection() {
             a.validate(display.size())?;
             self.native.verify(display)?;
         } else if !path.is_empty() {
@@ -1086,6 +1143,24 @@ impl Desktop {
         // Reject an unavailable key before a compositor dialog can
         // change focus or a physical gesture can start.
         let keys = self.gesture_keys(a, modifiers)?;
+        // A tap must never release a key owned by a longer sequence.
+        let owned = self.expected.get();
+        ensure!(keys.iter().all(|&k| !owned.has_key(k)), "key already held");
+        if owned.buttons != 0 {
+            ensure!(
+                matches!(
+                    a,
+                    Action::Move { .. } | Action::Wait { .. } | Action::Press { .. }
+                ),
+                "release the active drag before another gesture"
+            );
+        }
+        if owned.keys != [0; 32] {
+            ensure!(
+                modifiers.is_empty() && !matches!(a, Action::Text { .. } | Action::Hold { .. }),
+                "release the held keys before typing or starting another chord"
+            );
+        }
         #[cfg(target_os = "linux")]
         let added_device = if let Some(n) = self.wayland()
             && !matches!(a, Action::Wait { .. })
@@ -1096,7 +1171,7 @@ impl Desktop {
                 } else {
                     path
                 };
-                n.validate_path(targets, duration, self.selected.as_ref())?;
+                n.validate_path(targets, duration, self.selection())?;
             }
             self.authorize_input().await?;
             let added = n
@@ -1106,7 +1181,7 @@ impl Desktop {
                 )
                 .await?;
             if matches!(a, Action::Scroll { at: None, .. }) {
-                n.prepare_scroll(self.selected.as_ref())?;
+                n.prepare_scroll(self.selection())?;
             }
             added
         } else {
@@ -1185,7 +1260,7 @@ impl Desktop {
                         } else {
                             let current = self.ready().await?;
                             ensure!(
-                                self.selected.as_ref().is_none_or(|d| d.contains(current)),
+                                self.selection().is_none_or(|d| d.contains(current)),
                                 "move the pointer onto the selected display before scrolling"
                             );
                         }
@@ -1193,7 +1268,7 @@ impl Desktop {
                             horizontal,
                             delta.signum(),
                             #[cfg(target_os = "linux")]
-                            self.selected.as_ref().filter(|_| at.is_none()),
+                            self.selection().filter(|_| at.is_none()),
                         )?;
                         tokio::task::yield_now().await;
                     }

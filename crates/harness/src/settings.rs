@@ -14,6 +14,10 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
     Model(String),
+    Skydive {
+        previous: Option<String>,
+        id: String,
+    },
     Effort(String, Option<String>),
     Glass(bool),
     SmoothPointer(bool),
@@ -199,6 +203,12 @@ impl Controls {
                 )
             });
         }
+        if !self.skydive_profiles.is_empty() {
+            rows.push(Item::new(
+                tr("Skydive 账号", "Skydive account"),
+                Command::Account(crate::account::Action::Menu),
+            ));
+        }
         if let Some(service) = &self.app.voice_wake {
             let label = if service.enabled {
                 tr("关闭语音唤醒", "Turn off voice wake")
@@ -369,6 +379,15 @@ impl Setting {
         home: &Path,
         service: Option<&crate::voice::Service>,
     ) -> Result<()> {
+        self.save_with_wait(home, service, std::thread::sleep)
+    }
+
+    fn save_with_wait(
+        &self,
+        home: &Path,
+        service: Option<&crate::voice::Service>,
+        mut wait: impl FnMut(std::time::Duration),
+    ) -> Result<()> {
         let json = home.join("app.json");
         let jsonc = home.join("app.jsonc");
         let path = if jsonc.try_exists()? { &jsonc } else { &json };
@@ -383,6 +402,13 @@ impl Setting {
         let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
         let (name, value) = match self {
             Self::Model(id) => ("model", serde_json::to_string(id)?),
+            Self::Skydive { previous, id } => {
+                ensure!(
+                    &parse(&updated)?.1.skydive == previous,
+                    "Skydive profile changed, reload settings"
+                );
+                ("skydive", serde_json::to_string(id)?)
+            }
             Self::Effort(_, level) => ("efforts", serde_json::to_string(level)?),
             Self::Session { previous, id } => {
                 // An external edit while the application was running wins.
@@ -471,7 +497,7 @@ impl Setting {
                     && let Some(ms) = backoff.next()
                 {
                     pending = error.file;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    wait(std::time::Duration::from_millis(ms));
                 } else {
                     return Err(error.error.into());
                 }
@@ -695,30 +721,57 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn settings_replace_survives_brief_readers_but_keeps_a_locked_file() -> Result<()> {
-        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+        use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let home = tempfile::tempdir()?;
         let path = home.path().join("app.jsonc");
         let original = "{ // keep this comment\n \"glass_cursor\": true }";
         fs::write(&path, original)?;
-        let reader = fs::OpenOptions::new()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-            .open(&path)?;
-        assert!(Setting::Glass(false).save(home.path()).is_err());
+        let lock = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .open(&path)
+        };
+        let mut reader = Some(lock()?);
+        let error = Setting::Glass(false).save(home.path()).unwrap_err();
+        assert!(matches!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(5 | 32)
+        ));
         assert_eq!(fs::read_to_string(&path)?, original);
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                thread::sleep(Duration::from_millis(12));
-                drop(reader);
-            });
-            Setting::Glass(false).save(home.path())
+
+        // Release only after Windows actually refused the replacement.
+        // An independent timer could run before the first attempt or after
+        // the entire retry budget on a busy machine.
+        Setting::Glass(false).save_with_wait(home.path(), None, |delay| {
+            drop(reader.take());
+            std::thread::sleep(delay);
         })?;
+        assert!(reader.is_none());
         assert_eq!(
             fs::read_to_string(&path)?,
             original.replace("true", "false")
         );
+
+        // A profile selected in another editor during that same wait
+        // must win even though the original handle is now closed.
+        let mut reader = Some(lock()?);
+        let edited = r#"{"skydive":"other","glass_cursor":false}"#;
+        let error = Setting::Skydive {
+            previous: None,
+            id: "selected".into(),
+        }
+        .save_with_wait(home.path(), None, |_| {
+            drop(reader.take().unwrap());
+            fs::write(&path, edited).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "settings changed during edit");
+        assert_eq!(fs::read_to_string(&path)?, edited);
         Ok(())
     }
 

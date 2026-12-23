@@ -297,13 +297,20 @@ impl Take {
     }
 }
 
+// A device ID can only ever select a microphone. Loopback is a distinct
+// source with an explicit grant and cannot be chosen via the mic picker.
+enum Source {
+    Microphone(Option<String>),
+    System,
+}
+
 // The signal belongs to exactly one uninterrupted recording interval.
 // Resuming cannot clear a cancellation still in flight on the old device.
 struct Interval {
     #[cfg(windows)]
     communications: bool,
     meter: Arc<Meter>,
-    device: Option<String>,
+    source: Source,
     upload: Option<microphone::Sender>,
     failed: AtomicBool,
     stopped: AtomicBool,
@@ -315,7 +322,7 @@ impl Interval {
     fn new(meter: Arc<Meter>, device: Option<String>) -> Result<Self> {
         Ok(Self {
             meter,
-            device,
+            source: Source::Microphone(device),
             #[cfg(windows)]
             communications: false,
             upload: None,
@@ -424,16 +431,17 @@ pub struct Stream {
 
 impl Stream {
     pub fn start(device: Option<String>) -> Result<Self> {
-        Self::open(device, false)
+        Self::open(Source::Microphone(device), false)
     }
 
-    fn open(device: Option<String>, duplex: bool) -> Result<Self> {
+    fn open(source: Source, duplex: bool) -> Result<Self> {
         let meter = Arc::<Meter>::default();
-        let interval = Interval::new(meter.clone(), device)?;
-        #[cfg(windows)]
+        let system = matches!(source, Source::System);
         let interval = Interval {
-            communications: duplex,
-            ..interval
+            source,
+            #[cfg(windows)]
+            communications: duplex && !system,
+            ..Interval::new(meter.clone(), None)?
         };
         let interval = Arc::new(interval);
         // A standby connection can be parked during quiet periods.
@@ -443,7 +451,9 @@ impl Stream {
         let active = interval.clone();
         let worker = std::thread::Builder::new()
             .name(
-                if duplex {
+                if system {
+                    "skydive-system-audio"
+                } else if duplex {
                     "duplex-microphone"
                 } else {
                     "wake-microphone"
@@ -460,7 +470,7 @@ impl Stream {
                 if !active.stopped()
                     && let Err(error) = platform::capture(&active, &mut take)
                 {
-                    eprintln!("Microphone unavailable: {error:#}");
+                    eprintln!("Audio capture unavailable: {error:#}");
                 }
             })?;
         Ok(Self {
@@ -1023,7 +1033,7 @@ mod tests {
         let Request::Listen(first) = next() else {
             panic!()
         };
-        assert_eq!(first.device.as_deref(), Some("first"));
+        assert!(matches!(&first.source, Source::Microphone(Some(id)) if id=="first"));
         let mut take = Take::new(first.meter.clone())?;
         take.append(None, RATE);
         recorder.select(Some("first"));
@@ -1035,7 +1045,7 @@ mod tests {
         let Request::Listen(second) = next() else {
             panic!()
         };
-        assert_eq!(second.device.as_deref(), Some("second"));
+        assert!(matches!(&second.source, Source::Microphone(Some(id)) if id=="second"));
         assert!(Arc::ptr_eq(&first.meter, &second.meter));
         first.failed.store(true, Ordering::Release);
         assert!(!recorder.snapshot().failed);
@@ -1050,7 +1060,10 @@ mod tests {
         let Request::Listen(default) = next() else {
             panic!()
         };
-        assert!(default.device.is_none() && Arc::ptr_eq(&take.meter, &default.meter));
+        assert!(
+            matches!(default.source, Source::Microphone(None))
+                && Arc::ptr_eq(&take.meter, &default.meter)
+        );
         take.append(None, RATE);
         assert_eq!(recorder.snapshot().seconds, 2);
         recorder.discard();

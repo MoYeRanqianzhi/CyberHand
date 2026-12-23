@@ -51,7 +51,7 @@ For a custom service, add the relevant entries to the provider's `models` array 
 
 For Qwen Realtime, use the complete WSS endpoint without a query string. The client appends the model ID. A profile such as `qwen3.8-omni-flash-realtime` can use `Tina` if the deployment provides it. Declare `audio` in `input` for completed 16 kHz mono PCM16 WAV recordings, attachments and dictation. Use `live_audio` in `output` for 24 kHz streamed speech. Add `live_video` to `input` only for live desktop frames. This protocol cannot upload video files.
 
-**Live microphone** requires `live_audio` in the main model's `input`. Manual recording then sends the agent instructions, tool definitions and 40 ms microphone packets before submission. The Live label and `status.live_audio` indicate active transmission. Send commits the recording and starts inference. History and attachments wait for submission. This applies to spoken requests, guidance and answers. Wake recordings wait for acceptance or a manual send. During a task started with `/live`, speech waits for submission because the display uses the same buffer.
+**Live microphone** for manual recording requires `live_audio` in a `qwen-realtime` main model's `input`. Manual recording then sends the agent instructions, tool definitions and 40 ms microphone packets before submission. The Live label and `status.live_audio` indicate active transmission. Send commits the recording and starts inference. History and attachments wait for submission. This applies to spoken requests, guidance and answers. Wake recordings wait for acceptance or a manual send. During a task started with `/live`, speech waits for submission because the display uses the same buffer.
 
 Esc, retake and pause close the connection. Previously uploaded samples cannot be recalled. Resume resends the earlier samples. Sending a paused take, a connection loss or a change to the inference budget can require a complete upload. To keep manual recordings local until Send, use only `audio` for audio input.
 
@@ -64,6 +64,8 @@ Use `/messages` for earlier narration and its original text. Harness stores the 
 **Dictation** runs only when the main model cannot take native audio. Finish the recording to upload it. Harness splits long takes for `deepseek-asr` and language models into segments of up to 120 seconds. The complete transcript is one undoable edit. Press Esc to cancel a pending transcription.
 
 ## Full-duplex calls
+
+Use [Skydive](#skydive-desktop-calls) for a WebRTC desktop call. The following instructions cover Qwen Realtime.
 
 Select the same `qwen-realtime` profile for the main model and `speech.model`. Declare `live_audio` in both `input` and `output`, and set `speech.voice` to a supported voice. Dictation and voice wake are optional.
 
@@ -78,6 +80,60 @@ Harness uses device playback progress to estimate how much of an interrupted rep
 Near 75% of the token or media limits, Harness summarizes earlier exchanges in batches and tries to keep the last interrupted request, played audio and follow-up together. After a disconnection it attempts up to three consecutive reconnects. Recovery resends uncommitted microphone samples and can resume an unsent reply. An ambiguous request is never automatically repeated. New speech can supersede an outstanding reply.
 
 The service receives instructions, tools, active history and continuous room audio. Accepted utterances and played fragments from interrupted replies remain in the unencrypted conversation log. Screen sharing keeps a budget of 2 to 8 recent distinct reference frames in memory. They can be stale or incomplete and stay out of summaries and logs. Verify the current screen before acting. Summaries, corrections and replay can incur charges.
+
+## Skydive desktop calls
+
+Obtain permission to share the selected screen and let the peer operate the desktop. Agree on microphone and system audio separately. In `models.json` add this entry to a provider's `models`. Substitute an authorized deployment ID, a full HTTPS signaling URL and the model's own key variable. HTTP works on loopback only. Omit the key variable for an unauthenticated local peer.
+
+```json
+{
+  "id": "screen-assistant",
+  "type": "skydive",
+  "supports_skydive": true,
+  "skydive_url": "https://rtc.example.com/session",
+  "api_key_env": "SKYDIVE_API_KEY",
+  "input": ["text", "live_video", "live_audio"],
+  "output": ["text", "live_audio"]
+}
+```
+
+Merge `{"skydive":"desktop/screen-assistant"}` into `app.json` with your actual provider and model ID. Reload when idle and verify `skydive_model` in `chh status`. This route is independent of the main model, speech and dictation. See [settings](settings.md) for preferences.
+
+For account-based service discovery, use the following model entry and select `desktop/work` in this example. Replace the example values with the deployment's native application registration for CyberHand. An ordinary ChatGPT login or model API key does not establish access. The local WebRTC tests have not verified the OpenAI service.
+
+```json
+{
+  "id": "work",
+  "type": "skydive",
+  "skydive_backend_url": "https://service.example.com/backend",
+  "skydive_oauth": {
+    "issuer": "https://identity.example.com/tenant",
+    "client_id": "registered-native-client",
+    "scope": "desktop offline_access",
+    "redirect_port": 0
+  },
+  "input": ["text", "live_video", "live_audio"],
+  "output": ["text", "live_audio"]
+}
+```
+
+Use exactly one of `skydive_url` and `skydive_backend_url`. Either accepts the model's own key variable or `skydive_oauth`. Browser sign-in uses PKCE S256 and `http://127.0.0.1:<port>/oauth/callback`. Set `redirect_port` to the registered port or 0 for an ephemeral port. The issuer must publish same-origin endpoints through OAuth server metadata or OpenID discovery. A discovery backend supplies a same-origin signaling URL through `tbo/primary` and usage through `wham/usage?source=skydive`.
+
+Open `/skydive account` in the idle editor or use Settings or the tray. Choose a local profile per login. Let the user complete sign-in. They can reopen the browser or copy the device code while waiting. Esc cancels. Account operations leave screen and audio sharing off.
+
+- `chh skydive list` and `chh skydive status` are offline. Use `--model PROVIDER/MODEL` to target one profile without changing the selection.
+- `chh skydive login` opens the browser. Use `--manual` for a link in a private terminal or `--device` for a code if the issuer supports it. Keep these prompts and the local `skydive/` directory private.
+- `chh skydive probe` checks assignment and usage through a discovery backend. `probe --all` contacts each configured backend. Either may refresh a login. A submitted token rotation can finish after cancellation. A successful check cannot guarantee a call.
+- `chh skydive logout` forgets one local login. End an active call separately. The browser may stay signed in.
+
+In the idle text editor enter exactly `/skydive` for an open mic or `/skydive --muted` for typing. Append ` --system-audio` only with permission to share the default output device, including other apps and possibly the peer's own voice. The peer can receive a separate track or mixed audio. With multiple displays, choose one before connection. A single display connects immediately. Screen sharing uses H.264 at a target of 15 FPS. Opus carries speech in both directions. The server may reply with ink alone. Wear a headset.
+
+- F1 opens controls. F3 pauses or resumes desktop actions. **Screen and enabled audio remain live during a pause or confirmation.** Use F2 for the mic and F6 for previously authorized system audio. To turn either back on, pause actions first. F7 lists the visible annotations, top layer first. Use the arrow keys and Enter to dismiss one locally. Windows and X11 with pointer tracking also show a close button at the upper left of a hovered drawing. F4 clears all canvases. F5 pauses actions and selects a display. Verify the new screen before resuming.
+- Enter sends literal text. A matching receipt clears the draft. A missing receipt after 15 seconds pauses actions. Check what the peer received before resending. Leave approvals to the person at the keyboard. Confirmation expires after 90 seconds. A safety review without a verdict for 90 seconds ends the call.
+- The peer detects interruptions. On `audio_clear`, playback and pending old actions stop. Check for partial effects. Esc in the editor, Stop, hiding the editor or `chh stop` ends the call. Verify `live_screen`, `live_audio` and `live_system_audio` are false and `skydive` and `duplex` are null. During calls inspect `shared_display` and `skydive` for media and control state.
+- Call memory follows the **pinned local conversation** across accounts, keys, models and endpoints. Use `/new` for an empty conversation and `/resume` to return. Sign-out leaves this memory intact. No account operation uploads the conversation.
+- On the next call the selected peer receives the checkpoint, tasks and file records. It can request history in pages of up to 200 items, attachments and tool notes. Only unfinished work retains a live history ID. A different service may be unable to interpret encrypted records. Use a trusted, self-contained local deployment if data must stay on the machine.
+- The call archive is `agent/sessions/<pin>.skydive.sqlite` and the notes are `agent/sessions/<pin>.sqlite`. Access prunes expired items and unreferenced attachments. Items with creation times have a default maximum of 30 days. Undated records and notes can remain longer. The main journal records call metadata and the result. Each call has a separate desktop journal. Harness does not record the streams or include earlier main-model messages in signaling. There is no automatic redial or action replay.
 
 ## Custom dictation endpoints
 

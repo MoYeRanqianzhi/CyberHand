@@ -6,6 +6,143 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn skydive_audio_grants_are_separate_from_files_and_language_apis() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("models.json"),
+        r#"{"providers":{"lab":{"models":[
+        {"id":"rtc","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
+         "input":["text","live_video","live_audio"],"output":["text","live_audio"]}
+    ]}}}"#,
+    )?;
+    let mut config = Config::read(dir.path())?;
+    let model = config.models.get_mut("lab/rtc").unwrap();
+    assert_eq!(model.route(Input::Coordinate, None)?, Route::Skydive);
+    assert_eq!(
+        model.skydive_call_endpoint(),
+        Some("https://example.invalid/rtc")
+    );
+    for modality in [Video, Audio, LiveVideo, LiveAudio] {
+        assert!(!model.supports_input(modality));
+    }
+    for (from, to) in [(LiveVideo, Video), (LiveAudio, Audio)] {
+        let mut files = model.clone();
+        files.input.retain(|m| *m != from);
+        files.input.push(to);
+        assert!(files.skydive_call_endpoint().is_none());
+        if from == LiveVideo {
+            assert!(files.route(Input::Coordinate, None).is_err());
+        } else {
+            assert_eq!(files.route(Input::Coordinate, None)?, Route::Skydive);
+        }
+    }
+    model.output = vec![Text, Audio];
+    assert!(model.skydive_call_endpoint().is_none());
+    model.output.push(LiveAudio);
+    model.supports_skydive = false;
+    assert!(model.skydive_call_endpoint().is_none());
+    model.supports_skydive = true;
+    model.api = Api::Language(LanguageApi::QwenRealtime);
+    assert!(model.skydive_call_endpoint().is_none());
+    Ok(())
+}
+
+#[test]
+fn skydive_discovery_is_separate_from_provider_credentials_and_fixed_routes() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    fs::write(
+        home.join("auth.json"),
+        r#"{"lab":{"api_key":"provider-only"}}"#,
+    )?;
+    let file = home.join("models.json");
+    let profile = serde_json::json!({
+        "id":"work", "type":"skydive", "skydive_backend_url":"https://lab.invalid/api",
+        "input":["text","live_video","live_audio"], "output":["text","live_audio"]
+    });
+    let save = |model| {
+        fs::write(
+            &file,
+            serde_json::json!({"providers":{"lab":{
+                "api_key_env":"UNRELATED_API_KEY", "models":[model]
+            }}})
+            .to_string(),
+        )
+    };
+    save(profile.clone())?;
+    let cfg = Config::read(home)?;
+    let model = &cfg.models["lab/work"];
+    assert_eq!(
+        model.skydive_call_endpoint(),
+        Some("https://lab.invalid/api")
+    );
+    assert!(model.key(home)?.is_none());
+    assert!(model.api_key_env.is_none());
+    assert!(!serde_json::to_string(model)?.contains("lab.invalid"));
+    for (field, value) in [
+        ("skydive_url", "https://lab.invalid/signal"),
+        ("type", "omni"),
+    ] {
+        let mut other = profile.clone();
+        other[field] = value.into();
+        save(other)?;
+        assert!(Config::read(home).is_err());
+    }
+    // Inline profiles pass through a separate catalog merge path.
+    save(profile.clone())?;
+    fs::write(
+        home.join("config.json"),
+        serde_json::json!({"models":{"lab":profile}}).to_string(),
+    )?;
+    assert!(Config::read(home)?.models["lab"].key(home)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn skydive_native_login_cannot_borrow_a_provider_key_or_leak_registration() -> Result<()> {
+    let tmp = tempdir()?;
+    let home = tmp.path();
+    let auth = serde_json::json!({
+        "issuer":"https://identity.invalid", "client_id":"lab-native", "scope":"screen offline_access"
+    });
+    let model = serde_json::json!({
+        "id":"sky", "type":"skydive", "skydive_url":"https://lab.invalid/session",
+        "input":["text","live_video"], "skydive_oauth":auth
+    });
+    let save = |entry| {
+        fs::write(home.join("models.json"),
+        serde_json::json!({"providers":{"lab":{"api_key_env":"LAB_PROVIDER","models":[entry]}}}).to_string())
+    };
+    save(model.clone())?;
+    let cfg = Config::read(home)?;
+    let sky = &cfg.models["lab/sky"];
+    assert!(sky.api_key_env.is_none());
+    assert_eq!(sky.skydive_oauth.as_ref().unwrap().redirect_port, 0);
+    let public = serde_json::to_string(sky)?;
+    assert!(!public.contains("lab-native") && !public.contains("issuer"));
+    for (field, value) in [
+        ("client_id", ""),
+        ("client_secret", "bad"),
+        ("issuer", "two words"),
+        ("scope", "a  b"),
+        ("scope", "a\nb"),
+        ("scope", "a\\b"),
+    ] {
+        let mut entry = model.clone();
+        entry["skydive_oauth"][field] = value.into();
+        save(entry)?;
+        assert!(Config::read(home).is_err());
+    }
+    for (field, value) in [("type", "omni"), ("api_key_env", "UNRELATED")] {
+        let mut entry = model.clone();
+        entry[field] = value.into();
+        save(entry)?;
+        assert!(Config::read(home).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();
@@ -104,7 +241,7 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
             {"id":"film","type":"video","input":["text","image","audio"],"output":["video","audio"]},
             {"id":"paint","type":"image","output":["image"]},
             {"id":"chooser","type":"decision","input":["text","image"],"output":["text"]},
-            {"id":"omni","type":"omni","input":["text","video","audio","image"],"output":["text","audio","video","image"],
+            {"id":"omni","type":"omni","input":["text","live_video","audio","image"],"output":["text","audio","video","image"],
              "api":"anthropic-messages","base_url":"https://other.invalid","supports_skydive":true}
         ]}}}"#,
     )?;

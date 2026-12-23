@@ -107,6 +107,20 @@ pub struct Cost {
     pub cache_write: Option<f64>,
 }
 
+/// Public native-app registration issued for this deployment. A desktop
+/// binary cannot protect a client secret. PKCE binds the browser callback
+/// to the process that initiated it. Port zero chooses a free loopback port.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkydiveOAuth {
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub redirect_port: u16,
+}
+
 /// A resolved catalog entry. Only public capability metadata is serialized
 /// for discovery. Connection settings and the key source stay local.
 #[derive(Clone, Deserialize, Serialize)]
@@ -152,6 +166,12 @@ pub struct Model {
     pub image_url: String,
     #[serde(default, skip_serializing)]
     pub skydive_url: String,
+    /// Discovery and a fixed signaling address are distinct destinations.
+    /// A service can assign a different model to each signed-in account.
+    #[serde(default, skip_serializing)]
+    pub skydive_backend_url: String,
+    #[serde(default, skip_serializing)]
+    pub skydive_oauth: Option<SkydiveOAuth>,
     #[serde(default, skip_serializing)]
     pub jpeg_stream_url: String,
     #[serde(default, skip_serializing)]
@@ -207,6 +227,24 @@ impl Model {
                 }
             }
     }
+
+    /// Skydive is a separate WebRTC destination. Its media grants do not
+    /// enable uploads to the profile's ordinary language or dictation API.
+    /// A Qwen profile keeps its own full-duplex route unambiguously.
+    pub fn skydive_call_endpoint(&self) -> Option<&str> {
+        let destination = if self.skydive_url.is_empty() {
+            &self.skydive_backend_url
+        } else {
+            &self.skydive_url
+        };
+        (self.supports_skydive
+            && !destination.is_empty()
+            && matches!(self.api, Api::Language(api) if api != LanguageApi::QwenRealtime)
+            && self.input.contains(&Modality::LiveVideo)
+            && self.input.contains(&Modality::LiveAudio)
+            && self.output.contains(&Modality::LiveAudio))
+        .then_some(destination)
+    }
 }
 
 fn unique<T: PartialEq>(values: &[T]) -> bool {
@@ -254,13 +292,18 @@ fn recommended_effort(model: &Model) -> Option<String> {
 fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     let kind = fields.entry("type").or_insert(json!("chat"));
     let tools = matches!(kind.as_str(), Some("chat" | "omni"));
+    // A dedicated RTC profile needs neither a language URL nor native
+    // function tools. Media still requires an explicit live modality.
+    if kind == "skydive" {
+        fields.entry("supports_skydive").or_insert(json!(true));
+    }
     fields.entry("tools").or_insert(json!(tools));
     // Old image_url profiles predate the explicit modality lists. New entries
     // default to text only, so missing metadata cannot cause an image upload.
     let input = if !legacy {
         json!(["text"])
     } else if fields.get("supports_skydive") == Some(&Value::Bool(true)) {
-        json!(["text", "image", "video"])
+        json!(["text", "image", "live_video"])
     } else {
         json!(["text", "image"])
     };
@@ -272,6 +315,51 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
         model.default_effort = recommended_effort(&model);
     }
     model.provider = provider.into();
+    // Discovery changes the wire model and has its own credentials.
+    // Do not let a language or speech profile inherit that authority.
+    model.separate_auth = !model.skydive_backend_url.is_empty() || model.skydive_oauth.is_some();
+    ensure!(
+        model.skydive_backend_url.is_empty()
+            || (model.kind == "skydive" && model.skydive_url.is_empty()),
+        "skydive_backend_url requires a dedicated Skydive model without skydive_url"
+    );
+    if let Some(auth) = &model.skydive_oauth {
+        ensure!(
+            model.kind == "skydive" && model.api_key_env.is_none(),
+            "skydive_oauth requires a dedicated Skydive model without api_key_env"
+        );
+        // RFC 6749 scope values are space-separated, nonempty ASCII
+        // tokens. No quoting or escaping belongs inside a scope token.
+        ensure!(
+            !auth.issuer.is_empty()
+                && auth.issuer.len() <= 2048
+                && !auth.issuer.contains(char::is_whitespace)
+                && !auth.client_id.is_empty()
+                && auth.client_id.len() <= 512
+                && auth.client_id.bytes().all(|b| b.is_ascii_graphic())
+                && auth.scope.len() <= 2048
+                && (auth.scope.is_empty()
+                    || auth.scope.split(' ').all(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+                    })),
+            "invalid Skydive OAuth registration"
+        );
+    }
+    if model.kind == "skydive" {
+        ensure!(
+            model.supports_skydive
+                && (!model.skydive_url.is_empty() || !model.skydive_backend_url.is_empty())
+                && !model.tools
+                && !model.web_search
+                && model.input.contains(&Modality::LiveVideo)
+                && model.input.contains(&Modality::Text)
+                && model.output.contains(&Modality::Text)
+                && matches!(model.api, Api::Language(api) if api != LanguageApi::QwenRealtime),
+            "skydive requires skydive_url or skydive_backend_url, text input/output and live_video without language tools"
+        );
+    }
     // Realtime accepts completed recordings, still frames and local function
     // definitions. Server search and reasoning levels have no wire fields.
     if model.api == Api::Language(LanguageApi::QwenRealtime) {
@@ -406,6 +494,7 @@ pub(crate) fn catalog(
                 });
             let own_destination = own_url
                 || fields.contains_key("skydive_url")
+                || fields.contains_key("skydive_backend_url")
                 || fields.contains_key("jpeg_stream_url");
             if let Some(api) = p.api {
                 fields.entry("api").or_insert(json!(api));

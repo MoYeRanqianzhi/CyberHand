@@ -618,6 +618,7 @@ impl App {
 
     fn monitor_microphone(&self) -> bool {
         self.wake_enabled()
+            && !self.preview.as_ref().is_some_and(|v| v.panel.account)
             && self.engine.duplex().is_none()
             && !self.replaying()
             && !self.voice_failed

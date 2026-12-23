@@ -372,13 +372,27 @@ impl crate::Preview {
     }
 }
 
-/// The compositor chooses a Wayland surface's position. Merely opening
-/// an editor must never prompt the user to share a monitor.
-pub fn pointer() -> Option<[i32; 2]> {
-    if crate::wayland() {
-        return None;
-    }
-    cyberhand_computer_use::desktop::pointer().ok().map(|p| p.0)
+/// X11 may split one output into multiple RandR monitors. Use the
+/// same physical bounds as capture for both the editor and questions.
+/// The native window still supplies its scale and the work area.
+/// Wayland placement belongs to the compositor, so skip the pointer
+/// query there to avoid prompting for desktop access on editor open.
+pub fn at_pointer(events: &ActiveEventLoop) -> Option<([i32; 4], f32)> {
+    let pointer = (!crate::wayland())
+        .then(cyberhand_computer_use::desktop::pointer)
+        .and_then(Result::ok);
+    let monitor = monitor_at(events, pointer.as_ref().map(|p| p.0))?;
+    let area = match pointer {
+        Some((_, Some(display))) => {
+            let [x, y] = display.origin;
+            intersection(
+                [x, y, x + display.width, y + display.height],
+                work_area(&monitor),
+            )
+        }
+        _ => usable(&monitor),
+    };
+    Some((area, monitor.scale_factor() as f32))
 }
 
 /// Resolve physical desktop points from the pointer or a tray host.

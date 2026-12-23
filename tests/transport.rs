@@ -4,6 +4,12 @@ use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::desktop::{self, Display};
 use futures_util::{SinkExt, StreamExt};
 use openh264::{decoder::Decoder, formats::YUVSource};
+use peer_webrtc::{
+    api::{APIBuilder, media_engine::MediaEngine},
+    data_channel::data_channel_init::RTCDataChannelInit,
+    peer_connection::sdp::session_description::RTCSessionDescription,
+    rtp::{codecs::h264::H264Packet, packetizer::Depacketizer},
+};
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -14,12 +20,6 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
-use webrtc::{
-    api::{APIBuilder, media_engine::MediaEngine},
-    data_channel::data_channel_init::RTCDataChannelInit,
-    peer_connection::sdp::session_description::RTCSessionDescription,
-    rtp::{codecs::h264::H264Packet, packetizer::Depacketizer},
-};
 
 const COMPLETIONS: &str = "openai-completions";
 
@@ -63,9 +63,18 @@ async fn execute_task(home: &Path, args: &[&str], task: &str) -> Result<Value> {
 // Accept one loopback HTTP/1 request per connection. Production signaling
 // emits a JSON body with a known length. No screen data enters diagnostics.
 async fn request(server: &TcpListener) -> Result<(TcpStream, Value)> {
+    let (socket, _, bytes) = post(server).await?;
+    Ok((socket, serde_json::from_slice(&bytes)?))
+}
+
+// The test issuer accepts form bodies while signaling uses JSON. Keep
+// headers separate from the payload to check the selected grant on each
+// call without putting it in the peer's conversation state.
+async fn post(server: &TcpListener) -> Result<(TcpStream, String, Vec<u8>)> {
     let (socket, _) = server.accept().await?;
     let mut reader = BufReader::new(socket);
     let mut n = 0;
+    let mut headers = String::new();
     loop {
         let mut line = String::new();
         ensure!(
@@ -78,11 +87,12 @@ async fn request(server: &TcpListener) -> Result<(TcpStream, Value)> {
         if let Some(s) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             n = s.trim().parse::<usize>()?;
         }
+        headers.push_str(&line);
     }
     ensure!((1..64 << 20).contains(&n), "unexpected body length");
     let mut bytes = vec![0; n];
     reader.read_exact(&mut bytes).await?;
-    Ok((reader.into_inner(), serde_json::from_slice(&bytes)?))
+    Ok((reader.into_inner(), headers, bytes))
 }
 
 async fn respond(socket: &mut TcpStream, value: Value) -> Result<()> {
@@ -1057,14 +1067,50 @@ async fn memory_loopback() -> Result<()> {
     Ok(())
 }
 
-async fn rtc(
-    server: &TcpListener,
-    display: &Display,
-    stop: Option<fn() -> Result<()>>,
-) -> Result<()> {
+type Frame = (String, u32, Option<(Vec<u8>, usize)>);
+type VoiceTrack =
+    peer_webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+
+struct Peer {
+    session: Value,
+    pc: peer_webrtc::peer_connection::RTCPeerConnection,
+    dc: Arc<peer_webrtc::data_channel::RTCDataChannel>,
+    rx: mpsc::Receiver<Value>,
+    binary: mpsc::Receiver<Vec<u8>>,
+    video: mpsc::Receiver<Frame>,
+    audio: mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
+    system: mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
+    speaker: Option<Arc<VoiceTrack>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    Desktop,
+    Call,
+    SignedIn {
+        model: &'static str,
+        token: &'static str,
+    },
+    Assigned,
+    Dual,
+    Mixed,
+    Pictures,
+    ReceiveOnly,
+    WrongSession,
+    WrongHistory,
+    WrongRevision,
+}
+
+async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
+    let call = offer_kind != Offer::Desktop;
+    let return_audio = call && offer_kind != Offer::ReceiveOnly;
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
+    let mut settings = peer_webrtc::api::setting_engine::SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
     let pc = APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(media)
         .build()
         .new_peer_connection(Default::default())
@@ -1083,22 +1129,52 @@ async fn rtc(
     dc.on_open(Box::new(move || {
         Box::pin(async move {
             if let Some(dc) = weak.upgrade() {
-                dc.send_text(r#"{"type":"session.created","session":{"id":"loop"}}"#)
-                    .await
-                    .unwrap();
+                let id = if offer_kind == Offer::WrongSession {
+                    "other"
+                } else {
+                    "loop"
+                };
+                let mut event = json!({"type":"session.created","session":{"id":id}});
+                if offer_kind == Offer::WrongHistory {
+                    event["session"]["history"] = json!({"id":"not-the-offered-archive"});
+                } else if offer_kind == Offer::WrongRevision {
+                    event["session"]["state_revision"] = json!(7);
+                }
+                // A rejected offer can close before this callback runs.
+                let _ = dc.send_text(event.to_string()).await;
             }
         })
     }));
-    let (events, mut rx) = mpsc::channel(16);
+    let (events, rx) = mpsc::channel(16);
+    let (frames, binary) = mpsc::channel(16);
     dc.on_message(Box::new(move |msg| {
-        let _ = events.try_send(serde_json::from_slice::<Value>(&msg.data).unwrap());
+        if msg.is_string {
+            let _ = events.try_send(serde_json::from_slice::<Value>(&msg.data).unwrap());
+        } else {
+            let _ = frames.try_send(msg.data.to_vec());
+        }
         Box::pin(async {})
     }));
-    let (frames, mut video) = mpsc::channel(8);
+    let (frames, video) = mpsc::channel(8);
+    let (packets, audio) = mpsc::channel(64);
+    let (system_packets, system) = mpsc::channel(64);
     pc.on_track(Box::new(move |track, _, _| {
         let frames = frames.clone();
-        Box::pin(async move {
+        let packets = if track.id() == "system-audio" {
+            system_packets.clone()
+        } else {
+            packets.clone()
+        };
+        // The callback holds a single lock across all tracks. Returning
+        // immediately lets the other receiver start while this one reads.
+        tokio::spawn(async move {
             let codec = track.codec().capability.mime_type;
+            if codec.eq_ignore_ascii_case("audio/opus") {
+                while let Ok((p, _)) = track.read_rtp().await {
+                    let _ = packets.try_send(p);
+                }
+                return;
+            }
             // Decode the first complete picture at the peer. A marker bit
             // alone cannot detect a stream bound to a different monitor.
             let mut first = Some((H264Packet::default(), Vec::new()));
@@ -1120,14 +1196,33 @@ async fn rtc(
                 if packet.header.marker && !packet.payload.is_empty() {
                     let frame = first.take().map(|(_, bytes)| (bytes, gaps));
                     let _ = frames.try_send((codec.clone(), packet.header.timestamp, frame));
+                    if offer_kind == Offer::Pictures {
+                        first = Some((H264Packet::default(), Vec::new()));
+                        expected = None;
+                        gaps = 0;
+                    }
                 }
             }
-        })
+        });
+        Box::pin(async {})
     }));
-    let (mut socket, offer) = request(server).await?;
+    let (mut socket, headers, bytes) = post(server).await?;
+    let offer: Value = serde_json::from_slice(&bytes)?;
+    if let Offer::SignedIn { token, .. } = offer_kind {
+        ensure!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {token}")))
+        );
+        ensure!(!offer.to_string().contains(token));
+    }
     ensure!(
         offer["session"]["type"] == "skydive"
-            && offer["session"]["model"] == "gpt-6.1-terra"
+            && (match offer_kind {
+                Offer::Assigned => offer["session"].get("model").is_none(),
+                Offer::SignedIn { model, .. } => offer["session"]["model"] == model,
+                _ => offer["session"]["model"] == "gpt-6.1-terra",
+            })
             && offer["session"]["context"]
                 .as_str()
                 .is_some_and(|s| s.contains("@memory"))
@@ -1135,22 +1230,106 @@ async fn rtc(
         "wrong bootstrap"
     );
     let sdp = offer["transport"]["sdp"].as_str().unwrap();
+    let secondary = matches!(offer_kind, Offer::Dual | Offer::Mixed);
     ensure!(
-        sdp.contains("a=sendonly") && sdp.contains("H264/90000") && !sdp.contains("m=audio"),
+        sdp.matches("m=audio").count() == usize::from(call) + usize::from(secondary)
+            && sdp.contains("system-audio") == secondary,
+        "unexpected system audio offer"
+    );
+    ensure!(
+        sdp.contains("a=sendonly")
+            && sdp.contains("H264/90000")
+            && sdp.contains("m=audio") == call
+            && (!call || sdp.contains("opus/48000/2") && sdp.contains("a=sendrecv")),
         "wrong media"
     );
+    ensure!(
+        !offer.to_string().contains("prior-private-request"),
+        "prior history leaked"
+    );
+    // Bind the return track before applying the offer. A receiver-only
+    // transceiver created for the offer has no matching initial track ID.
+    let speaker = if return_audio {
+        let track = Arc::new(VoiceTrack::new(
+            peer_webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
+                mime_type: "audio/opus".into(),
+                channels: 2,
+                clock_rate: 48000,
+                ..Default::default()
+            },
+            "reply".into(),
+            "test".into(),
+        ));
+        let sender = pc.add_track(track.clone()).await?;
+        tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+        Some(track)
+    } else {
+        None
+    };
     pc.set_remote_description(RTCSessionDescription::offer(sdp.into())?)
         .await?;
+    if offer_kind == Offer::Mixed {
+        let mid = sdp
+            .split("\r\nm=")
+            .filter(|m| m.starts_with("audio "))
+            .nth(1)
+            .and_then(|m| m.lines().find_map(|l| l.strip_prefix("a=mid:")))
+            .context("missing second audio mid")?;
+        let tr = pc
+            .get_transceivers()
+            .await
+            .into_iter()
+            .find(|t| t.mid().as_deref() == Some(mid))
+            .context("missing second audio transceiver")?;
+        tr.set_direction(peer_webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection::Inactive).await;
+    }
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_answer(None).await?)
         .await?;
     gathered.recv().await;
     let local = pc.local_description().await.unwrap();
+    // The data channel also has a direction. It says nothing about the
+    // microphone or speaker. Check the audio media section in isolation.
+    let audio_sdp = local.sdp.split("\r\nm=").find(|m| m.starts_with("audio "));
+    let expected = if return_audio {
+        "a=sendrecv"
+    } else {
+        "a=recvonly"
+    };
+    ensure!(
+        audio_sdp.is_some() == call && audio_sdp.is_none_or(|m| m.lines().any(|l| l == expected)),
+        "peer did not negotiate the expected audio direction"
+    );
     respond(
         &mut socket,
         json!({"session":{"id":"loop"},"transport":{"type":"answer","sdp":local.sdp}}),
     )
     .await?;
+    Ok(Peer {
+        session: offer["session"].clone(),
+        pc,
+        dc,
+        rx,
+        binary,
+        video,
+        audio,
+        system,
+        speaker,
+    })
+}
+
+async fn rtc(
+    server: &TcpListener,
+    display: &Display,
+    stop: Option<fn() -> Result<()>>,
+) -> Result<()> {
+    let Peer {
+        pc,
+        dc,
+        mut rx,
+        mut video,
+        ..
+    } = answer(server, Offer::Desktop).await?;
     let prompt = rx.recv().await.context("no task")?;
     ensure!(
         prompt["type"] == "input.text.append" && prompt["text"] == "inspect test desktop",
@@ -1262,7 +1441,7 @@ async fn rtc(
     let rejected =
         json!({"op":"ready","id":"cancelled","command":{"type":"computer.sleep","ms":1}});
     for _ in 0..2 {
-        let updates = json!([{"op":"begin","id":"same"},{"op":"delta","id":"same"},ready,{"op":"cancelled","id":"cancelled"},rejected]);
+        let updates = json!([{"op":"begin","id":"same"},{"op":"delta","id":"same","append":"preview"},ready,{"op":"cancelled","id":"cancelled"},rejected]);
         dc.send_text(json!({"type":"computer.commands","updates":updates}).to_string())
             .await?;
         let result = rx.recv().await.context("no command acknowledgement")?;
@@ -1292,6 +1471,2326 @@ async fn rtc(
         "action after finish"
     );
     pc.close().await?;
+    Ok(())
+}
+
+// A real WebRTC connection, but synthetic microphone and speaker. No
+// audio hardware, external service, user input or physical actions.
+mod skydive_call {
+    use super::*;
+    use cyberhand::{
+        agent::{
+            Options,
+            duplex::{self, Device},
+            interaction::{Control, Event, Interaction},
+        },
+        config::Config,
+        session::Session,
+    };
+    use peer_webrtc::media::Sample;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::time::Interval;
+
+    struct Headset {
+        clock: Option<Interval>,
+        events: mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl Device for Headset {
+        fn start(&mut self) -> Result<()> {
+            assert!(self.clock.is_none());
+            let mut clock = tokio::time::interval(Duration::from_millis(40));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            self.clock = Some(clock);
+            self.events.send("opened")?;
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            if self.clock.take().is_some() {
+                let _ = self.events.send("closed");
+            }
+        }
+
+        fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+            std::task::ready!(self.clock.as_mut().unwrap().poll_tick(cx));
+            Poll::Ready(Ok(Some(std::array::from_fn(|i| {
+                let angle = (i / 2) as f32 * std::f32::consts::TAU / 40.;
+                ((angle.sin() * 12000.) as i16).to_le_bytes()[i % 2]
+            }))))
+        }
+        fn play(&mut self, pcm: Vec<u8>) -> Result<()> {
+            assert_eq!(pcm.len(), 960);
+            assert!(
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|&x| i16::from_le_bytes(x).unsigned_abs() > 1000)
+            );
+            self.events.send("playing")?;
+            Ok(())
+        }
+        fn finish(&mut self) {
+            self.events.send("drained").unwrap();
+        }
+        fn interrupt(&mut self) -> Option<Vec<u8>> {
+            self.events.send("cut").unwrap();
+            None
+        }
+        // WebRTC never fabricates item boundaries or replays local audio.
+        fn buffer(&mut self) {
+            unreachable!()
+        }
+        fn resume(&mut self) -> Vec<u8> {
+            unreachable!()
+        }
+        fn speaking(&mut self, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn commit(&mut self, _: u64) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    fn setup(home: &Path, server: &TcpListener) -> Result<(Config, Options)> {
+        configured(
+            home,
+            json!({
+                "id":"gpt-6.1-terra","supports_skydive":true,
+                "skydive_url":format!("http://{}/rtc",server.local_addr()?),
+                "input":["text","live_video","live_audio"],"output":["text","live_audio"]
+            }),
+        )
+    }
+
+    fn configured(home: &Path, model: Value) -> Result<(Config, Options)> {
+        let profile = format!("test/{}", model["id"].as_str().unwrap());
+        let catalog = json!({"providers":{"test":{"models":[model]}}});
+        fs::write(home.join("models.json"), catalog.to_string())?;
+        let mut config = Config::read(home)?;
+        config.cursor.enabled = Some(false);
+        config.agent.model = profile;
+        let mut log = Session::open(
+            &home.join("agent"),
+            None,
+            false,
+            String::new(),
+            String::new(),
+        )?;
+        log.record("user", "prior-private-request")?;
+        log.record("done", "prior-private-request")?;
+        Ok((
+            config,
+            Options {
+                session: Some(log.id.clone()),
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn skydive_requires_a_separate_screen_grant_before_admission() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (_, ui) = Interaction::new(false, |_| panic!("unexpected admission"));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let result = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("live screen"));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            timeout(Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn discovery(home: &Path, server: &TcpListener) -> Result<(Config, Options)> {
+        let (mut config, options) = setup(home, server)?;
+        let model = config.models.get_mut(&config.agent.model).unwrap();
+        model.kind = "skydive".into();
+        model.skydive_url.clear();
+        model.skydive_backend_url = format!("http://{}/backend", server.local_addr()?);
+        Ok((config, options))
+    }
+
+    async fn lookup(server: &TcpListener) -> Result<(TcpStream, String)> {
+        let (socket, _) = server.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            ensure!(reader.read_line(&mut request).await? > 0 && request.len() < 8192);
+        }
+        let path = request.split_whitespace().nth(1).context("missing path")?;
+        ensure!(
+            request.starts_with("GET ")
+                && !request.contains("private-request")
+                && !request.to_ascii_lowercase().contains("authorization:")
+        );
+        Ok((reader.into_inner(), path.into()))
+    }
+
+    #[tokio::test]
+    async fn skydive_probe_uses_only_discovery_and_usage() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, _) = discovery(home.path(), &server)?;
+        let probe = cyberhand::agent::skydive::account::probe(
+            home.path(),
+            &config.models[&config.agent.model],
+        );
+        let backend = async {
+            for _ in 0..2 {
+                let (mut socket, path) = lookup(&server).await?;
+                let response = match path.as_str() {
+                    "/backend/tbo/primary" => {
+                        json!({"url":format!("http+skydive-v1://{}/rtc",server.local_addr()?),"model":"assigned"})
+                    }
+                    "/backend/wham/usage?source=skydive" => {
+                        json!({"account":"private","skydive_rate_limit":{"allowed":true,"primary_window":{"used_percent":15}}})
+                    }
+                    _ => anyhow::bail!("unexpected route"),
+                };
+                respond(&mut socket, response).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (usage, ()) = timeout(Duration::from_secs(3), async {
+            tokio::try_join!(probe, backend)
+        })
+        .await??;
+        ensure!(!serde_json::to_string(&usage)?.contains("private"));
+        ensure!(usage.limited == Some(false) && usage.primary.unwrap().used_percent == 15.);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skydive_discovery_cancels_or_denies_before_admission() -> Result<()> {
+        for stop in [true, false] {
+            let home = tempfile::tempdir()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = discovery(home.path(), &server)?;
+            let (control, ui) = Interaction::new(false, |_| panic!("unexpected admission"));
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui.with_live_screen(),
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let backend = async {
+                let (mut socket, path) = lookup(&server).await?;
+                ensure!(path == "/backend/tbo/primary");
+                if stop {
+                    control.stop();
+                    let mut buf = [0; 1];
+                    ensure!(socket.read(&mut buf).await? == 0);
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\n\r\nprivate")
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, checked) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, backend)
+            })
+            .await?;
+            checked?;
+            if stop {
+                ensure!(result?["reason"] == "user_stop");
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "Skydive access denied");
+            }
+            ensure!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires an isolated desktop and a local RTC peer"]
+    async fn skydive_discovery_without_a_model_keeps_both_media_live() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = discovery(home.path(), &server)?;
+        let (control, ui) = admit();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let backend = async {
+            let (mut socket, path) = lookup(&server).await?;
+            ensure!(path == "/backend/tbo/primary" && rx.try_recv().is_err());
+            respond(
+                &mut socket,
+                json!({"engine":{"url":format!("http+skydive-v1://{}/rtc",server.local_addr()?)}}),
+            )
+            .await?;
+            let mut peer = answer(&server, Offer::Assigned).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            ensure!(peer.video.recv().await.is_some() && peer.audio.recv().await.is_some());
+            control.stop();
+            ensure!(rx.recv().await == Some("closed"));
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(client, backend)
+        })
+        .await??;
+        ensure!(report["completed"] == true || report["reason"] == "user_stop");
+        Ok(())
+    }
+
+    fn admit() -> (Control, Interaction) {
+        let (control, ui) = Interaction::new(false, |event| {
+            if let Event::Ready { accept, .. } = event {
+                accept.send(Ok(())).unwrap();
+            }
+            Ok(())
+        });
+        (control, ui.with_live_screen())
+    }
+
+    struct SystemTone {
+        clock: Option<Interval>,
+        events: mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl cyberhand::agent::skydive::SystemAudio for SystemTone {
+        fn start(&mut self) -> Result<()> {
+            ensure!(self.clock.is_none());
+            self.clock = Some(tokio::time::interval(Duration::from_millis(40)));
+            self.events.send("system opened")?;
+            Ok(())
+        }
+
+        fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<[u8; 1280]>> {
+            std::task::ready!(self.clock.as_mut().unwrap().poll_tick(cx));
+            Poll::Ready(Ok(std::array::from_fn(|i| {
+                let angle = (i / 2) as f32 * std::f32::consts::TAU / 20.;
+                ((angle.sin() * 12000.) as i16).to_le_bytes()[i % 2]
+            })))
+        }
+
+        fn stop(&mut self) {
+            if self.clock.take().is_some() {
+                let _ = self.events.send("system closed");
+            }
+        }
+    }
+
+    // Decode at the peer and measure the two source frequencies. Track
+    // IDs alone cannot prove the mic stayed muted or mixing succeeded.
+    async fn tones(
+        packets: &mut mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
+        mic: bool,
+        system: bool,
+    ) -> Result<()> {
+        use opusic_c::{Channels, Decoder, SampleRate};
+        while packets.try_recv().is_ok() {}
+        let mut decoder = Decoder::new(Channels::Mono, SampleRate::Hz16000).unwrap();
+        let mut levels = [0f32; 2];
+        for index in 0..14 {
+            let packet = packets.recv().await.context("missing audio track")?;
+            let mut pcm = [0u16; 320];
+            ensure!(
+                decoder
+                    .decode_to_slice(&packet.payload, &mut pcm, false)
+                    .unwrap()
+                    == 320
+            );
+            if index < 4 {
+                continue;
+            }
+            for (i, cycle) in [40., 20.].into_iter().enumerate() {
+                let mut x = 0.;
+                let mut y = 0.;
+                for (n, s) in pcm.iter().enumerate() {
+                    let phase = n as f32 * std::f32::consts::TAU / cycle;
+                    x += (*s as i16) as f32 * phase.sin();
+                    y += (*s as i16) as f32 * phase.cos();
+                }
+                levels[i] += x.hypot(y) / 1600.;
+            }
+        }
+        ensure!(
+            (levels[0] > 1600.) == mic && (levels[1] > 1600.) == system,
+            "wanted mic={mic}, system={system}, got {levels:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "uses only test tones and an isolated shared display"]
+    async fn skydive_system_audio_is_separately_granted_and_can_mix_on_one_track() -> Result<()> {
+        use cyberhand::agent::skydive::{Command, Event as CallEvent, Interface};
+        let _lease = DESKTOP.lock().await;
+        for kind in [Offer::Dual, Offer::Mixed] {
+            let mixed = kind == Offer::Mixed;
+            let home = tempfile::tempdir()?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = setup(home.path(), &listener)?;
+            let (_control, ui) = admit();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut updates) = mpsc::unbounded_channel();
+            let (controls, interface) =
+                Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+            let interface = interface.with_system_audio(Box::new(SystemTone {
+                clock: None,
+                events: events.clone(),
+            }));
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui.with_skydive(interface),
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let server = async {
+                let mut peer = answer(&listener, kind).await?;
+                ensure!(rx.recv().await == Some("system opened"));
+                loop {
+                    if let CallEvent::SystemAudio {
+                        active,
+                        mixed: shared,
+                    } = updates.recv().await.context("missing system audio state")?
+                    {
+                        ensure!(active && shared == mixed);
+                        break;
+                    }
+                }
+                if mixed {
+                    tones(&mut peer.audio, false, true).await?;
+                    ensure!(peer.system.try_recv().is_err());
+                } else {
+                    tones(&mut peer.system, false, true).await?;
+                    ensure!(peer.audio.try_recv().is_err());
+                }
+                controls.send(Command::Microphone(true))?;
+                ensure!(rx.recv().await == Some("opened"));
+                tones(&mut peer.audio, true, mixed).await?;
+                if !mixed {
+                    tones(&mut peer.system, false, true).await?;
+                }
+                controls.send(Command::SystemAudio(false))?;
+                ensure!(rx.recv().await == Some("system closed"));
+                while peer.system.try_recv().is_ok() {}
+                tones(&mut peer.audio, true, false).await?;
+                ensure!(peer.system.try_recv().is_err());
+                controls.send(Command::Microphone(false))?;
+                ensure!(rx.recv().await == Some("closed"));
+                while peer.audio.try_recv().is_ok() {}
+                controls.send(Command::SystemAudio(true))?;
+                ensure!(rx.recv().await == Some("system opened"));
+                if mixed {
+                    tones(&mut peer.audio, false, true).await?;
+                } else {
+                    tones(&mut peer.system, false, true).await?;
+                    ensure!(peer.audio.try_recv().is_err());
+                }
+                peer.dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"done","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+                ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+                ensure!(rx.recv().await == Some("system closed"));
+                peer.pc.close().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (report, ()) = timeout(Duration::from_secs(15), async {
+                tokio::try_join!(client, server)
+            })
+            .await
+            .with_context(|| format!("audio timeout mixed={mixed}"))??;
+            ensure!(report["completed"] == true);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires an isolated desktop and a local RTC peer"]
+    async fn skydive_opt_in_timing_and_pacing_leave_media_and_instructions_private() -> Result<()> {
+        use cyberhand::agent::skydive::{Interface, Settings};
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut config, options) = setup(home.path(), &listener)?;
+        let model = config.models.get_mut(&config.agent.model).unwrap();
+        model.efforts = vec!["low".into(), "medium".into()];
+        model.default_effort = Some("medium".into());
+        let sid = options.session.clone().unwrap();
+        let (_control, ui) = admit();
+        let (_actions, interface) = Interface::new(false, |_| Ok(()));
+        let settings = Settings {
+            instructions: "private preference".into(),
+            action_interval_ms: 150,
+            telemetry: true,
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface.with_settings(settings)?),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server = async {
+            let mut peer = answer(&listener, Offer::Call).await?;
+            ensure!(
+                peer.session["computer"]["reasoning_effort"] == "medium"
+                    && peer.session["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains("private preference")
+                    && peer.session["frame_telemetry"] == true
+            );
+            let startup = peer.rx.recv().await.context("missing startup")?;
+            ensure!(
+                startup["type"] == "telemetry.report" && startup["records"][0]["type"] == "startup"
+            );
+            let dc = &peer.dc;
+            peer.video.recv().await.context("no frame")?;
+            dc.send_text(r#"{"type":"telemetry.frame","frame_id":"do not log","frame_token_totals":{"input_tokens":42,"output_tokens":null},"metrics":{"extra":"do not log"}}"#).await?;
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"guardian"}"#)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            dc.send_text(
+                r#"{"type":"computer.safety.finished","check_id":"guardian","outcome":"allowed"}"#,
+            )
+            .await?;
+            let guard = peer.rx.recv().await.context("missing guardian timing")?;
+            ensure!(
+                guard["records"][0]["type"] == "guardian_wait"
+                    && guard["records"][0]["data"]["check_id"] == "guardian"
+            );
+            let start = std::time::Instant::now();
+            dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"one","op":"ready","command":{"type":"computer.move","x":22,"y":23}},
+                {"id":"two","op":"ready","command":{"type":"computer.move","x":25,"y":26},"input_video_capture_ntp_ms":1}
+            ]}).to_string()).await?;
+            let results = peer.rx.recv().await.context("no command results")?;
+            ensure!(
+                results["results"][1]["status"] == "succeeded"
+                    && start.elapsed() >= Duration::from_millis(150),
+                "{results}"
+            );
+            let report = peer.rx.recv().await.context("missing telemetry")?;
+            ensure!(
+                report["type"] == "telemetry.report"
+                    && report["records"].as_array().unwrap().len() == 2
+            );
+            ensure!(
+                report["records"][1]["data"]["command_id"] == "two"
+                    && report["records"][1]["data"]["execution_ms"]
+                        .as_u64()
+                        .is_some_and(|v| v >= 140)
+            );
+            let wire = report.to_string();
+            ensure!(
+                !wire.contains("preference")
+                    && !wire.contains("do not log")
+                    && !wire.contains("computer.move")
+            );
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"done","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["records"][0]["data"]["command_id"] == "done");
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+        ensure!(
+            report["skydive_frame"] == json!({"reports":1,"input_tokens":42}),
+            "{report}"
+        );
+        let log = fs::read_to_string(home.path().join(format!("agent/sessions/{sid}.jsonl")))?;
+        ensure!(!log.contains("do not log") && !log.contains("preference"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires an idle desktop, no media may reach the loopback peer"]
+    async fn skydive_refuses_incomplete_or_mismatched_calls_before_capture() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        for (scenario, reason) in [
+            (Offer::ReceiveOnly, "refused bidirectional audio"),
+            (Offer::WrongSession, "unexpected Skydive session ID"),
+            (Offer::WrongHistory, "Skydive history identity changed"),
+            (Offer::WrongRevision, "Skydive state revision differs"),
+        ] {
+            let home = tempfile::tempdir()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = setup(home.path(), &server)?;
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let (_control, ui) = admit();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui,
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let (result, peer) = timeout(Duration::from_secs(15), async {
+                tokio::join!(client, answer(&server, scenario))
+            })
+            .await
+            .context("rejected call did not close")?;
+            let mut peer = peer?;
+            peer.pc.close().await?;
+            let error = result.unwrap_err();
+            ensure!(format!("{error:#}").contains(reason), "{error:#}");
+            ensure!(rx.try_recv().is_err(), "opened a microphone before consent");
+            ensure!(peer.video.try_recv().is_err() && peer.audio.try_recv().is_err());
+            ensure!(
+                peer.rx.try_recv().is_err(),
+                "sent data to the wrong session"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
+    async fn skydive_hangup_closes_both_media_and_control_during_a_wait() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        for case in [
+            "stop",
+            "force-stop",
+            "session.closed",
+            "error",
+            "disconnect",
+            "blocked",
+        ] {
+            let home = tempfile::tempdir()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = setup(home.path(), &server)?;
+            let id = options.session.clone().unwrap();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let (control, ui) = admit();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui,
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let peer = async {
+                let mut peer = answer(&server, Offer::Call).await?;
+                let (closed, mut done) = mpsc::channel(1);
+                peer.dc.on_close(Box::new(move || {
+                    let _ = closed.try_send(());
+                    Box::pin(async {})
+                }));
+                ensure!(rx.recv().await == Some("opened"));
+                ensure!(peer.video.recv().await.is_some());
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                    {"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":10000}},
+                    {"id":"tail","op":"ready","command":{"type":"computer.sleep","ms":1}}
+                ]}).to_string()).await?;
+                // Establish that the microphone remains live during the
+                // wait and leave time for the client to consume the batch.
+                while peer.audio.try_recv().is_ok() {}
+                for _ in 0..4 {
+                    ensure!(peer.audio.recv().await.is_some());
+                }
+                match case {
+                    "stop" => control.stop(),
+                    "force-stop" => control.force_stop(),
+                    "disconnect" => peer.pc.close().await?,
+                    "blocked" => {
+                        peer.dc
+                            .send_text(
+                                json!({"type":"computer.safety.started","check_id":"a"})
+                                    .to_string(),
+                            )
+                            .await?;
+                        peer.dc.send_text(json!({"type":"computer.safety.finished","check_id":"a","outcome":"blocked"}).to_string()).await?;
+                    }
+                    _ => {
+                        peer.dc.send_text(json!({"type":case}).to_string()).await?;
+                    }
+                }
+                timeout(Duration::from_secs(2), async {
+                    while let Some(event) = rx.recv().await {
+                        if event == "closed" {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        ensure!(event == "cut" && case == "blocked");
+                    }
+                    anyhow::bail!("device dropped without stop")
+                })
+                .await
+                .context("microphone outlived the call")??;
+                if case != "disconnect" {
+                    timeout(Duration::from_secs(2), done.recv())
+                        .await
+                        .context("peer never received close")?
+                        .context("missing RTC close")?;
+                    // Drain only datagrams already on the wire. A closed
+                    // microphone must not be followed by new frames.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    while peer.audio.try_recv().is_ok() {}
+                    while peer.video.try_recv().is_ok() {}
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    ensure!(peer.audio.try_recv().is_err() && peer.video.try_recv().is_err());
+                    peer.pc.close().await?;
+                }
+                while let Ok(event) = peer.rx.try_recv() {
+                    ensure!(
+                        case == "blocked"
+                            && event["results"]
+                                .as_array()
+                                .is_some_and(|r| r.iter().all(|v| v["code"] == "cancelled")),
+                        "late action or reconnect after hangup"
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, peer) = timeout(Duration::from_secs(15), async {
+                tokio::join!(client, peer)
+            })
+            .await
+            .with_context(|| format!("timed out on {case}"))?;
+            peer.with_context(|| format!("teardown failed on {case}"))?;
+            let local = matches!(case, "stop" | "force-stop");
+            ensure!(
+                result.is_ok() == local,
+                "unexpected outcome on {case}: {result:?}"
+            );
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            let records = log
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let desktop = records
+                .iter()
+                .find(|e| e["role"] == "skydive")
+                .context("missing call marker")?["details"]["desktop"]
+                .as_str()
+                .context("missing desktop journal ID")?;
+            let journal =
+                fs::read_to_string(home.path().join(format!("sessions/{desktop}.jsonl")))?;
+            let end: Value = serde_json::from_str(journal.lines().last().unwrap())?;
+            ensure!(end["role"] == if local { "interrupted" } else { "failed" });
+            ensure!(
+                !journal.contains("\"role\":\"action\""),
+                "executed a stale command"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires isolated Xvfb and a system font"]
+    async fn skydive_ink_only_replies_survive_task_boundaries_and_clear_on_hangup() -> Result<()> {
+        use cyberhand::agent::skydive::{AnnotationKind, Command, Interface};
+        let _lease = DESKTOP.lock().await;
+        require_xvfb()?;
+        let desktop = cyberhand_computer_use::desktop::Desktop::open()?;
+        let sample = || -> Result<Vec<u8>> {
+            let pixels = desktop.pixels()?;
+            let offset = (60 * desktop.size()[0] as usize + 120) * 4;
+            Ok(pixels[offset..offset + 3].to_vec())
+        };
+        let before = sample()?;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let (controls, interface) = Interface::new(true, |_| Ok(()));
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let remote = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            peer.video.recv().await.context("no frame")?;
+            // A partial pen is visible before ready but remains reversible.
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":1,"updates":[
+                {"command_id":"p","op":"begin","command":{"type":"computer.ink","tool":"pen","color":"#ff8833","size":8}},
+                {"command_id":"p","op":"delta","field":"points","append":["80,60",[200,60]]},
+                {"command_id":"a","op":"ready","command":{"type":"computer.inspect"}}
+            ]}).to_string()).await?;
+            ensure!(
+                peer.rx.recv().await.context("no inspection")?["results"][0]["status"]
+                    == "succeeded"
+            );
+            ensure!(sample()? == [51, 136, 255] && controls.annotations().is_empty());
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":2,"updates":[
+                {"command_id":"p","op":"cancelled"},
+                {"command_id":"b","op":"ready","command":{"type":"computer.task.activate","task_id":42}},
+                {"command_id":"c","op":"ready","command":{"type":"computer.ink","tool":"text1","points":["150,140"],"text":"Answer"}},
+                {"command_id":"d","op":"ready","command":{"type":"computer.task.finish","task_id":42,"text":"Done"}},
+                {"command_id":"e","op":"ready","command":{"type":"computer.canvas.list"}}
+            ]}).to_string()).await?;
+            let r = peer.rx.recv().await.context("missing task results")?;
+            ensure!(
+                r["results"].as_array().unwrap().len() == 4
+                    && r["results"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v["status"] == "succeeded"),
+                "{r}"
+            );
+            ensure!(sample()? == before && r["results"][3]["output"]["active"] == "default");
+            let ink = controls.annotations();
+            // The task completion card sits above its free-form reply.
+            // Dismissing the reply must keep the task label available.
+            ensure!(
+                ink.len() == 2 && ink.iter().all(|a| a.kind == AnnotationKind::Text),
+                "{ink:?}"
+            );
+            ensure!(ink[1].region.at == [150, 140]);
+            controls.send(Command::Remove(ink[1].id))?;
+            timeout(Duration::from_secs(2), async {
+                while controls.annotations() != ink[..1] {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("text removal also removed task label")?;
+            // No RTP reply is necessary. A new request on this same peer
+            // can erase earlier work and leave one visible stroke at exit.
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.label.updated","label_id":"task","title":"Next"})
+                        .to_string(),
+                )
+                .await?;
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":3,"updates":[
+                {"command_id":"f","op":"ready","command":{"type":"computer.annotations.clear"}},
+                {"command_id":"g","op":"ready","command":{"type":"computer.line","from":[80,60],"to":[200,60],"color":"#fd7722"}}
+            ]}).to_string()).await?;
+            ensure!(
+                peer.rx.recv().await.context("missing stroke receipt")?["results"][1]["status"]
+                    == "succeeded"
+            );
+            ensure!(sample()? == [34, 119, 253]);
+            let base = controls.annotations();
+            ensure!(base.len() == 1 && base[0].kind == AnnotationKind::Shape);
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":4,"updates":[
+                {"id":"top","op":"ready","command":{"type":"computer.ink","tool":"pen","points":[[90,60],[170,60]],"color":"#123456","size":8}},
+                {"id":"pin","op":"ready","command":{"type":"computer.line","drawing_id":9,"from":[80,60],"to":[200,60],"color":"#fedcba"}}
+            ]}).to_string()).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][1]["status"] == "succeeded");
+            ensure!(sample()? == [186, 220, 254] && controls.annotations().len() == 3);
+            peer.dc
+                .send_text(r#"{"type":"annotations.clear","drawing_id":9}"#)
+                .await?;
+            peer.dc.send_text(r#"{"type":"computer.commands","batch_seq":5,"updates":[{"id":"read","op":"ready","command":{"type":"computer.canvas.list"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["command_id"] == "read");
+            let visible = controls.annotations();
+            ensure!(visible.len() == 2 && visible[1] == base[0]);
+            ensure!(sample()? == [86, 52, 18]);
+            // A local dismissal must restore the pixels beneath the pen,
+            // without signalling a global clear or interrupting speech.
+            controls.send(Command::Remove(ink[0].id))?;
+            controls.send(Command::Remove(visible[0].id))?;
+            timeout(Duration::from_secs(2), async {
+                while controls.annotations() != base || sample()? != [34, 119, 253] {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("single ink removal never became visible")??;
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":6,"updates":[
+                        {"command_id":"h","op":"ready","command":{"type":"computer.hangup"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(rx.recv().await == Some("closed"));
+            ensure!(peer.rx.recv().await.context("no hangup")?["results"][0]["command_id"] == "h");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(35), async {
+            tokio::try_join!(client, remote)
+        })
+        .await??;
+        ensure!(
+            report["completed"] == true
+                && report["actions"] == 0
+                && sample()? == before
+                && controls.annotations().is_empty(),
+            "{report}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires isolated Xvfb, holds F8, Ctrl and the left button"]
+    async fn skydive_interrupted_drag_and_untrusted_batch_never_replay() -> Result<()> {
+        use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+        let _lease = DESKTOP.lock().await;
+        let held = xvfb_f8()?;
+        let (conn, root, _) = xvfb_key(0xffc5)?;
+        let pointer = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?);
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let remote = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            let key =
+                json!({"id":"f8","op":"ready","command":{"type":"computer.hold","character":"f8"}});
+            // Even a valid first instruction must be rejected if a later
+            // delta is malformed. No partial key transition may escape.
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":1,"updates":[key,
+                        {"id":"bad","op":"delta","field":"points","append":"1,2"}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(
+                peer.rx.recv().await.context("missing nack")?["type"] == "computer.input.nack"
+                    && !held()?
+            );
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":2,"updates":[key,
+                {"id":"mod","op":"ready","command":{"type":"computer.hold","key":"control"}},
+                {"id":"drag","op":"ready","command":{"type":"computer.drag","from":[120,168]}}
+            ]}).to_string()).await?;
+            let first = peer.rx.recv().await.context("missing holds")?;
+            ensure!(
+                first["held_modifiers"] == json!(["ctrl"]) && held()?,
+                "{first}"
+            );
+            ensure!(first["results"][2]["timestamp"].is_u64());
+            ensure!(
+                pointer()?
+                    .mask
+                    .contains(KeyButMask::BUTTON1 | KeyButMask::CONTROL)
+            );
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":3,"updates":[
+                {"id":"move","op":"ready","command":{"type":"computer.move","x":{"relative":12},"y":{"relative":-9}}}
+            ]}).to_string()).await?;
+            ensure!(
+                peer.rx.recv().await.context("missing move")?["results"][0]["status"]
+                    == "succeeded"
+            );
+            let position = pointer()?;
+            ensure!((position.root_x, position.root_y) == (132, 159));
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":4,"updates":[
+                        {"id":"wait","op":"ready","command":{"type":"computer.wait","seconds":20}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            peer.dc.send_text(r#"{"type":"audio_clear"}"#).await?;
+            ensure!(rx.recv().await == Some("cut"));
+            let cut = peer.rx.recv().await.context("missing cancellation")?;
+            ensure!(
+                cut["results"][0]["code"] == "cancelled" && cut["held_modifiers"] == json!([]),
+                "{cut}"
+            );
+            ensure!(
+                !held()?
+                    && !pointer()?
+                        .mask
+                        .intersects(KeyButMask::BUTTON1 | KeyButMask::CONTROL)
+            );
+            // Redelivery of an old command can return only its original
+            // receipt. A stale batch introducing another ID must be nacked.
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":2,"updates":[key]}).to_string(),
+                )
+                .await?;
+            ensure!(
+                peer.rx.recv().await.context("missing duplicate")?["results"][0]["status"]
+                    == "succeeded"
+                    && !held()?
+            );
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":3,"updates":[
+                        {"id":"stale","op":"ready","command":{"type":"computer.hold","key":"f8"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(
+                peer.rx.recv().await.context("missing stale nack")?["type"]
+                    == "computer.input.nack"
+                    && !held()?
+            );
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":5,"updates":[
+                        {"id":"again","op":"ready","command":{"type":"computer.hold","key":"f8"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(peer.rx.recv().await.is_some() && held()?);
+            peer.dc
+                .send_text(
+                    json!({"type":"computer.commands","batch_seq":6,"updates":[
+                        {"id":"end","op":"ready","command":{"type":"computer.hangup"}}
+                    ]})
+                    .to_string(),
+                )
+                .await?;
+            ensure!(peer.rx.recv().await.is_some() && !held()?);
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(35), async {
+            tokio::try_join!(client, remote)
+        })
+        .await??;
+        ensure!(
+            report["completed"] == true && report["actions"] == 5,
+            "{report}"
+        );
+        Ok(())
+    }
+
+    // Decode at the independent peer. Check the raw SCTP message type,
+    // byte order and fragment boundaries before inspecting page contents.
+    async fn compressed_history(
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        revision: u64,
+        page: u64,
+    ) -> Result<Vec<Value>> {
+        let mut bytes = vec![];
+        let mut count = None;
+        for index in 0_u32.. {
+            let frame = rx.recv().await.context("missing binary history")?;
+            ensure!((25..=32792).contains(&frame.len()));
+            ensure!(frame[..8] == revision.to_be_bytes() && frame[8..16] == page.to_be_bytes());
+            ensure!(frame[16..20] == index.to_be_bytes());
+            let total = u32::from_be_bytes(frame[20..24].try_into()?);
+            ensure!((1..=16).contains(&total) && count.is_none_or(|n| n == total));
+            count = Some(total);
+            bytes.extend_from_slice(&frame[24..]);
+            if index + 1 == total {
+                break;
+            }
+        }
+        let items: Vec<Value> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(bytes.as_slice()))?;
+        // The empty fixture fits one frame. Each populated fixture has
+        // enough independent random data to require multiple fragments.
+        ensure!(
+            (count == Some(1)) == items.is_empty(),
+            "unexpected gzip page fragmentation"
+        );
+        Ok(items)
+    }
+
+    async fn json_history(
+        rx: &mut mpsc::Receiver<Value>,
+        revision: u64,
+        page: u64,
+    ) -> Result<Vec<Value>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut bytes = vec![];
+        let mut count = None;
+        for index in 0_u64.. {
+            let event = rx.recv().await.context("missing history chunk")?;
+            ensure!(event["type"] == "memory.history.page" && event["event_id"].is_string());
+            ensure!(event["origin_revision"] == revision && event["page_index"] == page);
+            let total = event["chunk_count"]
+                .as_u64()
+                .context("missing chunk count")?;
+            ensure!((1..=16).contains(&total) && count.is_none_or(|n| n == total));
+            count = Some(total);
+            ensure!(event["chunk_index"] == index);
+            let chunk = STANDARD.decode(event["data"].as_str().context("missing chunk")?)?;
+            ensure!((1..=32768).contains(&chunk.len()));
+            bytes.extend_from_slice(&chunk);
+            if index + 1 == total {
+                break;
+            }
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    // A real sign-in and sign-out must leave the local journal intact.
+    // The two issuers have no shared server state or history service.
+    async fn sign_in(
+        home: &Path,
+        config: &Config,
+        server: &TcpListener,
+        token: &str,
+    ) -> Result<()> {
+        let model = &config.models[&config.agent.model];
+        let login = cyberhand::agent::skydive::account::login(home, model, true, |_| Ok(true));
+        let issuer = async {
+            let base = format!("http://{}", server.local_addr()?);
+            let (mut socket, path) = lookup(server).await?;
+            ensure!(path == "/.well-known/oauth-authorization-server");
+            respond(
+                &mut socket,
+                json!({"issuer":base,"token_endpoint":format!("{base}/token"),
+                "device_authorization_endpoint":format!("{base}/device")}),
+            )
+            .await?;
+            for (path, reply) in [
+                (
+                    "/device",
+                    json!({"device_code":"local","user_code":"ABC","verification_uri":format!("{base}/confirm"),"interval":1,"expires_in":30}),
+                ),
+                (
+                    "/token",
+                    json!({"access_token":token,"token_type":"Bearer","sub":token}),
+                ),
+            ] {
+                let (mut socket, headers, form) = post(server).await?;
+                ensure!(headers.starts_with(&format!("POST {path} ")));
+                ensure!(!headers.to_ascii_lowercase().contains("authorization:"));
+                let form = std::str::from_utf8(&form)?;
+                ensure!(
+                    form.contains("client_id=registered")
+                        && !form.contains("sealed")
+                        && !form.contains("private-note")
+                );
+                respond(&mut socket, reply).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(8), async {
+            tokio::try_join!(login, issuer)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "uses an isolated idle desktop and two loopback RTC endpoints"]
+    async fn skydive_resumes_local_conversation_across_accounts_and_endpoints() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use cyberhand::agent::skydive::account;
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let second = TcpListener::bind("127.0.0.1:0").await?;
+        let mut pinned = None;
+        let mut history = None;
+        for (i, (server, model, token)) in [
+            (&first, "primary", "first-grant"),
+            (&second, "other", "second-grant"),
+            (&second, "other", "second-grant"),
+            (&first, "primary", "third-grant"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = format!("http://{}", server.local_addr()?);
+            let (config, mut options) = configured(
+                home.path(),
+                json!({
+                    "id":model, "type":"skydive", "skydive_url":format!("{base}/rtc"),
+                    "skydive_oauth":{"issuer":base,"client_id":"registered"},
+                    "input":["text","live_video","live_audio"],"output":["text","live_audio"]
+                }),
+            )?;
+            // On the very same account /new must start empty. The last
+            // reconnect returns to the original journal with a new grant.
+            if i != 2 {
+                sign_in(home.path(), &config, server, token).await?;
+                options.session = Some(pinned.get_or_insert(options.session.unwrap()).clone());
+            }
+            let selected = config.models[&config.agent.model].clone();
+            let (events, _rx) = mpsc::unbounded_channel();
+            let (_control, ui) = admit();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui,
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let peer = async {
+                let mut peer = answer(server, Offer::SignedIn { model, token }).await?;
+                let dc = &peer.dc;
+                peer.video.recv().await.context("no video")?;
+                let session = &peer.session;
+                let send = |v: Value| dc.send_text(v.to_string());
+                let attachment = vec![0x53; 50000];
+                match i {
+                    0 => {
+                        history = Some(session["history"]["id"].clone());
+                        ensure!(
+                            session["state_snapshot"]["revision"] == 0
+                                && session["history"]["resume"] == false
+                        );
+                        // Opaque test records force multiple chunks even when compressed.
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_secs();
+                        let items=(0..210).map(|n| {
+                            let bytes: Vec<_>=(0..8).flat_map(|_|rand::random::<[u8;32]>()).collect();
+                            json!({"id":n,"created":now+n,"kind":"assistant_text","ciphertext":format!("sealed-{n}-{}",STANDARD.encode(bytes))})
+                        }).collect::<Vec<_>>();
+                        let mut update = json!({"update_id":"part","base_revision":0,"next_task_id":2,"last_item_sequence":210,
+                            "upsert_tasks":[{"id":1,"state":"active"}],"upsert_files":[{"id":"one","ciphertext":"sealed file"}],
+                            "upsert_items":items});
+                        update["upsert_items"][41]["attachments"] =
+                            json!([{"id":"test-opaque","media_type":"wav","byte_count":50000}]);
+                        send(json!({"type":"memory.history.request","origin_revision":0,
+                            "page_index":0,"stream":"gzip-binary-v1"}))
+                        .await?;
+                        // The two wire envelopes must identify the same
+                        // mutation, even when a retry changes framing.
+                        let transmit = async |kind: &str, body: &Value| -> Result<()> {
+                            let bytes = serde_json::to_vec(body)?;
+                            let chunks = bytes.chunks(24576);
+                            let count = chunks.len();
+                            ensure!(count > 1);
+                            for (index, part) in chunks.enumerate() {
+                                send(
+                                    json!({"type":kind,"chunk":{"update_id":"part","index":index,
+                                    "count":count,"data":STANDARD.encode(part)}}),
+                                )
+                                .await?;
+                            }
+                            Ok(())
+                        };
+                        transmit("memory.update", &update).await?;
+                        let committed = peer.rx.recv().await.context("missing update receipt")?;
+                        ensure!(
+                            committed["type"] == "memory.updated"
+                                && committed["revision"] == 1
+                                && committed["outcome"] == "committed"
+                                && committed["update_id"] == "part"
+                        );
+                        let fetch = peer.rx.recv().await.context("no attachment request")?;
+                        ensure!(
+                            fetch["type"] == "memory.attachment.request"
+                                && fetch["attachment_id"] == "test-opaque"
+                        );
+                        for (index, part) in attachment.chunks(25000).enumerate() {
+                            send(json!({"type":"memory.attachment.chunk","transfer_id":fetch["transfer_id"],
+                                "attachment_id":"test-opaque","index":index,"count":2,"data":STANDARD.encode(part)})).await?;
+                        }
+                        let page = compressed_history(&mut peer.binary, 0, 0).await?;
+                        ensure!(page.len() == 200 && page[0]["id"] == 209 && page[199]["id"] == 10);
+                        transmit("memory.update.chunk", &json!({"update":update})).await?;
+                        let replay = peer.rx.recv().await.context("missing retry receipt")?;
+                        ensure!(
+                            replay["type"] == "memory.updated"
+                                && replay["revision"] == 1
+                                && replay["update_id"] == "part"
+                                && replay["event_id"] != committed["event_id"]
+                        );
+                        send(json!({"type":"memory.history.request","origin_revision":1,"page_index":0,"stream":"json"})).await?;
+                        ensure!(page == json_history(&mut peer.rx, 1, 0).await?);
+                        // The remaining transfer is interrupted by hangup.
+                        // Its identity is persistent, partial bytes are not.
+                        send(json!({"type":"memory.update","update":{
+                            "update_id":"unfinished","base_revision":1,
+                            "delete_item_ids":[3],"upsert_items":[
+                                {"id":40,"created":now+40,"attachments":[{"id":"resume","byte_count":2}]},
+                                {"id":300,"created":now+300},{"id":4,"created":now+4,"text":"edited"}]}})).await?;
+                        let next = peer.rx.recv().await.context("missing next receipt")?;
+                        ensure!(next["type"] == "memory.updated" && next["revision"] == 2);
+                        let request = peer.rx.recv().await.context("no first request")?;
+                        ensure!(request["attachment_id"] == "resume");
+                        send(json!({"type":"memory.attachment.chunk","transfer_id":request["transfer_id"],
+                            "attachment_id":"resume","index":0,"count":2,"data":"YQ=="})).await?;
+                        send(json!({"type":"memory.history.request","origin_revision":1,"page_index":1})).await?;
+                        let older = json_history(&mut peer.rx, 1, 1).await?;
+                        ensure!(older.len() == 10);
+                        for (n, item) in older.iter().enumerate() {
+                            ensure!(
+                                *item == update["upsert_items"][9 - n],
+                                "page shifted after a concurrent update"
+                            );
+                        }
+                    }
+                    1 => {
+                        ensure!(
+                            Some(&session["history"]["id"]) == history.as_ref()
+                                && session["history"]["resume"] == true
+                        );
+                        let state = &session["state_snapshot"];
+                        ensure!(
+                            state["items"] == json!([])
+                                && state["files"][0]["ciphertext"] == "sealed file"
+                                && state["tasks"][0]["id"] == 1
+                                && state["next_task_id"] == 2
+                                && session["history"]["remaining_items"] == 9790
+                                && session["history"]["last_item_sequence"] == 210
+                        );
+                        ensure!(
+                            session["state_checkpoint"]
+                                == json!({"revision":2,"last_update_id":"unfinished"})
+                        );
+                        let retry = peer.rx.recv().await.context("no retry")?;
+                        ensure!(
+                            retry["type"] == "memory.attachment.request"
+                                && retry["attachment_id"] == "resume"
+                        );
+                        send(json!({"type":"memory.attachment.chunk","transfer_id":retry["transfer_id"],
+                            "attachment_id":"resume","index":0,"count":1,"data":"YWI="})).await?;
+                        send(json!({"type":"memory.attachment.request","transfer_id":"fetch","attachment_id":"test-opaque"})).await?;
+                        let mut received = vec![];
+                        for n in 0..2 {
+                            let part = peer.rx.recv().await.unwrap();
+                            ensure!(
+                                part["index"] == n
+                                    && part["count"] == 2
+                                    && part["transfer_id"] == "fetch"
+                            );
+                            received.extend(STANDARD.decode(part["data"].as_str().unwrap())?);
+                        }
+                        ensure!(received == attachment);
+                        send(json!({"type":"memory.update","update":{"update_id":"remove","base_revision":2,
+                            "delete_task_ids":[1],"delete_file_ids":["one"],"delete_item_ids":[41]}})).await?;
+                        let removed = peer.rx.recv().await.context("missing removal receipt")?;
+                        ensure!(removed["type"] == "memory.updated" && removed["revision"] == 3);
+                        // The origin remains available even after subsequent
+                        // updates. The next revision must omit the deletion.
+                        for (revision, contains) in [(2, true), (3, false)] {
+                            send(
+                                json!({"type":"memory.history.request","origin_revision":revision,
+                                "page_index":0,"stream":"gzip-binary-v1"}),
+                            )
+                            .await?;
+                            let items = compressed_history(&mut peer.binary, revision, 0).await?;
+                            ensure!(items.iter().any(|item| item["id"] == 41) == contains);
+                        }
+                    }
+                    2 => {
+                        ensure!(Some(&session["history"]["id"]) != history.as_ref());
+                        ensure!(
+                            session["state_snapshot"]["revision"] == 0
+                                && !session.to_string().contains("sealed-")
+                        );
+                        // No initial update arrives. Media and unrelated requests
+                        // must still make progress during the first-page grace period.
+                        let start = tokio::time::Instant::now();
+                        send(json!({"type":"memory.history.request","origin_revision":0,"page_index":0})).await?;
+                        send(json!({"type":"memory.attachment.request","transfer_id":"early","attachment_id":"test-opaque"})).await?;
+                        let reply = peer.rx.recv().await.context("no response while waiting")?;
+                        ensure!(reply["type"] == "memory.attachment.unavailable");
+                        ensure!(json_history(&mut peer.rx, 0, 0).await?.is_empty());
+                        ensure!(start.elapsed() >= Duration::from_secs(3));
+                        ensure!(peer.video.try_recv().is_ok() && peer.audio.try_recv().is_ok());
+                        send(json!({"type":"memory.history.request","origin_revision":0,
+                            "page_index":0,"stream":"gzip-binary-v1"}))
+                        .await?;
+                        ensure!(compressed_history(&mut peer.binary, 0, 0).await?.is_empty());
+                    }
+                    _ => {
+                        let state = &session["state_snapshot"];
+                        ensure!(
+                            state["revision"] == 3
+                                && state["files"] == json!([])
+                                && state["tasks"] == json!([])
+                        );
+                        ensure!(
+                            state["items"] == json!([]) && session["history"]["resume"] == false
+                        );
+                        ensure!(session["history"].get("last_item_sequence").is_none());
+                        ensure!(Some(&session["history"]["id"]) != history.as_ref());
+                        send(json!({"type":"memory.history.request","origin_revision":2,"page_index":0})).await?;
+                        let missing = peer.rx.recv().await.context("no revision response")?;
+                        ensure!(
+                            missing["type"] == "memory.history.unavailable"
+                                && missing["origin_revision"] == 2
+                        );
+                        send(json!({"type":"memory.history.request","origin_revision":3,"page_index":0})).await?;
+                        let recent = json_history(&mut peer.rx, 3, 0).await?;
+                        ensure!(
+                            recent.len() == 200
+                                && recent[0]["id"] == 300
+                                && recent.iter().any(|item| item["id"] == 40)
+                        );
+                        send(json!({"type":"memory.attachment.request","transfer_id":"check","attachment_id":"resume"})).await?;
+                        ensure!(
+                            peer.rx
+                                .recv()
+                                .await
+                                .context("missing restored attachment")?["data"]
+                                == "YWI="
+                        );
+                    }
+                }
+                // Notes are a second local store. Neither the ephemeral
+                // desktop task nor the provider selects it.
+                let (name, args) = if i == 0 {
+                    ("write", json!({"path":"note","content":"private-note"}))
+                } else {
+                    ("read", json!({"path":"note"}))
+                };
+                send(json!({"type":"tool.call","call_id":"note","name":name,"arguments":args}))
+                    .await?;
+                let result = peer.rx.recv().await.context("no note reply")?;
+                ensure!(result["type"] == "tool.result.submit" && result["call_id"] == "note");
+                ensure!(result["status"] == if i == 2 { "failed" } else { "succeeded" });
+                if i == 1 || i == 3 {
+                    ensure!(result["output"]["result"]["content"] == "private-note");
+                }
+                for name in ["test-opaque", "../../models.json"] {
+                    send(json!({"type":"memory.attachment.request","transfer_id":"missing","attachment_id":name})).await?;
+                    ensure!(
+                        peer.rx.recv().await.unwrap()["type"]
+                            == if i == 0 && name == "test-opaque" {
+                                "memory.attachment.chunk"
+                            } else {
+                                "memory.attachment.unavailable"
+                            }
+                    );
+                    if i == 0 && name == "test-opaque" {
+                        ensure!(peer.rx.recv().await.unwrap()["index"] == 1);
+                    }
+                }
+                send(json!({"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]})).await?;
+                ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+                peer.pc.close().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (report, ()) = timeout(Duration::from_secs(20), async {
+                tokio::try_join!(client, peer)
+            })
+            .await??;
+            ensure!(report["completed"] == true);
+            if i == 2 {
+                let fresh = report["session"].as_str().context("missing new session")?;
+                ensure!(Some(fresh) != pinned.as_deref());
+                ensure!(
+                    !home
+                        .path()
+                        .join(format!("agent/sessions/{fresh}.skydive.sqlite"))
+                        .try_exists()?
+                );
+            }
+            if i != 1 {
+                account::logout(home.path(), &selected).await?;
+                ensure!(account::status(home.path(), &selected)? == account::Status::SignedOut);
+            }
+        }
+        let store = home.path().join("agent/sessions");
+        let id = pinned.unwrap();
+        ensure!(store.join(format!("{id}.skydive.sqlite")).is_file());
+        ensure!(store.join(format!("{id}.sqlite")).is_file());
+        for entry in fs::read_dir(store)? {
+            let path = entry?.path();
+            ensure!(
+                !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".skydive-")
+            );
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                let log = fs::read_to_string(path)?;
+                for private in [
+                    "sealed-",
+                    "sealed file",
+                    "test-opaque",
+                    "private-note",
+                    "-grant",
+                ] {
+                    ensure!(!log.contains(private));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Exercise actual deadlines over the ordered channel. An unanswered
+    // confirmation must expire while video continues, even if a local
+    // window keeps its one-shot sender alive beyond the deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures an idle test desktop for the real 15s and two 90s deadlines"]
+    async fn skydive_missing_receipts_and_late_approval_never_resume_control() -> Result<()> {
+        use cyberhand::agent::{
+            interaction::Answer,
+            skydive::{Command, Event as CallEvent, Interface},
+        };
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        let (controls, interface) =
+            Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let drive = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            let dc = &peer.dc;
+            ensure!(matches!(notices.recv().await, Some(CallEvent::Connected)));
+            ensure!(matches!(notices.recv().await, Some(CallEvent::Sharing(_))));
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Microphone(false))
+            ));
+            peer.video.recv().await.context("missing first picture")?;
+            controls.send(Command::Text("first".into()))?;
+            let old = peer.rx.recv().await.context("missing text")?;
+            ensure!(old["text"] == "first");
+            let clock = std::time::Instant::now();
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::TextUnconfirmed)
+            ));
+            ensure!(clock.elapsed() >= Duration::from_secs(14));
+            ensure!(peer.rx.try_recv().is_err(), "resent unacknowledged input");
+            controls.send(Command::Text("next".into()))?;
+            let new = peer.rx.recv().await.context("missing second message")?;
+            ensure!(new["text"] == "next");
+            let acknowledge = |msg: &Value| {
+                json!({"type":"input.accepted","client_event_id":msg["event_id"]}).to_string()
+            };
+            dc.send_text(acknowledge(&old)).await?;
+            let probe = |id: &str| {
+                json!({"type":"computer.commands","updates":[
+                    {"id":id,"op":"ready","command":{"type":"computer.wait","ms":1}}
+                ]})
+                .to_string()
+            };
+            dc.send_text(probe("early")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(
+                notices.try_recv().is_err(),
+                "late receipt cleared a new draft"
+            );
+            dc.send_text(acknowledge(&new)).await?;
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::TextAccepted)
+            ));
+            controls.send(Command::Resume)?;
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Paused(false))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"local","op":"ready","command":{"type":"computer.confirm","title":"Proceed?"}},{"id":"tail","op":"ready","command":{"type":"computer.wait","ms":1}}]}"#).await?;
+            let Some(CallEvent::Confirm { reply, .. }) = notices.recv().await else {
+                anyhow::bail!("no local confirmation")
+            };
+            let clock = std::time::Instant::now();
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::DismissConfirmation)
+            ));
+            ensure!(clock.elapsed() >= Duration::from_secs(89));
+            ensure!(reply.send(Ok(Answer::Choice(1))).is_err());
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            let denied = peer.rx.recv().await.context("no failure receipt")?;
+            ensure!(
+                denied["results"][0]["status"] == "failed"
+                    && denied["results"][1]["code"] == "cancelled"
+            );
+            while peer.video.try_recv().is_ok() {}
+            peer.video
+                .recv()
+                .await
+                .context("video stalled during question")?;
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"absent"}"#)
+                .await?;
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Review(true))
+            ));
+            let clock = std::time::Instant::now();
+            controls.send(Command::Resume)?;
+            dc.send_text(probe("during-review")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(
+                notices.recv().await.is_none(),
+                "resume escaped an open safety review"
+            );
+            ensure!(clock.elapsed() >= Duration::from_secs(89));
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (outcome, served) = timeout(Duration::from_secs(220), async {
+            tokio::join!(client, drive)
+        })
+        .await
+        .context("an unanswered request stalled the call")?;
+        served?;
+        ensure!(
+            outcome
+                .unwrap_err()
+                .to_string()
+                .contains("safety review timed out")
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "uses an idle test desktop and a loopback WebRTC peer"]
+    async fn skydive_text_mic_approval_and_review_share_one_connection() -> Result<()> {
+        use cyberhand::agent::{
+            interaction::Answer,
+            skydive::{Command, Event as CallEvent, Interface},
+        };
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut config, mut options) = setup(home.path(), &server)?;
+        let model = config.models.get_mut(&config.agent.model).unwrap();
+        model.efforts = vec!["low".into(), "medium".into()];
+        model.default_effort = Some("low".into());
+        options.effort = Some("medium".into());
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let (tx, mut notifications) = mpsc::unbounded_channel();
+        let (controls, interface) =
+            Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+        let outputs = desktop::displays()?;
+        let primary = outputs
+            .iter()
+            .find(|d| d.primary)
+            .context("no primary display")?;
+        let chosen = outputs.iter().find(|d| !d.primary).unwrap_or(primary);
+        let interface = interface.with_display(chosen.clone());
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server = async {
+            let mut peer = answer(&server, Offer::Pictures).await?;
+            ensure!(peer.session["computer"]["reasoning_effort"] == "medium");
+            let dc = &peer.dc;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Connected)
+            ));
+            let Some(CallEvent::Sharing(initial)) = notifications.recv().await else {
+                anyhow::bail!("missing display binding")
+            };
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Microphone(false))
+            ));
+            ensure!(&initial == chosen);
+            let (_, _, picture) = peer.video.recv().await.context("no selected display")?;
+            let (first, gaps) = picture.context("missing keyframe")?;
+            let dimensions = |d: &Display| d.size().map(|u| (u as usize).next_multiple_of(2));
+            let [w, h] = dimensions(&initial);
+            ensure!(gaps == 0 && Decoder::new()?.decode(&first)?.unwrap().dimensions() == (w, h));
+            ensure!(rx.try_recv().is_err());
+            controls.send(Command::Text("保持静音".into()))?;
+            let sent = peer.rx.recv().await.context("missing message")?;
+            ensure!(
+                sent["type"] == "input.text.append"
+                    && sent["text"] == "保持静音"
+                    && sent["submission_id"].is_string()
+            );
+            ensure!(rx.recv().await == Some("cut"));
+            dc.send_text(r#"{"type":"input.accepted","client_event_id":"other"}"#)
+                .await?;
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"pending","op":"begin"},{"id":"early","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(notifications.try_recv().is_err() && peer.audio.try_recv().is_err());
+            dc.send_text(json!({"type":"input.accepted","client_event_id":"wrong","submission_id":sent["submission_id"]}).to_string()).await?;
+            dc.send_text(r#"{"type":"tool.call","call_id":"before","name":"write","arguments":{"path":"note","content":"old"}}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["output"]["error"] == "cancelled");
+            ensure!(notifications.try_recv().is_err());
+            dc.send_text(
+                json!({"type":"input.accepted","submission_id":sent["submission_id"]}).to_string(),
+            )
+            .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::TextAccepted)
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"pending","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            controls.send(Command::Clear)?;
+            ensure!(peer.rx.recv().await.unwrap() == json!({"type":"annotations.clear"}));
+            for (id, name, args, expected) in [
+                (
+                    "ok",
+                    "write",
+                    json!({"path":"note","content":"first"}),
+                    true,
+                ),
+                (
+                    "edit",
+                    "edit",
+                    json!({"path":"note","old_text":"first","new_text":"second"}),
+                    true,
+                ),
+                (
+                    "ok",
+                    "write",
+                    json!({"path":"note","content":"first"}),
+                    true,
+                ),
+                (
+                    "conflict",
+                    "read",
+                    json!({"type":"delete","path":"note"}),
+                    false,
+                ),
+                ("unsafe", "shell", json!({}), false),
+                ("outside", "read", json!({"path":"../models.json"}), false),
+                ("note", "read", json!(r#"{"path":"note"}"#), true),
+                ("size", "computer.inspect", json!({}), true),
+            ] {
+                dc.send_text(
+                    json!({"type":"tool.call","call_id":id,"name":name,"arguments":args})
+                        .to_string(),
+                )
+                .await?;
+                let reply = peer.rx.recv().await.context("missing tool reply")?;
+                ensure!(
+                    reply["type"] == "tool.result.submit"
+                        && reply["call_id"] == id
+                        && reply["event_id"].is_string()
+                );
+                ensure!(
+                    reply["status"] == if expected { "succeeded" } else { "failed" },
+                    "{reply}"
+                );
+                if id == "note" {
+                    ensure!(reply["output"]["result"]["content"] == "second");
+                }
+                if id == "size" {
+                    ensure!(reply["output"]["width"] == initial.width);
+                }
+            }
+            controls.send(Command::Microphone(true))?;
+            ensure!(rx.recv().await == Some("opened"));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Microphone(true))
+            ));
+            let first = peer.audio.recv().await.context("no mic")?;
+            let question = |id: &str| {
+                json!({"type":"computer.commands","updates":[
+                {"id":id,"op":"ready","command":{"type":"computer.confirm","title":"Proceed?"}},
+                {"id":format!("{id}-tail"),"op":"ready","command":{"type":"computer.sleep","ms":1}}
+            ]}).to_string()
+            };
+            dc.send_text(question("ok")).await?;
+            let Some(CallEvent::Confirm { text, reply }) = notifications.recv().await else {
+                anyhow::bail!("missing question")
+            };
+            ensure!(text == "Proceed?");
+            while peer.video.try_recv().is_ok() {}
+            while peer.audio.try_recv().is_ok() {}
+            ensure!(peer.audio.recv().await.is_some() && peer.video.recv().await.is_some());
+            controls.send(Command::Microphone(false))?;
+            ensure!(rx.recv().await == Some("closed"));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Microphone(false))
+            ));
+            // Muting must not close the receiver, await a decision or leak
+            // buffered microphone data into the next active interval.
+            peer.speaker
+                .as_ref()
+                .unwrap()
+                .write_sample(&Sample {
+                    data: first.payload,
+                    duration: Duration::from_millis(20),
+                    ..Default::default()
+                })
+                .await?;
+            ensure!(rx.recv().await == Some("playing"));
+            while peer.audio.try_recv().is_ok() {}
+            ensure!(rx.recv().await == Some("drained"));
+            ensure!(peer.audio.try_recv().is_err() && peer.rx.try_recv().is_err());
+            ensure!(reply.send(Ok(Answer::Choice(1))).is_ok());
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::DismissConfirmation)
+            ));
+            let allowed = peer.rx.recv().await.unwrap();
+            ensure!(
+                allowed["results"][0]["status"] == "succeeded"
+                    && allowed["results"][1]["status"] == "succeeded",
+                "{allowed}"
+            );
+            for case in ["deny", "cancel", "inline", "interrupted"] {
+                if case == "inline" {
+                    let mut group: Value = serde_json::from_str(&question(case))?;
+                    group["updates"].as_array_mut().unwrap().push(json!({"id":"c2","op":"ready","command":{"type":"computer.confirm.cancel","target_command_id":case}}));
+                    dc.send_text(group.to_string()).await?;
+                } else {
+                    dc.send_text(question(case)).await?;
+                    let Some(CallEvent::Confirm { reply, .. }) = notifications.recv().await else {
+                        anyhow::bail!("no {case} confirmation")
+                    };
+                    if case == "deny" {
+                        ensure!(reply.send(Ok(Answer::Choice(0))).is_ok());
+                    } else if case == "interrupted" {
+                        dc.send_text(r#"{"type":"audio_clear"}"#).await?;
+                        let mut reply = reply;
+                        reply.closed().await;
+                        ensure!(reply.send(Ok(Answer::Choice(1))).is_err());
+                    } else {
+                        dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"c1","op":"ready","command":{"type":"computer.confirm.cancel","target_command_id":"cancel"}}]}"#).await?;
+                        let mut reply = reply;
+                        reply.closed().await;
+                    }
+                    ensure!(matches!(
+                        notifications.recv().await,
+                        Some(CallEvent::DismissConfirmation)
+                    ));
+                }
+                ensure!(matches!(
+                    notifications.recv().await,
+                    Some(CallEvent::Paused(true))
+                ));
+                let denied = peer.rx.recv().await.unwrap();
+                ensure!(
+                    denied["results"][0]["code"]
+                        == if case == "interrupted" {
+                            "cancelled"
+                        } else {
+                            "execution_failed"
+                        }
+                        && denied["results"][1]["code"] == "cancelled",
+                    "{denied}"
+                );
+                if case == "cancel" {
+                    ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+                }
+                controls.send(Command::Resume)?;
+                ensure!(matches!(
+                    notifications.recv().await,
+                    Some(CallEvent::Paused(false))
+                ));
+            }
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"allow"}"#)
+                .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(true))
+            ));
+            dc.send_text(
+                r#"{"type":"computer.commands","updates":[{"id":"during","op":"begin"}]}"#,
+            )
+            .await?;
+            dc.send_text(
+                r#"{"type":"computer.safety.finished","check_id":"allow","outcome":"allowed"}"#,
+            )
+            .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(false))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"during","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"review"}"#)
+                .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(true))
+            ));
+            dc.send_text(
+                r#"{"type":"computer.safety.finished","check_id":"review","outcome":"blocked"}"#,
+            )
+            .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(false))
+            ));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            controls.send(Command::Resume)?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(false))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":10000}}]}"#).await?;
+            while peer.video.try_recv().is_ok() {}
+            for _ in 0..3 {
+                peer.video.recv().await.context("no video")?;
+            }
+            controls.send(Command::Interrupt)?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(peer.rx.recv().await.unwrap()["type"] == "audio_clear");
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            // Keep a choice open across display retirement, then reuse the
+            // wire ID and geometry. The stale choice cannot address the new
+            // layer even when a single-monitor host reopens the same output.
+            let line = |id: &str| {
+                json!({"type":"computer.commands","updates":[
+                {"id":id,"op":"ready","command":{"type":"computer.line","drawing_id":"shared","from":[8,8],"to":[32,8]}}
+            ]}).to_string()
+            };
+            dc.send_text(line("first-line")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            let old = controls.annotations();
+            ensure!(old.len() == 1);
+            while peer.video.try_recv().is_ok() {}
+            controls.send(Command::Display(primary.clone()))?;
+            ensure!(
+                matches!(notifications.recv().await,Some(CallEvent::Sharing(d)) if &d==primary)
+            );
+            ensure!(controls.annotations().is_empty());
+            dc.send_text(line("second-line")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            let current = controls.annotations();
+            ensure!(current.len() == 1 && current != old);
+            controls.send(Command::Remove(old[0].id))?;
+            controls.send(Command::Resume)?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(false))
+            ));
+            ensure!(controls.annotations() == current);
+            let [w, h] = dimensions(primary);
+            // Reopening the encoder must produce a new independently
+            // decodable picture on the existing RTP stream.
+            let mut decoder = Decoder::new()?;
+            loop {
+                let (_, _, picture) = peer
+                    .video
+                    .recv()
+                    .await
+                    .context("video stalled after switch")?;
+                let (data, gaps) = picture.context("missing switched picture")?;
+                if gaps == 0
+                    && let Ok(Some(image)) = decoder.decode(&data)
+                    && image.dimensions() == (w, h)
+                {
+                    break;
+                }
+            }
+            println!(
+                "Shared {} {}x{} then {} {w}x{h}",
+                initial.id, initial.width, initial.height, primary.id
+            );
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+        ensure!(
+            result["completed"] == true && result["actions"] == 1,
+            "{result}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
+    async fn skydive_repairs_lost_video_while_the_microphone_keeps_streaming() -> Result<()> {
+        use peer_webrtc::{
+            rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
+            rtp_transceiver::rtp_codec::RTPCodecType,
+        };
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server = async {
+            let mut peer = answer(&server, Offer::Pictures).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            // Discard both the startup keyframe and its successor. An
+            // empty decoder cannot use any of the following deltas.
+            for _ in 0..2 {
+                peer.video.recv().await.context("no initial picture")?;
+            }
+            let receiver = peer
+                .pc
+                .get_receivers()
+                .await
+                .into_iter()
+                .find(|r| r.kind() == RTPCodecType::Video)
+                .context("missing video receiver")?;
+            let tracks = receiver.tracks().await;
+            let screen = tracks.first().context("screen missing")?;
+            ensure!(
+                screen
+                    .codec()
+                    .capability
+                    .rtcp_feedback
+                    .iter()
+                    .any(|f| f.typ == "nack" && f.parameter == "pli"),
+                "PLI was not negotiated"
+            );
+            let start = peer.audio.recv().await.context("no microphone")?;
+            peer.pc
+                .write_rtcp(&[Box::new(PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: screen.ssrc(),
+                })])
+                .await?;
+            // Stop before the original periodic IDR. Waiting for the
+            // fallback would hide an ignored or misrouted loss report.
+            let mut decoder = Decoder::new()?;
+            for n in 1..=10 {
+                let (_, _, picture) = peer.video.recv().await.context("no recovery")?;
+                let (bytes, gaps) = picture.context("missing picture bytes")?;
+                ensure!(gaps == 0);
+                if let Ok(Some(_)) = decoder.decode(&bytes) {
+                    println!("Fresh decoder recovered after {n} pictures");
+                    break;
+                }
+                ensure!(n < 10, "peer ignored picture loss indication");
+            }
+            while peer.audio.try_recv().is_ok() {}
+            let next = peer.audio.recv().await.context("mic stalled after PLI")?;
+            ensure!(next.header.timestamp != start.header.timestamp);
+            peer.dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+        ensure!(result["completed"] == true);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
+    async fn skydive_barge_in_during_desktop_wait() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server =
+            async {
+                let mut peer = answer(&server, Offer::Call).await?;
+                ensure!(rx.recv().await == Some("opened"));
+                let (codec, _, picture) = peer.video.recv().await.context("video missing")?;
+                let (picture, gaps) = picture.context("missing H264 keyframe")?;
+                ensure!(codec.eq_ignore_ascii_case("video/H264") && gaps == 0);
+                ensure!(Decoder::new()?.decode(&picture)?.is_some());
+                ensure!(peer.rx.try_recv().is_err(), "unexpected initial text");
+                // Keep a partially streamed operation and a ready operation
+                // behind a long wait. A clear must invalidate all three.
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"preview","op":"begin"},
+                {"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":10000}},
+                {"id":"tail","op":"ready","command":{"type":"computer.sleep","ms":1}}
+            ]}).to_string()).await?;
+                while peer.audio.try_recv().is_ok() {}
+                let first = peer.audio.recv().await.context("mic missing")?;
+                let second = peer
+                    .audio
+                    .recv()
+                    .await
+                    .context("second mic packet missing")?;
+                ensure!(second.header.timestamp.wrapping_sub(first.header.timestamp) == 960);
+                // Echo the first microphone payload. This checks both codecs
+                // and both RTP clocks through the actual negotiated tracks.
+                let speaker = peer.speaker.as_ref().unwrap();
+                speaker
+                    .write_sample(&Sample {
+                        data: first.payload,
+                        duration: Duration::from_millis(20),
+                        ..Default::default()
+                    })
+                    .await?;
+                ensure!(rx.recv().await == Some("playing"));
+                while peer.audio.try_recv().is_ok() {}
+                ensure!(
+                    peer.audio.recv().await.is_some(),
+                    "mic stalled during playback"
+                );
+                let start = std::time::Instant::now();
+                peer.dc.send_text(r#"{"type":"audio_clear"}"#).await?;
+                ensure!(rx.recv().await == Some("cut"));
+                let a = peer.rx.recv().await.context("cancelled batch missing")?;
+                ensure!(
+                    a["results"][0]["code"] == "cancelled"
+                        && a["results"][1]["code"] == "cancelled",
+                    "{a}"
+                );
+                ensure!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "clear waited for desktop"
+                );
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":1}},
+                {"id":"preview","op":"ready","command":{"type":"computer.sleep","ms":1}},
+                {"id":"new","op":"ready","command":{"type":"computer.sleep","ms":1}}
+            ]}).to_string()).await?;
+                let b = peer.rx.recv().await.context("missing command results")?;
+                ensure!(
+                    b["results"][0]["code"] == "cancelled"
+                        && b["results"][1]["code"] == "cancelled"
+                        && b["results"][2]["status"] == "succeeded",
+                    "{b}"
+                );
+                speaker
+                    .write_sample(&Sample {
+                        data: second.payload,
+                        duration: Duration::from_millis(20),
+                        ..Default::default()
+                    })
+                    .await?;
+                ensure!(rx.recv().await == Some("playing"));
+                ensure!(rx.recv().await == Some("drained"));
+                peer.dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"end","op":"ready","command":{"type":"computer.hangup","text":"call ended"}}
+            ]}).to_string()).await?;
+                ensure!(rx.recv().await == Some("closed"));
+                let end = peer.rx.recv().await.context("final receipt missing")?;
+                ensure!(end["results"][0]["command_id"] == "end");
+                peer.pc.close().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+        let (result, ()) = timeout(Duration::from_secs(40), async {
+            tokio::try_join!(client, server)
+        })
+        .await
+        .context("Skydive call timed out")??;
+        ensure!(
+            result["completed"] == true
+                && result["actions"] == 1
+                && result["message"] == "call ended",
+            "{result}"
+        );
+        let log = fs::read_to_string(
+            home.path()
+                .join("agent/sessions")
+                .join(format!("{}.jsonl", result["session"].as_str().unwrap())),
+        )?;
+        ensure!(
+            log.contains("call ended") && !log.contains("audio/wav") && !log.contains("image/jpeg")
+        );
+        Ok(())
+    }
+}
+
+// Exercise actual input routing over an application window on a private
+// display. A visible drawing must never become the target of an ordinary
+// click, even if the close control was just used or is suspended.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires isolated Xvfb, moves and clicks a test window"]
+async fn annotation_close_button_preserves_click_through_and_focus() -> Result<()> {
+    use cyberhand_computer_use::{
+        cursor::annotations::{Annotations, Brush, Canvas},
+        desktop::{Action, Button, Desktop},
+    };
+    use x11rb::{
+        connection::Connection,
+        protocol::{Event, xproto::*},
+    };
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    let (conn, root, _) = xvfb_key(0xffc5)?;
+    let app = conn.generate_id()?;
+    let attributes = CreateWindowAux::new()
+        .background_pixel(0x314055)
+        .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+    conn.create_window(
+        0,
+        app,
+        root,
+        20,
+        20,
+        300,
+        240,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &attributes,
+    )?
+    .check()?;
+    conn.map_window(app)?.check()?;
+    conn.set_input_focus(InputFocus::PARENT, app, x11rb::CURRENT_TIME)?
+        .check()?;
+    let mut desk = Desktop::open()?;
+    desk.set_smooth_pointer(false);
+    let mut ink = Canvas::new(desk.size())?;
+    let pen = Brush::Pen {
+        rgb: 0x0a88fa,
+        width: 10.,
+    };
+    ink.path(&[[100, 100], [220, 100]], pen)?;
+    let corner = ink.region().unwrap().at;
+    let mut overlay = Annotations::open(desk.capture_display())?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let request = move |id| {
+        let _ = tx.send(id);
+    };
+    overlay
+        .present_dismissible(&[&ink], request.clone())
+        .await?;
+
+    let hover = [190, 100];
+    let click = |at| Action::Click {
+        at,
+        button: Button::Left,
+    };
+    let under = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?.child);
+    let focus = || Ok::<_, anyhow::Error>(conn.get_input_focus()?.reply()?.focus);
+    let first = desk.pixels()?;
+    let offset = (corner[1] * desk.size()[0] + corner[0]) as usize * 4;
+    let shown =
+        || Ok::<_, anyhow::Error>(desk.pixels()?[offset..offset + 3] != first[offset..offset + 3]);
+    let wait_button = || async {
+        timeout(Duration::from_secs(2), async {
+            while !shown()? {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("no native close control")?
+    };
+    desk.act(&Action::Move { at: hover }).await?;
+    wait_button().await?;
+    ensure!(focus()? == app && under()? == app);
+    desk.act(&click(hover)).await?;
+    desk.act(&Action::Move { at: corner }).await?;
+    ensure!(under()? != app && focus()? == app);
+    overlay.enable_controls(false).await?;
+    ensure!(!shown()? && under()? == app);
+    desk.act(&click(corner)).await?;
+    overlay.enable_controls(true).await?;
+    ensure!(rx.try_recv().is_err());
+    let mut clicks = 0;
+    while let Some(event) = conn.poll_for_event()? {
+        if let Event::ButtonRelease(e) = event
+            && e.event == app
+        {
+            clicks += 1;
+        }
+    }
+    ensure!(clicks == 2, "expected both clicks in the application");
+    // Replacing a layer between button down and up invalidates the press.
+    desk.act(&Action::Move { at: hover }).await?;
+    wait_button().await?;
+    let mut held = desk.input_sequence()?;
+    held.drag(corner, Button::Left).await?;
+    ink.clear();
+    ink.path(&[[100, 100], [220, 100]], pen)?;
+    overlay.present_dismissible(&[&ink], request).await?;
+    held.release()?;
+    ensure!(!shown()? && rx.try_recv().is_err());
+    desk.act(&Action::Move { at: hover }).await?;
+    wait_button().await?;
+    desk.act(&click(corner)).await?;
+    ensure!(timeout(Duration::from_secs(2), rx.recv()).await? == Some(ink.id()));
+    ensure!(focus()? == app && under()? == app && !shown()?);
+    ensure!(rx.try_recv().is_err());
     Ok(())
 }
 
@@ -1887,6 +4386,61 @@ fn xvfb_f8() -> Result<impl Fn() -> Result<bool>> {
         let keys = conn.query_keymap()?.reply()?.keys;
         Ok(keys[usize::from(key / 8)] & (1 << (key % 8)) != 0)
     })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn desktop_sequence_holds_across_moves_and_releases_on_cancellation() -> Result<()> {
+    use cyberhand_computer_use::desktop::{Action, Button, Desktop};
+    use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+    let _lease = DESKTOP.lock().await;
+    let held = xvfb_f8()?;
+    let (conn, root, _) = xvfb_key(0xffc5)?;
+    let pointer = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?);
+    let desktop = Desktop::open()?;
+    let original = desktop.capture_display().clone();
+    let mut wrong = original.clone();
+    wrong.origin[0] += 1;
+    ensure!(desktop.switch_display(&wrong).is_err());
+    desktop.switch_display(&original)?;
+    {
+        use futures_util::FutureExt;
+        let wait = Action::Wait { ms: 5000 };
+        let mut running = Box::pin(desktop.act(&wait));
+        ensure!(running.as_mut().now_or_never().is_none());
+        ensure!(desktop.switch_display(&original).is_err());
+    }
+    desktop.switch_display(&original)?;
+    let mut input = desktop.input_sequence()?;
+    ensure!(desktop.switch_display(&original).is_err());
+    ensure!(desktop.input_sequence().is_err() && !held()?);
+    input.hold("ctrl").await?;
+    input.hold("F8").await?;
+    ensure!(held()? && pointer()?.mask.contains(KeyButMask::CONTROL));
+    ensure!(input.hold("f8").await.is_err());
+    ensure!(
+        desktop
+            .act(&Action::Press { key: "f8".into() })
+            .await
+            .is_err()
+    );
+    input.release_key("ctrl")?;
+    ensure!(held()? && !pointer()?.mask.contains(KeyButMask::CONTROL));
+    input.drag([96, 108], Button::Left).await?;
+    input.check()?;
+    desktop.act(&Action::Move { at: [124, 136] }).await?;
+    input.check()?;
+    let moved = pointer()?;
+    ensure!(moved.mask.contains(KeyButMask::BUTTON1) && (moved.root_x, moved.root_y) == (124, 136));
+    ensure!(input.release_button(Button::Right).is_err());
+    drop(input);
+    ensure!(!held()? && !pointer()?.mask.contains(KeyButMask::BUTTON1));
+    let mut input = desktop.input_sequence()?;
+    input.hold("F8").await?;
+    input.release()?;
+    ensure!(!held()? && !input.active());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2616,7 +5170,8 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
         None,
         home.path(),
         "inspect",
-    )?;
+    )
+    .await?;
     let computer = Computer::new(home.path().to_owned())?;
     let mut out = json!({});
     let origin = options.resolve()?;

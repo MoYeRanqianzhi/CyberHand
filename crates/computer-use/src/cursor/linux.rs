@@ -23,7 +23,7 @@ use x11rb::{
 
 /// An event counter coalesces wakeups. No timer or socket traffic is
 /// needed while the pointer and the command stream are both stationary.
-pub(super) struct Wake(OwnedFd);
+pub(super) struct Wake(pub(super) OwnedFd);
 
 impl Wake {
     pub fn new() -> Result<Self> {
@@ -55,6 +55,7 @@ impl Image {
 }
 
 pub struct Window {
+    pub(super) click: super::annotations::Click,
     conn: Rc<RustConnection>,
     root: u32,
     id: u32,
@@ -185,6 +186,7 @@ impl Window {
         input.check()?;
         graphics.check()?;
         Ok(Self {
+            click: Default::default(),
             conn: Rc::new(conn),
             root,
             id,
@@ -204,6 +206,48 @@ impl Window {
             backed: x11rb::NONE,
         })
     }
+    pub(super) fn enable_button(&mut self, icon: &Pixmap) -> Result<()> {
+        // Only the close symbol's visible disk accepts the left button.
+        // The separate ink surface never acquires an X11 input region.
+        let mut rows = Vec::new();
+        for (y, row) in icon
+            .pixels()
+            .chunks_exact(icon.width() as usize)
+            .enumerate()
+        {
+            let Some(left) = row.iter().position(|p| p.alpha() >= 128) else {
+                continue;
+            };
+            let right = row.iter().rposition(|p| p.alpha() >= 128).unwrap();
+            rows.push(Rectangle {
+                x: left as i16,
+                y: y as i16,
+                width: (right + 1 - left) as u16,
+                height: 1,
+            });
+        }
+        self.conn
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                self.id,
+                0,
+                0,
+                &rows,
+            )?
+            .check()?;
+        self.conn
+            .change_window_attributes(
+                self.id,
+                &ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::LEAVE_WINDOW,
+                ),
+            )?
+            .check()?;
+        self.track(true)
+    }
+
     pub fn alpha(&self) -> bool {
         self.alpha
     }
@@ -297,7 +341,16 @@ impl Window {
                 break;
             };
             received = true;
-            // This connection subscribes to just the compositor selection.
+            // Only a dedicated annotation button subscribes to clicks.
+            // X11 can deliver a release outside after an implicit grab.
+            match &event {
+                Event::ButtonPress(e) if e.detail == 1 && e.event == self.id => self.click.press(),
+                Event::ButtonRelease(e) if e.detail == 1 && e.event == self.id => {
+                    self.click.release(e.same_screen)
+                }
+                Event::LeaveNotify(e) if e.event == self.id => self.click.reset(),
+                _ => (),
+            }
             self.compositor_changed |= matches!(event, Event::XfixesSelectionNotify(_));
             changed |= matches!(
                 event,
@@ -425,23 +478,36 @@ impl Window {
             spans: spans.into(),
             size: [w, h],
         };
-        let upload = c.put_image(
-            ImageFormat::Z_PIXMAP,
-            bitmap,
-            self.gc,
-            w,
-            h,
-            0,
-            0,
-            0,
-            self.depth,
-            &bgra(pix),
-        )?;
+        // A short pointer sprite fits a core request. A screen-sized
+        // annotation may exceed even BIG-REQUESTS, so split at scanlines
+        // while keeping a single server pixmap and one presentation.
+        let bytes = bgra(pix);
+        let stride = w as usize * 4;
+        let limit = payload_limit(c, bytes.len());
+        let rows = limit / stride;
+        ensure!(rows > 0, "display cannot accept one row of pixels");
+        let mut uploads = Vec::new();
+        for (n, part) in bytes.chunks(rows * stride).enumerate() {
+            uploads.push(c.put_image(
+                ImageFormat::Z_PIXMAP,
+                bitmap,
+                self.gc,
+                w,
+                (part.len() / stride) as u16,
+                0,
+                (n * rows).try_into()?,
+                0,
+                self.depth,
+                part,
+            )?);
+        }
         // Queue the paint before waiting. Its replies cover the preceding
         // upload as well. Check both operations before revealing a window.
         let painted = self.paint(&image, at);
         create.check()?;
-        upload.check()?;
+        for upload in uploads {
+            upload.check()?;
+        }
         painted?;
         Ok(image)
     }
@@ -463,25 +529,37 @@ impl Window {
         )?;
         // A bounding shape would discard partially transparent pixels.
         // The separate empty input shape remains in force on both paths.
-        let shape = if self.alpha {
-            None
-        } else {
-            Some(c.shape_rectangles(
-                SO::SET,
-                SK::BOUNDING,
-                ClipOrdering::UNSORTED,
-                self.id,
-                0,
-                0,
-                &image.spans,
-            )?)
-        };
+        let mut shapes = Vec::new();
+        if !self.alpha {
+            // SET with an empty list really clears the previous shape.
+            // Large sparse drawings can require additional UNION packets.
+            let limit = payload_limit(c, image.spans.len() * 8) / 8;
+            let mut spans = &*image.spans;
+            loop {
+                let (chunk, rest) = spans.split_at(limit.min(spans.len()));
+                let op = if shapes.is_empty() {
+                    SO::SET
+                } else {
+                    SO::UNION
+                };
+                shapes.push(c.shape_rectangles(
+                    op,
+                    SK::BOUNDING,
+                    ClipOrdering::UNSORTED,
+                    self.id,
+                    0,
+                    0,
+                    chunk,
+                )?);
+                if rest.is_empty() {
+                    break;
+                }
+                spans = rest;
+            }
+        }
         let paint = c.clear_area(false, self.id, 0, 0, w, h)?;
         // A protocol error still aborts presentation of the new surface.
-        for request in [Some(attach), Some(position), shape, Some(paint)]
-            .into_iter()
-            .flatten()
-        {
+        for request in [attach, position].into_iter().chain(shapes).chain([paint]) {
             request.check()?;
         }
         Ok(())
@@ -514,6 +592,17 @@ impl Window {
         }
         unmap.check()?;
         Ok(())
+    }
+}
+
+fn payload_limit(c: &RustConnection, len: usize) -> usize {
+    // Avoid negotiating BIG-REQUESTS on the small, latency-sensitive path.
+    // Both request headers, padding and extended length fit in 32 bytes.
+    let core = usize::from(c.setup().maximum_request_length) * 4;
+    if len + 32 <= core {
+        core - 32
+    } else {
+        c.maximum_request_bytes() - 32
     }
 }
 

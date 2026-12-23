@@ -18,6 +18,9 @@ use std::{collections::BTreeMap, path::Path};
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
     pub model: Option<String>,
+    // A call has its own destination even when no main model is selected.
+    pub skydive: Option<String>,
+    pub skydive_settings: cyberhand::agent::skydive::Settings,
     // Absence inherits the shared setting for this profile. An explicit
     // null requests the model default even if the CLI sets an override.
     pub efforts: BTreeMap<String, Option<String>>,
@@ -55,6 +58,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             model: None,
+            skydive: None,
+            skydive_settings: Default::default(),
             efforts: BTreeMap::new(),
             idle_compact: None,
             wake: Some(Wake::default()),
@@ -136,6 +141,7 @@ impl AppSettings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.skydive_settings.validate()?;
         if let Some(settings) = self.idle_compact {
             settings.validate()?;
         }
@@ -178,15 +184,53 @@ impl AppSettings {
 // Use the same token for completion, the sharing notice and the exact
 // command match that authorizes streaming the primary screen.
 pub const LIVE_COMMAND: &str = "live";
-pub const CALL: &str = "duplex";
-pub const SCREEN_CALL: &str = "duplex --live-screen";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallMode {
+    Duplex(bool),
+    Skydive {
+        microphone: bool,
+        system_audio: bool,
+    },
+}
+
+impl CallMode {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Duplex(false) => "duplex",
+            Self::Duplex(true) => "duplex --live-screen",
+            Self::Skydive {
+                microphone: true,
+                system_audio: false,
+            } => "skydive",
+            Self::Skydive {
+                microphone: false,
+                system_audio: false,
+            } => "skydive --muted",
+            Self::Skydive {
+                microphone: true,
+                system_audio: true,
+            } => "skydive --system-audio",
+            Self::Skydive {
+                microphone: false,
+                system_audio: true,
+            } => "skydive --muted --system-audio",
+        }
+    }
+
+    pub fn screen(self) -> bool {
+        !matches!(self, Self::Duplex(false))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
     Send,
     Live(String),
-    Duplex(bool),
+    Call(CallMode),
+    CallOn(CallMode, cyberhand_computer_use::desktop::Display),
+    Skydive(crate::skydive::Action),
+    Account(crate::account::Action),
     Attach,
     Move,
     Path(std::path::PathBuf, bool),
@@ -273,9 +317,58 @@ struct Profile {
     level: Option<String>,
 }
 
+/// Snapshot the authorization destination with the displayed choice.
+/// A fixed signaling URL and an account backend at the same address
+/// grant different operations. Changing either requires a local reload.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SkydiveProfile {
+    pub route: crate::audio::Route,
+    pub discovery: bool,
+    pub oauth: Option<cyberhand_config::SkydiveOAuth>,
+    key_env: Option<String>,
+    session_header: Option<String>,
+}
+
+impl SkydiveProfile {
+    pub fn selected(home: &Path, app: &AppSettings, config: &Config) -> Result<Option<Self>> {
+        let Some(id) = &app.skydive else {
+            return Ok(None);
+        };
+        let invalid = || anyhow::anyhow!("invalid Skydive profile");
+        let model = config.models.get(id).ok_or_else(invalid)?;
+        if let Some(Some(effort)) = app.efforts.get(id) {
+            ensure!(model.efforts.contains(effort), "unsupported Skydive effort");
+        }
+        Self::for_model(home, id, model)
+            .map(Some)
+            .ok_or_else(invalid)
+    }
+
+    pub(crate) fn for_model(
+        home: &Path,
+        id: &str,
+        model: &cyberhand_config::Model,
+    ) -> Option<Self> {
+        Some(Self {
+            route: crate::audio::Route {
+                home: home.to_owned(),
+                profile: id.to_owned(),
+                endpoint: model.skydive_call_endpoint()?.to_owned(),
+                session: None,
+                speech: false,
+            },
+            discovery: !model.skydive_backend_url.is_empty(),
+            oauth: model.skydive_oauth.clone(),
+            key_env: model.api_key_env.clone(),
+            session_header: model.session_header.clone(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
+    pub skydive_profiles: BTreeMap<String, SkydiveProfile>,
     transcription: bool,
     pub selected: String,
     pub level: Option<String>,
@@ -344,6 +437,14 @@ impl Controls {
                 .ok_or_else(|| anyhow::anyhow!("unknown speech model"))?;
             cyberhand::model_api::Speech::validate(model, &speech.voice)?;
         }
+        SkydiveProfile::selected(home, &app, &config)?;
+        let skydive_profiles = config
+            .models
+            .iter()
+            .filter_map(|(id, m)| {
+                SkydiveProfile::for_model(home, id, m).map(|profile| (id.clone(), profile))
+            })
+            .collect();
         let profiles = config
             .models
             .into_iter()
@@ -422,6 +523,7 @@ impl Controls {
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
+        self.skydive_profiles = skydive_profiles;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
@@ -460,6 +562,12 @@ impl Controls {
             return None;
         }
         Some((speech, self.live_audio()?))
+    }
+
+    /// A screen call is the only editor command that can open the RTC
+    /// microphone. Neither manual dictation nor /live sees this endpoint.
+    pub fn skydive(&self) -> Option<&SkydiveProfile> {
+        self.skydive_profiles.get(self.app.skydive.as_ref()?)
     }
 
     /// Resolve the fallback only for text dictation. A native audio
@@ -812,23 +920,49 @@ impl Controls {
             ));
         }
         if !task.active() {
+            if !self.skydive_profiles.is_empty() {
+                items.push((
+                    "skydive account",
+                    self.tr("Skydive 账号与额度", "Skydive account"),
+                    Account(crate::account::Action::Menu),
+                ));
+            }
+            if self.skydive().is_some() {
+                for (microphone, system_audio) in
+                    [(true, false), (false, false), (true, true), (false, true)]
+                {
+                    let mode = CallMode::Skydive {
+                        microphone,
+                        system_audio,
+                    };
+                    // The shared permissions fit in the panel heading. Keep
+                    // both audio choices visible in each narrow hint column.
+                    let notice = match (microphone, system_audio) {
+                        (true, false) => self.tr("麦克风开 · 系统音关", "Mic on · PC audio off"),
+                        (false, false) => self.tr("麦克风关 · 系统音关", "Mic off · PC audio off"),
+                        (true, true) => self.tr("麦克风开 · 系统音开", "Mic on · PC audio on"),
+                        (false, true) => self.tr("麦克风关 · 系统音开", "Mic off · PC audio on"),
+                    };
+                    items.push((mode.command(), notice, Call(mode)));
+                }
+            }
             if self.duplex().is_some() {
                 items.push((
-                    CALL,
+                    CallMode::Duplex(false).command(),
                     self.tr(
                         "全双工语音通话，持续上传麦克风",
                         "Voice call with continuous microphone upload",
                     ),
-                    Duplex(false),
+                    Call(CallMode::Duplex(false)),
                 ));
                 if self.live_screen_endpoint().is_some() {
                     items.push((
-                        SCREEN_CALL,
+                        CallMode::Duplex(true).command(),
                         self.tr(
                             "全双工通话，持续上传麦克风和主屏",
                             "Voice call with live mic and primary screen",
                         ),
-                        Duplex(true),
+                        Call(CallMode::Duplex(true)),
                     ));
                 }
             }
@@ -926,8 +1060,8 @@ impl Controls {
                 continue;
             }
             if let Some(
-                command @ (Settings | Microphones | Reload | Help | Stop | CancelCompaction(_)
-                | Continue | Quit),
+                command @ (Settings | Account(_) | Microphones | Reload | Help | Stop
+                | CancelCompaction(_) | Continue | Quit),
             ) = item.command
             {
                 let label = if command == Settings {

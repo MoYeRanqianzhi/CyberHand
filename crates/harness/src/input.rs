@@ -211,7 +211,8 @@ struct Snapshot {
 pub struct Input {
     pub task: Task,
     pub live_audio: bool,
-    pub duplex: Option<(crate::audio::duplex::State, bool)>,
+    pub duplex: Option<(crate::audio::duplex::State, crate::controls::CallMode)>,
+    pub sky: Option<crate::skydive::State>,
     voice: Voice,
     mode: Mode,
     // A native recording can be parked while editing text. The recorder
@@ -516,7 +517,7 @@ impl Input {
         }
         self.remember();
         if range.start == 0 && range.end == self.text.len() {
-            self.literal = false;
+            self.literal = self.sky.is_some();
         }
         let files = self.file_range(&range);
         self.files.splice(files, file);
@@ -692,6 +693,7 @@ impl Input {
     /// first token because command arguments can contain provider/model IDs.
     pub fn command(&self) -> Option<&str> {
         if self.mode != Mode::Text
+            || self.sky.is_some()
             || self.literal
             || !self.pending.is_empty()
             || !self.files.is_empty()
@@ -884,6 +886,9 @@ impl Input {
     }
 
     pub fn voice_ui(&self) -> VoiceUi {
+        if self.sky.is_some() {
+            return VoiceUi::Wave;
+        }
         match self.mode {
             Mode::Ready | Mode::AwaitingReply => VoiceUi::Ready,
             Mode::Speaking(_) => VoiceUi::Speaking,
@@ -906,6 +911,15 @@ impl Input {
     }
 
     pub fn action(&self) -> Action {
+        if let Some(call) = self.sky {
+            return if self.task == Task::Stopping {
+                Action::Disabled
+            } else if !call.sending && self.has_draft() {
+                Action::Send
+            } else {
+                Action::Stop
+            };
+        }
         let draft = match self.mode {
             Mode::Dictating | Mode::DictationPaused => return Action::Transcribe,
             Mode::Speaking(_) | Mode::Paused(_) => true,
@@ -1030,9 +1044,33 @@ impl Input {
         Some(action)
     }
 
+    // A live call owns a separate plain text line. Do not let undo
+    // resurrect a submitted message or execute an unsent slash command
+    // after a disconnect. The original editor must be empty on entry.
+    pub fn begin_skydive(&mut self) {
+        self.sky = Some(crate::skydive::State::default());
+        self.accept_skydive();
+    }
+
+    pub fn accept_skydive(&mut self) {
+        *self = Self {
+            task: self.task,
+            voice: self.voice,
+            duplex: self.duplex,
+            sky: self.sky,
+            parked_seconds: self.parked_seconds,
+            next_id: self.next_id,
+            literal: true,
+            ..Default::default()
+        };
+    }
+
     fn hint(&self, chinese: bool) -> &'static str {
-        if let Some((phase, screen)) = self.duplex {
-            return phase.label(screen, chinese);
+        if let Some((phase, mode)) = self.duplex {
+            if let Some(sky) = self.sky {
+                return sky.hint(chinese);
+            }
+            return phase.label(mode.screen(), chinese);
         }
         if self.hovering_files {
             return if chinese {

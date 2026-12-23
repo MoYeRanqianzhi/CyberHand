@@ -11,6 +11,7 @@ pub mod interaction;
 mod mcp;
 mod prompt;
 mod shell;
+pub mod skydive;
 mod tools;
 mod voice;
 mod web;
@@ -911,7 +912,36 @@ async fn run_request(
         .any(|p| matches!(p, Part::Text { .. }));
     // A voice call has no synthetic opening message. The first user
     // record is admitted only on an actual server-confirmed utterance.
-    let (mut client, images) = if duplex.is_some() {
+    let skydive = duplex
+        .as_ref()
+        .is_some_and(duplex::Conversation::is_skydive);
+    let (mut client, images) = if skydive {
+        let model = config
+            .models
+            .get(&profile)
+            .context("unknown Skydive model")?;
+        ensure!(
+            model.skydive_call_endpoint().is_some(),
+            "unsupported Skydive call"
+        );
+        // Account discovery can wait on the network. A local hangup
+        // must cancel it before the desktop or any media are admitted.
+        let mut stop = ui
+            .as_ref()
+            .context("missing Skydive controls")?
+            .stopped()
+            .subscribe();
+        let client = tokio::select! {
+            biased;
+            _ = stop.wait_for(|&value| value) => return Ok(json!({
+                "status":"handoff", "completed":false, "reason":"user_stop", "model":profile
+            })),
+            result = Box::pin(skydive::account::connect(
+                &home, model, effort.as_deref().or(model.default_effort.as_deref())
+            )) => result?,
+        };
+        (client, false)
+    } else if duplex.is_some() {
         let model = config
             .models
             .get(&profile)
@@ -1039,7 +1069,14 @@ async fn run_request(
                 return result;
             }
             host.recover()?;
-            let history = host.history()?;
+            // A desktop-only peer cannot restore a language conversation.
+            // In particular do not load private speech or check its format
+            // against a WebRTC endpoint which will never receive it.
+            let history = if skydive {
+                History::default()
+            } else {
+                host.history()?
+            };
             host.check()?;
             if let Some(ui) = &host.interaction {
                 // The call has its own speech boundaries. Do not admit
@@ -1064,6 +1101,12 @@ async fn run_request(
                 }
             }
             if let Some(call) = &mut duplex {
+                if skydive {
+                    // A desktop call owns an RTC peer beyond the lifetime
+                    // of its media streams. Deliver stop inside its guard
+                    // so it can retire the lease and close the peer.
+                    return Box::pin(call.desktop_call(&mut host, client, stop)).await;
+                }
                 return tokio::select! {
                     biased;
                     result = stop => result,

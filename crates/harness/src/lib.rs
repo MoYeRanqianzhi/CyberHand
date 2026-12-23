@@ -1,5 +1,6 @@
 //! Desktop application. Hiding the editor releases surfaces and closes
 //! manual input devices. A paused recording stays in the editor's memory.
+mod account;
 mod audio;
 mod clipboard;
 mod context;
@@ -19,6 +20,7 @@ mod runtime;
 mod selection;
 mod settings;
 mod show;
+mod skydive;
 mod snip;
 mod speech;
 mod thumbnail;
@@ -138,9 +140,8 @@ impl Preview {
         }
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
-        let pointer = placement::pointer();
-        let monitor = placement::monitor_at(events, pointer).context("no desktop display")?;
-        let full = Placement::on(&monitor, monitor.scale_factor());
+        let (bounds, dpi) = placement::at_pointer(events).context("no desktop display")?;
+        let full = Placement::within(bounds, dpi);
         let sample = Region {
             at: [full.position.x, full.position.y],
             size: [full.size.width as i32, full.size.height as i32],
@@ -543,6 +544,15 @@ impl Preview {
 
     fn choose(&mut self) {
         if let Some(cmd) = self.panel.accept() {
+            // These two local actions keep the same verification challenge
+            // pending. Dismissing the panel would cancel its OAuth worker.
+            if matches!(
+                cmd,
+                Command::Account(account::Action::CopyCode | account::Action::Open)
+            ) {
+                self.request = Some(cmd);
+                return;
+            }
             if let Command::Path(path, folder) = cmd {
                 self.pick_path(path, folder);
                 return;
@@ -606,6 +616,14 @@ impl Preview {
     }
 
     fn activate(&mut self, enter: bool) {
+        if self.input.sky.is_some() && !self.panel.settings {
+            self.request = match self.input.intent(enter) {
+                Some(Action::Send) => Some(Command::Skydive(skydive::Action::Send)),
+                Some(Action::Stop) if !enter => Some(Command::Stop),
+                _ => None,
+            };
+            return;
+        }
         if self.picker.line.is_some()
             || self.input.command().is_some()
             || (self.panel.active() && self.panel.expires.is_none())
@@ -758,6 +776,9 @@ impl Preview {
                 self.tooltip.aim(None);
                 self.panel.popup = None;
             }
+            // The challenge belongs to the login UI. A file dragged
+            // from the browser must not become an attachment to a draft.
+            WindowEvent::HoveredFile(_) | WindowEvent::DroppedFile(_) if self.panel.account => {}
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
             // at the next paint instead of once for every file.
@@ -796,6 +817,25 @@ impl Preview {
                         self.panel.step(n == NamedKey::ArrowDown);
                     }
                     _ if key.repeat => {}
+                    Key::Named(NamedKey::F1) if self.input.sky.is_some() => {
+                        self.panel = Panel::default();
+                        self.update();
+                    }
+                    Key::Named(
+                        NamedKey::Escape
+                        | NamedKey::F2
+                        | NamedKey::F3
+                        | NamedKey::F4
+                        | NamedKey::F5
+                        | NamedKey::F6
+                        | NamedKey::F7,
+                    ) if self.input.sky.is_some() => {
+                        // The menu advertises these keys. Use the current
+                        // device state even if it changed while open.
+                        self.panel = Panel::default();
+                        self.update();
+                        self.skydive_key(key, clipboard);
+                    }
                     Key::Named(NamedKey::Escape) => {
                         self.panel = Panel::default();
                         self.update();
@@ -804,7 +844,12 @@ impl Preview {
                     Key::Named(NamedKey::Tab) if plain => {
                         self.request = self.panel.switch_scope();
                     }
-                    Key::Character("s" | "S") if plain && !self.panel.is_timeline() => {
+                    Key::Character("s" | "S")
+                        if plain
+                            && !self.panel.is_timeline()
+                            && !self.panel.call_controls()
+                            && !self.panel.account =>
+                    {
                         self.choose();
                         if let Some(Command::Apply(_, save)) = &mut self.request {
                             *save = false;
@@ -828,6 +873,15 @@ impl Preview {
                 self.modifiers = ModifiersState::empty();
                 self.window.request_redraw();
             }
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } if self.input.sky.is_some() && key.state.is_pressed() => {
+                self.skydive_key(key, clipboard);
+            }
+            WindowEvent::KeyboardInput { .. } if self.input.sky.is_some() => {}
+            WindowEvent::Ime(_) if self.input.sky.is_some_and(|s| s.sending) => {}
             // Disabling the IME does not retract events already queued
             // for the old editor. The voice strip has its own byte offsets.
             WindowEvent::Ime(event) if self.picker.line.is_some() => {
@@ -1179,6 +1233,9 @@ impl Preview {
                                 self.input.select_file(id);
                                 self.update();
                             }
+                            Target::Speech if self.input.sky.is_some() => {
+                                self.request = Some(Command::Skydive(skydive::Action::Menu));
+                            }
                             Target::Speech
                                 if !self.panel.active() || self.panel.expires.is_some() =>
                             {
@@ -1412,8 +1469,18 @@ impl App {
         if v.showcase.take().is_some() {
             v.focus();
         }
+        if panel.account {
+            // A release from before the picker opened must not operate
+            // a control beneath it, especially the microphone button.
+            v.pressed = None;
+            v.dragging = false;
+        }
+        // Recreating an XIM context between key-down and key-up can
+        // strand the next shortcut at the input method. Keep the text
+        // context alive for transient call menus. While the list owns
+        // focus its input filter still ignores composition and commits.
         v.window
-            .set_ime_allowed(!panel.settings && !v.input.native());
+            .set_ime_allowed((!panel.settings || panel.call_controls()) && !v.input.native());
         v.panel = panel;
         v.refresh = false;
         v.window.request_redraw();
@@ -1428,7 +1495,9 @@ impl App {
     }
 
     fn shortcut_scope(&self) -> Scope {
-        let (state, voice) = if self.engine.duplex().is_some() {
+        let (state, voice) = if self.engine.duplex().is_some()
+            || self.preview.as_ref().is_some_and(|v| v.panel.account)
+        {
             (audio::State::Off, false)
         } else if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting()) {
             (question.recording(), question.supports_voice())
@@ -1637,7 +1706,9 @@ impl App {
             self.controls.wake_failed = false;
         }
         match setting {
-            Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
+            Setting::Model(_) | Setting::Skydive { .. } | Setting::Effort(..) => {
+                unreachable!("catalog selection")
+            }
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
@@ -1672,10 +1743,33 @@ impl App {
             }
         }
         self.menu = None;
+        // The tray and global shortcuts bypass the editor's key filter.
+        // Keep them from capturing a login challenge or submitting a draft
+        // while the browser is active. Escape and ordinary menu choices
+        // dismiss the panel before dispatch. Copy and Open keep it alive.
+        if let Some(view) = self.preview.as_ref().filter(|v| v.panel.account) {
+            match cmd {
+                Show | Key(Shortcut::Focus | Shortcut::Wake) => {
+                    view.focus();
+                    return Ok(());
+                }
+                Account(account::Action::CopyCode | account::Action::Open)
+                | Hide
+                | Key(Shortcut::HideAll | Shortcut::ForceStop)
+                | Stop
+                | Quit
+                | ConfirmExit
+                | Apply(Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false), _) => {}
+                _ => return Ok(()),
+            }
+        }
         // Keep an explicit, visible way out of continuous capture. Tray
         // and global shortcut events must not open a second input path.
         if self.engine.duplex().is_some() {
             match cmd {
+                Skydive(action) if self.engine.skydive() => {
+                    return self.skydive_action(events, action);
+                }
                 Hide | Key(Shortcut::HideAll) => self.stop_request(),
                 Show | Key(Shortcut::Focus | Shortcut::Wake) => return self.focus_surface(events),
                 Stop
@@ -1712,14 +1806,23 @@ impl App {
         let task = self.input().task;
         let c = &self.controls;
         match cmd {
+            Account(action) => return self.account_action(events, action),
+            Skydive(_) => (),
             Submit(action) => self.submit(events, Some(action))?,
             Compact(focus) => self.compact(events, focus)?,
             CancelCompaction(id) => self.cancel_compaction(id),
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
-            Duplex(screen) => {
-                if self.call(screen).is_err()
+            Call(mode) | CallOn(mode, _) => {
+                let start = match cmd {
+                    CallOn(_, display) => self.call(mode, Some(display)),
+                    Call(controls::CallMode::Skydive { .. }) => {
+                        self.skydive_displays(events, Some(mode))
+                    }
+                    _ => self.call(mode, None),
+                };
+                if start.is_err()
                     && let Some(v) = &mut self.preview
                 {
                     v.notice(
@@ -2250,7 +2353,31 @@ impl App {
         if self.engine.duplex().is_some()
             && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
         {
+            // The visible confirmation owns these keys even when X11
+            // retains the editor's focus. A paste or Enter must never
+            // fall through to the call draft while deciding.
+            #[cfg(target_os = "linux")]
+            if matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::ModifiersChanged(_)
+            ) && self.confirmation_in_editor()
+            {
+                // There is no FocusOut to reset a chord released while
+                // the card was visible. Keep both modifier states current.
+                if let WindowEvent::ModifiersChanged(state) = &event {
+                    self.preview.as_mut().unwrap().modifiers = state.state();
+                }
+                return self.delivery_event(events, event);
+            }
             match &event {
+                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+                    if v.input.sky.is_some() => {}
+                WindowEvent::MouseInput {
+                    button: MouseButton::Left,
+                    ..
+                } if v.input.sky.is_some() => (),
                 WindowEvent::KeyboardInput {
                     event: key,
                     is_synthetic: false,
@@ -2293,6 +2420,7 @@ impl App {
             let editor = self.preview.as_ref().filter(|v| {
                 v.window.id() == id
                     && v.modifiers.control_key()
+                    && !v.input.sky.is_some_and(|s| s.sending)
                     && v.input.pending.is_empty()
                     && !v.panel.settings
                     && v.showcase.is_none()
@@ -2309,10 +2437,11 @@ impl App {
                 }
                 let proxy = self.engine.proxy.clone().unwrap();
                 let clipboard = self.clipboard.clone();
+                let text_only = reply || self.engine.skydive();
                 std::thread::Builder::new()
                     .name("paste".into())
                     .spawn(move || {
-                        let _ = proxy.send_event(Event::Paste(id, clipboard.read(reply)));
+                        let _ = proxy.send_event(Event::Paste(id, clipboard.read(text_only)));
                     })?;
                 return Ok(());
             }
@@ -2442,6 +2571,11 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
         let cmd = match event {
+            Event::Account(id, update) => {
+                let result = self.account_event(events, id, update);
+                self.check(events, result);
+                None
+            }
             Event::Control(request) => {
                 self.control(events, request);
                 None
@@ -2517,6 +2651,11 @@ impl ApplicationHandler<Event> for App {
                         .filter(|v| v.window.id() == id && v.changed == before)
                     {
                         let pasted = match result {
+                            _ if v.input.sky.is_some_and(|s| s.sending) => false,
+                            Ok(clipboard::Clip::Text(text)) if v.input.sky.is_some() => {
+                                v.input.insert_literal(&text)
+                            }
+                            _ if v.input.sky.is_some() => false,
                             Ok(clipboard::Clip::Text(text)) if v.picker.line.is_some() => {
                                 v.picker.line.as_mut().unwrap().insert_plain(&text)
                             }
@@ -2700,6 +2839,8 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Operation {
+    /// Manage Skydive account authorization without opening a desktop call.
+    Skydive(account::Args),
     #[command(flatten)]
     Install(cyberhand::install::Command),
     #[command(flatten)]
@@ -2709,11 +2850,20 @@ enum Operation {
 /// Run Harness on the main thread. Handle aliases and skills before
 /// connecting to the display or touching a running instance.
 pub fn run() -> Result<()> {
+    let result = run_app();
+    // Drop the editor and its cancellation senders before waiting for a
+    // refresh that may have outlived a dismissed profile check or call.
+    cyberhand::agent::skydive::account::finish_refreshes();
+    result
+}
+
+fn run_app() -> Result<()> {
     let Args {
         background,
         command,
     } = Args::parse();
     match command {
+        Some(Operation::Skydive(args)) => return args.run(),
         Some(Operation::Install(command)) => {
             println!("{}", command.run()?);
             return Ok(());

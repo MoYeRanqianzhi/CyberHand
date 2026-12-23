@@ -4,9 +4,11 @@
 
 Use `cyberhand-harness` or its installed alias `chh` under the same user, desktop and `CYBERHAND_HOME`. From the app's own shell tool, invoke `"$CYBERHAND_HARNESS_EXE" status` on Linux or `& $env:CYBERHAND_HARNESS_EXE status | Out-Host` in PowerShell. This works without an installed alias.
 
+The separate [Skydive account commands](voice.md#skydive-desktop-calls) work with the app closed. Use `chh skydive list` or `chh skydive status` for offline checks. Keep sign-in links and codes in the user's local terminal or account panel.
+
 | Arguments | Effect |
 | --- | --- |
-| `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for sharing with the main model. During a call, sharing includes audio buffered for upload |
+| `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for mic sharing. Qwen can buffer audio for upload. Check `live_screen`, `shared_display` and `live_system_audio` for Skydive |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `hide-all`, `dismiss` | Hide all windows while preserving pending replies, or acknowledge a notice. If `dismiss` returns `reply_required`, use `question` to inspect the pending request |
 | `messages`, `messages --before ID` | Read up to 64 card and speech summaries in reverse order. If `more` is true, use the last ID to read older messages |
@@ -19,7 +21,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `send --steer REQUEST_ID "Update"` | Send guidance to exactly the active `request_id` from status |
 | `send --live-screen "Request"` | Share the entire primary screen for one new task. Requires a Qwen Realtime deployment with `live_video` input. Use only when requested. The editor equivalent is `/live Request`. Check `live_screen` in status. Sharing pauses for questions and ends on stop or completion |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
-| `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
+| `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel`. Skydive approval requires a local choice |
 | `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
 | `mic [DEVICE_ID]` | List device IDs, select one or use `mic default` to follow the system |
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
@@ -51,7 +53,9 @@ Type `/` in an empty editor or use Ctrl+/ with a draft. In voice mode type `/` t
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
 | `/settings`, `/shortcuts`, `/mic` | Change preferences, keyboard controls or input device |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
-| `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
+| `/duplex`, `/duplex --live-screen` | Start a [Qwen full-duplex call](voice.md#full-duplex-calls) with the microphone. Only the second command shares the entire primary screen |
+| `/skydive account` | Sign in, inspect usage, switch profiles or sign out without starting a call. Esc cancels the pending operation |
+| `/skydive`, `/skydive --muted` | Start a [Skydive desktop call](voice.md#skydive-desktop-calls) with control of the selected screen and an open or muted mic. Append ` --system-audio` only by explicit request. F1 opens call controls. Esc ends the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
 | `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or restore focus |
 | `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |

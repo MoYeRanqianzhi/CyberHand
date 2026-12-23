@@ -5,7 +5,7 @@ use crate::{
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
     messages::{Player, Position, Review, View},
-    placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, monitor_at, usable},
+    placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, at_pointer},
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
     thumbnail,
@@ -32,6 +32,16 @@ use winit::{
 type ReplyChannel = oneshot::Sender<Result<Answer>>;
 type Label = (Buffer, f32, f32);
 
+// A local approval can only be answered by choosing one of the
+// displayed options. A text field would imply that free-form input
+// (including pasted text or dictation) can grant permission.
+#[derive(Clone, Copy)]
+enum Response {
+    Notice,
+    Question(Voice),
+    Confirmation,
+}
+
 /// Shape once. Scrolling reuses glyphs and clips the body independently
 /// of the title, reply, options and footer.
 struct Document {
@@ -48,6 +58,7 @@ struct Document {
     limit: f32,
     offset: f32,
     rows: usize,
+    editable: bool,
     first: f32,
     submit: f32,
     total: f32,
@@ -81,7 +92,7 @@ impl Document {
         line: &mut Line,
         scale: f32,
         card: &Card,
-        wait: bool,
+        response: Response,
         photo: f32,
         available: f32,
     ) -> Self {
@@ -94,7 +105,13 @@ impl Document {
         let start = if photo > 0. { 74. + photo } else { 59. };
         // Use the available work area before introducing a scrollbar. A
         // question always keeps its choices and submit button in reach.
-        let rows = if wait { card.options.len() + 1 } else { 0 };
+        let wait = !matches!(response, Response::Notice);
+        let editable = matches!(response, Response::Question(_));
+        let rows = if wait {
+            card.options.len() + usize::from(editable)
+        } else {
+            0
+        };
         let options = (rows.saturating_sub(1) as f32) * ROW_STEP;
         let chrome = start + 22. + if wait { options + 90. } else { 0. };
         let budget = (available - chrome).clamp(87., if wait { 360. } else { 480. });
@@ -197,6 +214,7 @@ impl Document {
             limit: (length - height).max(0.),
             offset: 0.,
             rows,
+            editable,
             first,
             submit,
             total,
@@ -447,6 +465,10 @@ struct Surface {
 
 pub struct Window {
     previous: Option<crate::focus::Previous>,
+    // An X11 approval may temporarily borrow the editor's keyboard.
+    // Closing or hiding the card must also restore text composition.
+    #[cfg(target_os = "linux")]
+    keyboard: Option<std::sync::Weak<winit::window::Window>>,
     surface: Option<Surface>,
     gpu: Option<Graphics>,
     photo: Option<image::RgbaImage>,
@@ -607,6 +629,10 @@ impl Window {
     }
 
     fn restore_focus(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(editor) = self.keyboard.take().and_then(|w| w.upgrade()) {
+            editor.set_ime_allowed(true);
+        }
         if let (Some(previous), Some(surface)) = (self.previous.take(), &self.surface) {
             previous.restore(&surface.window);
         }
@@ -617,11 +643,11 @@ impl Window {
             && self.modifiers.control_key()
             && !self.has_take()
             && self.editor.input.pending.is_empty()
-            && self.page.rows > 0
+            && self.page.editable
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.page.rows > 0 && !self.has_take() && self.editor.input.insert_plain(text) {
+        if self.page.editable && !self.has_take() && self.editor.input.insert_plain(text) {
             self.selected = self.page.rows - 1;
             self.layout();
         }
@@ -641,8 +667,7 @@ impl Window {
         Self::open(
             events,
             card,
-            false,
-            Voice::Unavailable,
+            Response::Notice,
             Some(gpu),
             true,
             Some((review, photo)),
@@ -652,15 +677,17 @@ impl Window {
     fn open(
         events: &ActiveEventLoop,
         card: &Card,
-        wait: bool,
-        voice: Voice,
+        response: Response,
         gpu: Option<&Graphics>,
         editor_visible: bool,
         archive: Option<(Review, Option<image::RgbaImage>)>,
     ) -> Result<Self> {
-        let point = crate::placement::pointer();
-        let monitor = monitor_at(events, point).context("missing result display")?;
-        let [l, t, r, b] = usable(&monitor);
+        let ([l, t, r, b], dpi) = at_pointer(events).context("missing result display")?;
+        let wait = !matches!(response, Response::Notice);
+        let voice = match response {
+            Response::Question(voice) => voice,
+            _ => Voice::Unavailable,
+        };
         let (review, photo) = match archive {
             Some((review, photo)) => (Some(review), photo),
             None => (
@@ -674,7 +701,7 @@ impl Window {
         let photo_height = photo.as_ref().map_or(0., |p| {
             (398. * p.height() as f32 / p.width() as f32).min(190.)
         });
-        let mut scale = (monitor.scale_factor() as f32).min((r - l) as f32 / WIDTH);
+        let mut scale = dpi.min((r - l) as f32 / WIDTH);
         let mut line = Line::new((scale * WIDTH) as u32, scale);
         // A question owns reply gestures, but a retained editor still
         // occupies its normal strip. Keep it out of the glass behind the
@@ -687,10 +714,10 @@ impl Window {
             };
         let extra = if review.is_some() { 46. } else { 0. };
         let available = (b - t) as f32 / scale - bottom - extra;
-        let mut page = Document::new(&mut line, scale, card, wait, photo_height, available);
+        let mut page = Document::new(&mut line, scale, card, response, photo_height, available);
         if (page.total + extra + bottom) * scale > (b - t) as f32 {
             scale = (b - t) as f32 / (page.total + extra + bottom + 1.);
-            page = Document::new(&mut line, scale, card, wait, photo_height, available);
+            page = Document::new(&mut line, scale, card, response, photo_height, available);
         }
         if review.is_some() {
             page.total += extra;
@@ -727,6 +754,8 @@ impl Window {
         editor.origin[1] = ((last_row - 13.) * scale).round() as u32;
         let mut view = Self {
             previous: None,
+            #[cfg(target_os = "linux")]
+            keyboard: None,
             surface: None,
             gpu: gpu.cloned(),
             photo,
@@ -801,12 +830,12 @@ impl Window {
             self.surface = None;
             return Err(error);
         }
-        window.set_ime_allowed(wait);
+        window.set_ime_allowed(self.page.editable);
         Ok(())
     }
 
     fn other(&self) -> bool {
-        self.selected + 1 == self.page.rows
+        self.page.editable && self.selected + 1 == self.page.rows
     }
 
     pub(super) fn reviewing(&self) -> bool {
@@ -846,6 +875,15 @@ impl Window {
         let Some(surface) = &mut self.surface else {
             return;
         };
+        if !self.page.editable {
+            // Both rows have the same choice marker. Leave the text
+            // texture untouched so the last option keeps its label.
+            self.frame.gesture[2] = -1.;
+            self.frame.hover = (self.selected + 1) as f32;
+            self.frame.action = Action::Send;
+            surface.window.request_redraw();
+            return;
+        }
         let ink = self.editor.layout(&mut self.line, &mut self.frame);
         surface
             .canvas
@@ -1087,7 +1125,9 @@ impl Window {
                         _ => 0.,
                     };
                     surface.window.set_cursor(match hit {
-                        Hit::Row(i) if i + 1 == self.page.rows => CursorIcon::Text,
+                        Hit::Row(i) if self.page.editable && i + 1 == self.page.rows => {
+                            CursorIcon::Text
+                        }
                         Hit::None => CursorIcon::Default,
                         _ => CursorIcon::Pointer,
                     });
@@ -1162,7 +1202,7 @@ impl Window {
                     }
                 }
             }
-            WindowEvent::Ime(event) if self.page.rows > 0 && !self.has_take() => {
+            WindowEvent::Ime(event) if self.page.editable && !self.has_take() => {
                 if self.editor.input.ime(event) {
                     self.manual_reply();
                     self.selected = self.page.rows - 1;
@@ -1242,7 +1282,7 @@ impl Window {
                             % self.page.rows;
                         self.layout();
                     }
-                    _ if self.editor.input.edit_key(&key, self.modifiers) => {
+                    _ if self.page.editable && self.editor.input.edit_key(&key, self.modifiers) => {
                         self.manual_reply();
                         self.selected = self.page.rows - 1;
                         self.layout();
@@ -1287,14 +1327,39 @@ impl Window {
 }
 
 impl App {
+    #[cfg(target_os = "linux")]
+    pub(super) fn confirmation_in_editor(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .and_then(|v| v.keyboard.as_ref()?.upgrade())
+            .is_some_and(|w| w.has_focus())
+    }
+
     // A keyboard can deliver its first chord as soon as the window maps,
     // before the next event-loop sleep. Register contextual shortcuts
     // after drawing the hidden surface but before it can receive text.
     fn map_delivery(&mut self, activate: bool) -> Result<()> {
         self.sync_shortcuts();
-        let view = self.delivery.as_ref().unwrap();
+        let view = self.delivery.as_mut().unwrap();
         view.surface.as_ref().unwrap().window.set_visible(true);
         if activate {
+            // Focusing an override-redirect window and unmapping it
+            // can leave the managed editor without keyboard focus.
+            // Borrow its focus for read-only approvals only if the
+            // editor has no reported preedit. While deciding, prevent
+            // the IME from consuming the arrow keys and Enter.
+            #[cfg(target_os = "linux")]
+            if !crate::wayland()
+                && self.engine.skydive()
+                && view.page.rows > 0
+                && let Some(editor) = self.preview.as_ref()
+                && editor.window.has_focus()
+                && editor.input.pending.is_empty()
+            {
+                editor.window.set_ime_allowed(false);
+                view.keyboard = Some(Arc::downgrade(&editor.window));
+                return Ok(());
+            }
             view.focus()?;
         }
         Ok(())
@@ -1311,13 +1376,16 @@ impl App {
     }
 
     pub(super) fn focus_delivery(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.confirmation_in_editor() {
+            return Ok(());
+        }
         let view = self.delivery.as_mut().unwrap();
         if view.visible() {
             return view.focus();
         }
-        let monitor =
-            monitor_at(events, crate::placement::pointer()).context("missing result display")?;
-        view.mount(events, usable(&monitor), true)?;
+        let (bounds, _) = at_pointer(events).context("missing result display")?;
+        view.mount(events, bounds, true)?;
         self.map_delivery(true)
     }
 
@@ -1369,7 +1437,7 @@ impl App {
             self.cancel_spoken_turn();
         }
         if let Some(view) = self.delivery.as_mut().filter(|v| v.visible()) {
-            if view.waiting() && !view.confirming_skip() {
+            if view.waiting() && view.page.editable && !view.confirming_skip() {
                 view.focus()?;
                 view.manual_reply();
                 view.skip_until = Some(Instant::now() + Duration::from_secs(3));
@@ -1419,6 +1487,11 @@ impl App {
         choice: Option<usize>,
         cancel: bool,
     ) -> Result<(), &'static str> {
+        // Skydive can operate a terminal. Never let it approve its own
+        // action through the local process-control endpoint.
+        if self.engine.skydive() {
+            return Err("local_confirmation_required");
+        }
         let answer = match (text, choice, cancel) {
             (Some(text), None, false) if !text.trim().is_empty() && text.len() <= 16384 => {
                 Answer::Text(text)
@@ -1525,8 +1598,13 @@ impl App {
         let window = Window::open(
             events,
             &card,
-            wait_for_reply,
-            self.controls.voice(),
+            if !wait_for_reply {
+                Response::Notice
+            } else if self.engine.skydive() {
+                Response::Confirmation
+            } else {
+                Response::Question(self.controls.voice())
+            },
             gpu,
             self.preview.is_some(),
             None,
@@ -1736,18 +1814,26 @@ impl App {
             }
             Decision::Microphone => return Ok(()),
         }
+        self.close_delivery();
+        self.sync_tray();
+        Ok(())
+    }
+
+    // A remote revocation or an expired question must retire the native
+    // focus context just like a locally submitted or dismissed answer.
+    pub(super) fn close_delivery(&mut self) {
+        let Some(mut view) = self.delivery.take() else {
+            return;
+        };
+        view.restore_focus();
         #[cfg(target_os = "linux")]
         if !crate::wayland() && view.focused() {
             // The next question can also be submitted with Enter. Let
             // the event loop finish processing this window's focus loss.
-            view.restore_focus();
             let surface = view.surface.as_ref().unwrap();
             surface.window.set_visible(false);
             self.unmapping = Some(surface.window.clone());
         }
-        self.delivery = None;
-        self.sync_tray();
-        Ok(())
     }
 }
 
@@ -1772,11 +1858,11 @@ mod tests {
     #[test]
     fn reports_use_the_work_area_and_keep_short_file_lists_in_reach() {
         let mut line = Line::new(570, 1.25);
-        let short = Document::new(&mut line, 1.25, &report(11, 1), false, 0., 648.);
+        let short = Document::new(&mut line, 1.25, &report(11, 1), Response::Notice, 0., 648.);
         assert_eq!(short.limit, 0.);
         assert_eq!(short.hit([340., short.file_top + 12.], false), Hit::File(0));
 
-        let mut page = Document::new(&mut line, 1.25, &report(64, 2), false, 0., 480.);
+        let mut page = Document::new(&mut line, 1.25, &report(64, 2), Response::Notice, 0., 480.);
         assert!(page.limit > 0. && page.total <= 480.);
         let mut frame = Frame {
             scale: 1.25,
@@ -1794,11 +1880,40 @@ mod tests {
     }
 
     #[test]
+    fn skydive_confirmation_has_only_local_deny_and_allow_choices() {
+        let mut line = Line::new(456, 1.);
+        let mut card = report(40, 0);
+        card.options = vec!["Deny".into(), "Allow".into()];
+        let page = Document::new(&mut line, 1., &card, Response::Confirmation, 0., 442.);
+        assert_eq!(page.rows, 2);
+        assert!(!page.editable && page.limit > 0. && page.total <= 442.);
+        for i in 0..2 {
+            assert_eq!(
+                page.hit([60., page.first + i as f32 * ROW_STEP], false),
+                Hit::Row(i)
+            );
+        }
+        assert_eq!(
+            page.hit([60., page.first + 2. * ROW_STEP], false),
+            Hit::None
+        );
+        assert_eq!(page.hit([282., page.submit], false), Hit::None);
+        assert_eq!(page.hit([SUBMIT_X, page.submit], false), Hit::Submit);
+    }
+
+    #[test]
     fn large_file_lists_scroll_above_the_question_controls() {
         let mut line = Line::new(456, 1.);
         let mut card = report(40, 16);
         card.options = vec!["Yes".into(), "No".into()];
-        let mut page = Document::new(&mut line, 1., &card, true, 110., 584.);
+        let mut page = Document::new(
+            &mut line,
+            1.,
+            &card,
+            Response::Question(Voice::Unavailable),
+            110.,
+            584.,
+        );
         assert!(page.total <= 584. && !page.pinned_files);
         let bottom = page.start + page.height;
         assert_eq!(page.hit([335., bottom - 10.], true), Hit::None);

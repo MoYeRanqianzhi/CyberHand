@@ -425,6 +425,7 @@ pub struct Interaction {
     pub(super) conversation: Option<Conversation>,
     pub(super) speech: bool,
     pub(super) live_screen: Option<watch::Sender<bool>>,
+    pub(super) skydive: Option<super::skydive::Interface>,
     pub(super) harness: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     #[cfg(target_os = "linux")]
@@ -455,6 +456,7 @@ impl Interaction {
                 conversation: None,
                 speech,
                 live_screen: None,
+                skydive: None,
                 harness: false,
                 painter: None,
                 #[cfg(target_os = "linux")]
@@ -476,6 +478,13 @@ impl Interaction {
     /// The editor must admit the request before any capture can begin.
     pub fn with_live_screen(mut self) -> Self {
         self.live_screen = Some(watch::channel(true).0);
+        self
+    }
+
+    /// Provide an independent, trusted local channel for call controls
+    /// and confirmations. This does not itself authorize screen capture.
+    pub fn with_skydive(mut self, interface: super::skydive::Interface) -> Self {
+        self.skydive = Some(interface);
         self
     }
 

@@ -178,7 +178,7 @@ Cargo 只安装正式命令。装好后运行一次 `cyberhand install-aliases`�
 
 ### 从源码构建
 
-在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
+在仓库根目录使用 Rust 1.95 或更高版本构建。准备好目标平台的 C、C++ 工具链和 CMake。x86 和 x86-64 还必须安装 NASM 并将它加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264、Opus 和 SQLite 均随 CLI 编译，运行时无需这些构建工具。
 
 - Windows 使用 Visual Studio 的 C++ 桌面开发工具和配套 CMake。CI 和发布包保留 `x86_64-pc-windows-msvc` 目标和静态 C 运行库，原生 C/C++ 代码用 `clang-cl` 编译，JPEG 使用 Ninja 和 NASM。参见[复现 Clang 构建和宿主链接设置](crates/computer-use/README.md)。本机也可使用 MSVC 的 `cl.exe`，若 `PATH` 中的 CMake 无法识别当前 Visual Studio，可将 `CMAKE` 指向配套的 `cmake.exe`。
 - Linux x86-64 GNU 构建需要提供静态 `libstdc++.a` 的 C++ 工具链。CI 和发布包用 Clang 编译原生代码。在 Ubuntu 上可安装 `build-essential clang cmake nasm`，再用 `CC=clang CXX=clang++ cargo build --release --locked --target-dir target/clang-release --bin cyberhand` 复现。CLI 内置 X11、Wayland、D-Bus 和 PipeWire 协议客户端。
@@ -282,7 +282,9 @@ Wayland 下窗口的位置和焦点由合成器决定。半透明底色不采样
 | `/dismiss`、`/hide-all` | 关闭展示卡片，或暂时收起所有窗口。收起时保留问题和草稿 |
 | `/context`、`/usage`、`/compact` | 查看上下文或用量，按需[压缩会话](#固定会话的闲时压缩) |
 | `/live 任务内容` | 在本次任务中向[千问实时模型](#千问实时语音和桌面视频)实时共享主屏。等待回答时暂停 |
-| `/duplex`、`/duplex --live-screen` | 开始[全双工语音通话](#全双工语音通话)，持续上传麦克风。加 `--live-screen` 才同时共享主屏。浮窗内按 Esc 结束 |
+| `/duplex`、`/duplex --live-screen` | 开始[千问全双工通话](#全双工语音通话)，加 `--live-screen` 才共享主屏。浮窗内按 Esc 结束 |
+| `/skydive account` | 打开 [Skydive 账号](#skydive-账号与权限)，登录、切换配置或查看可用额度。不开麦，不共享屏幕 |
+| `/skydive`、`/skydive --muted` | 开始[Skydive 桌面通话](#skydive-桌面通话)，持续共享所选屏幕，允许操作电脑。默认开麦，`--muted` 关闭麦克风。末尾加 `--system-audio` 才共享系统声音 |
 | `/settings`、`/shortcuts`、`/mic` | 调整连续输入、外观、快捷键、麦克风和已配置的语音唤醒。`/mic` 直接打开设备列表 |
 | `/show` | 本地试用展示浮窗、选项、自由输入和图上的指针效果。样例回答不会提交给模型 |
 | `/status`、`/reload` | 查看任务、模型、固定会话和语音唤醒状态，或重读设置并清除临时选择 |
@@ -612,6 +614,132 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 **共享会把整个选定屏幕发给当前部署，可能产生费用。** 连续采样目标为每秒一帧。普通任务通过 WebSocket 发送 JPEG 和用作时间基准的合成静音，无需打开麦克风。桌面预览的长边最多 1920 像素、短边最多 1080 像素，单帧最多 180 KiB，动作坐标仍以原屏像素为准。画面在操作中上传，模型在下一轮推理时判断结果。需要中途决策时请拆分动作批次。
 
 普通任务每轮推理使用独立连接。根据上下文预算，本地内存为当前视频保留最多 2 至 8 帧，JPEG 合计最多 1,440 KiB。窗口满时优先保留参考画面、近期变化和最新帧。压缩只总结文字证据，待查看的画面在下一轮重新提供。重发可能再次计费，服务端缓存命中以实际回执为准。桌面帧不写入会话日志，也不会在重启后恢复。采样间隙和较早的细节可能丢失，关键结果请用新截图、控件状态或其他回执核实。
+
+#### Skydive 桌面通话
+
+**启动通话会持续共享所选屏幕，并允许对端操作电脑。** 请先关闭敏感内容，确认信任所用的服务。单屏直接连接，多屏先在浮窗选屏。指定的屏幕决定视频和坐标范围，键盘仍送往当前获得焦点的应用。只想以文字委托单个任务时，可用 [`exec`](#画面传输)，它不会打开麦克风或分享系统声音。
+
+需要一个已授权的 Skydive 服务。它应支持 Skydive 信令、WebRTC 媒体和桌面命令。请向部署方确认地址和认证方式。支持[浏览器或设备码登录](#skydive-账号与权限)，也可使用部署方分配的 API 密钥。普通语言模型的 API 密钥或 ChatGPT 登录状态不代表有 Skydive 权限。
+
+如果已有完整的信令地址，将以下示例合入 `models.json`。把 `id` 和 `skydive_url` 换成实际部署 ID 和 HTTPS 地址。使用密钥时把它放在模型指定的环境变量里。本机回环服务可用 HTTP，无需认证时可省略 `api_key_env`。专用的 `type: "skydive"` 默认启用 `supports_skydive`，无需设置 `base_url`、语言工具或搜索。
+
+```json
+{
+  "providers": {
+    "desktop": {
+      "models": [{
+        "id": "screen-assistant",
+        "type": "skydive",
+        "supports_skydive": true,
+        "skydive_url": "https://rtc.example.com/session",
+        "api_key_env": "SKYDIVE_API_KEY",
+        "input": ["text", "live_video", "live_audio"],
+        "output": ["text", "live_audio"]
+      }]
+    }
+  }
+}
+```
+
+在 `app.json` 中单独指定通话模型。可以只写 `skydive`，其余各项默认为下列值。执行 `chh reload` 后核对 `status.skydive_model`。通话无需选择主模型、音色、听写或播报服务。
+
+```json
+{
+  "skydive": "desktop/screen-assistant",
+  "skydive_settings": {
+    "instructions": "",
+    "action_interval_ms": 0,
+    "telemetry": false
+  }
+}
+```
+
+- `instructions` 是每次建连时发送给当前通话服务的自定义指令，最多 32 KiB。更换服务时请一并检查。
+- `action_interval_ms` 为连续桌面动作设置最短间隔，范围 0 到 5000 毫秒。若部署提供推理强度，在模型的 `efforts` 中声明可选值，使用 `app.json` 的 `efforts` 按完整模型名指定。未指定时沿用模型的 `default_effort`。
+- 设置 `telemetry: true` 才向同一对端回报连接、命令与安全检查耗时及相关标识。对端返回的帧统计只取数值，不能据此结算费用。
+
+##### Skydive 账号与权限
+
+若服务按账号分配通话地址，在提供商的 `models` 数组添加以下配置。用部署方提供的后端地址、签发方、为 CyberHand 注册的原生应用客户端 ID 和授权范围替换示例值。若提供商名为 `desktop`，在 `app.json` 中选择 `"skydive": "desktop/work"`，再执行 `chh reload`。
+
+```json
+{
+  "id": "work",
+  "type": "skydive",
+  "skydive_backend_url": "https://service.example.com/backend",
+  "skydive_oauth": {
+    "issuer": "https://identity.example.com/tenant",
+    "client_id": "registered-native-client",
+    "scope": "desktop offline_access",
+    "redirect_port": 0
+  },
+  "input": ["text", "live_video", "live_audio"],
+  "output": ["text", "live_audio"]
+}
+```
+
+- `skydive_url` 和 `skydive_backend_url` 二选一。后者在连接时从 `tbo/primary` 取得同源信令地址和可选模型 ID，配置中的 `id` 只作为本地名称。用量查询还会访问 `wham/usage?source=skydive`。
+- 两种地址都可以用 `skydive_oauth` 或模型自己的 `api_key_env`，两者互斥。浏览器登录使用 PKCE S256，回调为 `http://127.0.0.1:<端口>/oauth/callback`。`redirect_port` 设为 0 会分配临时端口。若签发方要求固定回调，请填写注册的端口。
+- 签发方要提供 OAuth 授权服务器元数据，返回 404 时会尝试 OpenID Connect 发现。授权、令牌和设备码地址必须与签发方同源。设备码登录需要签发方提供相应端点。地址均使用 HTTPS，本机回环除外。
+
+在空闲浮窗输入 `/skydive account`，或从设置或托盘打开“Skydive 账号”。可登录、重新打开浏览器、复制设备码、查看用量和退出。为不同账号设置不同的本地名称即可切换。检查全部配置会联系各配置的后端，不改变当前选择。按 Esc 取消。账号操作不会启动通话或上传会话内容。**切换账号后，下一次通话仍会使用当前主会话的[本地记忆](#skydive-本地记忆)。**
+
+| 终端命令 | 用途 |
+| --- | --- |
+| `chh skydive list`、`chh skydive status` | 离线查看全部配置或当前登录状态 |
+| `chh skydive login` | 在系统浏览器中完成授权。加 `--manual` 在当前终端显示一次性登录链接，或用 `--device` 获取设备码 |
+| `chh skydive probe` | 检查服务分配和额度，仅适用于配置了后端地址的模型。加 `--all` 逐个查询所有后端 |
+| `chh skydive logout` | 清除所选配置的本机登录。浏览器登录和已经接通的通话不受影响 |
+
+单个配置的命令可临时指定 `--model desktop/work`。登录凭据保存在配置目录的 `skydive/` 下，只允许当前用户访问。保护好该目录、登录链接和设备码。登录不会读取其他软件的凭据。查询和连接时可自动续期，已提交的续期请求在取消操作后仍会保存返回的新凭据。登录有效、服务已分配和额度可用是三项独立检查，最终能否通话取决于服务端。
+
+##### 开始和结束通话
+
+在空闲的文字浮窗输入以下完整命令之一，按 Enter 启动。屏幕、操作和音频授权只对本次通话有效。`/live`、`/duplex` 和普通录音均不会启动 Skydive。
+
+| 命令 | 麦克风 | 系统声音 |
+| --- | --- | --- |
+| `/skydive` | 开 | 关 |
+| `/skydive --muted` | 关，可打字 | 关 |
+| `/skydive --system-audio` | 开 | 开 |
+| `/skydive --muted --system-audio` | 关，可打字 | 开 |
+
+屏幕用 H.264 持续上传，目标 15 FPS。密集文字、大幅变化或网络拥塞会降低实际帧率。[丢图恢复](#画面传输)会发送新的关键帧，无法还原错过的操作过程。双方用 Opus 传输语音，关闭麦克风仍可听见回复。系统声音来自默认输出设备，可能包括其他应用的声音和通话回复。对端接受第二路音频时分轨传输，否则在本地混音。建议佩戴耳机，客户端尚未实现外放回声消除。
+
+| 在通话浮窗操作 | 效果 |
+| --- | --- |
+| 输入文字后按 Enter | 原样发送给对端，斜杠开头也按文字处理。收到匹配回执后才清空。15 秒无回执就暂停操作并保留草稿，重发前先核对 |
+| F1 | 打开通话控制菜单 |
+| F7、F4 | F7 按图层顺序列出当前画布上的标注，用方向键选择、Enter 移除一条。F4 清除所有画布的标注 |
+| F2、F6 | 切换麦克风、切换已授权的系统声音。重新开启前须暂停操作，再按对应键 |
+| F3 | 暂停或恢复桌面操作。**暂停时屏幕和已开启的声音仍在上传** |
+| F5 | 暂停操作并选择另一块屏幕。切换后核对画面，按 F3 恢复 |
+| Esc、停止按钮、隐藏浮窗或 `chh stop` | 挂断，停止媒体传输并释放按键与鼠标 |
+
+插话由服务端识别。收到 `audio_clear` 后，客户端切断播放并取消旧动作，已执行的部分仍可能生效。对端可在同一通话中完成多项任务，也可只返回文字标注和绘图。协商成功不保证每次都有语音回复。需要确认时，仅在本机确认卡选择“允许”才放行，IPC 不能代答。确认超过 90 秒默认拒绝。安全检查超过 90 秒未返回结果会结束通话。
+
+用 `chh status` 检查 `input_mode`、`shared_display` 和 `skydive` 下的连接、暂停、审查、混音及文字待确认状态。用 `live_screen`、`live_audio`、`live_system_audio` 分别检查屏幕、麦克风和系统声音。挂断后这三项均为 `false`，`skydive` 和 `duplex` 为 `null`。断线后不自动重拨、切换服务或重放操作。
+
+**可见标注可能出现在截图和共享视频中。** Windows 和支持指针跟踪的 X11 上，还可以将鼠标停在标注上，点击左上角的 × 移除这一条。除关闭按钮外，点击仍会落在下方应用。对端操作指针时会临时隐藏按钮。Wayland 的标注需要合成器提供 `wlr-layer-shell`，缩放输出还需要 `wp_viewporter`，移除单条请用 F7。单条移除不会向对端发送清除命令，对端可以重新绘制。换屏会清除原屏标注。X11 输入法在确认卡出现时可能取消尚未选定的候选词，已经输入到草稿中的文字会保留。
+
+##### Skydive 本地记忆
+
+**记忆跟随本机固定的主会话。** 在同一主会话里更换账号、密钥、模型或服务地址，仍可继续上一次通话。退出登录只清除本机凭据。用 `/new` 开始空白会话，用 `/resume` 切回原会话。登录另一台电脑不会同步本机档案。
+
+再次拨号时，**当前选择的服务会收到上次的检查点、任务和文件记录**。有进行中或排队的任务时沿用原通话历史 ID，全部结束后换用新 ID，保留可查询的历史。对端可按需读取历史（每页最多 200 条，支持 JSON 和 gzip 二进制）、附件和工具笔记。客户端只保存对端提交的记忆和工具写入的笔记，不另行录制音视频，也不会把普通主模型的聊天、录音或附件加入通话握手。对端能否读懂其他服务生成的密文取决于双方协议。
+
+| 配置目录下的本机文件 | 内容 |
+| --- | --- |
+| `agent/sessions/<主会话 UUID>.skydive.sqlite` | 通话检查点、任务、文件记录、历史和附件。单个附件最多 8 MiB，整个库上限约 64 MiB |
+| `agent/sessions/<主会话 UUID>.sqlite` | 当前主会话的通话工具笔记，按需创建 |
+| `agent/sessions/<主会话 UUID>.jsonl` | 主会话日志，包括普通对话、通话结果和桌面会话 ID |
+| `sessions/<桌面 UUID>.jsonl` | 每次通话独立的桌面操作日志 |
+
+访问记忆库时会清理过期历史和失去引用的附件。带创建时间的历史默认保留 30 天，对端可通过 `retention_days` 缩短期限，`expires_at` 更早时按更早的时间清理。缺少时间的记录和工具笔记可能长期保留。需要清理时先退出 Harness，核对 UUID 后再删除对应文件。旧预览中带摘要的 `.skydive-<摘要>.sqlite` 和按桌面会话保存的笔记留在原处，不会自动读入、合并或删除。
+
+请保护本机目录。**客户端无法保证第三方服务不留存通话数据。** 如果内容必须留在本机，请只使用可信且不向外转发的本地部署。
+
+本模式已用本地授权服务和 WebRTC 对端验证。尚未验证 OpenAI Skydive 实服的登录、权限、媒体和记忆互通。接入前请核对部署方的客户端注册、信令和回执格式。
 
 #### 整段和流式转写
 
@@ -1145,7 +1273,7 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 }
 ```
 
-`--model` 使用 `服务商/模型 ID`，优先于 `exec.model`。`--vision` 优先于 `exec.vision`。推理强度依次取 `--effort`、同一模型的 `exec.effort`、模型的 `default_effort`。切换到其他模型时沿用新模型自己的默认值。Skydive 和 Realtime JPEG 暂不接收推理强度设置。
+`--model` 使用 `服务商/模型 ID`，优先于 `exec.model`。`--vision` 优先于 `exec.vision`。推理强度依次取 `--effort`、同一模型的 `exec.effort`、模型的 `default_effort`。切换到其他模型时沿用新模型自己的默认值。Skydive 将推理强度传给对端。Realtime JPEG 不接收推理强度设置。
 
 在 `models.json` 中为每个模型列出服务支持的 `efforts`。用 `"default_effort": "high"` 指定其中一级，或用 `"default_effort": null` 交给服务决定。省略该字段时，部分 OpenAI 兼容模型会采用 Codex 模型目录中的默认级别，例如 `gpt-6.3-astra` 用 `low`，`gpt-6-sol` 用 `medium`。只有完整 ID 匹配且该部署声明支持这个级别时才会生效。其他自定义模型省略时由服务决定。用 `cyberhand models` 查看解析后的默认值，`chh effort` 还会显示 Harness 当前生效的级别。
 
@@ -1204,14 +1332,14 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 | `qwen-realtime` | [千问实时语音和桌面视频](#千问实时语音和桌面视频) | 使用完整 WSS 地址，追加 `model` 查询参数 | 不支持推理强度和托管搜索 |
 
 - `input` 和 `output` 独立声明支持的模态，省略时分别默认为 `["text"]`。`type` 为可扩展的模型类别，默认 `chat`。`chat` 和 `omni` 默认启用 `tools`，其他类别需要显式开启。
-- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持视频输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。
+- 目录可以描述图片、语音和视频生成模型。`exec` 要求文本输入和输出。HTTP 模式还需工具调用，坐标操作需图片输入或在 Skydive 下支持 `live_video` 输入。Harness 的[转写和播报](#选择转写和播报模型)支持专用服务和具备相应能力的语言模型。图片和视频生成接口尚未实现。
 - 可另填显示名 `name`、上下文窗口 `context_window`、输出上限 `max_tokens`，以及每百万 token 的 `cost.input`、`cost.output`、`cost.cache_read`、`cost.cache_write`。未填价格表示未知。
 - 密钥优先取 `api_key_env` 指定的环境变量。变量未设置时，可在仅本人可读的 `auth.json` 中按服务商配置，例如 `{"local":{"api_key":"在本机填写"}}`。无需认证的本机服务可同时省略这两项。不要把密钥放进 URL 或提交到仓库。
-- 更改内置服务商的地址后，原密钥不会随地址迁移。此时需要认证可重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定所用的密钥变量。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向。自动重试的范围见[暂时性故障重试](#暂时性故障重试)。
+- 更改内置服务商的地址后，原密钥不会随地址迁移。模型单独指定其他地址、`skydive_url`、`skydive_backend_url` 或 `jpeg_stream_url` 时，如需密钥，请在该模型中显式指定 `api_key_env`。专用 Skydive 配置也可选择 `skydive_oauth`。回环地址以外必须使用 HTTPS 或 WSS。HTTP 不跟随重定向。自动重试的范围见[暂时性故障重试](#暂时性故障重试)。
 
 ### 画面传输
 
-支持 Skydive 的部署应在模型中设置 `"supports_skydive": true`、包含 `"video"` 的 `input` 和完整的 `skydive_url`。CLI 无法覆盖这项能力。连接失败会报错，避免将画面自动转发到其他服务。
+Skydive 需要包含 `live_video` 的 `input`。专用的 `"type": "skydive"` 可设置完整的 `skydive_url` 或用 `skydive_backend_url` 按账号发现服务，详见[账号与权限](#skydive-账号与权限)。同时提供语言接口的模型使用 `"supports_skydive": true` 和固定的 `skydive_url`。若旧配置用 `video` 表示屏幕流，请改为 `live_video`。`video` 仅用于视频文件。连接失败会报错，避免将画面自动转发到其他服务。[Skydive 桌面通话](#skydive-桌面通话)还需要在输入和输出中声明 `live_audio`。
 
 | `exec --vision` | 画面如何发送 |
 | --- | --- |
@@ -1219,7 +1347,9 @@ cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort 
 | `single` | 每轮自动发送一张新截图。同一轮可以执行多条动作 |
 | `on-demand` | 首轮不发图。模型请求截图后只在下一轮附一张图 |
 
-Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接收缓冲区的风险。发送完当前帧再采集下一帧，避免积压过期画面。大帧传输或编码较慢时，实际帧率会低于目标值。
+Skydive 通过 WebRTC 协商 UDP 和 TCP 路径。回环部署只提供回环地址，远程部署会收到本机网络接口的候选地址。大帧的 RTP 包分批发送，降低密集画面瞬间填满接收缓冲区的风险。发送完当前帧再采集下一帧，避免积压过期画面。大帧传输或编码较慢时，实际帧率会低于目标值。
+
+**丢图恢复。** `exec` 和 `/skydive` 共用同一条视频传输路径。对端协商 `nack pli` 后，可以通过 RTCP 发送丢图指示（PLI）请求新关键帧。首次请求在下一次采集时处理，重复请求按关键帧大小在 1 至 4 秒内合并。即使请求丢失，编码器也会在距上一个关键帧满 4 秒后尝试刷新。未协商 PLI 时，每 15 个编码帧刷新一次。切换屏幕时总是从新关键帧开始。
 
 同一 Skydive 连接内，重复的命令 ID 复用已有回执。回执按顺序拆成最多 64 KiB 的事件。去重记录达到 65,536 条或按命令 ID 和序列化回执计算达到 8 MiB 时，当前委托返回 `handoff`。开始新的连接前先核对进度。
 
@@ -1349,7 +1479,11 @@ Wayland 使用系统指针。结果中的 `cursor: false` 表示没有额外绘�
 
 `agent` 将本次文字和附件交给主模型。同一请求内的多轮推理可能重复发送附件。普通附件只在日志中保留类型，已提交的[原声历史](#原声历史)写入 JSONL 并可跨请求发送。压缩请求可以包含归档段的原声、本次任务中工具调用和文本结果的有限摘录，排除普通附件正文和临时媒体。交接文字、子任务说明、子任务报告和模型生成的摘要仍可能引用原文。个人指令会发送给主模型及子代理。配置的模型、搜索、抓取和 MCP 服务都可能接收任务数据。请保护好本地会话目录。
 
-Harness 会把主动提交的内容和回答交给主模型。启用 `live_audio` 输入后，主模型还会在手动录音期间收到系统指令、工具定义和麦克风声音。[全双工通话](#全双工语音通话)持续采集并上传麦克风声音，显式开启主屏共享时还包括整个主屏。恢复时可能补传暂存的声音和画面。原声与语音附件可能在当前请求的多轮推理中重复发送。启用转写后，识别服务只收到录音。语音合成服务会收到需朗读的文字。启用[语音唤醒](#语音播报和语音唤醒)后，待命和话轮检测服务也会收到音频。请按数据敏感程度选择服务。
+Harness 会把主动提交的内容和回答交给主模型。千问启用 `live_audio` 输入后，主模型还会在手动录音期间收到系统指令、工具定义和麦克风声音。[千问全双工通话](#全双工语音通话)持续上传麦克风声音，显式开启主屏共享时还包括整个主屏。恢复时可能补传暂存的声音和画面。
+
+[Skydive 桌面通话](#skydive-桌面通话)向对端传输所选屏幕、通话指令、已开启的麦克风或系统声音、文字和操作回执，并接受桌面命令。账号操作不上传会话内容。**换账号或服务后拨号，当前服务仍可读取该主会话的 [Skydive 本地记忆](#skydive-本地记忆)**。如需分开，请先用 `/new`。
+
+原声与语音附件可能在当前请求的多轮推理中重复发送。启用转写后，识别服务只收到录音。语音合成服务会收到需朗读的文字。启用[语音唤醒](#语音播报和语音唤醒)后，待命和话轮检测服务也会收到音频。请按数据敏感程度选择服务。
 
 `exec` 会把任务文本、所选观察、记忆目录和工具回执发送到配置的服务。屏幕、控件树和笔记都可能含敏感信息。会话日志和压缩输入使用动作摘要、工具名和执行状态，省略原始工具参数、记忆正文、截图、控件树、模型推理和过程旁白。用户指令、模型交接结果、停止说明和压缩摘要按原文保存，仍可能包含敏感内容。JSONL 和 SQLite 笔记都在本机以明文保存。避免将密钥放入任务描述、命令行或笔记。显式指定的截图文件由调用者管理。
 

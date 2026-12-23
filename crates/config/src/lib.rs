@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
 pub use jsonc::{clean as strip_jsonc, read as read_jsonc};
-pub use models::{Api, AsrApi, Cost, LanguageApi, Modality, Model, TtsApi};
+pub use models::{Api, AsrApi, Cost, LanguageApi, Modality, Model, SkydiveOAuth, TtsApi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -280,7 +280,12 @@ impl Model {
             (_, Vision::OnDemand) => Route::OnDemand,
         };
         if route == Route::Skydive {
-            ensure!(self.input.contains(&Video), "Skydive requires video input");
+            // A video attachment grant does not cover a continuous
+            // capture, even when the peer advertises Skydive support.
+            ensure!(
+                self.input.contains(&LiveVideo),
+                "Skydive requires live_video input"
+            );
         } else if route != Route::Accessibility {
             ensure!(
                 self.input.contains(&Image),

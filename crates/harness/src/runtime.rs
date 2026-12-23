@@ -3,7 +3,7 @@
 //! carries a monotonically increasing request number.
 use crate::{
     audio::{Recording, Spoken},
-    controls::{AppSettings, Controls},
+    controls::{AppSettings, CallMode, Controls},
     transcription::Transcription,
     tray::Event,
 };
@@ -81,6 +81,7 @@ impl Draft {
 
 pub enum Signal {
     Duplex(crate::audio::duplex::State),
+    Skydive(agent::skydive::Event),
     Interaction(interaction::Event),
     Guidance(Result<Message>),
     Finished(Result<serde_json::Value>),
@@ -89,6 +90,9 @@ pub enum Signal {
 pub struct Run {
     pub id: u64,
     pub live_screen: bool,
+    pub call: Option<CallMode>,
+    pub skydive: Option<agent::skydive::Control>,
+    pub display: Option<cyberhand_computer_use::desktop::Display>,
     pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
@@ -159,15 +163,19 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 
 // Live screen sharing is an attribute of one submission. Neither continued
 // tasks nor spoken wake-ups inherit it from the conversation or model.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Submission {
     Start,
     Steer,
     LiveScreen,
-    Duplex(bool),
+    Call(CallMode, Option<cyberhand_computer_use::desktop::Display>),
 }
 
 impl Engine {
+    pub fn skydive(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.skydive.is_some())
+    }
+
     pub fn duplex(&self) -> Option<crate::audio::duplex::State> {
         self.run.as_ref()?.duplex
     }
@@ -199,19 +207,38 @@ impl Engine {
         } else {
             ensure!(self.run.is_none(), "wait for the current request to finish");
             ensure!(!controls.failed, "check settings and /reload");
-            ensure!(!controls.selected.is_empty(), "choose a model with /model");
-            let model = controls.selected.clone();
-            let duplex = if matches!(mode, Submission::Duplex(_)) {
-                let (speech, route) = controls.duplex().context("invalid duplex profile")?;
-                Some((speech.voice.clone(), route, controls.app.microphone.clone()))
-            } else {
-                None
+            let live = mode == Submission::LiveScreen;
+            let (call, display) = match mode {
+                Submission::Call(call, display) => (Some(call), display),
+                _ => (None, None),
             };
+            let skydive = matches!(call, Some(CallMode::Skydive { .. }));
+            let selection = controls.skydive().filter(|_| skydive).cloned();
+            let duplex = match call {
+                Some(CallMode::Skydive { .. }) => {
+                    let profile = selection.as_ref().context("missing Skydive profile")?;
+                    Some((None, profile.route.clone(), controls.app.microphone.clone()))
+                }
+                Some(CallMode::Duplex(_)) => {
+                    let (speech, route) = controls.duplex().context("invalid duplex profile")?;
+                    Some((
+                        Some(speech.voice.clone()),
+                        route,
+                        controls.app.microphone.clone(),
+                    ))
+                }
+                None => None,
+            };
+            let model = duplex
+                .as_ref()
+                .map_or(&controls.selected, |(_, r, _)| &r.profile)
+                .clone();
+            ensure!(!model.is_empty(), "choose a model with /model");
             let phase = duplex
                 .as_ref()
                 .map(|_| crate::audio::duplex::State::Connecting);
-            let live_screen = matches!(mode, Submission::LiveScreen | Submission::Duplex(true));
-            let endpoint = live_screen
+            let live_screen = live || call.is_some_and(CallMode::screen);
+            let endpoint = (live_screen && !skydive)
                 .then(|| {
                     controls
                         .live_screen_endpoint()
@@ -219,7 +246,11 @@ impl Engine {
                         .map(str::to_owned)
                 })
                 .transpose()?;
-            let effort = controls.level.clone();
+            let effort = if skydive {
+                controls.app.efforts.get(&model).cloned().flatten()
+            } else {
+                controls.level.clone()
+            };
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
@@ -233,6 +264,29 @@ impl Engine {
             let ui = ui
                 .with_harness_skill()
                 .with_conversation(self.conversation.clone());
+            let preferences = skydive.then(|| controls.app.skydive_settings.clone());
+            let (sky, ui) = if let Some(CallMode::Skydive {
+                microphone,
+                system_audio,
+            }) = call
+            {
+                let signal = proxy.clone();
+                let (sky, interface) = agent::skydive::Interface::new(microphone, move |message| {
+                    signal
+                        .send_event(Event::Agent(id, Signal::Skydive(message)))
+                        .map_err(|_| anyhow!("desktop event loop closed"))
+                });
+                let mut interface = interface
+                    .with_settings(preferences.clone().unwrap())?
+                    .with_display(display.context("select a display before sharing")?);
+                if system_audio {
+                    interface = interface
+                        .with_system_audio(Box::new(crate::audio::duplex::SystemAudio::default()));
+                }
+                (Some(sky), ui.with_skydive(interface))
+            } else {
+                (None, ui)
+            };
             #[cfg(target_os = "linux")]
             let ui = match &self.wayland_access {
                 Some(access) => ui.with_wayland_access(access.clone()),
@@ -265,6 +319,8 @@ impl Engine {
                                 "screen sharing destination changed, use /reload"
                             );
                             ui.with_live_screen()
+                        } else if skydive {
+                            ui.with_live_screen()
                         } else {
                             ui
                         };
@@ -278,6 +334,34 @@ impl Engine {
                             ..Default::default()
                         };
                         if let Some((voice, route, mic)) = duplex {
+                            let signal = proxy.clone();
+                            let mut audio =
+                                crate::audio::duplex::Audio::new(mic.clone(), move |state| {
+                                    let _ =
+                                        signal.send_event(Event::Agent(id, Signal::Duplex(state)));
+                                });
+                            let Some(voice) = voice else {
+                                // The RTC destination is independent of the provider's
+                                // language endpoint and of any configured TTS service.
+                                ensure!(
+                                    crate::controls::SkydiveProfile::selected(
+                                        &home, &app, &config
+                                    )? == selection
+                                        && preferences.as_ref() == Some(&app.skydive_settings)
+                                        && app.microphone == mic,
+                                    "Skydive destination changed, use /reload"
+                                );
+                                audio.use_rtp();
+                                return runtime()?
+                                    .block_on(agent::duplex::skydive(
+                                        home,
+                                        config,
+                                        options,
+                                        ui,
+                                        Box::new(audio),
+                                    ))
+                                    .map(super::remote::public_result);
+                            };
                             ensure!(
                                 home == route.home
                                     && config.agent.model == route.profile
@@ -291,10 +375,6 @@ impl Engine {
                                         && v.voice == voice),
                                 "voice destination changed, use /reload"
                             );
-                            let signal = proxy.clone();
-                            let audio = crate::audio::duplex::Audio::new(mic, move |state| {
-                                let _ = signal.send_event(Event::Agent(id, Signal::Duplex(state)));
-                            });
                             return runtime()?
                                 .block_on(agent::duplex::run(
                                     home,
@@ -317,6 +397,9 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                call,
+                skydive: sky,
+                display: None,
                 live_screen,
                 duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -391,7 +474,11 @@ use crate::{
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
-    pub(super) fn call(&mut self, screen: bool) -> Result<()> {
+    pub(super) fn call(
+        &mut self,
+        mode: CallMode,
+        display: Option<cyberhand_computer_use::desktop::Display>,
+    ) -> Result<()> {
         ensure!(
             self.preview.is_some()
                 && self.input().empty()
@@ -413,11 +500,14 @@ impl App {
                 parts: vec![],
                 recording: None,
             },
-            Submission::Duplex(screen),
+            Submission::Call(mode, display),
         )?;
         self.engine.preserve_draft = true;
         let v = self.preview.as_mut().unwrap();
-        v.input.duplex = Some((crate::audio::duplex::State::Connecting, screen));
+        if matches!(mode, CallMode::Skydive { .. }) {
+            v.input.begin_skydive();
+        }
+        v.input.duplex = Some((crate::audio::duplex::State::Connecting, mode));
         v.update();
         Ok(())
     }
@@ -555,7 +645,7 @@ impl App {
         }
         self.listener = None;
         self.engine.stop();
-        self.delivery = None;
+        self.close_delivery();
         if let Some(view) = &mut self.preview {
             view.input.pause_recording();
         }
@@ -748,13 +838,18 @@ impl App {
             return Ok(());
         };
         match signal {
+            Signal::Skydive(message) => {
+                if !run.stopping && run.skydive.is_some() {
+                    self.skydive_event(events, message)?;
+                }
+            }
             Signal::Duplex(state) => {
                 if run.stopping || run.duplex.is_none() {
                     return Ok(());
                 }
                 run.duplex = Some(state);
                 if let Some(v) = &mut self.preview {
-                    v.input.duplex = Some((state, run.live_screen));
+                    v.input.duplex = run.call.map(|mode| (state, mode));
                     v.update();
                 }
             }
@@ -830,10 +925,18 @@ impl App {
             Signal::Finished(result) => {
                 let admitted = run.admitted;
                 let duplex = run.duplex.is_some();
+                let skydive = run.skydive.is_some();
+                let mut unconfirmed = false;
                 if duplex {
                     self.parked.duplex = None;
+                    self.parked.sky = None;
                     if let Some(v) = &mut self.preview {
                         v.input.duplex = None;
+                        if let Some(call) = v.input.sky.take() {
+                            unconfirmed = call.sending;
+                            v.panel = Panel::default();
+                            v.window.set_ime_allowed(true);
+                        }
                         v.update();
                     }
                 }
@@ -887,7 +990,7 @@ impl App {
                         {
                             self.engine.dictation = None;
                         }
-                        self.delivery = None;
+                        self.close_delivery();
                     }
                     self.set_task(if stopped && !duplex {
                         Task::Stopped
@@ -895,9 +998,22 @@ impl App {
                         Task::Idle
                     });
                 }
-                if let Err(error) = result {
+                if unconfirmed {
+                    // The text is still a literal draft. A disconnect
+                    // cannot establish whether the peer received it.
                     self.engine.resume_after_stop = None;
-                    if !rejected_remote {
+                    self.panel(
+                        events,
+                        Panel::notice(self.controls.tr(
+                            "通话已结束，文字未获回执。重发前请先核对",
+                            "Call ended without a receipt. Check before resending",
+                        )),
+                    )?;
+                } else if let Err(error) = result {
+                    self.engine.resume_after_stop = None;
+                    if skydive {
+                        self.skydive_problem(events, error)?;
+                    } else if !rejected_remote {
                         self.request_problem(events, error)?;
                     }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {

@@ -6,27 +6,33 @@ use anyhow::{Context, Result, ensure};
 use openh264::{
     OpenH264API, Timestamp,
     encoder::{
-        BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile,
-        RateControlMode, UsageType,
+        BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+        Profile, RateControlMode, UsageType,
     },
+};
+use rtc::rtp::{
+    packetizer::{Packetizer, new_packetizer},
+    sequence::new_random_sequencer,
 };
 use std::{
     cell::Cell,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::MissedTickBehavior,
 };
-use webrtc::{
-    rtp::{
-        packetizer::{Packetizer, new_packetizer},
-        sequence::new_random_sequencer,
-    },
-    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+use webrtc::media_stream::{
+    MediaStreamTrack, Track,
+    track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
 };
 
+pub(super) const PAYLOAD_TYPE: u8 = 102;
+
 const FPS: u32 = 15;
+const BITRATE: u32 = 2_500_000;
+const BACKUP_REFRESH: Duration = Duration::from_secs(4);
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 // A dense desktop keyframe can overflow a UDP receive queue in a single
 // burst. Bound the burst independently of the encoder's average bitrate.
@@ -37,16 +43,52 @@ const BURST_INTERVAL: Duration = Duration::from_micros(1500);
 
 #[cfg(test)]
 mod benchmark;
+mod feedback;
 mod i420;
+use feedback::Refresh;
 use i420::I420;
+
+// The RTP track and its loss feedback survive a display change. Each
+// capture worker starts with a new encoder and an independent first IDR.
+pub(super) struct Screen {
+    pub(super) track: Arc<TrackLocalStaticRTP>,
+    refresh: Arc<Refresh>,
+}
+
+impl Screen {
+    pub(super) fn new(track: MediaStreamTrack) -> Self {
+        Self {
+            track: Arc::new(TrackLocalStaticRTP::new(track)),
+            refresh: Arc::default(),
+        }
+    }
+
+    pub(super) fn register(
+        &self,
+        registry: rtc::interceptor::Registry,
+    ) -> rtc::interceptor::Registry {
+        self.refresh.register(registry)
+    }
+}
+
+// Reserve half the target bitrate for deltas when a receiver keeps
+// requesting costly repairs. Small refreshes can repeat once a second.
+// A full-screen refresh never postpones the periodic safety net.
+fn repair_interval(bytes: usize) -> Duration {
+    Duration::from_secs_f64(bytes as f64 * 8.0 / (f64::from(BITRATE) / 2.0))
+        .clamp(Duration::from_secs(1), BACKUP_REFRESH)
+}
 
 struct Video {
     encoder: Encoder,
     yuv: I420,
+    refresh: Arc<Refresh>,
+    last_idr: Duration,
+    next_repair: Duration,
 }
 
 impl Video {
-    fn new([w, h]: Point) -> Result<Self> {
+    fn new([w, h]: Point, refresh: Arc<Refresh>) -> Result<Self> {
         // Never silently resize a desktop. Absolute command coordinates
         // and inspect results must continue to refer to its physical pixels.
         ensure!(
@@ -55,7 +97,7 @@ impl Video {
         );
         let config = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
-            .bitrate(BitRate::from_bps(2_500_000))
+            .bitrate(BitRate::from_bps(BITRATE))
             .max_frame_rate(FrameRate::from_hz(FPS as f32))
             .rate_control_mode(RateControlMode::Bitrate)
             .profile(Profile::Baseline)
@@ -64,55 +106,69 @@ impl Video {
             .background_detection(false)
             .num_threads(1)
             .skip_frames(true)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(FPS));
+            // On a dense display one IDR can exceed a full second's
+            // bitrate budget. A receiver with PLI can ask immediately
+            // for repair. Keep the original one-per-15-picture fallback
+            // when the answer did not negotiate that feedback.
+            .intra_frame_period(IntraFramePeriod::from_num_frames(if refresh.negotiated() {
+                0
+            } else {
+                FPS
+            }));
         Ok(Self {
             encoder: Encoder::with_api_config(OpenH264API::from_source(), config)?,
             yuv: I420::new(w as usize, h as usize),
+            refresh,
+            last_idr: Duration::ZERO,
+            next_repair: Duration::ZERO,
         })
     }
 
     fn encode(&mut self, pixels: &[u8], elapsed: Duration) -> Result<Vec<u8>> {
         let frame = self.yuv.convert(pixels)?;
         let timestamp = Timestamp::from_millis(elapsed.as_millis() as u64);
-        // OpenH264 already groups parameter sets and slices by picture.
-        // A rate-control skip is an empty access unit, never an RTP sample.
-        Ok(self.encoder.encode_at(&frame, timestamp)?.to_vec())
+        // Repair the first reported loss on the next capture. A lost PLI
+        // must not strand the decoder either. Measure the fallback in
+        // time, since skipped pictures do not advance the frame counter.
+        let feedback = self.refresh.negotiated();
+        let requested = feedback && elapsed >= self.next_repair && self.refresh.take();
+        if feedback && (requested || elapsed - self.last_idr >= BACKUP_REFRESH) {
+            self.encoder.force_intra_frame();
+        }
+        // A rate-control skip is an empty access unit, never an RTP
+        // sample. Only an actual decoder refresh resets the deadline.
+        let picture = self.encoder.encode_at(&frame, timestamp)?;
+        let bytes = picture.to_vec();
+        if matches!(picture.frame_type(), FrameType::IDR) {
+            self.last_idr = elapsed;
+            if requested {
+                self.next_repair = elapsed + repair_interval(bytes.len());
+            }
+        } else if requested {
+            self.refresh.request();
+        }
+        Ok(bytes)
     }
 }
 
 pub(super) async fn stream(
-    source: CaptureSource,
-    track: &TrackLocalStaticRTP,
+    mut sources: watch::Receiver<CaptureSource>,
+    screen: &Screen,
     frames: &Cell<usize>,
+    latest: watch::Sender<Option<Instant>>,
 ) -> Result<super::Finish> {
-    let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
-    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut screen = source.open()?;
-        #[cfg(windows)]
-        screen.prepare_stream();
-        let mut video = Video::new(screen.size())?;
-        let start = Instant::now();
-        // Platform capture state stays on one thread. Dropping the stream
-        // wakes blocking_recv immediately and cancels any unsent request.
-        while let Some(reply) = work.blocking_recv() {
-            if reply.is_closed() {
-                break;
-            }
-            let data = video.encode(screen.frame()?, start.elapsed())?;
-            if reply.send(data).is_err() {
-                break;
-            }
-        }
-        Ok(())
-    });
     // One packetizer per track preserves the H.264 parameter sets and RTP
-    // sequence across frames. The negotiated binding fills in PT and SSRC.
-    let codec = track.codec();
+    // sequence across frames. Use the same SSRC as the physical track
+    // in the offer, even if the user switches screens mid-stream.
+    let track = &screen.track;
+    let ssrc = track.ssrcs().await[0];
+    let codec = track.codec(ssrc).await.context("missing H.264 encoding")?;
     let mut packetizer = new_packetizer(
+        Instant::now(),
         RTP_MTU,
-        0,
-        0,
-        codec.payloader_for_codec()?,
+        PAYLOAD_TYPE,
+        ssrc,
+        codec.payloader()?,
         Box::new(new_random_sequencer()),
         codec.clock_rate,
     );
@@ -120,49 +176,89 @@ pub(super) async fn stream(
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let epoch = Instant::now();
     let mut previous = 0u32;
-    'frames: loop {
-        clock.tick().await;
-        if track.all_binding_paused().await {
-            continue;
-        }
-        let timestamp =
-            (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
-        let (reply, frame) = oneshot::channel();
-        if request.send(reply).await.is_err() {
-            break;
-        }
-        let Ok(data) = frame.await else { break };
-        if data.is_empty() || track.all_binding_paused().await {
-            continue;
-        }
-        // Advance before packetizing so skips and slow reads are reflected
-        // in this picture's timestamp. The RTP clock wraps modulo 2^32.
-        packetizer.skip_samples(timestamp.wrapping_sub(previous));
-        previous = timestamp;
-        let packets = packetizer.packetize(&data.into(), 0)?;
-        if packets.is_empty() {
-            continue;
-        }
-        let mut next = tokio::time::Instant::now();
-        for burst in packets.chunks(BURST_PACKETS) {
-            if next > tokio::time::Instant::now() {
-                tokio::time::sleep_until(next).await;
-            }
-            // Charge time spent writing to the current burst. A delayed
-            // wakeup must not flush all overdue fragments back-to-back.
-            next = tokio::time::Instant::now() + BURST_INTERVAL;
-            for packet in burst {
-                // A binding can pause while a burst is waiting. The track
-                // reports zero bytes in that case, not a delivered frame.
-                if track.write_rtp(packet).await? == 0 {
-                    continue 'frames;
+    loop {
+        let source = sources.borrow_and_update().clone();
+        let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
+        let refresh = screen.refresh.clone();
+        let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut screen = source.open()?;
+            #[cfg(windows)]
+            screen.prepare_stream();
+            let mut video = Video::new(screen.size(), refresh)?;
+            let start = Instant::now();
+            // Platform capture state stays on one thread. Dropping the stream
+            // wakes blocking_recv immediately and cancels any unsent request.
+            while let Some(reply) = work.blocking_recv() {
+                if reply.is_closed() {
+                    break;
+                }
+                let data = video.encode(screen.frame()?, start.elapsed())?;
+                if reply.send(data).is_err() {
+                    break;
                 }
             }
-        }
-        frames.set(frames.get() + 1);
+            Ok(())
+        });
+        // Keep one RTP sequence and clock across displays. Give a new
+        // selection priority over any old fragment, including the
+        // result of a native read that completed while switching.
+        let writing = async {
+            'frames: loop {
+                clock.tick().await;
+                if !track.enabled().await {
+                    continue;
+                }
+                let requested = Instant::now();
+                let timestamp =
+                    (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
+                let (reply, frame) = oneshot::channel();
+                if request.send(reply).await.is_err() {
+                    break;
+                }
+                let Ok(data) = frame.await else { break };
+                if data.is_empty() || !track.enabled().await {
+                    continue;
+                }
+                // Advance before packetizing so skips and slow reads are reflected
+                // in this picture's timestamp. The RTP clock wraps modulo 2^32.
+                packetizer.skip_samples(timestamp.wrapping_sub(previous));
+                previous = timestamp;
+                let packets = packetizer.packetize(requested, &data.into(), 0)?;
+                if packets.is_empty() {
+                    continue;
+                }
+                let mut next = tokio::time::Instant::now();
+                let mut packets = packets.into_iter();
+                while !packets.as_slice().is_empty() {
+                    if next > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(next).await;
+                    }
+                    // Charge time spent writing to the current burst. A delayed
+                    // wakeup must not flush all overdue fragments back-to-back.
+                    next = tokio::time::Instant::now() + BURST_INTERVAL;
+                    if !track.enabled().await {
+                        continue 'frames;
+                    }
+                    for packet in packets.by_ref().take(BURST_PACKETS) {
+                        track.write_rtp(packet).await?;
+                    }
+                }
+                frames.set(frames.get() + 1);
+                // Only a complete, written access unit can establish freshness.
+                // A slow capture counts against the age of this observation.
+                latest.send_replace(Some(requested));
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let changed = tokio::select! {
+            biased;
+            result=sources.changed()=>{result.context("Skydive capture owner closed")?;true}
+            result=writing=>{result?;false}
+        };
+        drop(request);
+        worker.await.context("screen encoder thread failed")??;
+        ensure!(changed, "screen encoder disconnected");
     }
-    worker.await.context("screen encoder thread failed")??;
-    anyhow::bail!("screen encoder disconnected")
 }
 
 #[cfg(test)]
@@ -172,6 +268,13 @@ mod tests {
         decoder::Decoder,
         formats::{YUVBuffer, YUVSource},
     };
+
+    #[test]
+    fn repeated_repairs_leave_bandwidth_for_screen_changes() {
+        assert_eq!(repair_interval(8_000), Duration::from_secs(1));
+        assert_eq!(repair_interval(390_625), Duration::from_millis(2500));
+        assert_eq!(repair_interval(1_000_000), BACKUP_REFRESH);
+    }
 
     #[test]
     fn exact_planes_across_vector_boundaries_and_unaligned_rows() -> Result<()> {
@@ -247,7 +350,8 @@ mod tests {
             }
         }
         let mut decoder = Decoder::new()?;
-        let bytes = Video::new([w as i32, h as i32])?.encode(&pixels, Duration::ZERO)?;
+        let bytes =
+            Video::new([w as i32, h as i32], Arc::default())?.encode(&pixels, Duration::ZERO)?;
         let image = decoder.decode(&bytes)?.context("missing glyph frame")?;
         for row in 14..23 {
             for col in 0..w {
@@ -265,7 +369,7 @@ mod tests {
     #[test]
     fn decodes_bgra_in_order_and_pads_only_the_far_edges() -> Result<()> {
         for (w, h) in [(96, 64), (95, 64), (96, 63), (95, 63)] {
-            let mut video = Video::new([w, h])?;
+            let mut video = Video::new([w, h], Arc::default())?;
             let mut input = vec![0u8; (w * h * 4) as usize];
             for (i, pixel) in input.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 pixel[if i < (w * h / 2) as usize { 2 } else { 0 }] = 255;
@@ -286,9 +390,13 @@ mod tests {
     #[test]
     fn refuses_unmapped_dimensions_and_short_frames() -> Result<()> {
         for size in [[0, 10], [-1, 64], [3841, 2160], [2161, 2161]] {
-            assert!(Video::new(size).is_err());
+            assert!(Video::new(size, Arc::default()).is_err());
         }
-        assert!(Video::new([64, 64])?.encode(&[0; 16], PERIOD).is_err());
+        assert!(
+            Video::new([64, 64], Arc::default())?
+                .encode(&[0; 16], PERIOD)
+                .is_err()
+        );
         Ok(())
     }
 }

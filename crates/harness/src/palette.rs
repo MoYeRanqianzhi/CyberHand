@@ -3,7 +3,7 @@
 //! explicit selection. The original input window retains keyboard focus.
 use crate::{
     Preview,
-    controls::{Command, Controls, Item, LIVE_COMMAND},
+    controls::{CallMode, Command, Controls, Item, LIVE_COMMAND},
     input::{Line, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
@@ -138,6 +138,10 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
+    // Replacing the panel, pressing Escape or hiding the window drops
+    // the only sender keeping a sign-in or access check alive.
+    pub account_wait: Option<crate::account::Wait>,
+    pub account: bool,
     pub move_origin: Option<winit::dpi::PhysicalPosition<i32>>,
 }
 
@@ -177,6 +181,17 @@ impl Panel {
 
     pub fn is_timeline(&self) -> bool {
         self.timeline_scope().is_some()
+    }
+
+    // Screen selection and live controls borrow the settings list's
+    // navigation, without its single-letter shortcut for applying a
+    // setting. Only an explicit choice may start a share or unmute.
+    pub fn call_controls(&self) -> bool {
+        self.settings
+            && matches!(
+                self.rows.first().and_then(|row| row.command.as_ref()),
+                Some(Command::Skydive(_) | Command::CallOn(..))
+            )
     }
 
     pub fn timeline_scope(&self) -> Option<&'static str> {
@@ -399,7 +414,24 @@ impl Panel {
             }
         }
         panel.source = Some(query.into());
+        if panel.confirms_skydive() {
+            panel.title = c
+                .tr(
+                    "共享屏幕和本会话的通话记忆，允许操作电脑",
+                    "Share screen and call history, allow computer control",
+                )
+                .into();
+        }
         panel
+    }
+
+    // A profile selection and partial command can never start a call.
+    // The notice belongs on both editors at the exact point of consent.
+    pub(super) fn confirms_skydive(&self) -> bool {
+        matches!(
+            self.selected_item().and_then(|row| row.command.as_ref()),
+            Some(Command::Call(CallMode::Skydive { .. }))
+        ) && self.accept().is_some()
     }
 
     pub fn active(&self) -> bool {
@@ -809,15 +841,10 @@ impl Panel {
         let command = self.selected_item()?.command.clone()?;
         // A fuzzy match or arrow navigation can only complete a call
         // command. Require an exact second gesture for continuous capture.
-        if let Command::Duplex(screen) = command {
-            let literal = if screen {
-                crate::controls::SCREEN_CALL
-            } else {
-                crate::controls::CALL
-            };
-            if self.source.as_deref().map(str::trim_end) != Some(literal) {
-                return None;
-            }
+        if let Command::Call(mode) = command
+            && self.source.as_deref().map(str::trim_end) != Some(mode.command())
+        {
+            return None;
         }
         if let Some(s) = &self.source
             && !self.navigated
@@ -1000,6 +1027,93 @@ mod tests {
     use crate::input::Input;
 
     #[test]
+    fn skydive_opens_only_an_explicit_screen_call_without_speech_config() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{
+            "models":[{"id":"rtc","type":"skydive","skydive_url":"https://example.invalid/rtc",
+                "input":["text","live_audio","live_video"],"output":["text","live_audio"]},
+                {"id":"files","supports_skydive":true,"skydive_url":"https://example.invalid/rtc",
+                 "input":["text","audio","video"],"output":["text","audio"]}]
+        }}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        assert!(c.skydive().is_none());
+        assert!(c.select(&Setting::Model("local/rtc".into()), None).is_err());
+        std::fs::write(home.path().join("app.json"), r#"{"skydive":"local/rtc"}"#)?;
+        c.load(home.path())?;
+        assert!(c.selected.is_empty());
+        assert!(c.live_audio().is_none() && c.live_screen_endpoint().is_none());
+        assert!(c.duplex().is_none());
+        assert_eq!(
+            c.skydive().unwrap().route.endpoint,
+            "https://example.invalid/rtc"
+        );
+        let command = "skydive";
+        for chinese in [true, false] {
+            c.chinese = chinese;
+            for (query, mic, system) in [
+                ("skydive", true, false),
+                ("skydive --muted ", false, false),
+                ("skydive --system-audio", true, true),
+                ("skydive --muted --system-audio", false, true),
+            ] {
+                let panel = Panel::query(&c, Task::Idle, query);
+                assert!(panel.title.contains(c.tr("屏幕", "screen")));
+                assert!(panel.title.contains(c.tr("操作", "control")));
+                assert!(panel.title.contains(c.tr("记忆", "history")));
+                let hint = &panel.selected_item().unwrap().hint;
+                assert_eq!(hint.contains(c.tr("麦克风开", "Mic on")), mic);
+                assert_eq!(hint.contains(c.tr("麦克风关", "Mic off")), !mic);
+                assert_eq!(hint.contains(c.tr("系统音开", "PC audio on")), system);
+                assert_eq!(hint.contains(c.tr("系统音关", "PC audio off")), !system);
+                assert_eq!(
+                    panel.accept(),
+                    Some(Command::Call(CallMode::Skydive {
+                        microphone: mic,
+                        system_audio: system
+                    }))
+                );
+            }
+            let account = Panel::query(&c, Task::Idle, "skydive account");
+            assert!(!account.title.contains(c.tr("屏幕", "screen")));
+        }
+        for query in [
+            "duplex",
+            "duplex --live-screen",
+            "sky",
+            "skydive extra",
+            "skydive --mute",
+            "skydive --muted extra",
+            "skydive --system",
+            "skydive --muted --sys",
+            "skydive --system-audio extra",
+            "duplex --live",
+            "duplex --live-screen extra",
+            "live test",
+        ] {
+            assert!(!matches!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Call(_) | Command::Live(_))
+            ));
+        }
+        assert_eq!(Panel::query(&c, Task::Running, command).accept(), None);
+        c.select(&Setting::Model("local/files".into()), None)?;
+        assert_eq!(
+            Panel::query(&c, Task::Idle, command).accept(),
+            Some(Command::Call(CallMode::Skydive {
+                microphone: true,
+                system_audio: false
+            }))
+        );
+        std::fs::write(home.path().join("app.json"), r#"{"skydive":"local/files"}"#)?;
+        assert!(c.load(home.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn duplex_requires_exact_consent_and_a_shared_speech_profile() -> Result<()> {
         let home = tempfile::tempdir()?;
         std::fs::write(
@@ -1019,7 +1133,7 @@ mod tests {
         for (query, screen) in [("duplex", false), ("duplex --live-screen", true)] {
             assert_eq!(
                 Panel::query(&c, Task::Idle, query).accept(),
-                Some(Command::Duplex(screen))
+                Some(Command::Call(CallMode::Duplex(screen)))
             );
             assert_eq!(Panel::query(&c, Task::Running, query).accept(), None);
         }
@@ -1031,12 +1145,12 @@ mod tests {
         ] {
             let mut panel = Panel::query(&c, Task::Idle, query);
             panel.navigated = true;
-            assert!(!matches!(panel.accept(), Some(Command::Duplex(_))));
+            assert!(!matches!(panel.accept(), Some(Command::Call(_))));
         }
         c.app.speech.as_mut().unwrap().model = "local/manual".into();
         assert!(!matches!(
             Panel::query(&c, Task::Idle, "duplex").accept(),
-            Some(Command::Duplex(_))
+            Some(Command::Call(_))
         ));
         c.select(&Setting::Model("local/manual".into()), None)?;
         assert!(c.duplex().is_none());

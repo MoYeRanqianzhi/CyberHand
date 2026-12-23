@@ -335,7 +335,7 @@ impl Memory {
     }
 }
 
-fn open(path: &Path) -> Result<Connection> {
+pub(super) fn database(path: &Path, max_value: i32) -> Result<Connection> {
     // Precreate with the log's private permissions and reject links before
     // SQLite opens the same file. Disable URI options and database attachment.
     let _file = session::private_file(path, false)?;
@@ -362,7 +362,12 @@ fn open(path: &Path) -> Result<Connection> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_TEXT * 2) as i32)?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, max_value)?;
+    Ok(db)
+}
+
+fn open(path: &Path) -> Result<Connection> {
+    let db = database(path, (MAX_TEXT * 2) as i32)?;
     db.execute_batch(
         "PRAGMA page_size=4096;
          PRAGMA max_page_count=8192;

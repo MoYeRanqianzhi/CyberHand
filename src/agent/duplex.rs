@@ -1,6 +1,6 @@
-//! Hands-free voice uses one pinned main host and one bidirectional
-//! connection. Capture, playback, provider events and tool execution all
-//! remain interruptible. A child never receives either audio endpoint.
+//! Hands-free voice uses one pinned main host. Capture, playback, provider
+//! events and tool execution remain interruptible. A child never receives
+//! either audio endpoint.
 use super::{
     Client, Config, History, Host, Modality, Options, Part, Runtime, Stats, Step, ToolCall, core,
     desktop, interaction, voice,
@@ -24,6 +24,15 @@ const INSTRUCTIONS: &str = "You are CyberHand, the user's live voice assistant. 
 pub trait Device: Send {
     fn start(&mut self) -> Result<()>;
     fn stop(&mut self);
+    /// Stop capture without silencing a separate output stream. A simple
+    /// combined device can stop both and reopen on the next activation.
+    fn mute(&mut self) {
+        self.stop();
+    }
+    /// While muted, an independent renderer can still finish playing.
+    fn poll_output(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
+        Poll::Pending
+    }
     /// Freeze the uncommitted interval. Polling continues during recovery.
     fn buffer(&mut self);
     /// Return its PCM, including the VAD lead, and rebase timestamps at
@@ -43,7 +52,9 @@ pub trait Device: Send {
 }
 
 pub(super) struct Conversation {
-    voice: String,
+    // Only the language-model transport chooses a synthesis voice.
+    // The WebRTC peer owns its own voice and online conversation.
+    voice: Option<String>,
     device: Box<dyn Device>,
 }
 
@@ -55,6 +66,36 @@ pub async fn run(
     options: Options,
     ui: interaction::Interaction,
     voice: String,
+    device: Box<dyn Device>,
+) -> Result<Value> {
+    start(home, config, options, ui, Some(voice), device).await
+}
+
+/// Start an explicitly authorized desktop call. The selected peer receives
+/// this conversation's Skydive checkpoint, tasks and file records and can
+/// request call history, attachments and notes, even after a change of
+/// account or service. Start a new conversation to share no previous state.
+/// Ordinary model messages, attachments and recordings stay out of the offer.
+pub async fn skydive(
+    home: PathBuf,
+    config: Config,
+    options: Options,
+    ui: interaction::Interaction,
+    device: Box<dyn Device>,
+) -> Result<Value> {
+    ensure!(
+        ui.live_screen.is_some(),
+        "Skydive requires live screen sharing"
+    );
+    start(home, config, options, ui, None, device).await
+}
+
+async fn start(
+    home: PathBuf,
+    config: Config,
+    options: Options,
+    ui: interaction::Interaction,
+    voice: Option<String>,
     device: Box<dyn Device>,
 ) -> Result<Value> {
     ensure!(
@@ -197,6 +238,102 @@ struct Route {
 }
 
 impl Conversation {
+    pub(super) fn is_skydive(&self) -> bool {
+        self.voice.is_none()
+    }
+
+    pub(super) async fn desktop_call(
+        &mut self,
+        host: &mut Host,
+        client: Client,
+        stop: impl Future<Output = Result<Value>>,
+    ) -> Result<Value> {
+        // A new desktop journal tracks physical actions for this call.
+        // Notes and recall belong to the local pinned conversation.
+        let env = &host.env;
+        let desktop = crate::session::Session::open(
+            &env.home,
+            None,
+            false,
+            format!("agent:{}", host.log.id),
+            String::new(),
+        )?;
+        let interface = host.interaction.as_mut().and_then(|ui| ui.skydive.take());
+        let display = interface.as_ref().and_then(|i| i.display.as_ref());
+        let mut options = cyberhand_computer_use::Options {
+            session: Some(desktop.id.clone()),
+            display: display.map(|d| d.id.clone()),
+            ..Default::default()
+        };
+        drop(desktop);
+        let origin = options.resolve()?;
+        let mut report = json!({});
+        tokio::pin!(stop);
+        let task = tokio::select! {
+            biased;
+            result = &mut stop => return result,
+            task = env.computer.begin(
+                &options,
+                origin,
+                env.config.cursor.clone(),
+                Some("Skydive"),
+                &mut report,
+            ) => task?,
+        };
+        if let Some(selected) = display {
+            ensure!(
+                task.operator.desktop()?.capture_display() == selected,
+                "Skydive display changed before admission"
+            );
+        }
+        host.request_id = host.log.next_id();
+        host.log.record_event(
+            "skydive",
+            "Live Skydive desktop call. Audio and video stay out of the journal.",
+            json!({"desktop":task.session.id, "model":host.profile}),
+        )?;
+        crate::exec::Request::call(
+            client,
+            task,
+            &env.config.stop,
+            &mut report,
+            super::skydive::Call {
+                device: self.device.as_mut(),
+                interface,
+                journal: &host.log,
+            },
+            async {
+                // A listener failure also ends the call, but must not
+                // be reported as a deliberate hangup by the user.
+                let result = stop.await;
+                if env.user_stopped() {
+                    Ok(())
+                } else {
+                    result.map(drop)
+                }
+            },
+        )
+        .await?;
+        let stopped = report["reason"] == "user_stop";
+        let status = if stopped {
+            "interrupted"
+        } else if report["status"] == "done" {
+            "done"
+        } else {
+            "handoff"
+        };
+        host.log.record_event(
+            status,
+            report["message"].as_str().unwrap_or_default(),
+            json!({"transport":"skydive", "desktop":report["session"],
+                "frames":report["frames"], "actions":report["actions"],"skydive_frame":report["skydive_frame"]}),
+        )?;
+        report["session"] = json!(host.log.id);
+        report["model"] = json!(host.profile);
+        report["completed"] = json!(status == "done");
+        Ok(report)
+    }
+
     /// A local stop drops the receive future immediately. The device still
     /// owns the exact playback cursor, so freeze it before dropping the
     /// call and record it without opening a closing connection.
@@ -205,7 +342,13 @@ impl Conversation {
             // Admission or negotiation can fail before either device opens.
             return Ok(());
         }
-        let played = self.device.interrupt();
+        // WebRTC has no item timestamps or transcript acknowledgements.
+        // Its interrupted output must never become a fabricated utterance.
+        let played = if self.is_skydive() {
+            None
+        } else {
+            self.device.interrupt()
+        };
         drop(self);
         if let Some(wav) = played {
             record_playback(host, wav)?;
@@ -248,7 +391,7 @@ impl Conversation {
             client,
             prompt,
             tools,
-            voice: std::mem::take(&mut self.voice),
+            voice: std::mem::take(self.voice.as_mut().unwrap()),
             screen,
             fixed,
             threshold: window.saturating_mul(3) / 4,

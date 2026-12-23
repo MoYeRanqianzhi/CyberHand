@@ -1,4 +1,4 @@
-//! One device pair per call. The WebSocket never waits for the renderer.
+//! One device pair per call. The transport never waits for the renderer.
 //! A generation owns a separate queue and cancellation flag, so even an
 //! already completed response can be cut off before the last audible sample.
 use super::{PACKET, Packet, RATE, Speaker, Stream};
@@ -79,11 +79,16 @@ impl Samples {
         self.total - self.packets.len() as u64 * PACKET as u64
     }
 
-    fn push(&mut self, packet: Packet) -> Result<[u8; 1280]> {
+    fn pcm(packet: &Packet) -> [u8; 1280] {
         let mut bytes = [0; 1280];
         for (dst, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(packet.iter()) {
             *dst = sample.to_le_bytes();
         }
+        bytes
+    }
+
+    fn push(&mut self, packet: Packet) -> Result<[u8; 1280]> {
+        let bytes = Self::pcm(&packet);
         self.total += PACKET as u64;
         self.packets.push_back(packet);
         // A long buffered prefix can be sent faster than real time. Keep
@@ -200,14 +205,18 @@ impl Drop for Playback {
 }
 
 impl Playback {
-    fn open() -> Self {
+    fn open(rtp: bool) -> Self {
         // Generative speech often arrives several times faster than real
         // time. Cap queued PCM at 120 s. Never block the interruption reader.
-        let (tx, rx) = mpsc::channel(120 * 25);
+        // An RTP peer is paced in real time. Keep at most one second
+        // of 20 ms packets and fail on a stalled playback device.
+        let (tx, rx) = mpsc::channel(if rtp { 50 } else { 120 * 25 });
         let cancel = Arc::<AtomicBool>::default();
         let rendered = Arc::default();
         let speaker = Speaker {
-            rendered: Some(Arc::clone(&rendered)),
+            // Only item-based speech needs a device-confirmed playback
+            // prefix. Skip periodic timing requests on a continuous call.
+            rendered: (!rtp).then(|| Arc::clone(&rendered)),
             #[cfg(windows)]
             communications: true,
             ..Speaker::new(rx, cancel.clone(), 24_000)
@@ -248,8 +257,36 @@ impl Playback {
     }
 }
 
+/// The desktop output interval has no dictation or replay path. Keeping
+/// it separate also lets a muted call receive replies without ever
+/// opening the user's microphone.
+#[derive(Default)]
+pub struct SystemAudio(Option<Stream>);
+
+impl cyberhand::agent::skydive::SystemAudio for SystemAudio {
+    fn start(&mut self) -> Result<()> {
+        self.0 = Some(Stream::open(super::Source::System, true)?);
+        Ok(())
+    }
+
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<[u8; 1280]>> {
+        let stream = self.0.as_mut().context("system audio inactive")?;
+        let packet =
+            std::task::ready!(stream.packets.poll_recv(cx)).context("system audio disconnected")?;
+        if stream.interval.stopped() {
+            return Poll::Ready(Err(anyhow::anyhow!("system audio backlog exceeded")));
+        }
+        Poll::Ready(Ok(Samples::pcm(&packet)))
+    }
+
+    fn stop(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub struct Audio {
     device: Option<String>,
+    rtp: bool,
     microphone: Option<Stream>,
     samples: Samples,
     playback: Option<Playback>,
@@ -260,11 +297,18 @@ impl Audio {
     pub fn new(device: Option<String>, notify: impl Fn(State) + Send + 'static) -> Self {
         Self {
             device,
+            rtp: false,
             microphone: None,
             samples: Samples::default(),
             playback: None,
             notify: Box::new(notify),
         }
+    }
+
+    /// There are no conversation item boundaries on a continuous RTP
+    /// stream. Keep neither a replay prefix nor an unbounded answer.
+    pub fn use_rtp(&mut self) {
+        self.rtp = true;
     }
 }
 
@@ -277,12 +321,24 @@ impl Drop for Audio {
 
 impl Device for Audio {
     fn start(&mut self) -> Result<()> {
-        self.microphone = Some(Stream::open(self.device.clone(), true)?);
+        self.microphone = Some(Stream::open(
+            super::Source::Microphone(self.device.clone()),
+            true,
+        )?);
+        if self.rtp {
+            // Screen capture can begin before the first input callback.
+            (self.notify)(State::Listening);
+        }
         Ok(())
     }
 
     fn stop(&mut self) {
         self.playback = None;
+        self.microphone = None;
+        self.samples = Samples::default();
+    }
+
+    fn mute(&mut self) {
         self.microphone = None;
         self.samples = Samples::default();
     }
@@ -298,13 +354,21 @@ impl Device for Audio {
         pcm
     }
 
-    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+    fn poll_output(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
         if let Some(playback) = &mut self.playback
             && let Poll::Ready(result) = std::pin::Pin::new(&mut playback.worker).poll(cx)
         {
             result??;
             self.playback = None;
             (self.notify)(State::Listening);
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    }
+
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+        if let Poll::Ready(result) = self.poll_output(cx) {
+            result?;
             return Poll::Ready(Ok(None));
         }
         let stream = self.microphone.as_mut().context("microphone inactive")?;
@@ -312,6 +376,9 @@ impl Device for Audio {
             std::task::ready!(stream.packets.poll_recv(cx)).context("microphone disconnected")?;
         if stream.interval.stopped() {
             return Poll::Ready(Err(anyhow::anyhow!("microphone backlog exceeded")));
+        }
+        if self.rtp {
+            return Poll::Ready(Ok(Some(Samples::pcm(&packet))));
         }
         let bytes = self.samples.push(packet)?;
         if self.samples.total == PACKET as u64 && self.samples.hold.is_none() {
@@ -334,11 +401,24 @@ impl Device for Audio {
 
     fn play(&mut self, pcm: Vec<u8>) -> Result<()> {
         if self.playback.is_none() {
-            self.playback = Some(Playback::open());
+            self.playback = Some(Playback::open(self.rtp));
             (self.notify)(State::Playing);
         }
         let playback = self.playback.as_mut().unwrap();
         let tx = playback.sender.as_ref().context("late audio")?;
+        if self.rtp {
+            // Keep the common one-packet path allocation-free here.
+            // Split longer packets to keep the same one-second queue cap.
+            if pcm.len() <= 960 {
+                return tx.try_send(pcm).ok().context("speaker queue full");
+            }
+            for block in pcm.chunks(960) {
+                tx.try_send(block.to_vec())
+                    .ok()
+                    .context("speaker queue full")?;
+            }
+            return Ok(());
+        }
         for block in pcm.chunks(1920) {
             tx.try_send(block.to_vec())
                 .ok()
@@ -430,6 +510,29 @@ mod tests {
         assert!(s.begin(u64::MAX).is_err());
         s.begin(offset + 301)?;
         assert!(s.cut(offset + 999).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skydive_keeps_only_the_bounded_renderer_queue() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(50);
+        let mut audio = Audio::new(None, |_| {});
+        audio.use_rtp();
+        audio.playback = Some(Playback {
+            cancel: Arc::default(),
+            rendered: Arc::new(AtomicUsize::new(120)),
+            pcm: Default::default(),
+            sender: Some(tx),
+            worker: tokio::spawn(async { Ok(()) }),
+        });
+        for _ in 0..10_000 {
+            audio.play(vec![5; 960])?;
+            assert_eq!(rx.try_recv().unwrap().len(), 960);
+        }
+        assert!(audio.playback.as_ref().unwrap().pcm.is_empty());
+        audio.play(vec![7; 48000])?;
+        assert!(audio.play(vec![7; 960]).is_err());
+        assert!(audio.interrupt().is_none() && rx.is_closed());
         Ok(())
     }
 
