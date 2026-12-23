@@ -19,6 +19,7 @@ pub enum Action {
     Menu,
     Send,
     Microphone(bool),
+    SystemAudio(bool),
     Pause(bool),
     Clear,
     Displays,
@@ -31,6 +32,9 @@ pub enum Action {
 pub struct State {
     pub connected: bool,
     pub microphone: bool,
+    pub system_audio: bool,
+    pub system_audio_granted: bool,
+    pub mixed_audio: bool,
     pub paused: bool,
     pub reviewing: bool,
     pub sending: bool,
@@ -38,6 +42,20 @@ pub struct State {
 
 impl State {
     pub fn hint(self, zh: bool) -> &'static str {
+        // Never hide an active output capture behind the mic-off or
+        // paused marker. Those controls leave screen and output live.
+        if self.system_audio {
+            return match (self.reviewing || self.paused, self.microphone, zh) {
+                (true, true, true) => "操作暂停    共享屏幕、系统声音和麦克风    F1 菜单",
+                (true, true, false) => "Paused    Screen + system audio + mic    F1 menu",
+                (true, false, true) => "操作暂停    共享屏幕和系统声音    麦克风关闭    F1 菜单",
+                (true, false, false) => "Paused    Screen + system audio    Mic off    F1 menu",
+                (false, true, true) => "共享屏幕、系统声音和麦克风    F1 菜单    Esc 退出",
+                (false, true, false) => "Screen + system audio + mic    F1 menu    Esc end",
+                (false, false, true) => "共享屏幕和系统声音    麦克风关闭    F1 菜单    Esc 退出",
+                (false, false, false) => "Screen + system audio    Mic off    F1 menu    Esc end",
+            };
+        }
         match (
             self.connected,
             self.reviewing,
@@ -80,6 +98,9 @@ impl Preview {
             Key::Named(NamedKey::F3) => Action::Pause(!sky.paused),
             Key::Named(NamedKey::F4) => Action::Clear,
             Key::Named(NamedKey::F5) => Action::Displays,
+            Key::Named(NamedKey::F6) if sky.system_audio_granted => {
+                Action::SystemAudio(!sky.system_audio)
+            }
             _ if sky.sending => return,
             Key::Named(NamedKey::Enter) => {
                 if !key.repeat {
@@ -192,22 +213,34 @@ impl App {
                         "F3    Pause control, stay connected",
                     )
                 };
-                let mut panel = Panel::choices(
-                    c.tr("Skydive 通话", "Skydive call"),
-                    vec![
-                        Item::new(mic, Command::Skydive(Action::Microphone(!sky.microphone))),
-                        Item::new(pause, Command::Skydive(Action::Pause(!sky.paused))),
-                        Item::new(
-                            c.tr("F4    清除标注", "F4    Clear ink"),
-                            Command::Skydive(Action::Clear),
+                let mut rows = vec![
+                    Item::new(mic, Command::Skydive(Action::Microphone(!sky.microphone))),
+                    Item::new(pause, Command::Skydive(Action::Pause(!sky.paused))),
+                    Item::new(
+                        c.tr("F4    清除标注", "F4    Clear ink"),
+                        Command::Skydive(Action::Clear),
+                    ),
+                    Item::new(c.tr("Esc    结束通话", "Esc    End call"), Command::Stop),
+                    Item::new(
+                        c.tr("F5    切换共享屏幕", "F5    Switch screen"),
+                        Command::Skydive(Action::Displays),
+                    ),
+                ];
+                if sky.system_audio_granted {
+                    let name = match (sky.system_audio, sky.mixed_audio) {
+                        (true, true) => c.tr(
+                            "F6    停止共享系统声音（混音）",
+                            "F6    Stop system audio (mixed)",
                         ),
-                        Item::new(c.tr("Esc    结束通话", "Esc    End call"), Command::Stop),
-                        Item::new(
-                            c.tr("F5    切换共享屏幕", "F5    Switch screen"),
-                            Command::Skydive(Action::Displays),
-                        ),
-                    ],
-                );
+                        (true, false) => c.tr("F6    停止共享系统声音", "F6    Stop system audio"),
+                        (false, _) => c.tr("F6    恢复共享系统声音", "F6    Resume system audio"),
+                    };
+                    rows.push(Item::new(
+                        name,
+                        Command::Skydive(Action::SystemAudio(!sky.system_audio)),
+                    ));
+                }
+                let mut panel = Panel::choices(c.tr("Skydive 通话", "Skydive call"), rows);
                 panel.settings = true;
                 return self.panel(events, panel);
             }
@@ -233,6 +266,20 @@ impl App {
                 return Ok(());
             }
             Action::Microphone(on) => Request::Microphone(on),
+            Action::SystemAudio(_) if !sky.system_audio_granted => return Ok(()),
+            Action::SystemAudio(true) if !sky.paused => {
+                if control.send(Request::Interrupt).is_ok() {
+                    return self.panel(
+                        events,
+                        Panel::notice(c.tr(
+                            "先暂停操作，再按 F6 恢复系统声音",
+                            "Pausing control. Press F6 again to share system audio",
+                        )),
+                    );
+                }
+                return Ok(());
+            }
+            Action::SystemAudio(on) => Request::SystemAudio(on),
             Action::Pause(true) => Request::Interrupt,
             Action::Pause(false) if !sky.reviewing => Request::Resume,
             Action::Pause(false) => return Ok(()),
@@ -286,6 +333,11 @@ impl App {
                 self.input_mut().duplex = Some((phase, run.call.unwrap()));
             }
             Event::Microphone(on) => sky.microphone = on,
+            Event::SystemAudio { active, mixed } => {
+                sky.system_audio_granted = true;
+                sky.system_audio = active;
+                sky.mixed_audio = mixed;
+            }
             Event::Paused(paused) => sky.paused = paused,
             Event::Review(active) => sky.reviewing = active,
             Event::TextAccepted => {

@@ -257,6 +257,33 @@ impl Playback {
     }
 }
 
+/// The desktop output interval has no dictation or replay path. Keeping
+/// it separate also lets a muted call receive replies without ever
+/// opening the user's microphone.
+#[derive(Default)]
+pub struct SystemAudio(Option<Stream>);
+
+impl cyberhand::agent::skydive::SystemAudio for SystemAudio {
+    fn start(&mut self) -> Result<()> {
+        self.0 = Some(Stream::open(super::Source::System, true)?);
+        Ok(())
+    }
+
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<[u8; 1280]>> {
+        let stream = self.0.as_mut().context("system audio inactive")?;
+        let packet =
+            std::task::ready!(stream.packets.poll_recv(cx)).context("system audio disconnected")?;
+        if stream.interval.stopped() {
+            return Poll::Ready(Err(anyhow::anyhow!("system audio backlog exceeded")));
+        }
+        Poll::Ready(Ok(Samples::pcm(&packet)))
+    }
+
+    fn stop(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub struct Audio {
     device: Option<String>,
     rtp: bool,
@@ -294,7 +321,10 @@ impl Drop for Audio {
 
 impl Device for Audio {
     fn start(&mut self) -> Result<()> {
-        self.microphone = Some(Stream::open(self.device.clone(), true)?);
+        self.microphone = Some(Stream::open(
+            super::Source::Microphone(self.device.clone()),
+            true,
+        )?);
         if self.rtp {
             // Screen capture can begin before the first input callback.
             (self.notify)(State::Listening);

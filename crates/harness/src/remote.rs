@@ -257,6 +257,7 @@ pub(super) fn public_result(mut report: Value) -> Value {
                     | "model"
                     | "effort"
                     | "usage"
+                    | "skydive_frame"
             )
         });
     }
@@ -746,6 +747,7 @@ impl App {
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
         });
+        status["live_system_audio"] = json!(calling && sky.is_some_and(|s| s.system_audio));
         // Expose enough editor state for keyboard and CLI clients to
         // coordinate actions without returning draft or presentation text.
         let message = self

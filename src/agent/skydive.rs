@@ -38,6 +38,16 @@ impl Settings {
     }
 }
 
+/// A separate, explicitly authorized copy of desktop playback. A source
+/// opens only after the RTC session and audio directions are validated.
+/// Return 40 ms of mono PCM16LE at 16 kHz, just like a microphone block.
+/// Drop or stop must release capture, including pending reads.
+pub trait SystemAudio: Send {
+    fn start(&mut self) -> Result<()>;
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<[u8; 1280]>>;
+    fn stop(&mut self);
+}
+
 /// Only a local gesture may issue these requests. Interrupt leaves the
 /// peer and the media connected while retiring pending desktop actions.
 pub enum Command {
@@ -46,6 +56,7 @@ pub enum Command {
     Resume,
     Clear,
     Microphone(bool),
+    SystemAudio(bool),
     Display(Display),
 }
 
@@ -55,6 +66,11 @@ pub enum Event {
     Connected,
     Sharing(Display),
     Microphone(bool),
+    /// An inactive secondary m-line can require one shared Opus track.
+    SystemAudio {
+        active: bool,
+        mixed: bool,
+    },
     Paused(bool),
     TextAccepted,
     Review(bool),
@@ -70,6 +86,7 @@ pub struct Control {
     tx: mpsc::Sender<Command>,
     interrupt: watch::Sender<u64>,
     microphone: watch::Sender<bool>,
+    system: watch::Sender<bool>,
 }
 
 impl Control {
@@ -84,6 +101,13 @@ impl Control {
                 .send(on)
                 .ok()
                 .context("Skydive audio unavailable");
+        }
+        if let Command::SystemAudio(on) = command {
+            return self
+                .system
+                .send(on)
+                .ok()
+                .context("Skydive output capture unavailable");
         }
         if let Command::Text(s) = &command {
             ensure!(
@@ -115,6 +139,8 @@ pub struct Interface {
     pub(crate) commands: mpsc::Receiver<Command>,
     pub(crate) interrupt: watch::Sender<u64>,
     pub(crate) microphone: watch::Receiver<bool>,
+    pub(crate) system: watch::Receiver<bool>,
+    pub(crate) output: Option<Box<dyn SystemAudio>>,
     pub(crate) host: Host,
 }
 
@@ -126,6 +152,14 @@ pub(crate) struct Call<'d> {
 }
 
 impl Interface {
+    /// Grant desktop output sharing for this connection only. Supplying
+    /// a source authorizes the additional track, or a mix with the live
+    /// microphone when the endpoint only supports one outbound track.
+    pub fn with_system_audio(mut self, output: Box<dyn SystemAudio>) -> Self {
+        self.output = Some(output);
+        self
+    }
+
     /// Validate before negotiating. The options belong to this call
     /// even if the application reloads its preferences while connected.
     pub fn with_settings(mut self, settings: Settings) -> Result<Self> {
@@ -148,10 +182,12 @@ impl Interface {
         let (tx, commands) = mpsc::channel(8);
         let interrupt = watch::channel(0).0;
         let (mic, microphone) = watch::channel(microphone);
+        let (system_tx, system) = watch::channel(true);
         let control = Control {
             tx,
             interrupt: interrupt.clone(),
             microphone: mic,
+            system: system_tx,
         };
         (
             control,
@@ -161,6 +197,8 @@ impl Interface {
                 commands,
                 interrupt,
                 microphone,
+                system,
+                output: None,
                 host: Host {
                     post: Arc::new(post),
                     pending: Arc::default(),

@@ -1,5 +1,6 @@
 //! One outbound screen track and one ordered, negotiated DataChannel.
-//! A separately authorized voice call adds one bidirectional Opus track.
+//! A voice call adds bidirectional Opus. Desktop output sharing requires
+//! its own local grant and offers a second, send-only Opus track.
 //! A local CyberHand session outlives the remote RTC connection.
 mod audio;
 mod history;
@@ -342,6 +343,11 @@ async fn events(
         .as_ref()
         .map(|i| i.microphone.clone())
         .unwrap_or(enabled);
+    let system = interface.as_mut().and_then(|i| {
+        i.output
+            .take()
+            .map(|device| audio::Loopback::new(device, i.system.clone(), i.host.clone()))
+    });
     if let Some(ui) = &host {
         ui.notify(Event::Connected)?;
         ui.notify(Event::Sharing(
@@ -409,7 +415,7 @@ async fn events(
                             state.wait_for_screen().await?;
                             host.as_ref().unwrap().notify(Event::Sharing(display))?;
                         }
-                        Command::Microphone(_) => unreachable!(),
+                        Command::Microphone(_) | Command::SystemAudio(_) => unreachable!(),
                     }
                     continue;
                 }
@@ -523,7 +529,7 @@ async fn events(
     let (finish, receipt) = tokio::select! {
         result = async {
             match call {
-                Some((audio, call)) => audio.stream(call.device,microphone,audio_host).await,
+                Some((audio, call)) => audio.stream(call.device,microphone,audio_host,system).await,
                 None => std::future::pending().await,
             }
         } => return result,
@@ -584,6 +590,7 @@ async fn connect(
         .unwrap_or_else(|| watch::channel(0u64).0);
     let generation = interrupt.subscribe();
     let preferences = controls.map(|i| i.settings.clone());
+    let system = controls.is_some_and(|i| i.output.is_some());
     let host = controls.map(|i| i.host.clone());
     // Only a pinned call carries conversation state across connections.
     // The one-way exec route keeps its existing task-note contract.
@@ -593,7 +600,7 @@ async fn connect(
         .transpose()?;
     let call = match voice {
         Some((track, device)) => Some((
-            audio::Audio::offer(pc, track, generation.clone(), failed.clone()).await?,
+            audio::Audio::offer(pc, track, system, generation.clone(), failed.clone()).await?,
             device,
         )),
         None => None,

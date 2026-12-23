@@ -187,7 +187,10 @@ pub const LIVE_COMMAND: &str = "live";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallMode {
     Duplex(bool),
-    Skydive { microphone: bool },
+    Skydive {
+        microphone: bool,
+        system_audio: bool,
+    },
 }
 
 impl CallMode {
@@ -195,8 +198,22 @@ impl CallMode {
         match self {
             Self::Duplex(false) => "duplex",
             Self::Duplex(true) => "duplex --live-screen",
-            Self::Skydive { microphone: true } => "skydive",
-            Self::Skydive { microphone: false } => "skydive --muted",
+            Self::Skydive {
+                microphone: true,
+                system_audio: false,
+            } => "skydive",
+            Self::Skydive {
+                microphone: false,
+                system_audio: false,
+            } => "skydive --muted",
+            Self::Skydive {
+                microphone: true,
+                system_audio: true,
+            } => "skydive --system-audio",
+            Self::Skydive {
+                microphone: false,
+                system_audio: true,
+            } => "skydive --muted --system-audio",
         }
     }
 
@@ -866,18 +883,30 @@ impl Controls {
         }
         if !task.active() {
             if self.skydive().is_some() {
-                for microphone in [true, false] {
-                    let mode = CallMode::Skydive { microphone };
-                    let notice = if microphone {
-                        self.tr(
+                for (microphone, system_audio) in
+                    [(true, false), (false, false), (true, true), (false, true)]
+                {
+                    let mode = CallMode::Skydive {
+                        microphone,
+                        system_audio,
+                    };
+                    let notice = match (microphone, system_audio) {
+                        (true, false) => self.tr(
                             "Skydive 通话，持续上传麦克风和所选屏幕，允许操作电脑",
                             "Skydive call with live mic, screen sharing and computer control",
-                        )
-                    } else {
-                        self.tr(
+                        ),
+                        (false, false) => self.tr(
                             "Skydive 文字通话，共享所选屏幕并允许操作，麦克风关闭",
                             "Skydive with typing, screen sharing and control, mic off",
-                        )
+                        ),
+                        (true, true) => self.tr(
+                            "Skydive 共享麦克风、系统声音和所选屏幕，允许操作电脑",
+                            "Skydive with mic, system audio, shared screen and control",
+                        ),
+                        (false, true) => self.tr(
+                            "Skydive 共享系统声音和所选屏幕，允许操作，麦克风关闭",
+                            "Skydive with system audio, shared screen and control, mic off",
+                        ),
                     };
                     items.push((mode.command(), notice, Call(mode)));
                 }

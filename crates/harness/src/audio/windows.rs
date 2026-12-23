@@ -153,7 +153,16 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
         let _apartment = Apartment;
         let packet = Event::new()?;
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = endpoint(&devices, interval.device.as_deref())?;
+        use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_LOOPBACK, eRender};
+        // WASAPI loopback is a capture client on a render endpoint.
+        // Never interpret a configured microphone identifier as output.
+        let (device, flags) = match &interval.source {
+            super::Source::Microphone(selected) => (endpoint(&devices, selected.as_deref())?, 0),
+            super::Source::System => (
+                devices.GetDefaultAudioEndpoint(eRender, eConsole)?,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+            ),
+        };
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         if interval.communications {
             communications(&client)?;
@@ -166,7 +175,8 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
         // can repeatedly reset WASAPI's resampler and return short packets.
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            flags
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
                 | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             1_000_000,
@@ -234,6 +244,18 @@ fn drain(
         let result = unsafe { WaitForMultipleObjects(&handles, false, 3000) };
         if result == WAIT_OBJECT_0 {
             break;
+        }
+        // A healthy render endpoint can stop issuing loopback events
+        // during silence. Probe for invalidation without opening a mic
+        // or injecting sound into the user's speakers.
+        if result == windows::Win32::Foundation::WAIT_TIMEOUT
+            && matches!(interval.source, super::Source::System)
+        {
+            // SAFETY: The recording thread still owns this active client.
+            unsafe {
+                source.GetNextPacketSize()?;
+            }
+            continue;
         }
         ensure!(
             result.0 == WAIT_OBJECT_0.0 + 1,

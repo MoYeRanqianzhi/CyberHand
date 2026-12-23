@@ -1067,6 +1067,7 @@ struct Peer {
     rx: mpsc::Receiver<Value>,
     video: mpsc::Receiver<Frame>,
     audio: mpsc::Receiver<webrtc::rtp::packet::Packet>,
+    system: mpsc::Receiver<webrtc::rtp::packet::Packet>,
     speaker: Option<Arc<VoiceTrack>>,
 }
 
@@ -1074,6 +1075,8 @@ struct Peer {
 enum Offer {
     Desktop,
     Call,
+    Dual,
+    Mixed,
     Switch,
     ReceiveOnly,
     WrongSession,
@@ -1125,9 +1128,14 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
     }));
     let (frames, video) = mpsc::channel(8);
     let (packets, audio) = mpsc::channel(64);
+    let (system_packets, system) = mpsc::channel(64);
     pc.on_track(Box::new(move |track, _, _| {
         let frames = frames.clone();
-        let packets = packets.clone();
+        let packets = if track.id() == "system-audio" {
+            system_packets.clone()
+        } else {
+            packets.clone()
+        };
         // The callback holds a single lock across all tracks. Returning
         // immediately lets the other receiver start while this one reads.
         tokio::spawn(async move {
@@ -1180,6 +1188,12 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
         "wrong bootstrap"
     );
     let sdp = offer["transport"]["sdp"].as_str().unwrap();
+    let secondary = matches!(offer_kind, Offer::Dual | Offer::Mixed);
+    ensure!(
+        sdp.matches("m=audio").count() == usize::from(call) + usize::from(secondary)
+            && sdp.contains("system-audio") == secondary,
+        "unexpected system audio offer"
+    );
     ensure!(
         sdp.contains("a=sendonly")
             && sdp.contains("H264/90000")
@@ -1212,6 +1226,21 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
     };
     pc.set_remote_description(RTCSessionDescription::offer(sdp.into())?)
         .await?;
+    if offer_kind == Offer::Mixed {
+        let mid = sdp
+            .split("\r\nm=")
+            .filter(|m| m.starts_with("audio "))
+            .nth(1)
+            .and_then(|m| m.lines().find_map(|l| l.strip_prefix("a=mid:")))
+            .context("missing second audio mid")?;
+        let tr = pc
+            .get_transceivers()
+            .await
+            .into_iter()
+            .find(|t| t.mid().as_deref() == Some(mid))
+            .context("missing second audio transceiver")?;
+        tr.set_direction(webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection::Inactive).await;
+    }
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_answer(None).await?)
         .await?;
@@ -1241,6 +1270,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
         rx,
         video,
         audio,
+        system,
         speaker,
     })
 }
@@ -1543,6 +1573,162 @@ mod skydive_call {
             Ok(())
         });
         (control, ui.with_live_screen())
+    }
+
+    struct SystemTone {
+        clock: Option<Interval>,
+        events: mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl cyberhand::agent::skydive::SystemAudio for SystemTone {
+        fn start(&mut self) -> Result<()> {
+            ensure!(self.clock.is_none());
+            self.clock = Some(tokio::time::interval(Duration::from_millis(40)));
+            self.events.send("system opened")?;
+            Ok(())
+        }
+
+        fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<[u8; 1280]>> {
+            std::task::ready!(self.clock.as_mut().unwrap().poll_tick(cx));
+            Poll::Ready(Ok(std::array::from_fn(|i| {
+                let angle = (i / 2) as f32 * std::f32::consts::TAU / 20.;
+                ((angle.sin() * 12000.) as i16).to_le_bytes()[i % 2]
+            })))
+        }
+
+        fn stop(&mut self) {
+            if self.clock.take().is_some() {
+                let _ = self.events.send("system closed");
+            }
+        }
+    }
+
+    // Decode at the peer and measure the two source frequencies. Track
+    // IDs alone cannot prove the mic stayed muted or mixing succeeded.
+    async fn tones(
+        packets: &mut mpsc::Receiver<webrtc::rtp::packet::Packet>,
+        mic: bool,
+        system: bool,
+    ) -> Result<()> {
+        use opusic_c::{Channels, Decoder, SampleRate};
+        while packets.try_recv().is_ok() {}
+        let mut decoder = Decoder::new(Channels::Mono, SampleRate::Hz16000).unwrap();
+        let mut levels = [0f32; 2];
+        for index in 0..14 {
+            let packet = packets.recv().await.context("missing audio track")?;
+            let mut pcm = [0u16; 320];
+            ensure!(
+                decoder
+                    .decode_to_slice(&packet.payload, &mut pcm, false)
+                    .unwrap()
+                    == 320
+            );
+            if index < 4 {
+                continue;
+            }
+            for (i, cycle) in [40., 20.].into_iter().enumerate() {
+                let mut x = 0.;
+                let mut y = 0.;
+                for (n, s) in pcm.iter().enumerate() {
+                    let phase = n as f32 * std::f32::consts::TAU / cycle;
+                    x += (*s as i16) as f32 * phase.sin();
+                    y += (*s as i16) as f32 * phase.cos();
+                }
+                levels[i] += x.hypot(y) / 1600.;
+            }
+        }
+        ensure!(
+            (levels[0] > 1600.) == mic && (levels[1] > 1600.) == system,
+            "wanted mic={mic}, system={system}, got {levels:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "uses only test tones and an isolated shared display"]
+    async fn skydive_system_audio_is_separately_granted_and_can_mix_on_one_track() -> Result<()> {
+        use cyberhand::agent::skydive::{Command, Event as CallEvent, Interface};
+        let _lease = DESKTOP.lock().await;
+        for kind in [Offer::Dual, Offer::Mixed] {
+            let mixed = kind == Offer::Mixed;
+            let home = tempfile::tempdir()?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = setup(home.path(), &listener)?;
+            let (_control, ui) = admit();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut updates) = mpsc::unbounded_channel();
+            let (controls, interface) =
+                Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+            let interface = interface.with_system_audio(Box::new(SystemTone {
+                clock: None,
+                events: events.clone(),
+            }));
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui.with_skydive(interface),
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let server = async {
+                let mut peer = answer(&listener, kind).await?;
+                ensure!(rx.recv().await == Some("system opened"));
+                loop {
+                    if let CallEvent::SystemAudio {
+                        active,
+                        mixed: shared,
+                    } = updates.recv().await.context("missing system audio state")?
+                    {
+                        ensure!(active && shared == mixed);
+                        break;
+                    }
+                }
+                if mixed {
+                    tones(&mut peer.audio, false, true).await?;
+                    ensure!(peer.system.try_recv().is_err());
+                } else {
+                    tones(&mut peer.system, false, true).await?;
+                    ensure!(peer.audio.try_recv().is_err());
+                }
+                controls.send(Command::Microphone(true))?;
+                ensure!(rx.recv().await == Some("opened"));
+                tones(&mut peer.audio, true, mixed).await?;
+                if !mixed {
+                    tones(&mut peer.system, false, true).await?;
+                }
+                controls.send(Command::SystemAudio(false))?;
+                ensure!(rx.recv().await == Some("system closed"));
+                while peer.system.try_recv().is_ok() {}
+                tones(&mut peer.audio, true, false).await?;
+                ensure!(peer.system.try_recv().is_err());
+                controls.send(Command::Microphone(false))?;
+                ensure!(rx.recv().await == Some("closed"));
+                while peer.audio.try_recv().is_ok() {}
+                controls.send(Command::SystemAudio(true))?;
+                ensure!(rx.recv().await == Some("system opened"));
+                if mixed {
+                    tones(&mut peer.audio, false, true).await?;
+                } else {
+                    tones(&mut peer.system, false, true).await?;
+                    ensure!(peer.audio.try_recv().is_err());
+                }
+                peer.dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"done","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+                ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+                ensure!(rx.recv().await == Some("system closed"));
+                peer.pc.close().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (report, ()) = timeout(Duration::from_secs(15), async {
+                tokio::try_join!(client, server)
+            })
+            .await
+            .with_context(|| format!("audio timeout mixed={mixed}"))??;
+            ensure!(report["completed"] == true);
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

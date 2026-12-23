@@ -1020,12 +1020,30 @@ mod tests {
         let command = "skydive";
         assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Call(CallMode::Skydive { microphone: true }))
+            Some(Command::Call(CallMode::Skydive {
+                microphone: true,
+                system_audio: false
+            }))
         );
         assert_eq!(
             Panel::query(&c, Task::Idle, "skydive --muted").accept(),
-            Some(Command::Call(CallMode::Skydive { microphone: false }))
+            Some(Command::Call(CallMode::Skydive {
+                microphone: false,
+                system_audio: false
+            }))
         );
+        for (query, microphone) in [
+            ("skydive --system-audio", true),
+            ("skydive --muted --system-audio", false),
+        ] {
+            assert_eq!(
+                Panel::query(&c, Task::Idle, query).accept(),
+                Some(Command::Call(CallMode::Skydive {
+                    microphone,
+                    system_audio: true
+                }))
+            );
+        }
         for query in [
             "duplex",
             "duplex --live-screen",
@@ -1033,6 +1051,9 @@ mod tests {
             "skydive extra",
             "skydive --mute",
             "skydive --muted extra",
+            "skydive --system",
+            "skydive --muted --sys",
+            "skydive --system-audio extra",
             "duplex --live",
             "duplex --live-screen extra",
             "live test",
@@ -1046,7 +1067,10 @@ mod tests {
         c.select(&Setting::Model("local/files".into()), None)?;
         assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),
-            Some(Command::Call(CallMode::Skydive { microphone: true }))
+            Some(Command::Call(CallMode::Skydive {
+                microphone: true,
+                system_audio: false
+            }))
         );
         std::fs::write(home.path().join("app.json"), r#"{"skydive":"local/files"}"#)?;
         assert!(c.load(home.path()).is_err());

@@ -4,9 +4,9 @@
 use super::opus;
 use crate::agent::{
     duplex::Device,
-    skydive::{Event, Host},
+    skydive::{Event, Host, SystemAudio},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{future::poll_fn, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
@@ -19,12 +19,103 @@ use webrtc::{
     rtp_transceiver::{
         RTCRtpTransceiver, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
-        rtp_transceiver_direction::RTCRtpTransceiverDirection::Sendrecv,
+        rtp_transceiver_direction::RTCRtpTransceiverDirection::{Inactive, Sendonly, Sendrecv},
     },
     track::track_local::track_local_static_sample::TrackLocalStaticSample,
 };
 
 type Incoming = (u64, Packet);
+type Block = [u8; 1280];
+
+struct Secondary {
+    track: Arc<TrackLocalStaticSample>,
+    transceiver: Arc<RTCRtpTransceiver>,
+}
+
+pub(super) struct Loopback {
+    device: Box<dyn SystemAudio>,
+    enabled: watch::Receiver<bool>,
+    host: Host,
+    running: Option<bool>,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        if self.running == Some(true) {
+            self.device.stop();
+        }
+    }
+}
+
+impl Loopback {
+    pub fn new(device: Box<dyn SystemAudio>, enabled: watch::Receiver<bool>, host: Host) -> Self {
+        Self {
+            device,
+            enabled,
+            host,
+            running: None,
+        }
+    }
+
+    fn refresh(&mut self, mixed: bool) -> Result<bool> {
+        let active = *self.enabled.borrow_and_update();
+        if self.running != Some(active) {
+            if active {
+                self.device.start()?;
+            } else if self.running == Some(true) {
+                self.device.stop();
+            }
+            self.running = Some(active);
+            self.host.notify(Event::SystemAudio { active, mixed })?;
+        }
+        Ok(active)
+    }
+
+    // An independent encoder and packet clock keep mute transitions on
+    // one track from dropping speech or cutting off the other track.
+    async fn stream(mut self, track: Arc<TrackLocalStaticSample>) -> Result<super::Finish> {
+        loop {
+            if !self.refresh(false)? {
+                self.enabled
+                    .changed()
+                    .await
+                    .context("Skydive controls closed")?;
+                continue;
+            }
+            let (tx, rx) = mpsc::channel(8);
+            tokio::select! {
+                biased;
+                changed=self.enabled.changed()=>changed.context("Skydive controls closed")?,
+                r=capture(self.device.as_mut(),tx)=>return r,
+                r=async{transmit(track.clone(),rx,opus::Microphone::new()?).await}=>{r?;bail!("Skydive system track ended")},
+            }
+        }
+    }
+}
+
+async fn capture(device: &mut dyn SystemAudio, tx: mpsc::Sender<Block>) -> Result<super::Finish> {
+    loop {
+        let pcm = poll_fn(|cx| device.poll(cx)).await?;
+        tx.try_send(pcm)
+            .ok()
+            .context("Skydive system audio queue full")?;
+    }
+}
+
+// Only used after explicit desktop audio consent when the answer
+// disables the second m-line. Widen before summing to avoid signed
+// wraparound. With the mic off, send desktop samples unchanged.
+fn mix(voice: &mut Block, system: &Block) {
+    for (v, s) in voice
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(system.as_chunks::<2>().0)
+    {
+        let sum = i32::from(i16::from_le_bytes(*v)) + i32::from(i16::from_le_bytes(*s));
+        *v = ((sum / 2) as i16).to_le_bytes();
+    }
+}
 
 // Adjacent UDP packets may trade places. Give a missing predecessor one
 // 20 ms interval to arrive before Opus conceals the gap. Keep the packet
@@ -77,6 +168,7 @@ impl Playout {
 pub(super) struct Audio {
     track: Arc<TrackLocalStaticSample>,
     transceiver: Arc<RTCRtpTransceiver>,
+    secondary: Option<Secondary>,
     incoming: mpsc::Receiver<Incoming>,
     clear: watch::Receiver<u64>,
 }
@@ -108,6 +200,7 @@ impl Audio {
     pub async fn offer(
         pc: &RTCPeerConnection,
         track: Arc<TrackLocalStaticSample>,
+        system: bool,
         clear: watch::Receiver<u64>,
         failed: mpsc::Sender<&'static str>,
     ) -> Result<Self> {
@@ -122,6 +215,28 @@ impl Audio {
             .await?;
         let sender = transceiver.sender().await;
         tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+
+        let secondary = if system {
+            let track = Arc::new(TrackLocalStaticSample::new(
+                track.codec(),
+                "system-audio".into(),
+                "skydive".into(),
+            ));
+            let transceiver = pc
+                .add_transceiver_from_track(
+                    track.clone(),
+                    Some(RTCRtpTransceiverInit {
+                        direction: Sendonly,
+                        send_encodings: vec![],
+                    }),
+                )
+                .await?;
+            let sender = transceiver.sender().await;
+            tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+            Some(Secondary { track, transceiver })
+        } else {
+            None
+        };
 
         // Neither the RTP callback nor an overloaded speaker can stall
         // signaling. Only one incoming Opus source belongs to this call.
@@ -162,6 +277,7 @@ impl Audio {
         Ok(Self {
             track,
             transceiver,
+            secondary,
             incoming,
             clear,
         })
@@ -172,10 +288,35 @@ impl Audio {
     }
 
     pub async fn stream(
+        mut self,
+        device: &mut dyn Device,
+        microphone: watch::Receiver<bool>,
+        ui: Option<Host>,
+        system: Option<Loopback>,
+    ) -> Result<super::Finish> {
+        if let Some(secondary) = self.secondary.take() {
+            let direction = secondary.transceiver.current_direction();
+            if direction == Sendonly {
+                let source = system.context("missing desktop audio grant")?;
+                return tokio::select! {
+                    r=source.stream(secondary.track)=>r,
+                    r=self.primary(device,microphone,ui,None)=>r,
+                };
+            }
+            ensure!(
+                direction == Inactive,
+                "invalid Skydive system audio direction"
+            );
+        }
+        self.primary(device, microphone, ui, system).await
+    }
+
+    async fn primary(
         self,
         device: &mut dyn Device,
         mut microphone: watch::Receiver<bool>,
         ui: Option<Host>,
+        mut system: Option<Loopback>,
     ) -> Result<super::Finish> {
         let mut active = Active(device);
         let mut output = Output {
@@ -188,32 +329,48 @@ impl Audio {
             finish: None,
             draining: false,
         };
+        let mut opened = None;
         loop {
             // Each uninterrupted capture interval owns its encoder and
             // at most 320 ms of PCM. Drop both (including the half packet
             // awaiting its deadline) on mute. Output survives unchanged.
             let live = *microphone.borrow_and_update();
-            if live {
-                active.0.start()?;
+            if opened != Some(live) {
+                if live {
+                    active.0.start()?;
+                } else if opened == Some(true) {
+                    active.0.mute();
+                }
+                opened = Some(live);
+                if let Some(host) = &ui {
+                    host.notify(Event::Microphone(live))?;
+                }
             }
-            if let Some(host) = &ui {
-                host.notify(Event::Microphone(live))?;
-            }
+            let shared = system
+                .as_mut()
+                .map(|s| s.refresh(true))
+                .transpose()?
+                .unwrap_or(false);
+            let (signal, playback) = match system.as_mut() {
+                Some(source) => (
+                    Some(&mut source.enabled),
+                    shared.then_some(source.device.as_mut()),
+                ),
+                None => (None, None),
+            };
             let (tx, rx) = mpsc::channel(8);
             tokio::select! {
                 biased;
                 changed = microphone.changed() => changed.context("Skydive controls closed")?,
-                result = active.listen(&mut output, live.then_some(tx)) => {
+                changed = async { signal.unwrap().changed().await }, if signal.is_some()=>changed.context("Skydive controls closed")?,
+                result = active.listen(&mut output,live,playback,tx) => {
                     result?;
                     bail!("Skydive audio ended unexpectedly");
                 },
-                result = async {transmit(self.track.clone(),rx,opus::Microphone::new()?).await}, if live => {
+                result = async {transmit(self.track.clone(),rx,opus::Microphone::new()?).await}, if live || shared => {
                     result?;
                     bail!("Skydive microphone ended unexpectedly");
                 },
-            }
-            if live {
-                active.0.mute();
             }
         }
     }
@@ -241,7 +398,9 @@ impl Active<'_> {
     async fn listen(
         &mut self,
         output: &mut Output,
-        mic: Option<mpsc::Sender<[u8; 1280]>>,
+        live: bool,
+        mut system: Option<&mut (dyn SystemAudio + 'static)>,
+        tx: mpsc::Sender<Block>,
     ) -> Result<()> {
         // A peer need not send audio at all. Do not open an output
         // device or arm periodic timers until the first decoded sample.
@@ -252,6 +411,7 @@ impl Active<'_> {
             finish,
             draining,
         } = output;
+        let mut latest = None;
         loop {
             tokio::select! {
                 biased;
@@ -263,15 +423,25 @@ impl Active<'_> {
                     *finish = None;
                     *draining = false;
                 }
-                packet = poll_fn(|cx| if mic.is_some() {
+                packet = poll_fn(|cx| if live {
                     self.0.poll(cx)
                 } else {
                     self.0.poll_output(cx).map_ok(|_|None)
                 }) => {
-                    if let Some(pcm) = packet? {
-                        mic.as_ref().unwrap().try_send(pcm).ok().context("Skydive microphone queue full")?;
+                    if let Some(mut pcm) = packet? {
+                        if let Some(other)=latest.take(){mix(&mut pcm,&other);}
+                        tx.try_send(pcm).ok().context("Skydive microphone queue full")?;
                     } else {
                         *draining = false;
+                    }
+                }
+                packet = poll_fn(|cx|system.as_mut().unwrap().poll(cx)), if system.is_some() => {
+                    // Independent device clocks can drift or stop during
+                    // silence. Never wait for the desktop before sending
+                    // speech. Retain at most the latest 40 ms block.
+                    let pcm=packet?;
+                    if live { latest=Some(pcm); } else {
+                        tx.try_send(pcm).ok().context("Skydive system audio queue full")?;
                     }
                 }
                 event = playout.recv(speaker) => {

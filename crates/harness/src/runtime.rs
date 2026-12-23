@@ -264,16 +264,24 @@ impl Engine {
                 .with_harness_skill()
                 .with_conversation(self.conversation.clone());
             let preferences = skydive.then(|| controls.app.skydive_settings.clone());
-            let (sky, ui) = if let Some(CallMode::Skydive { microphone }) = call {
+            let (sky, ui) = if let Some(CallMode::Skydive {
+                microphone,
+                system_audio,
+            }) = call
+            {
                 let signal = proxy.clone();
                 let (sky, interface) = agent::skydive::Interface::new(microphone, move |message| {
                     signal
                         .send_event(Event::Agent(id, Signal::Skydive(message)))
                         .map_err(|_| anyhow!("desktop event loop closed"))
                 });
-                let interface = interface
+                let mut interface = interface
                     .with_settings(preferences.clone().unwrap())?
                     .with_display(display.context("select a display before sharing")?);
+                if system_audio {
+                    interface = interface
+                        .with_system_audio(Box::new(crate::audio::duplex::SystemAudio::default()));
+                }
                 (Some(sky), ui.with_skydive(interface))
             } else {
                 (None, ui)

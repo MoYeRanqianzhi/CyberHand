@@ -55,6 +55,7 @@ struct SourceInfo {
     volumes: [u32; 32],
     mute: c_int,
     monitor_of_sink: u32,
+    monitor_of_sink_name: *const c_char,
 }
 
 #[repr(C)]
@@ -197,6 +198,8 @@ fn server() -> Result<CString> {
 #[derive(Default)]
 struct Query {
     inputs: Inputs,
+    sink: Option<String>,
+    monitors: Vec<(String, String)>,
     sources_done: c_int,
     server_done: bool,
 }
@@ -212,12 +215,21 @@ unsafe extern "C" fn source_info(_: Handle, info: *const SourceInfo, end: c_int,
         }
         // Hardware and virtual inputs have PA_INVALID_INDEX here. A sink
         // monitor would record desktop playback, even if named like a mic.
-        if info.is_null() || (*info).monitor_of_sink != u32::MAX || (*info).name.is_null() {
+        if info.is_null() || (*info).name.is_null() {
             return;
         }
         let Ok(id) = CStr::from_ptr((*info).name).to_str() else {
             return;
         };
+        if (*info).monitor_of_sink != u32::MAX {
+            let owner = (*info).monitor_of_sink_name;
+            if !owner.is_null()
+                && let Ok(sink) = CStr::from_ptr(owner).to_str()
+            {
+                query.monitors.push((sink.into(), id.into()));
+            }
+            return;
+        }
         let name = if (*info).description.is_null() {
             String::new()
         } else {
@@ -237,6 +249,12 @@ unsafe extern "C" fn server_info(_: Handle, info: *const ServerInfo, data: Handl
     // The default is a symbolic source name, never a numeric source index.
     unsafe {
         let query = &mut *data.cast::<Query>();
+        if !info.is_null() && !(*info).sink.is_null() {
+            query.sink = CStr::from_ptr((*info).sink)
+                .to_str()
+                .ok()
+                .map(str::to_owned);
+        }
         if !info.is_null() && !(*info).source.is_null() {
             query.inputs.default = CStr::from_ptr((*info).source)
                 .to_str()
@@ -305,7 +323,7 @@ impl Session {
         }
     }
 
-    fn inputs(&self, stopped: impl Fn() -> bool) -> Result<Inputs> {
+    fn devices(&self, stopped: impl Fn() -> bool) -> Result<Query> {
         let start = Instant::now();
         while !self.poll(start)? {
             ensure!(!stopped(), "microphone selection cancelled");
@@ -342,12 +360,31 @@ impl Session {
             result?;
         }
         ensure!(query.sources_done > 0, "audio input enumeration failed");
-        Ok(query.inputs)
+        Ok(query)
     }
 }
 
 pub fn inputs() -> Result<Inputs> {
-    Session::connect()?.inputs(|| false)
+    Ok(Session::connect()?.devices(|| false)?.inputs)
+}
+
+impl Query {
+    fn select(&self, source_kind: &super::Source) -> Result<CString> {
+        match source_kind {
+            super::Source::Microphone(device) => source(&self.inputs, device.as_deref()),
+            super::Source::System => {
+                // Names are opaque. Resolve through the owning sink,
+                // never by appending a suffix to a user-supplied ID.
+                let sink = self.sink.as_ref().context("missing default audio output")?;
+                let (_, name) = self
+                    .monitors
+                    .iter()
+                    .find(|(owner, _)| owner == sink)
+                    .context("no monitor for the default audio output")?;
+                Ok(CString::new(name.as_str())?)
+            }
+        }
+    }
 }
 
 // Resolve the default afresh on every start. A name from a config file
@@ -437,8 +474,9 @@ impl Startup {
 
 pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
     let mut session = Session::connect()?;
-    let inputs = session.inputs(|| interval.stopped())?;
-    let selected = source(&inputs, interval.device.as_deref())?;
+    let devices = session.devices(|| interval.stopped())?;
+    let selected = devices.select(&interval.source)?;
+    let system = matches!(interval.source, super::Source::System);
     if interval.stopped() {
         return Ok(());
     }
@@ -459,7 +497,12 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
     // default or attempts to rescue streams from an unplugged device.
     unsafe {
         let p = &session.pulse;
-        let stream = (p.pa_stream_new)(session.context, c"Voice input".as_ptr(), &spec, null());
+        let name = if system {
+            c"Skydive system audio"
+        } else {
+            c"Voice input"
+        };
+        let stream = (p.pa_stream_new)(session.context, name.as_ptr(), &spec, null());
         ensure!(!stream.is_null(), "cannot create recording stream");
         session.stream = stream;
         ensure!(
@@ -469,7 +512,7 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
                 &attr,
                 PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE,
             ) >= 0,
-            "cannot open microphone"
+            "cannot open audio source"
         );
         let mut progress = Instant::now();
         let mut startup = Startup::new();
@@ -485,8 +528,13 @@ pub(super) fn capture(interval: &Interval, take: &mut Take) -> Result<()> {
             let actual = (p.pa_stream_get_device_name)(stream);
             ensure!(
                 !actual.is_null() && CStr::from_ptr(actual) == selected.as_c_str(),
-                "microphone changed unexpectedly"
+                "audio source changed unexpectedly"
             );
+            // A suspended output can legitimately produce no fragments.
+            // Its state and exact endpoint must still be checked.
+            if system {
+                progress = Instant::now();
+            }
             while !interval.stopped() && !take.full() {
                 let mut data = null();
                 let mut bytes = 0;
@@ -754,6 +802,27 @@ mod tests {
         assert_eq!(played(840, 11520, 6144), Some(6144));
         assert_eq!(played(1080, 11520, 11264), Some(11264));
         assert_eq!(played(1100, 11520, 11520), Some(11520));
+    }
+
+    #[test]
+    fn desktop_audio_selects_only_the_monitor_owned_by_the_default_output() -> Result<()> {
+        use super::super::Source;
+        let mut query = Query {
+            sink: Some("output".into()),
+            monitors: vec![("other".into(), "another".into())],
+            ..Default::default()
+        };
+        assert!(query.select(&Source::System).is_err());
+        query.monitors.push(("output".into(), "opaque".into()));
+        query.inputs.default = Some("opaque".into());
+        assert!(query.select(&Source::Microphone(None)).is_err());
+        assert!(
+            query
+                .select(&Source::Microphone(Some("opaque".into())))
+                .is_err()
+        );
+        assert_eq!(query.select(&Source::System)?.as_c_str(), c"opaque");
+        Ok(())
     }
 
     #[test]
