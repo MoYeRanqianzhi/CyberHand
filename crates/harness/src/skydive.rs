@@ -134,6 +134,55 @@ impl Preview {
 }
 
 impl App {
+    // A call can be the only configured model. Keep the user on its
+    // settings path and never render an endpoint's raw error or URL.
+    pub(super) fn skydive_problem(
+        &mut self,
+        events: &ActiveEventLoop,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        let c = &self.controls;
+        let detail = error.to_string();
+        let message = match detail.as_str() {
+            "Skydive safety review timed out" => c.tr(
+                "安全检查超时，已结束 Skydive 通话",
+                "Safety review timed out. Skydive call ended",
+            ),
+            "Skydive microphone unavailable" | "microphone disconnected" => c.tr(
+                "请检查麦克风或使用 /skydive --muted",
+                "Check mic or use /skydive --muted",
+            ),
+            "Skydive system audio unavailable" | "system audio disconnected" => c.tr(
+                "请检查系统声音设备或移除 --system-audio",
+                "Check system audio or omit --system-audio",
+            ),
+            "Skydive authentication failed" => c.tr(
+                "请检查 Skydive 模型的密钥",
+                "Check the Skydive model credential",
+            ),
+            "Skydive refused bidirectional audio" | "Skydive refused screen sharing" => c.tr(
+                "Skydive 对端未接受屏幕或双向音频",
+                "Skydive requires screen and bidirectional audio",
+            ),
+            _ if detail.contains("reload") => c.tr(
+                "Skydive 配置已变更，请用 /reload 重读",
+                "Skydive settings changed. Use /reload",
+            ),
+            _ if detail.contains("API key") || detail.contains("provider key") => c.tr(
+                "请检查 Skydive 密钥环境变量或 auth.json",
+                "Check the Skydive key environment variable or auth.json",
+            ),
+            _ if c.session_format_notice(&error).is_some() => {
+                return self.request_problem(events, error);
+            }
+            _ => c.tr(
+                "Skydive 通话失败，请检查配置、网络和设备",
+                "Skydive call failed. Check settings, network and devices",
+            ),
+        };
+        self.panel(events, Panel::notice(message))
+    }
+
     pub(super) fn skydive_displays(
         &mut self,
         events: &ActiveEventLoop,
@@ -343,6 +392,17 @@ impl App {
             Event::TextAccepted => {
                 sky.sending = false;
                 self.input_mut().accept_skydive();
+            }
+            Event::TextUnconfirmed => {
+                sky.sending = false;
+                if let Some(view) = &mut self.preview {
+                    view.update();
+                    view.notice(
+                        "未收到回执，已暂停操作。重发前请先核对",
+                        "No receipt. Control paused. Check before resending",
+                    );
+                }
+                return Ok(());
             }
             Event::Inspecting => {
                 if let Some(v) = self.preview.as_mut().filter(|v| !v.panel.active()) {

@@ -928,12 +928,15 @@ impl App {
             Signal::Finished(result) => {
                 let admitted = run.admitted;
                 let duplex = run.duplex.is_some();
+                let skydive = run.skydive.is_some();
+                let mut unconfirmed = false;
                 if duplex {
                     self.parked.duplex = None;
                     self.parked.sky = None;
                     if let Some(v) = &mut self.preview {
                         v.input.duplex = None;
-                        if v.input.sky.take().is_some() {
+                        if let Some(call) = v.input.sky.take() {
+                            unconfirmed = call.sending;
                             v.panel = Panel::default();
                             v.window.set_ime_allowed(true);
                         }
@@ -998,9 +1001,22 @@ impl App {
                         Task::Idle
                     });
                 }
-                if let Err(error) = result {
+                if unconfirmed {
+                    // The text is still a literal draft. A disconnect
+                    // cannot establish whether the peer received it.
                     self.engine.resume_after_stop = None;
-                    if !rejected_remote {
+                    self.panel(
+                        events,
+                        Panel::notice(self.controls.tr(
+                            "通话已结束，文字未获回执。重发前请先核对",
+                            "Call ended without a receipt. Check before resending",
+                        )),
+                    )?;
+                } else if let Err(error) = result {
+                    self.engine.resume_after_stop = None;
+                    if skydive {
+                        self.skydive_problem(events, error)?;
+                    } else if !rejected_remote {
                         self.request_problem(events, error)?;
                     }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {

@@ -114,6 +114,8 @@ fn media_track(name: &str, kind: RtpCodecKind, codec: RTCRtpCodec) -> MediaStrea
 }
 
 const STARTUP: Duration = Duration::from_secs(25);
+const TEXT_RECEIPT: Duration = Duration::from_secs(15);
+const SAFETY_REVIEW: Duration = Duration::from_secs(90);
 const MAX_EVENT: usize = 65536;
 
 // Peer-supplied messages and even unknown error codes may contain user
@@ -190,23 +192,19 @@ impl Connection {
         let prefix = format!("[{id}]");
         loop {
             let (_, _, event) = channel.rx.recv().await.context("Skydive channel closed")?;
-            match event["type"].as_str() {
-                Some("computer.commands") => {
-                    for update in event["updates"].as_array().context("missing updates")? {
-                        let command = &update["command"];
-                        if update["op"] == "ready"
-                            && command["type"] == "computer.hangup"
-                            && let Some(text) = command["text"]
-                                .as_str()
-                                .and_then(|s| s.strip_prefix(&prefix))
-                        {
-                            ensure!(text.len() <= super::REPORT_LIMIT, "stop report too long");
-                            return Ok(text.into());
-                        }
+            if event["type"] == "computer.commands" {
+                for update in event["updates"].as_array().context("missing updates")? {
+                    let command = &update["command"];
+                    if update["op"] == "ready"
+                        && command["type"] == "computer.hangup"
+                        && let Some(text) = command["text"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix(&prefix))
+                    {
+                        ensure!(text.len() <= super::REPORT_LIMIT, "stop report too long");
+                        return Ok(text.into());
                     }
                 }
-                Some("session.closed" | "error") => bail!("Skydive closed during stop report"),
-                _ => (),
             }
         }
     }
@@ -350,6 +348,24 @@ impl Packet {
     }
 }
 
+struct Submission {
+    event: String,
+    id: String,
+    sent: Instant,
+}
+
+impl Submission {
+    // Either ID alone can acknowledge the text. When both are supplied
+    // they must describe the same submission, including after a timeout.
+    fn matches(&self, receipt: &Value) -> bool {
+        let a = &receipt["client_event_id"];
+        let b = &receipt["submission_id"];
+        (!a.is_null() || !b.is_null())
+            && (a.is_null() || a == &self.event)
+            && (b.is_null() || b == &self.id)
+    }
+}
+
 async fn events(
     turn: &mut Turn<'_>,
     channel: &mut Channel,
@@ -382,7 +398,7 @@ async fn events(
                     timing.flush(dc).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
-                "computer.commands" | "computer.safety.started" | "session.closed" | "error" => {
+                "computer.commands" | "computer.safety.started" => {
                     bail!("Skydive failed before session creation")
                 }
                 _ => (),
@@ -445,13 +461,29 @@ async fn events(
         if let Some(ui) = &interface {
             state.interval = Duration::from_millis(ui.settings.action_interval_ms);
         }
-        let mut review = None;
-        let mut submitted: Option<(String, String)> = None;
+        let mut review: Option<(String, Instant)> = None;
+        let mut submitted: Option<Submission> = None;
         loop {
             // A held chord cannot outlive a lost source window, changed
             // focus or human takeover while the peer is thinking.
             let (epoch, arrived, v) = tokio::select! {
                 biased;
+                // Use absolute deadlines. A continuous stream of media,
+                // labels or unrelated receipts cannot extend either wait.
+                // A missing safety verdict never grants control, even on
+                // a later local resume or an unrelated successful review.
+                _ = async {
+                    tokio::time::sleep_until((review.as_ref().unwrap().1 + SAFETY_REVIEW).into()).await
+                }, if review.is_some() => bail!("Skydive safety review timed out"),
+                _ = async {
+                    tokio::time::sleep_until((submitted.as_ref().unwrap().sent + TEXT_RECEIPT).into()).await
+                }, if submitted.is_some() => {
+                    submitted = None;
+                    state.interrupt(turn).await?;
+                    state.pause(true)?;
+                    host.as_ref().unwrap().notify(Event::TextUnconfirmed)?;
+                    continue;
+                }
                 control=async {interface.as_mut().unwrap().commands.recv().await}, if interface.is_some() => {
                     match control.context("Skydive controls closed")? {
                         Command::Text(text) => {
@@ -461,14 +493,15 @@ async fn events(
                             let submission = Uuid::new_v4().to_string();
                             send_encoded(dc,json!({"type":"input.text.append","text":text,"source":"typed",
                                 "event_id":id,"submission_id":submission}).to_string()).await?;
-                            submitted = Some((id,submission));
+                            submitted = Some(Submission{event:id,id:submission,sent:Instant::now()});
                         }
                         Command::Interrupt => {
                             state.interrupt(turn).await?;
                             state.pause(true)?;
                             send(dc,json!({"type":"audio_clear"})).await?;
                         }
-                        Command::Resume => state.pause(false)?,
+                        Command::Resume if review.is_none() => state.pause(false)?,
+                        Command::Resume => (),
                         Command::Clear => {
                             state.clear(turn).await?;
                             send_encoded(dc,r#"{"type":"annotations.clear"}"#.into()).await?;
@@ -509,17 +542,7 @@ async fn events(
                         .ok()
                         .context("Skydive history queue full")?;
                 }
-                "input.accepted"
-                    if submitted.as_ref().is_some_and(|(event, submission)| {
-                        // Either ID alone can acknowledge the text. When both
-                        // are supplied they must describe the same submission.
-                        let a = &v["client_event_id"];
-                        let b = &v["submission_id"];
-                        (!a.is_null() || !b.is_null())
-                            && (a.is_null() || a == event)
-                            && (b.is_null() || b == submission)
-                    }) =>
-                {
+                "input.accepted" if submitted.as_ref().is_some_and(|s| s.matches(&v)) => {
                     submitted = None;
                     host.as_ref().unwrap().notify(Event::TextAccepted)?;
                 }
@@ -587,7 +610,6 @@ async fn events(
                     }
                     timing.flush(dc).await?;
                 }
-                "error" | "session.closed" => bail!("{}", terminal(&v)),
                 _ => (),
             }
         }

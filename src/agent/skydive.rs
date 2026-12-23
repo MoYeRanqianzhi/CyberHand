@@ -73,6 +73,9 @@ pub enum Event {
     },
     Paused(bool),
     TextAccepted,
+    /// Delivery is uncertain. Retain the draft for local review and
+    /// never enqueue it again without an explicit user gesture.
+    TextUnconfirmed,
     Review(bool),
     Inspecting,
     Confirm {
@@ -290,8 +293,10 @@ impl Host {
         tokio::select! {
             biased;
             _ = cancelled => false,
-            response = tokio::time::timeout(Duration::from_secs(90),answer) =>
-                matches!(response, Ok(Ok(Ok(Answer::Choice(1))))),
+            // Prefer expiry if both a delayed UI answer and the timer
+            // are ready on the same poll after a stalled event loop.
+            _ = tokio::time::sleep(Duration::from_secs(90)) => false,
+            response = answer => matches!(response, Ok(Ok(Answer::Choice(1)))),
         }
     }
 }

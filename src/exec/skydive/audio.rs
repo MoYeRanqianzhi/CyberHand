@@ -63,13 +63,17 @@ impl Loopback {
 
     fn refresh(&mut self, mixed: bool) -> Result<bool> {
         let active = *self.enabled.borrow_and_update();
-        if self.running != Some(active) {
+        // A failed start can still own a native capture handle.
+        // Arm cleanup before opening, just as for the primary mic.
+        let previous = self.running.replace(active);
+        if previous != Some(active) {
             if active {
-                self.device.start()?;
-            } else if self.running == Some(true) {
+                self.device
+                    .start()
+                    .context("Skydive system audio unavailable")?;
+            } else if previous == Some(true) {
                 self.device.stop();
             }
-            self.running = Some(active);
             self.host.notify(Event::SystemAudio { active, mixed })?;
         }
         Ok(active)
@@ -340,7 +344,7 @@ impl Audio {
             let live = *microphone.borrow_and_update();
             if opened != Some(live) {
                 if live {
-                    active.0.start()?;
+                    active.0.start().context("Skydive microphone unavailable")?;
                 } else if opened == Some(true) {
                     active.0.mute();
                 }
@@ -503,6 +507,31 @@ async fn transmit(
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[test]
+    fn failed_system_audio_start_releases_partial_device_without_announcing_it() {
+        use crate::agent::skydive::Interface;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Unavailable(Arc<AtomicUsize>);
+        impl SystemAudio for Unavailable {
+            fn start(&mut self) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                bail!("endpoint disappeared")
+            }
+            fn poll(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<Block>> {
+                panic!("read from a failed output capture")
+            }
+            fn stop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let (_control, ui) = Interface::new(false, |_| panic!("announced an inactive source"));
+        let mut source = Loopback::new(Box::new(Unavailable(active.clone())), ui.system, ui.host);
+        assert!(source.refresh(false).is_err());
+        drop(source);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
 
     #[tokio::test]
     async fn restore_an_adjacent_pair_across_wrap_and_bound_the_last_gap() -> Result<()> {

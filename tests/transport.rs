@@ -2434,6 +2434,146 @@ mod skydive_call {
         Ok(())
     }
 
+    // Exercise actual deadlines over the ordered channel. An unanswered
+    // confirmation must expire while video continues, even if a local
+    // window keeps its one-shot sender alive beyond the deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "captures an idle test desktop for the real 15s and two 90s deadlines"]
+    async fn skydive_missing_receipts_and_late_approval_never_resume_control() -> Result<()> {
+        use cyberhand::agent::{
+            interaction::Answer,
+            skydive::{Command, Event as CallEvent, Interface},
+        };
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        let (controls, interface) =
+            Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let drive = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            let dc = &peer.dc;
+            ensure!(matches!(notices.recv().await, Some(CallEvent::Connected)));
+            ensure!(matches!(notices.recv().await, Some(CallEvent::Sharing(_))));
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Microphone(false))
+            ));
+            peer.video.recv().await.context("missing first picture")?;
+            controls.send(Command::Text("first".into()))?;
+            let old = peer.rx.recv().await.context("missing text")?;
+            ensure!(old["text"] == "first");
+            let clock = std::time::Instant::now();
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::TextUnconfirmed)
+            ));
+            ensure!(clock.elapsed() >= Duration::from_secs(14));
+            ensure!(peer.rx.try_recv().is_err(), "resent unacknowledged input");
+            controls.send(Command::Text("next".into()))?;
+            let new = peer.rx.recv().await.context("missing second message")?;
+            ensure!(new["text"] == "next");
+            let acknowledge = |msg: &Value| {
+                json!({"type":"input.accepted","client_event_id":msg["event_id"]}).to_string()
+            };
+            dc.send_text(acknowledge(&old)).await?;
+            let probe = |id: &str| {
+                json!({"type":"computer.commands","updates":[
+                    {"id":id,"op":"ready","command":{"type":"computer.wait","ms":1}}
+                ]})
+                .to_string()
+            };
+            dc.send_text(probe("early")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(
+                notices.try_recv().is_err(),
+                "late receipt cleared a new draft"
+            );
+            dc.send_text(acknowledge(&new)).await?;
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::TextAccepted)
+            ));
+            controls.send(Command::Resume)?;
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Paused(false))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"local","op":"ready","command":{"type":"computer.confirm","title":"Proceed?"}},{"id":"tail","op":"ready","command":{"type":"computer.wait","ms":1}}]}"#).await?;
+            let Some(CallEvent::Confirm { reply, .. }) = notices.recv().await else {
+                anyhow::bail!("no local confirmation")
+            };
+            let clock = std::time::Instant::now();
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::DismissConfirmation)
+            ));
+            ensure!(clock.elapsed() >= Duration::from_secs(89));
+            ensure!(reply.send(Ok(Answer::Choice(1))).is_err());
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            let denied = peer.rx.recv().await.context("no failure receipt")?;
+            ensure!(
+                denied["results"][0]["status"] == "failed"
+                    && denied["results"][1]["code"] == "cancelled"
+            );
+            while peer.video.try_recv().is_ok() {}
+            peer.video
+                .recv()
+                .await
+                .context("video stalled during question")?;
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"absent"}"#)
+                .await?;
+            ensure!(matches!(
+                notices.recv().await,
+                Some(CallEvent::Review(true))
+            ));
+            let clock = std::time::Instant::now();
+            controls.send(Command::Resume)?;
+            dc.send_text(probe("during-review")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(
+                notices.recv().await.is_none(),
+                "resume escaped an open safety review"
+            );
+            ensure!(clock.elapsed() >= Duration::from_secs(89));
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (outcome, served) = timeout(Duration::from_secs(220), async {
+            tokio::join!(client, drive)
+        })
+        .await
+        .context("an unanswered request stalled the call")?;
+        served?;
+        ensure!(
+            outcome
+                .unwrap_err()
+                .to_string()
+                .contains("safety review timed out")
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "uses an idle test desktop and a loopback WebRTC peer"]
     async fn skydive_text_mic_approval_and_review_share_one_connection() -> Result<()> {
