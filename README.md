@@ -1746,7 +1746,7 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" taskset -c 0,2,4,6 python3 tests
 
 推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 和 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。两端还会在工作区外构建[核心库文档](crates/computer-use/README.md)中的 Rust 示例，核对依赖和动态链接。Linux 会在隔离桌面中运行该示例，检查同一任务连续两次截图只在内存中传递。CI 还会用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中验证单次操作、常驻服务、用户接管、GTK 无障碍、双屏坐标、视频解码和关闭共享内存后的采集。模型回环在本地运行，无需密钥。真实 Windows 桌面和 UI Automation 需按上面的测试说明单独验证。
 
-在 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml) 选择要验证的分支并点击 `Run workflow`，或运行 `gh workflow run release.yml --ref 分支名` 预演。手动预演只检查发布和安装流程。它会校验七个 crate 的依赖和源码包，在 Windows 和 Linux 上测试 Cargo、npm 和直接安装的三种组件组合，验证长短命令、离线 Skill、空 `PATH` 启动和动态依赖。可在 Artifacts 下载 `release-assets` 和 `release-npm`。手动运行不会创建标签、发布软件或申请发布凭据。推送版本标签时，发布还需通过该提交的完整 CI。
+推送版本标签会自动触发 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml)。工作流对标签指向的提交运行完整 CI，并从七个 crate 的源码包构建项目。Windows 和 Linux 上的安装测试覆盖 Cargo、npm 和安装脚本，分别验证只装 CLI、只装 Harness 和同时安装两者。检查通过后，工作流先向两个注册表发布，再创建 GitHub Release。
 
 两个注册表都需要**逐包**配置可信发布，包括各自的 `cyberhand` 合装包。发布者使用 GitHub Actions 仓库 `MoYeRanqianzhi/CyberHand`、工作流文件名 `release.yml` 和环境 `release`。该环境只允许 `v*` 标签。CI 通过 OIDC 换取临时权限，无需保存注册表令牌。
 
@@ -1761,16 +1761,17 @@ crates.io 按依赖顺序发布七个源码包。四个库为 `cyberhand-config`
 
 工作流使用显式编译目标，将构建脚本和过程宏保留在宿主指令集。每个档位都检查可执行文件架构、动态依赖和 JPEG 编译选项。构建机只运行受支持的档位，日志会注明哪些更高档位只做了静态检查。安装测试验证自动选档、手动指定和拒绝不兼容档位。
 
-新增包在首次自动发布前需完成注册和绑定。为每个 npm 包勾选允许 `npm publish`，按 [npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry) 在配置创建后两天内通过该配置成功发布一次。手动预演不会激活绑定。
+新增包在首次自动发布前需完成注册和绑定。为每个 npm 包勾选允许 `npm publish`，按 [npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry) 在配置创建后两天内通过该配置成功发布一次。
 
-正式发布前，同步更新根目录 `Cargo.toml` 中的 `workspace.package.version` 和 `workspace.dependencies` 中的精确版本，用 `cargo check --workspace` 更新 `Cargo.lock`。npm 包版本从同一版本号生成。确认目标提交通过预演后才推送版本标签。下面的命令以 `0.1.0` 为例，会触发正式发布。
+发布时，同步更新根目录 `Cargo.toml` 中的 `workspace.package.version` 和 `workspace.dependencies` 中的精确版本，以及 README 和[安装指南](.agents/skills/cyberhand-install/SKILL.md)中的版本号。运行 `cargo check --workspace` 和 `cargo check --manifest-path crates/computer-use-ffi/Cargo.toml` 更新两份锁文件。npm 包版本从工作区版本号生成。提交改动后，直接推送 `main` 和对应的附注标签。下面以 `0.1.0` 为例。
 
 ```sh
+git push origin main
 git tag -a v0.1.0 -m "CyberHand v0.1.0"
 git push origin refs/tags/v0.1.0
 ```
 
-标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。仅推送匹配的标签且检查通过后，工作流才按依赖顺序发布 crate，并将验证过的 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。部分发布后重试时，已存在版本必须与预演的校验值匹配。
+标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。工作流按依赖顺序发布 crate，并将 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。部分发布后重试时，只有校验值与本次构建一致的已发布包才会被跳过。
 
 两个注册表都成功后，GitHub Release 会提供 23 个独立文件。Windows 和 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `CyberHand.ico`、`LICENSE.txt` 和 `SHA256SUMS`。各档共用一份可选的 [Windows 快捷方式图标](.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon)。全部下载链接见[安装指南](.agents/skills/cyberhand-install/SKILL.md#downloads)。
 

@@ -113,10 +113,6 @@ def check_executable(binary):
                                            env=env, cwd=tmp, timeout=15).strip()
         version = run("--version")
         print(binary.name, version, "system imports:", ", ".join(sorted(imports)))
-        # A manual release rehearsal checks installation only. Keep command
-        # parsing and IPC checks in CI and on the tag used for publication.
-        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            return version
         if binary.stem == "cyberhand-harness":
             # Help exits before initializing the tray or GPU.
             if "--background" not in run("--help"):

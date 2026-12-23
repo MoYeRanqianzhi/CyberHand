@@ -3,8 +3,6 @@ name: Release
 on:
   push:
     tags: ['v*']
-  # Manual runs rehearse packaging and installation without publishing.
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,7 +41,7 @@ jobs:
             echo "::error::Unsupported CyberHand release version"
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+          if [[ "$GITHUB_REF" != "refs/tags/$tag" ]]; then
             echo "::error::Expected the tag $tag from Cargo.toml"
             exit 1
           fi
@@ -55,14 +53,12 @@ jobs:
           fi
 
   checks:
-    # Keep the full application suite on the exact commit being published.
-    # Manual rehearsals only need the distribution and installation jobs.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # A tag can point to a commit that never ran the main branch checks.
     needs: version
     uses: ./.github/workflows/ci.yml
 
   crates:
-    name: Rehearse crates.io publication
+    name: Build and checksum source packages
     needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -74,11 +70,13 @@ jobs:
       - name: Build the packaged sources in dependency order
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable publish --workspace --locked --dry-run
-          cd target/package/tmp-crate
+          # Build from the archives without registry credentials. Missing
+          # files can go unnoticed when compiling from the checkout alone.
+          cargo +stable package --workspace --locked
+          cd target/package
           files=(*.crate)
           test "${#files[@]}" -eq 7
-          sha256sum "${files[@]}" > ../crates.sha256
+          sha256sum "${files[@]}" > crates.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crate-checksums
@@ -249,7 +247,6 @@ jobs:
       - name: Checksum native downloads and pack matching npm tarballs
         env:
           TAG: ${{ needs.version.outputs.tag }}
-          NPM_TAG: ${{ needs.version.outputs.npm_tag }}
         run: |
           cp install.sh install.ps1 target/dist/
           # One release notice accompanies all independent downloads.
@@ -267,10 +264,7 @@ jobs:
           cd target/dist
           files=(*.tgz)
           test "${#files[@]}" -eq 21
-          for file in "${files[@]}"; do
-            npm publish "./$file" --access public --tag "$NPM_TAG" --ignore-scripts --dry-run
-          done
-          sha512sum -- *.tgz > npm.sha512
+          sha512sum -- "${files[@]}" > npm.sha512
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
@@ -348,11 +342,13 @@ jobs:
         with:
           name: crate-checksums
           path: target
-      - name: Match the archives verified by the unprivileged rehearsal
+      - name: Match source packages before requesting registry credentials
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable publish --workspace --locked --no-verify --dry-run
-          (cd target/package/tmp-crate && sha256sum --check --strict ../../crates.sha256)
+          # Cargo publishes from source. Only the hashes cross the job
+          # boundary, so compare the rebuilt archives without compiling twice.
+          cargo +stable package --workspace --locked --no-verify
+          (cd target/package && sha256sum --check --strict ../crates.sha256)
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
         id: auth
       - name: Publish unpublished crates in dependency order
@@ -425,8 +421,7 @@ jobs:
           done
 
   publish:
-    # Only this job can write to the repository. It never checks out or
-    # runs project code, and a manual dispatch cannot publish even on a tag.
+    # Keep repository write access separate from jobs that run project code.
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [version, publish-crates, publish-npm]
     runs-on: ubuntu-24.04
