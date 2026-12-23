@@ -35,7 +35,7 @@ EN = {
     "tag": "Give AI a hand.",
     "see.speed": "Sees your whole screen in {20 ms}.",
     "see.names": "Knows every control {by name}.",
-    "see.note": "20.38 ms median on Windows for a 2560 × 1600 display over a persistent connection, including JPEG encoding and the disk write.",
+    "see.note": "20.38 ms median on Windows at 2560 × 1600 over a persistent connection, JPEG encoding and disk write included.",
     "verbs": ["Click.", "Drag.", "Type.", "Draw."],
     "paint": "It painted this. {Stroke by stroke}.",
     "ask.key": "Press {Alt + X}.",

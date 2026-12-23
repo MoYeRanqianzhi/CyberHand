@@ -43,7 +43,7 @@ class Title:
 
 
 TITLES = {
-    "see": [Title("see.speed", 62, 214), Title("see.names", 246, 414), Title("see.note", 92, 214, y=1040, size=20, weight=450, alpha=0.62)],
+    "see": [Title("see.speed", 62, 214), Title("see.names", 246, 414), Title("see.note", 100, 214, y=1051, size=20, weight=450, alpha=0.62)],
     "paint": [Title("paint", 118, 230)],
     "ask": [Title("ask.key", 2, 62, ink=LIGHT), Title("ask.say", 92, 330, ink=LIGHT)],
     "prism": [Title("prism", 34, 132, x=150, y=900, align="left", ink=LIGHT, accent="crew")],
@@ -159,7 +159,7 @@ def tags(lang):
     return [(ROLES[lang][parts[k]["role"]], parts[k]["name"], when[k], track[k]) for k in TOUR]
 
 
-OFFSET = {"head": (-20, -62), "nav1": (-60, -58), "field": (18, -54), "chart": (30, -46), "volume": (34, 40), "live": (40, 4), "check1": (44, -14), "ghost": (-44, -64), "send": (58, -26)}
+OFFSET = {"head": (-20, -62), "nav1": (-60, -58), "field": (18, -54), "chart": (30, -46), "volume": (34, 40), "live": (40, 4), "check1": (44, -14), "ghost": (-44, -64), "send": (62, -8)}
 
 
 def draw_tags(canvas, lang, frame):
