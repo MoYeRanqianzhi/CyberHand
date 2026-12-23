@@ -2,7 +2,7 @@
 
 ## Control the running instance
 
-Use `cyberhand-harness` or its installed alias `chh` under the same user, desktop and `CYBERHAND_HOME`. From the app's own shell tool, invoke `"$CYBERHAND_HARNESS_EXE" status` on Linux or `& $env:CYBERHAND_HARNESS_EXE status | Out-Host` in PowerShell. This works without an installed alias.
+Use `cyberhand-harness` or its installed alias `chh` under the same user, desktop and `CYBERHAND_HOME`. From the app's own shell tool, invoke `"$CYBERHAND_HARNESS_EXE" status` in Bash or sh, `& $env:CYBERHAND_HARNESS_EXE status | Out-Host` in PowerShell or `"%CYBERHAND_HARNESS_EXE%" status` in cmd. This works without an installed alias.
 
 | Arguments | Effect |
 | --- | --- |

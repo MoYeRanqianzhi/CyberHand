@@ -1,6 +1,7 @@
 use anyhow::Result;
 use cyberhand_config::{
-    Api, AsrApi, Config, Cursor, FileAccess, Input, LanguageApi, Modality::*, Route, TtsApi, Vision,
+    Api, AsrApi, Config, Cursor, FileAccess, Input, LanguageApi, Modality::*, Route, ShellProgram,
+    TtsApi, Vision,
 };
 use std::fs;
 use tempfile::tempdir;
@@ -19,11 +20,12 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     assert!(settings.agent.shell && settings.agent.model.is_empty());
     assert_eq!(settings.agent.max_subagents, 4);
     assert_eq!(settings.agent.file_access, FileAccess::Full);
+    assert_eq!(settings.agent.shell_program, ShellProgram::Auto);
     assert_eq!(settings.agent.skills, [home.join("skills")]);
     fs::write(
         &config,
         r#"{"agent":{"model":"lab/main","shell":false,"max_subagents":0,
-        "file_access":"workspace",
+        "file_access":"workspace","shell_program":"git-bash",
         "search":{"base_url":"https://example.org/v1/tools","api_key_env":"KEY"},
         "mcp":{"docs":{"command":"docs"}}}}"#,
     )?;
@@ -36,6 +38,7 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     assert!(!settings.agent.shell && settings.exec.model.is_empty());
     assert_eq!(settings.agent.max_subagents, 0);
     assert_eq!(settings.agent.file_access, FileAccess::Workspace);
+    assert_eq!(settings.agent.shell_program, ShellProgram::GitBash);
     assert!(settings.models[&settings.agent.model].web_search);
     assert!(!settings.models["lab/fast"].web_search);
     assert!(settings.agent.mcp["docs"].args.is_empty());
@@ -47,11 +50,24 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
         r#"{"max_subagents":-1}"#,
         r#"{"max_subagents":1.5}"#,
         r#"{"file_access":"any"}"#,
+        r#"{"shell_program":"pwsh -NoProfile"}"#,
+        r#"{"shell_program":"./bin/sh"}"#,
+        r#"{"shell_program":""}"#,
         r#"{"skills": [""]}"#,
     ] {
         fs::write(&config, format!(r#"{{"agent":{invalid}}}"#))?;
         assert!(Config::read(home).is_err());
     }
+    // Resolving a model catalog must work before an interpreter is installed.
+    let path = home.join("custom shell");
+    fs::write(
+        &config,
+        serde_json::json!({"agent":{"shell_program":path}}).to_string(),
+    )?;
+    assert_eq!(
+        Config::read(home)?.agent.shell_program,
+        ShellProgram::Path(path)
+    );
     Ok(())
 }
 

@@ -83,6 +83,46 @@ pub enum FileAccess {
     Workspace,
 }
 
+/// Configuration parsing never searches PATH or starts a process. A custom
+/// interpreter is a path, never a command line containing extra arguments.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum ShellProgram {
+    #[default]
+    Auto,
+    GitBash,
+    Pwsh,
+    PowerShell,
+    Cmd,
+    Bash,
+    Sh,
+    Path(PathBuf),
+}
+
+impl TryFrom<String> for ShellProgram {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Ok(match value.as_str() {
+            "auto" => Self::Auto,
+            "git-bash" => Self::GitBash,
+            "pwsh" => Self::Pwsh,
+            "powershell" => Self::PowerShell,
+            "cmd" => Self::Cmd,
+            "bash" => Self::Bash,
+            "sh" => Self::Sh,
+            path if Path::new(path).is_absolute() && !path.contains(['\0', '\r', '\n']) => {
+                Self::Path(value.into())
+            }
+            _ => {
+                return Err(
+                    "agent.shell_program must be auto, git-bash, pwsh, powershell, cmd, bash, sh or an absolute executable path",
+                );
+            }
+        })
+    }
+}
+
 /// No implicit choice of main model. In particular, a desktop-only profile
 /// need not have permission to receive the main conversation.
 #[derive(Deserialize)]
@@ -91,6 +131,7 @@ pub struct Agent {
     pub model: String,
     pub effort: Option<String>,
     pub shell: bool,
+    pub shell_program: ShellProgram,
     pub file_access: FileAccess,
     /// One limit for all live descendants of a request. Zero disables
     /// delegation without affecting shell or desktop background jobs.
@@ -107,6 +148,7 @@ impl Default for Agent {
             model: String::new(),
             effort: None,
             shell: true,
+            shell_program: ShellProgram::Auto,
             file_access: FileAccess::Full,
             max_subagents: 4,
             search: None,

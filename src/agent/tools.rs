@@ -178,10 +178,10 @@ impl super::prompt::Setup<'_> {
                 &["action"],
             ));
         }
-        if self.config.agent.shell {
+        if self.shell.is_some() {
             tools.push(tool(
                 "shell",
-                "Execute a shell command in the session workspace and return its output and exit code. Desktop control and capture are reserved for CyberHand computer tools.",
+                "Run a command with the shell listed in the environment. The starting directory is the session workspace. The process has the user's OS permissions. Desktop control and capture use CyberHand computer tools.",
                 json!({"command":s,"background":background,"timeout_s":{"type":"integer","minimum":1,"maximum":u32::MAX,"default":shell::DEFAULT_SECONDS,"description":"Execution deadline in seconds, including in the background. Set a larger value for long commands."}}),
                 &["command"],
             ));
@@ -388,11 +388,14 @@ impl Host {
             "subagent" if env.config.agent.max_subagents > 0 => self.child(&call.id, args).await,
             "wait" => self.wait(args).await,
             "stop" => self.stop(args).await,
-            "shell" if env.config.agent.shell => {
+            "shell" => {
+                let Some(program) = &env.shell else {
+                    bail!("shell is disabled");
+                };
                 if background {
                     self.capacity("shell")?;
                 }
-                let work = shell::start(&env.root, env.harness, args)?;
+                let work = shell::start(program, &env.root, env.harness, args)?;
                 Ok(self.launch("shell", background, None, work)?.result().await)
             }
             "mcp" => {

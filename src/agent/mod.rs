@@ -160,6 +160,9 @@ impl Message {
 
 struct Environment {
     config: Config,
+    // Pin the interpreter once so nested agents, prompts and every command
+    // agree even if the installed shells change during a long request.
+    shell: Option<PathBuf>,
     home: PathBuf,
     root: PathBuf,
     // A request and its children share one snapshot. Resuming the conversation
@@ -914,6 +917,7 @@ async fn run_request(
             .flatten()
     });
     config.agent.shell &= !options.no_shell;
+    let shell = shell::resolve(&config.agent)?;
     let home = std::path::absolute(home)?;
     let request = message.describe(ui.is_some())?;
     let has_text = message
@@ -1005,6 +1009,7 @@ async fn run_request(
         skills,
         harness,
         home,
+        shell,
         config,
         stopped,
         desktop_started: Notify::new(),

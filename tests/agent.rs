@@ -190,6 +190,17 @@ impl Request {
     fn is_main(&self) -> bool {
         self.journal().file_stem() == self.workspace().file_name()
     }
+    // Exercise the interpreter selected for this host. A fast syntax error
+    // would let a cancellation test pass without ever blocking a command.
+    fn delay(&self) -> &'static str {
+        let path = self.location("Shell: ");
+        let name = path.file_stem().unwrap();
+        if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh") {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "/bin/sleep 30"
+        }
+    }
     fn tail(&self) -> &[Value] {
         let messages = self.body["messages"]
             .as_array()
@@ -453,10 +464,7 @@ async fn the_editor_can_cancel_a_foreground_tool_without_stopping_its_parent() -
     );
     let model = async {
         let first = peer.request().await?;
-        #[cfg(windows)]
-        let command = "Start-Sleep -Seconds 20";
-        #[cfg(unix)]
-        let command = "/bin/sleep 20";
+        let command = first.delay();
         first
             .calls(&[("shell", json!({"command":command}))])
             .await?;
@@ -691,11 +699,7 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         let request = peer.request().await?;
         assert!(request.body.to_string().contains("finished"));
         assert!(request.has("show") && !request.has("speak"));
-        let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
-        } else {
-            "/bin/sleep 30"
-        };
+        let command = request.delay();
         request
             .calls(&[("shell", json!({"command":command,"background":true}))])
             .await?;
@@ -3597,8 +3601,120 @@ async fn nested_workers_share_slots_and_stop_drains_the_branch_before_reuse() ->
 }
 
 #[tokio::test]
+async fn selected_shell_matches_the_prompt_and_runs_a_failing_script_once() -> Result<()> {
+    let p = Peer::new().await?;
+    let mut cases = vec![("auto".to_owned(), None)];
+    #[cfg(windows)]
+    {
+        cases.push(("cmd".into(), Some("cmd")));
+        cases.push(("powershell".into(), Some("powershell")));
+        // CI machines need not have the optional PowerShell 7 or Git for
+        // Windows installations. The CLI fixture inherits an empty PATH.
+        if [
+            ("ProgramFiles", r"PowerShell\7\pwsh.exe"),
+            ("LOCALAPPDATA", r"Microsoft\WindowsApps\pwsh.exe"),
+        ]
+        .iter()
+        .any(|(dir, path)| {
+            std::env::var_os(dir).is_some_and(|d| PathBuf::from(d).join(path).is_file())
+        }) {
+            cases.push(("pwsh".into(), Some("pwsh")));
+        }
+    }
+    #[cfg(unix)]
+    {
+        cases.push(("sh".into(), Some("sh")));
+        if std::path::Path::new("/bin/bash").is_file() {
+            cases.push(("bash".into(), Some("bash")));
+        }
+    }
+    // Reuse the discovered absolute path as a custom interpreter. This
+    // also covers installations with spaces in their directory names.
+    let mut index = 0;
+    while index < cases.len() {
+        let (setting, expected) = cases[index].clone();
+        p.configure(json!({"model":"local/main","shell_program":setting}))?;
+        let proc = p.start(&["shell syntax"], None).await?;
+        let r = p.request().await?;
+        let path = r.location("Shell: ");
+        assert!(path.is_absolute() && path.is_file());
+        let name = path
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if let Some(expected) = expected {
+            assert_eq!(name, expected);
+        }
+        if index == 0 {
+            cases.push((path.to_str().unwrap().to_owned(), None));
+            #[cfg(windows)]
+            if name == "bash" {
+                cases.push(("git-bash".into(), Some("bash")));
+                cases.push(("bash".into(), Some("bash")));
+                cases.push(("sh".into(), Some("sh")));
+            }
+            #[cfg(unix)]
+            if std::path::Path::new("/bin/bash").is_file() {
+                assert_eq!(name, "bash");
+            }
+        }
+        println!("{setting} -> {}", path.display());
+        let command = match name.as_str() {
+            "bash" | "sh" => {
+                r#"printf '%s\n' "one two" >> "effect mark.txt"; read -r value < "effect mark.txt"; printf '%s\n' "$value"; exit 7"#
+            }
+            "cmd" => r#"echo one two>>"effect mark.txt" & type "effect mark.txt" & exit /b 7"#,
+            "powershell" | "pwsh" => {
+                r#"Add-Content -Encoding ascii -Path "effect mark.txt" -Value "one two"; Get-Content "effect mark.txt"; exit 7"#
+            }
+            _ => anyhow::bail!("unexpected shell {}", path.display()),
+        };
+        let marker = r.workspace().join("effect mark.txt");
+        r.calls(&[("shell", json!({"command":command}))]).await?;
+        let r = p.request().await?;
+        let output = r.last()?;
+        assert_eq!(output["status"], "failed", "{setting}: {output}");
+        assert_eq!(output["exit_code"], 7, "{setting}: {output}");
+        assert_eq!(
+            output["stdout"].as_str().unwrap().trim(),
+            "one two",
+            "{setting}: {output}"
+        );
+        assert_eq!(fs::read_to_string(marker)?.trim(), "one two");
+        r.handoff("checked").await?;
+        end(proc, true).await?;
+        index += 1;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_explicit_interpreter_never_falls_back_or_blocks_no_shell() -> Result<()> {
+    let p = Peer::new().await?;
+    let absent = p.root.path().join("missing shell.exe");
+    p.configure(json!({"model":"local/main","shell_program":absent}))?;
+    let error = end(p.start(&["check"], None).await?, false).await?;
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing shell.exe")
+    );
+    let proc = p.start(&["--no-shell", "check"], None).await?;
+    let r = p.request().await?;
+    assert!(!r.has("shell") && !r.system().contains("Shell: "));
+    r.handoff("skipped").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn wait_wakes_on_any_job_and_stop_only_cancels_its_own_tree() -> Result<()> {
     let p = Peer::new().await?;
+    // This fixture starts a second copy of Windows PowerShell via $PSHOME.
+    #[cfg(windows)]
+    p.configure(json!({"model":"local/main","shell_program":"powershell"}))?;
     let proc = p.start(&["manage work"], None).await?;
     let r = p.request().await?;
     let root = r.workspace();
@@ -3706,11 +3822,7 @@ async fn background_timeout_and_automatic_delivery_are_single_use() -> Result<()
     let p = Peer::new().await?;
     let proc = p.start(&["watch commands"], None).await?;
     let r = p.request().await?;
-    let delay = if cfg!(windows) {
-        "Start-Sleep -Seconds 8"
-    } else {
-        "/bin/sleep 8"
-    };
+    let delay = r.delay();
     r.calls(&[
         (
             "shell",
@@ -3941,6 +4053,9 @@ async fn resumed_parent_and_new_workers_use_only_the_current_shell_and_mcp_grant
             (two, one)
         };
         assert!(parent.has("subagent") && worker.has("subagent"));
+        if shell {
+            assert_eq!(parent.location("Shell: "), worker.location("Shell: "));
+        }
         assert_eq!(parent.workspace(), worker.workspace());
         parent.calls(&[("wait", json!({}))]).await?;
         let worker = exercise(&p, worker, &format!("worker-{index}"), shell, mcp).await?;

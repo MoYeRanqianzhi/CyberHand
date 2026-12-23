@@ -2,10 +2,17 @@
 //! Cancelling the future must also stop children still holding an output
 //! pipe after the shell itself has already exited.
 use super::{Output, files::workspace};
+use crate::config::{Agent, ShellProgram};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{num::NonZeroU32, path::Path, process::Stdio, time::Duration};
+use std::{
+    env,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
@@ -13,6 +20,87 @@ use tokio::{
 };
 
 pub(super) const DEFAULT_SECONDS: u32 = 60;
+
+/// Resolve without running discovery commands. Only auto may choose a
+/// different interpreter, and only before any script could have run.
+/// The path itself is the stable contract with the model and its workers.
+pub(super) fn resolve(agent: &Agent) -> Result<Option<PathBuf>> {
+    if !agent.shell {
+        return Ok(None);
+    }
+    let program = &agent.shell_program;
+    let path = match program {
+        ShellProgram::Path(path) => {
+            ensure!(available(path), "agent.shell_program is not an executable file: {}", path.display());
+            path.clone()
+        }
+        _ => platform::find(program).with_context(|| {
+            format!("agent.shell_program {program:?} is unavailable. Select an installed shell or disable the shell tool.")
+        })?,
+    };
+    Ok(Some(path))
+}
+
+fn available(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        // Retain the public name of a Windows app execution alias. Its
+        // canonical package path can differ from the launchable name.
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && path.is_file()
+    }
+}
+
+fn search_path(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    // Empty and relative PATH entries would let a file in the launch
+    // directory silently determine which program receives a model script.
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .filter(|dir| dir.is_absolute())
+        .map(move |dir| dir.join(name))
+        .filter(|path| available(path))
+}
+
+fn command(program: &Path, script: &str) -> Command {
+    let mut cmd = Command::new(program);
+    platform::prepare(&mut cmd);
+    // Identify the command-line grammar from the selected executable,
+    // including explicit paths. Never interpolate a working directory or
+    // other host data into the model's script.
+    let name = program.file_stem().unwrap_or_default();
+    if name.eq_ignore_ascii_case("pwsh") || name.eq_ignore_ascii_case("powershell") {
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ]);
+        return cmd;
+    }
+    #[cfg(windows)]
+    if name.eq_ignore_ascii_case("cmd") {
+        // cmd parses the rest of the command line after /c as one script.
+        // /s strips the outer quotes, preserving the script's own quotes
+        // and redirections. /d avoids running unrelated AutoRun commands.
+        cmd.args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{script}\""));
+        return cmd;
+    }
+    cmd.args(["-c", script]);
+    cmd
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +117,7 @@ fn default_timeout() -> NonZeroU32 {
 /// Launch before issuing a running receipt. Startup errors are synchronous
 /// and the same wall-clock budget covers foreground and background work.
 pub(super) fn start(
+    program: &Path,
     root: &Path,
     harness: bool,
     args: Value,
@@ -38,7 +127,7 @@ pub(super) fn start(
     let dir = workspace(root)?;
     let seconds = args.timeout_s.get();
     let deadline = Instant::now() + Duration::from_secs(seconds.into());
-    let mut command = platform::command(&args.command)?;
+    let mut command = command(program, &args.command);
     // A shortcut launch need not inherit a PATH containing the app. Use
     // the actual executable as a separate environment value, never script
     // interpolation or a persistent change to the user's shell profile.
@@ -51,8 +140,18 @@ pub(super) fn start(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let group = platform::Group::attach(&child)?;
+    // Tool receipts render the outer error. Include the OS detail there
+    // to distinguish a missing executable, a policy denial and a job error
+    // without echoing a potentially private command line.
+    let mut child = command
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot start shell {}: {e}", program.display()))?;
+    let group = platform::Group::attach(&child).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot manage shell process tree for {}: {e:#}",
+            program.display()
+        )
+    })?;
     Ok(async move {
         // Leave the leader unreaped while its pipes are open. Its process
         // group number then cannot be reused by an unrelated Unix process.
@@ -102,10 +201,27 @@ async fn collect(mut reader: impl AsyncRead + Unpin) -> Result<String> {
 mod platform {
     use super::*;
 
-    pub(super) fn command(script: &str) -> Result<Command> {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.process_group(0).args(["-c", script]);
-        Ok(cmd)
+    fn installed(name: &str) -> Option<PathBuf> {
+        ["/bin", "/usr/bin"]
+            .into_iter()
+            .map(|dir| Path::new(dir).join(name))
+            .find(|p| available(p))
+            .or_else(|| search_path(name).next())
+    }
+
+    pub(super) fn find(program: &ShellProgram) -> Option<PathBuf> {
+        match program {
+            ShellProgram::Auto => installed("bash").or_else(|| installed("sh")),
+            ShellProgram::Bash => installed("bash"),
+            ShellProgram::Sh => installed("sh"),
+            ShellProgram::Pwsh => installed("pwsh"),
+            ShellProgram::PowerShell => installed("powershell"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn prepare(cmd: &mut Command) {
+        cmd.process_group(0);
     }
 
     pub(super) struct Group(Option<libc::pid_t>);
@@ -138,9 +254,12 @@ mod platform {
 mod platform {
     use super::*;
     use std::{
+        ffi::OsString,
         io,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        path::PathBuf,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
         ptr::null,
     };
     use windows_sys::Win32::{
@@ -155,21 +274,118 @@ mod platform {
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
                 SetInformationJobObject,
             },
+            Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{
                 CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
             },
         },
     };
 
-    pub(super) fn command(script: &str) -> Result<Command> {
-        let system = std::env::var_os("SystemRoot").context("missing Windows system directory")?;
-        let mut cmd = Command::new(
-            PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
+    fn git_installation(key: HKEY) -> Option<PathBuf> {
+        // Git for Windows records custom installation roots even when
+        // the desktop application inherited no developer PATH at all.
+        let mut buffer = [0u16; 1024];
+        let mut bytes = size_of_val(&buffer) as u32;
+        // Both strings are static. RegGetValueW bounds the REG_SZ write in
+        // bytes and supplies a terminator on success.
+        let status = unsafe {
+            RegGetValueW(
+                key,
+                windows_sys::core::w!(r"SOFTWARE\GitForWindows"),
+                windows_sys::core::w!("InstallPath"),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|&c| c == 0)?;
+        Some(OsString::from_wide(&buffer[..end]).into())
+    }
+
+    fn under(variable: &str, suffix: &str) -> Option<PathBuf> {
+        env::var_os(variable).map(|dir| PathBuf::from(dir).join(suffix))
+    }
+
+    fn git_shell(name: &str) -> Option<PathBuf> {
+        // Prefer the bin launcher. The usr/bin binary alone lacks the
+        // Git environment, and an arbitrary bash.exe may be a WSL alias.
+        let registered = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .filter_map(git_installation);
+        let standard = [
+            under("LOCALAPPDATA", r"Programs\Git"),
+            under("ProgramFiles", "Git"),
+            under("ProgramFiles(x86)", "Git"),
+        ]
+        .into_iter()
+        .flatten();
+        let portable = search_path("git.exe").filter_map(|git| {
+            let dir = git.parent()?;
+            let name = dir.file_name()?;
+            if !name.eq_ignore_ascii_case("cmd") && !name.eq_ignore_ascii_case("bin") {
+                return None;
+            }
+            let mut root = dir.parent()?;
+            if root.file_name().is_some_and(|n| {
+                ["mingw64", "mingw32", "ucrt64"]
+                    .iter()
+                    .any(|s| n.eq_ignore_ascii_case(s))
+            }) {
+                root = root.parent()?;
+            }
+            Some(root.to_owned())
+        });
+        registered
+            .chain(standard)
+            .chain(portable)
+            .map(|dir| dir.join("bin").join(name))
+            .find(|path| available(path))
+    }
+
+    fn pwsh() -> Option<PathBuf> {
+        under("ProgramFiles", r"PowerShell\7\pwsh.exe")
+            .filter(|p| available(p))
+            .or_else(|| search_path("pwsh.exe").next())
+            .or_else(|| {
+                under("LOCALAPPDATA", r"Microsoft\WindowsApps\pwsh.exe").filter(|p| available(p))
+            })
+    }
+
+    fn powershell() -> Option<PathBuf> {
+        under(
+            "SystemRoot",
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        )
+        .filter(|p| available(p))
+    }
+
+    fn cmd() -> Option<PathBuf> {
+        under("SystemRoot", r"System32\cmd.exe").filter(|p| available(p))
+    }
+
+    pub(super) fn find(program: &ShellProgram) -> Option<PathBuf> {
+        match program {
+            ShellProgram::Auto => git_shell("bash.exe")
+                .or_else(pwsh)
+                .or_else(powershell)
+                .or_else(cmd),
+            ShellProgram::GitBash => git_shell("bash.exe"),
+            ShellProgram::Pwsh => pwsh(),
+            ShellProgram::PowerShell => powershell(),
+            ShellProgram::Cmd => cmd(),
+            ShellProgram::Bash => git_shell("bash.exe").or_else(|| search_path("bash.exe").next()),
+            ShellProgram::Sh => git_shell("sh.exe").or_else(|| search_path("sh.exe").next()),
+            ShellProgram::Path(_) => unreachable!("absolute paths are resolved directly"),
+        }
+    }
+
+    pub(super) fn prepare(cmd: &mut Command) {
         // No user code can spawn a descendant before job assignment.
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script]);
-        Ok(cmd)
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
 
     pub(super) struct Group {

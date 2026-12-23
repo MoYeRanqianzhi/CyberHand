@@ -45,6 +45,7 @@ fn modalities(list: &[Modality]) -> String {
 /// history, connecting to the desktop or starting any tool.
 pub(super) struct Setup<'a> {
     pub config: &'a Config,
+    pub shell: Option<&'a Path>,
     pub profile: &'a str,
     pub child: bool,
     pub export: bool,
@@ -80,8 +81,10 @@ pub async fn live_audio(
         model.default_effort.as_deref(),
         model.key(home)?.as_deref(),
     )?;
+    let shell = super::shell::resolve(&config.agent)?;
     let setup = Setup {
         config,
+        shell: shell.as_deref(),
         profile,
         child: false,
         export: false,
@@ -171,13 +174,8 @@ impl Setup<'_> {
             std::env::consts::ARCH
         )
         .unwrap();
-        if self.config.agent.shell {
-            let shell = if cfg!(windows) {
-                "PowerShell"
-            } else {
-                "/bin/sh"
-            };
-            writeln!(prompt, "Shell: {shell}").unwrap();
+        if let Some(shell) = self.shell {
+            writeln!(prompt, "Shell: {}", shell.display()).unwrap();
         }
         writeln!(
             prompt,
@@ -229,6 +227,7 @@ impl Host {
     pub(super) fn setup(&self) -> Setup<'_> {
         Setup {
             config: &self.env.config,
+            shell: self.env.shell.as_deref(),
             profile: &self.profile,
             child: self.branch.is_some(),
             export: self.output.is_some(),

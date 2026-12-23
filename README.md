@@ -371,7 +371,7 @@ chh tasks
 
 命令行中的文字按原文发送，`/quit`、`@路径` 都不会作为本地指令解析。相对路径以调用命令的目录为准。`send` 成功表示输入已通过校验并被接收，任务仍在后台运行。收到超时后先查状态，避免重复发送。问题 ID 仅在当前提问有效，已经开始编辑或录音时保留本地回答。只有 `question` 返回提问内容，`status` 只显示是否在等待。仅向可信的本机进程开放同一桌面和用户权限。
 
-内置 Agent 的 `shell` 工具可用环境变量 `CYBERHAND_HARNESS_EXE` 定位当前程序，例如在 PowerShell 运行 `& $env:CYBERHAND_HARNESS_EXE status`。正在执行任务时不能重载自己的配置。
+内置 Agent 的 `shell` 工具可用环境变量 `CYBERHAND_HARNESS_EXE` 定位当前程序。Bash 可运行 `"$CYBERHAND_HARNESS_EXE" status`，PowerShell 可运行 `& $env:CYBERHAND_HARNESS_EXE status`。正在执行任务时不能重载自己的配置。
 
 ### 附件与回答
 
@@ -956,6 +956,23 @@ cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell --continue --
 
 **Shell 默认开启，具有当前系统用户的权限。** `--no-shell` 对本次主任务和子代理都生效。要一直关闭，请设置 `agent.shell` 为 `false`。每次恢复任务都会按当前参数和配置重新选择权限。关闭 Shell 后仍可使用文件、桌面和已配置的 MCP 工具。工作目录不能隔离 Shell 或 MCP 进程的系统权限，请检查允许启动的程序。
 
+以下是 CLI 和 Harness 共用的默认工具设置，合并到 `config.json` 的 `agent` 中即可。
+
+```json
+{
+  "agent": {
+    "shell": true,
+    "shell_program": "auto",
+    "file_access": "full",
+    "max_subagents": 4
+  }
+}
+```
+
+推荐使用 Bash 或 PowerShell 7。设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd。Linux 优先使用 Bash，找不到时使用 sh。每次请求开始时确定解释器，向主代理和各层子代理提供同一路径。命令失败不会自动换解释器重跑。
+
+也可把 `shell_program` 指定为 `git-bash`、`pwsh`、`powershell`、`cmd`、`bash`、`sh` 或可执行文件绝对路径，例如 `"D:\\Git\\bin\\bash.exe"`。路径中不要附加参数。自定义解释器按文件名识别 PowerShell 和 cmd，其他程序须支持 `-c`。指定的程序不可用时会在请求模型前报错，可用 `--no-shell` 跳过。
+
 ### 附件与语音指令
 
 正文中的 `@路径` 自动读入本地文件。带空格的路径可将整个参数写成 `"@目录/文件 名.png"`。用 `@@` 保留字面量 `@`，邮件地址中的 `@` 无需转义。UTF-8 文本文件按附件传递，图片、音频和视频由程序读取原始字节并在请求时编码为 Base64。
@@ -1004,7 +1021,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | `computer_exec` | 仅在配置了 `exec.model` 时提供。把目标交给执行模型。提供 `window_id` 或 `app` 时默认无障碍操作，否则默认使用坐标。可显式指定 `input` |
 | `read` | 列出目录，读取 UTF-8 文本、图片、音频或视频。文本每页最多 24 KiB，使用返回的 `next_offset` 继续读取。日志默认展示录音信息，可[按事件 ID 回听当前会话原声](#原声历史) |
 | `write`、`edit` | 在文件权限范围内创建或覆盖文本文件、替换唯一匹配的文本 |
-| `shell` | 在会话工作目录执行 PowerShell 或 `/bin/sh` 命令。前台和后台默认都在 60 秒后超时，长命令可显式给出 `timeout_s`，范围为 1 至 4294967295 秒 |
+| `shell` | 在会话工作目录用所选解释器执行命令。前台和后台默认都在 60 秒后超时，长命令可显式给出 `timeout_s`，范围为 1 至 4294967295 秒 |
 | `subagent` | 用 `start` 分派任务，可指定模型。子代理也能继续分派。用 `send` 和返回的 ID 向自己启动的子代理追加指示 |
 | `wait` | 不带参数，任一后台任务或子代理结束就返回其 ID 和结果。没有未收取的任务时立即返回 `idle` |
 | `stop` | 用 `id` 停止当前模型发起的任务及其后代 |
