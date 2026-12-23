@@ -139,9 +139,8 @@ impl Preview {
         }
         // Position in physical desktop space, including negative monitor
         // origins. Don't mix a pointer monitor's scale with the primary DPI.
-        let pointer = placement::pointer();
-        let monitor = placement::monitor_at(events, pointer).context("no desktop display")?;
-        let full = Placement::on(&monitor, monitor.scale_factor());
+        let (bounds, dpi) = placement::at_pointer(events).context("no desktop display")?;
+        let full = Placement::within(bounds, dpi);
         let sample = Region {
             at: [full.position.x, full.position.y],
             size: [full.size.width as i32, full.size.height as i32],

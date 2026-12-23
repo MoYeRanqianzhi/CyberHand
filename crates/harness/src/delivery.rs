@@ -5,7 +5,7 @@ use crate::{
     glass::Backdrop,
     input::{Action, Line, Reply, Voice},
     messages::{Player, Position, Review, View},
-    placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, monitor_at, usable},
+    placement::{BOTTOM_GAP, GLASS_HEIGHT, SHADOW, at_pointer},
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
     thumbnail,
@@ -658,9 +658,7 @@ impl Window {
         editor_visible: bool,
         archive: Option<(Review, Option<image::RgbaImage>)>,
     ) -> Result<Self> {
-        let point = crate::placement::pointer();
-        let monitor = monitor_at(events, point).context("missing result display")?;
-        let [l, t, r, b] = usable(&monitor);
+        let ([l, t, r, b], dpi) = at_pointer(events).context("missing result display")?;
         let (review, photo) = match archive {
             Some((review, photo)) => (Some(review), photo),
             None => (
@@ -674,7 +672,7 @@ impl Window {
         let photo_height = photo.as_ref().map_or(0., |p| {
             (398. * p.height() as f32 / p.width() as f32).min(190.)
         });
-        let mut scale = (monitor.scale_factor() as f32).min((r - l) as f32 / WIDTH);
+        let mut scale = dpi.min((r - l) as f32 / WIDTH);
         let mut line = Line::new((scale * WIDTH) as u32, scale);
         // A question owns reply gestures, but a retained editor still
         // occupies its normal strip. Keep it out of the glass behind the
@@ -1315,9 +1313,8 @@ impl App {
         if view.visible() {
             return view.focus();
         }
-        let monitor =
-            monitor_at(events, crate::placement::pointer()).context("missing result display")?;
-        view.mount(events, usable(&monitor), true)?;
+        let (bounds, _) = at_pointer(events).context("missing result display")?;
+        view.mount(events, bounds, true)?;
         self.map_delivery(true)
     }
 
