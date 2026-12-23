@@ -17,6 +17,7 @@ use uuid::Uuid;
 const CHUNK: usize = 42 * 1024;
 const MAX_BLOB: usize = 8 << 20;
 const MAX_ROWS: i64 = 16_384;
+const RECENT: i64 = 128;
 const PAGE: usize = 32;
 
 pub(super) struct History {
@@ -105,6 +106,10 @@ impl History {
                         CREATE TABLE IF NOT EXISTS checkpoint(
                             slot INTEGER PRIMARY KEY CHECK(slot=1), revision INTEGER NOT NULL,
                             last_update TEXT NOT NULL, next_task INTEGER, history TEXT NOT NULL,
+                            digest BLOB NOT NULL
+                        ) STRICT;
+                        CREATE TABLE IF NOT EXISTS receipts(
+                            revision INTEGER PRIMARY KEY, update_id TEXT NOT NULL UNIQUE,
                             digest BLOB NOT NULL
                         ) STRICT;
                         CREATE TABLE IF NOT EXISTS records(
@@ -243,11 +248,16 @@ impl History {
                 };
                 let history = self.session.clone();
                 let expected = name.clone();
-                let (revision, missing) = self
+                let (revision, missing, sequence) = self
                     .transact(move |db| {
                         let update = match data {
                             Some(bytes) => {
-                                serde_json::from_slice(&bytes).context("invalid Skydive update")?
+                                let mut payload: Value = serde_json::from_slice(&bytes)
+                                    .context("invalid Skydive update")?;
+                                match payload.get_mut("update") {
+                                    Some(nested) => nested.take(),
+                                    None => payload,
+                                }
                             }
                             None => v["update"].take(),
                         };
@@ -258,7 +268,19 @@ impl History {
                         apply(db, update, history)
                     })
                     .await?;
-                self.revision = revision;
+                // The transaction must be durable before the peer can
+                // discard its copy. A retry acknowledges the original
+                // revision without rewinding the current connection.
+                self.revision = self.revision.max(revision);
+                if let Some(sequence) = sequence {
+                    self.session["last_item_sequence"] = json!(sequence);
+                }
+                send(
+                    dc,
+                    json!({"type":"memory.updated","update_id":name,
+                    "outcome":"committed","revision":revision}),
+                )
+                .await?;
                 self.request(dc, &name, missing).await?;
             }
             Some("memory.history.request") => {
@@ -462,98 +484,144 @@ fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
     }
 }
 
-fn apply(db: &Connection, update: Value, history: Value) -> Result<(u64, Vec<String>)> {
+fn apply(
+    db: &Connection,
+    update: Value,
+    mut history: Value,
+) -> Result<(u64, Vec<String>, Option<u64>)> {
     let name = id(&update["update_id"])?;
     let base = update["base_revision"]
         .as_i64()
         .filter(|n| *n >= 0)
         .context("missing Skydive base revision")?;
-    let (current, last, next, _) = checkpoint(db)?.unwrap_or_default();
+    let (current, _, next, _) = checkpoint(db)?.unwrap_or_default();
     let digest = Sha256::digest(serde_json::to_vec(&update)?);
-    if name != last {
-        ensure!(base == current, "out-of-order Skydive state revision");
-        let revision = current.checked_add(1).context("Skydive state exhausted")?;
-        for (kind, deletions, upserts) in [
-            ("tasks", "delete_task_ids", "upsert_tasks"),
-            ("files", "delete_file_ids", "upsert_files"),
-            ("items", "delete_item_ids", "upsert_items"),
-        ] {
-            for remove in array(&update, deletions)? {
-                db.execute(
-                    "DELETE FROM records WHERE kind=? AND id=?",
-                    params![kind, id(remove)?],
-                )?;
-            }
-            for value in array(&update, upserts)? {
-                let key = id(&value["id"])?;
-                let body = serde_json::to_string(value)?;
-                ensure!(body.len() <= 1 << 20, "Skydive record too large");
-                db.execute(
-                    "INSERT INTO records(kind,id,body) VALUES(?,?,?)
-                    ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
-                    params![kind, key, body],
-                )?;
-                if kind != "items" {
-                    continue;
-                }
-                db.execute("DELETE FROM links WHERE item=?", [&key])?;
-                for attachment in array(value, "attachments")? {
-                    let blob = id(&attachment["id"])?;
-                    let bytes = attachment
-                        .get("byte_count")
-                        .map(|n| n.as_u64().context("invalid attachment size"))
-                        .transpose()?
-                        .unwrap_or(0);
-                    ensure!(bytes <= MAX_BLOB as u64, "Skydive attachment too large");
-                    // Only immutable IDs are reusable. Never relabel old
-                    // bytes with a new size or accept a path as a file.
-                    ensure!(db.execute("INSERT INTO attachments(id,bytes) VALUES(?,?)
-                        ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE bytes=excluded.bytes",
-                        params![blob,bytes as i64])?==1,"conflicting Skydive attachment");
-                    db.execute(
-                        "INSERT INTO links(item,attachment) VALUES(?,?)",
-                        params![key, blob],
-                    )?;
-                }
-            }
-        }
-        prune(db, &history)?;
-        let (count, bulk): (i64, i64) = db.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM records",
-            [],
+    // A delayed retry may arrive after newer updates have committed or
+    // after a reconnect. Keep only digests and revision numbers, never
+    // copies of deleted records or attachments.
+    let previous: Option<(i64, Vec<u8>)> = db
+        .query_row(
+            "SELECT revision,digest FROM checkpoint WHERE last_update=?1
+         UNION ALL SELECT revision,digest FROM receipts WHERE update_id=?1",
+            [&name],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        )
+        .optional()?;
+    if let Some((revision, saved)) = previous {
         ensure!(
-            count <= MAX_ROWS && bulk <= 6 << 20,
-            "Skydive history is full"
-        );
-        let next = update
-            .get("next_task_id")
-            .filter(|n| !n.is_null())
-            .map(|v| {
-                v.as_i64()
-                    .filter(|n| *n >= 0)
-                    .context("invalid next Skydive task")
-            })
-            .transpose()?
-            .or(next);
-        db.execute(
-            "INSERT OR REPLACE INTO checkpoint(slot,revision,last_update,next_task,history,digest)
-            VALUES(1,?,?,?,?,?)",
-            params![revision, name, next, history.to_string(), &digest[..]],
-        )?;
-    } else {
-        let previous: Vec<u8> =
-            db.query_row("SELECT digest FROM checkpoint WHERE slot=1", [], |r| {
-                r.get(0)
-            })?;
-        ensure!(
-            base.checked_add(1) == Some(current) && previous == digest[..],
+            base.checked_add(1) == Some(revision) && saved == digest[..],
             "conflicting Skydive replay"
         );
         prune(db, &history)?;
+        return Ok((revision as u64, missing(db)?, None));
     }
-    Ok(((base + 1) as u64, missing(db)?))
+    let sequence = update
+        .get("last_item_sequence")
+        .filter(|s| !s.is_null())
+        .map(|s| s.as_u64().context("invalid Skydive item sequence"))
+        .transpose()?;
+    if let Some(value) = sequence {
+        history["last_item_sequence"] = json!(value);
+    }
+    ensure!(base == current, "out-of-order Skydive state revision");
+    // Acknowledging an unknown mutation would let the peer discard
+    // information that was never persisted.
+    for field in update.as_object().context("invalid Skydive update")?.keys() {
+        if field.starts_with("upsert_") || field.starts_with("delete_") {
+            ensure!(
+                matches!(
+                    field.as_str(),
+                    "upsert_tasks"
+                        | "upsert_files"
+                        | "upsert_items"
+                        | "delete_task_ids"
+                        | "delete_file_ids"
+                        | "delete_item_ids"
+                ),
+                "unknown Skydive record collection"
+            );
+        }
+    }
+    let revision = current.checked_add(1).context("Skydive state exhausted")?;
+    for (kind, deletions, upserts) in [
+        ("tasks", "delete_task_ids", "upsert_tasks"),
+        ("files", "delete_file_ids", "upsert_files"),
+        ("items", "delete_item_ids", "upsert_items"),
+    ] {
+        for remove in array(&update, deletions)? {
+            db.execute(
+                "DELETE FROM records WHERE kind=? AND id=?",
+                params![kind, id(remove)?],
+            )?;
+        }
+        for value in array(&update, upserts)? {
+            let key = id(&value["id"])?;
+            let body = serde_json::to_string(value)?;
+            ensure!(body.len() <= 1 << 20, "Skydive record too large");
+            db.execute(
+                "INSERT INTO records(kind,id,body) VALUES(?,?,?)
+                    ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
+                params![kind, key, body],
+            )?;
+            if kind != "items" {
+                continue;
+            }
+            db.execute("DELETE FROM links WHERE item=?", [&key])?;
+            for attachment in array(value, "attachments")? {
+                let blob = id(&attachment["id"])?;
+                let bytes = attachment
+                    .get("byte_count")
+                    .map(|n| n.as_u64().context("invalid attachment size"))
+                    .transpose()?
+                    .unwrap_or(0);
+                ensure!(bytes <= MAX_BLOB as u64, "Skydive attachment too large");
+                // Only immutable IDs are reusable. Never relabel old
+                // bytes with a new size or accept a path as a file.
+                ensure!(db.execute("INSERT INTO attachments(id,bytes) VALUES(?,?)
+                        ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE bytes=excluded.bytes",
+                        params![blob,bytes as i64])?==1,"conflicting Skydive attachment");
+                db.execute(
+                    "INSERT INTO links(item,attachment) VALUES(?,?)",
+                    params![key, blob],
+                )?;
+            }
+        }
+    }
+    prune(db, &history)?;
+    let (count, bulk): (i64, i64) = db.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM records",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(
+        count <= MAX_ROWS && bulk <= 6 << 20,
+        "Skydive history is full"
+    );
+    let next = update
+        .get("next_task_id")
+        .filter(|n| !n.is_null())
+        .map(|v| {
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .context("invalid next Skydive task")
+        })
+        .transpose()?
+        .or(next);
+    db.execute(
+        "INSERT INTO receipts(revision,update_id,digest)
+            SELECT revision,last_update,digest FROM checkpoint WHERE slot=1",
+        [],
+    )?;
+    db.execute(
+        "DELETE FROM receipts WHERE revision <= ?",
+        [revision - RECENT],
+    )?;
+    db.execute(
+        "INSERT OR REPLACE INTO checkpoint(slot,revision,last_update,next_task,history,digest)
+            VALUES(1,?,?,?,?,?)",
+        params![revision, name, next, history.to_string(), &digest[..]],
+    )?;
+    Ok((revision as u64, missing(db)?, sequence))
 }
 
 fn missing(db: &Connection) -> Result<Vec<String>> {
@@ -725,6 +793,7 @@ mod tests {
             json!({"update_id":"first","base_revision":0,"delete_file_ids":["keep"]}),
             json!({"update_id":"next","base_revision":1,"delete_file_ids":["keep"],"upsert_items":[{"id":4},{}]}),
             json!({"update_id":"skip","base_revision":5,"delete_file_ids":["keep"]}),
+            json!({"update_id":"future","base_revision":1,"upsert_unknown":[]}),
         ] {
             assert!(
                 history
@@ -737,6 +806,22 @@ mod tests {
         assert_eq!(snapshot["revision"], 1);
         assert_eq!(snapshot["files"], json!([{"id":"keep"}]));
         assert_eq!(snapshot["items"], json!([{"id":3}]));
+        history
+            .transact(|db| {
+                let batch = |n: i64| json!({"update_id":format!("event-{n}"),"base_revision":n});
+                for n in 1..=RECENT {
+                    apply(db, batch(n), json!({"id":"test"}))?;
+                }
+                assert_eq!(apply(db, batch(1), Value::Null)?.0, 2);
+                let mut conflict = batch(1);
+                conflict["delete_file_ids"] = json!(["keep"]);
+                assert!(apply(db, conflict, Value::Null).is_err());
+                apply(db, batch(RECENT + 1), json!({"id":"test"}))?;
+                assert!(apply(db, batch(1), Value::Null).is_err());
+                assert_eq!(checkpoint(db)?.unwrap().0, RECENT + 2);
+                Ok(())
+            })
+            .await?;
         drop(session);
         assert!(history.transact(|_| Ok(())).await.is_err());
         Ok(())

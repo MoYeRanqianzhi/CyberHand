@@ -2513,6 +2513,13 @@ mod skydive_call {
                             send(json!({"type":"memory.update","chunk":{"update_id":"part","index":index,"count":2,
                                 "data":STANDARD.encode(halves[index])}})).await?;
                         }
+                        let committed = peer.rx.recv().await.context("missing update receipt")?;
+                        ensure!(
+                            committed["type"] == "memory.updated"
+                                && committed["revision"] == 1
+                                && committed["outcome"] == "committed"
+                                && committed["update_id"] == "part"
+                        );
                         let fetch = peer.rx.recv().await.context("no attachment request")?;
                         ensure!(
                             fetch["type"] == "memory.attachment.request"
@@ -2523,6 +2530,13 @@ mod skydive_call {
                                 "attachment_id":"test-opaque","index":index,"count":2,"data":STANDARD.encode(part)})).await?;
                         }
                         send(json!({"type":"memory.update","update":update})).await?;
+                        let replay = peer.rx.recv().await.context("missing retry receipt")?;
+                        ensure!(
+                            replay["type"] == "memory.updated"
+                                && replay["revision"] == 1
+                                && replay["update_id"] == "part"
+                                && replay["event_id"] != committed["event_id"]
+                        );
                         send(json!({"type":"memory.history.request","origin_revision":1,"page_index":1,"stream":"older"})).await?;
                         let older = peer.rx.recv().await.context("no history page")?;
                         ensure!(
@@ -2536,6 +2550,8 @@ mod skydive_call {
                         send(json!({"type":"memory.update","update":{
                             "update_id":"unfinished","base_revision":1,
                             "upsert_items":[{"id":40,"attachments":[{"id":"resume","byte_count":2}]}]}})).await?;
+                        let next = peer.rx.recv().await.context("missing next receipt")?;
+                        ensure!(next["type"] == "memory.updated" && next["revision"] == 2);
                         let request = peer.rx.recv().await.context("no first request")?;
                         ensure!(request["attachment_id"] == "resume");
                         send(json!({"type":"memory.attachment.chunk","transfer_id":request["transfer_id"],
@@ -2579,6 +2595,8 @@ mod skydive_call {
                         ensure!(received == attachment);
                         send(json!({"type":"memory.update","update":{"update_id":"remove","base_revision":2,
                             "delete_task_ids":[1],"delete_file_ids":["one"],"delete_item_ids":[41]}})).await?;
+                        let removed = peer.rx.recv().await.context("missing removal receipt")?;
+                        ensure!(removed["type"] == "memory.updated" && removed["revision"] == 3);
                     }
                     2 => {
                         ensure!(Some(&session["history"]["id"]) != history.as_ref());

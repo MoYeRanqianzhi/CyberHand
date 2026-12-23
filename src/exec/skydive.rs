@@ -396,7 +396,7 @@ async fn events(
                         "unexpected Skydive session ID"
                     );
                     if let Some(history) = &mut history {
-                        history.validate(&v)?;
+                        history.validate(&v["session"])?;
                     }
                     *ready = true;
                     timing.startup(arrived);
