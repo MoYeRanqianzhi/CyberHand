@@ -18,7 +18,7 @@ struct Frame {
     light: vec3f, stale: f32,
     viewport: vec2f, matte: f32, pageTop: f32,
     pages: vec4f, // visible cells, local selection, overflow bits, pitch
-    history: vec4f, // navigation bounds, optional playback center, action half-width
+    toolbar: vec4f, // inset, history navigation end, optional player center, action half-width
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -747,22 +747,27 @@ fn headerLight(p: vec2f, uv: vec2f, n: vec2f, d: f32) -> vec3f {
     return behind(uv - (n * bell(d / 3.5) * 6. + p * .02) * u.scale / u.pixels);
 }
 
-// The navigation lens and the two action lenses share the card's
-// contrast mask. Their silhouettes also bound the native input region.
-// The counter can grow without displacing the arrows or the actions.
-fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
+// The right lens holds Close all on live stacks and Quote in history.
+// Its label uses the card's local contrast mask. Keep the colored page
+// markers out of that mask so the compositor cannot recolor them.
+fn toolbar(pixel: vec2f, mask: bool) -> vec4f {
     let point = pixel / u.scale;
-    // The two outer controls mirror each other's inset. The optional
-    // player grows inward so the quote target stays under the pointer
-    // when the reader alternates between pictures and recordings.
+    let stack = u.pages.x > 1.;
     let radius = u.buttonRadius;
-    let actionWidth = u.history.w;
-    let quoteX = u.pixels.x / u.scale - u.history.x - actionWidth;
-    let nav = point.x < u.history.y + 1.;
-    let quote = point.x > quoteX - actionWidth - 1.;
-    if !nav && !quote && u.history.z == 0. { return vec4f(0.); }
-    let center = select(select(u.history.z, quoteX, quote), (u.history.x + u.history.y)*.5, nav);
-    let halfWidth = select(actionWidth, (u.history.y - u.history.x)*.5, nav);
+    let actionWidth = u.toolbar.w;
+    let actionX = u.pixels.x / u.scale - u.toolbar.x - actionWidth;
+    let action = point.x > actionX - actionWidth - 1.;
+    if stack && !action {
+        if mask { return vec4f(0.); }
+        let middle = vec2f(u.pixels.x / u.scale, u.pageTop) * .5;
+        return pageStrip(point - middle, pixel / u.pixels);
+    }
+    // The optional player grows inward so the quote target stays
+    // under the pointer when alternating between pictures and recordings.
+    let nav = point.x < u.toolbar.y + 1.;
+    if !nav && !action && u.toolbar.z == 0. { return vec4f(0.); }
+    let center = select(select(u.toolbar.z, actionX, action), (u.toolbar.x + u.toolbar.y)*.5, nav);
+    let halfWidth = select(actionWidth, (u.toolbar.y - u.toolbar.x)*.5, nav);
     let p = point - vec2f(center, u.pageTop*.5);
     let normal = p - vec2f(clamp(p.x, radius - halfWidth, halfWidth - radius), 0.);
     let d = length(normal) - radius;
@@ -771,8 +776,10 @@ fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
     var hover = 0.;
     var accent = 0.;
     let playing = u.exhibit.x == -2.;
-    if nav {
-        let dx = point.x - u.history.x;
+    if stack {
+        hover = select(0., 1., u.exhibit.y == 3.);
+    } else if nav {
+        let dx = point.x - u.toolbar.x;
         let col = clamp(floor(dx / (2.*radius)), 0., 2.) - 1.;
         let pt = vec2f(dx - (3. + col * 2.)*radius, p.y);
         let timeline = col == 0.;
@@ -790,13 +797,13 @@ fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
                        inside(glyph) * select(.26, .93, enabled));
     } else {
         let icon = p + vec2f(20., 0.);
-        if quote {
+        if action {
             coverage = max(coverage, .91 * inside(quoteMark(icon/.55)*.55));
         } else {
             let triangle = max(-icon.x-3.1, .49*icon.x + .87*abs(icon.y)-2.7);
             accent = inside(select(triangle, box(icon, vec2f(4.4), 1.45), playing));
         }
-        if u.exhibit.y == select(9., 12., quote) { hover = 1.; }
+        if u.exhibit.y == select(9., 12., action) { hover = 1.; }
     }
     // The live compositor supplies contrast for the mask. Leave the
     // colored play/stop symbol in the glass pass so the mask cannot
@@ -807,7 +814,7 @@ fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
     let transmitted = headerLight(p, uv, n, d);
     let base = vec4f(transmitted, 1.) * select(.88, 0., u.desktopBlend > .5);
     var lens = polishedRim(base, p, n, d, vec3f(0.));
-    lens = coat(lens, vec3f(.86,.93,1.), .065 + .17 * hover);
+    lens = coat(lens, vec3f(.86,.93,1.), select(.065, 0., stack) + .17 * hover);
     lens = coat(lens, vec3f(.09,.13,.26), .07 * hover);
     let tone = select(vec3f(.26,.47,.92), vec3f(.96,.32,.44), playing);
     lens = coat(lens, tone, accent);
@@ -823,7 +830,7 @@ fn historyBar(pixel: vec2f, mask: bool) -> vec4f {
 fn pageStrip(p: vec2f, uv: vec2f) -> vec4f {
     let width = u.pages.x * u.pages.w * .5;
     let normal = p - vec2f(clamp(p.x, 6. - width, width - 6.), 0.);
-    let d = length(normal) - 12.;
+    let d = length(normal) - u.buttonRadius;
     if d > 1. { return vec4f(0.); }
     let pearl = vec3f(.94,.98,1.);
     let inkBlue = vec3f(.065,.11,.25);
@@ -863,11 +870,6 @@ fn resultCard(q: vec2f, base: vec4f) -> vec4f {
         let dash = segment(hide,vec2f(-4.5,0.),vec2f(4.5,0.)) - .95;
         layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==2.) * inside(length(hide) - 13.));
         layer = coat(layer, vec3f(.98,.99,1.), inside(dash));
-        if u.pages.x > 1. {
-            let clear = q - vec2f(312.,38.);
-            layer = highlight(layer,box(clear,vec2f(41.,14.),14.),
-                              clamp(.5-clear.y/28.,0.,1.),u.exhibit.y==3.);
-        }
     }
     if u.info.y > 0. {
         let dims = vec2f(textureDimensions(photos));
@@ -909,11 +911,7 @@ fn details(frag: vec2f) -> vec4f {
     // desktop pixels as the upper half. Remove that offset before testing
     // the header, or the compositor would lose its text and arrow masks.
     let q = pixel / u.scale - vec2f(0.,u.pageTop);
-    if q.y < 0. {
-        if u.history.y > 0. { return historyBar(pixel, mask); }
-        if mask { return vec4f(0.); }
-        return pageStrip(q - vec2f(extent.x*.5,-u.pageTop*.5),pixel/u.pixels);
-    }
+    if q.y < 0. { return toolbar(pixel, mask); }
     let p = q - extent * .5;
     let exhibit = u.exhibit.x > 0.;
     let result = u.exhibit.x < 0.;

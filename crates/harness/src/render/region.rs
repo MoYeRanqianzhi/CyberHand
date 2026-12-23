@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn live_marker_strip_never_intercepts_the_gap_or_empty_sides() {
+    fn live_headers_leave_a_gap_between_the_markers_and_close_all() {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             let mut outline = Outline::default();
             let size = PhysicalSize::new((456. * scale) as u32, (280. * scale) as u32);
@@ -292,9 +292,14 @@ mod tests {
             assert!(!inside(185., 15.) && !inside(271., 15.));
             assert!(!inside(228., 1.) && !inside(228., 31.));
             assert!(inside(228., 40.) && inside(416., 68.));
-            frame.pages.count = 5;
+            assert!(inside(394., 15.) && !inside(355., 4.) && !inside(394., 31.));
+            // The widest strip still leaves the underlying application
+            // reachable between its last marker and the fixed action.
+            frame.pages.count = 40;
             let wider = outline.update(size, &frame).unwrap();
-            assert!(contains(wider, (scale * 185.) as i32, (scale * 15.) as i32));
+            let header = |x: f32| contains(wider, (x * scale) as i32, (15. * scale) as i32);
+            assert!(header(140.) && header(316.) && header(394.));
+            assert!(!header(343.) && !header(439.));
             frame.pages.index = 4;
             assert!(outline.update(size, &frame).is_none());
         }

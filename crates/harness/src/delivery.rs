@@ -6,7 +6,8 @@ use crate::{
     input::{Action, Line, Reply, Voice},
     messages::{Player, Position, Review, View},
     placement::{
-        BOTTOM_GAP, BUTTON_RADIUS, GLASS_HEIGHT, HistoryBar, Pages, SHADOW, monitor_at, usable,
+        BOTTOM_GAP, BUTTON_RADIUS, GLASS_HEIGHT, HEADER_ACTION_HALF, HEADER_ACTION_X, HistoryBar,
+        Pages, SHADOW, monitor_at, usable,
     },
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
@@ -44,7 +45,6 @@ struct Document {
     // card's file rows, whose final pair always belongs to the last file.
     toolbar: Vec<Label>,
     fixed: Vec<Label>,
-    close_all: Option<Label>,
     footer: Option<[Label; 2]>,
     body: Vec<Label>,
     // Each file owns one ellipsized label and one copy action. Never
@@ -197,7 +197,6 @@ impl Document {
         Self {
             toolbar: Vec::new(),
             fixed,
-            close_all: None,
             footer: wait.then(|| Hint::Ready.footer(line, scale, submit, false)),
             body,
             files: card.files.clone(),
@@ -214,24 +213,35 @@ impl Document {
         }
     }
 
-    // Keep the title clear of the live controls. A question can outlive
-    // every notice behind it, so the full width must be recoverable
-    // without rebuilding its editable answer or changing its selection.
+    // The hide and close icons stay on every live card. Only the toolbar
+    // changes when the last notice behind a question disappears. Keep the
+    // title width and editable answer independent of the stack size.
     fn header(&mut self, line: &mut Line, scale: f32, pages: Pages) {
-        let width = if pages.count > 1 { 232. } else { 322. };
         let title = &mut self.fixed[0].0;
-        title.set_size(&mut line.fonts, Some(width * scale), None);
+        title.set_size(&mut line.fonts, Some(322. * scale), None);
         title.shape_until_scroll(&mut line.fonts, true);
-        self.close_all = (pages.count > 1).then(|| {
+        self.toolbar.clear();
+        if pages.count > 1 {
             let caption = if line.chinese {
                 "全部关闭"
             } else {
                 "Close all"
             };
-            let text = label(line, scale, caption, 12., 76., false);
+            let text = label(
+                line,
+                scale,
+                caption,
+                12.,
+                2. * HEADER_ACTION_HALF - 12.,
+                false,
+            );
             let width = text.layout_runs().next().map_or(0., |run| run.line_w);
-            (text, 312. - width / (2. * scale), 26.)
-        });
+            self.toolbar.push((
+                text,
+                HEADER_ACTION_X - width / (2. * scale),
+                pages.top() * 0.5 - 12.,
+            ));
+        }
     }
 
     fn paint(&self, line: &mut Line, frame: &mut Frame) {
@@ -252,7 +262,6 @@ impl Document {
                 frame.info,
                 self.fixed
                     .iter()
-                    .chain(self.close_all.iter())
                     .chain(self.footer.iter().flatten())
                     .map(|(b, x, y)| (b, *x, y + top))
                     .chain(self.toolbar.iter().map(|(b, x, y)| (b, *x, *y))),
@@ -322,7 +331,7 @@ impl Document {
             let left = x + 9. - width(&caption) * 0.5;
             self.toolbar.push((caption, left, y));
         };
-        button(HistoryBar::QUOTE, if zh { "引用" } else { "Quote" });
+        button(HEADER_ACTION_X, if zh { "引用" } else { "Quote" });
         if review.playable {
             let action = match (zh, review.failed, playing) {
                 (true, true, _) => "重试",
@@ -387,6 +396,23 @@ enum Hit {
     Replay,
 }
 
+// Match the native rounded region even on a compositor that delivers
+// pointer events for transparent corners of the enclosing rectangle.
+fn header_button(dx: f32, dy: f32, radius: f32) -> bool {
+    (dx.abs() - (HEADER_ACTION_HALF - radius)).max(0.).hypot(dy) <= radius
+}
+
+impl Pages {
+    fn toolbar_hit(self, x: f32, y: f32) -> Hit {
+        if self.count > 1 && header_button(x - HEADER_ACTION_X, y - self.top() * 0.5, Self::RADIUS)
+        {
+            Hit::CloseAll
+        } else {
+            self.hit(x - WIDTH * 0.5, y).map_or(Hit::None, Hit::Page)
+        }
+    }
+}
+
 impl Review {
     fn hit(&self, x: f32, y: f32) -> Hit {
         // The action lenses have rounded ends. Inside the shared
@@ -394,13 +420,10 @@ impl Review {
         // can click the space between thin strokes. The counter is
         // informational and must never advance a page.
         let dy = y - HistoryBar::HEIGHT * 0.5;
-        let button = |center: f32| {
-            let dx = ((x - center).abs() - (HistoryBar::HALF - BUTTON_RADIUS)).max(0.);
-            dx.hypot(dy) <= BUTTON_RADIUS
-        };
+        let button = |center: f32| header_button(x - center, dy, BUTTON_RADIUS);
         let dx = x - HistoryBar::TIMELINE;
         let left_cap = (dx + HistoryBar::STEP).min(0.);
-        if button(HistoryBar::QUOTE) {
+        if button(HEADER_ACTION_X) {
             Hit::Attach
         } else if self.playable && button(HistoryBar::PLAY) {
             Hit::Replay
@@ -698,29 +721,46 @@ impl Window {
     }
 
     /// Another notice can arrive between a pointer press and release.
-    /// Changing the slot spacing under a stationary pointer must not
-    /// commit the press to a different page.
+    /// Never commit a press to a different page or dismiss a notice
+    /// that was not yet visible when the user pressed the button.
     fn update_strip(&mut self, pages: Pages) {
         if pages == self.frame.pages {
             return;
         }
         self.frame.pages = pages;
-        if matches!(self.pressed, Hit::Page(_)) {
+        if matches!(self.pressed, Hit::Page(_) | Hit::CloseAll) {
             self.pressed = Hit::None;
         }
-        let window = &self.surface.as_ref().unwrap().window;
         if self.y < 0. {
-            let dx = self.x / self.frame.scale - WIDTH * 0.5;
-            let hit = pages.hit(dx, self.y + pages.top());
-            self.hovered = hit.map_or(Hit::None, Hit::Page);
-            self.frame.exhibit[1] = hit.map_or(0., |index| pages.hover(index));
-            window.set_cursor(if hit.is_some() {
-                CursorIcon::Pointer
-            } else {
-                CursorIcon::Default
-            });
+            self.set_hover(pages.toolbar_hit(self.x / self.frame.scale, self.y + pages.top()));
         }
-        window.request_redraw();
+        self.surface.as_ref().unwrap().window.request_redraw();
+    }
+
+    // An incoming page can change the local slot of a hovered notice even
+    // if its stack index and the pointer position have both stayed fixed.
+    fn set_hover(&mut self, hit: Hit) {
+        self.hovered = hit;
+        self.frame.exhibit[1] = match hit {
+            Hit::Row(i) => 10. + i as f32,
+            Hit::Page(i) => self.frame.pages.hover(i),
+            Hit::Hide => 2.,
+            Hit::CloseAll => 3.,
+            Hit::Close => 4.,
+            Hit::Mic => 7.,
+            Hit::Timeline => 8.,
+            Hit::Older => 10.,
+            Hit::Newer => 11.,
+            Hit::Attach => 12.,
+            Hit::Replay => 9.,
+            Hit::Submit => 6.,
+            _ => 0.,
+        };
+        self.surface.as_ref().unwrap().window.set_cursor(match hit {
+            Hit::Row(i) if i + 1 == self.page.rows => CursorIcon::Text,
+            Hit::None => CursorIcon::Default,
+            _ => CursorIcon::Pointer,
+        });
     }
 
     fn focus(&mut self) -> Result<()> {
@@ -1209,42 +1249,19 @@ impl Window {
                     return Ok(Decision::Stay);
                 }
                 let x = self.x / self.frame.scale;
-                let hit = if let Some(i) = pages.hit(x - WIDTH * 0.5, y) {
-                    Hit::Page(i)
+                let hit = if self.y < 0. {
+                    match &self.review {
+                        Some(review) => review.hit(x, y),
+                        None => pages.toolbar_hit(x, y),
+                    }
                 } else if pages.count > 0 && (x - 378.).hypot(self.y - 38.) <= 16. {
                     Hit::Hide
-                } else if pages.count > 1 && (x - x.clamp(285., 339.)).hypot(self.y - 38.) <= 14. {
-                    Hit::CloseAll
-                } else if let Some(review) = &self.review
-                    && self.y < 0.
-                {
-                    review.hit(x, y)
                 } else {
                     self.page.hit([x, self.y], self.voice != Voice::Unavailable)
                 };
                 if self.hovered != hit {
-                    self.hovered = hit;
-                    self.frame.exhibit[1] = match hit {
-                        Hit::Row(i) => 10. + i as f32,
-                        Hit::Page(i) => pages.hover(i),
-                        Hit::Hide => 2.,
-                        Hit::CloseAll => 3.,
-                        Hit::Close => 4.,
-                        Hit::Mic => 7.,
-                        Hit::Timeline => 8.,
-                        Hit::Older => 10.,
-                        Hit::Newer => 11.,
-                        Hit::Attach => 12.,
-                        Hit::Replay => 9.,
-                        Hit::Submit => 6.,
-                        _ => 0.,
-                    };
-                    surface.window.set_cursor(match hit {
-                        Hit::Row(i) if i + 1 == self.page.rows => CursorIcon::Text,
-                        Hit::None => CursorIcon::Default,
-                        _ => CursorIcon::Pointer,
-                    });
                     surface.window.request_redraw();
+                    self.set_hover(hit);
                 }
                 if self.pressed == Hit::Row(self.selected) && self.other() {
                     self.editor.place(self.x, true);
@@ -1944,6 +1961,37 @@ mod tests {
                 .map(|i| format!("result-{i}.txt").into())
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn close_all_occupies_only_the_stack_header() {
+        let mut line = Line::new(684, 1.5);
+        let mut card = report(0, 0);
+        card.title = "Long title with the same available space on every page".into();
+        let mut page = Document::new(&mut line, 1.5, &card, true, 0., 648.);
+        let mut frame = Frame {
+            scale: 1.5,
+            pages: Pages { index: 0, count: 1 },
+            ..Default::default()
+        };
+        page.header(&mut line, frame.scale, frame.pages);
+        page.paint(&mut line, &mut frame);
+        let original = line.mask.clone();
+        // A question can outlive all notices. Adding and removing the
+        // strip must leave every glyph in the document at its old offset.
+        for count in [2, 40, 1] {
+            frame.pages.count = count;
+            let pages = frame.pages;
+            page.header(&mut line, frame.scale, pages);
+            page.paint(&mut line, &mut frame);
+            let top = (pages.top() * frame.scale) as usize * line.width as usize;
+            assert!(line.mask[top..] == original);
+            assert_eq!(line.mask[..top].iter().any(|v| *v > 0), count > 1);
+            let expected = if count > 1 { Hit::CloseAll } else { Hit::None };
+            assert_eq!(pages.toolbar_hit(394., 15.), expected);
+            assert_eq!(pages.toolbar_hit(355., 4.), Hit::None);
+            assert_eq!(pages.toolbar_hit(343., 15.), Hit::None);
         }
     }
 

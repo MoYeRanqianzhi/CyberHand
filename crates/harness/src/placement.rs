@@ -29,6 +29,13 @@ pub const FONT_SIZE: f32 = 16.;
 pub const LINE_HEIGHT: f32 = 32.;
 pub const BOTTOM_GAP: f32 = 72.;
 
+// The rightmost action stays over the card controls. Even a full row
+// of nine page markers leaves a gap before the bulk dismissal button,
+// so an incoming notice cannot slide that button under the pointer.
+const HEADER_INSET: f32 = 22.;
+pub const HEADER_ACTION_HALF: f32 = 40.;
+pub const HEADER_ACTION_X: f32 = crate::show::WIDTH - HEADER_INSET - HEADER_ACTION_HALF;
+
 /// The page strip floats above a live result, with a real gap through
 /// which the application behind it can still receive pointer events.
 /// A sliding range keeps the targets large even for a long conversation.
@@ -44,6 +51,7 @@ impl Pages {
     // keep the same pitch even with hundreds of open notices.
     const SLOTS: usize = 9;
     const STEP: f32 = 22.;
+    pub const RADIUS: f32 = 12.;
 
     pub fn top(self) -> f32 {
         if self.count > 1 { 30. } else { 0. }
@@ -72,7 +80,7 @@ impl Pages {
     // Each square owns its whole cell. Shrinking the marker at an
     // overflow edge must not shrink the area the user can click.
     pub fn hit(self, dx: f32, y: f32) -> Option<usize> {
-        if self.count < 2 || (y - self.top() * 0.5).abs() > 12. {
+        if self.count < 2 || (y - self.top() * 0.5).abs() > Self::RADIUS {
             return None;
         }
         let slot = (dx / Self::STEP + self.slots() as f32 * 0.5).floor();
@@ -112,18 +120,15 @@ impl HistoryBar {
     // Leave space on both sides of a 34-DIP lens. The lower clearance
     // and the card's own inset create an actual click-through gap.
     pub const HEIGHT: f32 = 46.;
-    const LEFT: f32 = 22.;
     const GAP: f32 = 8.;
-    pub const HALF: f32 = 40.;
-    pub const QUOTE: f32 = crate::show::WIDTH - Self::LEFT - Self::HALF;
-    pub const PLAY: f32 = Self::QUOTE - Self::HALF * 2. - Self::GAP;
-    pub const TIMELINE: f32 = Self::LEFT + BUTTON_RADIUS * 3.;
+    pub const PLAY: f32 = HEADER_ACTION_X - HEADER_ACTION_HALF * 2. - Self::GAP;
+    pub const TIMELINE: f32 = HEADER_INSET + BUTTON_RADIUS * 3.;
     pub const STEP: f32 = BUTTON_RADIUS * 2.;
-    pub const COUNTER: f32 = Self::LEFT + Self::STEP * 3. + 12.;
+    pub const COUNTER: f32 = HEADER_INSET + Self::STEP * 3. + 12.;
     // Reserve the playback slot even for text. A wide translated label
     // or a long cross-session counter must never cover a neighboring
     // action. Keep the trailing padding outside the text shaper's budget.
-    pub const MAX_TEXT: f32 = Self::PLAY - Self::HALF - Self::GAP - Self::COUNTER - 14.;
+    pub const MAX_TEXT: f32 = Self::PLAY - HEADER_ACTION_HALF - Self::GAP - Self::COUNTER - 14.;
 
     pub fn new(width: f32, playable: bool) -> Self {
         Self {
@@ -131,17 +136,21 @@ impl HistoryBar {
             playable,
         }
     }
+}
 
-    pub fn uniforms(self) -> [f32; 4] {
-        // Zero is outside the glass and therefore unambiguous for a
-        // missing recording. A text-only narration has no play target.
-        [
-            Self::LEFT,
-            self.end,
-            if self.playable { Self::PLAY } else { 0. },
-            Self::HALF,
-        ]
-    }
+// Live stacks share the right action lens with history. Zero is outside
+// the glass and unambiguously omits the history counter and player.
+pub fn toolbar_uniforms(history: Option<HistoryBar>) -> [f32; 4] {
+    [
+        HEADER_INSET,
+        history.map_or(0., |bar| bar.end),
+        if history.is_some_and(|bar| bar.playable) {
+            HistoryBar::PLAY
+        } else {
+            0.
+        },
+        HEADER_ACTION_HALF,
+    ]
 }
 
 pub fn center_y(height: u32, scale: f32) -> f32 {
@@ -183,36 +192,32 @@ impl Glass {
         scale: f32,
     ) -> (Self, [Option<Self>; 3]) {
         let mut lenses = [None; 3];
-        let lift = if let Some(bar) = history {
-            let y = HistoryBar::HEIGHT * 0.5 * scale;
-            let capsule = |center: f32, half: f32| Self {
-                center: [center * scale, y],
-                half: [half * scale, BUTTON_RADIUS * scale],
-                radius: BUTTON_RADIUS * scale,
-            };
-            lenses[0] = Some(capsule(
-                (HistoryBar::LEFT + bar.end) * 0.5,
-                (bar.end - HistoryBar::LEFT) * 0.5,
-            ));
-            lenses[1] = bar
-                .playable
-                .then(|| capsule(HistoryBar::PLAY, HistoryBar::HALF));
-            lenses[2] = Some(capsule(HistoryBar::QUOTE, HistoryBar::HALF));
-            y
+        let (height, radius) = if history.is_some() {
+            (HistoryBar::HEIGHT, BUTTON_RADIUS)
         } else if pages.count > 1 {
-            let y = pages.top() * 0.5 * scale;
-            lenses[0] = Some(Self {
-                center: [self.center[0], y],
-                half: [
-                    (pages.slots() as f32 * Pages::STEP * 0.5 + 6.) * scale,
-                    12. * scale,
-                ],
-                radius: 12. * scale,
-            });
-            y
+            (pages.top(), Pages::RADIUS)
         } else {
             return (self, lenses);
         };
+        let lift = height * 0.5 * scale;
+        let capsule = |center: f32, half: f32| Self {
+            center: [center * scale, lift],
+            half: [half * scale, radius * scale],
+            radius: radius * scale,
+        };
+        if let Some(bar) = history {
+            lenses[0] = Some(capsule(
+                (HEADER_INSET + bar.end) * 0.5,
+                (bar.end - HEADER_INSET) * 0.5,
+            ));
+            lenses[1] = bar
+                .playable
+                .then(|| capsule(HistoryBar::PLAY, HEADER_ACTION_HALF));
+        } else {
+            let half = pages.slots() as f32 * Pages::STEP * 0.5 + 6.;
+            lenses[0] = Some(capsule(self.center[0] / scale, half));
+        }
+        lenses[2] = Some(capsule(HEADER_ACTION_X, HEADER_ACTION_HALF));
         self.center[1] += lift;
         self.half[1] -= lift;
         self.radius = self.radius.min(self.half[1]);

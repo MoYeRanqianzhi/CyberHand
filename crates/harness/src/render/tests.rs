@@ -574,6 +574,10 @@ fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
     line.width = w;
     line.height = h;
     line.mask = vec![0; (w * h) as usize];
+    // A stroke at the center of Close all must reach either the native
+    // contrast mask or the sampled glass, without coloring the markers.
+    let stroke = (15. * scale) as usize * w as usize + (394. * scale) as usize;
+    line.mask[stroke] = 255;
     let white = Backdrop {
         width: 1,
         height: 1,
@@ -611,6 +615,13 @@ fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
             assert!(pixel(gap, 4.)[3] > 75);
             let selected = pixel(selected_x, 15.);
             assert!(selected[3] > 225 && selected[2] > selected[0]);
+            if frame.live() {
+                let mask = &image[(w * h * 4) as usize..];
+                assert_eq!(mask[stroke * 4 + 3], 255);
+                assert!(mask[..stroke * 4].iter().all(|v| *v == 0));
+            } else {
+                assert!(image[stroke * 4] < 30 && image[stroke * 4 + 3] == 255);
+            }
         }
     }
     Ok(())

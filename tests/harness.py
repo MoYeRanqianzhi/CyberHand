@@ -1278,7 +1278,11 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert control("hide-shows")["show_hidden"]
         assert control("shows", "1")["show_index"] == 1
         until(lambda: focused(card), "earlier notice did not return")
+        # The title is safe to click. Only the separate action beside
+        # the markers may dismiss the notices behind the open question.
         click_card(312, 30 + 38)
+        stack(2, 1)
+        click_card(394, 15)
         stack(1, 1)
         assert control("question")["id"] == ident and server.pending.empty()
         gesture("press", "enter", card)

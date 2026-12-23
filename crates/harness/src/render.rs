@@ -5,7 +5,8 @@ use crate::{
     input::{Action, Line, MAX_FILES, VoiceUi},
     placement::{
         BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, HistoryBar,
-        MAX_CARDS, POPUP_CORNER, POPUP_INSET, SHADOW, SPEECH_OFFSET, center_y, text_origin,
+        MAX_CARDS, POPUP_CORNER, POPUP_INSET, Pages, SHADOW, SPEECH_OFFSET, center_y, text_origin,
+        toolbar_uniforms,
     },
     thumbnail::SIDE,
 };
@@ -526,7 +527,7 @@ pub struct Frame {
     pub info: [f32; 2],
     // Only live results carry page state. The history browser has its
     // own navigation and never participates in the unread count.
-    pub pages: crate::placement::Pages,
+    pub pages: Pages,
     pub history: Option<HistoryBar>,
     // Popups share two uniform rows because only one surface type is
     // drawn per pass. In a result, exhibit holds the mode (-1 for a
@@ -1085,7 +1086,11 @@ impl Renderer {
             GLASS_HEIGHT * 0.5,
             if popup { POPUP_CORNER } else { CORNER },
             CONTROL_INSET,
-            BUTTON_RADIUS,
+            if f.pages.count > 1 {
+                Pages::RADIUS
+            } else {
+                BUTTON_RADIUS
+            },
             f.rise,
             f.file_hover,
             f.ripple,
@@ -1118,9 +1123,7 @@ impl Renderer {
             f.card_top(),
         ]);
         data[PARAMS - 8..PARAMS - 4].copy_from_slice(&f.pages.uniforms());
-        if let Some(bar) = f.history {
-            data[PARAMS - 4..PARAMS].copy_from_slice(&bar.uniforms());
-        }
+        data[PARAMS - 4..PARAMS].copy_from_slice(&toolbar_uniforms(f.history));
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
             .queue
