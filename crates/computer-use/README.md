@@ -117,6 +117,14 @@ Wayland 没有全局停止快捷键，也无法检查所有物理按键。请提
 
 阻塞工作线程可以持有 `task.operator.stop_token()`，在执行写入等操作前调用 `check()`。已经进入系统或应用的调用可能无法撤回。
 
+### 跨请求手势、换屏和屏幕标注
+
+在 `task.operator.run_until_stopped` 保护的循环中，从 `task.operator.desktop()?` 取得当前桌面。需要跨请求保持按键或拖动时，调用 `desktop.input_sequence()?`，在同一个 `InputSequence` 上使用 `hold` 或 `drag`，后续移动仍通过 `desktop.act` 发送。等待下一条请求期间应定期调用 `check()`，检测用户接管、目标变化和 60 秒的保持上限。出错或取消时立即结束序列。`release()` 会尝试释放全部输入，丢弃序列也会执行清理。
+
+换屏前结束当前动作，丢弃输入序列、标注和旧屏的采集器。把用户从 `desktop::displays()?` 中选出的完整 `Display` 传给 `desktop.switch_display(&display)?`。成功后通过 `capture_display()` 取得新屏，用 `capture_source().await?` 创建新的采集来源。旧来源仍绑定原屏。收到新画面前不要根据旧画面定位。
+
+`cursor::annotations` 提供可穿透点击的本机标注。用 `Annotations::open(display)?` 绑定显示器，用 `Canvas::new(display.size())?` 建立图层。在屏内像素坐标上用 `path` 绘制或擦除、用 `text` 标字，调用 `overlay.present(&[&canvas]).await?` 显示。传空切片可以隐藏标注，丢弃 `Annotations` 会关闭窗口。Wayland 需要 `wlr-layer-shell`，缩放输出还需要 `wp_viewporter`。
+
 ### 连续拖动和绘画
 
 用一个 `Stroke` 请求完成一笔。指针到达首点时按下按钮，依次经过各点，在末点松开。下面的轨迹画出一个三角形。

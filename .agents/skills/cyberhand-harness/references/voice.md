@@ -83,13 +83,12 @@ The service receives instructions, tools, active history and continuous room aud
 
 ## Skydive desktop calls
 
-Only start a call with explicit permission to upload the microphone and entire primary screen and let the peer operate the desktop. Add a model like this to the provider in `models.json`. Substitute the authorized deployment ID, full HTTPS signaling URL and a key variable on the model itself. Loopback signaling can use HTTP. Omit the key variable for an unauthenticated local peer.
+Obtain permission to share the selected screen and let the peer operate the desktop. Agree on microphone and system audio separately. In `models.json` add this entry to a provider's `models`. Substitute an authorized deployment ID, a full HTTPS signaling URL and the model's own key variable. HTTP works on loopback only. Omit the key variable for an unauthenticated local peer.
 
 ```json
 {
   "id": "screen-assistant",
-  "type": "omni",
-  "tools": true,
+  "type": "skydive",
   "supports_skydive": true,
   "skydive_url": "https://rtc.example.com/session",
   "api_key_env": "SKYDIVE_API_KEY",
@@ -98,11 +97,14 @@ Only start a call with explicit permission to upload the microphone and entire p
 }
 ```
 
-Use `/reload` and `/model` to select the profile. Omit reasoning effort. A separate speech model, voice and dictation service are optional. Only the exact command `/duplex --live-screen` in an idle text editor starts this call. Manual recording, `/live` and `/duplex` alone never open this route. `exec` uses screen video alone.
+Merge `{"skydive":"desktop/screen-assistant"}` into `app.json` with your actual provider and model ID. Reload when idle and verify `skydive_model` in `chh status`. This route is independent of the main model, speech and dictation. See [settings](settings.md) for preferences.
 
-Wait for Listening. The call sends H.264 screen video at up to 15 FPS and carries Opus in both directions. The server decides whether to speak and when to interrupt. Receiving `audio_clear` cuts playback and retires pending old actions. Check for partial effects before retrying. Use a headset. Press Esc in the editor, click Stop, hide the editor or run `cyberhand-harness stop`. Check that `live_audio` and `live_screen` are false and `duplex` is null.
+In the idle text editor enter exactly `/skydive` for an open mic or `/skydive --muted` for typing. Append ` --system-audio` only with permission to share the default output device, including other apps and possibly the peer's own voice. The peer can receive a separate track or mixed audio. With multiple displays, choose one before connection. A single display connects immediately. Screen sharing uses H.264 at a target of 15 FPS. Opus carries speech in both directions. The server may reply with ink alone. Wear a headset.
 
-Each connection uses a separate desktop journal. The main conversation records call metadata and the result. Earlier messages and attachments stay out of signaling. Harness stores no call recordings or screen frames. On disconnect, start a new call only if requested and restate the goal. There is no automatic replay, fallback or local reconstruction of the peer's conversation.
+- F1 opens controls. F3 pauses or resumes desktop actions. **Screen and enabled audio remain live during a pause or confirmation.** Use F2 for the mic and F6 for previously authorized system audio. To turn either back on, pause actions first. F4 clears ink. F5 pauses actions and selects a display. Verify the new screen before resuming.
+- Enter sends literal text. A matching receipt clears the draft. A missing receipt after 15 seconds pauses actions. Check what the peer received before resending. Leave approvals to the person at the keyboard. Confirmation expires after 90 seconds. A safety review without a verdict for 90 seconds ends the call.
+- The peer detects interruptions. On `audio_clear`, playback and pending old actions stop. Check for partial effects. Esc in the editor, Stop, hiding the editor or `chh stop` ends the call. Verify `live_screen`, `live_audio` and `live_system_audio` are false and `skydive` and `duplex` are null. During calls inspect `shared_display` and `skydive` for media and control state.
+- The main conversation records call metadata and the result. Desktop journals are separate. Harness does not record the media streams. The peer can supply sensitive state and attachments, stored under `agent/sessions/<pin>.skydive-<digest>.sqlite`. Only the same conversation, profile, model, endpoint and credentials can resume this state. Earlier main-model messages stay out of signaling. Use `/new` to start separately. There is no automatic redial or action replay. Confirm the deployment's history and attachment protocol before relying on recall.
 
 ## Custom dictation endpoints
 
