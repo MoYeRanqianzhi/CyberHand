@@ -10,6 +10,11 @@
 
 [安装 CyberHand](#安装与试用)　[安装 Skill](#给其他-agent-使用的-skill)　[使用方式](#选择使用方式)　[桌面浮窗](#cyberhand-harness)　[Rust 嵌入](crates/computer-use/README.md#进程内调用)　[C 和 Python 嵌入](crates/computer-use-ffi/README.md)　[实机绘画](#实机示例)　[性能实测](#性能实测)
 
+<p align="center">
+  <img src="docs/harness-input.jpg" width="480" alt="CyberHand Harness 图文输入，指令中插入两张图片和一份文档，浮窗下沿显示附件缩略图">
+  <img src="docs/harness-voice.jpg" width="330" alt="CyberHand Harness 语音输入，录音时显示时长和实时声波，可切换到键盘或直接发送">
+</p>
+
 - **极简部署，功能齐全**　一个 CLI 可执行文件就能截图、操作键鼠和无障碍控件。接入模型后，还能委托任务、调度子代理、使用 MCP 和 Skill。
 - **低延迟读屏**　[双屏实测](#直接控制与常驻服务)中，从逐次启动 CLI 改为复用长连接，2560 × 1600 主屏截图的中位耗时从 111.10 ms 降至 **20.38 ms**，含 JPEG 编码和写盘。
 - **为了极致性能，我们不惜手写汇编。** x86-64 上的 JPEG 编码由 libjpeg-turbo 的 NASM 汇编加速。为了加快连续截图时的像素比对，我们在 [15 种场景下逐帧对比](docs/jpeg-avx2.md)了手写汇编和 Rust AVX2，最终保留了 Rust 版。虽然手写版未能稳定胜出，但是我们仍会不断尝试用汇编优化关键路径，进一步缩短每一帧的处理时间。
