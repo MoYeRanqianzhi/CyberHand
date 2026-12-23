@@ -207,7 +207,10 @@ impl<'a> Request<'a> {
                 }
             }
             match self.route {
-                Route::Skydive => skydive::run(&mut turn, &mut sky, device).await,
+                // The RTC negotiation and media futures are large. Allocate
+                // them only on this route so they don't inflate every
+                // command's future on the Windows main thread.
+                Route::Skydive => Box::pin(skydive::run(&mut turn, &mut sky, device)).await,
                 Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
                 _ => images::run(&mut turn, &mut stats).await,
             }
