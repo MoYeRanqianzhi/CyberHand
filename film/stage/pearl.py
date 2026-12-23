@@ -9,6 +9,9 @@ from kit import *
 
 SUN = np.array([-0.40, 0.52, 1.0])
 SUN = SUN / np.linalg.norm(SUN)
+# Letters that stand up need light on their faces, from beside the camera.
+FRONT = np.array([-0.62, -0.58, 1.0])
+FRONT = FRONT / np.linalg.norm(FRONT)
 LIGHT = 2.75  # sun irradiance, most of what makes the paper white
 WHITE = (0.955, 0.965, 0.99)
 PAPER = (0.86, 0.863, 0.870)
@@ -18,10 +21,10 @@ PAPER = (0.86, 0.863, 0.870)
 MIST = (0.47, 0.56, 0.86)
 
 
-def set_up(stage, level=0.52, light=LIGHT, backdrop=WHITE):
+def set_up(stage, level=0.52, light=LIGHT, backdrop=WHITE, toward=SUN):
     """`level` and `light` may be curves, for a setup shot at dusk."""
     studio(stage, "pearl", level, seen=backdrop)
-    key = sun(SUN, 1.0, 0.55, (1.0, 0.985, 0.965))
+    key = sun(toward, 1.0, 0.55, (1.0, 0.985, 0.965))
     if np.isscalar(light):
         key.data.energy = light
     else:
@@ -53,6 +56,7 @@ def floor(stage, prints=(), lights=(), rings=(), fade=(26, 90), rough=0.42, spec
     mat, n = material("Paper")
     at = n("NewGeometry").outputs["Position"]
     x = n("SeparateXYZ", Vector=at).outputs["X"]
+    paper, backdrop = n.tint(paper), n.tint(backdrop)
     sheet = paper if blush is None else n.blend(paper, blush, n.remap(x, -30, 34))
     color, extra = (1, 1, 1), []
     for p in prints:

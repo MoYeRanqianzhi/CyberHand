@@ -97,8 +97,12 @@ def inflate(shape, step=0.06, depth=1.9, roll=1.0, crown=0.10):
     v, f, normal, _ = marching_cubes(field.astype(np.float32), 0.0, spacing=(step,) * 3)
     # skimage orders axes z, y, x. The stage wants x right, y up, z front.
     v = v[:, ::-1] + [xs[0], ys[0], zs[0]]
-    normal = -normal[:, ::-1]
-    f = f[:, ::-1]
+    normal = normal[:, ::-1]
+    # Outward normals matter more than usual here. With them reversed the
+    # renderer sees a bubble of air in a block of glass, which still looks
+    # like glass until a steep angle turns the whole face into a mirror.
+    if normal[v[:, 2].argmax(), 2] < 0:
+        normal = -normal
     face = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
     if (face * normal[f[:, 0]]).sum() < 0:
         f = f[:, ::-1]
@@ -121,12 +125,15 @@ def save(name, v, f, n, lens):
 
 
 def build():
-    save("pointer", *inflate(outline(), 0.075, 1.9, 1.15))
+    # A wide, slow roll toward the edge stacks several bright and dark lines
+    # there, which is the outline the product draws around its pointer.
+    save("pointer", *inflate(outline(), 0.075, 1.9, 3.2, 0.12))
     # The colored sheet suspended inside: the same silhouette, drawn in.
-    core = outline().buffer(-0.95, quad_segs=48)
-    save("core", *inflate(core, 0.09, 0.42, 0.55))
+    # Its corners are rounded again, since shrinking has made them sharp.
+    core = outline().buffer(-1.95, quad_segs=48).buffer(0.55, quad_segs=48)
+    save("core", *inflate(core, 0.06, 0.42, 0.55))
     # Agents appear small and many at a time. A lighter mesh is enough.
-    save("agent", *inflate(outline(), 0.16, 1.9, 1.15))
+    save("agent", *inflate(outline(), 0.16, 1.9, 3.2, 0.12))
 
 
 if __name__ == "__main__":

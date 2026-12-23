@@ -13,8 +13,11 @@ def build(stage):
     u = (t - k * CUT) / CUT  # time inside it, 0 to 1
     pick = lambda *rows: np.array(rows, float)[k]
     # The second setup is lit at dusk. On bright paper colored light can
-    # only turn white, on gray paper it glows.
-    pearl.set_up(stage, pick(0.55, 0.16, 0.52, 0.52), pick(1, 0.27, 1, 1) * pearl.LIGHT)
+    # only turn white, on gray paper it glows. The others get a tinted
+    # sheet, so the clear rim of the glass has something to bend.
+    sheets = np.array([(0.42, 0.66, 0.92), (0.86, 0.863, 0.87), (0.60, 0.50, 0.92), (0.86, 0.863, 0.87)])[k]
+    skies = np.array([(0.66, 0.85, 0.99), (0.955, 0.965, 0.99), (0.83, 0.77, 0.99), (0.955, 0.965, 0.99)])[k]
+    pearl.set_up(stage, pick(0.52, 0.16, 0.52, 0.52), pick(1, 0.27, 1, 1) * pearl.LIGHT, backdrop=skies)
 
     height = pick(1.25, 1.55, 1.5, 1.75) + 0.06 * u
     spin = pick(48, 12, 58, 26) + pick(-7, 24, -8, 4) * u
@@ -30,7 +33,7 @@ def build(stage):
 
     c = (0.62, -0.80)
     light = caustics(stage, "hero", hero.shell, pearl.SUN, pearl.LIGHT, c, 3.6)
-    pearl.floor(stage, lights=[dict(light, gain=pick(1.8, 1.15, 1.8, 1.8))], fade=(9, 34), rough=0.3, spec=0.4)
+    pearl.floor(stage, lights=[dict(light, gain=pick(1.8, 1.15, 1.8, 1.8))], fade=(6, 30), rough=0.3, spec=0.3, paper=sheets, backdrop=skies)
 
     pool = np.column_stack([0 * t + 0.66, 0 * t - 0.86, 0 * t])
     which = lambda *rows: np.stack(rows)[k, np.arange(len(t))]

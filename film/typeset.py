@@ -121,3 +121,43 @@ def pixels(surface):
     """Premultiplied RGBA, float, row 0 at the top."""
     a = surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType)
     return a.astype(np.float32) / 255
+
+
+def outlines(line):
+    """Glyphs as closed cubic contours, for solids that stand on a stage.
+
+    Each contour is a list of [point, handle before, handle after]. The y
+    axis points up. Overlapping strokes are merged first, because a curve
+    with a self-overlap would come out of a bevel as a hole.
+    """
+    result = []
+    for g in line.glyphs:
+        path = skia.Simplify(g.path)
+        contours, points = [], []
+        for verb, p in path:
+            p = [(q.x(), -q.y()) for q in p]
+            if verb == skia.Path.kMove_Verb:
+                points = [[p[0], p[0], p[0]]]
+            elif verb == skia.Path.kLine_Verb:
+                a, b = np.array(p[0]), np.array(p[1])
+                points[-1][2] = tuple(a + (b - a) / 3)
+                points.append([p[1], tuple(b + (a - b) / 3), p[1]])
+            elif verb in (skia.Path.kQuad_Verb, skia.Path.kConic_Verb):
+                a, c, b = map(np.array, p)
+                points[-1][2] = tuple(a + (c - a) * 2 / 3)
+                points.append([p[2], tuple(b + (c - b) * 2 / 3), p[2]])
+            elif verb == skia.Path.kCubic_Verb:
+                points[-1][2] = p[1]
+                points.append([p[3], p[2], p[3]])
+            elif verb == skia.Path.kClose_Verb and points:
+                first, last = points[0], points[-1]
+                if np.hypot(first[0][0] - last[0][0], first[0][1] - last[0][1]) < 1e-4 and len(points) > 1:
+                    first[1] = last[1]
+                    points.pop()
+                else:
+                    a, b = np.array(last[0]), np.array(first[0])
+                    last[2], first[1] = tuple(a + (b - a) / 3), tuple(b + (a - b) / 3)
+                contours.append(points)
+                points = []
+        result.append(dict(text=g.text, x=g.x, y=-g.y, advance=g.advance, contours=contours))
+    return result

@@ -82,6 +82,12 @@ class Stage:
         s.world = bpy.data.worlds.new("World")
         s.world.use_nodes = True
 
+    def words(self, name):
+        """Glyph solids measured outside Blender by film/typeset.py."""
+        import json
+
+        return json.loads((CACHE / "cue" / f"{name}-{self.lang}.json").read_text("utf-8"))
+
     def cue(self, name):
         """Arrays prepared outside Blender, where text can be measured."""
         for key in (f"{self.name}-{self.lang}", self.name):
@@ -253,6 +259,55 @@ def slab(key, w, h, depth, r, bevel=0.02, steps=6, segments=16):
     return me
 
 
+def letter(key, contours, depth, bevel=0.05, center=(0, 0), detail=5):
+    """A glyph as a solid with polished edges. The bevel eats inward, so the
+    letter keeps the weight its designer gave it."""
+    if key in bpy.data.meshes:
+        return bpy.data.meshes[key]
+    curve = bpy.data.curves.new(key, "CURVE")
+    curve.dimensions, curve.fill_mode = "2D", "BOTH"
+    curve.extrude = max(depth / 2 - bevel, 0)
+    curve.bevel_depth, curve.bevel_resolution, curve.offset = bevel, detail, -bevel
+    curve.resolution_u = 14
+    move = np.array([*center, 0])
+    for points in contours:
+        s = curve.splines.new("BEZIER")
+        s.bezier_points.add(len(points) - 1)
+        for b, (co, left, right) in zip(s.bezier_points, points):
+            b.handle_left_type = b.handle_right_type = "FREE"
+            b.co, b.handle_left, b.handle_right = [Vector((*q, 0)) - Vector(move) for q in (co, left, right)]
+        s.use_cyclic_u = True
+    ob = bpy.data.objects.new(key, curve)
+    bpy.context.scene.collection.objects.link(ob)
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+    me.name = key
+    bpy.data.objects.remove(ob)
+    me.polygons.foreach_set("use_smooth", np.ones(len(me.polygons), bool))
+    me.set_sharp_from_angle(angle=radians(28))
+    return me
+
+
+def tube(key, points, radius, sides=20, closed=False):
+    """A round rod along a polyline, with an attribute that runs from 0 to 1
+    so a material can reveal it as it is being drawn."""
+    p = np.asarray(points, float)
+    n = len(p)
+    tangent = np.gradient(p, axis=0) if not closed else np.roll(p, -1, 0) - np.roll(p, 1, 0)
+    tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-9)
+    up = np.array([0.0, 0, 1]) if abs(tangent[:, 2]).max() < 0.9 else np.array([0.0, 1, 0])
+    side = np.cross(tangent, up)
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-9)
+    lift = np.cross(side, tangent)
+    a = np.linspace(0, 2 * pi, sides, endpoint=False)
+    along = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
+    v = (p[:, None] + radius * (np.cos(a)[None, :, None] * side[:, None] + np.sin(a)[None, :, None] * lift[:, None])).reshape(-1, 3)
+    f = [(i * sides + j, i * sides + (j + 1) % sides, (i + 1) * sides + (j + 1) % sides, (i + 1) * sides + j) for i in range(n - 1) for j in range(sides)]
+    me = mesh(key, v, f)
+    path = me.attributes.new("along", "FLOAT", "POINT")
+    path.data.foreach_set("value", np.repeat(along / along[-1], sides).astype(np.float32))
+    return me
+
+
 def add(name, data=None, parent=None, mat=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=1.0):
     ob = bpy.data.objects.new(name, data)
     bpy.context.scene.collection.objects.link(ob)
@@ -311,6 +366,13 @@ class Nodes:
         kind = "SMOOTHSTEP" if smooth else "LINEAR"
         return self("MapRange", {"interpolation_type": kind}, Value=x, From_Min=a, From_Max=b, To_Min=lo, To_Max=hi).outputs[0]
 
+    def tint(self, color):
+        """A color, or one color per frame."""
+        if np.ndim(color) == 1:
+            return tuple(color)
+        color = np.asarray(color)
+        return self("CombineColor", Red=self.value(color[:, 0]), Green=self.value(color[:, 1]), Blue=self.value(color[:, 2])).outputs[0]
+
     def value(self, values, name=None):
         """A number that follows a baked curve, or stays put."""
         node = self("Value")
@@ -347,8 +409,9 @@ def material(name):
     return mat, Nodes(mat.node_tree)
 
 
-def crystal(n, ior=1.47, abbe=16.0, tint=(1, 1, 1), rough=0.0, film=0.0):
-    """Clear glass whose edges and highlights split into color."""
+def crystal(n, ior=1.47, abbe=16.0, tint=(0.78, 0.92, 1.0), rough=0.0, film=0.0):
+    """Clear glass whose edges and highlights split into color. The faint
+    tint only shows where light has bounced around inside, at the rim."""
     return n(
         "BsdfPrincipled", Base_Color=tint, Roughness=rough, IOR=ior,
         Transmission_Weight=1.0, Transmission_Dispersion_Scale=1.0,
@@ -438,7 +501,7 @@ class Pointer:
         self.bead = None
         if bead is not None:
             # The hotspot is a pearl of light set into the very tip.
-            self.bead = add(name + ".Bead", ball("Bead", 0.052), self.body,
+            self.bead = add(name + ".Bead", ball("Bead", 0.033), self.body,
                             glow_mat(name + ".Bead", (0.72, 0.97, 1.0), bead), loc=(0, -0.150, 0))
         for ob in (self.shell, self.core, self.bead):
             if ob:
@@ -530,7 +593,7 @@ def studio(stage, name, level=1.0, seen=None):
     lit = n("Background", Color=env.outputs[0], Strength=n.value(level))
     if seen is not None:
         ray = n("LightPath").outputs["Is Camera Ray"]
-        lit = n("MixShader", Fac=ray, i1=lit, i2=n("Background", Color=seen, Strength=1.0))
+        lit = n("MixShader", Fac=ray, i1=lit, i2=n("Background", Color=n.tint(seen), Strength=1.0))
     n("OutputWorld", Surface=lit)
 
 
