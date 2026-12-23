@@ -384,7 +384,11 @@ impl Drop for Annotations {
     }
 }
 
-struct Surface(Window);
+enum Surface {
+    Window(Window),
+    #[cfg(target_os = "linux")]
+    Wayland(Box<crate::desktop::wayland::annotations::Layer>),
+}
 
 impl Surface {
     fn open(_display: &Display) -> Result<Self> {
@@ -392,26 +396,37 @@ impl Surface {
         let window = Window::new()?;
         #[cfg(target_os = "linux")]
         let window = {
-            ensure!(
-                !crate::desktop::is_wayland(),
-                "annotations require a supported compositor"
-            );
+            if crate::desktop::is_wayland() {
+                return Ok(Self::Wayland(Box::new(
+                    crate::desktop::wayland::annotations::Layer::open(_display)?,
+                )));
+            }
             Window::new(true)?
         };
-        Ok(Self(window))
+        Ok(Self::Window(window))
     }
 
     fn paint(&mut self, display: &Display, image: Option<Raster>) -> Result<()> {
-        let Some(image) = image else {
-            return self.0.hide(false);
-        };
-        let at = display.desktop_point(image.origin())?;
-        self.0.upload(image.pixels, at)?;
-        self.0.reveal(false)
+        match self {
+            Self::Window(window) => {
+                let Some(image) = image else {
+                    return window.hide(false);
+                };
+                let at = display.desktop_point(image.origin())?;
+                window.upload(image.pixels, at)?;
+                window.reveal(false)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Wayland(layer) => layer.paint(image.map(|i| (i.origin(), i.pixels))),
+        }
     }
 
     fn wait(&mut self, signal: &Wake) -> Result<()> {
-        self.0.wait(signal, None)
+        match self {
+            Self::Window(window) => window.wait(signal, None),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(layer) => layer.wait(&signal.0),
+        }
     }
 }
 
@@ -479,6 +494,8 @@ mod tests {
     #[ignore = "requires an interactive desktop, draws a temporary annotation"]
     async fn native_annotation_lifecycle() -> Result<()> {
         let desktop = crate::desktop::Desktop::open()?;
+        #[cfg(target_os = "linux")]
+        let _ = desktop.capture_source().await?;
         let mut canvas = Canvas::new(desktop.size())?;
         let mut window = Annotations::open(desktop.capture_display())?;
         canvas.path(

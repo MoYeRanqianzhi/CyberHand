@@ -23,7 +23,7 @@ use x11rb::{
 
 /// An event counter coalesces wakeups. No timer or socket traffic is
 /// needed while the pointer and the command stream are both stationary.
-pub(super) struct Wake(OwnedFd);
+pub(super) struct Wake(pub(super) OwnedFd);
 
 impl Wake {
     pub fn new() -> Result<Self> {
