@@ -71,7 +71,9 @@ impl<'a> Request<'a> {
         ensure!(!task.trim().is_empty(), "task cannot be empty");
         let route = model.route(input, vision)?;
         let client = if route == Route::Skydive {
-            Box::pin(crate::agent::skydive::account::connect(home, model, effort)).await?
+            Box::pin(crate::agent::skydive::account::connect(home, model, effort))
+                .await?
+                .0
         } else {
             Client::for_route(model, route, effort, model.key(home)?.as_deref())?
         };

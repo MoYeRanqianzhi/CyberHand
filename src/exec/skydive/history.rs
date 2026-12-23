@@ -38,8 +38,14 @@ fn id(v: &Value) -> Result<String> {
 }
 
 impl History {
-    pub fn new(journal: &Session, profile: &str, client: &Client) -> Result<Self> {
-        // Changing the provider, account or credential invalidates reuse.
+    pub fn new(
+        journal: &Session,
+        profile: &str,
+        client: &Client,
+        login_partition: Option<[u8; 16]>,
+    ) -> Result<Self> {
+        // Rotating an OAuth token preserves the grant's local partition.
+        // A new interactive sign-in or a different fixed key starts fresh.
         // The per-journal digest is a local partition identifier, never a
         // bearer token, wire session ID or item in the conversation log.
         let mut scope = Sha256::new();
@@ -52,7 +58,10 @@ impl History {
             scope.update((part.len() as u64).to_le_bytes());
             scope.update(part.as_bytes());
         }
-        if let Some(key) = client.headers(&journal.id)?.get("authorization") {
+        if let Some(partition) = login_partition {
+            scope.update(b"oauth\0");
+            scope.update(partition);
+        } else if let Some(key) = client.headers(&journal.id)?.get("authorization") {
             scope.update(key.as_bytes());
         }
         let path = journal
@@ -641,6 +650,50 @@ mod tests {
         chunk["index"] = json!(1);
         assert_eq!(fragments.push("one", &chunk)?.as_deref(), Some(&b"ab"[..]));
         assert_eq!(fragments.bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotating_the_grant_preserves_history_only_until_a_new_login() -> Result<()> {
+        use crate::config::{Config, Route};
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        std::fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"lab":{"models":[{
+            "id":"work", "type":"skydive", "skydive_url":"https://server.invalid/rtc",
+            "input":["text","live_video","live_audio"],"output":["text","live_audio"]
+        }]}}}"#,
+        )?;
+        let cfg = Config::read(root)?;
+        let session = Session::open(root, None, false, String::new(), String::new())?;
+        let history = |key: &str, partition| {
+            let client =
+                Client::for_route(&cfg.models["lab/work"], Route::Skydive, None, Some(key))?;
+            History::new(&session, "lab/work", &client, partition)
+        };
+        let mut first = history("before", Some([1; 16]))?;
+        first
+            .transact(|db| {
+                apply(
+                    db,
+                    json!({"base_revision":0,"update_id":"keep",
+            "upsert_items":[{"id":1,"ciphertext":"sealed"}]}),
+                    json!({"id":"provider"}),
+                )
+            })
+            .await?;
+        drop(first);
+        for (key, partition, resume) in [
+            ("after", Some([1; 16]), true),
+            ("before", Some([2; 16]), false),
+            ("before", None, false),
+        ] {
+            let mut offer = json!({});
+            history(key, partition)?.bootstrap(&mut offer).await?;
+            assert_eq!(offer["history"]["resume"], resume);
+            assert_eq!(offer.to_string().contains("sealed"), resume);
+        }
         Ok(())
     }
 

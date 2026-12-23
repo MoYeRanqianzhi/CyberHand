@@ -683,7 +683,14 @@ async fn connect(
     // The one-way exec route keeps its existing task-note contract.
     let mut history = voice
         .as_ref()
-        .map(|(c, _)| history::History::new(c.journal, c.profile, &turn.request.client))
+        .map(|(c, _)| {
+            history::History::new(
+                c.journal,
+                c.profile,
+                &turn.request.client,
+                c.login_partition,
+            )
+        })
         .transpose()?;
     let call = match voice {
         Some((device, remote)) => Some((

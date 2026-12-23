@@ -1,7 +1,13 @@
 //! Resolve a Skydive deployment without touching the desktop. Discovery
 //! and usage requests contain neither an SDP offer nor conversation data.
 //! Only the selected deployment can receive the credential used here.
+mod callback;
+mod oauth;
+#[cfg(test)]
+mod sign_in_tests;
 mod store;
+
+pub use oauth::{Prompt, login};
 
 use crate::config::{Model, Route};
 use anyhow::{Context, Result, bail, ensure};
@@ -79,7 +85,7 @@ fn http(local: bool) -> Result<reqwest::Client> {
 // Account responses can echo the credential, private URLs or a server's
 // account directory. Keep only explicitly selected fields, even on error.
 async fn body(mut response: reqwest::Response) -> Result<Value> {
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     while let Some(chunk) = response
         .chunk()
         .await
@@ -96,6 +102,17 @@ async fn body(mut response: reqwest::Response) -> Result<Value> {
         .ok()
         .context("Invalid Skydive account response")
 }
+
+#[derive(Debug)]
+struct Unauthorized;
+
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Skydive authentication failed")
+    }
+}
+
+impl std::error::Error for Unauthorized {}
 
 struct Backend {
     url: Url,
@@ -135,7 +152,7 @@ impl Backend {
             .context("Skydive backend unavailable")?;
         match response.status().as_u16() {
             200 => body(response).await,
-            401 => bail!("Skydive authentication failed"),
+            401 => Err(Unauthorized.into()),
             403 => bail!("Skydive access denied"),
             404 => bail!("Skydive endpoint unavailable"),
             429 => bail!("Skydive rate limit reached"),
@@ -243,31 +260,57 @@ fn usage(data: &Value) -> Usage {
     }
 }
 
+// A rejected read may refresh and retry once. Signaling itself may
+// already have created a call and must never be replayed in this path.
+async fn authorized<T>(
+    home: &Path,
+    model: &Model,
+    lookup: impl AsyncFn(&Backend) -> Result<T>,
+) -> Result<(oauth::Access, T)> {
+    ensure!(
+        !model.skydive_backend_url.is_empty(),
+        "No Skydive account backend configured"
+    );
+    let mut access = oauth::access(home, model, None).await?;
+    let mut result = lookup(&Backend::new(model, access.key())?).await;
+    if access.partition.is_some() && result.as_ref().is_err_and(|e| e.is::<Unauthorized>()) {
+        access = oauth::access(home, model, Some(&access)).await?;
+        result = lookup(&Backend::new(model, access.key())?).await;
+    }
+    Ok((access, result?))
+}
+
 /// Check access and quota without creating a call. Do not expose backend
 /// strings, identifiers or signaling addresses to CLI transcripts or IPC.
 pub async fn probe(home: &Path, model: &Model) -> Result<Usage> {
-    let key = model.key(home)?;
-    let backend = Backend::new(model, key.as_deref())?;
-    let (assignment, allowance) =
-        tokio::join!(backend.discover(), backend.get("wham/usage?source=skydive"));
-    assignment?;
-    Ok(usage(&allowance?))
+    let (_, usage) = authorized(home, model, async |backend| {
+        let (_, allowance) =
+            tokio::try_join!(backend.discover(), backend.get("wham/usage?source=skydive"))?;
+        Ok(usage(&allowance))
+    })
+    .await?;
+    Ok(usage)
 }
 
-pub(crate) async fn connect(home: &Path, model: &Model, effort: Option<&str>) -> Result<Client> {
-    let key = model.key(home)?;
+pub(crate) async fn connect(
+    home: &Path,
+    model: &Model,
+    effort: Option<&str>,
+) -> Result<(Client, Option<[u8; 16]>)> {
     let mut resolved;
-    let target = if model.skydive_backend_url.is_empty() {
-        model
+    let (target, access) = if model.skydive_backend_url.is_empty() {
+        (model, oauth::access(home, model, None).await?)
     } else {
-        let backend = Backend::new(model, key.as_deref())?;
-        let (endpoint, name) = backend.discover().await?;
+        let (access, (endpoint, name)) = authorized(home, model, Backend::discover).await?;
         resolved = model.clone();
         resolved.skydive_url = endpoint.into();
         resolved.id = name.unwrap_or_default();
-        &resolved
+        (&resolved, access)
     };
-    Client::for_route(target, Route::Skydive, effort, key.as_deref())
+    Ok((
+        Client::for_route(target, Route::Skydive, effort, access.key())?,
+        access.partition,
+    ))
 }
 
 #[cfg(test)]
