@@ -50,7 +50,7 @@ List the levels the deployment accepts in `efforts`. Choose one with `default_ef
 
 Set `type` (default `chat`) and declare supported modalities independently in `input` and `output`. Use `text`, `image`, `audio` or `video` for messages and files. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
 
-Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. Set `base_url` to `https://api.elevenlabs.io` for ElevenLabs or `https://api.deepseek.com/v1` for DeepSeek speech. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.
+Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. Set `base_url` to `https://api.elevenlabs.io` for ElevenLabs or `https://api.deepseek.com` for DeepSeek speech. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.
 
 If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 
@@ -71,4 +71,6 @@ For continuous video set `"supports_skydive":true`, include `video` in `input` a
 
 Point `skills` to a skill directory or its parent. Relative paths start at the configuration home. MCP uses stdio.
 
-Set `"web_search":true` on a capable model for hosted search. Direct DeepSeek Chat uses `deepseek_web_search`. Other Chat gateways must support `web_search_options`. With hosted search off, configure `agent.search` to expose `websearch`. Use separate credentials for DeepSeek-compatible `/search` and `/fetch` services. The DeepSeek base URL for those endpoints is `https://api.deepseek.com/v1/tools`. Omit `fetch` for direct public web reads. The main model's optional usage counters exclude independent services and child agents.
+Set `"web_search":true` on a capable model for hosted search. Direct DeepSeek Chat uses `deepseek_web_search`. Other Chat gateways must support `web_search_options`. With hosted search off, configure `agent.search` to expose `websearch`. Omit `fetch` for direct public web reads. The main model's optional usage counters exclude independent services and child agents.
+
+Set `base_url` and `api_key_env` separately for `agent.search` and `agent.fetch`. Both accept `https://api.deepseek.com` and resolve under `/v1/tools`. For compatible gateways, use the tools directory. CyberHand appends only `/search` or `/fetch`.

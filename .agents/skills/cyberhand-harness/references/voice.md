@@ -55,7 +55,9 @@ For Qwen Realtime, use the complete WSS endpoint without a query string. The cli
 
 Esc, retake and pause close the connection. Previously uploaded samples cannot be recalled. Resume resends the earlier samples. Sending a paused take, a connection loss or a change to the inference budget can require a complete upload. To keep manual recordings local until Send, use only `audio` for audio input.
 
-For ElevenLabs, set `base_url` to the service root, such as `https://api.elevenlabs.io`. Both speech routes supply `/v1` and use `xi-api-key`. Synthesis needs a voice ID. The other speech protocols use Bearer authentication. The built-in `deepseek/asr` and `deepseek/tts` profiles use `https://api.deepseek.com/v1` with `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`.
+For ElevenLabs, set `base_url` to the service root, such as `https://api.elevenlabs.io`. Both speech routes supply `/v1` and use `xi-api-key`. Synthesis needs a voice ID. The other speech protocols use Bearer authentication.
+
+The built-in `deepseek/asr` and `deepseek/tts` profiles need only `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`. For a direct custom profile, set `base_url` to `https://api.deepseek.com` and specify `api_key_env`. The official routes accept an existing `/v1` or `/v1/tools` suffix. Compatible speech gateways receive `/tools/asr` or `/tools/tts` under the configured API base.
 
 **Spoken replies** enable `speak`. In ordinary tasks only explicit read-aloud text goes to the speech model in a separate request. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
 

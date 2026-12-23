@@ -2,7 +2,9 @@
 //! device, session directory or model credentials are needed by these tests.
 use anyhow::Result;
 use cyberhand_config::{Config, Input, LanguageApi as Api, Route, Vision};
-use cyberhand_model_api::{Client, Event, Exchange, Observation, Prompt, Speech, Tool};
+use cyberhand_model_api::{
+    Client, DeepSeekTool, Event, Exchange, Observation, Prompt, Speech, Tool,
+};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs};
 use tokio::{
@@ -72,6 +74,41 @@ fn messages_keeps_the_gateway_prefix_and_one_version_segment() -> Result<()> {
         let (model, effort) = cfg.select(Some("test/flash"), None)?;
         let client = Client::new(model, effort, None)?;
         assert_eq!(client.endpoint().path(), expected, "{api} with {base:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek_direct_tools_share_one_root_and_gateways_keep_their_layout() -> Result<()> {
+    for (tool, name) in [
+        (DeepSeekTool::Search, "search"),
+        (DeepSeekTool::Fetch, "fetch"),
+        (DeepSeekTool::Asr, "asr"),
+        (DeepSeekTool::Tts, "tts"),
+    ] {
+        for path in ["", "/", "/v1", "/v1/", "/v1/tools", "/v1/tools/"] {
+            let mut url = reqwest::Url::parse(&format!("https://api.deepseek.com{path}"))?;
+            tool.set_path(&mut url);
+            assert_eq!(
+                url.as_str(),
+                format!("https://api.deepseek.com/v1/tools/{name}")
+            );
+        }
+    }
+    // The tool protocol can be hosted at an unrelated gateway. Even a
+    // versioned prefix there may designate a different route for search.
+    for base in [
+        "https://api.deepseek.com.example.org/v1",
+        "https://api.deepseek.com/team/v1",
+        "https://relay.example.org:8443/custom",
+        "http://127.0.0.1:1234",
+    ] {
+        let mut search = reqwest::Url::parse(&format!("{base}/"))?;
+        let mut speech = search.clone();
+        DeepSeekTool::Search.set_path(&mut search);
+        DeepSeekTool::Tts.set_path(&mut speech);
+        assert_eq!(search.as_str(), format!("{base}/search"));
+        assert_eq!(speech.as_str(), format!("{base}/tools/tts"));
     }
     Ok(())
 }

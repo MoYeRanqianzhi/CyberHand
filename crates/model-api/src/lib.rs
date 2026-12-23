@@ -330,6 +330,39 @@ fn destination(raw: &str, suffix: Option<&str>, websocket: bool) -> Result<(Url,
     Ok((url, local))
 }
 
+/// DeepSeek exposes retrieval and speech under the same tools directory.
+/// Keep routing independent of the credentials and transport policy for each
+/// service. In particular, a search request never needs a speech profile.
+#[derive(Clone, Copy)]
+pub enum DeepSeekTool {
+    Search,
+    Fetch,
+    Asr,
+    Tts,
+}
+
+impl DeepSeekTool {
+    /// Append the operation to a validated base URL without changing its origin.
+    /// A compatible retrieval service supplies its own tools directory, while
+    /// a speech gateway supplies the API base shared with its language models.
+    pub fn set_path(self, url: &mut Url) {
+        let (operation, gateway_suffix) = match self {
+            Self::Search => ("search", ""),
+            Self::Fetch => ("fetch", ""),
+            Self::Asr => ("asr", "/tools"),
+            Self::Tts => ("tts", "/tools"),
+        };
+        let base = url.path().trim_end_matches('/');
+        // Only the documented roots on the official host identify this layout.
+        // A provider name, a similar domain or an arbitrary prefix cannot.
+        if url.host_str() == Some("api.deepseek.com") && matches!(base, "" | "/v1" | "/v1/tools") {
+            url.set_path(&format!("/v1/tools/{operation}"));
+        } else {
+            url.set_path(&format!("{base}{gateway_suffix}/{operation}"));
+        }
+    }
+}
+
 impl Client {
     /// Use a model's configured interface for text, tools and optional JPEG input.
     pub fn new(model: &Model, effort: Option<&str>, key: Option<&str>) -> Result<Self> {

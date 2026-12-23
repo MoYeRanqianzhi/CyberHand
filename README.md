@@ -552,13 +552,15 @@ Harness 的转写和播报默认关闭，分别用 `app.json` 的 `transcription
 | `chat` 或 `omni` | `openai-responses` | `/responses` | 支持 `input_audio.audio_url` 的部署可听写，暂不支持播报 |
 | `chat` 或 `omni` | `qwen-realtime` | 完整 WebSocket 地址 | `audio` 接收完整录音，`live_audio` 输入和输出分别启用实时麦克风和流式播报 |
 | `asr` | `openai-asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
-| `asr` | `deepseek-asr` | `/tools/asr` | 只上传 `file` |
+| `asr` | `deepseek-asr` | 官方根地址追加 `/v1/tools/asr`，兼容网关追加 `/tools/asr` | 只上传 `file` |
 | `asr` | `elevenlabs-asr` | `/v1/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
 | `tts` | `openai-tts` | `/audio/speech` | 发送 `input`、`model`、`voice`，请求 PCM |
-| `tts` | `deepseek-tts` | `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
+| `tts` | `deepseek-tts` | 官方根地址追加 `/v1/tools/tts`，兼容网关追加 `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
 | `tts` | `elevenlabs-tts` | `/v1/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
 
-**ElevenLabs 的 `base_url` 填服务根地址**，例如 `https://api.elevenlabs.io`。转写和播报都会保留网关路径前缀，已有的 `/v1` 不会重复追加。OpenAI 兼容服务的版本前缀由网关地址提供。DeepSeek 内置语音模型使用 `https://api.deepseek.com/v1`。
+**ElevenLabs 的 `base_url` 填服务根地址**，例如 `https://api.elevenlabs.io`。转写和播报都会保留网关路径前缀，已有的 `/v1` 不会重复追加。OpenAI 兼容服务的版本前缀由网关地址提供。
+
+**DeepSeek 官方的转写、播报、搜索和抓取都可以填 `https://api.deepseek.com`。** 地址末尾已有 `/v1` 或 `/v1/tools` 也可以。使用预置语音模型时无需填写地址。自行覆盖预置地址时请显式指定 `api_key_env`。
 
 服务商名称和模型 ID 不决定协议。ElevenLabs 兼容协议使用 `xi-api-key`，表中其他协议使用 Bearer。远端 HTTP 接口须使用 HTTPS，实时连接使用 WSS。本机回环服务可用 HTTP 或 WS。修改后执行 `chh reload`。
 
@@ -1099,7 +1101,9 @@ Agent 可先用 `read` 查看当前会话日志。文本视图省略音频正文
 
 返回的 `sources` 汇总本次任务中主模型和已返回的子代理从服务和网页工具获得的网址，去重后最多 128 条。`usage.web_search_requests` 和 `usage.web_fetch_requests` 只统计主模型服务端明确上报的调用，未上报或为零时省略。子代理和独立的网页工具另计。网址数量不能推算费用，实际费用以各服务商账单为准。
 
-`webfetch` 可直接打开网址。默认只获取公开 HTTP(S) 地址的文本内容，逐次检查重定向，响应上限 2 MiB。设置 `agent.fetch` 后，网址交给指定服务读取。`search` 和 `fetch` 分别使用兼容 DeepSeek 的 `POST /search` 和 `POST /fetch` 接口，各自指定 API 根地址和密钥环境变量，不会借用模型凭据。
+`webfetch` 可直接打开网址。默认只获取公开 HTTP(S) 地址的文本内容，逐次检查重定向，响应上限 2 MiB。设置 `agent.fetch` 后，网址交给指定服务读取。
+
+直连 DeepSeek 时，`agent.search` 和 `agent.fetch` 的 `base_url` 都可以填 `https://api.deepseek.com`，分别请求 `/v1/tools/search` 和 `/v1/tools/fetch`。使用兼容网关时，填工具目录的地址，CyberHand 只追加 `/search` 或 `/fetch`。两项服务各自指定密钥环境变量，不会借用模型凭据。
 
 分页时使用原始网址并将 `next_offset` 传回 `offset`，后续页只读当前任务的内存快照。读完、任务结束或超出保留上限后快照失效。每个 Agent 同时最多保留 32 篇、合计 4 MiB 正文。省略偏移或传 0 会重新请求，外部服务可能按次收费。
 

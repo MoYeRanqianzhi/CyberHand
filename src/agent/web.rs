@@ -13,6 +13,7 @@ use std::{
 };
 
 use cyberhand_config::Service;
+use cyberhand_model_api::DeepSeekTool;
 
 fn url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw)?;
@@ -161,7 +162,7 @@ async fn get(mut target: Url) -> Result<(String, String)> {
     bail!("too many redirects")
 }
 
-async fn post(service: &Service, op: &str, data: Value) -> Result<Value> {
+async fn post(service: &Service, op: DeepSeekTool, data: Value) -> Result<Value> {
     let mut target = url(&service.base_url)?;
     ensure!(
         target.query().is_none() && target.fragment().is_none(),
@@ -172,7 +173,7 @@ async fn post(service: &Service, op: &str, data: Value) -> Result<Value> {
             || matches!(target.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
         "retrieval endpoint requires HTTPS outside loopback"
     );
-    target.set_path(&format!("{}/{op}", target.path().trim_end_matches('/')));
+    op.set_path(&mut target);
     let key = std::env::var(&service.api_key_env).context("missing retrieval credential")?;
     ensure!(!key.trim().is_empty(), "empty retrieval credential");
     let res = client()
@@ -191,7 +192,7 @@ pub(super) async fn search(s: &Service, args: &Value) -> Result<Output> {
     ensure!(query.len() <= 4096, "query too long");
     let raw = post(
         s,
-        "search",
+        DeepSeekTool::Search,
         json!({"query":query,"count":8,"need_content":false}),
     )
     .await?;
@@ -262,7 +263,7 @@ impl Pages {
         }
 
         let (source, text) = if let Some(s) = service {
-            let data = post(s, "fetch", json!({"url":target.as_str()})).await?;
+            let data = post(s, DeepSeekTool::Fetch, json!({"url":target.as_str()})).await?;
             (target.to_string(), string(&data, "content")?.to_string())
         } else {
             tokio::time::timeout(Duration::from_secs(30), get(target.clone())).await??
