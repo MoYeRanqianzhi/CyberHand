@@ -1962,6 +1962,210 @@ mod skydive_call {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "uses an idle test desktop and a loopback WebRTC peer"]
+    async fn skydive_text_mic_approval_and_review_share_one_connection() -> Result<()> {
+        use cyberhand::agent::{
+            interaction::Answer,
+            skydive::{Command, Event as CallEvent, Interface},
+        };
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = setup(home.path(), &server)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (_control, ui) = admit();
+        let (tx, mut notifications) = mpsc::unbounded_channel();
+        let (controls, interface) =
+            Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server = async {
+            let mut peer = answer(&server, Offer::Call).await?;
+            let dc = &peer.dc;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Connected)
+            ));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Microphone(false))
+            ));
+            ensure!(peer.video.recv().await.is_some() && rx.try_recv().is_err());
+            controls.send(Command::Text("保持静音".into()))?;
+            let sent = peer.rx.recv().await.context("missing message")?;
+            ensure!(
+                sent["type"] == "input.text.append"
+                    && sent["text"] == "保持静音"
+                    && sent["submission_id"].is_string()
+            );
+            ensure!(rx.recv().await == Some("cut"));
+            dc.send_text(r#"{"type":"input.accepted","client_event_id":"other"}"#)
+                .await?;
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"early","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(notifications.try_recv().is_err() && peer.audio.try_recv().is_err());
+            dc.send_text(
+                json!({"type":"input.accepted","client_event_id":sent["event_id"]}).to_string(),
+            )
+            .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::TextAccepted)
+            ));
+            controls.send(Command::Microphone(true))?;
+            ensure!(rx.recv().await == Some("opened"));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Microphone(true))
+            ));
+            let first = peer.audio.recv().await.context("no mic")?;
+            let question = |id: &str| {
+                json!({"type":"computer.commands","updates":[
+                {"id":id,"op":"ready","command":{"type":"computer.confirm","title":"Proceed?"}},
+                {"id":format!("{id}-tail"),"op":"ready","command":{"type":"computer.sleep","ms":1}}
+            ]}).to_string()
+            };
+            dc.send_text(question("ok")).await?;
+            let Some(CallEvent::Confirm { text, reply }) = notifications.recv().await else {
+                anyhow::bail!("missing question")
+            };
+            ensure!(text == "Proceed?");
+            while peer.video.try_recv().is_ok() {}
+            while peer.audio.try_recv().is_ok() {}
+            ensure!(peer.audio.recv().await.is_some() && peer.video.recv().await.is_some());
+            controls.send(Command::Microphone(false))?;
+            ensure!(rx.recv().await == Some("closed"));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Microphone(false))
+            ));
+            // Muting must not close the receiver, await a decision or leak
+            // buffered microphone data into the next active interval.
+            peer.speaker
+                .as_ref()
+                .unwrap()
+                .write_sample(&Sample {
+                    data: first.payload,
+                    duration: Duration::from_millis(20),
+                    ..Default::default()
+                })
+                .await?;
+            ensure!(rx.recv().await == Some("playing"));
+            while peer.audio.try_recv().is_ok() {}
+            ensure!(rx.recv().await == Some("drained"));
+            ensure!(peer.audio.try_recv().is_err() && peer.rx.try_recv().is_err());
+            ensure!(reply.send(Ok(Answer::Choice(1))).is_ok());
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::DismissConfirmation)
+            ));
+            let allowed = peer.rx.recv().await.unwrap();
+            ensure!(
+                allowed["results"][0]["status"] == "succeeded"
+                    && allowed["results"][1]["status"] == "succeeded",
+                "{allowed}"
+            );
+            for case in ["deny", "cancel", "inline"] {
+                if case == "inline" {
+                    let mut group: Value = serde_json::from_str(&question(case))?;
+                    group["updates"].as_array_mut().unwrap().push(json!({"id":"c2","op":"ready","command":{"type":"computer.confirm.cancel","target_command_id":case}}));
+                    dc.send_text(group.to_string()).await?;
+                } else {
+                    dc.send_text(question(case)).await?;
+                    let Some(CallEvent::Confirm { reply, .. }) = notifications.recv().await else {
+                        anyhow::bail!("no {case} confirmation")
+                    };
+                    if case == "deny" {
+                        ensure!(reply.send(Ok(Answer::Choice(0))).is_ok());
+                    } else {
+                        dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"c1","op":"ready","command":{"type":"computer.confirm.cancel","target_command_id":"cancel"}}]}"#).await?;
+                        let mut reply = reply;
+                        reply.closed().await;
+                    }
+                    ensure!(matches!(
+                        notifications.recv().await,
+                        Some(CallEvent::DismissConfirmation)
+                    ));
+                }
+                ensure!(matches!(
+                    notifications.recv().await,
+                    Some(CallEvent::Paused(true))
+                ));
+                let denied = peer.rx.recv().await.unwrap();
+                ensure!(
+                    denied["results"][0]["code"] == "execution_failed"
+                        && denied["results"][1]["code"] == "cancelled",
+                    "{denied}"
+                );
+                if case == "cancel" {
+                    ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+                }
+                controls.send(Command::Resume)?;
+                ensure!(matches!(
+                    notifications.recv().await,
+                    Some(CallEvent::Paused(false))
+                ));
+            }
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"review"}"#)
+                .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(true))
+            ));
+            dc.send_text(
+                r#"{"type":"computer.safety.finished","check_id":"review","outcome":"blocked"}"#,
+            )
+            .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(false))
+            ));
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            controls.send(Command::Resume)?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(false))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"wait","op":"ready","command":{"type":"computer.sleep","ms":10000}}]}"#).await?;
+            while peer.video.try_recv().is_ok() {}
+            for _ in 0..3 {
+                peer.video.recv().await.context("no video")?;
+            }
+            controls.send(Command::Interrupt)?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
+            ensure!(peer.rx.recv().await.unwrap()["type"] == "audio_clear");
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(true))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+        ensure!(
+            result["completed"] == true && result["actions"] == 1,
+            "{result}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "captures the primary screen on an idle desktop to a local peer only"]
     async fn skydive_barge_in_during_desktop_wait() -> Result<()> {
         let _lease = DESKTOP.lock().await;

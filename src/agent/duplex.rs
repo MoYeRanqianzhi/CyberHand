@@ -24,6 +24,15 @@ const INSTRUCTIONS: &str = "You are CyberHand, the user's live voice assistant. 
 pub trait Device: Send {
     fn start(&mut self) -> Result<()>;
     fn stop(&mut self);
+    /// Stop capture without silencing a separate output stream. A simple
+    /// combined device can stop both and reopen on the next activation.
+    fn mute(&mut self) {
+        self.stop();
+    }
+    /// While muted, an independent renderer can still finish playing.
+    fn poll_output(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
+        Poll::Pending
+    }
     /// Freeze the uncommitted interval. Polling continues during recovery.
     fn buffer(&mut self);
     /// Return its PCM, including the VAD lead, and rebase timestamps at
@@ -277,7 +286,10 @@ impl Conversation {
             task,
             &env.config.stop,
             &mut report,
-            self.device.as_mut(),
+            super::skydive::Call {
+                device: self.device.as_mut(),
+                interface: host.interaction.as_mut().and_then(|ui| ui.skydive.take()),
+            },
             async {
                 // A listener failure also ends the call, but must not
                 // be reported as a deliberate hangup by the user.

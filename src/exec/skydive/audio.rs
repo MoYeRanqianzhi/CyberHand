@@ -2,7 +2,10 @@
 //! desktop. Keep both audio directions independent of the command consumer.
 //! A single generation counter invalidates packets queued before a clear.
 use super::opus;
-use crate::agent::duplex::Device;
+use crate::agent::{
+    duplex::Device,
+    skydive::{Event, Host},
+};
 use anyhow::{Context, Result, bail};
 use std::{future::poll_fn, sync::Arc, time::Duration};
 use tokio::{
@@ -168,25 +171,65 @@ impl Audio {
         self.transceiver.current_direction() == Sendrecv
     }
 
-    pub async fn stream(self, device: &mut dyn Device) -> Result<super::Finish> {
-        // Queue at most 320 ms of capture under backpressure. Overflow is
-        // a failed call, never an undetectable discontinuity in a request.
-        let (tx, rx) = mpsc::channel(8);
-        let mut speaker = opus::Speaker::new()?;
-        let mic = opus::Microphone::new()?;
-        device.start()?;
+    pub async fn stream(
+        self,
+        device: &mut dyn Device,
+        mut microphone: watch::Receiver<bool>,
+        ui: Option<Host>,
+    ) -> Result<super::Finish> {
         let mut active = Active(device);
-        tokio::select! {
-            result = active.listen(self.incoming, self.clear, tx, &mut speaker) => result?,
-            result = transmit(self.track, rx, mic) => result?,
+        let mut output = Output {
+            speaker: opus::Speaker::new()?,
+            playout: Playout {
+                incoming: self.incoming,
+                held: None,
+            },
+            clear: self.clear,
+            finish: None,
+            draining: false,
+        };
+        loop {
+            // Each uninterrupted capture interval owns its encoder and
+            // at most 320 ms of PCM. Drop both (including the half packet
+            // awaiting its deadline) on mute. Output survives unchanged.
+            let live = *microphone.borrow_and_update();
+            if live {
+                active.0.start()?;
+            }
+            if let Some(host) = &ui {
+                host.notify(Event::Microphone(live))?;
+            }
+            let (tx, rx) = mpsc::channel(8);
+            tokio::select! {
+                biased;
+                changed = microphone.changed() => changed.context("Skydive controls closed")?,
+                result = active.listen(&mut output, live.then_some(tx)) => {
+                    result?;
+                    bail!("Skydive audio ended unexpectedly");
+                },
+                result = async {transmit(self.track.clone(),rx,opus::Microphone::new()?).await}, if live => {
+                    result?;
+                    bail!("Skydive microphone ended unexpectedly");
+                },
+            }
+            if live {
+                active.0.mute();
+            }
         }
-        bail!("Skydive audio ended unexpectedly")
     }
 }
 
 // The stream can be dropped on takeover, a failed capture or a remote
 // hangup. Close the devices before waiting for any SCTP receipt or SDP.
 struct Active<'a>(&'a mut dyn Device);
+
+struct Output {
+    speaker: opus::Speaker,
+    playout: Playout,
+    clear: watch::Receiver<u64>,
+    finish: Option<Instant>,
+    draining: bool,
+}
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
@@ -197,19 +240,18 @@ impl Drop for Active<'_> {
 impl Active<'_> {
     async fn listen(
         &mut self,
-        incoming: mpsc::Receiver<Incoming>,
-        mut clear: watch::Receiver<u64>,
-        mic: mpsc::Sender<[u8; 1280]>,
-        speaker: &mut opus::Speaker,
+        output: &mut Output,
+        mic: Option<mpsc::Sender<[u8; 1280]>>,
     ) -> Result<()> {
         // A peer need not send audio at all. Do not open an output
         // device or arm periodic timers until the first decoded sample.
-        let mut finish = None;
-        let mut draining = false;
-        let mut playout = Playout {
-            incoming,
-            held: None,
-        };
+        let Output {
+            speaker,
+            playout,
+            clear,
+            finish,
+            draining,
+        } = output;
         loop {
             tokio::select! {
                 biased;
@@ -218,14 +260,18 @@ impl Active<'_> {
                     self.0.interrupt();
                     speaker.clear()?;
                     playout.held = None;
-                    finish = None;
-                    draining = false;
+                    *finish = None;
+                    *draining = false;
                 }
-                packet = poll_fn(|cx| self.0.poll(cx)) => {
+                packet = poll_fn(|cx| if mic.is_some() {
+                    self.0.poll(cx)
+                } else {
+                    self.0.poll_output(cx).map_ok(|_|None)
+                }) => {
                     if let Some(pcm) = packet? {
-                        mic.try_send(pcm).ok().context("Skydive microphone queue full")?;
+                        mic.as_ref().unwrap().try_send(pcm).ok().context("Skydive microphone queue full")?;
                     } else {
-                        draining = false;
+                        *draining = false;
                     }
                 }
                 event = playout.recv(speaker) => {
@@ -238,18 +284,18 @@ impl Active<'_> {
                     if !pcm.is_empty() {
                         // A new talkspurt can race the native drain callback.
                         // Never enqueue it on a sender that has already closed.
-                        if draining {
+                        if *draining {
                             self.0.interrupt();
-                            draining = false;
+                            *draining = false;
                         }
                         self.0.play(pcm)?;
-                        finish = Some(Instant::now() + Duration::from_millis(250));
+                        *finish = Some(Instant::now() + Duration::from_millis(250));
                     }
                 }
                 _ = async { sleep_until(finish.unwrap()).await }, if finish.is_some() => {
                     self.0.finish();
-                    finish = None;
-                    draining = true;
+                    *finish = None;
+                    *draining = true;
                 }
             }
         }

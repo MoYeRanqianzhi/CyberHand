@@ -4,6 +4,7 @@
 mod drawing;
 
 use super::{Finish, Turn, memory};
+use crate::agent::skydive::{Event, Host};
 use crate::desktop::{Action, Button, Desktop, InputSequence, Point};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -50,6 +51,9 @@ pub(super) struct Commands<'d> {
     frame: watch::Receiver<Option<Instant>>,
     batch_seq: Option<u64>,
     call: bool,
+    host: Option<Host>,
+    paused: bool,
+    pub blocked: bool,
     drawing: drawing::Drawing,
     active_task: Option<String>,
     receipts: HashMap<String, Arc<Value>>,
@@ -303,9 +307,12 @@ fn cancelled() -> Arc<Value> {
 }
 
 impl<'d> Commands<'d> {
-    pub fn new(call: bool, frame: watch::Receiver<Option<Instant>>) -> Self {
+    pub fn new(call: bool, frame: watch::Receiver<Option<Instant>>, host: Option<Host>) -> Self {
         Self {
             call,
+            host,
+            paused: false,
+            blocked: false,
             start: Instant::now(),
             frame,
             input: None,
@@ -325,6 +332,27 @@ impl<'d> Commands<'d> {
         self.drawing
             .discard(turn.operator.desktop()?.capture_display(), None)
             .await
+    }
+
+    pub fn pause(&mut self, paused: bool) -> Result<()> {
+        if self.paused != paused {
+            self.paused = paused;
+            if let Some(host) = &self.host {
+                host.notify(Event::Paused(paused))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn clear(&mut self, turn: &Turn<'_>) -> Result<()> {
+        self.drawing
+            .apply(
+                turn.operator.desktop()?.capture_display(),
+                "annotations.clear",
+                &Value::Null,
+            )
+            .await?;
+        Ok(())
     }
 
     pub fn holding(&self) -> bool {
@@ -456,7 +484,14 @@ impl<'d> Commands<'d> {
             // One gate covers desktop input, task memory and termination.
             // Dropping an operation releases held input. Never re-run an
             // ambiguous operation even if the peer redelivers it as ready.
-            let (receipt, completed) = if started != *generation.borrow() {
+            // Conversation, cancellation and visible answers remain
+            // available while control is paused. No @memory writes,
+            // pointer, keyboard or subsequent questions can get through.
+            let passive = matches!(kind, "release" | "hangup" | "stop" | "confirm.cancel")
+                || !self.blocked && drawing::supported(kind) && kind != "label";
+            let (receipt, completed) = if started != *generation.borrow()
+                || (self.paused || self.blocked) && !passive
+            {
                 (cancelled(), None)
             } else {
                 tokio::select! {
@@ -466,7 +501,7 @@ impl<'d> Commands<'d> {
                             "A Skydive interruption cut off a command. Check partial effects before repeating it.")?;
                         (cancelled(), None)
                     }
-                    result = self.execute(turn, kind, c, size) => result?,
+                    result = self.execute(turn, id, kind, c, size) => result?,
                 }
             };
             if receipt["status"] != "succeeded" || completed.is_some() {
@@ -484,6 +519,7 @@ impl<'d> Commands<'d> {
     async fn execute(
         &mut self,
         turn: &mut Turn<'d>,
+        id: &str,
         kind: &str,
         c: &Value,
         size: Point,
@@ -514,6 +550,27 @@ impl<'d> Commands<'d> {
             }
         }
         match kind {
+            "confirm.cancel" => (),
+            "confirm" if self.host.is_some() => {
+                // No further desktop command can be polled while the UI
+                // owns the question. Release input before showing it.
+                self.release()?;
+                let text = ["title", "text", "message"]
+                    .iter()
+                    .filter_map(|k| c[*k].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() || !self.host.as_ref().unwrap().confirm(id, text).await {
+                    self.pause(true)?;
+                    receipt = json!({"status":"failed","code":"execution_failed"});
+                }
+            }
+            "stop" if self.host.is_some() => {
+                self.interrupt(turn).await?;
+                self.pause(true)?;
+            }
             "hold" => {
                 let name = key(c)?;
                 self.held(desktop)?.hold(&name).await?;
@@ -668,7 +725,7 @@ mod tests {
 
     #[test]
     fn full_ledgers_hand_back_control_without_evicting_earlier_results() {
-        let mut commands = Commands::new(false, watch::channel(None).1);
+        let mut commands = Commands::new(false, watch::channel(None).1, None);
         let first = Arc::new(json!({"status":"failed","code":"cancelled"}));
         assert!(commands.remember("old", first.clone()).is_none());
         commands.bytes = RECEIPT_BYTES - 1;

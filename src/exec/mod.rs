@@ -99,7 +99,7 @@ impl<'a> Request<'a> {
         task: Task<'_>,
         stop: &Stop,
         out: &mut Value,
-        device: &mut dyn crate::agent::duplex::Device,
+        device: crate::agent::skydive::Call<'_>,
         hangup: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         let request = Request {
@@ -126,7 +126,7 @@ impl<'a> Request<'a> {
         stop: &Stop,
         recipient: StopRecipient,
         out: &mut Value,
-        device: Option<&mut dyn crate::agent::duplex::Device>,
+        device: Option<crate::agent::skydive::Call<'_>>,
         hangup: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         // SIGINT and process termination can drop the whole task future

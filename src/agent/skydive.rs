@@ -1,0 +1,207 @@
+//! User controls for a single Skydive connection. This channel is owned
+//! by the embedding UI, never exposed to model tools or to child agents.
+use super::{duplex::Device, interaction::Answer};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// Only a local gesture may issue these requests. Interrupt leaves the
+/// peer and the media connected while retiring pending desktop actions.
+pub enum Command {
+    Text(String),
+    Interrupt,
+    Resume,
+    Clear,
+    Microphone(bool),
+}
+
+/// Notifications contain no media. A confirmation is one-shot and only
+/// the explicit second option (Allow) authorizes the proposed operation.
+pub enum Event {
+    Connected,
+    Microphone(bool),
+    Paused(bool),
+    TextAccepted,
+    Review(bool),
+    Inspecting,
+    Confirm {
+        text: String,
+        reply: oneshot::Sender<Result<Answer>>,
+    },
+    DismissConfirmation,
+}
+
+pub struct Control {
+    tx: mpsc::Sender<Command>,
+    interrupt: watch::Sender<u64>,
+    microphone: watch::Sender<bool>,
+}
+
+impl Control {
+    /// Never block the event loop on the peer. Reserve capacity before
+    /// cutting playback so a rejected message cannot interrupt a call.
+    pub fn send(&self, command: Command) -> Result<()> {
+        // Muting must overtake a blocking desktop command, a full queue,
+        // and any confirmation. The audio worker owns its own watch.
+        if let Command::Microphone(on) = command {
+            return self
+                .microphone
+                .send(on)
+                .ok()
+                .context("Skydive audio unavailable");
+        }
+        if let Command::Text(s) = &command {
+            ensure!(
+                !s.trim().is_empty() && serde_json::to_string(s)?.len() <= 65_376,
+                "invalid Skydive text"
+            );
+        }
+        let slot = self
+            .tx
+            .try_reserve()
+            .ok()
+            .context("Skydive control unavailable")?;
+        if matches!(
+            command,
+            Command::Text(_) | Command::Interrupt | Command::Resume
+        ) {
+            self.interrupt.send_modify(|epoch| *epoch += 1);
+        }
+        slot.send(command);
+        Ok(())
+    }
+}
+
+/// Attach the receiving half to one [super::interaction::Interaction].
+/// A muted start opens no microphone. Its first activation is explicit.
+pub struct Interface {
+    pub(crate) commands: mpsc::Receiver<Command>,
+    pub(crate) interrupt: watch::Sender<u64>,
+    pub(crate) microphone: watch::Receiver<bool>,
+    pub(crate) host: Host,
+}
+
+pub(crate) struct Call<'d> {
+    pub device: &'d mut dyn Device,
+    pub interface: Option<Interface>,
+}
+
+impl Interface {
+    pub fn new(
+        microphone: bool,
+        post: impl Fn(Event) -> Result<()> + Send + Sync + 'static,
+    ) -> (Control, Self) {
+        let (tx, commands) = mpsc::channel(8);
+        let interrupt = watch::channel(0).0;
+        let (mic, microphone) = watch::channel(microphone);
+        let control = Control {
+            tx,
+            interrupt: interrupt.clone(),
+            microphone: mic,
+        };
+        (
+            control,
+            Self {
+                commands,
+                interrupt,
+                microphone,
+                host: Host {
+                    post: Arc::new(post),
+                    pending: Arc::default(),
+                },
+            },
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Host {
+    post: Arc<dyn Fn(Event) -> Result<()> + Send + Sync>,
+    pending: Arc<Mutex<HashMap<String, Option<oneshot::Sender<()>>>>>,
+}
+
+impl Host {
+    pub fn notify(&self, event: Event) -> Result<()> {
+        (self.post)(event)
+    }
+
+    // Observe the ordered wire before enqueueing. A cancellation can
+    // arrive in the same packet, while a question is still queued, or
+    // while the command loop is awaiting the local human's decision.
+    pub fn observe(&self, event: &serde_json::Value) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        let mut update = |cmd: &serde_json::Value, id: Option<&str>| {
+            if cmd["type"] == "computer.confirm.cancel" {
+                match cmd.get("target_command_id") {
+                    None => pending.clear(),
+                    Some(target) => {
+                        if let Some(target) = target.as_str() {
+                            pending.remove(target.trim());
+                        }
+                    }
+                }
+            } else if cmd["type"] == "computer.confirm"
+                && let Some(id) = id
+            {
+                pending.entry(id.to_owned()).or_insert(None);
+            }
+        };
+        if event["type"] == "computer.commands" {
+            for u in event["updates"].as_array().into_iter().flatten() {
+                let id = u
+                    .get("command_id")
+                    .or_else(|| u.get("id"))
+                    .and_then(|s| s.as_str());
+                if u["op"] == "ready" {
+                    update(&u["command"], id);
+                } else if u["op"] == "cancelled"
+                    && let Some(id) = id
+                {
+                    update(
+                        &serde_json::json!({"type":"computer.confirm.cancel","target_command_id":id}),
+                        None,
+                    );
+                }
+            }
+        } else if event["type"] == "computer.confirm.cancel" {
+            update(event, None);
+        }
+        pending.len() <= 128
+    }
+
+    pub async fn confirm(&self, id: &str, text: String) -> bool {
+        // The receiver is dropped on an interrupt, disconnect or timeout.
+        // Revoke the visible question on every exit, even cancellation
+        // between posting the card and entering the receive future.
+        struct Prompt<'a>(&'a Host, &'a str);
+        impl Drop for Prompt<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().unwrap().remove(self.1);
+                let _ = self.0.notify(Event::DismissConfirmation);
+            }
+        }
+        let (cancel, cancelled) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let Some(slot) = pending.get_mut(id) else {
+                return false;
+            };
+            *slot = Some(cancel);
+        }
+        let _prompt = Prompt(self, id);
+        let (reply, answer) = oneshot::channel();
+        if self.notify(Event::Confirm { text, reply }).is_err() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled => false,
+            response = tokio::time::timeout(Duration::from_secs(90),answer) =>
+                matches!(response, Ok(Ok(Ok(Answer::Choice(1))))),
+        }
+    }
+}

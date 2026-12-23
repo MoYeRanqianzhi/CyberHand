@@ -308,6 +308,11 @@ impl Device for Audio {
         self.samples = Samples::default();
     }
 
+    fn mute(&mut self) {
+        self.microphone = None;
+        self.samples = Samples::default();
+    }
+
     fn buffer(&mut self) {
         self.samples.buffer();
         (self.notify)(State::Buffering);
@@ -319,13 +324,21 @@ impl Device for Audio {
         pcm
     }
 
-    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+    fn poll_output(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
         if let Some(playback) = &mut self.playback
             && let Poll::Ready(result) = std::pin::Pin::new(&mut playback.worker).poll(cx)
         {
             result??;
             self.playback = None;
             (self.notify)(State::Listening);
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    }
+
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<[u8; 1280]>>> {
+        if let Poll::Ready(result) = self.poll_output(cx) {
+            result?;
             return Poll::Ready(Ok(None));
         }
         let stream = self.microphone.as_mut().context("microphone inactive")?;

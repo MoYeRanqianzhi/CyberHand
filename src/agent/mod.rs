@@ -11,6 +11,7 @@ pub mod interaction;
 mod mcp;
 mod prompt;
 mod shell;
+pub mod skydive;
 mod tools;
 mod voice;
 mod web;
