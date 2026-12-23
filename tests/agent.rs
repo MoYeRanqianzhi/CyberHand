@@ -2060,7 +2060,11 @@ async fn file_access_controls_external_paths_independently_of_shell_and_inherits
         json!({"completed":true,"text":"saved","files":[outside]}),
     );
     r.calls(std::slice::from_ref(&finish)).await?;
-    assert_eq!(end(proc, true).await?["files"], json!([outside]));
+    // Windows may spell TEMP with an 8.3 alias while handoff reports the
+    // expanded path. Require exactly one absolute path to the file we edited.
+    let [reported]: [PathBuf; 1] = serde_json::from_value(end(proc, true).await?["files"].take())?;
+    assert!(reported.is_absolute());
+    assert_eq!(reported.canonicalize()?, outside.canonicalize()?);
 
     // A new policy applies to every host, even when the old conversation
     // contains successful tool calls using this exact same absolute path.
