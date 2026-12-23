@@ -1,25 +1,28 @@
 //! The floating editor remains the local boundary for one RTC call.
 //! Keep controls out of command completion, ordinary agent submissions,
 //! dictation and IPC. Only typed text travels to the remote peer.
-use super::{App, Command, Item, Panel, Preview, clipboard};
+use super::{App, Command, Item, Panel, Preview, clipboard, controls::CallMode};
 use anyhow::Result;
 use cyberhand::agent::{
     interaction::{Card, Presentation},
     skydive::{Command as Request, Event},
 };
+use cyberhand_computer_use::desktop::{Display, displays};
 use winit::{
     event::KeyEvent,
     event_loop::ActiveEventLoop,
     keyboard::{Key, NamedKey},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Menu,
     Send,
     Microphone(bool),
     Pause(bool),
     Clear,
+    Displays,
+    Display(Display),
 }
 
 // Mirrored only on the window thread. Capture indicators follow device
@@ -76,6 +79,7 @@ impl Preview {
             Key::Named(NamedKey::F2) => Action::Microphone(!sky.microphone),
             Key::Named(NamedKey::F3) => Action::Pause(!sky.paused),
             Key::Named(NamedKey::F4) => Action::Clear,
+            Key::Named(NamedKey::F5) => Action::Displays,
             _ if sky.sending => return,
             Key::Named(NamedKey::Enter) => {
                 if !key.repeat {
@@ -109,6 +113,51 @@ impl Preview {
 }
 
 impl App {
+    pub(super) fn skydive_displays(
+        &mut self,
+        events: &ActiveEventLoop,
+        start: Option<CallMode>,
+    ) -> Result<()> {
+        let mut outputs = displays()?;
+        anyhow::ensure!(!outputs.is_empty(), "no shared displays");
+        if let Some(mode) = start
+            && outputs.len() == 1
+        {
+            return self.call(mode, outputs.pop());
+        }
+        let current = self.engine.run.as_ref().and_then(|r| r.display.as_ref());
+        let c = &self.controls;
+        let rows = outputs
+            .into_iter()
+            .map(|d| {
+                let selected = current == Some(&d);
+                let label = format!(
+                    "{}    {} × {}    ({}, {})",
+                    d.id, d.width, d.height, d.origin[0], d.origin[1]
+                );
+                let hint = if d.primary {
+                    c.tr("主屏", "Primary")
+                } else {
+                    ""
+                };
+                let command = match start {
+                    Some(mode) => Command::CallOn(mode, d),
+                    None => Command::Skydive(Action::Display(d)),
+                };
+                Item::choice(label, hint.into(), command, selected)
+            })
+            .collect();
+        let mut panel = Panel::choices(
+            c.tr(
+                "选择要共享和操作的屏幕",
+                "Select a screen to share and control",
+            ),
+            rows,
+        );
+        panel.settings = true;
+        self.panel(events, panel)
+    }
+
     pub(super) fn skydive_action(
         &mut self,
         events: &ActiveEventLoop,
@@ -127,6 +176,7 @@ impl App {
             return Ok(());
         };
         let c = &self.controls;
+        let sending = action == Action::Send;
         let request = match action {
             Action::Menu => {
                 let mic = if sky.microphone {
@@ -152,6 +202,10 @@ impl App {
                             Command::Skydive(Action::Clear),
                         ),
                         Item::new(c.tr("Esc    结束通话", "Esc    End call"), Command::Stop),
+                        Item::new(
+                            c.tr("F5    切换共享屏幕", "F5    Switch screen"),
+                            Command::Skydive(Action::Displays),
+                        ),
                     ],
                 );
                 panel.settings = true;
@@ -183,6 +237,20 @@ impl App {
             Action::Pause(false) if !sky.reviewing => Request::Resume,
             Action::Pause(false) => return Ok(()),
             Action::Clear => Request::Clear,
+            Action::Displays => {
+                if !sky.paused && control.send(Request::Interrupt).is_err() {
+                    return Ok(());
+                }
+                if self.skydive_displays(events, None).is_err() {
+                    return self.panel(
+                        events,
+                        Panel::notice(self.controls.tr("无法列出屏幕", "Cannot list screens")),
+                    );
+                }
+                return Ok(());
+            }
+            Action::Display(display) if sky.paused => Request::Display(display),
+            Action::Display(_) => return Ok(()),
         };
         if control.send(request).is_err() {
             return self.panel(
@@ -193,7 +261,7 @@ impl App {
                 )),
             );
         }
-        if action == Action::Send {
+        if sending {
             self.input_mut().sky.as_mut().unwrap().sending = true;
             if let Some(view) = &mut self.preview {
                 view.update();
@@ -207,6 +275,9 @@ impl App {
             return Ok(());
         };
         match event {
+            Event::Sharing(display) => {
+                self.engine.run.as_mut().unwrap().display = Some(display);
+            }
             Event::Connected => {
                 sky.connected = true;
                 let run = self.engine.run.as_mut().unwrap();

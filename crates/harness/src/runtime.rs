@@ -92,6 +92,7 @@ pub struct Run {
     pub live_screen: bool,
     pub call: Option<CallMode>,
     pub skydive: Option<agent::skydive::Control>,
+    pub display: Option<cyberhand_computer_use::desktop::Display>,
     pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
@@ -162,12 +163,12 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 
 // Live screen sharing is an attribute of one submission. Neither continued
 // tasks nor spoken wake-ups inherit it from the conversation or model.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Submission {
     Start,
     Steer,
     LiveScreen,
-    Call(CallMode),
+    Call(CallMode, Option<cyberhand_computer_use::desktop::Display>),
 }
 
 impl Engine {
@@ -206,9 +207,10 @@ impl Engine {
         } else {
             ensure!(self.run.is_none(), "wait for the current request to finish");
             ensure!(!controls.failed, "check settings and /reload");
-            let call = match mode {
-                Submission::Call(call) => Some(call),
-                _ => None,
+            let live = mode == Submission::LiveScreen;
+            let (call, display) = match mode {
+                Submission::Call(call, display) => (Some(call), display),
+                _ => (None, None),
             };
             let skydive = matches!(call, Some(CallMode::Skydive { .. }));
             let duplex = match call {
@@ -234,7 +236,7 @@ impl Engine {
             let phase = duplex
                 .as_ref()
                 .map(|_| crate::audio::duplex::State::Connecting);
-            let live_screen = mode == Submission::LiveScreen || call.is_some_and(CallMode::screen);
+            let live_screen = live || call.is_some_and(CallMode::screen);
             let endpoint = (live_screen && !skydive)
                 .then(|| {
                     controls
@@ -268,6 +270,8 @@ impl Engine {
                         .send_event(Event::Agent(id, Signal::Skydive(message)))
                         .map_err(|_| anyhow!("desktop event loop closed"))
                 });
+                let interface =
+                    interface.with_display(display.context("select a display before sharing")?);
                 (Some(sky), ui.with_skydive(interface))
             } else {
                 (None, ui)
@@ -387,6 +391,7 @@ impl Engine {
                 id,
                 call,
                 skydive: sky,
+                display: None,
                 live_screen,
                 duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -461,7 +466,11 @@ use crate::{
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
-    pub(super) fn call(&mut self, mode: CallMode) -> Result<()> {
+    pub(super) fn call(
+        &mut self,
+        mode: CallMode,
+        display: Option<cyberhand_computer_use::desktop::Display>,
+    ) -> Result<()> {
         ensure!(
             self.preview.is_some()
                 && self.input().empty()
@@ -483,7 +492,7 @@ impl App {
                 parts: vec![],
                 recording: None,
             },
-            Submission::Call(mode),
+            Submission::Call(mode, display),
         )?;
         self.engine.preserve_draft = true;
         let v = self.preview.as_mut().unwrap();

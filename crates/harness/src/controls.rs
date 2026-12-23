@@ -208,6 +208,7 @@ pub enum Command {
     Send,
     Live(String),
     Call(CallMode),
+    CallOn(CallMode, cyberhand_computer_use::desktop::Display),
     Skydive(crate::skydive::Action),
     Attach,
     Move,
@@ -863,13 +864,13 @@ impl Controls {
                     let mode = CallMode::Skydive { microphone };
                     let notice = if microphone {
                         self.tr(
-                            "Skydive 通话，持续上传麦克风和主屏，允许操作电脑",
-                            "Skydive call with live mic, primary screen and computer control",
+                            "Skydive 通话，持续上传麦克风和所选屏幕，允许操作电脑",
+                            "Skydive call with live mic, screen sharing and computer control",
                         )
                     } else {
                         self.tr(
-                            "Skydive 文字通话，共享主屏并允许操作，麦克风关闭",
-                            "Skydive with typing, primary screen and control, mic off",
+                            "Skydive 文字通话，共享所选屏幕并允许操作，麦克风关闭",
+                            "Skydive with typing, screen sharing and control, mic off",
                         )
                     };
                     items.push((mode.command(), notice, Call(mode)));

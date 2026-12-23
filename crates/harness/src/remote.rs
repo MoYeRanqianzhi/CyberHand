@@ -730,6 +730,7 @@ impl App {
             "live_screen":self.engine.sharing_desktop() && (!waiting || sky.is_some()) && (duplex.is_none() || calling),
             "live_audio":live_audio || microphone, "duplex":duplex,
             "skydive":sky,
+            "shared_display":self.engine.run.as_ref().and_then(|r|r.display.as_ref()),
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),

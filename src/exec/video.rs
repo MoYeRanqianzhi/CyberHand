@@ -81,31 +81,11 @@ impl Video {
 }
 
 pub(super) async fn stream(
-    source: CaptureSource,
+    mut sources: watch::Receiver<CaptureSource>,
     track: &TrackLocalStaticRTP,
     frames: &Cell<usize>,
     latest: watch::Sender<Option<Instant>>,
 ) -> Result<super::Finish> {
-    let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
-    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut screen = source.open()?;
-        #[cfg(windows)]
-        screen.prepare_stream();
-        let mut video = Video::new(screen.size())?;
-        let start = Instant::now();
-        // Platform capture state stays on one thread. Dropping the stream
-        // wakes blocking_recv immediately and cancels any unsent request.
-        while let Some(reply) = work.blocking_recv() {
-            if reply.is_closed() {
-                break;
-            }
-            let data = video.encode(screen.frame()?, start.elapsed())?;
-            if reply.send(data).is_err() {
-                break;
-            }
-        }
-        Ok(())
-    });
     // One packetizer per track preserves the H.264 parameter sets and RTP
     // sequence across frames. The negotiated binding fills in PT and SSRC.
     let codec = track.codec();
@@ -121,53 +101,88 @@ pub(super) async fn stream(
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let epoch = Instant::now();
     let mut previous = 0u32;
-    'frames: loop {
-        clock.tick().await;
-        if track.all_binding_paused().await {
-            continue;
-        }
-        let requested = Instant::now();
-        let timestamp =
-            (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
-        let (reply, frame) = oneshot::channel();
-        if request.send(reply).await.is_err() {
-            break;
-        }
-        let Ok(data) = frame.await else { break };
-        if data.is_empty() || track.all_binding_paused().await {
-            continue;
-        }
-        // Advance before packetizing so skips and slow reads are reflected
-        // in this picture's timestamp. The RTP clock wraps modulo 2^32.
-        packetizer.skip_samples(timestamp.wrapping_sub(previous));
-        previous = timestamp;
-        let packets = packetizer.packetize(&data.into(), 0)?;
-        if packets.is_empty() {
-            continue;
-        }
-        let mut next = tokio::time::Instant::now();
-        for burst in packets.chunks(BURST_PACKETS) {
-            if next > tokio::time::Instant::now() {
-                tokio::time::sleep_until(next).await;
-            }
-            // Charge time spent writing to the current burst. A delayed
-            // wakeup must not flush all overdue fragments back-to-back.
-            next = tokio::time::Instant::now() + BURST_INTERVAL;
-            for packet in burst {
-                // A binding can pause while a burst is waiting. The track
-                // reports zero bytes in that case, not a delivered frame.
-                if track.write_rtp(packet).await? == 0 {
-                    continue 'frames;
+    loop {
+        let source = sources.borrow_and_update().clone();
+        let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
+        let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut screen = source.open()?;
+            #[cfg(windows)]
+            screen.prepare_stream();
+            let mut video = Video::new(screen.size())?;
+            let start = Instant::now();
+            // Platform capture state stays on one thread. Dropping the stream
+            // wakes blocking_recv immediately and cancels any unsent request.
+            while let Some(reply) = work.blocking_recv() {
+                if reply.is_closed() {
+                    break;
+                }
+                let data = video.encode(screen.frame()?, start.elapsed())?;
+                if reply.send(data).is_err() {
+                    break;
                 }
             }
-        }
-        frames.set(frames.get() + 1);
-        // Only a complete, written access unit can establish freshness.
-        // A slow capture counts against the age of this observation.
-        latest.send_replace(Some(requested));
+            Ok(())
+        });
+        // Keep one RTP sequence and clock across displays. Give a new
+        // selection priority over any old fragment, including the
+        // result of a native read that completed while switching.
+        let writing = async {
+            'frames: loop {
+                clock.tick().await;
+                if track.all_binding_paused().await {
+                    continue;
+                }
+                let requested = Instant::now();
+                let timestamp =
+                    (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
+                let (reply, frame) = oneshot::channel();
+                if request.send(reply).await.is_err() {
+                    break;
+                }
+                let Ok(data) = frame.await else { break };
+                if data.is_empty() || track.all_binding_paused().await {
+                    continue;
+                }
+                // Advance before packetizing so skips and slow reads are reflected
+                // in this picture's timestamp. The RTP clock wraps modulo 2^32.
+                packetizer.skip_samples(timestamp.wrapping_sub(previous));
+                previous = timestamp;
+                let packets = packetizer.packetize(&data.into(), 0)?;
+                if packets.is_empty() {
+                    continue;
+                }
+                let mut next = tokio::time::Instant::now();
+                for burst in packets.chunks(BURST_PACKETS) {
+                    if next > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(next).await;
+                    }
+                    // Charge time spent writing to the current burst. A delayed
+                    // wakeup must not flush all overdue fragments back-to-back.
+                    next = tokio::time::Instant::now() + BURST_INTERVAL;
+                    for packet in burst {
+                        // A binding can pause while a burst is waiting. The track
+                        // reports zero bytes in that case, not a delivered frame.
+                        if track.write_rtp(packet).await? == 0 {
+                            continue 'frames;
+                        }
+                    }
+                }
+                frames.set(frames.get() + 1);
+                // Only a complete, written access unit can establish freshness.
+                // A slow capture counts against the age of this observation.
+                latest.send_replace(Some(requested));
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let changed = tokio::select! {
+            biased;
+            result=sources.changed()=>{result.context("Skydive capture owner closed")?;true}
+            result=writing=>{result?;false}
+        };
+        drop(request);
+        worker.await.context("screen encoder thread failed")??;
+        ensure!(changed, "screen encoder disconnected");
     }
-    worker.await.context("screen encoder thread failed")??;
-    anyhow::bail!("screen encoder disconnected")
 }
 
 #[cfg(test)]

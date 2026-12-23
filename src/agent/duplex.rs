@@ -256,8 +256,11 @@ impl Conversation {
             format!("agent:{}", host.log.id),
             String::new(),
         )?;
+        let interface = host.interaction.as_mut().and_then(|ui| ui.skydive.take());
+        let display = interface.as_ref().and_then(|i| i.display.as_ref());
         let mut options = cyberhand_computer_use::Options {
             session: Some(desktop.id.clone()),
+            display: display.map(|d| d.id.clone()),
             ..Default::default()
         };
         drop(desktop);
@@ -275,6 +278,12 @@ impl Conversation {
                 &mut report,
             ) => task?,
         };
+        if let Some(selected) = display {
+            ensure!(
+                task.operator.desktop()?.capture_display() == selected,
+                "Skydive display changed before admission"
+            );
+        }
         host.request_id = host.log.next_id();
         host.log.record_event(
             "skydive",
@@ -288,7 +297,7 @@ impl Conversation {
             &mut report,
             super::skydive::Call {
                 device: self.device.as_mut(),
-                interface: host.interaction.as_mut().and_then(|ui| ui.skydive.take()),
+                interface,
             },
             async {
                 // A listener failure also ends the call, but must not

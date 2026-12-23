@@ -2,6 +2,7 @@
 //! by the embedding UI, never exposed to model tools or to child agents.
 use super::{duplex::Device, interaction::Answer};
 use anyhow::{Context, Result, ensure};
+use cyberhand_computer_use::desktop::Display;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -17,12 +18,14 @@ pub enum Command {
     Resume,
     Clear,
     Microphone(bool),
+    Display(Display),
 }
 
 /// Notifications contain no media. A confirmation is one-shot and only
 /// the explicit second option (Allow) authorizes the proposed operation.
 pub enum Event {
     Connected,
+    Sharing(Display),
     Microphone(bool),
     Paused(bool),
     TextAccepted,
@@ -67,7 +70,7 @@ impl Control {
             .context("Skydive control unavailable")?;
         if matches!(
             command,
-            Command::Text(_) | Command::Interrupt | Command::Resume
+            Command::Text(_) | Command::Interrupt | Command::Resume | Command::Display(_)
         ) {
             self.interrupt.send_modify(|epoch| *epoch += 1);
         }
@@ -79,6 +82,7 @@ impl Control {
 /// Attach the receiving half to one [super::interaction::Interaction].
 /// A muted start opens no microphone. Its first activation is explicit.
 pub struct Interface {
+    pub(crate) display: Option<Display>,
     pub(crate) commands: mpsc::Receiver<Command>,
     pub(crate) interrupt: watch::Sender<u64>,
     pub(crate) microphone: watch::Receiver<bool>,
@@ -91,6 +95,13 @@ pub(crate) struct Call<'d> {
 }
 
 impl Interface {
+    /// Pin the first frame to the user's exact selection. If the desktop
+    /// changed while starting up, no frame is sent to the destination.
+    pub fn with_display(mut self, display: Display) -> Self {
+        self.display = Some(display);
+        self
+    }
+
     pub fn new(
         microphone: bool,
         post: impl Fn(Event) -> Result<()> + Send + Sync + 'static,
@@ -106,6 +117,7 @@ impl Interface {
         (
             control,
             Self {
+                display: None,
                 commands,
                 interrupt,
                 microphone,

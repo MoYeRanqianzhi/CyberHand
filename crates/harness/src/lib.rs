@@ -1743,8 +1743,15 @@ impl App {
             Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
-            Call(mode) => {
-                if self.call(mode).is_err()
+            Call(mode) | CallOn(mode, _) => {
+                let start = match cmd {
+                    CallOn(_, display) => self.call(mode, Some(display)),
+                    Call(controls::CallMode::Skydive { .. }) => {
+                        self.skydive_displays(events, Some(mode))
+                    }
+                    _ => self.call(mode, None),
+                };
+                if start.is_err()
                     && let Some(v) = &mut self.preview
                 {
                     v.notice(

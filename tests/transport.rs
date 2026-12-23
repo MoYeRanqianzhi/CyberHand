@@ -1073,6 +1073,7 @@ struct Peer {
 enum Offer {
     Desktop,
     Call,
+    Switch,
     ReceiveOnly,
     WrongSession,
 }
@@ -1157,6 +1158,11 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
                 if packet.header.marker && !packet.payload.is_empty() {
                     let frame = first.take().map(|(_, bytes)| (bytes, gaps));
                     let _ = frames.try_send((codec.clone(), packet.header.timestamp, frame));
+                    if offer_kind == Offer::Switch {
+                        first = Some((H264Packet::default(), Vec::new()));
+                        expected = None;
+                        gaps = 0;
+                    }
                 }
             }
         });
@@ -1977,6 +1983,13 @@ mod skydive_call {
         let (tx, mut notifications) = mpsc::unbounded_channel();
         let (controls, interface) =
             Interface::new(false, move |ev| tx.send(ev).ok().context("closed"));
+        let outputs = desktop::displays()?;
+        let primary = outputs
+            .iter()
+            .find(|d| d.primary)
+            .context("no primary display")?;
+        let chosen = outputs.iter().find(|d| !d.primary).unwrap_or(primary);
+        let interface = interface.with_display(chosen.clone());
         let client = duplex::skydive(
             home.path().into(),
             config,
@@ -1988,17 +2001,26 @@ mod skydive_call {
             }),
         );
         let server = async {
-            let mut peer = answer(&server, Offer::Call).await?;
+            let mut peer = answer(&server, Offer::Switch).await?;
             let dc = &peer.dc;
             ensure!(matches!(
                 notifications.recv().await,
                 Some(CallEvent::Connected)
             ));
+            let Some(CallEvent::Sharing(initial)) = notifications.recv().await else {
+                anyhow::bail!("missing display binding")
+            };
             ensure!(matches!(
                 notifications.recv().await,
                 Some(CallEvent::Microphone(false))
             ));
-            ensure!(peer.video.recv().await.is_some() && rx.try_recv().is_err());
+            ensure!(&initial == chosen);
+            let (_, _, picture) = peer.video.recv().await.context("no selected display")?;
+            let (first, gaps) = picture.context("missing keyframe")?;
+            let dimensions = |d: &Display| d.size().map(|u| (u as usize).next_multiple_of(2));
+            let [w, h] = dimensions(&initial);
+            ensure!(gaps == 0 && Decoder::new()?.decode(&first)?.unwrap().dimensions() == (w, h));
+            ensure!(rx.try_recv().is_err());
             controls.send(Command::Text("保持静音".into()))?;
             let sent = peer.rx.recv().await.context("missing message")?;
             ensure!(
@@ -2149,6 +2171,33 @@ mod skydive_call {
                 notifications.recv().await,
                 Some(CallEvent::Paused(true))
             ));
+            while peer.video.try_recv().is_ok() {}
+            controls.send(Command::Display(primary.clone()))?;
+            ensure!(
+                matches!(notifications.recv().await,Some(CallEvent::Sharing(d)) if &d==primary)
+            );
+            let [w, h] = dimensions(primary);
+            // Reopening the encoder must produce a new independently
+            // decodable picture on the existing RTP stream.
+            let mut decoder = Decoder::new()?;
+            loop {
+                let (_, _, picture) = peer
+                    .video
+                    .recv()
+                    .await
+                    .context("video stalled after switch")?;
+                let (data, gaps) = picture.context("missing switched picture")?;
+                if gaps == 0
+                    && let Ok(Some(image)) = decoder.decode(&data)
+                    && image.dimensions() == (w, h)
+                {
+                    break;
+                }
+            }
+            println!(
+                "Shared {} {}x{} then {} {w}x{h}",
+                initial.id, initial.width, initial.height, primary.id
+            );
             dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"end","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
             ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
             peer.pc.close().await?;

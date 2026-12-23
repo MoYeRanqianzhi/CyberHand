@@ -344,6 +344,25 @@ impl<'d> Commands<'d> {
         Ok(())
     }
 
+    // Keep receipts and preview generations across the entire connection
+    // so redelivery after a switch cannot target the new desktop. Retire
+    // the old display's geometry, ink and all native hold guards together.
+    pub fn retire_display(&mut self) -> Result<()> {
+        self.release()?;
+        self.input.take();
+        self.drawing = Default::default();
+        self.inspection = None;
+        self.pause(true)
+    }
+
+    pub async fn wait_for_screen(&mut self) -> Result<()> {
+        self.frame.mark_unchanged();
+        tokio::time::timeout(Duration::from_secs(10), self.frame.changed())
+            .await
+            .context("Skydive screen switch timed out")??;
+        Ok(())
+    }
+
     pub async fn clear(&mut self, turn: &Turn<'_>) -> Result<()> {
         self.drawing
             .apply(
