@@ -2018,6 +2018,7 @@ mod skydive_call {
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "requires isolated Xvfb and a system font"]
     async fn skydive_ink_only_replies_survive_task_boundaries_and_clear_on_hangup() -> Result<()> {
+        use cyberhand::agent::skydive::{AnnotationKind, Command, Interface};
         let _lease = DESKTOP.lock().await;
         require_xvfb()?;
         let desktop = cyberhand_computer_use::desktop::Desktop::open()?;
@@ -2032,11 +2033,12 @@ mod skydive_call {
         let (config, options) = setup(home.path(), &server)?;
         let (events, mut rx) = mpsc::unbounded_channel();
         let (_control, ui) = admit();
+        let (controls, interface) = Interface::new(true, |_| Ok(()));
         let client = duplex::skydive(
             home.path().into(),
             config,
             options,
-            ui,
+            ui.with_skydive(interface),
             Box::new(Headset {
                 clock: None,
                 events,
@@ -2056,7 +2058,7 @@ mod skydive_call {
                 peer.rx.recv().await.context("no inspection")?["results"][0]["status"]
                     == "succeeded"
             );
-            ensure!(sample()? == [51, 136, 255]);
+            ensure!(sample()? == [51, 136, 255] && controls.annotations().is_empty());
             peer.dc.send_text(json!({"type":"computer.commands","batch_seq":2,"updates":[
                 {"command_id":"p","op":"cancelled"},
                 {"command_id":"b","op":"ready","command":{"type":"computer.task.activate","task_id":42}},
@@ -2075,6 +2077,22 @@ mod skydive_call {
                 "{r}"
             );
             ensure!(sample()? == before && r["results"][3]["output"]["active"] == "default");
+            let ink = controls.annotations();
+            // The task completion card sits above its free-form reply.
+            // Dismissing the reply must keep the task label available.
+            ensure!(
+                ink.len() == 2 && ink.iter().all(|a| a.kind == AnnotationKind::Text),
+                "{ink:?}"
+            );
+            ensure!(ink[1].region.at == [150, 140]);
+            controls.send(Command::Remove(ink[1].id))?;
+            timeout(Duration::from_secs(2), async {
+                while controls.annotations() != ink[..1] {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("text removal also removed task label")?;
             // No RTP reply is necessary. A new request on this same peer
             // can erase earlier work and leave one visible stroke at exit.
             peer.dc
@@ -2092,9 +2110,37 @@ mod skydive_call {
                     == "succeeded"
             );
             ensure!(sample()? == [34, 119, 253]);
+            let base = controls.annotations();
+            ensure!(base.len() == 1 && base[0].kind == AnnotationKind::Shape);
+            peer.dc.send_text(json!({"type":"computer.commands","batch_seq":4,"updates":[
+                {"id":"top","op":"ready","command":{"type":"computer.ink","tool":"pen","points":[[90,60],[170,60]],"color":"#123456","size":8}},
+                {"id":"pin","op":"ready","command":{"type":"computer.line","drawing_id":9,"from":[80,60],"to":[200,60],"color":"#fedcba"}}
+            ]}).to_string()).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][1]["status"] == "succeeded");
+            ensure!(sample()? == [186, 220, 254] && controls.annotations().len() == 3);
+            peer.dc
+                .send_text(r#"{"type":"annotations.clear","drawing_id":9}"#)
+                .await?;
+            peer.dc.send_text(r#"{"type":"computer.commands","batch_seq":5,"updates":[{"id":"read","op":"ready","command":{"type":"computer.canvas.list"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["command_id"] == "read");
+            let visible = controls.annotations();
+            ensure!(visible.len() == 2 && visible[1] == base[0]);
+            ensure!(sample()? == [86, 52, 18]);
+            // A local dismissal must restore the pixels beneath the pen,
+            // without signalling a global clear or interrupting speech.
+            controls.send(Command::Remove(ink[0].id))?;
+            controls.send(Command::Remove(visible[0].id))?;
+            timeout(Duration::from_secs(2), async {
+                while controls.annotations() != base || sample()? != [34, 119, 253] {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("single ink removal never became visible")??;
             peer.dc
                 .send_text(
-                    json!({"type":"computer.commands","batch_seq":4,"updates":[
+                    json!({"type":"computer.commands","batch_seq":6,"updates":[
                         {"command_id":"h","op":"ready","command":{"type":"computer.hangup"}}
                     ]})
                     .to_string(),
@@ -2110,7 +2156,10 @@ mod skydive_call {
         })
         .await??;
         ensure!(
-            report["completed"] == true && report["actions"] == 0 && sample()? == before,
+            report["completed"] == true
+                && report["actions"] == 0
+                && sample()? == before
+                && controls.annotations().is_empty(),
             "{report}"
         );
         Ok(())
@@ -2874,11 +2923,35 @@ mod skydive_call {
                 notifications.recv().await,
                 Some(CallEvent::Paused(true))
             ));
+            // Keep a choice open across display retirement, then reuse the
+            // wire ID and geometry. The stale choice cannot address the new
+            // layer even when a single-monitor host reopens the same output.
+            let line = |id: &str| {
+                json!({"type":"computer.commands","updates":[
+                {"id":id,"op":"ready","command":{"type":"computer.line","drawing_id":"shared","from":[8,8],"to":[32,8]}}
+            ]}).to_string()
+            };
+            dc.send_text(line("first-line")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            let old = controls.annotations();
+            ensure!(old.len() == 1);
             while peer.video.try_recv().is_ok() {}
             controls.send(Command::Display(primary.clone()))?;
             ensure!(
                 matches!(notifications.recv().await,Some(CallEvent::Sharing(d)) if &d==primary)
             );
+            ensure!(controls.annotations().is_empty());
+            dc.send_text(line("second-line")).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            let current = controls.annotations();
+            ensure!(current.len() == 1 && current != old);
+            controls.send(Command::Remove(old[0].id))?;
+            controls.send(Command::Resume)?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Paused(false))
+            ));
+            ensure!(controls.annotations() == current);
             let [w, h] = dimensions(primary);
             // Reopening the encoder must produce a new independently
             // decodable picture on the existing RTP stream.

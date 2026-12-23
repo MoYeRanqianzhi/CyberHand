@@ -500,8 +500,11 @@ async fn events(
                         }
                         Command::Resume if review.is_none() => state.pause(false)?,
                         Command::Resume => (),
+                        // Local layer IDs never travel on the wire. The
+                        // unscoped clear event would wipe unrelated ink.
+                        Command::Remove(target) => state.dismiss(turn, target).await?,
                         Command::Clear => {
-                            state.clear(turn).await?;
+                            state.clear(turn, &Value::Null).await?;
                             send_encoded(dc,r#"{"type":"annotations.clear"}"#.into()).await?;
                         }
                         Command::Display(display) => {
@@ -533,7 +536,7 @@ async fn events(
                     turn.operator.stop_token().check()?;
                     send(dc, result).await?;
                 }
-                "annotations.clear" => state.clear(turn).await?,
+                "annotations.clear" => state.clear(turn, &v).await?,
                 kind if duplex && kind.starts_with("memory.") => {
                     storage
                         .try_send(v)

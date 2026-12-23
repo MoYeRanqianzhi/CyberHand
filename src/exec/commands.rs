@@ -316,6 +316,7 @@ impl<'d> Commands<'d> {
     pub fn new(call: bool, frame: watch::Receiver<Option<Instant>>, host: Option<Host>) -> Self {
         Self {
             call,
+            drawing: drawing::Drawing::new(host.as_ref()),
             host,
             paused: false,
             blocked: false,
@@ -326,7 +327,6 @@ impl<'d> Commands<'d> {
             input: None,
             batch_seq: None,
             active_task: None,
-            drawing: drawing::Drawing::default(),
             receipts: HashMap::new(),
             tools: HashMap::new(),
             previews: HashMap::new(),
@@ -359,7 +359,7 @@ impl<'d> Commands<'d> {
     pub fn retire_display(&mut self) -> Result<()> {
         self.release()?;
         self.input.take();
-        self.drawing = Default::default();
+        self.drawing.reset();
         self.inspection = None;
         self.pause(true)
     }
@@ -372,12 +372,22 @@ impl<'d> Commands<'d> {
         Ok(())
     }
 
-    pub async fn clear(&mut self, turn: &Turn<'_>) -> Result<()> {
+    pub async fn dismiss(
+        &mut self,
+        turn: &Turn<'_>,
+        target: cyberhand_computer_use::cursor::annotations::LayerId,
+    ) -> Result<()> {
+        self.drawing
+            .dismiss(turn.operator.desktop()?.capture_display(), target)
+            .await
+    }
+
+    pub async fn clear(&mut self, turn: &Turn<'_>, event: &Value) -> Result<()> {
         self.drawing
             .apply(
                 turn.operator.desktop()?.capture_display(),
                 "annotations.clear",
-                &Value::Null,
+                event,
             )
             .await?;
         Ok(())

@@ -2,7 +2,10 @@
 //! by the embedding UI, never exposed to model tools or to child agents.
 use super::{duplex::Device, interaction::Answer};
 use anyhow::{Context, Result, ensure};
-use cyberhand_computer_use::desktop::Display;
+use cyberhand_computer_use::{
+    cursor::annotations::LayerId,
+    desktop::{Display, Region},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -48,12 +51,37 @@ pub trait SystemAudio: Send {
     fn stop(&mut self);
 }
 
+/// Local classification for a call's controls. No title, model text,
+/// drawing name or image needs to cross into the control menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationKind {
+    Stroke,
+    Text,
+    Shape,
+    Background,
+    Selection,
+}
+
+/// One committed object on the visible canvas. The opaque ID belongs to
+/// this particular layer, even when the peer reuses a drawing name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Annotation {
+    pub id: LayerId,
+    pub kind: AnnotationKind,
+    pub region: Region,
+}
+
+pub(crate) type AnnotationList = Arc<Mutex<Vec<Annotation>>>;
+
 /// Only a local gesture may issue these requests. Interrupt leaves the
 /// peer and the media connected while retiring pending desktop actions.
 pub enum Command {
     Text(String),
     Interrupt,
     Resume,
+    /// Locally dismiss one layer from an earlier snapshot. A stale
+    /// selection is harmless and never clears the rest of the canvas.
+    Remove(LayerId),
     Clear,
     Microphone(bool),
     SystemAudio(bool),
@@ -86,6 +114,7 @@ pub enum Event {
 }
 
 pub struct Control {
+    annotations: AnnotationList,
     tx: mpsc::Sender<Command>,
     interrupt: watch::Sender<u64>,
     microphone: watch::Sender<bool>,
@@ -93,6 +122,15 @@ pub struct Control {
 }
 
 impl Control {
+    /// Read a bounded snapshot without touching the desktop or waiting
+    /// for a command, network response or outstanding confirmation.
+    pub fn annotations(&self) -> Vec<Annotation> {
+        if self.tx.is_closed() {
+            return Vec::new();
+        }
+        self.annotations.lock().unwrap().clone()
+    }
+
     /// Never block the event loop on the peer. Reserve capacity before
     /// cutting playback so a rejected message cannot interrupt a call.
     pub fn send(&self, command: Command) -> Result<()> {
@@ -187,11 +225,13 @@ impl Interface {
         let (mic, microphone) = watch::channel(microphone);
         let (system_tx, system) = watch::channel(true);
         let control = Control {
+            annotations: AnnotationList::default(),
             tx,
             interrupt: interrupt.clone(),
             microphone: mic,
             system: system_tx,
         };
+        let annotations = control.annotations.clone();
         (
             control,
             Self {
@@ -203,6 +243,7 @@ impl Interface {
                 system,
                 output: None,
                 host: Host {
+                    annotations,
                     post: Arc::new(post),
                     pending: Arc::default(),
                 },
@@ -213,6 +254,7 @@ impl Interface {
 
 #[derive(Clone)]
 pub(crate) struct Host {
+    pub annotations: AnnotationList,
     post: Arc<dyn Fn(Event) -> Result<()> + Send + Sync>,
     pending: Arc<Mutex<HashMap<String, Option<oneshot::Sender<()>>>>>,
 }

@@ -6,7 +6,7 @@ use crate::desktop::{Display, Point, Region};
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -45,7 +45,7 @@ pub struct Canvas {
     id: LayerId,
     size: Point,
     image: Option<Raster>,
-    font: Option<render::FontFile>,
+    font: Option<Arc<render::FontFile>>,
 }
 
 struct Raster {
@@ -281,7 +281,17 @@ impl Canvas {
             "text outside display"
         );
         if self.font.is_none() {
-            self.font = render::font(true);
+            // A page of independent text layers only needs one system
+            // font mapping. Release it along with the last text canvas.
+            static FONT: Mutex<Weak<render::FontFile>> = Mutex::new(Weak::new());
+            let mut cache = FONT.lock().unwrap();
+            if let Some(font) = cache.upgrade() {
+                self.font = Some(font);
+            } else if let Some(font) = render::font(true) {
+                let font = Arc::new(font);
+                *cache = Arc::downgrade(&font);
+                self.font = Some(font);
+            }
         }
         let card = self
             .font

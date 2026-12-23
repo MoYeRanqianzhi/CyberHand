@@ -1,8 +1,9 @@
 //! Skydive coordinates refer to the unpadded video image. Decode ink and
 //! geometry here, keeping the desktop renderer independent of the wire.
+use crate::agent::skydive::{Annotation, AnnotationKind, AnnotationList, Host};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::{
-    cursor::annotations::{Annotations, Brush, Canvas, Selection},
+    cursor::annotations::{Annotations, Brush, Canvas, LayerId, Selection},
     desktop::{Display, Point, Region},
 };
 use serde_json::{Value, json};
@@ -221,32 +222,161 @@ fn shape(kind: &str, c: &Value, size: Point, layer: &mut Canvas) -> Result<()> {
     layer.path(&path, brush)
 }
 
+// Each stroke, text card, geometric shape and pasted selection owns its
+// pixels. Erasers and rectangular cuts affect the entire editable stack.
+// Named shapes and labels stay above that stack and survive an eraser.
+struct Mark {
+    layer: Canvas,
+    kind: AnnotationKind,
+    name: Option<String>,
+    anchor: Option<Point>,
+}
+
+impl Mark {
+    fn new(size: Point, kind: AnnotationKind, name: Option<String>) -> Result<Self> {
+        Ok(Self {
+            layer: Canvas::new(size)?,
+            kind,
+            name,
+            anchor: None,
+        })
+    }
+
+    fn annotation(&self) -> Option<Annotation> {
+        Some(Annotation {
+            id: self.layer.id(),
+            kind: self.kind,
+            region: self.layer.region()?,
+        })
+    }
+}
+
+const MAX_INK: usize = 512;
+const MAX_FIXED: usize = 64;
+
 #[derive(Default)]
-struct Gesture {
-    tip: Option<Point>,
+struct Sheet {
+    ink: Vec<Mark>,
+    fixed: Vec<Mark>,
+    // Only a pen has a target layer. Preserve its identity across move
+    // packets so removing it cannot redirect the tail to another stroke.
+    tip: Option<(Point, Option<LayerId>)>,
     region: Option<Region>,
     selection: Option<Selection>,
 }
 
-impl Gesture {
-    fn ink(&mut self, layer: &mut Canvas, c: &Value, size: Point) -> Result<()> {
+impl Sheet {
+    fn layers(&self) -> impl DoubleEndedIterator<Item = &Mark> {
+        self.ink.iter().chain(&self.fixed)
+    }
+
+    fn bytes(&self) -> usize {
+        self.selection.as_ref().map_or(0, Selection::bytes)
+            + self.layers().map(|m| m.layer.bytes()).sum::<usize>()
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Mark) -> bool) {
+        self.ink.retain(&keep);
+        self.fixed.retain(keep);
+    }
+
+    fn remove_name(&mut self, name: &str) {
+        self.retain(|m| m.name.as_deref() != Some(name));
+    }
+
+    fn add(&mut self, mark: Mark, fixed: bool) -> Result<()> {
+        let (stack, cap) = if fixed {
+            (&self.fixed, MAX_FIXED)
+        } else {
+            (&self.ink, MAX_INK)
+        };
+        ensure!(
+            stack.len() < cap || mark.name.is_some() && stack.iter().any(|m| m.name == mark.name),
+            "too many annotations"
+        );
+        // Do not invalidate a visible mark if its replacement failed to
+        // render. The new canvas always carries a distinct local identity.
+        if let Some(name) = &mark.name {
+            self.remove_name(name);
+        }
+        if fixed {
+            self.fixed.push(mark);
+        } else {
+            self.ink.push(mark);
+        }
+        Ok(())
+    }
+
+    fn label(&mut self, name: String, c: &Value, size: Point) -> Result<()> {
+        let text = c["title"]
+            .as_str()
+            .or_else(|| c["text"].as_str())
+            .context("missing label")?;
+        if text.trim().is_empty() {
+            self.remove_name(&name);
+            return Ok(());
+        }
+        let at = match c.get("at") {
+            Some(v) => point(v, size)?,
+            None => self
+                .fixed
+                .iter()
+                .find(|m| m.name.as_ref() == Some(&name))
+                .and_then(|m| m.anchor)
+                .unwrap_or([12, 12]),
+        };
+        let mut mark = Mark::new(size, AnnotationKind::Text, Some(name))?;
+        mark.anchor = Some(at);
+        card(&mut mark.layer, c, at, 22.)?;
+        self.add(mark, true)
+    }
+
+    fn shape(&mut self, kind: &str, c: &Value, size: Point) -> Result<()> {
+        let name = c.get("drawing_id").map(id).transpose()?;
+        let fixed = name.is_some();
+        let mut mark = Mark::new(size, AnnotationKind::Shape, name)?;
+        shape(kind, c, size, &mut mark.layer)?;
+        self.add(mark, fixed)
+    }
+
+    fn select(&mut self, size: Point, region: Region, cut: bool) -> Result<Selection> {
+        let mut layers = self
+            .ink
+            .iter_mut()
+            .map(|m| &mut m.layer)
+            .collect::<Vec<_>>();
+        let pixels = Canvas::select_layers(size, &mut layers, region, cut)?;
+        if cut {
+            self.ink.retain(|m| m.layer.bytes() > 0);
+        }
+        Ok(pixels)
+    }
+
+    fn ink(&mut self, c: &Value, size: Point) -> Result<()> {
         let ink = c.get("ink").unwrap_or(c);
         let tool = ink["tool"].as_str().context("missing ink tool")?;
         let gesture = ink["gesture"].as_str().unwrap_or("stroke");
+        let name = c
+            .get("drawing_id")
+            .or_else(|| ink.get("drawing_id"))
+            .map(id)
+            .transpose()?;
         if gesture == "off" || (gesture == "lift" && ink.get("points").is_none()) {
             self.tip = None;
             if tool == "bg" {
-                layer.clear();
+                self.ink.clear();
             }
             return Ok(());
         }
         if tool == "bg" && gesture == "on" {
-            return layer.path(
+            let mut mark = Mark::new(size, AnnotationKind::Background, name)?;
+            mark.layer.path(
                 &rectangle([0, 0], [size[0] - 1, size[1] - 1]),
                 Brush::Fill {
                     rgb: color(ink, 0xffffff)?,
                 },
-            );
+            )?;
+            return self.add(mark, false);
         }
         let mut path = if ink["points"].is_null() && tool == "selection" {
             Vec::new()
@@ -270,19 +400,30 @@ impl Gesture {
             }
             let selected = self.region.context("missing selection")?;
             match gesture {
-                "copy" | "cut" => self.selection = Some(layer.select(selected, gesture == "cut")?),
-                "paste" => layer.paste(
-                    *path.last().context("missing paste point")?,
-                    self.selection.as_ref().context("empty selection")?,
-                )?,
-                "move" => {
-                    let dest = *path.last().context("missing move point")?;
-                    let pixels = layer.select(selected, true)?;
-                    layer.paste(dest, &pixels)?;
-                    self.region = Some(Region {
-                        at: dest,
-                        ..selected
-                    });
+                "copy" | "cut" => {
+                    self.selection = Some(self.select(size, selected, gesture == "cut")?)
+                }
+                "paste" | "move" => {
+                    let dest = *path.last().context("missing paste point")?;
+                    // Reserve a slot before cutting. At capacity a failed
+                    // move must leave every pixel at its original location.
+                    ensure!(self.ink.len() < MAX_INK, "too many annotations");
+                    let mut mark = Mark::new(size, AnnotationKind::Selection, name)?;
+                    let moved;
+                    let selection = if gesture == "move" {
+                        moved = self.select(size, selected, true)?;
+                        self.region = Some(Region {
+                            at: dest,
+                            ..selected
+                        });
+                        &moved
+                    } else {
+                        self.selection.as_ref().context("empty selection")?
+                    };
+                    if !selection.is_empty() {
+                        mark.layer.paste(dest, selection)?;
+                        self.add(mark, false)?;
+                    }
                 }
                 "stroke" | "on" | "down" | "hold" | "lift" => (),
                 _ => bail!("unsupported selection gesture"),
@@ -294,11 +435,14 @@ impl Gesture {
             "invalid gesture"
         );
         if tool == "text1" {
-            return card(layer, ink, path[0], 28.);
+            let mut mark = Mark::new(size, AnnotationKind::Text, name)?;
+            card(&mut mark.layer, ink, path[0], 28.)?;
+            return self.add(mark, false);
         }
-        if matches!(gesture, "move" | "hold" | "lift")
-            && let Some(p) = self.tip
-        {
+        let continuation = self.tip.filter(|(_, target)| {
+            matches!(gesture, "move" | "hold" | "lift") && target.is_none() == (tool == "eraser")
+        });
+        if let Some((p, _)) = continuation {
             path.insert(0, p);
         }
         let brush = match tool {
@@ -325,59 +469,39 @@ impl Gesture {
             }
             _ => bail!("unknown ink tool"),
         };
-        layer.path(&path, brush)?;
+        let target = if tool == "eraser" {
+            if self.ink.is_empty() {
+                // Even an eraser over an empty sheet validates its brush.
+                Canvas::new(size)?.path(&path, brush)?;
+            }
+            for mark in &mut self.ink {
+                mark.layer.path(&path, brush)?;
+            }
+            self.ink.retain(|m| m.layer.bytes() > 0);
+            None
+        } else if let Some((_, Some(target))) = continuation {
+            if let Some(mark) = self.ink.iter_mut().find(|m| m.layer.id() == target) {
+                ensure!(name.is_none() || name == mark.name, "stroke target changed");
+                mark.layer.path(&path, brush)?;
+            }
+            Some(target)
+        } else {
+            let kind = if tool == "bg" {
+                AnnotationKind::Background
+            } else {
+                AnnotationKind::Stroke
+            };
+            let mut mark = Mark::new(size, kind, name)?;
+            mark.layer.path(&path, brush)?;
+            let target = mark.layer.id();
+            self.add(mark, false)?;
+            Some(target)
+        };
         self.tip = if matches!(gesture, "stroke" | "lift") {
             None
         } else {
-            path.last().copied()
+            path.last().map(|&point| (point, target))
         };
-        Ok(())
-    }
-}
-
-// Erasers operate on the current canvas only. A label is independently
-// replaceable by ID and cannot be destroyed by a pen crossing its text.
-struct Sheet {
-    ink: Canvas,
-    gesture: Gesture,
-    labels: BTreeMap<String, (Point, Canvas)>,
-}
-
-impl Sheet {
-    fn new(size: Point) -> Result<Self> {
-        Ok(Self {
-            ink: Canvas::new(size)?,
-            gesture: Gesture::default(),
-            labels: BTreeMap::new(),
-        })
-    }
-
-    fn bytes(&self) -> usize {
-        self.ink.bytes()
-            + self.gesture.selection.as_ref().map_or(0, Selection::bytes)
-            + self.labels.values().map(|(_, c)| c.bytes()).sum::<usize>()
-    }
-
-    fn label(&mut self, name: String, c: &Value, size: Point) -> Result<()> {
-        let text = c["title"]
-            .as_str()
-            .or_else(|| c["text"].as_str())
-            .context("missing label")?;
-        if text.trim().is_empty() {
-            self.labels.remove(&name);
-            return Ok(());
-        }
-        ensure!(
-            self.labels.contains_key(&name) || self.labels.len() < 64,
-            "too many labels"
-        );
-        let at = match c.get("at") {
-            Some(v) => point(v, size)?,
-            None => self.labels.get(&name).map_or([12, 12], |(at, _)| *at),
-        };
-        let mut layer = Canvas::new(size)?;
-        card(&mut layer, c, at, 22.)?;
-        self.labels.insert(name, (at, layer));
         Ok(())
     }
 }
@@ -390,6 +514,7 @@ struct Preview {
 
 #[derive(Default)]
 pub(super) struct Drawing {
+    catalog: Option<AnnotationList>,
     overlay: Option<Annotations>,
     sheets: BTreeMap<String, Sheet>,
     active: String,
@@ -398,18 +523,84 @@ pub(super) struct Drawing {
 }
 
 impl Drawing {
+    pub(super) fn new(host: Option<&Host>) -> Self {
+        Self {
+            catalog: host.map(|h| h.annotations.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        let catalog = self.catalog.take();
+        if let Some(items) = &catalog {
+            items.lock().unwrap().clear();
+        }
+        *self = Self {
+            catalog,
+            ..Self::default()
+        };
+    }
+
+    // An old menu or native close button may outlive a display, sheet
+    // or replacement under the same wire ID. Never fall back to matching
+    // a name, a list position or the coordinates of a newer annotation.
+    fn remove(&mut self, target: LayerId) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let Some(sheet) = self.sheets.get_mut(&self.active) else {
+            return false;
+        };
+        let before = sheet.ink.len() + sheet.fixed.len();
+        sheet.retain(|m| m.layer.id() != target);
+        before != sheet.ink.len() + sheet.fixed.len()
+    }
+
+    pub(super) async fn dismiss(&mut self, display: &Display, target: LayerId) -> Result<()> {
+        if self.remove(target) {
+            self.show(display).await?;
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self, c: &Value) -> Result<()> {
+        let canvas = c.get("canvas_id").map(id).transpose()?;
+        let drawing = c
+            .get("drawing_id")
+            .or_else(|| c.get("label_id"))
+            .map(id)
+            .transpose()?;
+        if let Some(name) = drawing {
+            if let Some(sheet) = self.sheets.get_mut(canvas.as_ref().unwrap_or(&self.active)) {
+                sheet.remove_name(&name);
+            }
+        } else if let Some(canvas) = canvas {
+            self.sheets.remove(&canvas);
+        } else {
+            self.reset();
+        }
+        Ok(())
+    }
+
     async fn show(&mut self, display: &Display) -> Result<()> {
         // A remote peer can choose arbitrary IDs. Bound both their count
         // and aggregate pixel cost. Drop the entire surface on overflow.
         if self.sheets.values().map(Sheet::bytes).sum::<usize>() > 160 << 20 {
-            *self = Self::default();
+            self.reset();
             bail!("annotation memory limit");
+        }
+        let sheet = self.sheets.get(&self.active).filter(|_| self.visible);
+        if let Some(items) = &self.catalog {
+            let mut items = items.lock().unwrap();
+            items.clear();
+            if let Some(s) = sheet {
+                items.extend(s.layers().rev().filter_map(Mark::annotation));
+            }
         }
         let mut layers = Vec::new();
         if self.visible {
-            if let Some(sheet) = self.sheets.get(&self.active) {
-                layers.push(&sheet.ink);
-                layers.extend(sheet.labels.values().map(|(_, layer)| layer));
+            if let Some(sheet) = sheet {
+                layers.extend(sheet.layers().map(|mark| &mark.layer));
             }
             if let Some(p) = &self.preview {
                 layers.push(&p.layer);
@@ -428,10 +619,10 @@ impl Drawing {
         self.overlay.as_mut().unwrap().present(&layers).await
     }
 
-    fn sheet(&mut self, size: Point) -> Result<&mut Sheet> {
+    fn sheet(&mut self) -> Result<&mut Sheet> {
         if !self.sheets.contains_key(&self.active) {
             ensure!(self.sheets.len() < 16, "too many annotation canvases");
-            self.sheets.insert(self.active.clone(), Sheet::new(size)?);
+            self.sheets.insert(self.active.clone(), Sheet::default());
             self.visible = true;
         }
         Ok(self.sheets.get_mut(&self.active).unwrap())
@@ -449,6 +640,13 @@ impl Drawing {
                 json!({"canvases":self.sheets.keys().collect::<Vec<_>>(), "active":self.active}),
             ));
         }
+        // A scoped clear must neither activate a hidden canvas nor create
+        // one for an unknown drawing. This also covers top-level events.
+        if kind == "annotations.clear" {
+            self.clear(c)?;
+            self.show(display).await?;
+            return Ok(None);
+        }
         if self.active.is_empty() {
             self.active = "default".into();
         }
@@ -456,23 +654,14 @@ impl Drawing {
             self.active = id(name)?;
         }
         match kind {
-            "annotations.clear" => {
-                if let Some(name) = c.get("drawing_id") {
-                    self.sheet(size)?.labels.remove(&id(name)?);
-                } else if c.get("canvas_id").is_some() {
-                    self.sheets.remove(&self.active);
-                } else {
-                    *self = Self::default();
-                }
-            }
             "canvas" => match c["action"].as_str().unwrap_or("activate") {
                 "create" | "open" | "activate" | "select" | "show" => {
-                    self.sheet(size)?;
+                    self.sheet()?;
                     self.visible = true;
                 }
                 "hide" => self.visible = false,
                 "clear" => {
-                    *self.sheet(size)? = Sheet::new(size)?;
+                    *self.sheet()? = Sheet::default();
                 }
                 "delete" | "close" | "remove" => {
                     self.sheets.remove(&self.active);
@@ -487,27 +676,10 @@ impl Drawing {
                     .map(id)
                     .transpose()?
                     .unwrap_or_default();
-                self.sheet(size)?.label(key, c, size)?;
+                self.sheet()?.label(key, c, size)?;
             }
-            "ink" => {
-                let sheet = self.sheet(size)?;
-                sheet.gesture.ink(&mut sheet.ink, c, size)?;
-            }
-            _ => {
-                let sheet = self.sheet(size)?;
-                if let Some(key) = c.get("drawing_id") {
-                    let key = id(key)?;
-                    ensure!(
-                        sheet.labels.contains_key(&key) || sheet.labels.len() < 64,
-                        "too many drawings"
-                    );
-                    let mut layer = Canvas::new(size)?;
-                    shape(kind, c, size, &mut layer)?;
-                    sheet.labels.insert(key, ([0, 0], layer));
-                } else {
-                    shape(kind, c, size, &mut sheet.ink)?;
-                }
-            }
+            "ink" => self.sheet()?.ink(c, size)?,
+            _ => self.sheet()?.shape(kind, c, size)?,
         }
         self.show(display).await?;
         Ok(None)
@@ -572,7 +744,11 @@ impl Drawing {
             && c["tool"].is_string()
             && (c["tool"] != "text1" || c["text"].is_string())
         {
-            Gesture::default().ink(&mut p.layer, c, size)?;
+            let mut preview = Sheet::default();
+            preview.ink(c, size)?;
+            if let Some(mark) = preview.ink.pop() {
+                p.layer = mark.layer;
+            }
         }
         self.show(display).await
     }
@@ -612,6 +788,121 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_stroke_during_a_gesture_never_retargets_its_tail() -> Result<()> {
+        let size = [200, 100];
+        let mut drawing = Drawing::default();
+        let sheet = drawing.sheet()?;
+        sheet.ink(&json!({"tool":"pen","points":[[5,10]]}), size)?;
+        let first = sheet.ink[0].annotation().unwrap();
+        for (gesture, x) in [("down", 10), ("hold", 20), ("move", 50)] {
+            sheet.ink(
+                &json!({"tool":"pen","gesture":gesture,"points":[[x,60]]}),
+                size,
+            )?;
+        }
+        assert_eq!(sheet.ink.len(), 2);
+        let second = sheet.ink[1].annotation().unwrap();
+        assert!(second.region.size[0] >= 40);
+        assert!(drawing.remove(second.id));
+        assert!(!drawing.remove(second.id));
+        let sheet = drawing.sheet()?;
+        sheet.ink(
+            &json!({"tool":"pen","gesture":"lift","points":[[120,60]]}),
+            size,
+        )?;
+        assert_eq!(sheet.ink.len(), 1);
+        assert_eq!(sheet.ink[0].annotation(), Some(first));
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_clear_and_old_choices_cannot_erase_another_display_or_replacement() -> Result<()> {
+        let size = [300, 140];
+        let mut drawing = Drawing {
+            active: "a".into(),
+            ..Drawing::default()
+        };
+        let line = json!({"drawing_id":7, "from":[20,40], "to":[80,40]});
+        let add = |sheet: &mut Sheet| -> Result<LayerId> {
+            sheet.shape("line", &line, size)?;
+            Ok(sheet.fixed[0].layer.id())
+        };
+        let old = add(drawing.sheet()?)?;
+        let replacement = add(drawing.sheet()?)?;
+        assert_ne!(old, replacement);
+        assert!(!drawing.remove(old));
+        drawing.active = "b".into();
+        let active = add(drawing.sheet()?)?;
+        assert!(!drawing.remove(replacement));
+        drawing.clear(&json!({"canvas_id":"a", "drawing_id":7}))?;
+        assert!(drawing.sheets["a"].fixed.is_empty());
+        assert_eq!(drawing.active, "b");
+        assert_eq!(drawing.sheets["b"].fixed[0].layer.id(), active);
+        assert!(drawing.clear(&json!({"drawing_id":null})).is_err());
+        drawing.visible = false;
+        assert!(!drawing.remove(active));
+        drawing.reset();
+        drawing.active = "b".into();
+        let next = add(drawing.sheet()?)?;
+        assert!(!drawing.remove(active));
+        assert!(drawing.remove(next));
+        Ok(())
+    }
+
+    #[test]
+    fn erasing_and_moving_ink_leave_named_shapes_intact() -> Result<()> {
+        let size = [200, 120];
+        let mut sheet = Sheet::default();
+        let line = json!({"drawing_id":"r", "from":[20,40], "to":[80,40]});
+        sheet.shape("line", &line, size)?;
+        let fixed = sheet.fixed[0].annotation();
+        for color in ["red", "blue"] {
+            sheet.ink(
+                &json!({"tool":"pen","points":[[20,40],[80,40]],"color":color}),
+                size,
+            )?;
+        }
+        sheet.ink(
+            &json!({"tool":"selection","points":[[10,30],[90,50]]}),
+            size,
+        )?;
+        sheet.ink(
+            &json!({"tool":"selection","gesture":"move","points":[[10,70]]}),
+            size,
+        )?;
+        assert_eq!(sheet.ink.len(), 1);
+        assert_eq!(sheet.ink[0].kind, AnnotationKind::Selection);
+        assert_eq!(sheet.ink[0].layer.region().unwrap().at, [10, 70]);
+        sheet.ink(
+            &json!({"tool":"eraser","size":20,"points":[[20,80],[80,80]]}),
+            size,
+        )?;
+        assert!(sheet.ink.is_empty());
+        assert_eq!(sheet.fixed[0].annotation(), fixed);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_limit_still_allows_replacement_and_erasure() -> Result<()> {
+        let size = [80, 80];
+        let mut sheet = Sheet::default();
+        let dot = json!({"tool":"pen", "points":[[10,10]]});
+        for i in 0..MAX_INK {
+            let mut stroke = dot.clone();
+            stroke["drawing_id"] = json!(i);
+            sheet.ink(&stroke, size)?;
+        }
+        assert!(sheet.ink(&dot, size).is_err());
+        let mut replaced = dot;
+        replaced["drawing_id"] = json!(0);
+        sheet.ink(&replaced, size)?;
+        assert_eq!(sheet.ink.len(), MAX_INK);
+        sheet.ink(&json!({"tool":"eraser","points":[[10,10]]}), size)?;
+        assert_eq!(sheet.bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn shapes_and_nested_ink_do_not_require_a_keyboard_or_window() -> Result<()> {
         let size = [320, 240];
         let mut layer = Canvas::new(size)?;
@@ -634,14 +925,14 @@ mod tests {
         ] {
             shape(kind, &body, size, &mut layer)?;
         }
-        let mut gesture = Gesture::default();
+        let mut sheet = Sheet::default();
         for ink in [
             json!({"ink":{"tool":"pen","points":["1,2","15,7"]}}),
             json!({"tool":"selection","gesture":"cut","points":[[0,0],[15,25]]}),
             json!({"tool":"selection","gesture":"paste","points":[[32,40]]}),
             json!({"tool":"eraser","size":10,"points":["33,41"]}),
         ] {
-            gesture.ink(&mut layer, &ink, size)?;
+            sheet.ink(&ink, size)?;
         }
         assert!(layer.bytes() > 0);
         Ok(())
