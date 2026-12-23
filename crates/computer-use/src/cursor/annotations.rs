@@ -1,0 +1,503 @@
+//! Click-through annotation layers in physical pixels on a single display.
+//! Drawing, selection and erasure operate on off-screen ink only. Nothing
+//! reads the underlying desktop, changes the OS clipboard or injects input.
+use super::{Wake, Window, render};
+use crate::desktop::{Display, Point, Region};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+};
+use tiny_skia::{
+    BlendMode, FillRule, IntRect, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Stroke, Transform,
+};
+use tokio::sync::oneshot;
+
+/// RGB colors are 0xRRGGBB. Erasure clears alpha as well as color.
+#[derive(Clone, Copy, Debug)]
+pub enum Brush {
+    Pen { rgb: u32, width: f32 },
+    Eraser { width: f32 },
+    Fill { rgb: u32 },
+}
+
+/// An independent layer. Coordinates are relative to the top left of the
+/// display. Only the occupied rectangle is allocated, even on a 4K screen.
+pub struct Canvas {
+    size: Point,
+    image: Option<Raster>,
+    font: Option<render::FontFile>,
+}
+
+struct Raster {
+    rect: IntRect,
+    pixels: Pixmap,
+}
+
+fn union(a: IntRect, b: IntRect) -> IntRect {
+    IntRect::from_ltrb(
+        a.left().min(b.left()),
+        a.top().min(b.top()),
+        a.right().max(b.right()),
+        a.bottom().max(b.bottom()),
+    )
+    .unwrap()
+}
+
+impl Raster {
+    fn blank(rect: IntRect) -> Result<Self> {
+        let pixels = Pixmap::new(rect.width(), rect.height()).context("invalid canvas size")?;
+        Ok(Self { rect, pixels })
+    }
+
+    fn draw(&mut self, at: Point, pixels: &Pixmap) {
+        self.pixels.draw_pixmap(
+            at[0] - self.rect.x(),
+            at[1] - self.rect.y(),
+            pixels.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+
+    fn origin(&self) -> Point {
+        [self.rect.x(), self.rect.y()]
+    }
+
+    fn local(&self, r: IntRect) -> IntRect {
+        r.translate(-self.rect.x(), -self.rect.y()).unwrap()
+    }
+}
+
+/// A private copy of annotation pixels. It never contains a screenshot.
+pub struct Selection(Pixmap);
+
+impl Selection {
+    /// Allocated pixel storage, for applications keeping multiple selections.
+    pub fn bytes(&self) -> usize {
+        self.0.data().len()
+    }
+}
+
+impl Canvas {
+    /// Use the dimensions of the same display passed to the overlay.
+    pub fn new(size: Point) -> Result<Self> {
+        ensure!(
+            size.iter().all(|n| (1..=32767).contains(n))
+                && i64::from(size[0]) * i64::from(size[1]) <= 36_000_000,
+            "invalid canvas dimensions"
+        );
+        Ok(Self {
+            size,
+            image: None,
+            font: None,
+        })
+    }
+
+    /// Pixel storage currently retained by this layer.
+    pub fn bytes(&self) -> usize {
+        self.image.as_ref().map_or(0, |i| i.pixels.data().len())
+    }
+
+    /// Remove the drawing and release its pixel storage.
+    pub fn clear(&mut self) {
+        self.image = None;
+    }
+
+    fn bounds(&self) -> IntRect {
+        IntRect::from_xywh(0, 0, self.size[0] as u32, self.size[1] as u32).unwrap()
+    }
+
+    fn cover(&mut self, region: IntRect) -> Result<&mut Raster> {
+        let target = region
+            .intersect(&self.bounds())
+            .context("drawing outside display")?;
+        let rect = self
+            .image
+            .as_ref()
+            .map_or(target, |old| union(old.rect, target));
+        if self.image.as_ref().is_none_or(|i| i.rect != rect) {
+            let mut next = Raster::blank(rect)?;
+            if let Some(old) = self.image.as_ref() {
+                next.draw(old.origin(), &old.pixels);
+            }
+            self.image = Some(next);
+        }
+        Ok(self.image.as_mut().unwrap())
+    }
+
+    /// Draw a connected stroke, a single dot or a closed filled polygon.
+    /// The brush is clipped to this display, including at its edges.
+    pub fn path(&mut self, points: &[Point], brush: Brush) -> Result<()> {
+        ensure!((1..=8192).contains(&points.len()), "invalid stroke length");
+        let (width, rgb) = match brush {
+            Brush::Pen { width, rgb } => (width, rgb),
+            Brush::Eraser { width } => (width, 0),
+            Brush::Fill { rgb } => {
+                ensure!(points.len() >= 3, "fill requires a polygon");
+                (1., rgb)
+            }
+        };
+        ensure!(
+            (0.25..=2048.).contains(&width) && rgb <= 0xffffff,
+            "invalid brush"
+        );
+        let mut lo = points[0];
+        let mut hi = lo;
+        for &[x, y] in points {
+            ensure!(
+                x >= 0 && y >= 0 && x < self.size[0] && y < self.size[1],
+                "point outside display"
+            );
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+        let margin = (width * 0.5).ceil() as i32 + 1;
+        let rect = IntRect::from_ltrb(
+            lo[0] - margin,
+            lo[1] - margin,
+            hi[0] + margin + 1,
+            hi[1] + margin + 1,
+        )
+        .unwrap();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255);
+        let raster = if matches!(brush, Brush::Eraser { .. }) {
+            // Erasing empty space never extends the allocated rectangle.
+            let Some(old) = &mut self.image else {
+                return Ok(());
+            };
+            if old.rect.intersect(&rect).is_none() {
+                return Ok(());
+            }
+            paint.blend_mode = BlendMode::Clear;
+            old
+        } else {
+            self.cover(rect)?
+        };
+        let tr =
+            Transform::from_translate(0.5 - raster.rect.x() as f32, 0.5 - raster.rect.y() as f32);
+        let dot = lo == hi;
+        let path = if dot {
+            PathBuilder::from_circle(lo[0] as f32, lo[1] as f32, width * 0.5)
+        } else {
+            let mut builder = PathBuilder::new();
+            builder.move_to(points[0][0] as f32, points[0][1] as f32);
+            for p in &points[1..] {
+                builder.line_to(p[0] as f32, p[1] as f32);
+            }
+            if matches!(brush, Brush::Fill { .. }) {
+                builder.close()
+            }
+            builder.finish()
+        }
+        .context("invalid path")?;
+        if dot || matches!(brush, Brush::Fill { .. }) {
+            raster
+                .pixels
+                .fill_path(&path, &paint, FillRule::Winding, tr, None);
+        } else {
+            let stroke = Stroke {
+                width,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            };
+            raster.pixels.stroke_path(&path, &paint, &stroke, tr, None);
+        }
+        Ok(())
+    }
+
+    /// Paint a readable reply on a contrasting card. Reposition it inward
+    /// at the right or bottom edge, keeping the complete text visible.
+    pub fn text(&mut self, mut at: Point, text: &str, rgb: u32, size: f32) -> Result<()> {
+        ensure!(
+            !text.trim().is_empty()
+                && text.len() <= 16384
+                && rgb <= 0xffffff
+                && (6.0..=512.0).contains(&size),
+            "invalid annotation text"
+        );
+        ensure!(
+            (0..self.size[0]).contains(&at[0]) && (0..self.size[1]).contains(&at[1]),
+            "text outside display"
+        );
+        if self.font.is_none() {
+            self.font = render::font(true);
+        }
+        let card = self
+            .font
+            .as_ref()
+            .context("no system font for annotations")?
+            .card(text, rgb, size, self.size)?;
+        at[0] = at[0].min(self.size[0] - card.width() as i32);
+        at[1] = at[1].min(self.size[1] - card.height() as i32);
+        self.paste(at, &Selection(card))
+    }
+
+    /// Copy or cut ink inside a display-local rectangle. Transparent space
+    /// in the selection stays transparent when pasted over other drawings.
+    pub fn select(&mut self, area: Region, cut: bool) -> Result<Selection> {
+        let rect = IntRect::from_xywh(
+            area.at[0],
+            area.at[1],
+            area.size[0].try_into()?,
+            area.size[1].try_into()?,
+        )
+        .context("invalid selection")?;
+        ensure!(
+            rect.intersect(&self.bounds()) == Some(rect),
+            "selection outside display"
+        );
+        let mut selected = Raster::blank(rect)?;
+        if let Some(old) = self.image.as_mut() {
+            selected.draw(old.origin(), &old.pixels);
+            if cut && let Some(overlap) = rect.intersect(&old.rect) {
+                let paint = Paint {
+                    blend_mode: BlendMode::Clear,
+                    ..Default::default()
+                };
+                old.pixels.fill_rect(
+                    old.local(overlap).to_rect(),
+                    &paint,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        Ok(Selection(selected.pixels))
+    }
+
+    /// Composite a selection at a new origin, clipped to this layer.
+    pub fn paste(&mut self, at: Point, selection: &Selection) -> Result<()> {
+        let pix = &selection.0;
+        let target = IntRect::from_xywh(at[0], at[1], pix.width(), pix.height())
+            .context("invalid origin")?;
+        self.cover(target)?.draw(at, pix);
+        Ok(())
+    }
+}
+
+struct Update {
+    image: Option<Raster>,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+/// An input-transparent, non-activating native overlay. The window is
+/// owned by a sleeping event thread and destroyed synchronously on drop.
+/// Calls to present complete after the platform accepts the pixels.
+pub struct Annotations {
+    display: Display,
+    wake: Arc<Wake>,
+    tx: Option<mpsc::SyncSender<Update>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Annotations {
+    /// Bind to an existing display without reserving or hiding the pointer.
+    pub fn open(display: &Display) -> Result<Self> {
+        Canvas::new(display.size())?;
+        display.desktop_point([display.width - 1, display.height - 1])?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let wake = Arc::new(Wake::new()?);
+        let signal = wake.clone();
+        let target = display.clone();
+        let (started, result) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("desktop-annotations".into())
+            .spawn(move || {
+                let mut window = match Surface::open(&target) {
+                    Ok(window) => window,
+                    Err(error) => {
+                        let _ = started.send(Err(error));
+                        return;
+                    }
+                };
+                if started.send(Ok(())).is_err() {
+                    return;
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok(Update { image, reply }) => {
+                            if !reply.is_closed() {
+                                let _ = reply.send(window.paint(&target, image));
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if window.wait(&signal).is_err() {
+                                return;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+            })?;
+        result.recv().context("annotation thread failed")??;
+        Ok(Self {
+            display: display.clone(),
+            tx: Some(tx),
+            wake,
+            worker: Some(worker),
+        })
+    }
+
+    /// Composite layers from back to front in one update. An empty slice
+    /// hides the window. No borrowed bitmap survives a cancelled update.
+    pub async fn present(&mut self, layers: &[&Canvas]) -> Result<()> {
+        ensure!(
+            layers.iter().all(|c| c.size == self.display.size()),
+            "annotation display changed"
+        );
+        let rect = layers
+            .iter()
+            .filter_map(|c| c.image.as_ref().map(|i| i.rect))
+            .reduce(union);
+        let image = if let Some(rect) = rect {
+            let mut image = Raster::blank(rect)?;
+            for layer in layers.iter().filter_map(|c| c.image.as_ref()) {
+                image.draw(layer.origin(), &layer.pixels);
+            }
+            Some(image)
+        } else {
+            None
+        };
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .as_ref()
+            .unwrap()
+            .try_send(Update { image, reply })
+            .map_err(|_| anyhow::anyhow!("annotation surface is unavailable"))?;
+        self.wake.notify();
+        result.await.context("annotation window closed")?
+    }
+}
+
+impl Drop for Annotations {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        self.wake.notify();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Surface(Window);
+
+impl Surface {
+    fn open(_display: &Display) -> Result<Self> {
+        #[cfg(windows)]
+        let window = Window::new()?;
+        #[cfg(target_os = "linux")]
+        let window = {
+            ensure!(
+                !crate::desktop::is_wayland(),
+                "annotations require a supported compositor"
+            );
+            Window::new(true)?
+        };
+        Ok(Self(window))
+    }
+
+    fn paint(&mut self, display: &Display, image: Option<Raster>) -> Result<()> {
+        let Some(image) = image else {
+            return self.0.hide(false);
+        };
+        let at = display.desktop_point(image.origin())?;
+        self.0.upload(image.pixels, at)?;
+        self.0.reveal(false)
+    }
+
+    fn wait(&mut self, signal: &Wake) -> Result<()> {
+        self.0.wait(signal, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn color(canvas: &Canvas, [x, y]: Point) -> Option<[u8; 4]> {
+        let image = canvas.image.as_ref()?;
+        let p = image
+            .pixels
+            .pixel((x - image.rect.x()) as u32, (y - image.rect.y()) as u32)?;
+        Some([p.red(), p.green(), p.blue(), p.alpha()])
+    }
+
+    #[test]
+    fn growth_keeps_pixels_and_erasure_is_local() -> Result<()> {
+        let mut canvas = Canvas::new([3840, 2160])?;
+        let pen = Brush::Pen {
+            rgb: 0x0088ff,
+            width: 6.,
+        };
+        canvas.path(&[[110, 90]], pen)?;
+        assert!(canvas.bytes() < 1024);
+        canvas.path(&[[0, 0], [42, 42]], pen)?;
+        assert_eq!(color(&canvas, [110, 90]), Some([0, 136, 255, 255]));
+        let eraser = Brush::Eraser { width: 8. };
+        canvas.path(&[[12, 12], [28, 28]], eraser)?;
+        assert_eq!(color(&canvas, [20, 20]), Some([0; 4]));
+        assert_eq!(color(&canvas, [2, 2]), Some([0, 136, 255, 255]));
+        let used = canvas.bytes();
+        canvas.path(&[[3700, 800]], eraser)?;
+        assert_eq!(canvas.bytes(), used);
+        let selection = canvas.select(
+            Region {
+                at: [104, 84],
+                size: [12, 12],
+            },
+            true,
+        )?;
+        assert_eq!(color(&canvas, [110, 90]), Some([0; 4]));
+        canvas.paste([90, 10], &selection)?;
+        assert_eq!(color(&canvas, [96, 16]), Some([0, 136, 255, 255]));
+        canvas.clear();
+        assert_eq!(canvas.bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ink_cannot_expand_into_an_adjacent_display() -> Result<()> {
+        let mut canvas = Canvas::new([32, 32])?;
+        let pen = Brush::Pen {
+            rgb: 0xff0000,
+            width: 3.,
+        };
+        for point in [[-1, 0], [0, 32], [i32::MAX, 10]] {
+            assert!(canvas.path(&[point], pen).is_err());
+        }
+        assert!(canvas.text([1, 0], "oversized", 0xffffff, 120.).is_err());
+        assert_eq!(canvas.bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an interactive desktop, draws a temporary annotation"]
+    async fn native_annotation_lifecycle() -> Result<()> {
+        let desktop = crate::desktop::Desktop::open()?;
+        let mut canvas = Canvas::new(desktop.size())?;
+        let mut window = Annotations::open(desktop.capture_display())?;
+        canvas.path(
+            &[[40, 40], [120, 40]],
+            Brush::Pen {
+                rgb: 0xb526d1,
+                width: 12.,
+            },
+        )?;
+        canvas.text([36, 66], "CyberHand", 0x004488, 20.)?;
+        window.present(&[&canvas]).await?;
+        #[cfg(target_os = "linux")]
+        {
+            let pixels = desktop.pixels()?;
+            let start = (40 * desktop.size()[0] as usize + 80) * 4;
+            assert_eq!(&pixels[start..start + 3], &[209, 38, 181]);
+        }
+        window.present(&[]).await?;
+        drop(window);
+        Ok(())
+    }
+}

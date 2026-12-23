@@ -1,5 +1,6 @@
 //! One pointer follows the actual desktop during exclusive input. An
 //! accessibility session gets an independently positioned, colored indicator.
+pub mod annotations;
 mod render;
 pub use render::{PointerFrame, PointerPainter};
 #[cfg(windows)]

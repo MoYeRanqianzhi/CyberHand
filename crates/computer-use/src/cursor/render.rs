@@ -139,7 +139,7 @@ impl Animation {
 // A CJK font collection can exceed 18 MiB. Keep a read-only file view
 // during a burst and fault in just the tables and glyphs the label uses.
 // A parsed face borrows this mapping only while drawing a new bitmap.
-struct FontFile {
+pub(super) struct FontFile {
     bytes: Mmap,
     index: u32,
 }
@@ -247,7 +247,7 @@ impl<T> Captions<T> {
     }
 }
 
-fn font(chinese: bool) -> Option<FontFile> {
+pub(super) fn font(chinese: bool) -> Option<FontFile> {
     #[cfg(windows)]
     let fonts = {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
@@ -386,6 +386,64 @@ impl Label<'_> {
             }
             pos.x += f.h_advance(id);
         }
+    }
+}
+
+impl FontFile {
+    // Size and wrap before allocating a bitmap. Each displayed line has
+    // its own baseline. A clipped paragraph must not spill to a different
+    // output or make the renderer allocate the width of unwrapped text.
+    pub(super) fn card(&self, text: &str, color: u32, size: f32, bounds: Point) -> Result<Pixmap> {
+        let scale = size / 14.;
+        let label = Label {
+            scale,
+            font: self.face(),
+        };
+        let pad = (size * 0.32).ceil();
+        let advance = (size * 1.15).ceil();
+        let limit = bounds[0] as f32 - 2. * pad;
+        let mut lines = Vec::new();
+        let mut width = 0f32;
+        for paragraph in text.lines() {
+            let mut start = 0;
+            let mut used = 0.;
+            for (index, c) in paragraph.char_indices() {
+                let next = label.width(c.encode_utf8(&mut [0; 4])) * scale;
+                if used > 0. && used + next > limit {
+                    lines.push(&paragraph[start..index]);
+                    width = width.max(used);
+                    start = index;
+                    used = 0.;
+                }
+                used += next;
+            }
+            lines.push(&paragraph[start..]);
+            width = width.max(used);
+        }
+        let w = (width + 2. * pad).ceil();
+        let h = advance * lines.len() as f32 + 2. * pad;
+        anyhow::ensure!(
+            w <= bounds[0] as f32 && h <= bounds[1] as f32,
+            "text exceeds display"
+        );
+        let mut pix = Pixmap::new(w as u32, h as u32).context("invalid text dimensions")?;
+        let background = if ink(color) == 0xffffff {
+            0xffffff
+        } else {
+            0x111827
+        };
+        rounded(
+            &mut pix,
+            [0., 0., w, h],
+            pad,
+            rgb(background, 250),
+            Transform::identity(),
+        );
+        for (n, line) in lines.iter().enumerate() {
+            let baseline = pad + advance * n as f32 + size * 0.86;
+            label.draw(&mut pix, line, pad / scale, baseline / scale, color);
+        }
+        Ok(pix)
     }
 }
 
