@@ -552,7 +552,7 @@ async fn events(
                     }
                 }
                 "audio_clear" => state.interrupt(turn).await?,
-                "computer.label.updated" if epoch == *generation.borrow() => {
+                "computer.label.updated" if !state.blocked && epoch == *generation.borrow() => {
                     state.label(turn, &v).await?
                 }
                 "computer.commands" => {

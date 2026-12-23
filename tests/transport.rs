@@ -2638,7 +2638,7 @@ mod skydive_call {
             ensure!(rx.recv().await == Some("cut"));
             dc.send_text(r#"{"type":"input.accepted","client_event_id":"other"}"#)
                 .await?;
-            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"early","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"pending","op":"begin"},{"id":"early","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
             ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
             ensure!(notifications.try_recv().is_err() && peer.audio.try_recv().is_err());
             dc.send_text(json!({"type":"input.accepted","client_event_id":"wrong","submission_id":sent["submission_id"]}).to_string()).await?;
@@ -2653,6 +2653,8 @@ mod skydive_call {
                 notifications.recv().await,
                 Some(CallEvent::TextAccepted)
             ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"pending","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
             controls.send(Command::Clear)?;
             ensure!(peer.rx.recv().await.unwrap() == json!({"type":"annotations.clear"}));
             for (id, name, args, expected) in [
@@ -2760,7 +2762,7 @@ mod skydive_call {
                     && allowed["results"][1]["status"] == "succeeded",
                 "{allowed}"
             );
-            for case in ["deny", "cancel", "inline"] {
+            for case in ["deny", "cancel", "inline", "interrupted"] {
                 if case == "inline" {
                     let mut group: Value = serde_json::from_str(&question(case))?;
                     group["updates"].as_array_mut().unwrap().push(json!({"id":"c2","op":"ready","command":{"type":"computer.confirm.cancel","target_command_id":case}}));
@@ -2772,6 +2774,11 @@ mod skydive_call {
                     };
                     if case == "deny" {
                         ensure!(reply.send(Ok(Answer::Choice(0))).is_ok());
+                    } else if case == "interrupted" {
+                        dc.send_text(r#"{"type":"audio_clear"}"#).await?;
+                        let mut reply = reply;
+                        reply.closed().await;
+                        ensure!(reply.send(Ok(Answer::Choice(1))).is_err());
                     } else {
                         dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"c1","op":"ready","command":{"type":"computer.confirm.cancel","target_command_id":"cancel"}}]}"#).await?;
                         let mut reply = reply;
@@ -2788,7 +2795,12 @@ mod skydive_call {
                 ));
                 let denied = peer.rx.recv().await.unwrap();
                 ensure!(
-                    denied["results"][0]["code"] == "execution_failed"
+                    denied["results"][0]["code"]
+                        == if case == "interrupted" {
+                            "cancelled"
+                        } else {
+                            "execution_failed"
+                        }
                         && denied["results"][1]["code"] == "cancelled",
                     "{denied}"
                 );
@@ -2801,6 +2813,26 @@ mod skydive_call {
                     Some(CallEvent::Paused(false))
                 ));
             }
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"allow"}"#)
+                .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(true))
+            ));
+            dc.send_text(
+                r#"{"type":"computer.commands","updates":[{"id":"during","op":"begin"}]}"#,
+            )
+            .await?;
+            dc.send_text(
+                r#"{"type":"computer.safety.finished","check_id":"allow","outcome":"allowed"}"#,
+            )
+            .await?;
+            ensure!(matches!(
+                notifications.recv().await,
+                Some(CallEvent::Review(false))
+            ));
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"during","op":"ready","command":{"type":"computer.sleep","ms":1}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["code"] == "cancelled");
             dc.send_text(r#"{"type":"computer.safety.started","check_id":"review"}"#)
                 .await?;
             ensure!(matches!(

@@ -266,6 +266,12 @@ impl Host {
         pending.len() <= 128
     }
 
+    // Redelivery or a blocked command may produce a receipt without
+    // ever opening a prompt. Release its pending slot in either case.
+    pub fn retire(&self, id: &str) {
+        self.pending.lock().unwrap().remove(id);
+    }
+
     pub async fn confirm(&self, id: &str, text: String) -> bool {
         // The receiver is dropped on an interrupt, disconnect or timeout.
         // Revoke the visible question on every exit, even cancellation
@@ -273,7 +279,7 @@ impl Host {
         struct Prompt<'a>(&'a Host, &'a str);
         impl Drop for Prompt<'_> {
             fn drop(&mut self) {
-                self.0.pending.lock().unwrap().remove(self.1);
+                self.0.retire(self.1);
                 let _ = self.0.notify(Event::DismissConfirmation);
             }
         }

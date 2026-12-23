@@ -65,7 +65,8 @@ pub(super) struct Commands<'d> {
     // A command can begin before a voice interruption and arrive ready
     // afterwards. Remember the generation of its first preview, even
     // across unrelated batches, until it is completed or cancelled.
-    previews: HashMap<String, u64>,
+    // None retires a preview received without an active input grant.
+    previews: HashMap<String, Option<u64>>,
     bytes: usize,
     last_memory: Option<Value>,
     inspection: Option<Arc<Value>>,
@@ -546,12 +547,18 @@ impl<'d> Commands<'d> {
         {
             if matches!(op, "begin" | "delta") {
                 if !self.receipts.contains_key(id) {
-                    let started = *self.previews.entry(id.into()).or_insert(epoch);
+                    // A later receipt or safety verdict must never make a
+                    // partial command received behind the gate executable.
+                    let started = self.previews.entry(id.into()).or_insert(Some(epoch));
+                    if self.blocked {
+                        *started = None;
+                    }
+                    let show = *started == Some(*generation.borrow());
                     ensure!(
                         self.previews.len() <= 1024,
                         "too many pending Skydive commands"
                     );
-                    if started == *generation.borrow() {
+                    if show {
                         self.drawing
                             .preview(turn.operator.desktop()?.capture_display(), id, wire)
                             .await?;
@@ -562,7 +569,7 @@ impl<'d> Commands<'d> {
             self.drawing
                 .discard(turn.operator.desktop()?.capture_display(), Some(id))
                 .await?;
-            let started = self.previews.remove(id).unwrap_or(epoch);
+            let started = self.previews.remove(id).unwrap_or(Some(epoch));
             if op == "cancelled" {
                 if !self.receipts.contains_key(id) {
                     finish = self.remember(id, cancelled());
@@ -573,6 +580,11 @@ impl<'d> Commands<'d> {
                 continue;
             }
             if let Some(saved) = self.receipts.get(id) {
+                if kind == "confirm"
+                    && let Some(host) = &self.host
+                {
+                    host.retire(id);
+                }
                 results.push((id, saved.clone(), self.timestamp()));
                 continue;
             }
@@ -585,14 +597,14 @@ impl<'d> Commands<'d> {
             let passive = matches!(kind, "release" | "hangup" | "stop" | "confirm.cancel")
                 || !self.blocked && drawing::supported(kind) && kind != "label";
             let began = Instant::now();
-            let (receipt, completed) = if started != *generation.borrow()
+            let (receipt, completed) = if started != Some(*generation.borrow())
                 || (self.paused || self.blocked) && !passive
             {
                 (cancelled(), None)
             } else {
                 tokio::select! {
                     biased;
-                    _ = generation.wait_for(|&g| g != started) => {
+                    _ = generation.wait_for(|&g| Some(g) != started) => {
                         turn.session.record("interrupted",
                             "A Skydive interruption cut off a command. Check partial effects before repeating it.")?;
                         (cancelled(), None)
@@ -600,6 +612,16 @@ impl<'d> Commands<'d> {
                     result = self.execute(turn, id, kind, c, size) => result?,
                 }
             };
+            if kind == "confirm"
+                && let Some(host) = &self.host
+            {
+                // The generation can change before the prompt is shown or
+                // while awaiting the local answer. Both cases are denials.
+                host.retire(id);
+                if receipt["status"] != "succeeded" {
+                    self.pause(true)?;
+                }
+            }
             if receipt["status"] != "succeeded" || completed.is_some() {
                 self.release()?;
             }
@@ -669,7 +691,6 @@ impl<'d> Commands<'d> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if text.is_empty() || !self.host.as_ref().unwrap().confirm(id, text).await {
-                    self.pause(true)?;
                     receipt = json!({"status":"failed","code":"execution_failed"});
                 }
             }
