@@ -109,7 +109,7 @@ struct Resources {
 }
 
 impl Preview {
-    fn open(
+    fn prepare(
         events: &ActiveEventLoop,
         mut input: Input,
         mut resources: Option<Resources>,
@@ -254,8 +254,6 @@ impl Preview {
         }
         preview.window.set_ime_allowed(!preview.input.native());
         preview.draw(events)?;
-        preview.window.set_visible(true);
-        preview.focus();
         Ok(preview)
     }
 
@@ -1370,7 +1368,7 @@ impl App {
             self.parked.set_voice(self.controls.voice());
             let started = activation.begin(&mut self.parked);
             let first_editor = self.resources.is_none();
-            let v = Preview::open(
+            let mut v = Preview::prepare(
                 events,
                 std::mem::take(&mut self.parked),
                 self.resources.take(),
@@ -1380,7 +1378,6 @@ impl App {
                 sharing,
             )?;
             self.controls.chinese = v.line.chinese;
-            let mut v = v;
             if self.controls.wake_failed {
                 v.panel = Panel::notice(self.controls.tr(
                     "快捷键不可用，请用 /settings 更改",
@@ -1398,6 +1395,13 @@ impl App {
                 v.refresh = false;
             }
             self.preview = Some(v);
+            // The native keyboard can deliver a chord immediately on
+            // activation. Register the editor's context before exposing
+            // the first frame, just as for an interactive result.
+            self.sync_shortcuts();
+            let v = self.preview.as_ref().unwrap();
+            v.window.set_visible(true);
+            v.focus();
             self.sync_tray();
         }
         Ok(())
