@@ -125,6 +125,8 @@ Wayland 没有全局停止快捷键，也无法检查所有物理按键。请提
 
 `cursor::annotations` 提供可穿透点击的本机标注。用 `Annotations::open(display)?` 绑定显示器，用 `Canvas::new(display.size())?` 建立图层。在屏内像素坐标上用 `path` 绘制或擦除、用 `text` 标字，调用 `overlay.present(&[&canvas]).await?` 显示。传空切片可以隐藏标注，丢弃 `Annotations` 会关闭窗口。Wayland 需要 `wlr-layer-shell`，缩放输出还需要 `wp_viewporter`。
 
+要让用户单独移除一条标注，每条使用独立的 `Canvas`，按从后到前的顺序传给 `present`。用 `id()` 关联本地移除操作，用 `region()` 估计标注范围。重建、清空或完全擦除图层会使旧 ID 失效。跨图层复制或剪切时，按同样顺序把可变引用传给 `Canvas::select_layers`，再用 `paste` 把选区画在新图层上。选区只含标注像素。
+
 ### 连续拖动和绘画
 
 用一个 `Stroke` 请求完成一笔。指针到达首点时按下按钮，依次经过各点，在末点松开。下面的轨迹画出一个三角形。

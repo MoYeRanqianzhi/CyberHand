@@ -5,7 +5,11 @@ use super::{Wake, Window, render};
 use crate::desktop::{Display, Point, Region};
 use anyhow::{Context, Result, ensure};
 use std::{
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 use tiny_skia::{
@@ -22,9 +26,23 @@ pub enum Brush {
     Fill { rgb: u32 },
 }
 
+/// Opaque local identity of a canvas. Replacing a layer or clearing its
+/// contents invalidates outstanding selections, even on a new display with
+/// identical coordinates. Pixels added to a continuing stroke keep its ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayerId(u64);
+
+impl LayerId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// An independent layer. Coordinates are relative to the top left of the
 /// display. Only the occupied rectangle is allocated, even on a 4K screen.
 pub struct Canvas {
+    id: LayerId,
     size: Point,
     image: Option<Raster>,
     font: Option<render::FontFile>,
@@ -75,6 +93,11 @@ impl Raster {
 pub struct Selection(Pixmap);
 
 impl Selection {
+    /// Whether a paste would leave the destination unchanged.
+    pub fn is_empty(&self) -> bool {
+        self.0.pixels().iter().all(|p| p.alpha() == 0)
+    }
+
     /// Allocated pixel storage, for applications keeping multiple selections.
     pub fn bytes(&self) -> usize {
         self.0.data().len()
@@ -82,17 +105,38 @@ impl Selection {
 }
 
 impl Canvas {
-    /// Use the dimensions of the same display passed to the overlay.
-    pub fn new(size: Point) -> Result<Self> {
+    fn display_bounds(size: Point) -> Result<IntRect> {
         ensure!(
             size.iter().all(|n| (1..=32767).contains(n))
                 && i64::from(size[0]) * i64::from(size[1]) <= 36_000_000,
             "invalid canvas dimensions"
         );
+        Ok(IntRect::from_xywh(0, 0, size[0] as u32, size[1] as u32).unwrap())
+    }
+
+    /// Use the dimensions of the same display passed to the overlay.
+    pub fn new(size: Point) -> Result<Self> {
+        Self::display_bounds(size)?;
         Ok(Self {
+            id: LayerId::next(),
             size,
             image: None,
             font: None,
+        })
+    }
+
+    /// Use the ID for local controls, independently of names supplied by
+    /// the drawing source. It has no meaning outside this process.
+    pub fn id(&self) -> LayerId {
+        self.id
+    }
+
+    /// Display-local storage bounds including the brush margin. Erasing
+    /// part of a stroke can leave transparent pixels within these bounds.
+    pub fn region(&self) -> Option<Region> {
+        self.image.as_ref().map(|r| Region {
+            at: r.origin(),
+            size: [r.rect.width() as i32, r.rect.height() as i32],
         })
     }
 
@@ -104,15 +148,24 @@ impl Canvas {
     /// Remove the drawing and release its pixel storage.
     pub fn clear(&mut self) {
         self.image = None;
+        self.id = LayerId::next();
     }
 
-    fn bounds(&self) -> IntRect {
-        IntRect::from_xywh(0, 0, self.size[0] as u32, self.size[1] as u32).unwrap()
+    // A fully erased object must cease to be selectable and release the
+    // backing pixels. Opaque pixels normally occur near the first scanline.
+    fn discard_empty(&mut self) {
+        if self
+            .image
+            .as_ref()
+            .is_some_and(|r| r.pixels.pixels().iter().all(|p| p.alpha() == 0))
+        {
+            self.clear();
+        }
     }
 
     fn cover(&mut self, region: IntRect) -> Result<&mut Raster> {
         let target = region
-            .intersect(&self.bounds())
+            .intersect(&Self::display_bounds(self.size)?)
             .context("drawing outside display")?;
         let rect = self
             .image
@@ -207,6 +260,9 @@ impl Canvas {
             };
             raster.pixels.stroke_path(&path, &paint, &stroke, tr, None);
         }
+        if matches!(brush, Brush::Eraser { .. }) {
+            self.discard_empty();
+        }
         Ok(())
     }
 
@@ -240,6 +296,23 @@ impl Canvas {
     /// Copy or cut ink inside a display-local rectangle. Transparent space
     /// in the selection stays transparent when pasted over other drawings.
     pub fn select(&mut self, area: Region, cut: bool) -> Result<Selection> {
+        Self::select_layers(self.size, &mut [self], area, cut)
+    }
+
+    /// Copy a rectangular selection across independent layers, back to
+    /// front. A cut clears every intersected layer without flattening
+    /// unaffected ink. Validate all displays before changing any pixels.
+    pub fn select_layers(
+        size: Point,
+        layers: &mut [&mut Canvas],
+        area: Region,
+        cut: bool,
+    ) -> Result<Selection> {
+        let bounds = Self::display_bounds(size)?;
+        ensure!(
+            layers.iter().all(|layer| layer.size == size),
+            "annotation display changed"
+        );
         let rect = IntRect::from_xywh(
             area.at[0],
             area.at[1],
@@ -248,13 +321,19 @@ impl Canvas {
         )
         .context("invalid selection")?;
         ensure!(
-            rect.intersect(&self.bounds()) == Some(rect),
+            rect.intersect(&bounds) == Some(rect),
             "selection outside display"
         );
         let mut selected = Raster::blank(rect)?;
-        if let Some(old) = self.image.as_mut() {
+        for layer in layers {
+            let Some(old) = layer.image.as_mut() else {
+                continue;
+            };
+            let Some(overlap) = rect.intersect(&old.rect) else {
+                continue;
+            };
             selected.draw(old.origin(), &old.pixels);
-            if cut && let Some(overlap) = rect.intersect(&old.rect) {
+            if cut {
                 let paint = Paint {
                     blend_mode: BlendMode::Clear,
                     ..Default::default()
@@ -265,6 +344,7 @@ impl Canvas {
                     Transform::identity(),
                     None,
                 );
+                layer.discard_empty();
             }
         }
         Ok(Selection(selected.pixels))
@@ -472,6 +552,51 @@ mod tests {
         assert_eq!(color(&canvas, [96, 16]), Some([0, 136, 255, 255]));
         canvas.clear();
         assert_eq!(canvas.bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cuts_preserve_layer_order_and_retire_only_empty_layers() -> Result<()> {
+        let size = [100, 80];
+        let mut lower = Canvas::new(size)?;
+        let mut upper = Canvas::new(size)?;
+        let mut moved = Canvas::new(size)?;
+        let area = Region {
+            at: [0, 0],
+            size: [30, 30],
+        };
+        let blue = Brush::Pen {
+            rgb: 0x0000ff,
+            width: 7.,
+        };
+        lower.path(&[[8, 16], [80, 16]], blue)?;
+        upper.path(
+            &[[16, 16]],
+            Brush::Pen {
+                rgb: 0xff0000,
+                width: 9.,
+            },
+        )?;
+        let old = [lower.id(), upper.id()];
+        assert_ne!(old[0], old[1]);
+        let mut other = Canvas::new([80, 80])?;
+        assert!(Canvas::select_layers(size, &mut [&mut lower, &mut other], area, true).is_err());
+        assert_eq!(color(&lower, [8, 16]), Some([0, 0, 255, 255]));
+        let cut = Canvas::select_layers(size, &mut [&mut lower, &mut upper], area, true)?;
+        assert!(!cut.is_empty());
+        assert_eq!(upper.region(), None);
+        assert_ne!(upper.id(), old[1]);
+        assert_eq!(lower.id(), old[0]);
+        assert_eq!(color(&lower, [16, 16]), Some([0; 4]));
+        assert_eq!(color(&lower, [80, 16]), Some([0, 0, 255, 255]));
+        moved.paste([0, 40], &cut)?;
+        assert_eq!(color(&moved, [8, 56]), Some([0, 0, 255, 255]));
+        assert_eq!(color(&moved, [16, 56]), Some([255, 0, 0, 255]));
+        let identity = moved.id();
+        moved.path(&[[8, 56], [29, 56]], Brush::Eraser { width: 32. })?;
+        assert_ne!(identity, moved.id());
+        assert_eq!(moved.bytes(), 0);
+        assert!(lower.select(area, false)?.is_empty());
         Ok(())
     }
 
