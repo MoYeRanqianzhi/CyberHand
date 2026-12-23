@@ -99,6 +99,50 @@ fn skydive_discovery_is_separate_from_provider_credentials_and_fixed_routes() ->
 }
 
 #[test]
+fn skydive_native_login_cannot_borrow_a_provider_key_or_leak_registration() -> Result<()> {
+    let tmp = tempdir()?;
+    let home = tmp.path();
+    let auth = serde_json::json!({
+        "issuer":"https://identity.invalid", "client_id":"lab-native", "scope":"screen offline_access"
+    });
+    let model = serde_json::json!({
+        "id":"sky", "type":"skydive", "skydive_url":"https://lab.invalid/session",
+        "input":["text","live_video"], "skydive_oauth":auth
+    });
+    let save = |entry| {
+        fs::write(home.join("models.json"),
+        serde_json::json!({"providers":{"lab":{"api_key_env":"LAB_PROVIDER","models":[entry]}}}).to_string())
+    };
+    save(model.clone())?;
+    let cfg = Config::read(home)?;
+    let sky = &cfg.models["lab/sky"];
+    assert!(sky.api_key_env.is_none());
+    assert_eq!(sky.skydive_oauth.as_ref().unwrap().redirect_port, 0);
+    let public = serde_json::to_string(sky)?;
+    assert!(!public.contains("lab-native") && !public.contains("issuer"));
+    for (field, value) in [
+        ("client_id", ""),
+        ("client_secret", "bad"),
+        ("issuer", "two words"),
+        ("scope", "a  b"),
+        ("scope", "a\nb"),
+        ("scope", "a\\b"),
+    ] {
+        let mut entry = model.clone();
+        entry["skydive_oauth"][field] = value.into();
+        save(entry)?;
+        assert!(Config::read(home).is_err());
+    }
+    for (field, value) in [("type", "omni"), ("api_key_env", "UNRELATED")] {
+        let mut entry = model.clone();
+        entry[field] = value.into();
+        save(entry)?;
+        assert!(Config::read(home).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

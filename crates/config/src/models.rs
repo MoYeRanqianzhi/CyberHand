@@ -107,6 +107,20 @@ pub struct Cost {
     pub cache_write: Option<f64>,
 }
 
+/// Public native-app registration issued for this deployment. A desktop
+/// binary cannot protect a client secret. PKCE binds the browser callback
+/// to the process that initiated it. Port zero chooses a free loopback port.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkydiveOAuth {
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub redirect_port: u16,
+}
+
 /// A resolved catalog entry. Only public capability metadata is serialized
 /// for discovery. Connection settings and the key source stay local.
 #[derive(Clone, Deserialize, Serialize)]
@@ -156,6 +170,8 @@ pub struct Model {
     /// A service can assign a different model to each signed-in account.
     #[serde(default, skip_serializing)]
     pub skydive_backend_url: String,
+    #[serde(default, skip_serializing)]
+    pub skydive_oauth: Option<SkydiveOAuth>,
     #[serde(default, skip_serializing)]
     pub jpeg_stream_url: String,
     #[serde(default, skip_serializing)]
@@ -301,12 +317,36 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     model.provider = provider.into();
     // Discovery changes the wire model and has its own credentials.
     // Do not let a language or speech profile inherit that authority.
-    model.separate_auth = !model.skydive_backend_url.is_empty();
+    model.separate_auth = !model.skydive_backend_url.is_empty() || model.skydive_oauth.is_some();
     ensure!(
         model.skydive_backend_url.is_empty()
             || (model.kind == "skydive" && model.skydive_url.is_empty()),
         "skydive_backend_url requires a dedicated Skydive model without skydive_url"
     );
+    if let Some(auth) = &model.skydive_oauth {
+        ensure!(
+            model.kind == "skydive" && model.api_key_env.is_none(),
+            "skydive_oauth requires a dedicated Skydive model without api_key_env"
+        );
+        // RFC 6749 scope values are space-separated, nonempty ASCII
+        // tokens. No quoting or escaping belongs inside a scope token.
+        ensure!(
+            !auth.issuer.is_empty()
+                && auth.issuer.len() <= 2048
+                && !auth.issuer.contains(char::is_whitespace)
+                && !auth.client_id.is_empty()
+                && auth.client_id.len() <= 512
+                && auth.client_id.bytes().all(|b| b.is_ascii_graphic())
+                && auth.scope.len() <= 2048
+                && (auth.scope.is_empty()
+                    || auth.scope.split(' ').all(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+                    })),
+            "invalid Skydive OAuth registration"
+        );
+    }
     if model.kind == "skydive" {
         ensure!(
             model.supports_skydive

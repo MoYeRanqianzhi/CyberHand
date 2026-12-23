@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
 pub use jsonc::{clean as strip_jsonc, read as read_jsonc};
-pub use models::{Api, AsrApi, Cost, LanguageApi, Modality, Model, TtsApi};
+pub use models::{Api, AsrApi, Cost, LanguageApi, Modality, Model, SkydiveOAuth, TtsApi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

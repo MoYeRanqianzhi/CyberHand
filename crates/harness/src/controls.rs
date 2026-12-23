@@ -323,6 +323,7 @@ struct Profile {
 pub struct SkydiveProfile {
     pub route: crate::audio::Route,
     pub discovery: bool,
+    pub oauth: Option<cyberhand_config::SkydiveOAuth>,
     key_env: Option<String>,
     session_header: Option<String>,
 }
@@ -347,6 +348,7 @@ impl SkydiveProfile {
                 speech: false,
             },
             discovery: !model.skydive_backend_url.is_empty(),
+            oauth: model.skydive_oauth.clone(),
             key_env: model.api_key_env.clone(),
             session_header: model.session_header.clone(),
         }))
