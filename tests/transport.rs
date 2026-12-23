@@ -4,6 +4,12 @@ use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::desktop::{self, Display};
 use futures_util::{SinkExt, StreamExt};
 use openh264::{decoder::Decoder, formats::YUVSource};
+use peer_webrtc::{
+    api::{APIBuilder, media_engine::MediaEngine},
+    data_channel::data_channel_init::RTCDataChannelInit,
+    peer_connection::sdp::session_description::RTCSessionDescription,
+    rtp::{codecs::h264::H264Packet, packetizer::Depacketizer},
+};
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -14,12 +20,6 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
-use webrtc::{
-    api::{APIBuilder, media_engine::MediaEngine},
-    data_channel::data_channel_init::RTCDataChannelInit,
-    peer_connection::sdp::session_description::RTCSessionDescription,
-    rtp::{codecs::h264::H264Packet, packetizer::Depacketizer},
-};
 
 const COMPLETIONS: &str = "openai-completions";
 
@@ -1058,16 +1058,17 @@ async fn memory_loopback() -> Result<()> {
 }
 
 type Frame = (String, u32, Option<(Vec<u8>, usize)>);
-type VoiceTrack = webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+type VoiceTrack =
+    peer_webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 struct Peer {
     session: Value,
-    pc: webrtc::peer_connection::RTCPeerConnection,
-    dc: Arc<webrtc::data_channel::RTCDataChannel>,
+    pc: peer_webrtc::peer_connection::RTCPeerConnection,
+    dc: Arc<peer_webrtc::data_channel::RTCDataChannel>,
     rx: mpsc::Receiver<Value>,
     video: mpsc::Receiver<Frame>,
-    audio: mpsc::Receiver<webrtc::rtp::packet::Packet>,
-    system: mpsc::Receiver<webrtc::rtp::packet::Packet>,
+    audio: mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
+    system: mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
     speaker: Option<Arc<VoiceTrack>>,
 }
 
@@ -1087,7 +1088,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
     let return_audio = call && offer_kind != Offer::ReceiveOnly;
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
-    let mut settings = webrtc::api::setting_engine::SettingEngine::default();
+    let mut settings = peer_webrtc::api::setting_engine::SettingEngine::default();
     settings.set_include_loopback_candidate(true);
     settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
     let pc = APIBuilder::new()
@@ -1209,7 +1210,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
     // transceiver created for the offer has no matching initial track ID.
     let speaker = if return_audio {
         let track = Arc::new(VoiceTrack::new(
-            webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
+            peer_webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
                 mime_type: "audio/opus".into(),
                 channels: 2,
                 clock_rate: 48000,
@@ -1239,7 +1240,7 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
             .into_iter()
             .find(|t| t.mid().as_deref() == Some(mid))
             .context("missing second audio transceiver")?;
-        tr.set_direction(webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection::Inactive).await;
+        tr.set_direction(peer_webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection::Inactive).await;
     }
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_answer(None).await?)
@@ -1444,9 +1445,9 @@ mod skydive_call {
         config::Config,
         session::Session,
     };
+    use peer_webrtc::media::Sample;
     use std::task::{Context as TaskContext, Poll};
     use tokio::time::Interval;
-    use webrtc::media::Sample;
 
     struct Headset {
         clock: Option<Interval>,
@@ -1606,7 +1607,7 @@ mod skydive_call {
     // Decode at the peer and measure the two source frequencies. Track
     // IDs alone cannot prove the mic stayed muted or mixing succeeded.
     async fn tones(
-        packets: &mut mpsc::Receiver<webrtc::rtp::packet::Packet>,
+        packets: &mut mpsc::Receiver<peer_webrtc::rtp::packet::Packet>,
         mic: bool,
         system: bool,
     ) -> Result<()> {

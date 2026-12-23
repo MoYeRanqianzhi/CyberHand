@@ -3,7 +3,7 @@
 //! the speaker's 24 kHz format. No intermediate 48 kHz PCM is retained.
 use anyhow::{Result, ensure};
 use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, ErrorCode, SampleRate};
-use webrtc::media::Sample;
+use rtc::media::Sample;
 
 const FRAME_MS: u64 = 20;
 const MAX_SAMPLES: usize = 120 * 24;
@@ -31,7 +31,7 @@ impl Microphone {
         Ok(Sample {
             data: payload[..len].to_vec().into(),
             duration: std::time::Duration::from_millis(FRAME_MS),
-            ..Default::default()
+            ..Sample::new(std::time::Instant::now())
         })
     }
 }

@@ -11,39 +11,107 @@ pub(super) use telemetry::Telemetry;
 use super::{Finish, Turn, commands::Commands, memory, video};
 use crate::agent::skydive::{Call, Command, Event, Settings};
 use anyhow::{Context, Result, bail, ensure};
+use rtc::{
+    peer_connection::configuration::media_engine::MIME_TYPE_H264,
+    rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+        RtpCodecKind,
+    },
+};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     time::timeout,
 };
 use uuid::Uuid;
 use webrtc::{
-    api::{
-        APIBuilder,
-        interceptor_registry::register_default_interceptors,
-        media_engine::{MIME_TYPE_H264, MediaEngine},
-        setting_engine::SettingEngine,
+    data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
+    media_stream::{
+        MediaStreamTrack, track_local::static_rtp::TrackLocalStaticRTP, track_remote::TrackRemote,
     },
-    data_channel::{RTCDataChannel, data_channel_init::RTCDataChannelInit},
-    interceptor::registry::Registry,
     peer_connection::{
-        RTCPeerConnection, peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription,
+        MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+        RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry,
+        register_default_interceptors,
     },
-    rtp_transceiver::{
-        RTCRtpTransceiverInit,
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
-        rtp_transceiver_direction::RTCRtpTransceiverDirection,
-    },
-    track::track_local::{
-        track_local_static_rtp::TrackLocalStaticRTP,
-        track_local_static_sample::TrackLocalStaticSample,
-    },
+    rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit},
 };
+
+// Stream zero is negotiated out of band. Its receive queue must be
+// registered before either endpoint starts SCTP. The very first payload
+// can already be session.created, without any in-band channel handshake.
+type RTCDataChannel = Arc<dyn DataChannel>;
+type Remote = Arc<dyn TrackRemote>;
+
+async fn control_channel(pc: &dyn PeerConnection) -> Result<RTCDataChannel> {
+    Ok(pc
+        .create_data_channel(
+            "",
+            Some(RTCDataChannelInit {
+                ordered: true,
+                negotiated: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await?)
+}
+
+struct Signals {
+    gathered: Notify,
+    failed: mpsc::Sender<&'static str>,
+    voice: std::sync::Mutex<Option<oneshot::Sender<Remote>>>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Signals {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gathered.notify_one();
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected
+        ) {
+            let _ = self.failed.try_send("Skydive connection lost");
+        }
+    }
+
+    async fn on_track(&self, track: Remote) {
+        // The driver also delivers signaling and control. Hand the one
+        // permitted source to the playout reader without waiting for RTP.
+        if let Some(sink) = self.voice.lock().unwrap().take() {
+            let _ = sink.send(track);
+        } else {
+            let _ = self.failed.try_send("unexpected Skydive media track");
+        }
+    }
+}
+
+// The SSRC in the SDP must match the packets for the entire call,
+// including microphone restarts and changes of the shared display.
+fn media_track(name: &str, kind: RtpCodecKind, codec: RTCRtpCodec) -> MediaStreamTrack {
+    MediaStreamTrack::new(
+        "skydive".into(),
+        name.into(),
+        name.into(),
+        kind,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(rand::random()),
+                ..Default::default()
+            },
+            codec,
+            ..Default::default()
+        }],
+    )
+}
 
 const STARTUP: Duration = Duration::from_secs(25);
 const MAX_EVENT: usize = 65536;
@@ -83,12 +151,12 @@ fn terminal(event: &Value) -> &'static str {
 pub(super) const PROMPT_LIMIT: usize = MAX_EVENT - 160;
 
 pub(super) struct Connection {
-    pc: RTCPeerConnection,
+    pc: Box<dyn PeerConnection>,
     channel: Option<Channel>,
 }
 
 struct Channel {
-    dc: Arc<RTCDataChannel>,
+    dc: RTCDataChannel,
     rx: mpsc::Receiver<(u64, Instant, Value)>,
     timing: Telemetry,
     generation: watch::Receiver<u64>,
@@ -150,15 +218,15 @@ impl Connection {
 
 async fn negotiate(
     turn: &Turn<'_>,
-    pc: &RTCPeerConnection,
+    pc: &dyn PeerConnection,
+    gathered: &Notify,
     call: bool,
     preferences: Option<&Settings>,
     history: Option<&mut history::History>,
 ) -> Result<String> {
-    let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_offer(None).await?)
         .await?;
-    gathered.recv().await;
+    gathered.notified().await;
     let local = pc.local_description().await.context("no local SDP offer")?;
     // Skydive speaks computer commands, not Chat Completions functions.
     // Reserve an annotation channel so a note cannot become keyboard input.
@@ -234,7 +302,7 @@ async fn send(dc: &RTCDataChannel, mut v: Value) -> Result<()> {
 
 async fn send_encoded(dc: &RTCDataChannel, data: String) -> Result<()> {
     ensure!(data.len() <= MAX_EVENT, "Skydive event exceeds 64 KiB");
-    timeout(Duration::from_secs(15), dc.send_text(data))
+    timeout(Duration::from_secs(15), dc.send_text(&data))
         .await
         .context("Skydive send timed out")??;
     Ok(())
@@ -557,34 +625,23 @@ async fn connect(
     turn: &mut Turn<'_>,
     connection: &mut Connection,
     track: Arc<TrackLocalStaticRTP>,
-    voice: Option<(Arc<TrackLocalStaticSample>, Call<'_>)>,
+    voice: Option<(Call<'_>, oneshot::Receiver<Remote>)>,
+    signal: Arc<Signals>,
+    mut failure: mpsc::Receiver<&'static str>,
 ) -> Result<Finish> {
-    let pc = &connection.pc;
+    let pc = connection.pc.as_ref();
     let tr = pc
         .add_transceiver_from_track(
             track.clone(),
             Some(RTCRtpTransceiverInit {
                 direction: RTCRtpTransceiverDirection::Sendonly,
-                send_encodings: vec![],
-            }),
-        )
-        .await?;
-    let sender = tr.sender().await;
-    // Drain RTCP so the interceptors can handle feedback even during waits.
-    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
-    let dc = pc
-        .create_data_channel(
-            "",
-            Some(RTCDataChannelInit {
-                ordered: Some(true),
-                negotiated: Some(0),
                 ..Default::default()
             }),
         )
         .await?;
+    let dc = control_channel(pc).await?;
     let (tx, rx) = mpsc::channel(64);
-    let (failed, mut failure) = mpsc::channel(1);
-    let controls = voice.as_ref().and_then(|(_, c)| c.interface.as_ref());
+    let controls = voice.as_ref().and_then(|(c, _)| c.interface.as_ref());
     let interrupt = controls
         .map(|i| i.interrupt.clone())
         .unwrap_or_else(|| watch::channel(0u64).0);
@@ -596,65 +653,88 @@ async fn connect(
     // The one-way exec route keeps its existing task-note contract.
     let mut history = voice
         .as_ref()
-        .map(|(_, c)| history::History::new(c.journal, c.profile, &turn.request.client))
+        .map(|(c, _)| history::History::new(c.journal, c.profile, &turn.request.client))
         .transpose()?;
     let call = match voice {
-        Some((track, device)) => Some((
-            audio::Audio::offer(pc, track, system, generation.clone(), failed.clone()).await?,
+        Some((device, remote)) => Some((
+            audio::Audio::offer(
+                pc,
+                remote,
+                system,
+                generation.clone(),
+                signal.failed.clone(),
+            )
+            .await?,
             device,
         )),
         None => None,
     };
     let duplex = call.is_some();
-    let closed = failed.clone();
-    dc.on_close(Box::new(move || {
-        let _ = closed.try_send("Skydive command channel closed");
-        Box::pin(async {})
-    }));
-    let lost = failed.clone();
-    pc.on_peer_connection_state_change(Box::new(move |state| {
-        if matches!(
-            state,
-            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected
-        ) {
-            let _ = lost.try_send("Skydive connection lost");
-        }
-        Box::pin(async {})
-    }));
-    dc.on_message(Box::new(move |m| {
-        // Stamp at receipt, not at dispatch. A clear must cut playback
-        // and retire stale actions even during a long-running desktop wait.
-        let result = if m.data.len() > MAX_EVENT {
-            Err("oversized Skydive command event")
-        } else if let Ok(event) = serde_json::from_slice::<Value>(&m.data)
-            && event["type"].is_string()
-        {
-            let clear = duplex && event["type"] == "audio_clear";
-            if host.as_ref().is_some_and(|ui| !ui.observe(&event)) {
-                let _ = failed.try_send("too many Skydive confirmations");
-                return Box::pin(async {});
+    let drained = Arc::new(Notify::new());
+    let opened = Arc::new(std::sync::OnceLock::new());
+    let timing = Telemetry::new(
+        opened.clone(),
+        preferences.as_ref().is_some_and(|s| s.telemetry),
+    );
+    let reader = dc.clone();
+    let failed = signal.failed.clone();
+    let low = drained.clone();
+    // This reader must also run while a desktop action is blocked or
+    // the text-only closing report is waiting. Dropping the receiver
+    // stops it even if the remote never closes the channel.
+    tokio::spawn(async move {
+        let reason = loop {
+            let message = tokio::select! {
+                _ = tx.closed() => return,
+                event = reader.poll() => event,
+            };
+            let m = match message {
+                Some(DataChannelEvent::OnMessage(m)) => m,
+                Some(DataChannelEvent::OnOpen) => {
+                    let _ = opened.set(Instant::now());
+                    continue;
+                }
+                Some(DataChannelEvent::OnBufferedAmountLow) => {
+                    low.notify_one();
+                    continue;
+                }
+                Some(DataChannelEvent::OnError) => break "Skydive command channel failed",
+                None | Some(DataChannelEvent::OnClosing | DataChannelEvent::OnClose) => {
+                    break "Skydive command channel closed";
+                }
+                _ => continue,
+            };
+            // Stamp at receipt. A clear must cut playback and retire stale
+            // actions immediately, even during a long desktop wait.
+            let arrived = Instant::now();
+            if m.data.len() > MAX_EVENT {
+                break "oversized Skydive command event";
             }
-            if clear || event["type"] == "computer.safety.started" {
+            let Ok(event) = serde_json::from_slice::<Value>(&m.data) else {
+                break "malformed Skydive event";
+            };
+            if !event["type"].is_string() {
+                break "malformed Skydive event";
+            }
+            if host.as_ref().is_some_and(|ui| !ui.observe(&event)) {
+                break "too many Skydive confirmations";
+            }
+            if duplex && event["type"] == "audio_clear"
+                || event["type"] == "computer.safety.started"
+            {
                 interrupt.send_modify(|epoch| *epoch += 1);
             }
-            // A terminal event must preempt a pending desktop action.
-            // Also forward it to any text-only stop report, which no
-            // longer has an active media loop watching the failure path.
             if matches!(event["type"].as_str(), Some("session.closed" | "error")) {
-                let _ = failed.try_send(terminal(&event));
+                break terminal(&event);
             }
-            tx.try_send((*interrupt.borrow(), Instant::now(), event))
-                .map_err(|_| "Skydive command queue overflow")
-        } else {
-            Err("malformed Skydive event")
+            if tx.try_send((*interrupt.borrow(), arrived, event)).is_err() {
+                break "Skydive command queue overflow";
+            }
         };
-        if let Err(reason) = result {
-            let _ = failed.try_send(reason);
-        }
-        Box::pin(async {})
-    }));
+        let _ = failed.try_send(reason);
+    });
     let channel = connection.channel.insert(Channel {
-        timing: Telemetry::new(&dc, preferences.as_ref().is_some_and(|s| s.telemetry)),
+        timing,
         dc,
         rx,
         generation,
@@ -664,31 +744,31 @@ async fn connect(
         biased;
         error=failure.recv()=>bail!("{}",error.unwrap_or("Skydive disconnected")),
         result=async {
-            let remote=timeout(STARTUP,negotiate(turn,pc,duplex,preferences.as_ref(),history.as_mut())).await.context("Skydive signaling timed out")??;
-            ensure!(tr.current_direction() == RTCRtpTransceiverDirection::Sendonly, "Skydive refused screen sharing");
-            ensure!(call.as_ref().is_none_or(|(audio,_)| audio.accepted()), "Skydive refused bidirectional audio");
+            let remote=timeout(STARTUP,negotiate(turn,pc,&signal.gathered,duplex,preferences.as_ref(),history.as_mut())).await.context("Skydive signaling timed out")??;
+            ensure!(tr.current_direction().await? == RTCRtpTransceiverDirection::Sendonly, "Skydive refused screen sharing");
+            if let Some((audio,_)) = &call {
+                ensure!(audio.accepted().await?, "Skydive refused bidirectional audio");
+            }
             events(turn,channel,&track,&remote,call,history).await
         } => result
     }?;
-    // send_text queues SCTP data. Closing the peer immediately can discard
-    // the completion receipt before the writer runs. No more frames or input
-    // are produced here. Register before checking, so a drain cannot be lost.
-    let drained = Arc::new(tokio::sync::Notify::new());
-    let signal = drained.clone();
-    let dc = &channel.dc;
-    dc.on_buffered_amount_low(Box::new(move || {
-        signal.notify_one();
-        Box::pin(async {})
-    }))
-    .await;
-    if dc.buffered_amount().await != 0 {
-        tokio::select! {
-            // The peer can close as soon as it receives the receipt, even
-            // before sending the final transport acknowledgement.
-            _ = failure.recv() => (),
-            result = timeout(Duration::from_secs(3), drained.notified()) => {
-                result.context("timed out flushing the Skydive completion receipt")?;
-            }
+    // A queued send is not yet a receipt. Wait for the final SCTP bytes
+    // to be acknowledged, including data still awaiting packetization.
+    // The peer may also close as soon as it receives the final message.
+    let flush = async {
+        while channel
+            .dc
+            .outstanding_bytes()
+            .await
+            .is_ok_and(|bytes| bytes != 0)
+        {
+            drained.notified().await;
+        }
+    };
+    tokio::select! {
+        _ = failure.recv() => (),
+        result = timeout(Duration::from_secs(3), flush) => {
+            result.context("timed out flushing the Skydive completion receipt")?;
         }
     }
     Ok(finish)
@@ -700,7 +780,7 @@ pub(super) async fn run(
     device: Option<Call<'_>>,
 ) -> Result<Finish> {
     // Register only the packetization mode produced by the screen encoder.
-    let codec = RTCRtpCodecCapability {
+    let codec = RTCRtpCodec {
         mime_type: MIME_TYPE_H264.into(),
         clock_rate: 90000,
         sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
@@ -710,42 +790,167 @@ pub(super) async fn run(
     let mut media = MediaEngine::default();
     media.register_codec(
         RTCRtpCodecParameters {
-            capability: codec.clone(),
-            payload_type: 102,
-            ..Default::default()
+            rtp_codec: codec.clone(),
+            payload_type: video::PAYLOAD_TYPE,
         },
-        RTPCodecType::Video,
+        RtpCodecKind::Video,
     )?;
-    let voice = match device {
-        Some(device) => Some((audio::register(&mut media)?, device)),
-        None => None,
-    };
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    // An isolated local desktop can have only a loopback interface.
-    // The endpoint validator admits HTTP exclusively on loopback. Keep
-    // those candidates out of offers sent to remote signaling servers.
-    let mut settings = SettingEngine::default();
-    if turn.request.client.endpoint().scheme() == "http" {
-        settings.set_include_loopback_candidate(true);
+    let (tx, remote) = oneshot::channel();
+    let (failed, failure) = mpsc::channel(1);
+    let signal = Arc::new(Signals {
+        gathered: Notify::new(),
+        failed,
+        voice: std::sync::Mutex::new(device.is_some().then_some(tx)),
+    });
+    if device.is_some() {
+        audio::register(&mut media)?;
     }
-    let api = APIBuilder::new()
-        .with_setting_engine(settings)
+    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    // A loopback endpoint should see only loopback candidates. Wildcard
+    // binds enumerate routable addresses for remote deployments without
+    // contacting public discovery servers.
+    let endpoint = turn.request.client.endpoint();
+    let addresses = match endpoint.host_str() {
+        Some("[::1]") => vec!["[::1]:0"],
+        Some(host)
+            if host == "localhost"
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback()) =>
+        {
+            vec!["127.0.0.1:0"]
+        }
+        _ => vec!["0.0.0.0:0", "[::]:0"],
+    };
+    let pc = PeerConnectionBuilder::new()
+        .with_udp_addrs(addresses)
+        .with_handler(signal.clone())
         .with_media_engine(media)
         .with_interceptor_registry(registry)
-        .build();
-    let pc = api.new_peer_connection(Default::default()).await?;
-    let track = Arc::new(TrackLocalStaticRTP::new(
+        // Include writes awaiting packetization. Let the SCTP sender
+        // wake stalled producers, including large attachment transfers.
+        .with_data_channel_send_buffer_limit(4 * MAX_EVENT)
+        .build()
+        .await?;
+    let track = Arc::new(TrackLocalStaticRTP::new(media_track(
+        "screen",
+        RtpCodecKind::Video,
         codec,
-        "screen".into(),
-        "skydive".into(),
-    ));
-    let connection = link.insert(Connection { pc, channel: None });
-    connect(turn, connection, track, voice).await
+    )));
+    let connection = link.insert(Connection {
+        pc: Box::new(pc),
+        channel: None,
+    });
+    connect(
+        turn,
+        connection,
+        track,
+        device.map(|call| (call, remote)),
+        signal,
+        failure,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise channel registration without a desktop. Let the other
+    // stack send its first JSON frame and a full-size second event,
+    // and wait for SCTP acknowledgements before the first local poll.
+    #[tokio::test]
+    async fn skydive_accepts_early_channel_zero_payloads_in_order() -> Result<()> {
+        use peer_webrtc::{
+            api::{APIBuilder, setting_engine::SettingEngine},
+            data_channel::data_channel_init::RTCDataChannelInit as PeerInit,
+            peer_connection::sdp::session_description::RTCSessionDescription as Offer,
+        };
+        let signal = Arc::new(Signals {
+            gathered: Notify::new(),
+            failed: mpsc::channel(1).0,
+            voice: std::sync::Mutex::new(None),
+        });
+        let pc = PeerConnectionBuilder::new()
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .with_handler(signal.clone())
+            .build()
+            .await?;
+        let channel = control_channel(&pc).await?;
+        let mut settings = SettingEngine::default();
+        settings.set_include_loopback_candidate(true);
+        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+        let peer = APIBuilder::new()
+            .with_setting_engine(settings)
+            .build()
+            .new_peer_connection(Default::default())
+            .await?;
+        let source = peer
+            .create_data_channel(
+                "",
+                Some(PeerInit {
+                    negotiated: Some(0),
+                    ordered: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let first = r#"{"type":"session.created","session":{"id":"early"}}"#;
+        let tail = format!(
+            r#"{{"type":"test","data":"{}"}}"#,
+            "x".repeat(MAX_EVENT - 25)
+        );
+        assert_eq!(tail.len(), MAX_EVENT);
+        let second = tail.clone();
+        let sender = Arc::downgrade(&source);
+        let (sent, ready) = oneshot::channel();
+        source.on_open(Box::new(move || {
+            Box::pin(async move {
+                let Some(sender) = sender.upgrade() else {
+                    return;
+                };
+                if sender.send_text(first).await.is_ok() && sender.send_text(second).await.is_ok() {
+                    let _ = sent.send(());
+                }
+            })
+        }));
+        let result = timeout(Duration::from_secs(10), async {
+            pc.set_local_description(pc.create_offer(None).await?)
+                .await?;
+            signal.gathered.notified().await;
+            peer.set_remote_description(Offer::offer(pc.local_description().await.unwrap().sdp)?)
+                .await?;
+            let mut gathered = peer.gathering_complete_promise().await;
+            peer.set_local_description(peer.create_answer(None).await?)
+                .await?;
+            gathered.recv().await;
+            pc.set_remote_description(RTCSessionDescription::answer(
+                peer.local_description().await.unwrap().sdp,
+            )?)
+            .await?;
+            ready.await?;
+            while source.buffered_amount().await != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for expected in [first, tail.as_str()] {
+                loop {
+                    match channel.poll().await {
+                        Some(DataChannelEvent::OnOpen) => continue,
+                        Some(DataChannelEvent::OnMessage(m)) => {
+                            ensure!(m.is_string && m.data[..] == *expected.as_bytes());
+                            break;
+                        }
+                        _ => bail!("lost early Skydive event"),
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await;
+        pc.close().await?;
+        peer.close().await?;
+        result?
+    }
 
     #[test]
     fn remote_diagnostics_do_not_echo_service_data() {

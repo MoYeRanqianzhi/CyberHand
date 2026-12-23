@@ -10,6 +10,10 @@ use openh264::{
         RateControlMode, UsageType,
     },
 };
+use rtc::rtp::{
+    packetizer::{Packetizer, new_packetizer},
+    sequence::new_random_sequencer,
+};
 use std::{
     cell::Cell,
     time::{Duration, Instant},
@@ -18,13 +22,12 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::MissedTickBehavior,
 };
-use webrtc::{
-    rtp::{
-        packetizer::{Packetizer, new_packetizer},
-        sequence::new_random_sequencer,
-    },
-    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+use webrtc::media_stream::{
+    Track,
+    track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
 };
+
+pub(super) const PAYLOAD_TYPE: u8 = 102;
 
 const FPS: u32 = 15;
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -87,13 +90,16 @@ pub(super) async fn stream(
     latest: watch::Sender<Option<Instant>>,
 ) -> Result<super::Finish> {
     // One packetizer per track preserves the H.264 parameter sets and RTP
-    // sequence across frames. The negotiated binding fills in PT and SSRC.
-    let codec = track.codec();
+    // sequence across frames. Use the same SSRC as the physical track
+    // in the offer, even if the user switches screens mid-stream.
+    let ssrc = track.ssrcs().await[0];
+    let codec = track.codec(ssrc).await.context("missing H.264 encoding")?;
     let mut packetizer = new_packetizer(
+        Instant::now(),
         RTP_MTU,
-        0,
-        0,
-        codec.payloader_for_codec()?,
+        PAYLOAD_TYPE,
+        ssrc,
+        codec.payloader()?,
         Box::new(new_random_sequencer()),
         codec.clock_rate,
     );
@@ -129,7 +135,7 @@ pub(super) async fn stream(
         let writing = async {
             'frames: loop {
                 clock.tick().await;
-                if track.all_binding_paused().await {
+                if !track.enabled().await {
                     continue;
                 }
                 let requested = Instant::now();
@@ -140,31 +146,31 @@ pub(super) async fn stream(
                     break;
                 }
                 let Ok(data) = frame.await else { break };
-                if data.is_empty() || track.all_binding_paused().await {
+                if data.is_empty() || !track.enabled().await {
                     continue;
                 }
                 // Advance before packetizing so skips and slow reads are reflected
                 // in this picture's timestamp. The RTP clock wraps modulo 2^32.
                 packetizer.skip_samples(timestamp.wrapping_sub(previous));
                 previous = timestamp;
-                let packets = packetizer.packetize(&data.into(), 0)?;
+                let packets = packetizer.packetize(requested, &data.into(), 0)?;
                 if packets.is_empty() {
                     continue;
                 }
                 let mut next = tokio::time::Instant::now();
-                for burst in packets.chunks(BURST_PACKETS) {
+                let mut packets = packets.into_iter();
+                while !packets.as_slice().is_empty() {
                     if next > tokio::time::Instant::now() {
                         tokio::time::sleep_until(next).await;
                     }
                     // Charge time spent writing to the current burst. A delayed
                     // wakeup must not flush all overdue fragments back-to-back.
                     next = tokio::time::Instant::now() + BURST_INTERVAL;
-                    for packet in burst {
-                        // A binding can pause while a burst is waiting. The track
-                        // reports zero bytes in that case, not a delivered frame.
-                        if track.write_rtp(packet).await? == 0 {
-                            continue 'frames;
-                        }
+                    if !track.enabled().await {
+                        continue 'frames;
+                    }
+                    for packet in packets.by_ref().take(BURST_PACKETS) {
+                        track.write_rtp(packet).await?;
                     }
                 }
                 frames.set(frames.get() + 1);

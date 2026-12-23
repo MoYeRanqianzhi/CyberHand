@@ -7,21 +7,25 @@ use crate::agent::{
     skydive::{Event, Host, SystemAudio},
 };
 use anyhow::{Context, Result, bail, ensure};
+use rtc::{
+    peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine},
+    rtp::Packet,
+    rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind},
+};
 use std::{future::poll_fn, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use webrtc::{
-    api::media_engine::{MIME_TYPE_OPUS, MediaEngine},
-    peer_connection::RTCPeerConnection,
-    rtp::packet::Packet,
-    rtp_transceiver::{
-        RTCRtpTransceiver, RTCRtpTransceiverInit,
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
-        rtp_transceiver_direction::RTCRtpTransceiverDirection::{Inactive, Sendonly, Sendrecv},
+    media_stream::{
+        Track, track_local::static_sample::TrackLocalStaticSample, track_remote::TrackRemoteEvent,
     },
-    track::track_local::track_local_static_sample::TrackLocalStaticSample,
+    peer_connection::PeerConnection,
+    rtp_transceiver::{
+        RTCRtpTransceiverDirection::{Inactive, Sendonly, Sendrecv},
+        RTCRtpTransceiverInit, RtpTransceiver,
+    },
 };
 
 type Incoming = (u64, Packet);
@@ -29,7 +33,7 @@ type Block = [u8; 1280];
 
 struct Secondary {
     track: Arc<TrackLocalStaticSample>,
-    transceiver: Arc<RTCRtpTransceiver>,
+    transceiver: Arc<dyn RtpTransceiver>,
 }
 
 pub(super) struct Loopback {
@@ -167,113 +171,112 @@ impl Playout {
 
 pub(super) struct Audio {
     track: Arc<TrackLocalStaticSample>,
-    transceiver: Arc<RTCRtpTransceiver>,
+    transceiver: Arc<dyn RtpTransceiver>,
     secondary: Option<Secondary>,
     incoming: mpsc::Receiver<Incoming>,
     clear: watch::Receiver<u64>,
 }
 
-pub(super) fn register(media: &mut MediaEngine) -> Result<Arc<TrackLocalStaticSample>> {
-    let codec = RTCRtpCodecCapability {
+const PAYLOAD_TYPE: u8 = 111;
+
+fn codec() -> RTCRtpCodec {
+    RTCRtpCodec {
         mime_type: MIME_TYPE_OPUS.into(),
         clock_rate: 48000,
         channels: 2,
         sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
         ..Default::default()
-    };
+    }
+}
+
+pub(super) fn register(media: &mut MediaEngine) -> Result<()> {
     media.register_codec(
         RTCRtpCodecParameters {
-            capability: codec.clone(),
-            payload_type: 111,
-            ..Default::default()
+            rtp_codec: codec(),
+            payload_type: PAYLOAD_TYPE,
         },
-        RTPCodecType::Audio,
+        RtpCodecKind::Audio,
     )?;
+    Ok(())
+}
+
+fn source(name: &str) -> Result<Arc<TrackLocalStaticSample>> {
     Ok(Arc::new(TrackLocalStaticSample::new(
-        codec,
-        "microphone".into(),
-        "skydive".into(),
-    )))
+        std::time::Instant::now(),
+        super::media_track(name, RtpCodecKind::Audio, codec()),
+    )?))
 }
 
 impl Audio {
     pub async fn offer(
-        pc: &RTCPeerConnection,
-        track: Arc<TrackLocalStaticSample>,
+        pc: &dyn PeerConnection,
+        remote: tokio::sync::oneshot::Receiver<super::Remote>,
         system: bool,
         clear: watch::Receiver<u64>,
         failed: mpsc::Sender<&'static str>,
     ) -> Result<Self> {
+        let track = source("microphone")?;
         let transceiver = pc
             .add_transceiver_from_track(
                 track.clone(),
                 Some(RTCRtpTransceiverInit {
                     direction: Sendrecv,
-                    send_encodings: vec![],
+                    ..Default::default()
                 }),
             )
             .await?;
-        let sender = transceiver.sender().await;
-        tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
-
         let secondary = if system {
-            let track = Arc::new(TrackLocalStaticSample::new(
-                track.codec(),
-                "system-audio".into(),
-                "skydive".into(),
-            ));
+            let track = source("system-audio")?;
             let transceiver = pc
                 .add_transceiver_from_track(
                     track.clone(),
                     Some(RTCRtpTransceiverInit {
                         direction: Sendonly,
-                        send_encodings: vec![],
+                        ..Default::default()
                     }),
                 )
                 .await?;
-            let sender = transceiver.sender().await;
-            tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
             Some(Secondary { track, transceiver })
         } else {
             None
         };
 
-        // Neither the RTP callback nor an overloaded speaker can stall
-        // signaling. Only one incoming Opus source belongs to this call.
+        // Drain on a separate bounded path. A peer can reply entirely in
+        // ink without ever announcing a microphone track or sending RTP.
         let (output, incoming) = mpsc::channel(16);
-        let mut source = Some((output, clear.clone()));
-        pc.on_track(Box::new(move |remote, _, _| {
-            let first = source.take();
-            let failed = failed.clone();
-            // webrtc-rs serializes track callbacks until their futures
-            // return. A reader must not block detection of another track.
-            tokio::spawn(async move {
-                let Some((output, epoch)) = first else {
-                    let _ = failed.try_send("unexpected second Skydive track");
-                    return;
-                };
-                if remote.kind() != RTPCodecType::Audio
-                    || !remote
-                        .codec()
-                        .capability
-                        .mime_type
-                        .eq_ignore_ascii_case(MIME_TYPE_OPUS)
-                {
-                    let _ = failed.try_send("unexpected Skydive codec");
-                    return;
-                }
-                while let Ok((packet, _)) = tokio::select! {
+        let epoch = clear.clone();
+        tokio::spawn(async move {
+            let Ok(track) = (tokio::select! {
+                _ = output.closed() => return,
+                track = remote => track,
+            }) else {
+                return;
+            };
+            if track.kind().await != RtpCodecKind::Audio {
+                let _ = failed.try_send("unexpected Skydive media");
+                return;
+            }
+            loop {
+                let event = tokio::select! {
                     _ = output.closed() => return,
-                    packet = remote.read_rtp() => packet,
-                } {
-                    if output.try_send((*epoch.borrow(), packet)).is_err() {
-                        let _ = failed.try_send("Skydive speaker queue full");
-                        return;
+                    packet = track.poll() => packet,
+                };
+                match event {
+                    Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
+                        if packet.header.payload_type != PAYLOAD_TYPE {
+                            let _ = failed.try_send("unexpected Skydive codec");
+                            return;
+                        }
+                        if output.try_send((*epoch.borrow(), packet)).is_err() {
+                            let _ = failed.try_send("Skydive speaker queue full");
+                            return;
+                        }
                     }
+                    None | Some(TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnError) => return,
+                    _ => (),
                 }
-            });
-            Box::pin(async {})
-        }));
+            }
+        });
         Ok(Self {
             track,
             transceiver,
@@ -283,8 +286,8 @@ impl Audio {
         })
     }
 
-    pub fn accepted(&self) -> bool {
-        self.transceiver.current_direction() == Sendrecv
+    pub async fn accepted(&self) -> Result<bool> {
+        Ok(self.transceiver.current_direction().await? == Sendrecv)
     }
 
     pub async fn stream(
@@ -295,7 +298,7 @@ impl Audio {
         system: Option<Loopback>,
     ) -> Result<super::Finish> {
         if let Some(secondary) = self.secondary.take() {
-            let direction = secondary.transceiver.current_direction();
+            let direction = secondary.transceiver.current_direction().await?;
             if direction == Sendonly {
                 let source = system.context("missing desktop audio grant")?;
                 return tokio::select! {
@@ -477,6 +480,7 @@ async fn transmit(
     mut rx: mpsc::Receiver<[u8; 1280]>,
     mut encoder: opus::Microphone,
 ) -> Result<()> {
+    let ssrc = track.ssrcs().await[0];
     while let Some(pcm) = rx.recv().await {
         // Capture delivers two frames per callback. Space them on the
         // wire and let the RTP packetizer advance by 960 ticks per frame.
@@ -484,9 +488,13 @@ async fn transmit(
         let [first, second] = pcm.as_chunks::<640>().0 else {
             unreachable!()
         };
-        track.write_sample(&encoder.encode(first)?).await?;
+        track
+            .write_sample(ssrc, PAYLOAD_TYPE, &encoder.encode(first)?, &[])
+            .await?;
         sleep_until(deadline).await;
-        track.write_sample(&encoder.encode(second)?).await?;
+        track
+            .write_sample(ssrc, PAYLOAD_TYPE, &encoder.encode(second)?, &[])
+            .await?;
     }
     Ok(())
 }

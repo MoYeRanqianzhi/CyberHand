@@ -561,15 +561,6 @@ fn missing(db: &Connection) -> Result<Vec<String>> {
 async fn send_chunks(dc: &RTCDataChannel, mut header: Value, bytes: &[u8]) -> Result<()> {
     header["count"] = json!(bytes.len().div_ceil(CHUNK));
     for (index, part) in bytes.chunks(CHUNK).enumerate() {
-        // SCTP accepts a write before it reaches the network. Bound
-        // queued bytes even on a link slower than the storage worker.
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            while dc.buffered_amount().await > 4 * super::MAX_EVENT {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("Skydive attachment stalled")?;
         header["index"] = json!(index);
         header["data"] = json!(STANDARD.encode(part));
         send(dc, header.clone()).await?;

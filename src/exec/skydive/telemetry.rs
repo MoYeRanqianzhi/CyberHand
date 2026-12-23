@@ -43,15 +43,7 @@ pub(in crate::exec) struct Telemetry {
 }
 
 impl Telemetry {
-    pub(super) fn new(dc: &RTCDataChannel, enabled: bool) -> Self {
-        let opened = Arc::new(OnceLock::new());
-        if enabled {
-            let channel = opened.clone();
-            dc.on_open(Box::new(move || {
-                let _ = channel.set(Instant::now());
-                Box::pin(async {})
-            }));
-        }
+    pub(super) fn new(opened: Arc<OnceLock<Instant>>, enabled: bool) -> Self {
         let offered = Instant::now();
         Self {
             enabled,
