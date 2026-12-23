@@ -66,17 +66,17 @@ impl State {
             (false, _, _, _, true) => "正在连接 Skydive    Esc 退出",
             (false, _, _, _, false) => "Connecting to Skydive    Esc to end",
             (_, true, _, true, true) => "安全检查中    正共享麦克风和屏幕    F1 菜单",
-            (_, true, _, true, false) => "Checking safety · Mic + screen · F1 menu",
+            (_, true, _, true, false) => "Checking safety    Mic + screen    F1 menu",
             (_, true, _, false, true) => "安全检查中    仅共享屏幕    F1 菜单",
-            (_, true, _, false, false) => "Checking safety · Mic off · F1 menu",
+            (_, true, _, false, false) => "Checking safety    Mic off    F1 menu",
             (_, _, true, true, true) => "操作已暂停    麦克风和屏幕共享中    F3 恢复",
-            (_, _, true, true, false) => "Paused · Mic + screen · F3 resume",
+            (_, _, true, true, false) => "Paused    Mic + screen    F3 resume",
             (_, _, true, false, true) => "操作已暂停    麦克风关闭，仍共享屏幕    F3 恢复",
-            (_, _, true, false, false) => "Paused · Screen live · Mic off · F3 resume",
+            (_, _, true, false, false) => "Paused    Screen live    Mic off    F3 resume",
             (_, _, _, true, true) => "Skydive 麦克风与屏幕共享中    F1 菜单    Esc 退出",
-            (_, _, _, true, false) => "Skydive · Mic + screen · F1 menu · Esc end",
+            (_, _, _, true, false) => "Skydive    Mic + screen    F1 menu    Esc end",
             (_, _, _, false, true) => "Skydive 屏幕共享中，麦克风关闭    F1 菜单    Esc 退出",
-            (_, _, _, false, false) => "Skydive · Screen live · Mic off · F1 menu · Esc end",
+            (_, _, _, false, false) => "Skydive    Screen live    Mic off    F1 menu    Esc end",
         }
     }
 }

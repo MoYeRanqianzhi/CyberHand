@@ -651,8 +651,8 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
     return options(q, layer, 3., true);
 }
 
-// The last row is always an editable answer. Use the same glass, selection
-// and caret for model questions and the local two-swatch example.
+// The last row is editable on questions and the two-swatch example.
+// A negative microphone state marks a choice-only approval card.
 fn options(q: vec2f, base: vec4f, rows: f32, preview: bool) -> vec4f {
     let pearl = vec3f(.98, .99, 1.);
     let shadow = vec3f(.10, .13, .25);
@@ -669,7 +669,7 @@ fn options(q: vec2f, base: vec4f, rows: f32, preview: bool) -> vec4f {
         }
         let spot = local + vec2f(187., 0.);
         let end = local - vec2f(187., 0.);
-        if row < rows - 1. {
+        if row < rows - 1. || (!preview && u.gesture.z < 0.) {
             // The palette samples carry the warm and cool hues. Keep
             // their reflections directional and the outer edge quiet.
             let tone = smoothstep(-8., 8., spot.y + .5 * spot.x);
