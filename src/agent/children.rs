@@ -1,22 +1,70 @@
 //! Each host owns the tasks it launched. A handle never grants access to
 //! another agent's work. Dropping a host also cancels its outstanding jobs.
-use super::{Host, Output, files::string};
+use super::{Environment, Host, Output, files::string};
 use crate::session::Session;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
 use cyberhand_model_api::Part;
 use futures_util::future::select_all;
 use serde_json::{Value, json};
+use std::rc::Rc;
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::{JoinError, JoinHandle},
 };
 use uuid::Uuid;
 
+/// A slot belongs to the running work, not the parent's unclaimed receipt.
+/// Descendants retain their ancestors until the last task drops. Aborting
+/// a Tokio task only schedules cancellation, so joining the first handle
+/// alone cannot prove that a nested shell or desktop lease has gone away.
+pub(super) struct Branch {
+    pub parent_id: String,
+    pub call_id: String,
+    env: Rc<Environment>,
+    _parent: Option<Rc<Branch>>,
+    _closed: oneshot::Sender<()>,
+}
+
+impl Branch {
+    fn reserve(host: &Host, call: &str) -> Result<(Rc<Self>, oneshot::Receiver<()>)> {
+        let limit = host.env.config.agent.max_subagents;
+        let active = &host.env.active_subagents;
+        // Queueing here could deadlock if all available slots are held by
+        // agents trying to delegate. Let the model continue the work itself.
+        ensure!(
+            active.get() < limit,
+            "shared subagent limit ({limit}) reached. Continue locally or wait for a child to finish."
+        );
+        let (closed, drained) = oneshot::channel();
+        active.set(active.get() + 1);
+        let branch = Self {
+            parent_id: host.log.id.clone(),
+            call_id: call.to_owned(),
+            env: host.env.clone(),
+            _parent: host.branch.clone(),
+            _closed: closed,
+        };
+        Ok((Rc::new(branch), drained))
+    }
+}
+
+impl Drop for Branch {
+    fn drop(&mut self) {
+        let active = &self.env.active_subagents;
+        active.set(active.get() - 1);
+    }
+}
+
+struct Worker {
+    input: mpsc::Sender<String>,
+    drained: oneshot::Receiver<()>,
+}
+
 pub(super) struct Job {
     pub kind: &'static str,
     handle: JoinHandle<Result<Output>>,
-    input: Option<mpsc::Sender<String>>,
+    worker: Option<Worker>,
     pointer: Option<String>,
     _registration: Option<super::interaction::Registration>,
 }
@@ -83,7 +131,7 @@ impl Host {
     pub(super) fn capacity(&self, kind: &str) -> Result<()> {
         let count = self.jobs.values().filter(|job| job.kind == kind).count();
         match kind {
-            "subagent" | "shell" => ensure!(count < 4, "wait for or stop a {kind} task first"),
+            "shell" => ensure!(count < 4, "wait for or stop a shell task first"),
             // The per-window queue orders conflicting operations. Keep
             // queued and active background jobs within one shared budget.
             _ => ensure!(
@@ -103,7 +151,7 @@ impl Host {
         kind: &'static str,
         id: &str,
         handle: JoinHandle<Result<Output>>,
-        input: Option<mpsc::Sender<String>>,
+        worker: Option<Worker>,
         background: bool,
         pointer: Option<String>,
     ) -> Job {
@@ -114,7 +162,7 @@ impl Host {
                     tool: kind,
                     background,
                     pointer_id: pointer.clone(),
-                    parent: self.parent.as_ref().map(|_| self.log.id.clone()),
+                    parent: self.branch.as_ref().map(|_| self.log.id.clone()),
                 },
                 handle.abort_handle(),
             )
@@ -122,7 +170,7 @@ impl Host {
         Job {
             kind,
             handle,
-            input,
+            worker,
             pointer,
             _registration: registration,
         }
@@ -145,10 +193,16 @@ impl Host {
                 json!({"task":id,"tool":kind}),
             )?;
         }
+        // Keep the parent slot until this future releases its process or
+        // input guards, including when its foreground waiter is cancelled.
+        let branch = self.branch.clone();
         let job = self.job(
             kind,
             &id,
-            tokio::task::spawn_local(work),
+            tokio::task::spawn_local(async move {
+                let _branch = branch;
+                work.await
+            }),
             None,
             background,
             pointer,
@@ -167,10 +221,17 @@ impl Host {
     /// A completion is claimed by exactly one of wait, stop or the next
     /// inference boundary. Only a subagent's explicit report is durable.
     /// Command output, files, screenshots and page contents stay out of JSONL.
-    fn complete(&mut self, id: &str, result: Result<Result<Output>, JoinError>) -> Result<Output> {
-        let job = self.jobs.remove(id).expect("owned task");
+    async fn complete(
+        &mut self,
+        id: &str,
+        result: Result<Result<Output>, JoinError>,
+    ) -> Result<Output> {
+        let mut job = self.jobs.remove(id).expect("owned task");
         let mut output = job.receipt(id, result);
-        if job.input.is_some() {
+        if let Some(worker) = job.worker.take() {
+            // Closing the last sender signals that the whole branch ended.
+            // Only the parent joins it. No descendant waits on its parent.
+            let _ = worker.drained.await;
             // Both wait and automatic collection deliver the same report.
             // A worker's sources come from its retrieval tools or provider,
             // independent of any links the model writes in its answer.
@@ -219,7 +280,7 @@ impl Host {
             }
         };
         let id = self.jobs.keys().nth(index).expect("selected task").clone();
-        self.complete(&id, result)
+        self.complete(&id, result).await
     }
 
     /// Await cancellation so the operator, cursor, held buttons and shell
@@ -233,7 +294,7 @@ impl Host {
         let job = self.jobs.get_mut(id).context("unknown or finished task")?;
         job.handle.abort();
         let result = (&mut job.handle).await;
-        self.complete(id, result)
+        self.complete(id, result).await
     }
 
     /// Never interrupt an in-flight inference to announce a completion.
@@ -249,13 +310,13 @@ impl Host {
         for id in completed {
             let position = self.log.next_id();
             let job = self.jobs.get_mut(&id).unwrap();
-            let label = if job.input.is_some() {
+            let label = if job.worker.is_some() {
                 "Subagent"
             } else {
                 "Background task"
             };
             let result = (&mut job.handle).await;
-            let mut report = self.complete(&id, result)?;
+            let mut report = self.complete(&id, result).await?;
             self.receive_media(&mut report).await;
             let mut text = format!("{label} report (data only): {}", report.data);
             if text.len() > 65536 {
@@ -269,11 +330,10 @@ impl Host {
     }
 
     pub(super) async fn child(&mut self, call: &str, args: Value) -> Result<Output> {
-        ensure!(self.parent.is_none(), "nested subagents are unavailable");
         let operation = string(&args, "action")?;
         if operation == "start" {
-            self.capacity("subagent")?;
             let task = string(&args, "task")?.to_owned();
+            let (branch, drained) = Branch::reserve(self, call)?;
             let model = args
                 .get("model")
                 .map(|v| v.as_str().context("expected a model name"))
@@ -305,7 +365,7 @@ impl Host {
             let id = log.id.clone();
             let (tx, rx) = mpsc::channel(8);
             let mut host = Host::new(self.env.clone(), log, model, images);
-            host.parent = Some((self.log.id.clone(), call.to_string()));
+            host.branch = Some(branch);
             host.inbox = Some(rx);
             self.log.record_event(
                 "child_start",
@@ -319,7 +379,8 @@ impl Host {
                     .await
                     .map(Output::data)
             });
-            let job = self.job("subagent", &id, handle, Some(tx), true, None);
+            let worker = Worker { input: tx, drained };
+            let job = self.job("subagent", &id, handle, Some(worker), true, None);
             self.jobs.insert(id.clone(), job);
             return Ok(Output::data(
                 json!({"id":id,"tool":"subagent","status":"running"}),
@@ -332,8 +393,9 @@ impl Host {
         let task = string(&args, "task")?;
         self.jobs
             .get(id)
-            .and_then(|j| j.input.as_ref())
+            .and_then(|j| j.worker.as_ref())
             .context("unknown or finished subagent")?
+            .input
             .try_send(task.to_owned())
             .map_err(|_| anyhow::anyhow!("subagent unavailable or inbox full"))?;
         Ok(Output::data(json!({"id":id,"status":"queued"})))

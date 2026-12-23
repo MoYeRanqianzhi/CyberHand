@@ -185,6 +185,11 @@ impl Request {
     fn journal(&self) -> PathBuf {
         self.location("Session log (JSONL): ")
     }
+    // The session naming the workspace is its owner. Tool availability
+    // depends on configuration and cannot identify a parent or a worker.
+    fn is_main(&self) -> bool {
+        self.journal().file_stem() == self.workspace().file_name()
+    }
     fn tail(&self) -> &[Value] {
         let messages = self.body["messages"]
             .as_array()
@@ -591,7 +596,7 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
             .calls(&[("subagent", json!({"action":"start","task":"child-latch"}))])
             .await?;
         let (one, two) = (peer.request().await?, peer.request().await?);
-        let (parent, child) = if one.has("subagent") {
+        let (parent, child) = if one.is_main() {
             (one, two)
         } else {
             (two, one)
@@ -2746,7 +2751,7 @@ async fn a_child_finishing_during_automatic_checkpoints_is_delivered_once_before
         .calls(&[("subagent", json!({"action":"start","task":"verify-ledger"}))])
         .await?;
     let (one, two) = (p.request().await?, p.request().await?);
-    let (parent, child) = if one.has("subagent") {
+    let (parent, child) = if one.is_main() {
         (one, two)
     } else {
         (two, one)
@@ -3153,7 +3158,7 @@ async fn recovery_after_the_owner_exits_does_not_reissue_a_lost_receipt() -> Res
         let mut pending = Vec::new();
         if checkpoint {
             let (one, two) = (p.request().await?, p.request().await?);
-            let (main, child) = if one.has("subagent") {
+            let (main, child) = if one.is_main() {
                 (one, two)
             } else {
                 (two, one)
@@ -3286,7 +3291,7 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     // The parent advances without waiting. Both workers must be capable of
     // issuing a request before any of the three receives a response.
     let mut requests = vec![p.request().await?, p.request().await?, p.request().await?];
-    let parent = requests.remove(requests.iter().position(|r| r.has("subagent")).unwrap());
+    let parent = requests.remove(requests.iter().position(Request::is_main).unwrap());
     let first = requests.remove(
         requests
             .iter()
@@ -3301,6 +3306,7 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     assert!(first.system().starts_with("You are a CyberHand subagent"));
     assert!(first.system().contains("ID: hosted\n") && second.system().contains("ID: main\n"));
     for worker in [&first, &second] {
+        assert!(worker.has("subagent"));
         assert_eq!(worker.workspace(), parent.workspace());
         assert_ne!(worker.journal(), parent.journal());
         assert!(
@@ -3371,6 +3377,123 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     resumed.handoff("verified").await?;
     end(proc, true).await?;
     drop(second);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_workers_share_slots_and_stop_drains_the_branch_before_reuse() -> Result<()> {
+    async fn delegate(peer: &Peer, parent: Request) -> Result<(Request, Request, Value)> {
+        let journal = parent.journal();
+        assert!(parent.has("subagent") && !parent.has("shell"));
+        parent
+            .calls(&[("subagent", json!({"action":"start","task":"delegate"}))])
+            .await?;
+        let (mut parent, mut child) = (peer.request().await?, peer.request().await?);
+        if parent.journal() != journal {
+            std::mem::swap(&mut parent, &mut child);
+        }
+        assert_eq!(parent.journal(), journal);
+        assert_eq!(parent.workspace(), child.workspace());
+        let id = parent.last()?["id"].clone();
+        assert_eq!(child.journal().file_stem().unwrap().to_str(), id.as_str());
+        Ok((parent, child, id))
+    }
+
+    let p = Peer::new().await?;
+    p.configure(json!({"model":"local/main","max_subagents":2,"shell":false}))?;
+    let proc = p.start(&["root"], None).await?;
+    let root = p.request().await?;
+    // Invalid starts must release their reservation before another tool.
+    root.calls(&[(
+        "subagent",
+        json!({"action":"start","task":"fail","model":"local/missing"}),
+    )])
+    .await?;
+    let root = p.request().await?;
+    assert!(
+        root.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown agent model")
+    );
+    let (root, worker, worker_id) = delegate(&p, root).await?;
+    let (worker, leaf, leaf_id) = delegate(&p, worker).await?;
+    assert!(leaf.has("subagent") && !leaf.has("shell"));
+    assert!(fs::read_to_string(leaf.journal())?.contains(worker_id.as_str().unwrap()));
+    let extra = ("subagent", json!({"action":"start","task":"over quota"}));
+    let at_capacity = async |actor: Request| -> Result<Request> {
+        actor.calls(std::slice::from_ref(&extra)).await?;
+        let next = p.request().await?;
+        assert!(
+            next.last()?["error"]
+                .as_str()
+                .unwrap()
+                .contains("shared subagent limit (2)")
+        );
+        Ok(next)
+    };
+    // Keep both inferences open until the parent is cancelled. Closing a
+    // model connection here would exercise a retry instead of cancellation.
+    let leaf = at_capacity(leaf).await?;
+    let root = at_capacity(root).await?;
+    root.calls(&[("stop", json!({"id":leaf_id}))]).await?;
+    let root = p.request().await?;
+    assert!(
+        root.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown or finished task")
+    );
+    root.calls(&[
+        ("stop", json!({"id":worker_id})),
+        ("subagent", json!({"action":"start","task":"replacement"})),
+        ("subagent", json!({"action":"start","task":"replacement"})),
+    ])
+    .await?;
+    let mut replies = vec![p.request().await?, p.request().await?, p.request().await?];
+    let root = replies.remove(replies.iter().position(Request::is_main).unwrap());
+    let results = root
+        .items()
+        .iter()
+        .rev()
+        .filter(|item| item["role"] == "tool")
+        .take(3)
+        .map(|item| {
+            serde_json::from_str::<Value>(item["content"].as_str().unwrap()).unwrap()["status"]
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results, ["running", "running", "cancelled"]);
+    for mut pending in [worker, leaf] {
+        assert_eq!(
+            timeout(Duration::from_secs(2), pending.stream.read(&mut [0u8])).await??,
+            0
+        );
+    }
+    for replacement in replies {
+        replacement.handoff("replacement done").await?;
+    }
+    root.calls(&[("wait", json!({})), ("wait", json!({}))])
+        .await?;
+    p.request().await?.handoff("done").await?;
+    let history = p.history(&end(proc, true).await?)?;
+    assert_eq!(history.matches(r#""role":"child_result""#).count(), 3);
+
+    // Reopening the session must neither advertise nor dispatch a stale call.
+    p.configure(json!({"model":"local/main","max_subagents":0}))?;
+    let proc = p.start(&["--continue", "disabled"], None).await?;
+    let root = p.request().await?;
+    assert!(!root.has("subagent") && root.has("shell"));
+    root.calls(&[extra]).await?;
+    let root = p.request().await?;
+    assert!(
+        root.last()?["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable")
+    );
+    root.handoff("no delegation").await?;
+    end(proc, true).await?;
     Ok(())
 }
 
@@ -3713,12 +3836,12 @@ async fn resumed_parent_and_new_workers_use_only_the_current_shell_and_mcp_grant
             .calls(&[("subagent", json!({"action":"start","task":"check tools"}))])
             .await?;
         let (one, two) = (p.request().await?, p.request().await?);
-        let (parent, worker) = if one.has("subagent") {
+        let (parent, worker) = if one.is_main() {
             (one, two)
         } else {
             (two, one)
         };
-        assert!(parent.has("subagent") && !worker.has("subagent"));
+        assert!(parent.has("subagent") && worker.has("subagent"));
         assert_eq!(parent.workspace(), worker.workspace());
         parent.calls(&[("wait", json!({}))]).await?;
         let worker = exercise(&p, worker, &format!("worker-{index}"), shell, mcp).await?;

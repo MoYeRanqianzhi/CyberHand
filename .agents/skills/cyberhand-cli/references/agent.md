@@ -35,7 +35,8 @@ The session JSONL contains submitted speech, including recordings behind a check
 - For more text from `webfetch`, keep the original URL and pass `next_offset` as `offset` in the same task. Omitting it or using zero opens the page again and may incur another charge.
 - List MCP tools with `{"server":"catalog"}`. Then call `{"server":"catalog","tool":"lookup","arguments":{"id":"7"}}`. Images and audio arrive as native attachments on the next turn. After a disconnection verify effects before repeating a call. Configured MCP programs retain user permissions with `--no-shell`.
 - `shell` runs as the current user. Set `timeout_s` to change its 60-second default. `--no-shell` disables it for this request and its children.
-- Start or guide a `subagent` with `start` or `send`. For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels one task.
+- Start a `subagent` with `{"action":"start","task":"Check the totals"}`. A worker can delegate further. Use `{"action":"send","id":"TASK_ID","task":"Include tax"}` for a direct child. If all slots are busy, continue locally or wait for your own workers.
+- For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels a task you started and all its descendants.
 - Call `compact` alone with `{}`, a `prompt` or a prepared `summary`. Finish with `handoff` alone, supplying `completed`, `text` and optional `files`. The CLI reports `done` or `handoff`.
 
 ## Desktop pointers

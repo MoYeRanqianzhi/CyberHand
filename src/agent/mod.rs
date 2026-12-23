@@ -30,6 +30,7 @@ pub use prompt::live_audio;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     env,
     path::PathBuf,
@@ -169,6 +170,9 @@ struct Environment {
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
     registry: Option<interaction::Registry>,
+    // Every host runs on the same LocalSet. Checking and reserving a slot
+    // never yields, even when siblings delegate in the same model turn.
+    active_subagents: Cell<usize>,
     desktop_queue: Rc<desktop::Queue>,
     mcp_retirement: mcp::Retirement,
     // One physical pointer per request, including its children. Each host
@@ -247,7 +251,7 @@ struct Host {
     // next to the active profile so same-profile children use the same
     // reasoning budget, independently of the provider's default.
     effort: Option<String>,
-    parent: Option<(String, String)>,
+    branch: Option<Rc<children::Branch>>,
     interaction: Option<interaction::Interaction>,
     prefix: Option<conversation::Prefix>,
     output: Option<PathBuf>,
@@ -289,7 +293,7 @@ impl Host {
             voice: false,
             answers: vec![],
             pointers,
-            parent: None,
+            branch: None,
             interaction: None,
             prefix: None,
             output: None,
@@ -417,9 +421,9 @@ impl Host {
         self.request_id = self.log.next_id();
         self.effort = client.effort().map(str::to_owned);
         let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
-        if let Some((parent, call)) = &self.parent {
-            meta["parent"] = json!(parent);
-            meta["call_id"] = json!(call);
+        if let Some(branch) = &self.branch {
+            meta["parent"] = json!(branch.parent_id);
+            meta["call_id"] = json!(branch.call_id);
         }
         let request = if self.voice {
             let audio = client.input()[0].clone();
@@ -998,6 +1002,7 @@ async fn run_request(
         stopped,
         desktop_started: Notify::new(),
         registry: ui.as_ref().map(interaction::Interaction::registry),
+        active_subagents: Cell::new(0),
         desktop_queue: Rc::default(),
         mcp_retirement: mcp::Retirement::default(),
         computer,

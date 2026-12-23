@@ -81,6 +81,9 @@ pub struct Agent {
     pub model: String,
     pub effort: Option<String>,
     pub shell: bool,
+    /// One limit for all live descendants of a request. Zero disables
+    /// delegation without affecting shell or desktop background jobs.
+    pub max_subagents: usize,
     pub search: Option<Service>,
     pub fetch: Option<Service>,
     pub mcp: BTreeMap<String, McpServer>,
@@ -93,6 +96,7 @@ impl Default for Agent {
             model: String::new(),
             effort: None,
             shell: true,
+            max_subagents: 4,
             search: None,
             fetch: None,
             mcp: BTreeMap::new(),

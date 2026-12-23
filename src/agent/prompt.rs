@@ -230,7 +230,7 @@ impl Host {
         Setup {
             config: &self.env.config,
             profile: &self.profile,
-            child: self.parent.is_some(),
+            child: self.branch.is_some(),
             export: self.output.is_some(),
             observe: self.live_observation.is_some(),
             speech: self.interaction.as_ref().map(|ui| ui.speech),

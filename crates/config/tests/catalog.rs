@@ -17,10 +17,11 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     )?;
     let settings = Config::read(home)?;
     assert!(settings.agent.shell && settings.agent.model.is_empty());
+    assert_eq!(settings.agent.max_subagents, 4);
     assert_eq!(settings.agent.skills, [home.join("skills")]);
     fs::write(
         &config,
-        r#"{"agent":{"model":"lab/main","shell":false,
+        r#"{"agent":{"model":"lab/main","shell":false,"max_subagents":0,
         "search":{"base_url":"https://example.org/v1/tools","api_key_env":"KEY"},
         "mcp":{"docs":{"command":"docs"}}}}"#,
     )?;
@@ -31,6 +32,7 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     )?;
     let settings = Config::read(home)?;
     assert!(!settings.agent.shell && settings.exec.model.is_empty());
+    assert_eq!(settings.agent.max_subagents, 0);
     assert!(settings.models[&settings.agent.model].web_search);
     assert!(!settings.models["lab/fast"].web_search);
     assert!(settings.agent.mcp["docs"].args.is_empty());
@@ -39,6 +41,8 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
         r#"{"mcp":{"x":{"command":" "}}}"#,
         r#"{"fetch":{"base_url":"x"}}"#,
         r#"{"shell":"true"}"#,
+        r#"{"max_subagents":-1}"#,
+        r#"{"max_subagents":1.5}"#,
         r#"{"skills": [""]}"#,
     ] {
         fs::write(&config, format!(r#"{{"agent":{invalid}}}"#))?;

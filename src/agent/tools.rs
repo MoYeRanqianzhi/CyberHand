@@ -155,10 +155,11 @@ impl super::prompt::Setup<'_> {
                 &["task"],
             ));
         }
-        if !self.child {
+        let limit = self.config.agent.max_subagents;
+        if limit > 0 {
             tools.push(tool(
                 "subagent",
-                "Start up to four independent subagents or send guidance by ID. Reports arrive automatically. Use wait() or stop(id).",
+                &format!("Start a subagent or send guidance to your own child by ID. The shared concurrency limit across all levels is {limit}. Reports arrive automatically. Use wait() or stop(id)."),
                 json!({
                     "action":{"type":"string","enum":["start","send"]},
                     "id":{"type":"string","description":"Task ID for send."},"task":{"type":"string","description":"Assignment for start or guidance for send."},"model":{"type":"string","description":"Optional provider/model profile for start."}
@@ -181,7 +182,7 @@ impl super::prompt::Setup<'_> {
         ));
         tools.push(tool(
             "stop",
-            "Cancel one of your running tasks by ID. Other tasks continue.",
+            "Cancel one of your running tasks by ID, including its descendants. Other tasks continue.",
             json!({"id":{"type":"string","description":"The task ID returned at launch."}}),
             &["id"],
         ));
@@ -373,7 +374,7 @@ impl Host {
         };
         let env = &self.env;
         match call.name.as_str() {
-            "subagent" => self.child(&call.id, args).await,
+            "subagent" if env.config.agent.max_subagents > 0 => self.child(&call.id, args).await,
             "wait" => self.wait(args).await,
             "stop" => self.stop(args).await,
             "shell" if env.config.agent.shell => {
