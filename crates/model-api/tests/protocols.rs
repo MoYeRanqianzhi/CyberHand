@@ -32,7 +32,11 @@ fn hard_capability_and_local_policy() -> Result<()> {
     assert_eq!(m.route(Input::Coordinate, None)?, Route::Skydive);
     assert!(Client::for_route(m, Route::Skydive, None, None).is_err());
     m.skydive_url = "https://adapter.test/rtc".into();
-    assert!(Client::for_route(m, Route::Skydive, Some("high"), None).is_err());
+    assert_eq!(
+        Client::for_route(m, Route::Skydive, Some("high"), None)?.effort(),
+        Some("high")
+    );
+    assert!(Client::for_route(m, Route::Skydive, Some("invalid"), None).is_err());
     assert_eq!(
         Client::for_route(m, Route::Skydive, None, None)?
             .endpoint()

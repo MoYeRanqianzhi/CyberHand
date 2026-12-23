@@ -341,8 +341,8 @@ impl Client {
             "qwen-realtime does not accept effort"
         );
         ensure!(
-            !live || effort.is_none(),
-            "Skydive and Realtime JPEG do not accept effort, omit the effort setting or use HTTP vision"
+            route != Route::LiveJpeg || effort.is_none(),
+            "Realtime JPEG does not accept effort, omit the effort setting or use HTTP vision"
         );
         ensure!(
             effort.is_none_or(|level| model.efforts.iter().any(|e| e == level)),

@@ -1546,6 +1546,111 @@ mod skydive_call {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires an isolated desktop and a local RTC peer"]
+    async fn skydive_opt_in_timing_and_pacing_leave_media_and_instructions_private() -> Result<()> {
+        use cyberhand::agent::skydive::{Interface, Settings};
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut config, mut options) = setup(home.path(), &listener)?;
+        config.models.get_mut(&config.agent.model).unwrap().efforts = vec!["medium".into()];
+        options.effort = Some("medium".into());
+        let sid = options.session.clone().unwrap();
+        let (_control, ui) = admit();
+        let (_actions, interface) = Interface::new(false, |_| Ok(()));
+        let settings = Settings {
+            instructions: "private preference".into(),
+            action_interval_ms: 150,
+            telemetry: true,
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui.with_skydive(interface.with_settings(settings)?),
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let server = async {
+            let mut peer = answer(&listener, Offer::Call).await?;
+            ensure!(
+                peer.session["computer"]["reasoning_effort"] == "medium"
+                    && peer.session["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains("private preference")
+                    && peer.session["frame_telemetry"] == true
+            );
+            let startup = peer.rx.recv().await.context("missing startup")?;
+            ensure!(
+                startup["type"] == "telemetry.report" && startup["records"][0]["type"] == "startup"
+            );
+            let dc = &peer.dc;
+            peer.video.recv().await.context("no frame")?;
+            dc.send_text(r#"{"type":"telemetry.frame","frame_id":"do not log","frame_token_totals":{"input_tokens":42,"output_tokens":null},"metrics":{"extra":"do not log"}}"#).await?;
+            dc.send_text(r#"{"type":"computer.safety.started","check_id":"guardian"}"#)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            dc.send_text(
+                r#"{"type":"computer.safety.finished","check_id":"guardian","outcome":"allowed"}"#,
+            )
+            .await?;
+            let guard = peer.rx.recv().await.context("missing guardian timing")?;
+            ensure!(
+                guard["records"][0]["type"] == "guardian_wait"
+                    && guard["records"][0]["data"]["check_id"] == "guardian"
+            );
+            let start = std::time::Instant::now();
+            dc.send_text(json!({"type":"computer.commands","updates":[
+                {"id":"one","op":"ready","command":{"type":"computer.move","x":22,"y":23}},
+                {"id":"two","op":"ready","command":{"type":"computer.move","x":25,"y":26},"input_video_capture_ntp_ms":1}
+            ]}).to_string()).await?;
+            let results = peer.rx.recv().await.context("no command results")?;
+            ensure!(
+                results["results"][1]["status"] == "succeeded"
+                    && start.elapsed() >= Duration::from_millis(150),
+                "{results}"
+            );
+            let report = peer.rx.recv().await.context("missing telemetry")?;
+            ensure!(
+                report["type"] == "telemetry.report"
+                    && report["records"].as_array().unwrap().len() == 2
+            );
+            ensure!(
+                report["records"][1]["data"]["command_id"] == "two"
+                    && report["records"][1]["data"]["execution_ms"]
+                        .as_u64()
+                        .is_some_and(|v| v >= 140)
+            );
+            let wire = report.to_string();
+            ensure!(
+                !wire.contains("preference")
+                    && !wire.contains("do not log")
+                    && !wire.contains("computer.move")
+            );
+            dc.send_text(r#"{"type":"computer.commands","updates":[{"id":"done","op":"ready","command":{"type":"computer.hangup"}}]}"#).await?;
+            ensure!(peer.rx.recv().await.unwrap()["records"][0]["data"]["command_id"] == "done");
+            ensure!(peer.rx.recv().await.unwrap()["results"][0]["status"] == "succeeded");
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+        ensure!(
+            report["skydive_frame"] == json!({"reports":1,"input_tokens":42}),
+            "{report}"
+        );
+        let log = fs::read_to_string(home.path().join(format!("agent/sessions/{sid}.jsonl")))?;
+        ensure!(!log.contains("do not log") && !log.contains("preference"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[ignore = "requires an idle desktop, no media may reach the loopback peer"]
     async fn skydive_refuses_incomplete_or_mismatched_calls_before_capture() -> Result<()> {
         let _lease = DESKTOP.lock().await;

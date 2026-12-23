@@ -246,7 +246,7 @@ impl Engine {
                 })
                 .transpose()?;
             let effort = if skydive {
-                None
+                controls.app.efforts.get(&model).cloned().flatten()
             } else {
                 controls.level.clone()
             };
@@ -263,6 +263,7 @@ impl Engine {
             let ui = ui
                 .with_harness_skill()
                 .with_conversation(self.conversation.clone());
+            let preferences = skydive.then(|| controls.app.skydive_settings.clone());
             let (sky, ui) = if let Some(CallMode::Skydive { microphone }) = call {
                 let signal = proxy.clone();
                 let (sky, interface) = agent::skydive::Interface::new(microphone, move |message| {
@@ -270,8 +271,9 @@ impl Engine {
                         .send_event(Event::Agent(id, Signal::Skydive(message)))
                         .map_err(|_| anyhow!("desktop event loop closed"))
                 });
-                let interface =
-                    interface.with_display(display.context("select a display before sharing")?);
+                let interface = interface
+                    .with_settings(preferences.clone().unwrap())?
+                    .with_display(display.context("select a display before sharing")?);
                 (Some(sky), ui.with_skydive(interface))
             } else {
                 (None, ui)
@@ -335,6 +337,7 @@ impl Engine {
                                 ensure!(
                                     home == route.home
                                         && app.skydive.as_ref() == Some(&route.profile)
+                                        && preferences.as_ref() == Some(&app.skydive_settings)
                                         && app.microphone == mic
                                         && config
                                             .models

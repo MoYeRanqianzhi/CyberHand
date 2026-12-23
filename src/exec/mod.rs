@@ -310,6 +310,9 @@ impl<'a> Request<'a> {
             task.finish(result, out).await
         };
         if let Some(connection) = sky {
+            if let Some(metrics) = connection.frame_metrics() {
+                out["skydive_frame"] = metrics.clone();
+            }
             // A stalled RTC peer must not hold the completed receipt.
             let _ = timeout(Duration::from_secs(1), connection.close()).await;
         }

@@ -4,12 +4,17 @@
 mod audio;
 mod history;
 mod opus;
+mod telemetry;
+pub(super) use telemetry::Telemetry;
 
 use super::{Finish, Turn, commands::Commands, memory, video};
-use crate::agent::skydive::{Call, Command, Event};
+use crate::agent::skydive::{Call, Command, Event, Settings};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
@@ -83,12 +88,17 @@ pub(super) struct Connection {
 
 struct Channel {
     dc: Arc<RTCDataChannel>,
-    rx: mpsc::Receiver<(u64, Value)>,
+    rx: mpsc::Receiver<(u64, Instant, Value)>,
+    timing: Telemetry,
     generation: watch::Receiver<u64>,
     ready: bool,
 }
 
 impl Connection {
+    pub(super) fn frame_metrics(&self) -> Option<&Value> {
+        self.channel.as_ref()?.timing.summary()
+    }
+
     // The media producer is already gone. Only the ordered channel survives.
     // A unique prefix distinguishes this report from a buffered task finish.
     // Never dispatch a computer command or evaluate a memory label here.
@@ -110,7 +120,7 @@ impl Connection {
         .await?;
         let prefix = format!("[{id}]");
         loop {
-            let (_, event) = channel.rx.recv().await.context("Skydive channel closed")?;
+            let (_, _, event) = channel.rx.recv().await.context("Skydive channel closed")?;
             match event["type"].as_str() {
                 Some("computer.commands") => {
                     for update in event["updates"].as_array().context("missing updates")? {
@@ -141,7 +151,7 @@ async fn negotiate(
     turn: &Turn<'_>,
     pc: &RTCPeerConnection,
     call: bool,
-    interactive: bool,
+    preferences: Option<&Settings>,
     history: Option<&mut history::History>,
 ) -> Result<String> {
     let mut gathered = pc.gathering_complete_promise().await;
@@ -162,8 +172,12 @@ async fn negotiate(
         context.push_str("\nYou can also send tool.call with call_id, name and arguments for computer.inspect or a task note operation. For a note use the type as name and the remaining fields as arguments.");
     }
     let mut extensions = vec!["hangup"];
-    if interactive {
+    if let Some(settings) = preferences {
         extensions.push("confirm");
+        if !settings.instructions.trim().is_empty() {
+            context.push_str("\nStanding instructions from the user for this call\n");
+            context.push_str(&settings.instructions);
+        }
     }
     let mut offer = json!({
         "session":{"type":"skydive","model":turn.request.client.model(),"context":context,
@@ -176,6 +190,12 @@ async fn negotiate(
     });
     if let Some(history) = history {
         history.bootstrap(&mut offer["session"]).await?;
+    }
+    if let Some(effort) = turn.request.client.effort() {
+        offer["session"]["computer"]["reasoning_effort"] = json!(effort);
+    }
+    if preferences.is_some_and(|p| p.telemetry) {
+        offer["session"]["frame_telemetry"] = json!(true);
     }
     ensure!(
         serde_json::to_vec(&offer["session"])?.len() <= 8 << 20,
@@ -272,12 +292,13 @@ async fn events(
     let Channel {
         dc,
         rx,
+        timing,
         ready,
         generation,
     } = channel;
     timeout(STARTUP, async {
         loop {
-            let (_, v) = rx.recv().await.context("Skydive channel closed")?;
+            let (_, arrived, v) = rx.recv().await.context("Skydive channel closed")?;
             match v["type"].as_str().unwrap() {
                 "session.created" => {
                     ensure!(
@@ -288,6 +309,8 @@ async fn events(
                         history.validate(&v)?;
                     }
                     *ready = true;
+                    timing.startup(arrived);
+                    timing.flush(dc).await?;
                     return Ok::<_, anyhow::Error>(());
                 }
                 "computer.commands" | "computer.safety.started" | "session.closed" | "error" => {
@@ -345,12 +368,15 @@ async fn events(
     tokio::pin!(service);
     let commands = async {
         let mut state = Commands::new(duplex, frame, host.clone());
+        if let Some(ui) = &interface {
+            state.interval = Duration::from_millis(ui.settings.action_interval_ms);
+        }
         let mut review = None;
         let mut submitted: Option<(String, String)> = None;
         loop {
             // A held chord cannot outlive a lost source window, changed
             // focus or human takeover while the peer is thinking.
-            let (epoch, v) = tokio::select! {
+            let (epoch, arrived, v) = tokio::select! {
                 biased;
                 control=async {interface.as_mut().unwrap().commands.recv().await}, if interface.is_some() => {
                     match control.context("Skydive controls closed")? {
@@ -396,6 +422,7 @@ async fn events(
             state.blocked = review.is_some() || submitted.is_some();
             match v["type"].as_str().unwrap() {
                 "session.created" => bail!("duplicate Skydive session creation"),
+                "telemetry.frame" => timing.frame(&v),
                 "tool.call" if duplex => {
                     let result = state.tool(turn, &v, generation, epoch).await?;
                     turn.operator.stop_token().check()?;
@@ -442,7 +469,9 @@ async fn events(
                         .await?;
                         continue;
                     };
-                    let (results, finish) = state.apply(turn, batch, generation, epoch).await?;
+                    timing.ready(arrived);
+                    let (results, finish) =
+                        state.apply(turn, batch, generation, epoch, timing).await?;
                     let mut packet = Packet::new(state.modifiers());
                     for item in results.encoded() {
                         if let Some(data) = packet.push(&item?)? {
@@ -457,24 +486,24 @@ async fn events(
                         turn.operator.stop_token().check()?;
                         send_encoded(dc, data).await?;
                     }
+                    timing.flush(dc).await?;
                 }
                 "computer.safety.started" => {
                     state.interrupt(turn).await?;
-                    ensure!(
-                        review.is_none() && !v["check_id"].is_null(),
-                        "invalid Skydive review"
-                    );
-                    review = Some(v["check_id"].clone());
+                    let id = v["check_id"]
+                        .as_str()
+                        .filter(|s| (1..=256).contains(&s.len()))
+                        .context("invalid Skydive review")?;
+                    ensure!(review.is_none(), "duplicate Skydive review");
+                    review = Some((id.to_owned(), arrived));
                     if let Some(ui) = &host {
                         ui.notify(Event::Review(true))?;
                     }
                 }
                 "computer.safety.finished" => {
-                    ensure!(
-                        review.as_ref() == Some(&v["check_id"]),
-                        "invalid Skydive review outcome"
-                    );
-                    review = None;
+                    let (id, started) = review.take().context("missing Skydive review")?;
+                    ensure!(v["check_id"] == id, "invalid Skydive review outcome");
+                    timing.review(&id, started, arrived);
                     if let Some(ui) = &host {
                         ui.notify(Event::Review(false))?;
                     }
@@ -482,6 +511,7 @@ async fn events(
                         ensure!(host.is_some(), "desktop action was not approved");
                         state.pause(true)?;
                     }
+                    timing.flush(dc).await?;
                 }
                 "error" | "session.closed" => bail!("{}", terminal(&v)),
                 _ => (),
@@ -510,6 +540,7 @@ async fn events(
             .context("Skydive history flush timed out")??;
     }
     if let Some(data) = receipt {
+        timing.flush(dc).await?;
         turn.operator.stop_token().check()?;
         send_encoded(dc, data).await?;
     }
@@ -552,7 +583,7 @@ async fn connect(
         .map(|i| i.interrupt.clone())
         .unwrap_or_else(|| watch::channel(0u64).0);
     let generation = interrupt.subscribe();
-    let interactive = controls.is_some();
+    let preferences = controls.map(|i| i.settings.clone());
     let host = controls.map(|i| i.host.clone());
     // Only a pinned call carries conversation state across connections.
     // The one-way exec route keeps its existing task-note contract.
@@ -605,7 +636,7 @@ async fn connect(
             if matches!(event["type"].as_str(), Some("session.closed" | "error")) {
                 let _ = failed.try_send(terminal(&event));
             }
-            tx.try_send((*interrupt.borrow(), event))
+            tx.try_send((*interrupt.borrow(), Instant::now(), event))
                 .map_err(|_| "Skydive command queue overflow")
         } else {
             Err("malformed Skydive event")
@@ -616,6 +647,7 @@ async fn connect(
         Box::pin(async {})
     }));
     let channel = connection.channel.insert(Channel {
+        timing: Telemetry::new(&dc, preferences.as_ref().is_some_and(|s| s.telemetry)),
         dc,
         rx,
         generation,
@@ -625,7 +657,7 @@ async fn connect(
         biased;
         error=failure.recv()=>bail!("{}",error.unwrap_or("Skydive disconnected")),
         result=async {
-            let remote=timeout(STARTUP,negotiate(turn,pc,duplex,interactive,history.as_mut())).await.context("Skydive signaling timed out")??;
+            let remote=timeout(STARTUP,negotiate(turn,pc,duplex,preferences.as_ref(),history.as_mut())).await.context("Skydive signaling timed out")??;
             ensure!(tr.current_direction() == RTCRtpTransceiverDirection::Sendonly, "Skydive refused screen sharing");
             ensure!(call.as_ref().is_none_or(|(audio,_)| audio.accepted()), "Skydive refused bidirectional audio");
             events(turn,channel,&track,&remote,call,history).await

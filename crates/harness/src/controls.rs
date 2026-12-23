@@ -20,6 +20,7 @@ pub struct AppSettings {
     pub model: Option<String>,
     // A call has its own destination even when no main model is selected.
     pub skydive: Option<String>,
+    pub skydive_settings: cyberhand::agent::skydive::Settings,
     // Absence inherits the shared setting for this profile. An explicit
     // null requests the model default even if the CLI sets an override.
     pub efforts: BTreeMap<String, Option<String>>,
@@ -58,6 +59,7 @@ impl Default for AppSettings {
         Self {
             model: None,
             skydive: None,
+            skydive_settings: Default::default(),
             efforts: BTreeMap::new(),
             idle_compact: None,
             wake: Some(Wake::default()),
@@ -139,6 +141,7 @@ impl AppSettings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.skydive_settings.validate()?;
         if let Some(settings) = self.idle_compact {
             settings.validate()?;
         }
@@ -369,15 +372,18 @@ impl Controls {
             cyberhand::model_api::Speech::validate(model, &speech.voice)?;
         }
         let skydive = if let Some(id) = &app.skydive {
-            let endpoint = config
+            let model = config
                 .models
                 .get(id)
-                .and_then(|m| m.skydive_call_endpoint())
+                .filter(|m| m.skydive_call_endpoint().is_some())
                 .ok_or_else(|| anyhow::anyhow!("invalid Skydive profile"))?;
+            if let Some(Some(effort)) = app.efforts.get(id) {
+                ensure!(model.efforts.contains(effort), "unsupported Skydive effort");
+            }
             Some(crate::audio::Route {
                 home: home.to_owned(),
                 profile: id.clone(),
-                endpoint: endpoint.into(),
+                endpoint: model.skydive_url.clone(),
                 session: None,
                 speech: false,
             })

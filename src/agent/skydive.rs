@@ -10,6 +10,34 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+/// Per-call preferences. These can affect an already granted session,
+/// but cannot authorize opening a microphone or sharing another display.
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// User-authored context for this destination only.
+    pub instructions: String,
+    /// Minimum time between completed desktop gestures and the next
+    /// one. The default leaves pacing to the peer.
+    pub action_interval_ms: u64,
+    /// Permit returning timing records to the configured peer.
+    pub telemetry: bool,
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.instructions.len() <= 32 * 1024 && !self.instructions.contains('\0'),
+            "invalid Skydive instructions"
+        );
+        ensure!(
+            self.action_interval_ms <= 5000,
+            "Skydive action interval exceeds 5 seconds"
+        );
+        Ok(())
+    }
+}
+
 /// Only a local gesture may issue these requests. Interrupt leaves the
 /// peer and the media connected while retiring pending desktop actions.
 pub enum Command {
@@ -82,6 +110,7 @@ impl Control {
 /// Attach the receiving half to one [super::interaction::Interaction].
 /// A muted start opens no microphone. Its first activation is explicit.
 pub struct Interface {
+    pub(crate) settings: Settings,
     pub(crate) display: Option<Display>,
     pub(crate) commands: mpsc::Receiver<Command>,
     pub(crate) interrupt: watch::Sender<u64>,
@@ -97,6 +126,14 @@ pub(crate) struct Call<'d> {
 }
 
 impl Interface {
+    /// Validate before negotiating. The options belong to this call
+    /// even if the application reloads its preferences while connected.
+    pub fn with_settings(mut self, settings: Settings) -> Result<Self> {
+        settings.validate()?;
+        self.settings = settings;
+        Ok(self)
+    }
+
     /// Pin the first frame to the user's exact selection. If the desktop
     /// changed while starting up, no frame is sent to the destination.
     pub fn with_display(mut self, display: Display) -> Self {
@@ -119,6 +156,7 @@ impl Interface {
         (
             control,
             Self {
+                settings: Settings::default(),
                 display: None,
                 commands,
                 interrupt,

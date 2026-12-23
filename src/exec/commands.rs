@@ -49,6 +49,8 @@ pub(super) struct Commands<'d> {
     input: Option<InputSequence<'d>>,
     start: Instant,
     frame: watch::Receiver<Option<Instant>>,
+    pub interval: Duration,
+    last_gesture: Option<Instant>,
     batch_seq: Option<u64>,
     call: bool,
     host: Option<Host>,
@@ -318,6 +320,8 @@ impl<'d> Commands<'d> {
             blocked: false,
             start: Instant::now(),
             frame,
+            interval: Duration::ZERO,
+            last_gesture: None,
             input: None,
             batch_seq: None,
             active_task: None,
@@ -527,6 +531,7 @@ impl<'d> Commands<'d> {
         input: Vec<Update<'a>>,
         generation: &mut watch::Receiver<u64>,
         epoch: u64,
+        timing: &mut super::skydive::Telemetry,
     ) -> Result<(ResultBatch<'a>, Option<Finish>)> {
         let size = turn.operator.desktop()?.size();
         let mut results = vec![];
@@ -579,6 +584,7 @@ impl<'d> Commands<'d> {
             // pointer, keyboard or subsequent questions can get through.
             let passive = matches!(kind, "release" | "hangup" | "stop" | "confirm.cancel")
                 || !self.blocked && drawing::supported(kind) && kind != "label";
+            let began = Instant::now();
             let (receipt, completed) = if started != *generation.borrow()
                 || (self.paused || self.blocked) && !passive
             {
@@ -597,6 +603,7 @@ impl<'d> Commands<'d> {
             if receipt["status"] != "succeeded" || completed.is_some() {
                 self.release()?;
             }
+            timing.command(id, wire, began);
             finish = completed.or_else(|| self.remember(id, receipt.clone()));
             results.push((id, receipt, self.timestamp()));
             if finish.is_some() {
@@ -620,10 +627,19 @@ impl<'d> Commands<'d> {
         if kind != "release" {
             self.check()?;
         }
-        if matches!(
+        let gesture = matches!(
             kind,
             "hold" | "press" | "hotkey" | "text" | "move" | "drag" | "click" | "double" | "scroll"
-        ) {
+        );
+        if gesture {
+            // An interval spaces complete gestures. Never lengthen a
+            // held chord, drag or release, or delay the local stop path.
+            if !self.holding()
+                && let Some(last) = self.last_gesture
+                && let Some(wait) = self.interval.checked_sub(last.elapsed())
+            {
+                tokio::time::sleep(wait).await;
+            }
             // Waiting for the first picture must leave the media loop
             // runnable. Check again for each command after a long sleep.
             let frame = &mut self.frame;
@@ -804,6 +820,9 @@ impl<'d> Commands<'d> {
                     });
                 }
             },
+        }
+        if gesture && receipt["status"] == "succeeded" {
+            self.last_gesture = Some(Instant::now());
         }
         Ok((Arc::new(receipt), finish))
     }

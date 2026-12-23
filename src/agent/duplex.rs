@@ -325,7 +325,7 @@ impl Conversation {
             status,
             report["message"].as_str().unwrap_or_default(),
             json!({"transport":"skydive", "desktop":report["session"],
-                "frames":report["frames"], "actions":report["actions"]}),
+                "frames":report["frames"], "actions":report["actions"],"skydive_frame":report["skydive_frame"]}),
         )?;
         report["session"] = json!(host.log.id);
         report["model"] = json!(host.profile);
