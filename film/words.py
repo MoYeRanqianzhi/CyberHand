@@ -25,6 +25,7 @@ ZH = {
     "craft.size": "cyberhand.exe，21.6 MB",
     "agents": "你常用的 Agent，\n现在都{有手了}。",
     "end.open": "开源，今天就能用。",
+    "end.url": "github.com/MoYeRanqianzhi/CyberHand",
 }
 
 EN = {
@@ -50,6 +51,7 @@ EN = {
     "craft.size": "cyberhand.exe, 21.6 MB",
     "agents": "The agents you use.\nNow {with hands}.",
     "end.open": "Open source. Available now.",
+    "end.url": "github.com/MoYeRanqianzhi/CyberHand",
 }
 
 # What an accessibility tree calls the parts of an interface.

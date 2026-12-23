@@ -130,19 +130,22 @@ def takes(name):
 
 
 @lru_cache(4096)
-def note(name, pitch, length, release=0.12, start=0.0):
+def note(name, pitch, length, release=0.12):
     """One recorded note moved to `pitch`. Long notes on bowed strings are
     held by crossfading through the steady part of the recording."""
     have = takes(name)
     near = min(have, key=lambda k: abs(k - pitch))
     x, ratio = have[near], 2 ** ((pitch - near) / 12)
-    need = length + release
+    need, attack, start = length + release, 0.002, 0.0
     if name in ("violin", "cello"):
-        x = _sustain(x, need * ratio + 0.2)
-    n = int(min(need, len(x) / RATE / ratio - 0.01) * RATE)
+        # These players swell for half a second. Short notes come in later
+        # in the recording, or a melody would always trail the beat.
+        start, attack = (0.75, 0.045) if length < 1.2 else (0.35, 0.09)
+        x = _sustain(x, (need + start) * ratio + 0.2)
+    n = int(min(need, (len(x) / RATE - start) / ratio - 0.01) * RATE)
     at = np.arange(n) * ratio + start * RATE
     y = np.column_stack([map_coordinates(x[:, c], [at], order=3, mode="constant") for c in (0, 1)])
-    return y * fade(n, 0.002, min(release, need))[:, None]
+    return y * fade(n, attack, min(release, need))[:, None]
 
 
 def _sustain(x, seconds):
@@ -225,7 +228,8 @@ def bass(pitch, length, bite=0.5):
 
 
 @lru_cache(8)
-def kick(tone=52.0, length=0.30):
+def kick(tone=55.0, length=0.30):
+    """Soft and short, tuned to A so that it sits in every chord in D."""
     t = clock(length)
     pitch = tone + 118 * np.exp(-t / 0.013) + 32 * np.exp(-t / 0.05)
     y = np.sin(TAU * np.cumsum(pitch) / RATE) * np.exp(-t / 0.098)
@@ -321,7 +325,7 @@ def riser(length, low=280, high=9500, seed=0, tones=()):
 
 
 @lru_cache(8)
-def impact(low=38.0, length=1.9, seed=0):
+def impact(low=36.7, length=1.9, seed=0):
     """The floor answers: a falling sine, a soft crack and dust."""
     t = clock(length)
     rng = np.random.default_rng(500 + seed)

@@ -40,6 +40,12 @@ SUS = 33, (57, 62, 64, 69)
 A = 33, (57, 61, 64, 69)
 
 
+def deep(chord):
+    """The root of a chord in the octave that is felt rather than heard."""
+    f = band.hertz(chord[0])
+    return f / 2 if f > 62 else f
+
+
 def bar(n, beat=0.0):
     return n * 2.0 + beat * 0.5
 
@@ -51,7 +57,7 @@ def at(shot, frame):
 # The arc of the film in decibels: (bar, level). Early scenes hold back, so
 # that ten hands at work are louder than anything before them.
 RIDE = [(0, 1.5), (2.9, 1.5), (3, 0), (3.95, -0.5), (4, -3.2), (7.9, -2.6), (8, -2.2), (11.95, -1.6), (12, -1.0), (15.95, -0.8), (16, -1.0), (17.9, 0.0), (18, -1.6),
-        (21.9, -1.0), (22, -0.6), (23.9, 0.6), (24, 2.6), (28.2, 2.6), (28.3, -0.5), (30.6, 0.5), (31, 2.0), (32.9, 1.6), (33, -0.8), (35.9, 0.0), (36, 0.2), (37.9, 0.6), (38, 0.6), (42.5, 0.0)]
+        (21.9, -1.0), (22, -1.4), (22.9, -2.6), (23.86, -1.4), (24, 2.6), (28.2, 2.6), (28.3, -0.5), (30.6, 0.5), (31, 2.0), (32.9, 1.6), (33, -0.8), (35.9, 0.0), (36, 0.2), (37.9, 0.6), (38, 0.6), (42.5, 0.0)]
 
 
 class Score:
@@ -111,7 +117,7 @@ class Score:
     def rise(self, first, last, db=-12, tones=(), low=280, high=9500):
         self.bus["air"].add(first, band.riser(last - first, low, high, int(self.rng.integers(99)), tuple(tones)), db, 0, hall=0.10)
 
-    def boom(self, t, db=-8, low=38.0, hall=0.22):
+    def boom(self, t, db=-8, low=36.7, hall=0.22):
         self.bus["air"].add(t, band.impact(low), db, 0, hall=hall)
 
     def back(self, t, pitches, length=1.0, db=-16):
@@ -195,7 +201,7 @@ class Score:
         chords = [G9, A, B7, D_F]
         for i, chord in enumerate(chords):
             t = at(S, 60 * i)
-            self.boom(t, -13 + i, 36 + i)
+            self.boom(t, -13 + i, deep(chord))
             self.stab(t, chord, -13)
             self.pad(t, chord, 0.92, -18, 0.55, attack=0.03, release=0.25)
             self.low(t, chord[0], 0.42, -8.5)
@@ -215,7 +221,7 @@ class Score:
     def title(self):
         S = "title"
         self.stab(bar(6), G9, -12)
-        self.boom(bar(6), -11)
+        self.boom(bar(6), -11, deep(G9))
         # The theme, one finger at a time, as the name appears.
         for beat, pitch, size in zip((0, 0.5, 1.0, 1.5, 2.0), HAND, (0.6, 0.6, 0.6, 0.6, 2.4)):
             t = bar(6, beat)
@@ -362,7 +368,7 @@ class Score:
         # Drums leave. Two keys, and a room lights up around them.
         self.key(at(S, 24), -3.5, -0.25, 1.5, 0.3, 0.12)
         self.key(at(S, 30), -2.5, 0.25, 1.15, 0.3, 0.16)
-        self.boom(at(S, 30), -9, 34)
+        self.boom(at(S, 30), -9, deep(G9))
         self.back(at(S, 36), (66, 69, 74), 0.22, -20)
         for n, chord in ((18, G9), (19, D_F), (20, E9), (21, SUS)):
             first = at(S, 30) if n == 18 else bar(n)
@@ -401,7 +407,7 @@ class Score:
         S = "prism"
         # White light in, ten notes out. A harp made of one chord.
         t = at(S, 5)
-        self.boom(t, -5, 34)
+        self.boom(t, -5, deep(B7))
         self.bus["air"].add(t, band.riser(0.5, 9000, 700, 5)[::-1], -15, 0, hall=0.3)
         for i, pitch in enumerate(TEN):
             f = 9 + 0.7 * i + 5
@@ -431,7 +437,7 @@ class Score:
     def swarm(self):
         chords = [D9, A_C, B7, G9]
         self.boom(bar(24), -4.5, 36.7)
-        self.boom(bar(26), -9, 34)
+        self.boom(bar(26), -9, deep(B7))
         self.stab(bar(24), D9, -8, 1.2)
         lines = {24: ((0, 78, 2.6), (3, 81, 0.8)), 25: ((0, 76, 2.6), (3, 73, 0.8)), 26: ((0, 74, 1.8), (2, 78, 1.8)), 27: ((0, 71, 1.4), (1.5, 74, 0.9), (2.5, 76, 1.3))}
         for i, chord in enumerate(chords):
@@ -449,6 +455,8 @@ class Score:
             for beat, pitch, size in lines[n]:
                 self.play(bar(n, beat), "violin", pitch, -12.5, size * 0.5, 0.18, 0.34, release=0.2)
                 self.play(bar(n, beat), "violin", pitch - 12, -14, size * 0.5, -0.18, 0.3, release=0.2)
+                self.play(bar(n, beat), "piano", pitch, -10, size * 0.5 + 0.2, 0.05, 0.26)
+                self.play(bar(n, beat), "piano", pitch + 12, -15, size * 0.5 + 0.2, 0.1, 0.3)
             self.play(bar(n), "cello", chord[0] + 12, -15, 1.9, -0.3, 0.2, release=0.15)
         self.team("swarm")
 
@@ -482,7 +490,7 @@ class Score:
         S = "esc"
         self.key(at(S, 15), -4, 0.0, 1.25, 0.25, 0.10)
         self.key(at(S, 30), -0.5, 0.0, 1.35, 0.45, 0.34)
-        self.boom(at(S, 30), -12, 32, 0.5)
+        self.boom(at(S, 30), -12, 36.7, 0.5)
         # Glass that hangs in the air and does not fade.
         for i, pitch in enumerate((81, 86, 88, 93)):
             t = band.clock(5.0)
@@ -498,7 +506,7 @@ class Score:
     def done(self):
         S = "done"
         # Time runs again, and it is late, so it runs.
-        self.boom(bar(31), -7, 33)
+        self.boom(bar(31), -7, deep(G9))
         self.stab(bar(31), G9, -10, 0.8)
         for beat, chord in ((0, G9), (2, A)):
             self.pad(bar(31, beat), chord, 1.0, -15.5, 0.8, attack=0.02, release=0.08, low=True)
@@ -568,7 +576,7 @@ class Score:
             self.glass(at(S, 271 + 3 * i), TEN[i] + 12, -14 + 0.3 * i, -0.4 + 0.09 * i, 1.4, 0.7, 0.35)
         self.click(at(S, 315), -4, 0.25, 1.0, 0.25)
         self.key(at(S, 315), -7, 0.1, 1.8, 0.25)
-        self.boom(at(S, 315), -9, 33)
+        self.boom(at(S, 315), -9, deep(A))
         self.stab(at(S, 315), A, -11, 1.0)
         self.glass(at(S, 316), 88, -12, 0.2, 2.8, 0.6, 0.7)
 
@@ -579,7 +587,7 @@ class Score:
             t = at(S, f)
             self.rush(at(S, f - 16), at(S, f + 2), 600, 3800, -23, 0.85, (0.6, 0.2))
             self.click(t, -6, 0.25, 0.8, 0.2)
-            self.boom(t, -12 + i, 36)
+            self.boom(t, -12 + i, deep(chord))
             self.stab(t, chord, -10 + 0.5 * i, 0.55)
             self.pad(t, chord, 0.46, -16.5, 0.6 + 0.1 * i, attack=0.01, release=0.05)
             self.low(t, chord[0] + (12 if chord[0] < 31 else 0), 0.36, -8)

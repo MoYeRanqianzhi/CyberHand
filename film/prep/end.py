@@ -17,3 +17,4 @@ def prepare(lang):
     sheet(art / "tag.png", typeset.line(WORDS[lang]["tag"], size, 550), 16, 3.2, 4000, hang(lang, size))
     size = 1.10 if lang == "zh" else 1.02
     sheet(art / "open.png", typeset.line(WORDS[lang]["end.open"], size, 500, tracking=-8), 16, 2.0, 4000, hang(lang, size))
+    sheet(art / "url.png", typeset.line(WORDS[lang]["end.url"], 0.92, 520, tracking=-4), 24, 2.0, 6000)

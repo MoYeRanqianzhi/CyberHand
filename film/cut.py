@@ -26,6 +26,7 @@ import tone
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache"
+RELEASE = ROOT / "release"
 # Scenes without words in them are shared by both languages.
 SHARED = ("macro", "paint", "prism", "agents")
 
@@ -145,7 +146,6 @@ if __name__ == "__main__":
     p.add_argument("--still", type=int)
     p.add_argument("--shots", default="", help="a proof of some shots only, separated by commas")
     a = p.parse_args()
-    names = {"zh": "CyberHand-给AI一双手", "en": "CyberHand-Give-AI-a-hand"}
     if a.still is not None:
         img = picture(a.still, a.lang, 3840, 2160, a.proof)
         cv2.imwrite(str(CACHE / "test" / f"still-{a.lang}-{a.still}.png"), (img[..., ::-1] * 255 + 0.5).astype(np.uint8))
@@ -155,6 +155,6 @@ if __name__ == "__main__":
             chosen = [f for s in a.shots.split(",") for f in range(plan.SHOTS[s][0], sum(plan.SHOTS[s]))]
         export(a.lang, CACHE / "proof" / f"{a.lang}{'-' + a.shots if a.shots else ''}.mp4", 1280, 720, "libx264", {"crf": "20", "preset": "veryfast"}, proof=True, frames=chosen)
     elif a.uhd:
-        export(a.lang, ROOT / "release" / f"{names[a.lang]}-4k60.mp4", 3840, 2160, "libx265", {"crf": "17", "preset": "medium", "x265-params": "log-level=error"}, bits=10, workers=14)
+        export(a.lang, RELEASE / f"CyberHand-{a.lang}-4k60.mp4", 3840, 2160, "libx265", {"crf": "17", "preset": "medium", "x265-params": "log-level=error"}, bits=10, workers=14)
     else:
-        export(a.lang, ROOT / "release" / f"{names[a.lang]}-1080p60.mp4", 1920, 1080, "libx264", {"crf": "15", "preset": "slow", "profile": "high"})
+        export(a.lang, RELEASE / f"CyberHand-{a.lang}-1080p60.mp4", 1920, 1080, "libx264", {"crf": "15", "preset": "slow", "profile": "high"})
