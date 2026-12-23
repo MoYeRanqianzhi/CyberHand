@@ -924,15 +924,23 @@ async fn run_request(
             model.skydive_call_endpoint().is_some(),
             "unsupported Skydive call"
         );
-        (
-            Client::for_route(
-                model,
-                crate::config::Route::Skydive,
-                effort.as_deref().or(model.default_effort.as_deref()),
-                model.key(&home)?.as_deref(),
-            )?,
-            false,
-        )
+        // Account discovery can wait on the network. A local hangup
+        // must cancel it before the desktop or any media are admitted.
+        let mut stop = ui
+            .as_ref()
+            .context("missing Skydive controls")?
+            .stopped()
+            .subscribe();
+        let client = tokio::select! {
+            biased;
+            _ = stop.wait_for(|&value| value) => return Ok(json!({
+                "status":"handoff", "completed":false, "reason":"user_stop", "model":profile
+            })),
+            result = Box::pin(skydive::account::connect(
+                &home, model, effort.as_deref().or(model.default_effort.as_deref())
+            )) => result?,
+        };
+        (client, false)
     } else if duplex.is_some() {
         let model = config
             .models

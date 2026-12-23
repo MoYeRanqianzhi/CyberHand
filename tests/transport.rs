@@ -1076,6 +1076,7 @@ struct Peer {
 enum Offer {
     Desktop,
     Call,
+    Assigned,
     Dual,
     Mixed,
     Pictures,
@@ -1181,7 +1182,11 @@ async fn answer(server: &TcpListener, offer_kind: Offer) -> Result<Peer> {
     let (mut socket, offer) = request(server).await?;
     ensure!(
         offer["session"]["type"] == "skydive"
-            && offer["session"]["model"] == "gpt-6.1-terra"
+            && (if offer_kind == Offer::Assigned {
+                offer["session"].get("model").is_none()
+            } else {
+                offer["session"]["model"] == "gpt-6.1-terra"
+            })
             && offer["session"]["context"]
                 .as_str()
                 .is_some_and(|s| s.contains("@memory"))
@@ -1563,6 +1568,155 @@ mod skydive_call {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    fn discovery(home: &Path, server: &TcpListener) -> Result<(Config, Options)> {
+        let (mut config, options) = setup(home, server)?;
+        let model = config.models.get_mut(&config.agent.model).unwrap();
+        model.kind = "skydive".into();
+        model.skydive_url.clear();
+        model.skydive_backend_url = format!("http://{}/backend", server.local_addr()?);
+        Ok((config, options))
+    }
+
+    async fn lookup(server: &TcpListener) -> Result<(TcpStream, String)> {
+        let (socket, _) = server.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            ensure!(reader.read_line(&mut request).await? > 0 && request.len() < 8192);
+        }
+        let path = request.split_whitespace().nth(1).context("missing path")?;
+        ensure!(
+            request.starts_with("GET ")
+                && !request.contains("private-request")
+                && !request.to_ascii_lowercase().contains("authorization:")
+        );
+        Ok((reader.into_inner(), path.into()))
+    }
+
+    #[tokio::test]
+    async fn skydive_probe_uses_only_discovery_and_usage() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, _) = discovery(home.path(), &server)?;
+        let probe = cyberhand::agent::skydive::account::probe(
+            home.path(),
+            &config.models[&config.agent.model],
+        );
+        let backend = async {
+            for _ in 0..2 {
+                let (mut socket, path) = lookup(&server).await?;
+                let response = match path.as_str() {
+                    "/backend/tbo/primary" => {
+                        json!({"url":format!("http+skydive-v1://{}/rtc",server.local_addr()?),"model":"assigned"})
+                    }
+                    "/backend/wham/usage?source=skydive" => {
+                        json!({"account":"private","skydive_rate_limit":{"allowed":true,"primary_window":{"used_percent":15}}})
+                    }
+                    _ => anyhow::bail!("unexpected route"),
+                };
+                respond(&mut socket, response).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (usage, ()) = timeout(Duration::from_secs(3), async {
+            tokio::try_join!(probe, backend)
+        })
+        .await??;
+        ensure!(!serde_json::to_string(&usage)?.contains("private"));
+        ensure!(usage.limited == Some(false) && usage.primary.unwrap().used_percent == 15.);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skydive_discovery_cancels_or_denies_before_admission() -> Result<()> {
+        for stop in [true, false] {
+            let home = tempfile::tempdir()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let (config, options) = discovery(home.path(), &server)?;
+            let (control, ui) = Interaction::new(false, |_| panic!("unexpected admission"));
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let client = duplex::skydive(
+                home.path().into(),
+                config,
+                options,
+                ui.with_live_screen(),
+                Box::new(Headset {
+                    clock: None,
+                    events,
+                }),
+            );
+            let backend = async {
+                let (mut socket, path) = lookup(&server).await?;
+                ensure!(path == "/backend/tbo/primary");
+                if stop {
+                    control.stop();
+                    let mut buf = [0; 1];
+                    ensure!(socket.read(&mut buf).await? == 0);
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\n\r\nprivate")
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, checked) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, backend)
+            })
+            .await?;
+            checked?;
+            if stop {
+                ensure!(result?["reason"] == "user_stop");
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "Skydive access denied");
+            }
+            ensure!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires an isolated desktop and a local RTC peer"]
+    async fn skydive_discovery_without_a_model_keeps_both_media_live() -> Result<()> {
+        let _lease = DESKTOP.lock().await;
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let (config, options) = discovery(home.path(), &server)?;
+        let (control, ui) = admit();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let client = duplex::skydive(
+            home.path().into(),
+            config,
+            options,
+            ui,
+            Box::new(Headset {
+                clock: None,
+                events,
+            }),
+        );
+        let backend = async {
+            let (mut socket, path) = lookup(&server).await?;
+            ensure!(path == "/backend/tbo/primary" && rx.try_recv().is_err());
+            respond(
+                &mut socket,
+                json!({"engine":{"url":format!("http+skydive-v1://{}/rtc",server.local_addr()?)}}),
+            )
+            .await?;
+            let mut peer = answer(&server, Offer::Assigned).await?;
+            ensure!(rx.recv().await == Some("opened"));
+            ensure!(peer.video.recv().await.is_some() && peer.audio.recv().await.is_some());
+            control.stop();
+            ensure!(rx.recv().await == Some("closed"));
+            peer.pc.close().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (report, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(client, backend)
+        })
+        .await??;
+        ensure!(report["completed"] == true || report["reason"] == "user_stop");
         Ok(())
     }
 
@@ -4693,7 +4847,8 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
         None,
         home.path(),
         "inspect",
-    )?;
+    )
+    .await?;
     let computer = Computer::new(home.path().to_owned())?;
     let mut out = json!({});
     let origin = options.resolve()?;

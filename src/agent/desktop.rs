@@ -475,14 +475,17 @@ impl Host {
             let delegation = if delegate {
                 let (model, effort) = env.config.select(None, None)?;
                 let vision = (options.input == Input::Coordinate).then_some(env.config.exec.vision);
-                Some(exec::Request::new(
-                    model,
-                    options.input,
-                    vision,
-                    effort,
-                    &env.home,
-                    &task,
-                )?)
+                Some(
+                    Box::pin(exec::Request::new(
+                        model,
+                        options.input,
+                        vision,
+                        effort,
+                        &env.home,
+                        &task,
+                    ))
+                    .await?,
+                )
             } else {
                 None
             };

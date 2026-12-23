@@ -285,7 +285,15 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             // preference. An explicit --vision on it remains an error.
             let vision =
                 vision.or_else(|| (options.input == Input::Coordinate).then_some(cfg.exec.vision));
-            let req = exec::Request::new(profile, options.input, vision, level, &home, &task)?;
+            let req = Box::pin(exec::Request::new(
+                profile,
+                options.input,
+                vision,
+                level,
+                &home,
+                &task,
+            ))
+            .await?;
             let computer = Computer::new(home)?.with_cli_badges();
             let origin = options.resolve()?;
             let state = computer

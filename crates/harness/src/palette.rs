@@ -1027,7 +1027,10 @@ mod tests {
         assert!(c.selected.is_empty());
         assert!(c.live_audio().is_none() && c.live_screen_endpoint().is_none());
         assert!(c.duplex().is_none());
-        assert_eq!(c.skydive().unwrap().endpoint, "https://example.invalid/rtc");
+        assert_eq!(
+            c.skydive().unwrap().route.endpoint,
+            "https://example.invalid/rtc"
+        );
         let command = "skydive";
         assert_eq!(
             Panel::query(&c, Task::Idle, command).accept(),

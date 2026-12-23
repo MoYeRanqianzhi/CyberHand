@@ -213,10 +213,11 @@ impl Engine {
                 _ => (None, None),
             };
             let skydive = matches!(call, Some(CallMode::Skydive { .. }));
+            let selection = controls.skydive().filter(|_| skydive).cloned();
             let duplex = match call {
                 Some(CallMode::Skydive { .. }) => {
-                    let route = controls.skydive().context("missing Skydive profile")?;
-                    Some((None, route.clone(), controls.app.microphone.clone()))
+                    let profile = selection.as_ref().context("missing Skydive profile")?;
+                    Some((None, profile.route.clone(), controls.app.microphone.clone()))
                 }
                 Some(CallMode::Duplex(_)) => {
                     let (speech, route) = controls.duplex().context("invalid duplex profile")?;
@@ -343,15 +344,11 @@ impl Engine {
                                 // The RTC destination is independent of the provider's
                                 // language endpoint and of any configured TTS service.
                                 ensure!(
-                                    home == route.home
-                                        && app.skydive.as_ref() == Some(&route.profile)
+                                    crate::controls::SkydiveProfile::selected(
+                                        &home, &app, &config
+                                    )? == selection
                                         && preferences.as_ref() == Some(&app.skydive_settings)
-                                        && app.microphone == mic
-                                        && config
-                                            .models
-                                            .get(&route.profile)
-                                            .and_then(|m| m.skydive_call_endpoint())
-                                            == Some(route.endpoint.as_str()),
+                                        && app.microphone == mic,
                                     "Skydive destination changed, use /reload"
                                 );
                                 audio.use_rtp();

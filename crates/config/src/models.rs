@@ -152,6 +152,10 @@ pub struct Model {
     pub image_url: String,
     #[serde(default, skip_serializing)]
     pub skydive_url: String,
+    /// Discovery and a fixed signaling address are distinct destinations.
+    /// A service can assign a different model to each signed-in account.
+    #[serde(default, skip_serializing)]
+    pub skydive_backend_url: String,
     #[serde(default, skip_serializing)]
     pub jpeg_stream_url: String,
     #[serde(default, skip_serializing)]
@@ -212,13 +216,18 @@ impl Model {
     /// enable uploads to the profile's ordinary language or dictation API.
     /// A Qwen profile keeps its own full-duplex route unambiguously.
     pub fn skydive_call_endpoint(&self) -> Option<&str> {
+        let destination = if self.skydive_url.is_empty() {
+            &self.skydive_backend_url
+        } else {
+            &self.skydive_url
+        };
         (self.supports_skydive
-            && !self.skydive_url.is_empty()
+            && !destination.is_empty()
             && matches!(self.api, Api::Language(api) if api != LanguageApi::QwenRealtime)
             && self.input.contains(&Modality::LiveVideo)
             && self.input.contains(&Modality::LiveAudio)
             && self.output.contains(&Modality::LiveAudio))
-        .then_some(&self.skydive_url)
+        .then_some(destination)
     }
 }
 
@@ -290,17 +299,25 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
         model.default_effort = recommended_effort(&model);
     }
     model.provider = provider.into();
+    // Discovery changes the wire model and has its own credentials.
+    // Do not let a language or speech profile inherit that authority.
+    model.separate_auth = !model.skydive_backend_url.is_empty();
+    ensure!(
+        model.skydive_backend_url.is_empty()
+            || (model.kind == "skydive" && model.skydive_url.is_empty()),
+        "skydive_backend_url requires a dedicated Skydive model without skydive_url"
+    );
     if model.kind == "skydive" {
         ensure!(
             model.supports_skydive
-                && !model.skydive_url.is_empty()
+                && (!model.skydive_url.is_empty() || !model.skydive_backend_url.is_empty())
                 && !model.tools
                 && !model.web_search
                 && model.input.contains(&Modality::LiveVideo)
                 && model.input.contains(&Modality::Text)
                 && model.output.contains(&Modality::Text)
                 && matches!(model.api, Api::Language(api) if api != LanguageApi::QwenRealtime),
-            "skydive requires a skydive_url, text input/output and live_video without language tools"
+            "skydive requires skydive_url or skydive_backend_url, text input/output and live_video without language tools"
         );
     }
     // Realtime accepts completed recordings, still frames and local function
@@ -437,6 +454,7 @@ pub(crate) fn catalog(
                 });
             let own_destination = own_url
                 || fields.contains_key("skydive_url")
+                || fields.contains_key("skydive_backend_url")
                 || fields.contains_key("jpeg_stream_url");
             if let Some(api) = p.api {
                 fields.entry("api").or_insert(json!(api));

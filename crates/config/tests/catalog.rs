@@ -48,6 +48,57 @@ fn skydive_audio_grants_are_separate_from_files_and_language_apis() -> Result<()
 }
 
 #[test]
+fn skydive_discovery_is_separate_from_provider_credentials_and_fixed_routes() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    fs::write(
+        home.join("auth.json"),
+        r#"{"lab":{"api_key":"provider-only"}}"#,
+    )?;
+    let file = home.join("models.json");
+    let profile = serde_json::json!({
+        "id":"work", "type":"skydive", "skydive_backend_url":"https://lab.invalid/api",
+        "input":["text","live_video","live_audio"], "output":["text","live_audio"]
+    });
+    let save = |model| {
+        fs::write(
+            &file,
+            serde_json::json!({"providers":{"lab":{
+                "api_key_env":"UNRELATED_API_KEY", "models":[model]
+            }}})
+            .to_string(),
+        )
+    };
+    save(profile.clone())?;
+    let cfg = Config::read(home)?;
+    let model = &cfg.models["lab/work"];
+    assert_eq!(
+        model.skydive_call_endpoint(),
+        Some("https://lab.invalid/api")
+    );
+    assert!(model.key(home)?.is_none());
+    assert!(model.api_key_env.is_none());
+    assert!(!serde_json::to_string(model)?.contains("lab.invalid"));
+    for (field, value) in [
+        ("skydive_url", "https://lab.invalid/signal"),
+        ("type", "omni"),
+    ] {
+        let mut other = profile.clone();
+        other[field] = value.into();
+        save(other)?;
+        assert!(Config::read(home).is_err());
+    }
+    // Inline profiles pass through a separate catalog merge path.
+    save(profile.clone())?;
+    fs::write(
+        home.join("config.json"),
+        serde_json::json!({"models":{"lab":profile}}).to_string(),
+    )?;
+    assert!(Config::read(home)?.models["lab"].key(home)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

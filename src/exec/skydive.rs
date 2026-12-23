@@ -246,7 +246,7 @@ async fn negotiate(
         }
     }
     let mut offer = json!({
-        "session":{"type":"skydive","model":turn.request.client.model(),"context":context,
+        "session":{"type":"skydive","context":context,
             "computer":{"platform":std::env::consts::OS,"command_extensions":extensions,"inspect":true,
                 "drawing":{"supported":["canvas","canvas.list","ink","annotations.clear"]},"previews":["label_text"],
                 "timing":{"sleep_mode":"relative","client_monotonic":true,"client_action_freshness":true},
@@ -254,6 +254,12 @@ async fn negotiate(
                     "symbolic_hotkeys":["spotlight"]}}},
         "transport":{"type":"webrtc","dcid":0,"sdp":local.sdp}
     });
+    // A backend can route the call without exposing a deployment ID.
+    // The local account label is never a valid substitute on the wire.
+    let model = turn.request.client.model();
+    if !model.is_empty() {
+        offer["session"]["model"] = json!(model);
+    }
     if let Some(history) = history {
         history.bootstrap(&mut offer["session"]).await?;
     }

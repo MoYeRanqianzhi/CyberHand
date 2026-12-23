@@ -295,6 +295,12 @@ fn endpoint(model: &Model, api: Api, route: Route) -> Result<(Url, bool)> {
     destination(raw, suffix, route == Route::LiveJpeg)
 }
 
+/// Validate an explicit HTTP destination before sending a credential.
+/// The loopback flag also governs whether the client uses system proxies.
+pub fn http_endpoint(raw: &str) -> Result<(Url, bool)> {
+    destination(raw, None, false)
+}
+
 fn destination(raw: &str, suffix: Option<&str>, websocket: bool) -> Result<(Url, bool)> {
     let mut url = Url::parse(raw).context("missing or invalid endpoint for the selected mode")?;
     let host = url.host_str().context("endpoint needs a host")?;

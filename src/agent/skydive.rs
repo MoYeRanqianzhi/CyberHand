@@ -1,5 +1,7 @@
 //! User controls for a single Skydive connection. This channel is owned
 //! by the embedding UI, never exposed to model tools or to child agents.
+pub mod account;
+
 use super::{duplex::Device, interaction::Answer};
 use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::{

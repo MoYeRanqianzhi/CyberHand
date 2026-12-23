@@ -58,7 +58,9 @@ struct Turn<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub fn new(
+    /// Resolve the assigned deployment before acquiring a desktop lease.
+    /// A failed lookup never sends a prompt or opens a capture device.
+    pub async fn new(
         model: &Model,
         input: Input,
         vision: Option<Vision>,
@@ -68,7 +70,11 @@ impl<'a> Request<'a> {
     ) -> Result<Self> {
         ensure!(!task.trim().is_empty(), "task cannot be empty");
         let route = model.route(input, vision)?;
-        let client = Client::for_route(model, route, effort, model.key(home)?.as_deref())?;
+        let client = if route == Route::Skydive {
+            Box::pin(crate::agent::skydive::account::connect(home, model, effort)).await?
+        } else {
+            Client::for_route(model, route, effort, model.key(home)?.as_deref())?
+        };
         Ok(Self {
             route,
             // Realtime and the original complete image_url endpoint stream

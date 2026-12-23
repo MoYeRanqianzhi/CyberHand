@@ -316,10 +316,47 @@ struct Profile {
     level: Option<String>,
 }
 
+/// Snapshot the authorization destination with the displayed choice.
+/// A fixed signaling URL and an account backend at the same address
+/// grant different operations. Changing either requires a local reload.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SkydiveProfile {
+    pub route: crate::audio::Route,
+    pub discovery: bool,
+    key_env: Option<String>,
+    session_header: Option<String>,
+}
+
+impl SkydiveProfile {
+    pub fn selected(home: &Path, app: &AppSettings, config: &Config) -> Result<Option<Self>> {
+        let Some(id) = &app.skydive else {
+            return Ok(None);
+        };
+        let invalid = || anyhow::anyhow!("invalid Skydive profile");
+        let model = config.models.get(id).ok_or_else(invalid)?;
+        let endpoint = model.skydive_call_endpoint().ok_or_else(invalid)?;
+        if let Some(Some(effort)) = app.efforts.get(id) {
+            ensure!(model.efforts.contains(effort), "unsupported Skydive effort");
+        }
+        Ok(Some(Self {
+            route: crate::audio::Route {
+                home: home.to_owned(),
+                profile: id.clone(),
+                endpoint: endpoint.to_owned(),
+                session: None,
+                speech: false,
+            },
+            discovery: !model.skydive_backend_url.is_empty(),
+            key_env: model.api_key_env.clone(),
+            session_header: model.session_header.clone(),
+        }))
+    }
+}
+
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
-    skydive: Option<crate::audio::Route>,
+    skydive: Option<SkydiveProfile>,
     transcription: bool,
     pub selected: String,
     pub level: Option<String>,
@@ -388,25 +425,7 @@ impl Controls {
                 .ok_or_else(|| anyhow::anyhow!("unknown speech model"))?;
             cyberhand::model_api::Speech::validate(model, &speech.voice)?;
         }
-        let skydive = if let Some(id) = &app.skydive {
-            let model = config
-                .models
-                .get(id)
-                .filter(|m| m.skydive_call_endpoint().is_some())
-                .ok_or_else(|| anyhow::anyhow!("invalid Skydive profile"))?;
-            if let Some(Some(effort)) = app.efforts.get(id) {
-                ensure!(model.efforts.contains(effort), "unsupported Skydive effort");
-            }
-            Some(crate::audio::Route {
-                home: home.to_owned(),
-                profile: id.clone(),
-                endpoint: model.skydive_url.clone(),
-                session: None,
-                speech: false,
-            })
-        } else {
-            None
-        };
+        let skydive = SkydiveProfile::selected(home, &app, &config)?;
         let profiles = config
             .models
             .into_iter()
@@ -528,7 +547,7 @@ impl Controls {
 
     /// A screen call is the only editor command that can open the RTC
     /// microphone. Neither manual dictation nor /live sees this endpoint.
-    pub fn skydive(&self) -> Option<&crate::audio::Route> {
+    pub fn skydive(&self) -> Option<&SkydiveProfile> {
         self.skydive.as_ref()
     }
 
