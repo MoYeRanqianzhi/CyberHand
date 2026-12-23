@@ -41,7 +41,7 @@ def build(stage):
     focus = which(tip, pool, middle + [0, -0.2, 0], middle)
     camera(
         stage, aim,
-        distance=pick(6.6, 7.4, 8.6, 12.0) + pick(-0.9, -0.7, -0.7, -1.4) * u,
+        distance=pick(6.6, 7.4, 8.6, 15.4) + pick(-0.9, -0.7, -0.7, -1.6) * u,
         elevation=pick(47, 66, 13, 33) + pick(-6, -6, 3, 2) * u,
         azimuth=pick(-18, 20, 26, -16) + pick(8, -10, -10, 7) * u,
         roll=pick(-6, 0, 6, 0) + pick(4, 0, -3, 0) * u,

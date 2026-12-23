@@ -13,24 +13,24 @@
 
 ## 分镜
 
-120 BPM，一拍 30 帧，一小节 120 帧，60 fps。时长 84 秒。
+120 BPM，一拍 30 帧，一小节 120 帧，60 fps。时长 85 秒。顺序和长度以 `film/plan.py` 为准，文案以 `film/words.py` 为准。
 
 | 镜头 | 小节 | 画面 | 中文 | English |
 | --- | --- | --- | --- | --- |
 | page | 0–4 | 白纸上的普通光标自己选中并改写标题，随后苏醒成玻璃 | 没有人在动这个光标。→ AI 在动这个光标。 | No one is moving this cursor. → AI is moving this cursor. |
 | macro | 4–6 | 玻璃与彩色焦散的四个微距 | | |
-| title | 6–8 | 指针掠过字标，字母在玻璃里弯曲 | 给 AI 一双手。 | Give AI a hand. |
+| title | 6–8 | 指针掠过，字标随光显影 | 给 AI 一双手。 | Give AI a hand. |
 | see | 8–12 | 光幕扫过桌面，界面逐层浮起，亮出角色和名称 | 20 毫秒，看清一整屏。/ 每个控件，都叫得出名字。 | Sees your whole screen in 20 ms. / Knows every control by name. |
-| verbs | 12–16 | 四个触感特写 | 点。拖。写。画。 | Click. Drag. Type. Draw. |
+| click drag type draw | 12–16 | 四个触感特写，一小节一个 | 点。拖。写。画。 | Click. Drag. Type. Draw. |
 | paint | 16–18 | 《湖畔落日》逐笔完成 | 这幅画，是它一笔一笔画的。 | It painted this. Stroke by stroke. |
-| ask | 18–22 | 两枚键帽按下，玻璃浮窗凝成，声波起伏 | 按下 Alt + X，说出来就行。 | Press Alt + X. Just say it. |
+| ask | 18–22 | 两枚键帽按下，玻璃浮窗凝成，声波起伏 | 按下 Alt + X。/ 说出来就行。 | Press Alt + X. / Just say it. |
 | prism | 22–24 | 白光穿过指针，散成十色光标 | 一句话，许多双手。 | Many hands make light work. |
-| swarm | 24–28 | 十枚光标同时布置发布会 | | |
-| esc | 28–31 | 两次按键，全场凝固，镜头绕行 | 双击 Esc，全部停下。 | Double-tap Esc. Everything stops. |
-| done | 31–33 | 继续，一切归位，结果卡片落定 | 发布会已就绪 | Friday's launch is ready |
-| craft | 33–36 | 指针亲手写下一行汇编，再收进一个文件 | 为了极致性能，我们不惜手写汇编。/ 一个文件，装下全部。 | For speed, we'll write assembly by hand. / One file. Everything inside. |
-| agents | 36–38 | 常用 Agent 的名字逐个被点亮 | 你常用的 Agent，现在都有手了。 | The agents you use. Now with hands. |
-| end | 38–42 | 字标、主张、开源 | 开源，今天就能用。 | Open source. Available now. |
+| swarm | 24–28 | 十枚光标在六个窗口里同时布置发布会 | | |
+| esc | 28–31 | 两次按键，全场凝固，镜头绕行 | 双击 Esc，全部停下。/ 一切，你说了算。 | Double-tap Esc. Everything stops. / You always have the last word. |
+| done | 31–33 | 时间继续，窗口收拢，十手合一，结果卡落定 | 发布会已就绪 | Friday's launch is ready |
+| craft | 33–36 | 指针用光写下一行汇编，再把前面的一切收进一块玻璃 | 为了快，我们连汇编都亲手写。/ 一个文件，装下全部。 | For speed, we even write assembly by hand. / One file. Everything inside. |
+| agents | 36–38 | 四个 Agent 的名字逐个得到一只手 | 你常用的 Agent，现在都有手了。 | The agents you use. Now with hands. |
+| end | 38–42.5 | 从玻璃微距拉到字标、主张和网址 | 开源，今天就能用。 | Open source. Available now. |
 
 ## 依据
 
@@ -46,4 +46,9 @@ Blender 5.3 Cycles 渲染三维镜头，输出场景线性 EXR。`film/caustic.p
 
 ## 进度
 
-见 git 历史。每完成一个镜头提交一次，未完成的镜头在此列出。
+场景、字幕、配乐、合成和校验脚本都已写完，两种语言的正式帧正在渲染。剩下的步骤：
+
+1. 渲完 `.cache/render/` 里两种语言的全部镜头。
+2. 运行 `film/score.py`、`film/cut.py zh`、`film/cut.py en`，再用 `film/check.py` 逐帧校验。
+3. 看一遍成片，按需要局部重渲。改一处要重做什么，见 [film-rebuild](../memory/film-rebuild.md)。
+4. 等用户反馈。成片交付后删除本计划，结论留在 `.agents/memory/`。
