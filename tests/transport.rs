@@ -2895,7 +2895,21 @@ async fn desktop_sequence_holds_across_moves_and_releases_on_cancellation() -> R
     let (conn, root, _) = xvfb_key(0xffc5)?;
     let pointer = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?);
     let desktop = Desktop::open()?;
+    let original = desktop.capture_display().clone();
+    let mut wrong = original.clone();
+    wrong.origin[0] += 1;
+    ensure!(desktop.switch_display(&wrong).is_err());
+    desktop.switch_display(&original)?;
+    {
+        use futures_util::FutureExt;
+        let wait = Action::Wait { ms: 5000 };
+        let mut running = Box::pin(desktop.act(&wait));
+        ensure!(running.as_mut().now_or_never().is_none());
+        ensure!(desktop.switch_display(&original).is_err());
+    }
+    desktop.switch_display(&original)?;
     let mut input = desktop.input_sequence()?;
+    ensure!(desktop.switch_display(&original).is_err());
     ensure!(desktop.input_sequence().is_err() && !held()?);
     input.hold("ctrl").await?;
     input.hold("F8").await?;

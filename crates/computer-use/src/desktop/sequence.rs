@@ -40,8 +40,7 @@ impl Desktop {
     /// desktop cannot use a pointer on another display as an implicit origin.
     pub fn pointer_position(&self) -> Result<Point> {
         let physical = self.native.point()?;
-        self.selected
-            .as_ref()
+        self.selection()
             .map_or(Ok(physical), |d| d.local_point(physical))
     }
 
