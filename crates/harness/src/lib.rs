@@ -1,5 +1,6 @@
 //! Desktop application. Hiding the editor releases surfaces and closes
 //! manual input devices. A paused recording stays in the editor's memory.
+mod account;
 mod audio;
 mod clipboard;
 mod context;
@@ -2787,6 +2788,8 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Operation {
+    /// Manage Skydive account authorization without opening a desktop call.
+    Skydive(account::Args),
     #[command(flatten)]
     Install(cyberhand::install::Command),
     #[command(flatten)]
@@ -2801,6 +2804,7 @@ pub fn run() -> Result<()> {
         command,
     } = Args::parse();
     match command {
+        Some(Operation::Skydive(args)) => return args.run(),
         Some(Operation::Install(command)) => {
             println!("{}", command.run()?);
             return Ok(());
