@@ -1,6 +1,8 @@
 //! Common physical input boundary. Mouse and key events are only issued here,
 //! never by an accessibility target or an untrusted transport command.
 mod capture;
+mod sequence;
+pub use sequence::InputSequence;
 mod stop;
 #[cfg(windows)]
 #[doc(hidden)]
@@ -581,6 +583,7 @@ impl CaptureSource {
 pub struct Desktop {
     native: Native,
     expected: Cell<State>,
+    sequence_active: Cell<bool>,
     selected: Option<Display>,
     smooth_pointer: bool,
     screenshots: Cell<Option<capture::Worker>>,
@@ -594,6 +597,7 @@ impl Desktop {
         let at = native.point()?;
         Ok(Self {
             native,
+            sequence_active: Cell::new(false),
             selected: None,
             smooth_pointer: false,
             screenshots: Cell::new(None),
@@ -913,6 +917,7 @@ impl Desktop {
         Ok(())
     }
     fn down(&self, button: Button) -> Result<Hold<'_>> {
+        ensure!(self.expected.get().buttons == 0, "a drag is already active");
         self.native.button(button, true)?;
         self.expected.set(State {
             buttons: 1 << (button as u8),
@@ -934,19 +939,7 @@ impl Desktop {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
         self.target().await?;
-        #[cfg(windows)]
-        let (source, hold) = (self.native.pointer_window()?, self.down(button)?);
-        #[cfg(target_os = "linux")]
-        let (source, hold) = match &self.native {
-            Native::X11(native) => (native.pointer_window()?, self.down(button)?),
-            Native::Wayland(native) => {
-                // A foreign toplevel reports keyboard focus, not the window
-                // under the pointer. A press can activate a different window.
-                // Pin that focus only after the seat acknowledges the press.
-                let hold = self.down(button)?;
-                (native.keyboard_target()?.0, hold)
-            }
-        };
+        let (source, hold) = self.begin_drag(button)?;
         let start = Instant::now();
         let mut next_window_check = 100;
         let mut previous = points[0];
@@ -1086,6 +1079,24 @@ impl Desktop {
         // Reject an unavailable key before a compositor dialog can
         // change focus or a physical gesture can start.
         let keys = self.gesture_keys(a, modifiers)?;
+        // A tap must never release a key owned by a longer sequence.
+        let owned = self.expected.get();
+        ensure!(keys.iter().all(|&k| !owned.has_key(k)), "key already held");
+        if owned.buttons != 0 {
+            ensure!(
+                matches!(
+                    a,
+                    Action::Move { .. } | Action::Wait { .. } | Action::Press { .. }
+                ),
+                "release the active drag before another gesture"
+            );
+        }
+        if owned.keys != [0; 32] {
+            ensure!(
+                modifiers.is_empty() && !matches!(a, Action::Text { .. } | Action::Hold { .. }),
+                "release the held keys before typing or starting another chord"
+            );
+        }
         #[cfg(target_os = "linux")]
         let added_device = if let Some(n) = self.wayland()
             && !matches!(a, Action::Wait { .. })

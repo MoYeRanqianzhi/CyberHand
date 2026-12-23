@@ -2537,6 +2537,47 @@ fn xvfb_f8() -> Result<impl Fn() -> Result<bool>> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a private Xvfb desktop"]
+async fn desktop_sequence_holds_across_moves_and_releases_on_cancellation() -> Result<()> {
+    use cyberhand_computer_use::desktop::{Action, Button, Desktop};
+    use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+    let _lease = DESKTOP.lock().await;
+    let held = xvfb_f8()?;
+    let (conn, root, _) = xvfb_key(0xffc5)?;
+    let pointer = || Ok::<_, anyhow::Error>(conn.query_pointer(root)?.reply()?);
+    let desktop = Desktop::open()?;
+    let mut input = desktop.input_sequence()?;
+    ensure!(desktop.input_sequence().is_err() && !held()?);
+    input.hold("ctrl").await?;
+    input.hold("F8").await?;
+    ensure!(held()? && pointer()?.mask.contains(KeyButMask::CONTROL));
+    ensure!(input.hold("f8").await.is_err());
+    ensure!(
+        desktop
+            .act(&Action::Press { key: "f8".into() })
+            .await
+            .is_err()
+    );
+    input.release_key("ctrl")?;
+    ensure!(held()? && !pointer()?.mask.contains(KeyButMask::CONTROL));
+    input.drag([96, 108], Button::Left).await?;
+    input.check()?;
+    desktop.act(&Action::Move { at: [124, 136] }).await?;
+    input.check()?;
+    let moved = pointer()?;
+    ensure!(moved.mask.contains(KeyButMask::BUTTON1) && (moved.root_x, moved.root_y) == (124, 136));
+    ensure!(input.release_button(Button::Right).is_err());
+    drop(input);
+    ensure!(!held()? && !pointer()?.mask.contains(KeyButMask::BUTTON1));
+    let mut input = desktop.input_sequence()?;
+    input.hold("F8").await?;
+    input.release()?;
+    ensure!(!held()? && !input.active());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
 async fn synchronous_stop_prevents_input_and_follows_a_remapped_key() -> Result<()> {
     use cyberhand_computer_use::{Computer, Options, config::Stop};
     use x11rb::protocol::xproto::ConnectionExt as _;
