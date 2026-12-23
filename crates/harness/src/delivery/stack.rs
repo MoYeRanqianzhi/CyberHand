@@ -22,7 +22,12 @@ const MAX_NOTICES: usize = 256;
 #[derive(Default)]
 pub(crate) struct Stack {
     notices: Vec<Notice>,
+    // The index addresses the whole stack, including a possible question
+    // after the final notice. It survives hiding, when there is no mapped
+    // surface from which to recover the reader's position.
     index: usize,
+    // A missing notice window can also mean a question is in front.
+    // Remember a hide request separately so a later arrival cannot undo it.
     hidden: bool,
     pub(super) window: Option<Box<Window>>,
 }
@@ -33,6 +38,9 @@ impl Stack {
     }
 
     fn pages(&self, question: bool) -> Pages {
+        // A reply can settle over IPC while the stack is hidden. If the
+        // selected page disappeared, prefer the next notice at its index,
+        // falling back to the new last page at the end of the stack.
         let count = self.notices.len() + usize::from(question);
         Pages {
             count,
@@ -75,6 +83,9 @@ impl App {
     }
 
     pub(crate) fn result_window(&self) -> Option<&Window> {
+        // An unanswered question stays alive behind an older notice.
+        // Prefer the mapped notice for window ID and focus checks or its
+        // keyboard events would be compared with the parked question.
         self.shows.window.as_deref().or(self.delivery.as_ref())
     }
 
@@ -117,6 +128,9 @@ impl App {
     }
 
     pub(crate) fn restore_page(&mut self, events: &ActiveEventLoop, index: usize) -> Result<()> {
+        // History has an independent selection and may own a replay.
+        // Release it before returning to the unread stack so arrows and
+        // audio cannot continue acting on a message no longer in view.
         if self.delivery.as_ref().is_some_and(Window::reviewing) {
             self.delivery = None;
         }
@@ -138,8 +152,13 @@ impl App {
     ) -> Result<()> {
         let hidden = self.shows_hidden();
         let index = self.shows.notices.len();
+        // Hiding applies to this stack only. Once its last item is gone,
+        // the first result of a new task must be able to appear again.
         self.shows.hidden = hidden;
         if wait {
+            // A waiting tool needs a reply channel even if the user has
+            // hidden the stack. Prepare the editor once and defer only the
+            // native surface. Restoring it must not ask a second question.
             let pages = Pages {
                 index,
                 count: index + 1,
@@ -167,8 +186,10 @@ impl App {
             }
             return Ok(());
         }
-        // When a reader is paging through earlier results, add a marker
-        // without pulling the reader back to the newest result.
+        // An untouched latest notice can follow incoming results. Focus,
+        // a scroll offset, or a previous page all indicate active reading.
+        // Test against the old count: after insertion even the old last
+        // page would look like a deliberate step back through the stack.
         let reading =
             self.shows.window.as_ref().is_some_and(|v| {
                 v.focused() || v.page.offset > 0. || v.frame.pages.index + 1 < index
@@ -178,6 +199,8 @@ impl App {
             let target = if reading { self.shows.index } else { index };
             let activate = self.shows.window.as_ref().is_some_and(|v| v.focused());
             if let Err(error) = self.open_page(events, target, activate) {
+                // A failed delivery can be retried by the model. Retaining
+                // its unacknowledged copy would produce duplicate pages.
                 self.shows.notices.pop();
                 self.shows.index = self.shows.index.min(index.saturating_sub(1));
                 return Err(error);
@@ -215,8 +238,10 @@ impl App {
         if let Some(view) = self.result_window_mut().filter(|v| {
             v.visible() && v.frame.pages.index == index && v.frame.pages.top() == pages.top()
         }) {
-            // Changing the number of markers needs only a uniform update.
-            // Keep the surface and any ongoing scroll gesture intact.
+            // Once the strip exists, changing its markers leaves the
+            // document origin intact. Reuse the surface to keep a scroll
+            // drag alive. Crossing the one-page boundary changes both
+            // the text origin and the physical size and needs a remount.
             view.update_strip(pages);
             return if activate { view.focus() } else { Ok(()) };
         }
@@ -228,6 +253,9 @@ impl App {
             .filter(|v| v.waiting() && v.visible())
         {
             if index < self.shows.notices.len() {
+                // A previous notice cannot receive a spoken reply.
+                // Discard an automatic take to prevent an unseen submit.
+                // Hiding pauses a manual take so it can be resumed.
                 question.end_automatic();
                 question.hide()?;
             } else {
@@ -306,7 +334,8 @@ impl App {
     }
 
     // Bulk acknowledgement never sends an answer or cancels a question.
-    // An explicit skip still belongs to that question alone.
+    // The user may only be clearing notices to reach an unfinished reply.
+    // Keep its draft and hidden state, and require a separate skip gesture.
     pub(crate) fn dismiss_all(&mut self, events: &ActiveEventLoop) -> Result<()> {
         if !self.shows.has_notices() {
             return Ok(());

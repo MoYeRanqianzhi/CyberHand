@@ -1453,6 +1453,10 @@ impl App {
                 self.controls.voice() != input::Voice::Unavailable,
             )
         };
+        // Dismiss acts on a visible card. Dismiss-all needs at least one
+        // notice it can clear, even if a question is in front. Keep the
+        // hide gesture bound while the stack is parked so it can be
+        // recovered without taking focus away just to open the tray.
         let dismiss = self.show_visible();
         Scope {
             recording: state,
@@ -1485,8 +1489,10 @@ impl App {
         });
     }
 
-    // Bringing a window back is deliberately free of input side effects.
-    // A focus gesture must not dismiss a question or submit a recording.
+    // The general focus command can recover a question or a parked
+    // stack. The editor shortcut has a narrower target so a user can type
+    // guidance while leaving those cards hidden. Neither action should
+    // dismiss a question or submit a recording.
     fn focus_surface(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.reveal_spoken_question(events)?;
         if let Some(window) = &mut self.delivery

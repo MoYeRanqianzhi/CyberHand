@@ -755,6 +755,9 @@ impl App {
             .filter(|v| v.visible())
             .and_then(|v| v.position());
         status["viewing_message"] = json!(message.is_some());
+        // Keep the same one-based page number across hide and restore.
+        // A historical message has its own stable ID and never changes
+        // which live page a client will recover with `shows` without a page.
         let pages = self.show_pages();
         status["show_count"] = json!(pages.count);
         status["show_index"] = json!((pages.count > 0).then_some(pages.index + 1));
@@ -895,6 +898,9 @@ impl App {
                 }
             }
             Operation::Focus => self.focus_surface(events).map(|_| self.remote_status()),
+            // A repeated IPC request could be a transport retry, so it
+            // cannot serve as the second gesture to skip a question.
+            // An older notice in front of that question is safe to close.
             Operation::Dismiss if self.pending_question() && !self.notice_visible() => {
                 Ok(error("reply_required"))
             }

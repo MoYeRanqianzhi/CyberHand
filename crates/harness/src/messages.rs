@@ -258,6 +258,9 @@ impl Position {
     }
 
     pub fn neighbor(&self, older: bool) -> Option<Self> {
+        // Timeline rows are newest first, while Left means earlier in
+        // time. Reuse this snapshot so an arriving message cannot make
+        // a Left followed by a Right land on a different presentation.
         let index = if older {
             self.index + 1
         } else {
@@ -270,6 +273,9 @@ impl Position {
     }
 
     pub fn label(&self) -> String {
+        // Number in reading order, with the oldest on the left. In the
+        // merged timeline the short ID identifies the source because the
+        // editor stays pinned to the destination of a potential quote.
         let count = self.entries.len();
         let number = count - self.index;
         if self.all {
@@ -730,6 +736,9 @@ impl App {
             remote,
             page,
         } = loaded;
+        // A journal read can finish after typing, a pin switch, or a
+        // fresh presentation. Inserting into the new draft or replacing
+        // its question would apply a stale gesture to a different target.
         let result = if remote.as_ref().is_some_and(|tx| tx.is_closed())
             || self
                 .preview
