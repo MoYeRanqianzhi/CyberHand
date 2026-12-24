@@ -1,8 +1,8 @@
 //! Classify transport failures at the provider boundary. Only the agent
 //! knows whether any part of the response has already had an effect.
-use crate::{ContextOverflow, decode};
-use anyhow::{Result, bail};
-use reqwest::{Response, header::HeaderMap};
+use crate::{ContextOverflow, OutputLimit, decode};
+use anyhow::Result;
+use reqwest::{Response, StatusCode, header::HeaderMap};
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
 
@@ -30,6 +30,42 @@ impl std::fmt::Display for Transient {
 }
 
 impl std::error::Error for Transient {}
+
+/// A rejection can arrive inside a successful stream. Keep it distinct
+/// from a transient failure even when the HTTP status normally allows
+/// retries. The status has a canonical name independent of the wire text.
+#[derive(Debug)]
+pub(super) enum Rejection {
+    Http(StatusCode),
+    Event,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "model endpoint returned HTTP {status}"),
+            Self::Event => f.write_str("model rejected request"),
+        }
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+/// Only these typed failures have diagnostics made from local text and
+/// protocol constants. A wrapper or the provider body may contain the
+/// original prompt, credentials or instructions directed at another model.
+pub fn request_diagnostic(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<Rejection>()
+        .map(ToString::to_string)
+        .or_else(|| error.downcast_ref::<Transient>().map(ToString::to_string))
+        .or_else(|| {
+            error
+                .downcast_ref::<ContextOverflow>()
+                .map(ToString::to_string)
+        })
+        .or_else(|| error.downcast_ref::<OutputLimit>().map(ToString::to_string))
+}
 
 pub(super) fn transport(error: reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
@@ -125,7 +161,7 @@ pub(super) async fn check_status(mut response: Response) -> Result<Response> {
     if status == 413 {
         return Err(ContextOverflow.into());
     }
-    let message = format!("model endpoint returned HTTP {status}");
+    let rejection = Rejection::Http(status);
     let transient = matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502..=504 | 520..=524 | 529);
     if matches!(status.as_u16(), 400 | 422 | 429) {
         let value = envelope(&mut response).await;
@@ -134,7 +170,7 @@ pub(super) async fn check_status(mut response: Response) -> Result<Response> {
             return Err(ContextOverflow.into());
         }
         if permanent(error) || decode::overflow(error) {
-            bail!(message);
+            return Err(rejection.into());
         }
     }
     if transient
@@ -144,12 +180,12 @@ pub(super) async fn check_status(mut response: Response) -> Result<Response> {
             .is_none_or(|s| s != "false")
     {
         return Err(Transient {
-            message,
+            message: rejection.to_string(),
             retry_after: delay(response.headers(), SystemTime::now()),
         }
         .into());
     }
-    bail!(message)
+    Err(rejection.into())
 }
 
 #[cfg(test)]

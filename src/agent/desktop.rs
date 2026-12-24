@@ -361,11 +361,14 @@ fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
 }
 
 // Native and provider errors can contain window text, typed values or HTTP
-// bodies. Only typed input errors and the core's stage identifiers may cross
+// bodies. Only typed diagnostics and the core's stage identifiers may cross
 // this boundary. A count of completed actions is not a rollback guarantee.
 fn failure(error: &anyhow::Error, info: &Value, delegated: bool) -> Output {
     let (code, message) = if let Some(&reason) = error.downcast_ref::<InputError>() {
         (json!(reason), exec::input_failure(reason, true))
+    } else if delegated {
+        let (code, message) = exec::execution_failure(error);
+        (json!(code), message)
     } else {
         let (code, message) = match info["error_code"].as_str() {
             Some("invalid_action") => (
@@ -383,10 +386,6 @@ fn failure(error: &anyhow::Error, info: &Value, delegated: bool) -> Output {
             Some("input_failed") => (
                 "input_failed",
                 "Physical input failed. Check the display and verify any partial effects before retrying.",
-            ),
-            _ if delegated => (
-                "execution_failed",
-                "The delegated desktop task could not finish. Inspect the target before retrying.",
             ),
             _ => (
                 "desktop_failed",
@@ -747,6 +746,13 @@ mod tests {
         let output = failure(&opaque, &json!({}), true).data;
         assert_eq!(output["error_code"], "execution_failed");
         assert!(output.get("executed").is_none());
+        assert!(!output.to_string().contains("private"));
+        let overflow = anyhow::Error::new(cyberhand_model_api::ContextOverflow)
+            .context("private request body");
+        let output = failure(&overflow, &json!({"actions":1}), true).data;
+        assert_eq!(output["error_code"], "model_request_failed");
+        assert_eq!(output["executed"], 1);
+        assert!(output["error"].as_str().unwrap().contains("context window"));
         assert!(!output.to_string().contains("private"));
         let info = json!({"error_code":"screenshot_failed","executed":2,"failed_index":2});
         let output = failure(&opaque, &info, false).data;

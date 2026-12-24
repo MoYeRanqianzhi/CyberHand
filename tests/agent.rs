@@ -4006,6 +4006,49 @@ async fn subagent_history_and_resume_survive_both_checkpoints_and_a_parent_resta
 }
 
 #[tokio::test]
+async fn failed_worker_reports_the_model_error_and_can_resume_without_provider_text() -> Result<()>
+{
+    let p = Peer::new().await?;
+    let proc = p.start(&["parent"], None).await?;
+    let (parent, child, start) = start_worker(
+        &p,
+        p.request().await?,
+        json!({"action":"start","task":"check progress"}),
+    )
+    .await?;
+    parent.calls(&[("wait", json!({}))]).await?;
+    // An HTTP success may still carry a rejection. No part of the
+    // provider message should enter either side of the conversation.
+    child
+        .answer(json!({"error":{"message":"private-provider-text"}}))
+        .await?;
+    let parent = p.request().await?;
+    let failure = parent.last()?;
+    assert_eq!(failure["id"], start["id"]);
+    assert_eq!(failure["session"], start["session"]);
+    assert_eq!(failure["status"], "error");
+    assert_eq!(failure["error"], "model rejected request");
+    assert!(failure["hint"].as_str().unwrap().contains("read"));
+    assert!(!parent.body.to_string().contains("private-provider-text"));
+    let (parent, child, resumed) = start_worker(
+        &p,
+        parent,
+        json!({"action":"start","task":"verify before continuing","resume":start["session"]}),
+    )
+    .await?;
+    assert_ne!(resumed["id"], start["id"]);
+    assert_eq!(resumed["session"], start["session"]);
+    let body = child.body.to_string();
+    assert!(body.contains("model rejected request"));
+    assert!(!body.contains("private-provider-text"));
+    parent.calls(&[("wait", json!({}))]).await?;
+    child.handoff("verified").await?;
+    p.request().await?.handoff("done").await?;
+    end(proc, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn subagent_stop_allows_resume_but_another_parent_cannot_adopt_it() -> Result<()> {
     let p = Peer::new().await?;
     p.configure(json!({"model":"local/main","file_access":"workspace","max_subagents":1}))?;

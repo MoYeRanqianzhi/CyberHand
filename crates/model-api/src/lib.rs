@@ -24,7 +24,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
-pub use retry::Transient;
+pub use retry::{Transient, request_diagnostic};
 use serde::Serialize;
 use serde_json::Value;
 pub use speech::Speech;

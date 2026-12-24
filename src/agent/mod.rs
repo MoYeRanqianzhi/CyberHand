@@ -503,10 +503,14 @@ impl Host {
                     if let Some(message) = self.interaction.as_ref().and_then(|ui| ui.close()) {
                         self.guidance_record(message)?;
                     }
-                    self.log.record(
-                        "failed",
-                        "Run failed. Verify possible partial effects before repeating actions.",
-                    )?;
+                    // A resumed worker needs the same cause its parent saw,
+                    // without replaying a provider's untrusted response.
+                    let cause = cyberhand_model_api::request_diagnostic(&e)
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    self.log.record("failed", &format!(
+                        "Run failed{cause}. Verify possible partial effects before repeating actions."
+                    ))?;
                 }
                 return Err(e);
             }

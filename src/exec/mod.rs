@@ -82,6 +82,20 @@ pub(crate) fn input_failure(reason: InputError, lead: bool) -> String {
     format!("{reason}. {advice} The gesture may be partial. Inspect the result before retrying.")
 }
 
+// A failed inference may follow a successful gesture. Give the delegating
+// model and the next session reader the same reason to inspect the target,
+// even when the underlying failure cannot safely be shown to either.
+pub(crate) fn execution_failure(error: &anyhow::Error) -> (&'static str, String) {
+    let (code, reason) = match cyberhand_model_api::request_diagnostic(error) {
+        Some(reason) => ("model_request_failed", reason),
+        None => ("execution_failed", "Execution ended unexpectedly".into()),
+    };
+    (
+        code,
+        format!("{reason}. Verify the last operation before repeating it."),
+    )
+}
+
 impl<'a> Request<'a> {
     pub fn new(
         model: &Model,
@@ -288,15 +302,14 @@ impl<'a> Request<'a> {
             // uncertainty without copying private provider diagnostics.
             if let Err(error) = &result {
                 // Streaming action lines have no tool response channel.
-                // Retain a typed input diagnosis for the parent and resume,
-                // without persisting transport or remote response contents.
+                // Retain only the local diagnosis for the parent and resume.
                 let message = if let Some(reason) = error.downcast_ref::<InputError>() {
                     out["error_code"] = json!(reason);
                     format!("{reason}. Verify the last operation before repeating it.")
                 } else {
-                    out["error_code"] = json!("execution_failed");
-                    "Execution ended unexpectedly. Verify the last operation before repeating it."
-                        .into()
+                    let (code, message) = execution_failure(error);
+                    out["error_code"] = json!(code);
+                    message
                 };
                 let details = json!({"error_code":out["error_code"],"executed":out["actions"]});
                 if let Err(error) = task.session.record_event("failed", &message, details) {

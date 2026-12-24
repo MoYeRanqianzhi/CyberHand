@@ -115,7 +115,9 @@ impl Job {
         let mut output = match result {
             Ok(Ok(report)) => report,
             Ok(Err(error)) => {
-                Output::data(json!({"status":"error","error":tools::problem(&error)}))
+                let reason = cyberhand_model_api::request_diagnostic(&error)
+                    .unwrap_or_else(|| tools::problem(&error));
+                Output::data(json!({"status":"error","error":reason}))
             }
             Err(e) if e.is_cancelled() => Output::data(json!({"status":"cancelled",
                     "message":"Stopped. Check for partial effects before repeating any action."})),
@@ -251,6 +253,10 @@ impl Host {
             // partial effects before deciding whether to resume.
             output.data["session"] = json!(worker.session);
             output.data["session_log"] = json!(worker.log);
+            if output.data["status"] == "error" {
+                output.data["hint"] =
+                    json!("Use read with session to check partial effects before resuming.");
+            }
             self.log.record_event(
                 "child_result",
                 &output.data.to_string(),

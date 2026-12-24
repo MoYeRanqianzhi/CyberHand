@@ -208,7 +208,7 @@ impl Decoder {
             if super::retry::temporary_event(error) {
                 return Err(super::Transient::new("temporary model service error").into());
             }
-            bail!("model rejected request");
+            return Err(super::retry::Rejection::Event.into());
         }
         match self.api {
             Api::QwenRealtime => self.realtime(v),
@@ -644,7 +644,6 @@ impl Decoder {
                     self.stop = v["delta"]["stop_reason"].as_str().map(str::to_owned);
                 }
                 Some("message_stop") => return self.message_done(),
-                Some("error") => bail!("model rejected request"),
                 _ => {}
             }
             return Ok(());

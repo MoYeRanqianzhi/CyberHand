@@ -1655,7 +1655,9 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         };
         let delivered = receipts(&confirmation);
         ensure!(delivered.len() == 1 && receipts(&retried) == delivered);
-        retry.write_all(b"HTTP/1.1 503 Unavailable\r\nx-should-retry: false\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        // Neither the provider's reason phrase nor its body belongs in
+        // a model prompt or journal. The numeric HTTP status is enough.
+        retry.write_all(b"HTTP/1.1 503 private-phrase\r\nx-should-retry: false\r\nContent-Length: 13\r\nConnection: close\r\n\r\nprivate-value").await?;
         let (mut parent, next) = request(&server).await?;
         ensure!(next["model"] == "lead", "retried a terminal failure");
         let last = next["messages"]
@@ -1668,8 +1670,12 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         ensure!(
             receipt["status"] == "error"
                 && receipt["executed"] == 2
-                && receipt["error_code"] == "execution_failed"
-                && receipt["error"].is_string(),
+                && receipt["error_code"] == "model_request_failed"
+                && receipt["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("HTTP 503"))
+                && !next.to_string().contains("private-phrase")
+                && !next.to_string().contains("private-value"),
             "missing delivery information: {receipt}"
         );
         let finish = (
@@ -1696,7 +1702,8 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
     ensure!(
         saved[0]["executed"] == 2
             && saved[0]["ok"] == false
-            && saved[0]["error_code"] == "execution_failed"
+            && saved[0]["error_code"] == "model_request_failed"
+            && !log.contains("private-")
     );
     let desktop = result["desktop_session"]
         .as_str()
@@ -1710,8 +1717,12 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
     let last = entries.last().unwrap();
     ensure!(
         last["role"] == "failed"
-            && last["details"]["error_code"] == "execution_failed"
+            && last["details"]["error_code"] == "model_request_failed"
             && last["details"]["executed"] == 2
+            && last["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("HTTP 503"))
+            && !actions.contains("private-")
     );
     Ok(())
 }
