@@ -641,6 +641,59 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         assert!(display.reply.send(Ok(Answer::Choice(1))).is_ok());
         let request = peer.request().await?;
         assert_eq!(request.last()?["answer"], "B");
+        // One failed narration must not cause a model to display the
+        // same card twice. Provider call order can differ from UI order.
+        let mut request = request;
+        for names in [["show", "speak"], ["speak", "show"]] {
+            request
+                .calls(&names.map(|name| (name, json!({"text":"visible"}))))
+                .await?;
+            let Some(Event::Present(display)) = events.recv().await else {
+                anyhow::bail!("missing notification")
+            };
+            assert!(!display.wait_for_reply);
+            assert!(display.reply.send(Ok(Answer::ShownWithoutSpeech)).is_ok());
+            request = peer.request().await?;
+            for (item, name) in request
+                .items()
+                .iter()
+                .rev()
+                .filter(|item| item["role"] == "tool")
+                .take(2)
+                .zip(names.into_iter().rev())
+            {
+                let result: Value = serde_json::from_str(item["content"].as_str().unwrap())?;
+                if name == "show" {
+                    assert_eq!(result, json!({"status":"delivered"}));
+                } else {
+                    assert_eq!(result["status"], "failed");
+                    assert!(
+                        result["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("card was displayed")
+                    );
+                }
+            }
+        }
+        request
+            .calls(&[("show", json!({"text":"question","options":["A"]}))])
+            .await?;
+        let request = peer.request().await?;
+        assert!(
+            request.last()?["error"]
+                .as_str()
+                .unwrap()
+                .contains("wait_for_reply")
+        );
+        request.calls(&[("speak", json!({"text":" "} ))]).await?;
+        let request = peer.request().await?;
+        assert!(
+            request.last()?["error"]
+                .as_str()
+                .unwrap()
+                .contains("8192 bytes")
+        );
         control.steer(message("last minute change"))?;
         assert!(control.steer(message("overflow")).is_err());
         request.handoff("obsolete").await?;

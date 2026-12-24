@@ -438,15 +438,16 @@ impl Host {
                         ("show", "speak") | ("speak", "show")
                     )
                 }) && self.interaction.as_ref().is_some_and(|ui| ui.speech);
-                let result = self.present(&calls[..if pair { 2 } else { 1 }]).await;
-                if pair {
-                    let second = match &result {
-                        Ok(out) => Ok(Output::data(out.data.clone())),
-                        Err(error) => Err(anyhow::anyhow!(problem(error))),
-                    };
-                    vec![result, second]
-                } else {
-                    vec![result]
+                let group = &calls[..if pair { 2 } else { 1 }];
+                match self.present(group).await {
+                    Ok(results) => results.into_iter().map(Ok).collect(),
+                    Err(error) => {
+                        let reason = problem(&error);
+                        group
+                            .iter()
+                            .map(|_| Err(anyhow::anyhow!(reason.clone())))
+                            .collect()
+                    }
                 }
             } else if count == 0 {
                 vec![self.exclusive(&calls[0]).await]

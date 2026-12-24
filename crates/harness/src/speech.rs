@@ -26,7 +26,9 @@ pub struct Playback {
     history: Option<mpsc::Sender<PresentationUpdate>>,
     // When a visible question owns the reply, finishing its narration must
     // neither answer it nor create a second prompt.
-    pub receipt: Option<Reply>,
+    // Whether a paired card was actually shown is known only after
+    // window creation. Keep that fact until audio playback completes.
+    pub receipt: Option<(Reply, bool)>,
     pub question: Option<(String, Reply)>,
     pub question_id: String,
     pub finished: bool,
@@ -232,14 +234,16 @@ impl App {
         };
         let failed = result.is_err();
         job.archive(!failed);
-        if let Some(reply) = job.receipt.take() {
+        if let Some((reply, shown)) = job.receipt.take() {
             // Avoid forwarding an HTTP error body, local device details or
             // provider configuration to an unrelated main model.
-            let _ = reply.send(
-                result
-                    .map(|()| Answer::Delivered)
-                    .map_err(|_| anyhow!("speech playback failed")),
-            );
+            let _ = reply.send(match result {
+                Ok(()) => Ok(Answer::Delivered),
+                Err(_) if shown => Ok(Answer::ShownWithoutSpeech),
+                Err(_) => Err(anyhow!(
+                    "Speech playback failed. Use show if the message is still needed."
+                )),
+            });
         }
         if job.question.is_some() {
             job.finished = true;

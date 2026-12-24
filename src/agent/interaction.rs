@@ -177,6 +177,9 @@ impl Presented {
 
 pub enum Answer {
     Delivered,
+    /// A noninteractive show/speak pair has two independent effects.
+    /// The card is already visible, so only narration can be retried.
+    ShownWithoutSpeech,
     Cancelled,
     Choice(usize),
     Text(String),
@@ -296,7 +299,7 @@ impl PendingPresentation {
                     // The UI may enqueue both receipts between the two
                     // polls of this select. Commit them before the answer.
                     self.drain(log)?;
-                    return answer.context("presentation closed")?;
+                    return answer.context("Presentation closed before confirmation. Delivery is uncertain.")?;
                 }
             }
         }
@@ -841,7 +844,7 @@ impl Host {
 
     /// A visual question and its narration in the same turn share one
     /// reply. Separate tool receipts still match the provider's call IDs.
-    pub(super) async fn present(&mut self, calls: &[ToolCall]) -> Result<Output> {
+    pub(super) async fn present(&mut self, calls: &[ToolCall]) -> Result<Vec<Output>> {
         let ui = self
             .interaction
             .as_mut()
@@ -911,17 +914,36 @@ impl Host {
         };
         let answer = ui.presentation.insert(pending).receive(&mut self.log).await;
         let pending = ui.presentation.take().expect("pending presentation");
-        if let Some(question) = pending.question {
+        let result = if let Some(question) = pending.question {
             if let Some(sharing) = &ui.live_screen {
                 sharing.send_replace(true);
             }
-            return self.answer(&question, answer?);
-        }
-        let data = match answer? {
-            Answer::Delivered => json!({"status":"delivered"}),
-            Answer::Cancelled => json!({"status":"cancelled"}),
-            _ => bail!("invalid presentation reply"),
+            self.answer(&question, answer?)?
+        } else {
+            match answer? {
+                Answer::ShownWithoutSpeech if calls.len() == 2 => {
+                    // Keep the provider's order even if speak came first.
+                    // Reporting two failures can cause duplicate cards.
+                    return Ok(calls.iter().map(|call| {
+                        if call.name == "show" {
+                            Output::data(json!({"status":"delivered"}))
+                        } else {
+                            Output::data(json!({"status":"failed","error":"Speech failed. The paired card was displayed."}))
+                        }
+                    }).collect());
+                }
+                Answer::Delivered => Output::data(json!({"status":"delivered"})),
+                Answer::Cancelled => Output::data(json!({"status":"cancelled"})),
+                _ => bail!("Expected delivery confirmation or cancellation."),
+            }
         };
-        Ok(Output::data(data))
+        // A paired question has a single answer. Only duplicate the
+        // small receipt, never a voice attachment or a journal entry.
+        if calls.len() == 2 {
+            let second = Output::data(result.data.clone());
+            Ok(vec![result, second])
+        } else {
+            Ok(vec![result])
+        }
     }
 }

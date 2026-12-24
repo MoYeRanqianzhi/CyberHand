@@ -1666,6 +1666,7 @@ impl App {
             history,
         } = presentation;
         let shown = card.is_some();
+        let narrated = speech.is_some();
         self.engine.playback = None;
         if let Some(text) = speech {
             let started = self
@@ -1680,13 +1681,15 @@ impl App {
                     if wait_for_reply {
                         job.question = Some((text, reply));
                     } else {
-                        job.receipt = Some(reply);
+                        job.receipt = Some((reply, false));
                     }
                     self.sync_tray();
                     return Ok(());
                 }
                 if !wait_for_reply {
-                    let _ = reply.send(Err(anyhow!("cannot start speech")));
+                    let _ = reply.send(Err(anyhow!(
+                        "Speech could not start. Use show to display the message."
+                    )));
                     return Ok(());
                 }
                 // A failed device or thread startup must leave the user
@@ -1710,7 +1713,7 @@ impl App {
             .map(|path| {
                 thumbnail::picture(path)
                     .map(Arc::new)
-                    .context("cannot preview image")
+                    .context("Image preview failed. Use a supported image or attach it in files.")
             })
             .transpose();
         match photo.and_then(|photo| {
@@ -1749,7 +1752,11 @@ impl App {
                     view.reply = Some(reply);
                     view.question = Some((uuid::Uuid::new_v4().to_string(), card));
                 } else if let Some(job) = &mut self.engine.playback {
-                    job.receipt = Some(reply);
+                    job.receipt = Some((reply, true));
+                } else if narrated {
+                    // Speech can fail to start before a playback job
+                    // exists. The visible card still counts as delivered.
+                    let _ = reply.send(Ok(Answer::ShownWithoutSpeech));
                 } else {
                     let _ = reply.send(Ok(Answer::Delivered));
                 }
