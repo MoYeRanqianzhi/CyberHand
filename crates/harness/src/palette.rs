@@ -1458,6 +1458,52 @@ mod tests {
     }
 
     #[test]
+    fn parked_audio_keeps_the_command_and_caret_in_the_text_editor() {
+        use crate::{audio::State, input::Voice, render::Frame};
+        let controls = Controls::default();
+        let mut line = Line::new(624, 1.);
+        let mut frame = Frame {
+            scale: 1.,
+            ..Frame::default()
+        };
+        for voice in [Voice::Native, Voice::Dictation] {
+            let mut input = Input::default();
+            input.set_voice(voice);
+            assert!(input.inline_commands());
+            assert!(input.toggle_voice());
+            input.set_voice_seconds(7);
+            assert!(!input.inline_commands());
+            assert!(input.toggle_voice());
+            assert_eq!(input.device_state(), State::Paused);
+            assert!(input.inline_commands());
+
+            // The same glyphs and caret as a fresh text editor, with only
+            // the heading and matching rows in the separate popup.
+            input.replace("/settings");
+            line.layout(&input, &mut frame);
+            let mut plain = Input::default();
+            plain.replace("/settings");
+            let mut reference = Frame {
+                scale: 1.,
+                ..Frame::default()
+            };
+            let mask = line.mask.clone();
+            line.layout(&plain, &mut reference);
+            assert_eq!(frame.caret, reference.caret);
+            assert_eq!(mask, line.mask);
+            let panel = Panel::query(&controls, input.task, input.command().unwrap());
+            assert!(matches!(panel.caption, Caption::Heading));
+            assert_eq!(panel.accept(), Some(Command::Settings));
+            input.set_command("");
+            assert!(input.toggle_voice());
+            assert_eq!(input.recording(), State::Paused);
+            if voice == Voice::Native {
+                assert_eq!(input.voice_seconds(), Some(7));
+            }
+        }
+    }
+
+    #[test]
     fn spoken_command_caret_stays_fixed_as_candidates_filter_and_scroll() {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             let mut line = Line::new(600, scale);

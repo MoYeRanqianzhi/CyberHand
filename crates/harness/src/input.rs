@@ -688,10 +688,17 @@ impl Input {
         };
     }
 
+    /// A parked take keeps the recorder paused, but the visible text field
+    /// owns typing again. Only a voice strip or active dictation needs a
+    /// separate command line to protect the recording or its transcript.
+    pub fn inline_commands(&self) -> bool {
+        self.mode == Mode::Text
+    }
+
     /// A pasted absolute file path belongs to the draft. Check only the
     /// first token because command arguments can contain provider/model IDs.
     pub fn command(&self) -> Option<&str> {
-        if self.mode != Mode::Text
+        if !self.inline_commands()
             || self.literal
             || !self.pending.is_empty()
             || !self.files.is_empty()

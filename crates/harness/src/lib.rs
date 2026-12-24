@@ -956,9 +956,7 @@ impl Preview {
                     }
                     Key::Character("/")
                         if !key.repeat
-                            && (self.input.device_state() != audio::State::Off
-                                || self.input.native()
-                                || self.modifiers.control_key()) =>
+                            && (!self.input.inline_commands() || self.modifiers.control_key()) =>
                     {
                         self.start_picker("/");
                         return Ok(());
