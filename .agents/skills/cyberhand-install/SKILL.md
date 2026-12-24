@@ -8,18 +8,18 @@ license: MIT
 
 For updates, keep the existing method and components. For guides alone, skip to [Skills](#skills). For a new install, download and inspect the matching script.
 
-- Windows x64 (SSE3, CX16, LAHF/SAHF) — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/install.ps1) with the commands below installs to `%USERPROFILE%\.local\bin`.
-- Linux x64 glibc — [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/install.sh) installs to `~/.local/bin`.
+- Windows x64 (SSE3, CX16, LAHF/SAHF) — [install.ps1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/install.ps1) with the commands below installs to `%USERPROFILE%\.local\bin`.
+- Linux x64 glibc — [install.sh](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/install.sh) installs to `~/.local/bin`.
 
 | Install | PowerShell | Linux | npm / Cargo | Commands |
 | --- | --- | --- | --- | --- |
-| CLI | `.\install.ps1 cli -Version v0.1.0-alpha.10 -Dir "$HOME\.local\bin"` | `sh install.sh cli --version v0.1.0-alpha.10` | `cyberhand-cli` | `cyberhand`, `ch` |
-| Harness | `.\install.ps1 harness -Version v0.1.0-alpha.10 -Dir "$HOME\.local\bin"` | `sh install.sh harness --version v0.1.0-alpha.10` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
-| Both (default) | `.\install.ps1 both -Version v0.1.0-alpha.10 -Dir "$HOME\.local\bin"` | `sh install.sh both --version v0.1.0-alpha.10` | `cyberhand` | All four |
+| CLI | `.\install.ps1 cli -Version v0.1.0-alpha.11 -Dir "$HOME\.local\bin"` | `sh install.sh cli --version v0.1.0-alpha.11` | `cyberhand-cli` | `cyberhand`, `ch` |
+| Harness | `.\install.ps1 harness -Version v0.1.0-alpha.11 -Dir "$HOME\.local\bin"` | `sh install.sh harness --version v0.1.0-alpha.11` | `cyberhand-harness` | `cyberhand-harness`, `chh` |
+| Both (default) | `.\install.ps1 both -Version v0.1.0-alpha.11 -Dir "$HOME\.local\bin"` | `sh install.sh both --version v0.1.0-alpha.11` | `cyberhand` | All four |
 
 Scripts verify SHA-256, select the highest supported x86-64 level and leave PATH unchanged. Use `-Dir DIR` or `--dir DIR` for a custom directory. Use `-Force` or `--force` only for a known CyberHand upgrade. Check PATH for conflicts and verify matching `--version` output for each program and alias.
 
-When upgrading from an earlier alpha, flag obsolete language `api` values. Replace `chat` with `openai-completions`, `openai` with `openai-responses`, and `anthropic` with `anthropic-messages`. Leave `type` unchanged. For dedicated speech models, check the [speech protocols](https://github.com/MoYeRanqianzhi/CyberHand/blob/v0.1.0-alpha.10/README.md#选择转写和播报模型).
+When upgrading from an earlier alpha, flag obsolete language `api` values. Replace `chat` with `openai-completions`, `openai` with `openai-responses`, and `anthropic` with `anthropic-messages`. Leave `type` unchanged. For dedicated speech models, check the [speech protocols](https://github.com/MoYeRanqianzhi/CyberHand/blob/v0.1.0-alpha.11/README.md#选择转写和播报模型).
 
 ## Downloads
 
@@ -27,16 +27,16 @@ For another [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases
 
 | Binary | Baseline | SSE4.2+ | AVX2+ | AVX-512+ |
 | --- | --- | --- | --- | --- |
-| Windows CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-windows-x64.exe) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-windows-x64-v2.exe) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-windows-x64-v3.exe) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-windows-x64-v4.exe) |
-| Windows Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-windows-x64.exe) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-windows-x64-v2.exe) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-windows-x64-v3.exe) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-windows-x64-v4.exe) |
-| Linux CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-linux-x64-v4) |
-| Linux Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-harness-linux-x64-v4) |
+| Windows CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-windows-x64.exe) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-windows-x64-v2.exe) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-windows-x64-v3.exe) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-windows-x64-v4.exe) |
+| Windows Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-windows-x64.exe) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-windows-x64-v2.exe) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-windows-x64-v3.exe) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-windows-x64-v4.exe) |
+| Linux CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-linux-x64-v4) |
+| Linux Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-harness-linux-x64-v4) |
 
-Offline, put [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/SHA256SUMS), the selected binaries and the [Windows](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-cpu-windows-x64.exe) or [Linux](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/cyberhand-cpu-linux-x64) CPU detector from one release together. Supply the tag and `-From DIR` or `--from DIR`. Without a detector, use v1. For manual installs, verify hashes before running anything, use the detector's reported level, restore the command names (keep `.exe` on Windows), set execute permission on Linux and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/LICENSE.txt)
+Offline, put [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/SHA256SUMS), the selected binaries and the [Windows](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-cpu-windows-x64.exe) or [Linux](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/cyberhand-cpu-linux-x64) CPU detector from one release together. Supply the tag and `-From DIR` or `--from DIR`. Without a detector, use v1. For manual installs, verify hashes before running anything, use the detector's reported level, restore the command names (keep `.exe` on Windows), set execute permission on Linux and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/LICENSE.txt)
 
 ### Windows shortcut icon
 
-For a custom shortcut, download [CyberHand.ico](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/CyberHand.ico) and [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.10/SHA256SUMS) from the same release. All CPU levels share one icon. Compare the hash from `Get-FileHash .\CyberHand.ico -Algorithm SHA256` with the `CyberHand.ico` entry. If the release lacks the icon or the checksum is missing or differs, leave the shortcut unchanged.
+For a custom shortcut, download [CyberHand.ico](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/CyberHand.ico) and [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.11/SHA256SUMS) from the same release. All CPU levels share one icon. Compare the hash from `Get-FileHash .\CyberHand.ico -Algorithm SHA256` with the `CyberHand.ico` entry. If the release lacks the icon or the checksum is missing or differs, leave the shortcut unchanged.
 
 Keep the verified file at a stable path such as `%LOCALAPPDATA%\CyberHand\CyberHand.ico`. In the shortcut's **Properties → Shortcut → Change Icon**, select that file. The installer skips it and the Harness tray draws its own icon.
 
@@ -45,7 +45,7 @@ Keep the verified file at a stable path such as `%LOCALAPPDATA%\CyberHand\CyberH
 Replace `PACKAGE` with one name from the table. Use `cyberhand` for both programs. Version `0.0.0-alpha.0` contains only documentation.
 
 - npm — `npm i -g --include=optional --allow-scripts=PACKAGE PACKAGE@next` selects the CPU level automatically.
-- Cargo — `cargo install --locked --version 0.1.0-alpha.10 PACKAGE`. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
+- Cargo — `cargo install --locked --version 0.1.0-alpha.11 PACKAGE`. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
 - From source, run `cargo install --locked --path crates/bundle --target-dir target` for both. Use `--path .` for CLI or `--path crates/harness` for Harness alone.
 
 After Cargo, run `cyberhand install-aliases` or `cyberhand-harness install-aliases` for Harness alone. Scripts and npm already create aliases.
@@ -57,7 +57,7 @@ Run `ch skill install cli`, `chh skill install harness` or `ch skill install bot
 Without CyberHand, keep only the requested guide names.
 
 ```sh
-npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.10/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
+npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.11/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
 ```
 
 <details>
