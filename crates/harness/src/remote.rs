@@ -41,6 +41,10 @@ pub enum Switch {
 #[derive(clap::Subcommand, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Operation {
+    // The public command is nested under owner-voice. Only the request
+    // to open a window needs IPC, never the recording or its Base64.
+    #[command(skip)]
+    OwnerRecorder,
     /// Read effective settings and task state without opening the editor.
     Status,
     /// Reload settings in the running instance without changing focus.
@@ -674,21 +678,22 @@ impl App {
         };
         // An open endpoint can still be negotiating the input format or
         // draining old packets. Only accepted samples make a take usable.
-        let (recorder, ready, live_audio) =
-            if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take()) {
-                (view.recording(), view.recording_ready(), view.live_audio())
-            } else {
-                let editor = self
-                    .preview
-                    .as_ref()
-                    .map(|v| &v.recorder)
-                    .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
-                (
-                    input.device_state(),
-                    editor.is_some_and(|r| r.snapshot().ready),
-                    editor.is_some_and(audio::Recorder::live_audio),
-                )
-            };
+        let (recorder, ready, live_audio) = if let Some(owner) = &self.owner {
+            owner.recording()
+        } else if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take()) {
+            (view.recording(), view.recording_ready(), view.live_audio())
+        } else {
+            let editor = self
+                .preview
+                .as_ref()
+                .map(|v| &v.recorder)
+                .or_else(|| self.resources.as_ref().map(|r| &r.recorder));
+            (
+                input.device_state(),
+                editor.is_some_and(|r| r.snapshot().ready),
+                editor.is_some_and(audio::Recorder::live_audio),
+            )
+        };
         let recording = match recorder {
             audio::State::Off => "off",
             audio::State::Listening => "listening",
@@ -728,6 +733,7 @@ impl App {
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
+            "owner_recorder":self.owner.is_some(),
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
@@ -786,6 +792,24 @@ impl App {
         // winit reaches about_to_wait. Report a state that is already
         // usable, including any conflicts in its newly active shortcuts.
         self.sync_shortcuts();
+        if self.owner.is_some()
+            && !matches!(
+                operation,
+                Operation::Status
+                    | Operation::OwnerRecorder
+                    | Operation::Focus
+                    | Operation::Hide
+                    | Operation::HideAll
+                    | Operation::ForceStop
+                    | Operation::VoiceWake {
+                        value: Switch::Off,
+                        ..
+                    }
+            )
+        {
+            let _ = answer.send(error("busy"));
+            return;
+        }
         if self.snip.is_some() {
             match operation {
                 Operation::Status
@@ -808,6 +832,12 @@ impl App {
             }
         }
         let response = match operation {
+            Operation::OwnerRecorder if self.owner_busy() => Ok(error("busy")),
+            Operation::OwnerRecorder => self.open_owner(events).map(|_| self.remote_status()),
+            Operation::ForceStop if self.owner.is_some() => {
+                self.close_owner();
+                Ok(self.control_state(Operation::ForceStop))
+            }
             Operation::Messages {
                 id,
                 before,
@@ -968,6 +998,7 @@ impl App {
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
             Focus
+            | OwnerRecorder
             | Hide
             | HideAll
             | Dismiss

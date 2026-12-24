@@ -1,6 +1,9 @@
 //! The reference is a separate opt-in setting. Ordinary app reloads, status
 //! replies and copies of a draft must never carry the recording. Only the
 //! selected agent worker reads it when admitting a new audio-capable turn.
+mod editor;
+pub use editor::Editor;
+
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand::{agent::interaction::Interaction, model_api::speech::recording_pcm};
@@ -183,6 +186,8 @@ pub enum Action {
     /// Inspect presence, enablement and duration without printing audio.
     #[default]
     Status,
+    /// Open the recorder in the running Harness. The microphone stays off until Record.
+    Record,
     /// Save and enable your recorded 16 kHz mono PCM16 WAV. Use - for Base64 on stdin.
     Set { file: PathBuf },
     /// Use the saved sample on subsequent audio-capable requests.
@@ -199,6 +204,7 @@ fn apply(action: Action) -> Result<Status> {
     let home = cyberhand_config::home()?;
     let edit = match action {
         Action::Status => return status(&home),
+        Action::Record => unreachable!("the recording surface belongs to the desktop process"),
         Action::Set { file } => {
             let wav = if file == Path::new("-") {
                 let mut input = Zeroizing::new(String::new());
@@ -220,6 +226,9 @@ fn apply(action: Action) -> Result<Status> {
 }
 
 pub fn command(action: Action) -> Result<()> {
+    if matches!(action, Action::Record) {
+        return crate::remote::call(crate::remote::Operation::OwnerRecorder);
+    }
     match apply(action) {
         Ok(info) => {
             let mut result = serde_json::to_value(info)?;

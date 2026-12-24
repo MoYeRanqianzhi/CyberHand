@@ -127,6 +127,10 @@ impl Controls {
             .into(),
             ..Item::new(tr("选择麦克风", "Choose microphone"), Command::Microphones)
         });
+        rows.push(Item {
+            hint: tr("声音样本", "Voice sample").into(),
+            ..Item::new(tr("认主", "Owner voice"), Command::OwnerVoice)
+        });
         for (label, enabled, setting) in [
             (
                 tr("发送后保留浮窗", "Keep open after sending"),

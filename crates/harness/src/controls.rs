@@ -208,6 +208,7 @@ pub enum Command {
     Shortcuts,
     SettingsBack,
     Microphones,
+    OwnerVoice,
     Showcase,
     Capture(Shortcut, Option<Chord>),
     Apply(Setting, bool),
@@ -755,6 +756,14 @@ impl Controls {
                 "mic",
                 self.tr("选择麦克风", "Choose microphone"),
                 Microphones,
+            ),
+            (
+                "owner-voice",
+                self.tr(
+                    "认主，录制或管理声音样本",
+                    "Record or manage your voice sample",
+                ),
+                OwnerVoice,
             ),
             (
                 "show",

@@ -626,6 +626,47 @@ fn highlight(base: vec4f, d: f32, top: f32, chosen: bool) -> vec4f {
     return mix(base, lens, select(.5, 1., chosen));
 }
 
+// The recorder uses the same sampled or live lens and adaptive glyphs as
+// the menu. The meter is actual captured PCM. Never animate fake speech
+// when waiting for a device or looking at a paused recording.
+fn ownerVoice(q: vec2f, base: vec4f) -> vec4f {
+    var layer = base;
+    let local = q - vec2f(select(244.,210.,u.exhibit.z>.5),169.);
+    if abs(local.x) < 80. && abs(local.y) < 22. {
+        layer = waveform(local, layer);
+    }
+    let started = u.voice != 4.;
+    let recording = u.voice == 2.;
+    if u.exhibit.z > .5 && abs(q.y-215.) < 23. {
+        let center = select(244., 99., started);
+        let half = select(96., 69., started);
+        let pt = q - vec2f(center, 215.);
+        let d = box(pt, vec2f(half,18.),18.);
+        let accent = mix(vec3f(.16,.85,1.),vec3f(.66,.47,.98),clamp(.5+.5*pt.x/half,0.,1.));
+        layer = coat(layer, accent, .15*inside(d)+.4*bell((d+.65)/.95));
+        if !started {
+            let key = box(pt-vec2f(41.5,0.),vec2f(27.,10.5),6.);
+            layer = coat(layer,vec3f(.88,.95,1.),.10*inside(key)+.30*bell((key+.5)/.65));
+        }
+        if recording {
+            let dot = length(pt+vec2f(half-18.,0.))-3.6;
+            layer = coat(layer,vec3f(1.,.33,.39),inside(dot));
+            layer = coat(layer,vec3f(1.,.84,.88),.7*bell((dot+.3)/.7));
+        }
+        if u.exhibit.y > .5 {
+            let save = q - vec2f(379.,215.);
+            let sd = box(save, vec2f(79.,18.),18.);
+            layer = coat(layer, vec3f(.28,.78,1.),.18*inside(sd)+.38*bell((sd+.6)/.95));
+        }
+    }
+    if u.gesture.z > 0. {
+        let point = q - u.gesture.xy;
+        let h = select(14.,18.,u.gesture.y>200.);
+        layer = highlight(layer,box(point,vec2f(u.gesture.z,h),h),clamp(.5-point.y/(2.*h),0.,1.),true);
+    }
+    return layer;
+}
+
 // The result image uses a 416 × 156 viewport. The swatches change the
 // preview locally, preserving the original texture and its aspect ratio.
 fn showcase(q: vec2f, base: vec4f) -> vec4f {
@@ -919,7 +960,9 @@ fn details(frag: vec2f) -> vec4f {
     let submit = (exhibit || (result && u.gesture.x > 0.)) && all(abs(buttonPoint) < vec2f(56., 23.));
     // Lower the visual weight of captions and key hints equally on the
     // composited and sampled paths. Keep the question at full strength.
-    let secondary = exhibit && (q.y < 208. || q.y > 374.);
+    let owner = u.exhibit.x == 0. && u.gesture.w < 0.;
+    let secondary = (exhibit && (q.y < 208. || q.y > 374.))
+        || (owner && (q.y > 239. || (q.y > 56. && q.y < 91. && q.x < 360.)));
     let coverage = textureLoad(ink, vec2i(pixel), 0).r * select(1., .80, secondary);
     if mask {
         if submit { return vec4f(0.); }
@@ -943,7 +986,9 @@ fn details(frag: vec2f) -> vec4f {
     var layer = polishedRim(vec4f(split, 1.) * select(.88, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
     layer = resolveGlass(layer, uv, inside(d));
-    if result {
+    if owner {
+        layer = ownerVoice(q, layer);
+    } else if result {
         if submit { return submitButton(buttonPoint, frag, layer); }
         layer = resultCard(q, layer);
     } else if exhibit {

@@ -131,16 +131,21 @@ impl Speaker {
 }
 
 // The system audio engine converts the selected capture endpoint into one
-// signed 16-bit voice channel. Limit a take to ten minutes (19.2 MB). The
+// signed 16-bit voice channel. Limit a chat take to ten minutes (19.2 MB). The
 // vector reserves once on the worker and touches pages only as they fill.
 pub const RATE: usize = 16_000;
 const LIMIT: usize = RATE * 600;
+// A local reference has no chat or wake timeout. The 32-bit RIFF length
+// includes the remaining 36 header bytes and two bytes per sample.
+const WAV_SAMPLES: usize = (u32::MAX as usize - 36) / 2;
 const BLOCK: usize = RATE / 100;
 pub const BARS: usize = 32;
 const HISTORY: usize = 128;
 
 struct Meter {
     samples: AtomicUsize,
+    limit: usize,
+    exhausted: AtomicBool,
     // Only explicitly configured live dictation has an audio consumer.
     // The PCM itself remains authoritative for retry and export.
     dictation: Option<mpsc::Sender<(usize, Packet)>>,
@@ -153,6 +158,8 @@ impl Default for Meter {
     fn default() -> Self {
         Self {
             samples: AtomicUsize::new(0),
+            limit: LIMIT,
+            exhausted: AtomicBool::new(false),
             dictation: None,
             levels: std::array::from_fn(|_| AtomicU32::new(0)),
         }
@@ -192,8 +199,8 @@ struct Take {
 
 impl Drop for Take {
     fn drop(&mut self) {
-        // The buffer never shrinks or reallocates. No samples have ever
-        // occupied the spare capacity, so do not fault those pages in.
+        // Only the initialized region has held samples. Avoid faulting in
+        // spare pages just to clear them.
         self.pcm.as_mut_slice().zeroize();
     }
 }
@@ -201,7 +208,11 @@ impl Drop for Take {
 impl Take {
     fn new(meter: Arc<Meter>) -> Result<Self> {
         let mut pcm = Vec::new();
-        pcm.try_reserve_exact(LIMIT)?;
+        pcm.try_reserve_exact(if meter.limit == LIMIT {
+            LIMIT
+        } else {
+            RATE * 30
+        })?;
         Ok(Self {
             pcm,
             meter,
@@ -250,7 +261,25 @@ impl Take {
             return;
         }
         let start = self.pcm.len();
-        let count = frames.min(LIMIT - start);
+        let count = frames.min(self.meter.limit - start);
+        if self.meter.limit == WAV_SAMPLES && start + count > self.pcm.capacity() {
+            // Explicitly wipe each old allocation on growth. Allocation
+            // failure stops capture instead of silently dropping packets.
+            let capacity = self
+                .pcm
+                .capacity()
+                .saturating_mul(2)
+                .max(start + count)
+                .min(WAV_SAMPLES);
+            let mut grown = Vec::new();
+            if grown.try_reserve_exact(capacity).is_err() {
+                self.meter.exhausted.store(true, Ordering::Release);
+                return;
+            }
+            grown.extend_from_slice(&self.pcm);
+            self.pcm.as_mut_slice().zeroize();
+            self.pcm = grown;
+        }
         match packet {
             Some(samples) => self.pcm.extend_from_slice(&samples[..count]),
             None => self.pcm.resize(start + count, 0),
@@ -293,7 +322,7 @@ impl Take {
     }
 
     fn full(&self) -> bool {
-        self.pcm.len() == LIMIT
+        self.pcm.len() == self.meter.limit || self.meter.exhausted.load(Ordering::Acquire)
     }
 }
 
@@ -576,7 +605,7 @@ fn listen(take: &mut Option<Take>, interval: &Interval) -> Result<()> {
         // A wake recording only reserves its shorter automatic limit.
         // Extend it on the first manual resume, wiping the old allocation
         // instead of leaving a copy behind after a Vec reallocation.
-        if take.pcm.capacity() < LIMIT {
+        if take.meter.limit == LIMIT && take.pcm.capacity() < LIMIT {
             let mut longer = Take::new(take.meter.clone())?;
             longer.pcm.extend_from_slice(&take.pcm);
             *take = longer;
@@ -599,6 +628,7 @@ pub enum State {
 #[derive(Default)]
 pub struct Recorder {
     device: Option<String>,
+    reference: bool,
     inbox: Option<Arc<Inbox>>,
     worker: Option<std::thread::JoinHandle<()>>,
     meter: Option<Arc<Meter>>,
@@ -614,8 +644,18 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// A reference is only exported to local storage. Do not initialize
+    /// a live upload, a wake detector or a transcription route here.
+    pub fn reference(device: Option<String>) -> Self {
+        let mut recorder = Self::default();
+        recorder.device = device;
+        recorder.reference = true;
+        recorder
+    }
+
     pub fn from_wake(take: WakeTake, device: Option<&str>) -> Self {
         Self {
+            reference: false,
             device: device.map(str::to_owned),
             meter: Some(take.meter.clone()),
             wake: Some(take),
@@ -632,6 +672,9 @@ impl Recorder {
     }
 
     pub fn configure(&mut self, controls: &crate::Controls, sharing: bool) {
+        if self.reference {
+            return;
+        }
         self.select(controls.app.microphone.as_deref());
         self.online = controls.streaming_asr();
         self.route = controls.live_audio();
@@ -723,6 +766,9 @@ impl Recorder {
         }
         if self.meter.is_none() {
             let mut meter = Meter::default();
+            if self.reference {
+                meter.limit = WAV_SAMPLES;
+            }
             if let Some(service) = &self.online {
                 let (tx, live) = service.start()?;
                 meter.dictation = Some(tx);
@@ -732,7 +778,8 @@ impl Recorder {
         }
         let meter = self.meter.as_ref().unwrap();
         ensure!(
-            meter.samples.load(Ordering::Acquire) < LIMIT,
+            meter.samples.load(Ordering::Acquire) < meter.limit
+                && !meter.exhausted.load(Ordering::Acquire),
             "recording limit reached"
         );
         let mut interval = Interval::new(meter.clone(), self.device.clone())?;
@@ -781,7 +828,7 @@ impl Recorder {
         let samples = meter.samples.load(Ordering::Acquire);
         Snapshot {
             failed,
-            full: samples == LIMIT,
+            full: samples == meter.limit || meter.exhausted.load(Ordering::Acquire),
             ready: samples != 0,
             seconds: (samples / RATE) as u64,
             bars: if self.active.is_some() || self.automatic() {
@@ -956,6 +1003,7 @@ mod tests {
         let meter = Arc::<Meter>::default();
         let mut take = Take::new(meter.clone())?;
         let mut recorder = Recorder {
+            reference: false,
             meter: Some(meter.clone()),
             wake: None,
             live: None,
@@ -995,6 +1043,7 @@ mod tests {
         // an unsolicited Listen or clear a partially recorded take.
         let inbox = Arc::<Inbox>::default();
         let mut recorder = Recorder {
+            reference: false,
             device: None,
             wake: None,
             live: None,
@@ -1066,6 +1115,7 @@ mod tests {
         let mut take = Take::new(meter.clone())?;
         take.append(Some(&[1, -2, i16::MAX]), 3);
         let mut recorder = Recorder {
+            reference: false,
             meter: Some(meter.clone()),
             wake: None,
             live: None,
@@ -1091,6 +1141,23 @@ mod tests {
         assert_eq!(&data[..12], b"RIFF\x2a\0\0\0WAVE");
         assert_eq!(&data[24..28], &16000u32.to_le_bytes());
         assert_eq!(&data[36..], b"data\x06\0\0\0\x01\0\xfe\xff\xff\x7f");
+        Ok(())
+    }
+
+    #[test]
+    fn local_reference_grows_past_chat_limit_without_attaching_a_service() -> Result<()> {
+        let meter = Arc::new(Meter {
+            limit: WAV_SAMPLES,
+            ..Meter::default()
+        });
+        let mut take = Take::new(meter)?;
+        take.append(Some(&[11]), 1);
+        take.append(None, LIMIT);
+        take.append(Some(&[22]), 1);
+        assert!(!take.full());
+        assert_eq!((take.pcm[0], take.pcm[LIMIT + 1]), (11, 22));
+        assert_eq!(take.meter.samples.load(Ordering::Acquire), LIMIT + 2);
+        assert!(take.upload.is_none() && take.meter.dictation.is_none());
         Ok(())
     }
 

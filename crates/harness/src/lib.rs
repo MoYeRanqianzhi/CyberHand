@@ -818,7 +818,12 @@ impl Preview {
                     Key::Named(NamedKey::ArrowRight) if plain => {
                         if matches!(
                             self.panel.accept(),
-                            Some(Command::Shortcuts | Command::Capture(..) | Command::Microphones)
+                            Some(
+                                Command::Shortcuts
+                                    | Command::Capture(..)
+                                    | Command::Microphones
+                                    | Command::OwnerVoice
+                            )
                         ) {
                             self.choose();
                         }
@@ -1259,6 +1264,7 @@ impl Activation {
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
+    owner: Option<owner::Editor>,
     #[cfg(target_os = "linux")]
     unmapping: Option<Arc<Window>>,
     parked: Input,
@@ -1467,7 +1473,9 @@ impl App {
     }
 
     fn shortcut_scope(&self) -> Scope {
-        let (state, voice) = if self.engine.duplex().is_some() {
+        let (state, voice) = if let Some(owner) = &self.owner {
+            (owner.recording().0, false)
+        } else if self.engine.duplex().is_some() {
             (audio::State::Off, false)
         } else if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting()) {
             (question.recording(), question.supports_voice())
@@ -1518,6 +1526,9 @@ impl App {
     // guidance while leaving those cards hidden. Neither action should
     // dismiss a question or submit a recording.
     fn focus_surface(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if let Some(owner) = &self.owner {
+            return owner.focus();
+        }
         self.reveal_spoken_question(events)?;
         if let Some(window) = &mut self.delivery
             && (!window.visible()
@@ -1723,6 +1734,18 @@ impl App {
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
         use Command::*;
+        // The modal recorder owns the microphone. In particular, a second
+        // wake gesture cannot turn its sample or the parked draft into a
+        // task, even when the editor no longer has keyboard focus.
+        if let Some(owner) = &mut self.owner {
+            match cmd {
+                Hide | Quit | ConfirmExit | Key(Shortcut::HideAll | Shortcut::ForceStop) => {
+                    self.close_owner()
+                }
+                Key(key) => return owner.shortcut(key),
+                _ => return owner.focus(),
+            }
+        }
         if self.snip.is_some() {
             match cmd {
                 Key(Shortcut::ForceStop | Shortcut::HideAll) | Stop | Quit | ConfirmExit | Hide => {
@@ -1970,6 +1993,7 @@ impl App {
                 tooltip::Popup::focus(&window)?;
             }
             Settings => self.panel(events, c.settings(wayland()))?,
+            OwnerVoice => self.open_owner(events)?,
             Shortcuts => self.panel(events, c.shortcuts())?,
             SettingsBack => {
                 if let Some(v) = &self.preview {
@@ -2328,6 +2352,46 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if let Some(owner) = &mut self.owner
+            && let Some(view) = &mut self.preview
+        {
+            if id == owner.id()
+                || (id == view.window.id()
+                    && matches!(
+                        event,
+                        WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_)
+                    ))
+            {
+                if owner.event(event, &mut view.line)? {
+                    self.close_owner();
+                }
+                return Ok(());
+            }
+            if id == view.window.id()
+                && !matches!(
+                    event,
+                    WindowEvent::RedrawRequested
+                        | WindowEvent::Occluded(_)
+                        | WindowEvent::Resized(_)
+                        | WindowEvent::ScaleFactorChanged { .. }
+                        | WindowEvent::Focused(_)
+                        | WindowEvent::Moved(_)
+                )
+            {
+                if matches!(event, WindowEvent::CloseRequested) {
+                    self.close_owner();
+                } else if matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                ) {
+                    owner.focus()?;
+                }
+                return Ok(());
+            }
+        }
         if self.engine.duplex().is_some()
             && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
         {
@@ -2633,6 +2697,7 @@ impl ApplicationHandler<Event> for App {
                 {
                     Some(Command::Capture(kind, Some(key)))
                 } else if matched == Some(Shortcut::HideAll)
+                    && self.owner.is_none()
                     && !self.show_visible()
                     && self.snip.is_none()
                     && self.engine.duplex().is_none()
@@ -2675,6 +2740,10 @@ impl ApplicationHandler<Event> for App {
                 self.preview.is_none().then_some(Command::Show)
             }
             Event::Popup(x, y) => {
+                if let Some(owner) = &self.owner {
+                    let _ = owner.focus();
+                    return;
+                }
                 self.menu = None;
                 let menu = self.tray_menu();
                 match tray::TrayMenu::open(
@@ -2749,6 +2818,7 @@ impl ApplicationHandler<Event> for App {
                 self.idle_deadline(now)
             },
             self.result_window_mut().and_then(|window| window.tick(now)),
+            self.owner.as_ref().and_then(|owner| owner.tick(now)),
             self.menu.as_ref().and_then(|menu| menu.tick(now)),
             self.preview.as_ref().and_then(|view| view.panel.tick(now)),
         ]

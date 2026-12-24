@@ -668,6 +668,12 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_owner_voice_precedes_detection_and_never_opens_a_task() -> Result<()> {
+        exercise(Scenario::OwnerVoice).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_barge_in_during_a_spoken_preamble_revokes_the_tool() -> Result<()> {
         exercise(Scenario::Preamble).await
     }
@@ -756,6 +762,7 @@ mod loopback {
 
     #[derive(PartialEq)]
     enum Scenario {
+        OwnerVoice,
         Interrupt,
         Preamble,
         RunningTool,
@@ -795,6 +802,8 @@ mod loopback {
         });
         let ui = if scenario == Scenario::Screen {
             ui.with_live_screen()
+        } else if scenario == Scenario::OwnerVoice {
+            ui.with_owner_voice(uuid::Uuid::new_v4(), super::super::wav(&[0; 3]))?
         } else {
             ui
         };
@@ -856,6 +865,29 @@ mod loopback {
             let mut ws = accept_async(stream).await?;
             send(&mut ws, json!({"type":"session.created"})).await?;
             let mut s = read(&mut ws).await?["session"].clone();
+            if scenario == Scenario::OwnerVoice {
+                // No real utterance has occurred. Replay the example with
+                // detection disabled, then arm the live microphone once.
+                assert!(s["turn_detection"].is_null());
+                send(&mut ws, json!({"type":"session.updated","session":s})).await?;
+                let label = read(&mut ws).await?;
+                assert_eq!(
+                    label["item"]["content"][0]["text"],
+                    "This is the owner's voice."
+                );
+                assert_eq!(read(&mut ws).await?["audio"], "AAAAAAAA");
+                assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
+                assert!(
+                    read(&mut ws)
+                        .await?
+                        .to_string()
+                        .contains("Wait for new microphone input")
+                );
+                let enable = read(&mut ws).await?;
+                assert_eq!(enable["type"], "session.update");
+                s["turn_detection"] = enable["session"]["turn_detection"].clone();
+                assert!(observed.try_recv().is_err());
+            }
             if seeded {
                 assert!(s["turn_detection"].is_null());
                 send(&mut ws, json!({"type":"session.updated","session":s})).await?;
@@ -892,6 +924,10 @@ mod loopback {
             }
             tick.send(Some(1)).await?;
             assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
+            if scenario == Scenario::OwnerVoice {
+                control.stop();
+                return Ok(());
+            }
             if matches!(scenario, Scenario::StopBuffering | Scenario::Exhausted) {
                 ws.close(None).await?;
                 assert_eq!(observed.recv().await, Some("buffering"));
@@ -1530,6 +1566,12 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
+        if scenario == Scenario::OwnerVoice {
+            let id = report["session"].as_str().unwrap();
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            assert!(!log.contains("owner_voice") && !log.contains(r#""role":"user""#));
+            return Ok(());
+        }
         if matches!(scenario, Scenario::Stalled | Scenario::StopBuffering) {
             assert_eq!(report["status"], "done");
             let id = report["session"].as_str().unwrap();
