@@ -571,7 +571,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         receipt = send("--no-cursor", action, data, *(["--duration-ms", "90"] if hold else []))
         if isinstance(desk, Windows):
             desk.last = desk.input_time()
-        if hold and receipt.get("error") == "keyboard focus or layout changed during hold":
+        if hold and receipt.get("error_code") == "focus_changed":
             return
         assert receipt["status"] == "ok", receipt
 

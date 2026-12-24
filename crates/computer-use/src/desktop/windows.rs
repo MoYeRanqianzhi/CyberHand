@@ -1,6 +1,6 @@
 use super::{
-    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, Takeover,
-    key_index, stop::Sequence, text_chars,
+    Button, Display, InputError, Point, Region, ReleaseErrors, State, StopSource, StopToken,
+    Takeover, key_index, stop::Sequence, text_chars,
 };
 use crate::config::Stop;
 use anyhow::{Result, ensure};
@@ -410,6 +410,8 @@ impl Native {
                 VK_LBUTTON => s.buttons |= 1,
                 VK_MBUTTON => s.buttons |= 2,
                 VK_RBUTTON => s.buttons |= 4,
+                VK_XBUTTON1 => s.buttons |= 8,
+                VK_XBUTTON2 => s.buttons |= 16,
                 // Windows reports both the generic modifier and its side.
                 // Compare physical sides to distinguish user-held Right Ctrl
                 // from an intentional Left Ctrl in a synthetic chord.
@@ -461,16 +463,16 @@ impl Native {
         };
         ensure!(
             unsafe { GetGUIThreadInfo(0, &mut gui) } != 0,
-            "cannot inspect keyboard focus"
+            InputError::FocusUnavailable
         );
         let target = if gui.hwndFocus.is_null() {
             gui.hwndActive
         } else {
             gui.hwndFocus
         };
-        ensure!(!target.is_null(), "no keyboard target");
+        ensure!(!target.is_null(), InputError::FocusUnavailable);
         let tid = unsafe { GetWindowThreadProcessId(target, null_mut()) };
-        ensure!(tid != 0, "keyboard target closed");
+        ensure!(tid != 0, InputError::FocusUnavailable);
         Ok((target as usize, tid, unsafe { GetKeyboardLayout(tid) }
             as usize))
     }
@@ -565,10 +567,7 @@ impl Native {
             if !state.matches(&expected) {
                 wait(state, self.keyboard_target()?).await?;
             }
-            ensure!(
-                self.keyboard_target()? == target,
-                "keyboard focus or layout changed during text"
-            );
+            ensure!(self.keyboard_target()? == target, InputError::FocusChanged);
             self.character(ch)?;
             // A cancellation boundary never splits a UTF-16 surrogate pair.
             tokio::task::yield_now().await;
@@ -599,10 +598,7 @@ fn send(events: &[INPUT]) -> Result<()> {
             size_of::<INPUT>() as i32,
         )
     };
-    ensure!(
-        n as usize == events.len(),
-        "Windows rejected input or accepted a partial batch"
-    );
+    ensure!(n as usize == events.len(), InputError::InputRejected);
     Ok(())
 }
 

@@ -29,7 +29,11 @@ pub(crate) use linux::Native;
 #[cfg(target_os = "linux")]
 pub use linux::{ScreenCapture, displays, pointer};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, cell::Cell, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep, sleep_until};
 #[cfg(target_os = "linux")]
 pub use wayland::{WaylandAccess, WaylandStatus, active as is_wayland};
@@ -483,20 +487,63 @@ impl std::fmt::Display for Takeover {
 }
 impl std::error::Error for Takeover {}
 
+/// A physical input failure that can be reported without exposing key
+/// identities, window titles or native diagnostics. Unlike [Takeover],
+/// these errors do not mean the user requested a stop. A gesture may
+/// already be partially delivered, even if no whole action completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputError {
+    KeyboardBusy,
+    MouseButtonBusy,
+    HeldInputReleased,
+    FocusUnavailable,
+    FocusChanged,
+    PointerUnreachable,
+    InputRejected,
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::KeyboardBusy => "desktop input is busy because a keyboard key is held",
+            Self::MouseButtonBusy => "desktop input is busy because a mouse button is held",
+            Self::HeldInputReleased => "held input was released externally",
+            Self::FocusUnavailable => "cannot determine the keyboard focus",
+            Self::FocusChanged => "keyboard focus or layout changed",
+            Self::PointerUnreachable => "cannot reach pointer target",
+            Self::InputRejected => "the system rejected input or accepted a partial batch",
+        })
+    }
+}
+impl std::error::Error for InputError {}
+
 // A cancelled future cannot return a release error through its normal
 // result. Retain the first failure per resource until the stop receipt is
 // assembled, without allocating anything for successful releases.
 #[derive(Default)]
 struct ReleaseErrors {
-    key: Cell<Option<String>>,
-    button: Cell<Option<String>>,
+    key: RefCell<Option<String>>,
+    button: RefCell<Option<String>>,
     #[cfg(target_os = "linux")]
-    layout: Cell<Option<String>>,
+    layout: RefCell<Option<String>>,
 }
 
 impl ReleaseErrors {
-    fn note(slot: &Cell<Option<String>>, error: &anyhow::Error) {
-        slot.set(Some(slot.take().unwrap_or_else(|| format!("{error:#}"))));
+    fn note(slot: &RefCell<Option<String>>, error: &anyhow::Error) {
+        slot.borrow_mut()
+            .get_or_insert_with(|| format!("{error:#}"));
+    }
+
+    // Text injection also borrows native resources outside the gesture
+    // bitmap. A failed restoration must survive until the stop receipt.
+    fn pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.layout.borrow().is_some() {
+            return true;
+        }
+        self.key.borrow().is_some() || self.button.borrow().is_some()
     }
 
     fn report(&self, info: &mut serde_json::Value) {
@@ -537,6 +584,19 @@ impl State {
     fn owns(&self, held: &Self) -> bool {
         self.buttons & held.buttons == held.buttons
             && self.keys.iter().zip(held.keys).all(|(a, b)| a & b == b)
+    }
+
+    // Report the conflicting device, never the key map. An intentionally
+    // held drag button is not the blocker when another key appears.
+    fn conflict(&self, expected: &Self) -> InputError {
+        debug_assert!(!self.matches(expected));
+        if !self.owns(expected) {
+            InputError::HeldInputReleased
+        } else if self.buttons != expected.buttons {
+            InputError::MouseButtonBusy
+        } else {
+            InputError::KeyboardBusy
+        }
     }
 
     fn set_key(&mut self, key: u8, down: bool) {
@@ -762,14 +822,14 @@ impl Desktop {
         // key cannot keep our own button or modifiers down indefinitely.
         let limit = Instant::now() + Duration::from_secs(2);
         while !state.matches(&expected) {
-            ensure!(state.owns(&expected), "held input was released externally");
-            ensure!(Instant::now() < limit, "desktop input is busy");
+            ensure!(state.owns(&expected), InputError::HeldInputReleased);
+            ensure!(Instant::now() < limit, state.conflict(&expected));
             sleep(Duration::from_millis(12)).await;
             state = self.native.state()?;
         }
         ensure!(
             self.native.keyboard_target()? == focus,
-            "keyboard focus or layout changed while waiting for input"
+            InputError::FocusChanged
         );
         self.native.verify(self.capture_display())?;
         Ok(state.at)
@@ -794,6 +854,13 @@ impl Desktop {
 
     pub(crate) fn report_releases(&self, info: &mut serde_json::Value) {
         self.native.releases.report(info);
+    }
+
+    /// After a failed gesture the caller can only reuse this device if
+    /// the release guards unwound completely. A remaining owned modifier
+    /// would otherwise look intentional to the next input check.
+    pub fn input_released(&self) -> bool {
+        self.expected.get().matches(&State::default()) && !self.native.releases.pending()
     }
 
     // Move only after checking the input state. A stroke can use the
@@ -908,7 +975,7 @@ impl Desktop {
                 self.native.verify(display)?;
             }
             self.move_absolute(at)?;
-            ensure!(self.native.point()? == at, "cannot reach pointer target");
+            ensure!(self.native.point()? == at, InputError::PointerUnreachable);
         }
         Ok(())
     }
@@ -990,7 +1057,8 @@ impl Desktop {
                 // Revalidate both before moving again, and don't restart the
                 // bounded wait if the user immediately takes control again.
                 state = self.native.stroke_state(output, Some(source))?;
-                ensure!(state.matches(&self.expected.get()), "desktop input is busy");
+                let expected = self.expected.get();
+                ensure!(state.matches(&expected), state.conflict(&expected));
             }
             if point == previous {
                 self.reacquire_target(state.at)?;
@@ -1166,11 +1234,11 @@ impl Desktop {
                     sleep_until(end.min(Instant::now() + Duration::from_millis(50))).await;
                     ensure!(
                         self.native.state()?.owns(&self.expected.get()),
-                        "held input was released externally"
+                        InputError::HeldInputReleased
                     );
                     ensure!(
                         Some(self.native.keyboard_target()?) == target,
-                        "keyboard focus or layout changed during hold"
+                        InputError::FocusChanged
                     );
                     if Instant::now() >= end {
                         break;
@@ -1799,6 +1867,32 @@ mod tests {
     }
 
     #[test]
+    fn contention_reports_the_unexpected_device_and_preserves_ownership() {
+        let mut drag = State {
+            buttons: 1,
+            ..State::default()
+        };
+        drag.set_key(37, true);
+        let mut state = drag;
+        state.at = [431, 72];
+        assert!(
+            state.matches(&drag),
+            "motion alone does not block a gesture"
+        );
+        state.set_key(65, true);
+        assert!(state.owns(&drag));
+        assert_eq!(state.conflict(&drag), InputError::KeyboardBusy);
+        state.set_key(65, false);
+        state.buttons |= 8;
+        assert_eq!(state.conflict(&drag), InputError::MouseButtonBusy);
+        state.buttons = 8;
+        assert_eq!(state.conflict(&drag), InputError::HeldInputReleased);
+        state.buttons = 1;
+        state.set_key(37, false);
+        assert_eq!(state.conflict(&drag), InputError::HeldInputReleased);
+    }
+
+    #[test]
     fn key_guard_releases_every_key_on_drop_and_after_release_errors() -> Result<()> {
         for fail in [false, true] {
             let events = std::cell::RefCell::new(Vec::new());
@@ -1852,8 +1946,10 @@ mod tests {
             [(1, true), (2, true), (2, false), (1, false)]
         );
         ReleaseErrors::note(&errors.button, &anyhow::anyhow!("button release rejected"));
+        assert!(errors.pending());
         let mut receipt = serde_json::json!({"reason":"user_stop"});
         errors.report(&mut receipt);
+        assert!(!errors.pending());
         assert_eq!(receipt["reason"], "user_stop");
         assert_eq!(
             receipt["cleanup_errors"]["release_key"],

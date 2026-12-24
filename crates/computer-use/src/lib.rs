@@ -273,6 +273,9 @@ impl Computer {
             Err(e) => {
                 info["status"] = json!("error");
                 info["error"] = json!(format!("{e:#}"));
+                if let Some(reason) = e.downcast_ref::<desktop::InputError>() {
+                    info["error_code"] = json!(reason);
+                }
                 None
             }
         };
@@ -659,6 +662,8 @@ impl Task<'_> {
     /// caller must inspect the stop receipt and any partial delivery count.
     /// Only the last operation can return an image. Coordinates are relative
     /// to the selected output, as for a model-driven observation loop.
+    /// A rejected or failed operation has a zero-based `failed_index`.
+    /// `executed` counts completed operations, not partial input events.
     pub async fn perform_batch(
         mut self,
         actions: Vec<Action>,
@@ -671,15 +676,22 @@ impl Task<'_> {
         );
         info["executed"] = serde_json::json!(0);
         let mut jpeg = None;
+        // A bad tail rejects the whole batch. Its index cannot be inferred
+        // from the zero completed actions, unlike an in-flight failure.
+        let mut pending = None;
         let op = &self.operator;
         let result = op
             .run_until_stopped(stop, async {
                 for (i, action) in actions.iter().enumerate() {
+                    pending = Some((i, "invalid_action"));
                     ensure!(
                         i < 32
                             || matches!(
                                 action,
-                                Action::Screenshot | Action::ScreenshotRegion(_) | Action::Snapshot
+                                Action::Screenshot
+                                    | Action::ScreenshotRegion(_)
+                                    | Action::Snapshot
+                                    | Action::ListWindows
                             ),
                         "too many actions"
                     );
@@ -712,13 +724,24 @@ impl Task<'_> {
                         }
                     }
                 }
+                pending = None;
                 let mut results = Vec::new();
                 for (index, action) in actions.into_iter().enumerate() {
                     // Let the biased guard observe a stop even if the entire
                     // preceding native operation completed synchronously.
                     tokio::task::yield_now().await;
                     op.stop_token().check()?;
+                    let stage = match &action {
+                        Action::Coordinate(_) => "input_failed",
+                        Action::Screenshot | Action::ScreenshotRegion(_) => "screenshot_failed",
+                        Action::Accessibility(_) | Action::Snapshot | Action::ListWindows => {
+                            "accessibility_failed"
+                        }
+                        Action::ListDisplays | Action::Pointer => unreachable!("validated above"),
+                    };
+                    pending = Some((index, stage));
                     let (summary, data, image) = op.perform(action).await?;
+                    pending = None;
                     info["executed"] = serde_json::json!(index + 1);
                     self.session.record("direct", &summary)?;
                     if !data.is_null() {
@@ -736,6 +759,18 @@ impl Task<'_> {
                 Ok(())
             })
             .await;
+        // A stop can win the guard on the same poll as a native error.
+        // Only publish the operation failure after the stop check.
+        if let Err(error) = &result
+            && !error.is::<Takeover>()
+            && let Some((index, stage)) = pending
+        {
+            info["failed_index"] = json!(index);
+            info["error_code"] = match error.downcast_ref::<desktop::InputError>() {
+                Some(reason) => json!(reason),
+                None => json!(stage),
+            };
+        }
         self.finish(result, info).await?;
         if info["reason"] == "user_stop" {
             jpeg = None;

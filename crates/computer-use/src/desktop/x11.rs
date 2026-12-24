@@ -1,6 +1,6 @@
 use super::{
-    Button, Display, Point, Region, ReleaseErrors, State, StopSource, StopToken, linux::keysym,
-    stop::Sequence, text_chars,
+    Button, Display, InputError, Point, Region, ReleaseErrors, State, StopSource, StopToken,
+    linux::keysym, stop::Sequence, text_chars,
 };
 use crate::config::Stop;
 use anyhow::{Context, Result, ensure};
@@ -1203,7 +1203,7 @@ impl Native {
         let group = self.group()?;
         let focus = focus.reply()?.focus;
         self.check_mapping(&[])?;
-        ensure!(focus != x11rb::NONE, "no keyboard target");
+        ensure!(focus != x11rb::NONE, InputError::FocusUnavailable);
         // PointerRoot routes keyboard input to whichever window is under
         // the pointer, so the pseudo-window alone cannot identify it.
         let window = if focus == u32::from(InputFocus::POINTER_ROOT) {
@@ -1502,7 +1502,7 @@ impl Native {
     ) -> Result<()> {
         let layout = self.layout()?;
         let target = self.keyboard_target()?;
-        ensure!(target.1 == layout.group, "keyboard layout changed");
+        ensure!(target.1 == layout.group, InputError::FocusChanged);
         self.press_atom()?;
         let step = async |remap: bool| -> Result<TextGrab<'_>> {
             loop {
@@ -1514,10 +1514,7 @@ impl Native {
                     let map = remap.then(|| self.keymap()).transpose()?;
                     let (state, current) = self.state_with(|| self.keyboard_target())?;
                     request.check()?;
-                    ensure!(
-                        current == target,
-                        "keyboard focus or layout changed during text"
-                    );
+                    ensure!(current == target, InputError::FocusChanged);
                     if let Some(map) = map {
                         // The original layout identified all spare rows as
                         // empty. Require the entire snapshot to still match.

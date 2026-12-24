@@ -8,7 +8,7 @@ use super::{
 use crate::{
     config::Stop,
     desktop::{
-        Button, HeldKeys, ReleaseErrors, State, StopToken, Takeover,
+        Button, HeldKeys, InputError, ReleaseErrors, State, StopToken, Takeover,
         linux::{self, Controls, KeyboardTarget},
         resolve_keys, stroke_path, text_chars,
     },
@@ -618,10 +618,7 @@ impl Native {
                 .map(|d| d.text_keyboard(&self.client.borrow(), &chunk))
                 .transpose()?;
             for (index, symbol) in chunk.into_iter().enumerate() {
-                ensure!(
-                    self.keyboard_target()? == target,
-                    "Wayland keyboard focus changed"
-                );
+                ensure!(self.keyboard_target()? == target, InputError::FocusChanged);
                 if let Some(k) = &keyboard {
                     k.type_symbol(&mut self.client.borrow_mut(), index)?;
                 } else {
