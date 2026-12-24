@@ -36,6 +36,7 @@ def clip_bar(stage, ends):
 
 def build(stage):
     t = stage.t
+    stage.close = range(stage.length)
     night = ease.swing(ease.ramp(t, HERO, stage.length - 14))
     evening = (0.24 + 0.76 * ease.out(ease.ramp(t, X, X + 60), 2)) * (1 - night)
     dusk.set_up(stage, evening)
@@ -62,10 +63,13 @@ def build(stage):
 
     # The bar floats upright behind the keys, facing the lens.
     home = np.array([0.0, 6.0, 9.2])
-    up = ease.spring(t, RISE, 62, 0.86) * (t >= RISE)
-    drop = np.array([4.6, -6.0, 3.0]) * (1 - up[:, None]) + home * up[:, None]
+    size = np.clip(ease.spring(t, RISE - 2, 80, 0.8) * (t >= RISE - 2), 0, None) * (1 - ease.into(ease.ramp(t, HERO - 4, HERO + 16), 2))
+    # The drop swells on top of the key and lets go while the lens falls
+    # back. On screen it hardly climbs, so it never crosses the title.
+    up = ease.bezier(ease.ramp(t, RISE + 2, RISE + 60), 0.45, 0.0, 0.16, 1.0)[:, None]
+    bud = np.column_stack([0 * t + 4.6, 0 * t - 6.0, 3.0 + 32 * PX * size])
+    drop = bud * (1 - up) + home * up
     drop[:, 2] += 0.16 * ease.drift(t, 61, 210)
-    size = np.clip(ease.spring(t, RISE - 2, 40, 0.6) * (t >= RISE - 2), 0, None) * (1 - ease.into(ease.ramp(t, HERO - 4, HERO + 16), 2))
     ends = np.clip(ease.spring(t, OPEN, 36, 0.62) * (t >= OPEN), 0, 1.2) * (1 - ease.bezier(ease.ramp(t, MELT, MELT + 20), 0.5, 0, 0.3, 1))
     kick = 0.05 * ease.bell((t - SEND - 2) / 4)
     group = add("Group")
