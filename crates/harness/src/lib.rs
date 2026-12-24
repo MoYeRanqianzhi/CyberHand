@@ -323,6 +323,14 @@ impl Preview {
 
     fn update(&mut self) {
         self.refresh = true;
+        if self
+            .picker
+            .line
+            .as_ref()
+            .is_some_and(|line| self.input.adopt_command(line))
+        {
+            self.end_picker();
+        }
         if let Err(error) = self.recorder.set(self.input.device_state()) {
             eprintln!("Cannot start microphone: {error:#}");
             self.microphone_failed();

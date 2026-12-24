@@ -695,6 +695,25 @@ impl Input {
         self.mode == Mode::Text
     }
 
+    // Switching back to an empty editor while filtering a voice command
+    // should move the edit, including its selection. Copy just the text
+    // state so the main editor keeps its recording, task and undo history.
+    // Existing drafts, file queries and IME composition keep their owner.
+    pub fn adopt_command(&mut self, line: &Input) -> bool {
+        if !self.inline_commands()
+            || !self.empty()
+            || self.overflow
+            || self.hovering_files
+            || line.command().is_none()
+        {
+            return false;
+        }
+        self.set_command(line.value());
+        self.cursor = line.cursor;
+        self.anchor = line.anchor;
+        true
+    }
+
     /// A pasted absolute file path belongs to the draft. Check only the
     /// first token because command arguments can contain provider/model IDs.
     pub fn command(&self) -> Option<&str> {

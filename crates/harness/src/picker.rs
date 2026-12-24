@@ -1,5 +1,5 @@
-//! The command and file pickers edit a separate line. They never replace
-//! a parked draft or its selection, including while a microphone is live.
+//! File queries and commands over a voice strip or an existing draft edit
+//! a separate line. An empty text editor takes over a pending command.
 use crate::{
     App, Preview,
     controls::{Command, Controls, Item, LIVE_COMMAND, clean},
@@ -413,6 +413,36 @@ mod tests {
         );
         assert_eq!(resolve(root, "~/Other/").1, "");
         Ok(())
+    }
+
+    #[test]
+    fn returning_to_text_moves_only_the_command_into_an_empty_draft() {
+        use crate::input::Voice;
+        let mut input = Input::default();
+        input.set_voice(Voice::Native);
+        let mut picker = Picker::default();
+        picker.set("/");
+        assert!(input.adopt_command(picker.line.as_ref().unwrap()));
+        assert_eq!(input.command(), Some(""));
+        input.set_command("");
+        assert!(input.toggle_voice());
+        picker.set("/settihgs");
+        let line = picker.line.as_mut().unwrap();
+        line.place(6, false);
+        line.place(7, true);
+        assert!(!input.adopt_command(line));
+        assert!(input.toggle_voice());
+        assert!(input.adopt_command(line));
+        input.replace("n");
+        assert_eq!(input.command(), Some("settings"));
+        assert_eq!(input.device_state(), crate::audio::State::Paused);
+        input.set_command("");
+        input.replace("draft");
+        assert!(!input.adopt_command(line));
+        assert_eq!(input.value(), "draft");
+        input.fill_text("");
+        picker.set("@file");
+        assert!(!input.adopt_command(picker.line.as_ref().unwrap()));
     }
 
     #[test]
