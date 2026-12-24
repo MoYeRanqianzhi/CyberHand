@@ -91,13 +91,18 @@ struct Status {
 }
 
 fn read(home: &Path) -> Result<Option<Sample>> {
-    let path = home.join(FILE);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        meta => ensure!(meta?.is_file(), "expected a regular owner voice file"),
-    }
+    let mut file = match session::read_private_file(&home.join(FILE)) {
+        Ok(file) => file,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     let mut bytes = Zeroizing::new(Vec::new());
-    session::private_file(&path, false)?.read_to_end(&mut bytes)?;
+    file.read_to_end(&mut bytes)?;
     // Never print arbitrary JSON values from a malformed voice file.
     let sample: Sample =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid owner voice file"))?;
@@ -106,6 +111,16 @@ fn read(home: &Path) -> Result<Option<Sample>> {
         "invalid owner voice activation"
     );
     Ok(Some(sample))
+}
+
+/// A standalone checkpoint can be the first action after enrollment.
+/// Only the opaque marker belongs in its metadata. There is no reason to
+/// decode the recording or provide it to the summarizer.
+pub fn active_id(home: &Path) -> Result<Option<Uuid>> {
+    Ok(read(home)?
+        .filter(|s| s.enabled)
+        .map(|s| Uuid::parse_str(&s.activation))
+        .transpose()?)
 }
 
 fn status(home: &Path) -> Result<Status> {
@@ -255,11 +270,13 @@ mod tests {
         let home = tempfile::tempdir()?;
         let dir = home.path();
         assert!(status(dir)? == Status::default());
+        assert!(active_id(dir)?.is_none() && !dir.join(FILE).exists());
         assert!(change(dir, Change::Enable(true), None).is_err());
         let wav = crate::audio::wav(&[0; 160]);
         let set = || Change::Set(Zeroizing::new(wav.clone()));
         let first = change(dir, set(), None)?;
         assert!(first.present && first.enabled);
+        assert_eq!(active_id(dir)?, first.activation);
         assert_eq!(first.duration_ms, 10);
         assert!(serde_json::to_value(first)?.get("data").is_none());
         assert_eq!(read(dir)?.unwrap().data, STANDARD.encode(&wav));
@@ -267,6 +284,7 @@ mod tests {
         assert!(first == status(dir)?);
         let off = change(dir, Change::Enable(false), Some(first))?;
         assert!(off.present && !off.enabled);
+        assert!(active_id(dir)?.is_none());
         assert!(change(dir, Change::Clear, Some(first)).is_err());
         let on = change(dir, Change::Enable(true), Some(off))?;
         assert!(on.enabled && on.activation != first.activation);

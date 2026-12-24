@@ -784,6 +784,7 @@ async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -
             "disabled",
             "new-session",
             "replace-now",
+            "compact-before-use",
         ] {
             let (_, ui) = Interaction::new(false, |event| {
                 if let Event::Ready { accept, .. } = event {
@@ -793,6 +794,33 @@ async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -
             });
             if step == "replace-now" {
                 activation = uuid::Uuid::new_v4();
+            }
+            if step == "compact-before-use" {
+                // Replacing an existing sample and immediately using
+                // /compact creates no intervening user event. The newest
+                // activation must take precedence over both older anchors.
+                activation = uuid::Uuid::new_v4();
+                let mut config = Config::read(home)?;
+                config.agent.model = profile.into();
+                let summary = agent::compaction::run(
+                    home,
+                    &config,
+                    session.as_deref().unwrap(),
+                    agent::compaction::Request::Manual(None),
+                    &conversation,
+                    Some(activation),
+                    || Ok(()),
+                );
+                let (compacted, ()) = timeout(Duration::from_secs(12), async {
+                    tokio::try_join!(Box::pin(summary), async {
+                        let request = peer.request().await?;
+                        assert!(request.audio().is_empty());
+                        assert!(!request.body.to_string().contains(label));
+                        request.say("standalone summary").await
+                    })
+                })
+                .await??;
+                assert!(compacted);
             }
             let ui = if matches!(step, "before-setup" | "disabled") {
                 ui
@@ -845,6 +873,10 @@ async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -
                         }
                         "restored" => assert!(contains(label) < contains("retained summary")),
                         "replace-now" => assert!(contains("new-session") < contains(label)),
+                        "compact-before-use" => {
+                            assert!(contains(label) < contains("new-session"));
+                            assert!(contains(label) < contains("standalone summary"));
+                        }
                         _ => {}
                     }
                 }
@@ -2847,6 +2879,7 @@ async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn(
         id,
         Mode::Idle { last_event },
         &conversation,
+        None,
         || Ok(()),
     );
     assert!(!timeout(Duration::from_secs(2), stale).await??);
@@ -2858,6 +2891,7 @@ async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn(
             id,
             Mode::Idle { last_event },
             &conversation,
+            None,
             || Ok(()),
         )
     };
@@ -2869,6 +2903,7 @@ async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn(
         id,
         Mode::Manual(Some("remember the verified answer".into())),
         &conversation,
+        None,
         || {
             ensure!(!cancelled.get(), "pin changed");
             Ok(())
@@ -2910,9 +2945,15 @@ async fn standalone_compaction_is_append_only_and_guarded_by_the_completed_turn(
     let after = peer.history(&report)?;
     assert!(after.starts_with(&before));
     assert_eq!(after.lines().count(), before.lines().count() + 1);
-    let manual = run(home, &config, id, Mode::Manual(None), &conversation, || {
-        Ok(())
-    });
+    let manual = run(
+        home,
+        &config,
+        id,
+        Mode::Manual(None),
+        &conversation,
+        None,
+        || Ok(()),
+    );
     let (result, reply) = tokio::join!(manual, async {
         let request = peer.request().await?;
         let body = request.body.to_string();

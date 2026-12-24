@@ -178,15 +178,18 @@ pub(super) fn commit(
     details["first_kept_id"] = json!(first);
     details["reason"] = json!(p.reason);
     details["spoken_goal"] = json!(spoken_goal);
-    // The checkpoint can archive the only request carrying the current
-    // reference anchor. Preserve its ID across both idle and live cuts.
-    if let Some(id) = log
-        .history
-        .iter()
-        .rev()
-        .filter(|e| e.role == "user")
-        .find_map(|e| e.details["owner_voice"].as_str())
-        .or_else(|| log.compaction.as_ref()?.details["owner_voice"].as_str())
+    // An explicitly supplied activation can be newer than every turn.
+    // Otherwise carry the latest anchor forward, even when a checkpoint
+    // has kept earlier requests with a different sample in its suffix.
+    if details.get("owner_voice").is_none()
+        && let Some(id) = log
+            .history
+            .iter()
+            .rev()
+            .take_while(|e| log.compaction.as_ref().is_none_or(|cp| e.id > cp.id))
+            .filter(|e| e.role == "user")
+            .find_map(|e| e.details["owner_voice"].as_str())
+            .or_else(|| log.compaction.as_ref()?.details["owner_voice"].as_str())
     {
         details["owner_voice"] = json!(id);
     }
@@ -207,6 +210,7 @@ pub enum Request {
 struct Writer<'a, F> {
     log: &'a mut Session,
     conversation: &'a Conversation,
+    owner_voice: Option<uuid::Uuid>,
     guard: F,
 }
 
@@ -217,7 +221,10 @@ impl<F: Fn() -> Result<()>> compact::Store for Writer<'_, F> {
 
     fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()> {
         let previous = Prefix::journal(self.log);
-        let details = json!({"pointers": super::desktop::pointers(self.log)});
+        let mut details = json!({"pointers": super::desktop::pointers(self.log)});
+        if let Some(id) = self.owner_voice {
+            details["owner_voice"] = json!(id.to_string());
+        }
         // A failed or cancelled summary has not consumed the in-memory
         // prefix. Update it only after the matching journal append.
         self.check()?;
@@ -230,12 +237,15 @@ impl<F: Fn() -> Result<()>> compact::Store for Writer<'_, F> {
 /// The caller chooses the main profile in config and holds the pin stable.
 /// Dropping this future cancels outstanding requests and leaves the original
 /// projection in place. The guard can revoke consent before the final append.
+/// Pass the current voice activation when enabled, even before the first
+/// request that uses it. The checkpoint never receives the recording.
 pub async fn run(
     home: &Path,
     config: &Config,
     session: &str,
     request: Request,
     conversation: &Conversation,
+    owner_voice: Option<uuid::Uuid>,
     guard: impl Fn() -> Result<()>,
 ) -> Result<bool> {
     guard()?;
@@ -291,6 +301,9 @@ pub async fn run(
     let mut writer = Writer {
         log: &mut log,
         conversation,
+        owner_voice: owner_voice.filter(|_| {
+            model.supports_input(Modality::Audio) || model.supports_input(Modality::LiveAudio)
+        }),
         guard,
     };
     compact::history(

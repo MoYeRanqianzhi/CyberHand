@@ -495,6 +495,14 @@ impl App {
                 let mut config = Config::read(&home)?;
                 config.agent.model.clone_from(&model);
                 config.agent.effort = effort;
+                // Manual and idle compaction may precede the next user
+                // message. Carry only the activation into the checkpoint.
+                let owner_voice = match config.models.get(&model) {
+                    Some(m) if crate::owner::Destination::for_model(m).is_some() => {
+                        crate::owner::active_id(&home)?
+                    }
+                    _ => None,
+                };
                 if expires.is_some() {
                     ensure!(
                         config.models.get(&model).and_then(|m| m.cache_ttl_minutes) == ttl,
@@ -526,8 +534,15 @@ impl App {
                     Ok(())
                 };
                 runtime::runtime()?.block_on(async {
-                    let summary =
-                        compaction::run(&home, &config, &pin, request, &conversation, guard);
+                    let summary = compaction::run(
+                        &home,
+                        &config,
+                        &pin,
+                        request,
+                        &conversation,
+                        owner_voice,
+                        guard,
+                    );
                     tokio::select! {
                         biased;
                         _ = rx.changed() => Ok(false),

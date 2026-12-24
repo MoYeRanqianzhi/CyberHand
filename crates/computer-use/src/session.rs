@@ -322,6 +322,12 @@ pub fn private_file(path: &Path, new: bool) -> Result<File> {
     open_file(path, &mut opts)
 }
 
+/// Read an existing private file with the same link and ownership checks
+/// as a writer. A concurrent clear must never recreate an empty file.
+pub fn read_private_file(path: &Path) -> Result<File> {
+    open_file(path, OpenOptions::new().read(true))
+}
+
 // Each generation is one canonical UUID. Write directly over the previous
 // value so a concurrent badge reader does not see an empty marker between
 // a truncate and the write. Repair unexpected trailing bytes only after
@@ -591,7 +597,7 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
     let mut line = String::new();
     while let Some((_, _, name)) = recent.pop() {
         let path = root.join(name);
-        let f = open_file(&path, OpenOptions::new().read(true))?;
+        let f = read_private_file(&path)?;
         // Only the header and one byte of work are needed. A small read
         // covers ordinary headers and read_line still spans longer ones.
         let mut reader = BufReader::with_capacity(512, f);
@@ -689,7 +695,7 @@ impl Session {
     pub fn summary(home: &Path, id: &str) -> Result<Summary> {
         ensure!(valid(id), "invalid CyberHand session ID");
         let path = home.join("sessions").join(format!("{id}.jsonl"));
-        let file = open_file(&path, OpenOptions::new().read(true))?;
+        let file = read_private_file(&path)?;
         // The header and first request are enough for a picker. A long
         // message may lose its preview but never makes the list unbounded.
         let mut reader = BufReader::with_capacity(1024, file.take(64 * 1024));
