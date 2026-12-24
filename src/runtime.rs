@@ -39,7 +39,7 @@ impl Status<'_> {
     pub fn render<'a>(
         self,
         notices: &[String],
-        jobs: impl IntoIterator<Item = (&'a str, &'a str)>,
+        jobs: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
     ) -> String {
         let mut text = String::new();
         for notice in notices {
@@ -80,9 +80,14 @@ impl Status<'_> {
                 writeln!(text, "Total cost: ${cost:.6} (estimated)").unwrap();
             }
         }
-        // Active IDs remain actionable even across a model-written summary.
-        for (kind, id) in jobs {
-            writeln!(text, "Active task: {kind} {id}").unwrap();
+        // A summary can omit the launch receipt. Keep the current control
+        // handle distinct from the conversation that survives this run.
+        for (kind, id, session) in jobs {
+            write!(text, "Active task: {kind} {id}").unwrap();
+            if let Some(session) = session {
+                write!(text, " (session {session})").unwrap();
+            }
+            text.push('\n');
         }
         text.push_str("</runtime>");
         text

@@ -7,7 +7,7 @@ use cyberhand_agent_core::Record;
 use cyberhand_model_api::Part;
 use futures_util::future::select_all;
 use serde_json::{Value, json};
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 use tokio::{
     sync::{mpsc, oneshot},
     task::{JoinError, JoinHandle},
@@ -21,6 +21,9 @@ use uuid::Uuid;
 pub(super) struct Branch {
     pub parent_id: String,
     pub call_id: String,
+    // A resumed session can launch its own descendants again. Their
+    // cancellation tree belongs to this invocation, not to its journal.
+    pub task_id: String,
     env: Rc<Environment>,
     _parent: Option<Rc<Branch>>,
     _closed: oneshot::Sender<()>,
@@ -41,6 +44,7 @@ impl Branch {
         let branch = Self {
             parent_id: host.log.id.clone(),
             call_id: call.to_owned(),
+            task_id: Uuid::new_v4().to_string(),
             env: host.env.clone(),
             _parent: host.branch.clone(),
             _closed: closed,
@@ -57,6 +61,8 @@ impl Drop for Branch {
 }
 
 struct Worker {
+    session: String,
+    log: PathBuf,
     input: mpsc::Sender<String>,
     drained: oneshot::Receiver<()>,
 }
@@ -101,6 +107,10 @@ impl Started {
 }
 
 impl Job {
+    pub(super) fn session(&self) -> Option<&str> {
+        self.worker.as_ref().map(|w| w.session.as_str())
+    }
+
     fn receipt(&self, id: &str, result: Result<Result<Output>, JoinError>) -> Output {
         let mut output = match result {
             Ok(result) => result.unwrap_or_else(failure),
@@ -162,7 +172,7 @@ impl Host {
                     tool: kind,
                     background,
                     pointer_id: pointer.clone(),
-                    parent: self.branch.as_ref().map(|_| self.log.id.clone()),
+                    parent: self.branch.as_ref().map(|branch| branch.task_id.clone()),
                 },
                 handle.abort_handle(),
             )
@@ -243,11 +253,15 @@ impl Host {
                     self.sources.insert(url.to_owned());
                 }
             }
-            output.data["session"] = json!(id);
+            // A cancelled or failed future has no model report. Retain
+            // the journal locator even then so the parent can verify
+            // partial effects before deciding whether to resume.
+            output.data["session"] = json!(worker.session);
+            output.data["session_log"] = json!(worker.log);
             self.log.record_event(
                 "child_result",
                 &output.data.to_string(),
-                json!({"child":id}),
+                json!({"child":worker.session,"task_id":id}),
             )?;
         } else {
             let status = output.data["status"].as_str().unwrap_or("done");
@@ -336,75 +350,153 @@ impl Host {
         Ok(records)
     }
 
-    pub(super) async fn child(&mut self, call: &str, args: Value) -> Result<Output> {
-        let operation = string(&args, "action")?;
-        if operation == "start" {
-            let task = string(&args, "task")?.to_owned();
-            let (branch, drained) = Branch::reserve(self, call)?;
-            let model = args
-                .get("model")
-                .map(|v| v.as_str().context("expected a model name"))
-                .transpose()?
-                .unwrap_or(&self.profile)
-                .to_owned();
-            let parts = vec![Part::Text { text: task.clone() }];
-            let effort = if model == self.profile {
-                self.effort.as_deref()
-            } else {
-                None
-            };
-            let (client, images) = super::Environment::client(
-                &self.env.config,
-                &self.env.home,
-                &model,
-                effort,
-                parts,
-            )?;
-            let log = Session::open(
-                &self.env.home.join("agent").join("children"),
-                None,
-                false,
-                self.log.id.clone(),
-                String::new(),
-            )?;
-            // Every subagent has a unique non-resumable child journal. Its
-            // UUID also serves as the parent-visible task ID.
-            let id = log.id.clone();
-            let (tx, rx) = mpsc::channel(8);
-            let mut host = Host::new(self.env.clone(), log, model, images);
-            host.branch = Some(branch);
-            host.inbox = Some(rx);
-            self.log.record_event(
-                "child_start",
-                &format!("Subagent {id} started: {task}"),
-                json!({"child":id,"call_id":call}),
-            )?;
-            let handle = tokio::task::spawn_local(async move {
-                // A child always starts with an empty, private journal.
-                let context = host.admit(&client, task, Default::default())?;
-                Box::pin(host.drive(client, context, None))
-                    .await
-                    .map(Output::data)
-            });
-            let worker = Worker { input: tx, drained };
-            let job = self.job("subagent", &id, handle, Some(worker), true, None);
-            self.jobs.insert(id.clone(), job);
-            return Ok(Output::data(
-                json!({"id":id,"tool":"subagent","status":"running"}),
-            ));
+    pub(super) fn child(&mut self, call: &str, args: Value) -> Result<Output> {
+        let action = string(&args, "action")?;
+        // A misspelled resume field must never silently start a fresh
+        // worker. Some providers do not enforce additionalProperties.
+        ensure!(
+            args.as_object().is_some_and(|obj| obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "action" | "task" | "id" | "resume" | "model"))),
+            "Unknown subagent field. Use resume for a session ID or id for send."
+        );
+        match action {
+            "send" => {
+                let task = string(&args, "task")?;
+                ensure!(
+                    args.get("resume").is_none() && args.get("model").is_none(),
+                    "send takes a running task id and task text. Use start for resume or model."
+                );
+                let id = string(&args, "id")?;
+                let worker = self.jobs.get(id).and_then(|j| j.worker.as_ref())
+                    .context("Unknown or finished subagent. Use its running task id or start with resume set to its session ID.")?;
+                worker
+                    .input
+                    .try_send(task.to_owned())
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            anyhow::anyhow!("Guidance queue full. Wait before sending more.")
+                        }
+                        mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!(
+                            "Subagent finished. Use start with resume set to its session ID."
+                        ),
+                    })?;
+                return Ok(Output::data(
+                    json!({"id":id,"session":worker.session,"status":"queued"}),
+                ));
+            }
+            "start" => ensure!(
+                args.get("id").is_none(),
+                "Use resume with a session ID to continue, or omit id for a new subagent."
+            ),
+            _ => bail!("Use start for a new or resumed subagent, or send for a running task."),
         }
-        if operation != "send" {
-            bail!("use subagent start or send, wait() or stop(id)");
+
+        // Check ownership in the live job table before charging a slot.
+        // Even at capacity, the actionable answer for an active session
+        // is its existing task ID. A finished job still owns its report
+        // until wait or the next inference boundary collects it.
+        let resume = args
+            .get("resume")
+            .map(|_| string(&args, "resume"))
+            .transpose()?;
+        if let Some(session) = resume {
+            ensure!(
+                crate::session::valid(session),
+                "resume requires the session UUID from subagent start."
+            );
+            if let Some((id, job)) = self.jobs.iter().find(|(_, j)| j.session() == Some(session)) {
+                if job.handle.is_finished() {
+                    bail!("Subagent finished. Collect its report with wait before resuming.");
+                }
+                bail!("Subagent is already running and cannot resume. Use send with task id {id}.");
+            }
+            ensure!(
+                !self.jobs.contains_key(session),
+                "resume needs the session ID, not the running task id. Use send for guidance."
+            );
         }
-        let id = string(&args, "id")?;
         let task = string(&args, "task")?;
-        self.jobs
-            .get(id)
-            .and_then(|j| j.worker.as_ref())
-            .context("unknown or finished subagent")?
-            .input
-            .try_send(task.to_owned())
-            .map_err(|_| anyhow::anyhow!("subagent unavailable or inbox full"))?;
-        Ok(Output::data(json!({"id":id,"status":"queued"})))
+        let (branch, drained) = Branch::reserve(self, call)?;
+        let store = self.env.home.join("agent/children");
+        let previous = resume
+            .map(|id| Session::resume_for_caller(&store, id, &self.log.id))
+            .transpose()?;
+
+        // A checkpoint can archive the latest assignment. Its saved route
+        // remains valid until the next user event selects a new model.
+        // Re-evaluate the current configuration and credentials every time.
+        let route = previous.as_ref().and_then(|log| {
+            log.history
+                .iter()
+                .rev()
+                .find(|e| e.role == "user")
+                .into_iter()
+                .chain(&log.compaction)
+                .filter(|e| e.details["model"].is_string())
+                .max_by_key(|e| e.id)
+                .map(|e| &e.details)
+        });
+        let model = args
+            .get("model")
+            .map(|_| string(&args, "model"))
+            .transpose()?
+            .or_else(|| route.and_then(|r| r["model"].as_str()))
+            .unwrap_or(&self.profile);
+        let effort = if let Some(saved) = route.filter(|r| r["model"] == model) {
+            saved["effort"].as_str()
+        } else if model == self.profile {
+            self.effort.as_deref()
+        } else {
+            None
+        };
+        let (client, images) = Environment::client(
+            &self.env.config,
+            &self.env.home,
+            model,
+            effort,
+            vec![Part::Text {
+                text: task.to_owned(),
+            }],
+        )?;
+        let model = model.to_owned();
+        let log = match previous {
+            Some(log) => log,
+            None => Session::open(&store, None, false, self.log.id.clone(), String::new())?,
+        };
+        let id = branch.task_id.clone();
+        let (tx, rx) = mpsc::channel(8);
+        let worker = Worker {
+            session: log.id.clone(),
+            log: log.log_path().to_owned(),
+            input: tx,
+            drained,
+        };
+        let mut host = Host::new(self.env.clone(), log, model, images);
+        host.branch = Some(branch);
+        host.inbox = Some(rx);
+        if resume.is_some() {
+            host.recover()?;
+        }
+        let history = host.history()?;
+        // Commit the new assignment before publishing the task. An immediate
+        // read can see it, and recovery cannot mistake a previous handoff
+        // for the result of a run cancelled before its first inference.
+        let context = host.admit(&client, task.to_owned(), history)?;
+        let receipt = json!({"id":id,"tool":"subagent","status":"running",
+            "session":worker.session,"session_log":worker.log,"model":host.profile,"effort":host.effort});
+        self.log.record_event(
+            "child_start",
+            &format!("Subagent task {id}, session {}: {task}", worker.session),
+            json!({"child":worker.session,"task_id":id,"call_id":call,"session_log":worker.log}),
+        )?;
+        let handle = tokio::task::spawn_local(async move {
+            Box::pin(host.drive(client, context, None))
+                .await
+                .map(Output::data)
+        });
+        let job = self.job("subagent", &id, handle, Some(worker), true, None);
+        self.jobs.insert(id, job);
+        Ok(Output::data(receipt))
     }
 }

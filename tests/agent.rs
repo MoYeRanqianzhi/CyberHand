@@ -3651,23 +3651,227 @@ async fn children_run_independently_accept_guidance_and_cancel() -> Result<()> {
     Ok(())
 }
 
+// A worker may reach the peer before its parent gets the start receipt.
+// Keep both requests pending so the tests control the handoff boundary.
+async fn start_worker(
+    peer: &Peer,
+    parent: Request,
+    args: Value,
+) -> Result<(Request, Request, Value)> {
+    let journal = parent.journal();
+    parent.calls(&[("subagent", args)]).await?;
+    let (mut parent, mut child) = (peer.request().await?, peer.request().await?);
+    if parent.journal() != journal {
+        std::mem::swap(&mut parent, &mut child);
+    }
+    assert_eq!(parent.journal(), journal);
+    assert_eq!(parent.workspace(), child.workspace());
+    let receipt = parent.last()?;
+    assert_ne!(receipt["id"], receipt["session"]);
+    assert_eq!(
+        child.journal().file_stem().unwrap().to_str(),
+        receipt["session"].as_str()
+    );
+    assert_eq!(receipt["session_log"], json!(child.journal()));
+    Ok((parent, child, receipt))
+}
+
+#[tokio::test]
+async fn subagent_history_and_resume_survive_both_checkpoints_and_a_parent_restart() -> Result<()> {
+    let p = Peer::new().await?;
+    p.configure(
+        json!({"model":"local/main","shell":false,"file_access":"workspace","max_subagents":1}),
+    )?;
+    let proc = p.start(&["--effort", "high", "root-request"], None).await?;
+    let (parent, child, start) = start_worker(
+        &p,
+        p.request().await?,
+        json!({"action":"start","task":"first-assignment"}),
+    )
+    .await?;
+    let id = start["id"].as_str().unwrap();
+    let session = start["session"].as_str().unwrap();
+    let path = child.journal();
+    let stable = child.system().to_owned();
+    assert!(stable.contains(&format!("Session ID: {session}\n")));
+    assert!(stable.contains("automatically compacted") && child.has("compact"));
+    assert!(child.body.to_string().contains("Turn: 1"));
+    assert!(!child.body.to_string().contains("root-request"));
+    let resume = json!({"action":"start","resume":session,"task":"second-assignment"});
+    parent.calls(&[("subagent", resume.clone())]).await?;
+    let parent = p.request().await?;
+    let rejected = parent.last()?;
+    let error = rejected["error"].as_str().unwrap();
+    assert!(error.contains("already running") && error.contains("send") && error.contains(id));
+    assert!(!fs::read_to_string(&path)?.contains("second-assignment"));
+    parent.calls(&[("read", json!({"path":path}))]).await?;
+    let parent = p.request().await?;
+    assert!(
+        parent.last()?["text"]
+            .as_str()
+            .unwrap()
+            .contains("first-assignment")
+    );
+    parent
+        .calls(&[("compact", json!({"summary":"worker is checking"}))])
+        .await?;
+    let parent = p.request().await?;
+    assert!(
+        parent
+            .body
+            .to_string()
+            .contains(&format!("Active task: subagent {id} (session {session})"))
+    );
+    parent.calls(&[("wait", json!({}))]).await?;
+
+    child.pressure("read", json!({"session":session})).await?;
+    let fold = p.request().await?;
+    assert!(fold.body["tools"].is_null());
+    assert!(!fold.body.to_string().contains("<runtime>"));
+    fold.say("auto-checkpoint").await?;
+    let child = p.request().await?;
+    assert_eq!(child.system(), stable);
+    let body = child.body.to_string();
+    assert_eq!(body.matches("<runtime>").count(), 1);
+    assert!(body.contains("Turn: 2") && body.contains("Total input: 51000 tokens"));
+    assert!(body.contains("auto-checkpoint"));
+    child.calls(&[("read", json!({"session":session}))]).await?;
+    let child = p.request().await?;
+    assert!(
+        child.last()?["text"]
+            .as_str()
+            .unwrap()
+            .contains("first-assignment")
+    );
+    child
+        .calls(&[("compact", json!({"summary":"manual-checkpoint"}))])
+        .await?;
+    p.request().await?.handoff("first-report").await?;
+    let parent = p.request().await?;
+    let result = parent.last()?;
+    assert_eq!(result["id"], id);
+    assert_eq!(result["session"], session);
+    assert_eq!(result["session_log"], json!(path));
+    assert_eq!(result["compactions"], 2);
+    parent
+        .calls(&[("compact", json!({"summary":"parent-checkpoint"}))])
+        .await?;
+    p.request().await?.handoff("paused").await?;
+    let main = end(proc, true).await?;
+    let before = fs::read_to_string(&path)?;
+    assert!(!before.contains("<runtime>"));
+
+    // Neither an in-memory job nor a retained child_start event is
+    // available. The caller relationship must survive in the journal.
+    let proc = p.start(&["--continue", "continue-parent"], None).await?;
+    let parent = p.request().await?;
+    assert_eq!(parent.body["reasoning_effort"], "low");
+    parent
+        .calls(&[("read", json!({"session":main["session"]}))])
+        .await?;
+    let parent = p.request().await?;
+    assert!(parent.last()?["text"].as_str().unwrap().contains(session));
+    parent
+        .calls(&[("read", json!({"session":session}))])
+        .await?;
+    let parent = p.request().await?;
+    assert_eq!(parent.last()?["text"], before);
+    let (parent, child, next) = start_worker(&p, parent, resume).await?;
+    assert_eq!(next["session"], session);
+    assert_ne!(next["id"], id);
+    assert_eq!(child.system(), stable);
+    assert_eq!(child.body["reasoning_effort"], "high");
+    let body = child.body.to_string();
+    for token in [
+        "first-assignment",
+        "first-report",
+        "manual-checkpoint",
+        "second-assignment",
+        "Turn: 1",
+    ] {
+        assert_eq!(body.matches(token).count(), 1, "{token}");
+    }
+    assert!(!body.contains("auto-checkpoint") && !body.contains("root-request"));
+    parent.calls(&[("stop", json!({"id":id}))]).await?;
+    let parent = p.request().await?;
+    assert!(parent.last()?["error"].is_string());
+    parent.calls(&[("wait", json!({}))]).await?;
+    child.handoff("second-report").await?;
+    let parent = p.request().await?;
+    assert_eq!(parent.last()?["id"], next["id"]);
+    parent.handoff("finished").await?;
+    end(proc, true).await?;
+    let after = fs::read_to_string(&path)?;
+    assert!(after.starts_with(&before) && after.contains("second-report"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_stop_allows_resume_but_another_parent_cannot_adopt_it() -> Result<()> {
+    let p = Peer::new().await?;
+    p.configure(json!({"model":"local/main","file_access":"workspace","max_subagents":1}))?;
+    let proc = p.start(&["--no-shell", "one"], None).await?;
+    let (parent, old, receipt) = start_worker(
+        &p,
+        p.request().await?,
+        json!({"action":"start","task":"unfinished","model":"local/limited"}),
+    )
+    .await?;
+    let session = &receipt["session"];
+    parent
+        .calls(&[("stop", json!({"id":receipt["id"]}))])
+        .await?;
+    let parent = p.request().await?;
+    assert_eq!(parent.last()?["session"], *session);
+    assert_eq!(parent.last()?["status"], "cancelled");
+    let resume = json!({"action":"start","resume":session,"task":"inspect effects"});
+    let (parent, child, next) = start_worker(&p, parent, resume.clone()).await?;
+    assert_ne!(receipt["id"], next["id"]);
+    assert_eq!(child.body["model"], "limited");
+    assert!(!child.has("shell"));
+    assert!(
+        child
+            .body
+            .to_string()
+            .contains("Previous run has no final handoff")
+    );
+    assert_eq!(old.journal(), child.journal());
+    parent.calls(&[("wait", json!({}))]).await?;
+    child.handoff("private-result").await?;
+    p.request().await?.handoff("finished").await?;
+    end(proc, true).await?;
+
+    let before = fs::read(old.journal())?;
+    let proc = p.start(&["--no-shell", "two"], None).await?;
+    let mut other = p.request().await?;
+    for call in [
+        ("read", json!({"session":session})),
+        ("read", json!({"path":old.journal()})),
+        ("read", json!({"path":".","session":session})),
+        ("subagent", resume),
+        (
+            "subagent",
+            json!({"action":"start","resume":"../wrong","task":"no"}),
+        ),
+    ] {
+        other.calls(&[call]).await?;
+        other = p.request().await?;
+        assert!(other.last()?["error"].is_string());
+        assert!(!other.body.to_string().contains("private-result"));
+    }
+    other.handoff("denied").await?;
+    end(proc, true).await?;
+    assert_eq!(fs::read(old.journal())?, before);
+    Ok(())
+}
+
 #[tokio::test]
 async fn nested_workers_share_slots_and_stop_drains_the_branch_before_reuse() -> Result<()> {
     async fn delegate(peer: &Peer, parent: Request) -> Result<(Request, Request, Value)> {
-        let journal = parent.journal();
         assert!(parent.has("subagent") && !parent.has("shell"));
-        parent
-            .calls(&[("subagent", json!({"action":"start","task":"delegate"}))])
-            .await?;
-        let (mut parent, mut child) = (peer.request().await?, peer.request().await?);
-        if parent.journal() != journal {
-            std::mem::swap(&mut parent, &mut child);
-        }
-        assert_eq!(parent.journal(), journal);
-        assert_eq!(parent.workspace(), child.workspace());
-        let id = parent.last()?["id"].clone();
-        assert_eq!(child.journal().file_stem().unwrap().to_str(), id.as_str());
-        Ok((parent, child, id))
+        let (parent, child, receipt) =
+            start_worker(peer, parent, json!({"action":"start","task":"delegate"})).await?;
+        Ok((parent, child, receipt["id"].clone()))
     }
 
     let p = Peer::new().await?;
@@ -3690,7 +3894,9 @@ async fn nested_workers_share_slots_and_stop_drains_the_branch_before_reuse() ->
     let (root, worker, worker_id) = delegate(&p, root).await?;
     let (worker, leaf, leaf_id) = delegate(&p, worker).await?;
     assert!(leaf.has("subagent") && !leaf.has("shell"));
-    assert!(fs::read_to_string(leaf.journal())?.contains(worker_id.as_str().unwrap()));
+    let worker_session = worker.journal();
+    let parent_id = worker_session.file_stem().unwrap().to_str().unwrap();
+    assert!(fs::read_to_string(leaf.journal())?.contains(parent_id));
     let extra = ("subagent", json!({"action":"start","task":"over quota"}));
     let at_capacity = async |actor: Request| -> Result<Request> {
         actor.calls(std::slice::from_ref(&extra)).await?;

@@ -93,9 +93,11 @@ impl super::prompt::Setup<'_> {
             ),
             tool(
                 "read",
-                "Read text, images, audio or video, or list a directory. Also accepts the current session log and listed skills. The log shows speech metadata. To hear one recording, read that log with modality audio and offset set to the event's id.",
-                json!({"path":file_path,"offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
-                &["path"],
+                "Read a file, directory, listed skill or session log. Supply exactly one of path or session. Logs show speech metadata. To hear a recording in your own session, use modality audio and its event ID as offset.",
+                json!({"path":file_path,
+                    "session":{"type":"string","description":"Your session UUID or a direct child's session UUID. Reads the JSONL history, including archived events. Omit path."},
+                    "offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
+                &[],
             ),
             tool(
                 "write",
@@ -170,12 +172,15 @@ impl super::prompt::Setup<'_> {
         if limit > 0 {
             tools.push(tool(
                 "subagent",
-                &format!("Start a subagent or send guidance to your own child by ID. The shared concurrency limit across all levels is {limit}. Reports arrive automatically. Use wait() or stop(id)."),
+                &format!("Start or resume a direct child, or send guidance while it runs. Each start returns a new task id, a persistent session and its session_log path. Use read with session for history. Reports arrive automatically. All levels share {limit} slots."),
                 json!({
                     "action":{"type":"string","enum":["start","send"]},
-                    "id":{"type":"string","description":"Task ID for send."},"task":{"type":"string","description":"Assignment for start or guidance for send."},"model":{"type":"string","description":"Optional provider/model profile for start."}
+                    "id":{"type":"string","description":"For send, the current task ID from start. Also accepted by stop."},
+                    "task":{"type":"string","description":"New assignment for start or guidance for send."},
+                    "resume":{"type":"string","description":"For start, continue an inactive child's session UUID with its history. Omit for a fresh session. Use send while running."},
+                    "model":{"type":"string","description":"Optional provider/model for start. Defaults to the previous model on resume, otherwise your model."}
                 }),
-                &["action"],
+                &["action", "task"],
             ));
         }
         if self.shell.is_some() {
@@ -389,7 +394,7 @@ impl Host {
         };
         let env = &self.env;
         match call.name.as_str() {
-            "subagent" if env.config.agent.max_subagents > 0 => self.child(&call.id, args).await,
+            "subagent" if env.config.agent.max_subagents > 0 => self.child(&call.id, args),
             "wait" => self.wait(args).await,
             "stop" => self.stop(args).await,
             "shell" => {

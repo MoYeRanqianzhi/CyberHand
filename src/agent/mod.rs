@@ -388,22 +388,26 @@ impl Host {
             )?;
         }
         for id in ids {
-            let child = Session::open(
-                &self.env.home.join("agent").join("children"),
-                Some(id.clone()),
-                false,
-                String::new(),
-                String::new(),
-            )?;
-            let report = child
-                .history
-                .last()
-                .filter(|e| matches!(e.role.as_str(), "done" | "handoff"))
-                .map(|e| format!("{}: {}", e.role, e.text))
-                .unwrap_or_else(|| "Interrupted. Verify partial effects before retrying.".into());
+            // Never attach another parent's report on the strength of
+            // an ID alone. A missing child log must not make the parent
+            // conversation impossible to open or authorize a replay.
+            let store = self.env.home.join("agent/children");
+            let report = match Session::resume_for_caller(&store, &id, &self.log.id) {
+                Ok(child) => child
+                    .history
+                    .last()
+                    .filter(|e| matches!(e.role.as_str(), "done" | "handoff"))
+                    .map(|e| format!("{}: {}", e.role, e.text))
+                    .unwrap_or_else(|| {
+                        "Interrupted. Verify partial effects before retrying.".into()
+                    }),
+                Err(_) => {
+                    "Child history unavailable. Verify partial effects before retrying.".into()
+                }
+            };
             self.log.record_event(
                 "child_result",
-                &format!("Recovered {id}: {report}"),
+                &format!("Recovered subagent session {id}: {report}"),
                 json!({"child":id}),
             )?;
         }
@@ -430,6 +434,7 @@ impl Host {
         if let Some(branch) = &self.branch {
             meta["parent"] = json!(branch.parent_id);
             meta["call_id"] = json!(branch.call_id);
+            meta["task_id"] = json!(branch.task_id);
         }
         let request = if self.voice {
             let audio = client.input()[0].clone();
@@ -878,7 +883,13 @@ impl Runtime for Host {
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
         let mut details = json!({"pointers":self.pointers,"active_request":(self.request_id != 0).then_some(self.request_id),
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
-            "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
+            "children":self.jobs.values().filter_map(children::Job::session).collect::<Vec<_>>()});
+        // A later delegation can resume the same conversation under a
+        // new task ID even after this turn has left the retained tail.
+        if self.branch.is_some() {
+            details["model"] = json!(self.profile);
+            details["effort"] = json!(self.effort);
+        }
         // A duplex connection may compact on admission, before the
         // microphone has produced a user event carrying this activation.
         self.mark_user_voice(&mut details);

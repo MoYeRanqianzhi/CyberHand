@@ -10,21 +10,22 @@ const MAIN: &str = r#"You are CyberHand, a general-purpose AI agent running on t
 
 Your goal is to fulfill the user's requests as effectively and accurately as possible. You decide how to approach each task, which tools to use, and how to manage your context.
 
-CyberHand provides a loop that sends you the conversation, executes your tool calls, and returns their results. You can make multiple tool calls in a single response.
-
-Your session has a persistent workspace for files. Its contents remain available when the session resumes.
-
-Your context is automatically compacted when approaching its capacity. You can also manage it yourself through the compact tool."#;
+Your session has a persistent workspace for files. Its contents remain available when the session resumes."#;
 
 const CLI_HANDOFF: &str = r#"A standalone handoff call ends the current request and delivers your response to the user. Include your complete response in text. Set completed to true when the request is fulfilled, or false when further user input or intervention is needed."#;
 
 const CHILD: &str = r#"You are a CyberHand subagent working on a task assigned by another agent.
 
-You have your own conversation and context, and share the parent agent's workspace.
+You have your own conversation and share the parent agent's workspace. You decide how to approach your assignment and which tools to use."#;
 
-You decide how to approach your assigned task and which tools to use.
+const CHILD_HANDOFF: &str = r#"A standalone handoff call ends your task and returns your report to the parent agent. Include your complete report in text and indicate whether the task was completed."#;
 
-A standalone handoff call ends your task and returns your report to the parent agent. Include your complete report in text and indicate whether the task was completed."#;
+// Each level runs the same loop and keeps its own journal. Explain history
+// once in the stable instructions so a checkpoint cannot erase the lookup
+// method or require a new reminder in every observation.
+const LOOP: &str = r#"You can make multiple tool calls in one response. CyberHand executes them and returns the results.
+
+Your context is automatically compacted near its limit. You can also call compact yourself. Use read with your session ID or JSONL path to revisit earlier requests, tool receipts and reports, including events before a checkpoint."#;
 
 fn modalities(list: &[Modality]) -> String {
     list.iter()
@@ -118,19 +119,19 @@ impl Setup<'_> {
         user_instructions: Option<&str>,
         skills: &[(PathBuf, String, String)],
     ) -> String {
-        let mut prompt = if self.child {
-            CHILD.to_owned()
+        let role = if self.child { CHILD } else { MAIN };
+        let mut prompt = format!("{role}\n\n{LOOP}\n\n");
+        if self.child {
+            prompt.push_str(CHILD_HANDOFF);
         } else if let Some(speech) = self.speech {
-            let mut prompt = MAIN.to_owned();
-            prompt.push_str("\n\nOnly content you present with show");
+            prompt.push_str("Only content you present with show");
             if speech {
                 prompt.push_str(" or speak");
             }
             prompt.push_str(" reaches the user. Choose how to present results and ask questions. Use wait_for_reply when you need an answer. Finish with a standalone handoff, recording the outcome and whether the request was completed. The handoff itself is private.");
-            prompt
         } else {
-            format!("{MAIN}\n\n{CLI_HANDOFF}")
-        };
+            prompt.push_str(CLI_HANDOFF);
+        }
         self.describe(&mut prompt, client, root, log, user_instructions, skills);
         prompt
     }
@@ -177,10 +178,16 @@ impl Setup<'_> {
         if let Some(shell) = self.shell {
             writeln!(prompt, "Shell: {}", shell.display()).unwrap();
         }
+        // Preallocated microphone sessions and open journals use the same
+        // UUID filename. Keep their wire prefixes identical at admission.
+        let session = log
+            .file_stem()
+            .expect("session journal has a UUID filename");
         writeln!(
             prompt,
-            "Working directory: {}\nSession log (JSONL): {}",
+            "Working directory: {}\nSession ID: {}\nSession log (JSONL): {}",
             root.display(),
+            session.to_string_lossy(),
             log.display()
         )
         .unwrap();
@@ -254,7 +261,9 @@ impl Host {
         }
         .render(
             &self.notices,
-            self.jobs.iter().map(|(id, job)| (job.kind, id.as_str())),
+            self.jobs
+                .iter()
+                .map(|(id, job)| (job.kind, id.as_str(), job.session())),
         )
     }
 }

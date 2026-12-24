@@ -54,7 +54,7 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 }
 ```
 
-File tools and Show cards accept local paths by default (`agent.file_access` is `full`). Use `workspace` to restrict them to the session directory. The current journal and listed skills remain readable. Shell, MCP and desktop permissions are independent.
+File tools and Show cards accept local paths by default (`agent.file_access` is `full`). Use `workspace` to restrict them to the session directory. Your journal, direct children's journals and listed skills remain readable. Shell, MCP and desktop permissions are independent.
 
 Use `agent.shell_program` in `config.json` to select `auto`, `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path. The default `auto` tries Git Bash, PowerShell 7, Windows PowerShell and cmd on Windows, or Bash then sh on Linux. Reload when idle.
 

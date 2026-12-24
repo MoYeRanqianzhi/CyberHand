@@ -390,11 +390,19 @@ fn journal_page(mut file: fs::File, offset: u64) -> Result<Output> {
         }
     }
     file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
+    // A parent can inspect a child while its next record is being
+    // appended. Freeze the file length and expose only records whose
+    // terminating newline was present at that boundary.
+    let mut reader = BufReader::new(file.take(len - start));
+    let mut next = None;
     let mut text = String::new();
     let mut line = Vec::new();
     while start < len {
-        let n = session::read_metadata(&mut reader, &mut line)?;
+        let n = session::read_metadata(&mut reader, &mut line);
+        if !line.ends_with(b"\n") && reader.buffer().is_empty() && reader.get_ref().limit() == 0 {
+            break;
+        }
+        let n = n?;
         ensure!(n > 0, "journal changed during read");
         let skip = offset.saturating_sub(start) as usize;
         let fragment = std::str::from_utf8(&line)?
@@ -408,14 +416,15 @@ fn journal_page(mut file: fs::File, offset: u64) -> Result<Output> {
                 text.push_str(&fragment[..take]);
                 start = offset + take as u64;
             }
+            // Only advertise another page for committed data. A torn
+            // final record would otherwise return the same offset forever.
+            next = Some(start);
             break;
         }
         text.push_str(fragment);
         start += n as u64;
     }
-    Ok(Output::data(
-        json!({"text":text, "next_offset":(start<len).then_some(start)}),
-    ))
+    Ok(Output::data(json!({"text":text, "next_offset":next})))
 }
 
 /// Opening files in parallel captures the correct version relative to an
@@ -495,8 +504,30 @@ impl Media {
     }
 }
 
-/// Only the current journal has an explicit grant in workspace mode.
-/// Its recording offsets remain separate from normal text file offsets.
+/// The child store is shared by all levels. Resolve an ID in that store
+/// only, then check the immutable parent in the opened journal. This works
+/// after compaction without retaining a growing list of past children.
+fn child_page(root: &Path, log: &Path, id: &str, args: &Value) -> Result<Output> {
+    ensure!(session::valid(id), "Expected a session UUID.");
+    ensure!(
+        args.get("modality").is_none(),
+        "Child journals support text history only. Omit modality."
+    );
+    let parent = log
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("Missing current session ID.")?;
+    let agent = root.ancestors().nth(2).context("Missing session store.")?;
+    let path = agent.join("children/sessions").join(format!("{id}.jsonl"));
+    let mut file = regular(&path)
+        .context("Cannot read child history. Use the session UUID from subagent start.")?;
+    session::Session::verify_caller(&mut file, id, parent)
+        .context("Use your own session ID or a direct child's session ID.")?;
+    journal_page(file, offset(args)?)
+}
+
+/// Session selectors and exact log paths share the same paged view.
+/// Recording offsets are meaningful only for the current conversation.
 pub(super) fn read(
     root: &Path,
     access: FileAccess,
@@ -504,7 +535,19 @@ pub(super) fn read(
     skills: &[(PathBuf, String, String)],
     args: &Value,
 ) -> Result<Output> {
-    let input = string(args, "path")?;
+    ensure!(
+        args.get("path").is_some() != args.get("session").is_some(),
+        "Supply exactly one of path or session."
+    );
+    let input = if args.get("session").is_some() {
+        let id = string(args, "session")?;
+        if !log.file_stem().is_some_and(|stem| stem == id) {
+            return child_page(root, log, id, args);
+        }
+        log.to_str().context("Session path is not UTF-8.")?
+    } else {
+        string(args, "path")?
+    };
     if let Some(relative) = input.strip_prefix(GUIDE_ROOT) {
         // Only an exact manifest key can name an embedded page. No disk
         // lookup or path normalization can widen this read-only grant.
@@ -536,6 +579,20 @@ pub(super) fn read(
             "use audio to read a spoken event"
         );
         return journal_page(regular(log)?, id);
+    }
+    // Only the exact child filename gets a workspace exception. A
+    // path obtained from a tool result is data, never a directory grant.
+    // Full access retains its ordinary filesystem semantics below.
+    let requested = Path::new(input);
+    if access == FileAccess::Workspace
+        && let Some(agent) = root.ancestors().nth(2)
+        && requested
+            .parent()
+            .is_some_and(|dir| dir == agent.join("children/sessions"))
+        && requested.extension().is_some_and(|ext| ext == "jsonl")
+        && let Some(id) = requested.file_stem().and_then(|s| s.to_str())
+    {
+        return child_page(root, log, id, args);
     }
     let canonical = workspace(root)?;
     let path = resolve(&canonical, access, skills, input, false)?;
@@ -653,6 +710,18 @@ pub(super) fn export(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_read_stops_at_the_last_committed_record() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let record = "{\"text\":\"first\"}\n";
+        file.write_all(record.as_bytes())?;
+        file.write_all(br#"{"text":"partial"#)?;
+        let page = journal_page(file, 0)?;
+        assert_eq!(page.data["text"], record);
+        assert!(page.data["next_offset"].is_null());
+        Ok(())
+    }
 
     #[test]
     fn embedded_guide_is_lazy_read_only_and_does_not_grant_local_paths() -> Result<()> {
