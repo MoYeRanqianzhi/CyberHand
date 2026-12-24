@@ -227,6 +227,7 @@ async fn events(
             let v = receive(rx).await?;
             match v["type"].as_str().unwrap() {
                 "session.created" => bail!("duplicate Skydive session creation"),
+                "telemetry.frame" => state.frame_tokens(&v["frame_token_totals"]),
                 "computer.commands" => {
                     let (results, finish) = state.apply(turn, &v["updates"]).await?;
                     let mut packet = Packet::default();

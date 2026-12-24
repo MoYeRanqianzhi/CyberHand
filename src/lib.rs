@@ -6,5 +6,6 @@ mod aliases;
 mod cli;
 pub mod exec;
 pub mod install;
+mod runtime;
 pub use cli::run_cli;
 pub use cyberhand_computer_use::{desktop, operator, session};

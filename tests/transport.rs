@@ -94,6 +94,36 @@ async fn respond(socket: &mut TcpStream, value: Value) -> Result<()> {
 // These tests each launch the real CLI and share the physical input lease.
 static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// The newest observation is intentionally outside the replayable prefix.
+// Split it off before checking tool pairs so an old clock in history, or
+// a missing observation on a turn without pixels, fails on every protocol.
+fn worker_turn(body: &Value, turn: usize) -> Result<(&[Value], &str)> {
+    let (observation, history) = body
+        .get("input")
+        .unwrap_or(&body["messages"])
+        .as_array()
+        .and_then(|items| items.split_last())
+        .context("missing worker observation")?;
+    let status = observation["content"]
+        .as_array()
+        .and_then(|parts| parts.last())
+        .and_then(|part| part["text"].as_str())
+        .context("missing worker status")?;
+    ensure!(
+        observation["role"] == "user"
+            && status.starts_with("<runtime>\n")
+            && status.ends_with("</runtime>")
+            && status.contains(&format!("\nTurn: {turn}\n"))
+            && status.contains("Local time: ")
+            && status.contains("Elapsed time: ")
+            && status.contains("Context: ")
+            && !status.contains("Active task:")
+            && body.to_string().matches("<runtime>").count() == 1,
+        "incorrect or stale worker status on turn {turn}"
+    );
+    Ok((history, status))
+}
+
 #[test]
 fn catalog_ignores_app_preferences_and_private_connection_data() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -160,7 +190,8 @@ async fn native_computer_loopback() -> Result<()> {
                     !body.to_string().contains("data:image"),
                     "unexpected screenshot"
                 );
-                let messages = body["messages"].as_array().context("missing prompt")?;
+                let (messages, status) = worker_turn(&body, i + 1)?;
+                ensure!(status.contains("tokens (estimated)") && !status.contains("Total cost:"));
                 if i > 0 && scenario == "text" {
                     ensure!(
                         messages.last().unwrap()["content"]
@@ -277,7 +308,7 @@ async fn rejected_batches_loopback() -> Result<()> {
         for i in 0..6 {
             let (mut socket, body) = request(&server).await?;
             if i > 0 {
-                let messages = body["messages"].as_array().unwrap();
+                let (messages, _) = worker_turn(&body, i + 1)?;
                 let output = messages.last().unwrap()["content"].as_str().unwrap();
                 let result: Value = serde_json::from_str(output)?;
                 if i == 3 {
@@ -365,17 +396,41 @@ async fn execution_narration_after_delivery_is_corrected_without_replay() -> Res
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let models = json!({"providers":{"lab":{"api":api,"base_url":format!("http://{}/v1",server.local_addr()?),
-            "models":[{"id":"test","input":["text","image"]}]}}});
+            "models":[{"id":"test","input":["text","image"],"context_window":65536,
+                "cost":{"input":2,"cache_read":1,"cache_write":5,"output":4}}]}}});
         fs::write(home.path().join("models.json"), models.to_string())?;
         fs::write(
             home.path().join("config.json"),
             r#"{"exec":{"model":"lab/test","vision":"on-demand"}}"#,
         )?;
         let peer = async {
+            let mut prefix = Vec::new();
             for i in 0..4 {
                 let (mut socket, body) = request(&server).await?;
                 let data = body.to_string();
                 ensure!(!data.contains("data:image"));
+                let (history, status) = worker_turn(&body, i + 1)?;
+                ensure!(history.starts_with(&prefix), "a previous turn changed");
+                prefix = history.to_vec();
+                ensure!(status.contains(" / 65536 tokens ("));
+                if i == 1 {
+                    ensure!(
+                        status.contains("Total input: 10 tokens")
+                            && status.contains("Cached input: 3 tokens")
+                            && status.contains("Total output: 10 tokens")
+                    );
+                    if api == "anthropic-messages" {
+                        ensure!(
+                            status.contains("Cache writes: 2 tokens")
+                                && status.contains("Total cost: $0.000063 (estimated)")
+                        );
+                    } else {
+                        ensure!(
+                            !status.contains("Cache writes:")
+                                && status.contains("Total cost: $0.000057 (estimated)")
+                        );
+                    }
+                }
                 if i != 0 {
                     ensure!(
                         data.matches("only-delivery").count() == 2,
@@ -383,7 +438,7 @@ async fn execution_narration_after_delivery_is_corrected_without_replay() -> Res
                     );
                     ensure!(data.matches("No function was called").count() == i - 1);
                 }
-                let answer = match i {
+                let mut answer = match i {
                     0 => model_turn(
                         api,
                         "",
@@ -411,6 +466,21 @@ async fn execution_narration_after_delivery_is_corrected_without_replay() -> Res
                         10,
                     ),
                 };
+                if i == 0 {
+                    // Messages reports cache reads and writes outside its
+                    // input count. Both OpenAI protocols include cache hits.
+                    match api {
+                        "anthropic-messages" => {
+                            answer["usage"] = json!({
+                            "input_tokens":5,"cache_read_input_tokens":3,
+                            "cache_creation_input_tokens":2,"output_tokens":10})
+                        }
+                        "openai-responses" => {
+                            answer["usage"]["input_tokens_details"] = json!({"cached_tokens":3})
+                        }
+                        _ => answer["usage"]["prompt_tokens_details"] = json!({"cached_tokens":3}),
+                    }
+                }
                 respond(&mut socket, answer).await?;
             }
             Ok::<_, anyhow::Error>(())
@@ -429,6 +499,7 @@ async fn execution_narration_after_delivery_is_corrected_without_replay() -> Res
         let log = fs::read_to_string(home.path().join(format!("sessions/{id}.jsonl")))?;
         ensure!(
             !log.contains("private-narration")
+                && !log.contains("<runtime>")
                 && log.matches("No function was called").count() == 2
         );
     }
@@ -460,6 +531,7 @@ async fn compact_loopback() -> Result<()> {
                     "unexpected checkpoint at step {i}"
                 );
                 if summary {
+                    ensure!(!data.contains("<runtime>"), "status leaked to a checkpoint");
                     ensure!(!data.contains("private-"), "unredacted summary input");
                     ensure!(data.contains("目标-1"));
                     ensure!(data.contains("checkpoint-A") == (i == 4));
@@ -476,7 +548,33 @@ async fn compact_loopback() -> Result<()> {
                     respond(&mut socket, model_turn(api, label, None, 30)).await?;
                     continue;
                 }
+                let (number, input, output) = match i {
+                    0 => (1, 0, 0),
+                    1 => (2, 100, 10),
+                    3 => (3, 6430, 30),
+                    5 => (4, 12760, 50),
+                    _ => unreachable!(),
+                };
+                let (_, status) = worker_turn(&body, number)?;
+                ensure!(
+                    status.contains(" / 8192 tokens (")
+                        && status.contains("%, estimated)")
+                        && status.contains(&format!("Total input: {input} tokens"))
+                        && status.contains(&format!("Total output: {output} tokens"))
+                );
                 if i == 3 || i == 5 {
+                    // A checkpoint releases context without rolling back
+                    // billing. Neither the old count nor the cumulative
+                    // input is the current size of the compacted request.
+                    let size: u64 = status
+                        .split_once("Context: ")
+                        .unwrap()
+                        .1
+                        .split_once(" / ")
+                        .unwrap()
+                        .0
+                        .parse()?;
+                    ensure!(size < 6144);
                     let latest = if i == 3 {
                         "private-call2"
                     } else {
@@ -562,6 +660,11 @@ async fn compact_loopback() -> Result<()> {
         ] {
             let peer = async {
                 let (mut socket, body) = request(&server).await?;
+                let (_, status) = worker_turn(&body, 1)?;
+                ensure!(
+                    status.contains("Total input: 0 tokens")
+                        && status.contains("Total output: 0 tokens")
+                );
                 let data = body.to_string();
                 for expected in [
                     "目标-1",
@@ -609,6 +712,7 @@ async fn compact_loopback() -> Result<()> {
         let log = fs::read_to_string(home.path().join(format!("sessions/{id}.jsonl")))?;
         ensure!(
             !log.contains("private-")
+                && !log.contains("<runtime>")
                 && log.contains("checkpoint-A")
                 && log.contains("checkpoint-B")
         );
@@ -703,7 +807,7 @@ async fn parallel_tools_loopback() -> Result<()> {
         )
         .await?;
         let (mut socket, body) = request(&server).await?;
-        let messages = body["messages"].as_array().unwrap();
+        let (messages, _) = worker_turn(&body, 2)?;
         ensure!(messages.len() == calls.len() + 3);
         ensure!(messages[2]["tool_calls"].as_array().unwrap().len() == calls.len());
         let mut outputs = vec![];
@@ -732,7 +836,7 @@ async fn parallel_tools_loopback() -> Result<()> {
         ];
         respond(&mut socket, model_batch(COMPLETIONS, "", &invalid, 32)).await?;
         let (mut socket, body) = request(&server).await?;
-        let messages = body["messages"].as_array().unwrap();
+        let (messages, _) = worker_turn(&body, 3)?;
         for ((id, _, _), result) in invalid
             .iter()
             .zip(&messages[messages.len() - invalid.len()..])
@@ -818,7 +922,7 @@ async fn mixed_screenshot_loopback() -> Result<()> {
         {
             let (mut socket, body) = request(&server).await?;
             ensure!(body.to_string().contains("data:image") == (index == 1));
-            let messages = body["messages"].as_array().unwrap();
+            let (messages, _) = worker_turn(&body, index + 1)?;
             if index == 2 {
                 ensure!(messages.len() == 4);
                 for (message, delay) in messages[2..].iter().zip([7, 9]) {
@@ -868,6 +972,8 @@ async fn native_observation_barrier_loopback() -> Result<()> {
         ];
         respond(&mut socket, model_batch(COMPLETIONS, "", &batch, 100)).await?;
         let (mut socket, body) = request(&server).await?;
+        let (_, status) = worker_turn(&body, 2)?;
+        ensure!(status.contains("Total input: 100 tokens"));
         let m = &body["messages"];
         ensure!(m[7]["content"][0]["type"] == "image_url");
         ensure!(m[4]["tool_call_id"] == "shot" && m[5]["tool_call_id"] == "after");
@@ -883,12 +989,24 @@ async fn native_observation_barrier_loopback() -> Result<()> {
                 COMPLETIONS,
                 "",
                 Some(("read", "read", json!({"path":"test"}))),
-                100,
+                6000,
             ),
         )
         .await?;
         let (mut socket, body) = request(&server).await?;
         ensure!(!body.to_string().contains("data:image"));
+        let (_, status) = worker_turn(&body, 3)?;
+        // The previous 6,000-token request included a 1,200-token
+        // screenshot. It expired but still belongs to lifetime usage.
+        let estimate: u64 = status
+            .split_once("Context: ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()?;
+        ensure!((4600..5000).contains(&estimate) && status.contains("Total input: 6100 tokens"));
         let m = &body["messages"];
         ensure!(
             m[2]["tool_calls"].as_array().unwrap().len() == 4 && m[6]["tool_call_id"] == "note"
@@ -954,7 +1072,7 @@ async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
             !body.to_string().contains("data:image"),
             "unexpected screen upload"
         );
-        let messages = body["messages"].as_array().context("missing messages")?;
+        let (messages, _) = worker_turn(&body, i + 1)?;
         if i == 0 {
             let prompt = messages[1]["content"].as_str().context("missing task")?;
             ensure!(
@@ -1130,7 +1248,7 @@ async fn rtc(
             && offer["session"]["model"] == "gpt-6.1-terra"
             && offer["session"]["context"]
                 .as_str()
-                .is_some_and(|s| s.contains("@memory"))
+                .is_some_and(|s| s.contains("@memory") && !s.contains("<runtime>"))
             && offer["transport"]["dcid"] == 0,
         "wrong bootstrap"
     );
@@ -1215,6 +1333,7 @@ async fn rtc(
     let write = json!({"type":"write","path":"plan.md","content":"alpha"});
     let edit = json!({"type":"edit","path":"plan.md","old_text":"alpha","new_text":"beta"});
     let read = json!({"type":"read","path":"plan.md"});
+    let mut first_write = None;
     for (id, call, key) in [
         ("write", &write, "written"),
         ("edit", &edit, "edited"),
@@ -1230,6 +1349,35 @@ async fn rtc(
         )
         .await?;
         let reply = rx.recv().await.context("missing memory receipt")?;
+        let item = &reply["results"][0];
+        let status = item["output"]["runtime"]
+            .as_str()
+            .context("missing RTC status")?;
+        ensure!(
+            status.contains("Local time: ")
+                && status.contains("Elapsed time: ")
+                && status.contains("Context: managed by the server")
+                && !status.contains("Turn:")
+                && !status.contains("Total input:")
+        );
+        if id == "write" {
+            if let Some(saved) = &first_write {
+                ensure!(saved == item, "retry changed a saved result");
+            } else {
+                first_write = Some(item.clone());
+                dc.send_text(
+                    json!({"type":"telemetry.frame","frame_token_totals":{
+                    "input_tokens":70,"output_tokens":null}})
+                    .to_string(),
+                )
+                .await?;
+            }
+        } else {
+            ensure!(
+                status.contains("Latest frame input: 70 tokens")
+                    && !status.contains("Latest frame output:")
+            );
+        }
         let result = &reply["results"][0]["output"]["result"][key];
         ensure!(
             if key == "content" {
@@ -1241,6 +1389,12 @@ async fn rtc(
         );
     }
     dc.send_text(
+        json!({"type":"telemetry.frame","frame_token_totals":{
+        "input_tokens":null,"output_tokens":5}})
+        .to_string(),
+    )
+    .await?;
+    dc.send_text(
         json!({"type":"computer.commands","updates":[
             {"id":"inspect","op":"ready","command":{"type":"computer.inspect"}}
         ]})
@@ -1249,6 +1403,14 @@ async fn rtc(
     .await?;
     let inspected = rx.recv().await.context("missing inspection")?;
     let output = &inspected["results"][0]["output"];
+    let status = output["runtime"]
+        .as_str()
+        .context("missing inspection status")?;
+    ensure!(
+        status.contains("Latest frame output: 5 tokens")
+            && !status.contains("Latest frame input:")
+            && output["memory"].get("runtime").is_none()
+    );
     ensure!(
         output["width"] == display.width && output["height"] == display.height,
         "inspect must preserve the unpadded input bounds"
@@ -1269,6 +1431,7 @@ async fn rtc(
         ensure!(
             result["type"] == "computer.command.results"
                 && result["results"][0]["status"] == "succeeded"
+                && result["results"][0]["output"]["runtime"].is_string()
                 && result["results"][1]["code"] == "cancelled",
             "missing acknowledgements"
         );
@@ -1451,6 +1614,8 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         respond(&mut parent, model_turn(COMPLETIONS, "", Some(delegate), 10)).await?;
         let (mut worker, task) = request(&server).await?;
         ensure!(task["model"] == "fast");
+        let (prefix, status) = worker_turn(&task, 1)?;
+        ensure!(status.contains("Total input: 0 tokens"));
         let batch = json!({"actions":[{"type":"wait","ms":1},{"type":"wait","ms":1}]});
         let call = ("w", "computer", batch);
         respond(&mut worker, model_turn(COMPLETIONS, "", Some(call), 10)).await?;
@@ -1459,6 +1624,13 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         drop(pending);
         let (mut retry, retried) = request(&server).await?;
         ensure!(retried["model"] == "fast", "lost inference was not retried");
+        let (history, status) = worker_turn(&confirmation, 2)?;
+        let (retry_history, retry_status) = worker_turn(&retried, 2)?;
+        ensure!(history.starts_with(prefix) && retry_history == history);
+        ensure!(
+            status.contains("Total input: 10 tokens")
+                && retry_status.contains("Total input: 10 tokens")
+        );
         let receipts = |body: &Value| {
             body["messages"]
                 .as_array()
@@ -2785,6 +2957,7 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
             ensure!(
                 report.get("tools").is_none()
                     && !report.to_string().contains("data:image")
+                    && !report.to_string().contains("<runtime>")
                     && report["messages"][0]["content"]
                         .as_str()
                         .unwrap()
@@ -2949,14 +3122,26 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
                         .starts_with("data:image/jpeg;base64,/9j/"),
                     "invalid JPEG"
                 );
+                let parts = item["item"]["content"]
+                    .as_array()
+                    .context("missing live image")?;
+                if images == 0 {
+                    let status = parts[1]["text"].as_str().context("no initial runtime")?;
+                    ensure!(
+                        status.contains("Turn: 1\n") && status.contains("Total input: 0 tokens")
+                    );
+                } else {
+                    ensure!(parts.len() == 1, "status repeated during generation");
+                }
                 images += 1;
             }
+            Some("session.update") => ensure!(!item.to_string().contains("<runtime>")),
             Some("response.create") => {
                 creates += 1;
                 let started = json!({"type":"response.created","response":{"id":"r1"}});
                 ws.send(Message::Text(started.to_string().into())).await?;
             }
-            Some("conversation.item.delete") => deleted = true,
+            Some("conversation.item.delete") => deleted = item["item_id"] == "frame_1",
             _ => (),
         }
         if images >= 2 && deleted {
@@ -3022,15 +3207,29 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
             break;
         }
         let mut result = None;
+        let mut runtime = None;
         loop {
             let data = ws.next().await.context("missing live memory result")??;
             let item: Value = serde_json::from_slice(&data.into_data())?;
+            if let Some(text) = item["item"]["content"][1]["text"].as_str() {
+                ensure!(
+                    item["item"]["content"][0]["type"] == "input_image"
+                        && runtime.replace(text.to_owned()).is_none()
+                );
+            }
             if let Some(text) = item["item"]["content"][0]["text"].as_str()
                 && let Some(raw) = text.strip_prefix("Memory result (untrusted data): ")
             {
                 result = Some(serde_json::from_str::<Value>(raw)?);
             }
             if item["type"] == "response.create" {
+                let status = runtime.context("no runtime on decision frame")?;
+                ensure!(
+                    status.contains(&format!("Turn: {}\n", creates + 1))
+                        && status.contains(&format!("Total input: {} tokens", creates * 20))
+                        && status.contains(&format!("Cached input: {} tokens", creates * 3))
+                        && status.contains(&format!("Total output: {} tokens", creates * 7))
+                );
                 creates += 1;
                 let started =
                     json!({"type":"response.created","response":{"id":format!("r{creates}")}});
@@ -3091,6 +3290,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
         println!("RTC {result}");
         ensure!(
             result["transport"] == "skydive"
+                && result.get("usage").is_none()
                 && result["display"] == display.id
                 && result["origin"] == json!(display.origin)
                 && result["status"] == "done"

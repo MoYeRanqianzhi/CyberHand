@@ -10,7 +10,7 @@ mod skydive;
 mod video;
 
 use crate::{
-    config::{Input, Model, Route, Stop, Vision},
+    config::{Cost, Input, Model, Route, Stop, Vision},
     desktop::{InputError, Takeover},
     operator::Operator,
     session::Session,
@@ -20,7 +20,11 @@ use cyberhand_agent_core::{Stats, complete_text};
 use cyberhand_computer_use::Task;
 use cyberhand_model_api::{Client, MAX_RESPONSE, Usage};
 use serde_json::{Value, json};
-use std::{cell::Cell, path::Path, time::Duration};
+use std::{
+    cell::Cell,
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::time::timeout;
 
 /// A delegated execution returns the stop receipt to its parent without
@@ -39,6 +43,7 @@ pub struct Request<'a> {
     route: Route,
     line_actions: bool,
     client: Client,
+    price: Option<Cost>,
     task: &'a str,
 }
 
@@ -49,6 +54,7 @@ struct Finish {
 
 struct Turn<'a> {
     request: &'a Request<'a>,
+    started: Instant,
     operator: &'a Operator,
     session: &'a mut Session,
     prompt: String,
@@ -94,8 +100,23 @@ impl<'a> Request<'a> {
             // desktop JSON lines. Provider APIs use native function calls.
             line_actions: route == Route::LiveJpeg || !model.image_url.is_empty(),
             client,
+            price: model.cost.clone(),
             task,
         })
+    }
+
+    // Count only this delegation. The worker cannot control its parent's
+    // jobs and should never see their IDs, costs or context pressure.
+    fn status(&self, started: Instant, turn: usize, context_tokens: u64, usage: Usage) -> String {
+        crate::runtime::Status {
+            started,
+            turn,
+            context_tokens,
+            window: self.client.context_window(),
+            usage,
+            price: self.price.as_ref(),
+        }
+        .render(&[], [])
     }
 
     /// Consume the desktop lease. Once the shortcut wins, even a late
@@ -154,6 +175,7 @@ impl<'a> Request<'a> {
         let mut stats = Stats::default();
         let mut turn = Turn {
             request: self,
+            started: Instant::now(),
             operator: &task.operator,
             session: &mut task.session,
             prompt,

@@ -5,7 +5,7 @@ use super::{Finish, Turn, memory};
 use crate::desktop::{Action, Point};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 // An evicted command ID would make an old click executable again. End the
 // delegation at a bounded ledger instead. The limits apply independently
@@ -41,6 +41,8 @@ pub(super) struct Commands {
     bytes: usize,
     last_memory: Option<Value>,
     inspection: Option<Arc<Value>>,
+    frame_input: Option<u64>,
+    frame_output: Option<u64>,
     pub paused: bool,
 }
 
@@ -201,6 +203,30 @@ fn updates(input: &Value) -> Result<Vec<Update<'_>>> {
 }
 
 impl Commands {
+    // Frame telemetry is optional and may be partial. Do not accumulate
+    // it as billable usage or use it to infer the server's retained history.
+    pub(super) fn frame_tokens(&mut self, totals: &Value) {
+        self.frame_input = totals["input_tokens"].as_u64();
+        self.frame_output = totals["output_tokens"].as_u64();
+    }
+
+    fn status(&self, turn: &Turn<'_>) -> String {
+        let mut text = String::new();
+        crate::runtime::begin(&mut text, turn.started, None);
+        text.push_str("Context: managed by the server\n");
+        if let Some(window) = turn.request.client.context_window() {
+            writeln!(text, "Context window: {window} tokens").unwrap();
+        }
+        if let Some(input) = self.frame_input {
+            writeln!(text, "Latest frame input: {input} tokens").unwrap();
+        }
+        if let Some(output) = self.frame_output {
+            writeln!(text, "Latest frame output: {output} tokens").unwrap();
+        }
+        text.push_str("</runtime>");
+        text
+    }
+
     fn remember(&mut self, id: &str, receipt: Arc<Value>) -> Option<Finish> {
         // Charge the encoded result even if its page is shared. No entry
         // can be forgotten while another update is eligible to execute.
@@ -224,6 +250,7 @@ impl Commands {
         let size = turn.operator.desktop()?.size();
         let mut results = vec![];
         let mut finish = None;
+        let mut sent_status = false;
         for Update {
             id,
             op,
@@ -310,12 +337,20 @@ impl Commands {
                     }
                 },
             }
-            let receipt = if kind == "inspect" {
+            let mut receipt = if kind == "inspect" {
                 self.inspection.as_ref().unwrap().clone()
             } else {
                 Arc::new(receipt)
             };
             if finish.is_none() {
+                // Skydive has no client-side inference boundary. Piggyback
+                // one snapshot on the first new result, never append a fake
+                // user message. Keep the shared inspection free of old
+                // clocks and replay an acknowledged ID byte-for-byte.
+                if !sent_status {
+                    Arc::make_mut(&mut receipt)["output"]["runtime"] = json!(self.status(turn));
+                    sent_status = true;
+                }
                 finish = self.remember(id, receipt.clone());
             }
             results.push((id, receipt));

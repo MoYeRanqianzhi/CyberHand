@@ -308,11 +308,13 @@ class SemanticModel(BaseHTTPRequestHandler):
         assert b"image_url" not in body
         names = {tool["function"]["name"] for tool in request["tools"]}
         assert {"glob", "grep", "handoff"} <= names and "screenshot" not in names
-        content = request["messages"][-1]["content"]
-        tree = json.loads(content.split("(untrusted data): ", 1)[1])
+        observation, status = request["messages"][-1]["content"]
+        tree = json.loads(observation["text"].split("(untrusted data): ", 1)[1])
         item, = [n for n in nodes(tree) if n.get("name") == labels[0] and n.get("ref_id")]
         self.server.refs.append(item["ref_id"])
         index = len(self.server.refs)
+        assert body.count(b"<runtime>") == 1
+        assert f"Turn: {index}\n" in status["text"]
         # Interleave note calls with live controls. A new tree must follow
         # the paired tool result, and only control changes count as input.
         if index in (1, 3):
@@ -351,8 +353,10 @@ class TwoPointers(BaseHTTPRequestHandler):
             if body["model"] == "worker":
                 # Neither execution model can finish until both have read
                 # an actual tree. Serial dispatch cannot pass this barrier.
-                tree = body["messages"][-1]["content"]
+                observation, status = body["messages"][-1]["content"]
+                tree = observation["text"]
                 assert "(untrusted data): " in tree and protected not in tree
+                assert "Turn: 1\n" in status["text"] and "Active task:" not in status["text"]
                 self.server.arrival.wait(timeout=10)
                 message = {"tool_calls": [dict(id="ready", type="function",
                                                function=dict(name="handoff", arguments=json.dumps(

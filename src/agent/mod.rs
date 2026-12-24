@@ -666,7 +666,7 @@ impl Runtime for Host {
     }
     fn observation_reserve(&self) -> u64 {
         // Allow room for the status text as well as all pending media.
-        self.media_tokens() + 128
+        self.media_tokens() + crate::runtime::STATUS_RESERVE
     }
     async fn updates(&mut self) -> Result<Vec<Record>> {
         let mut records = self.collect().await?;

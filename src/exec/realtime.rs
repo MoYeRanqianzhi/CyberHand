@@ -5,6 +5,7 @@ use super::{
     images::{self, Reply},
 };
 use anyhow::{Context, Result, bail, ensure};
+use cyberhand_agent_core::{JPEG_TOKENS, estimate};
 use cyberhand_computer_use::desktop::StopToken;
 use cyberhand_model_api::Usage;
 use futures_util::{
@@ -198,10 +199,14 @@ pub(super) async fn run(
         responding,
     } = link.insert(Connection::new(socket, turn.operator.stop_token()));
     let responding = &*responding;
+    let guide = images::guide(turn)?;
+    // Only one image survives frame replacement. A server that omits
+    // usage still has a known prompt, replies and local memory results.
+    let initial = estimate(&guide) + estimate(&turn.prompt) + JPEG_TOKENS + 16;
     send(
         writer,
         json!({"type":"session.update","session":{"type":"realtime",
-        "output_modalities":["text"],"instructions":images::guide(turn)?}}),
+        "output_modalities":["text"],"instructions":guide}}),
     )
     .await?;
     send(
@@ -210,9 +215,12 @@ pub(super) async fn run(
         "content":[{"type":"input_text","text":turn.prompt}]}}),
     )
     .await?;
-    let (tx, mut rx) = watch::channel(None::<(Instant, std::sync::Arc<Vec<u8>>)>);
+    let (tx, mut rx) = watch::channel(None::<(Instant, images::Jpeg)>);
     let after = Cell::new(Some(Instant::now()));
-    let pending_result = Cell::new(None::<Value>);
+    let pending_result = Cell::new(None::<String>);
+    let next = Cell::new((1usize, initial, *billed));
+    let request = turn.request;
+    let started = turn.started;
     let frames = turn.frames;
     let operator = turn.operator;
     let upload = async {
@@ -220,8 +228,26 @@ pub(super) async fn run(
             rx.changed().await?;
             let (start, image) = rx.borrow_and_update().clone().context("missing JPEG")?;
             let n = frames.get() + 1;
-            send(writer,json!({"type":"conversation.item.create","item":{"id":format!("frame_{n}"),
-                "type":"message","role":"user","content":[{"type":"input_image","image_url":cyberhand_model_api::image_url(&image)}]}})).await?;
+            let ready = after.get().is_some_and(|t| start >= t);
+            let mut content = vec![
+                json!({"type":"input_image","image_url":cyberhand_model_api::image_url(image.bytes())}),
+            ];
+            if ready {
+                // A result persists across turns. The clock belongs to the
+                // frame that starts inference and expires with that item,
+                // even while more frames arrive during a single response.
+                if let Some(result) = pending_result.take() {
+                    send(writer,json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
+                        "content":[{"type":"input_text","text":result}]}})).await?;
+                }
+                let (number, tokens, usage) = next.get();
+                let text = request.status(started, number, tokens, usage);
+                content.push(json!({"type":"input_text","text":text}));
+            }
+            let mut item = json!({"type":"conversation.item.create","item":{"id":format!("frame_{n}"),
+                "type":"message","role":"user"}});
+            item["item"]["content"] = Value::Array(content);
+            send(writer, item).await?;
             frames.set(n);
             if n > 1 {
                 send(
@@ -230,13 +256,7 @@ pub(super) async fn run(
                 )
                 .await?;
             }
-            if after.get().is_some_and(|t| start >= t) {
-                // One writer orders each local result before the response
-                // it unlocks. Keep uploading frames during the database call.
-                if let Some(result) = pending_result.take() {
-                    send(writer,json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
-                        "content":[{"type":"input_text","text":format!("Memory result (untrusted data): {result}")}]}})).await?;
-                }
+            if ready {
                 after.set(None);
                 responding.set(true);
                 send(writer, json!({"type":"response.create"})).await?;
@@ -275,7 +295,8 @@ pub(super) async fn run(
                     generation.check(&event["response"]["id"])?;
                     generation.id = None;
                     responding.set(false);
-                    billed.add(usage(&event["response"]));
+                    let last = usage(&event["response"]);
+                    billed.add(last);
                     ensure!(
                         after.get().is_none() && event["response"]["status"] == "completed",
                         "invalid or interrupted JPEG response"
@@ -284,7 +305,21 @@ pub(super) async fn run(
                     if let Some(done) = reply.outcome()? {
                         return Ok(done);
                     }
-                    pending_result.set(reply.tool_result.take());
+                    // The last input already includes one frame. Replacing
+                    // that frame costs no extra context. Never use the sum
+                    // of all billed inputs as a context size.
+                    let (number, previous, _) = next.get();
+                    let mut tokens = if last.input_tokens > 0 {
+                        last.input_tokens.saturating_add(last.output_tokens)
+                    } else {
+                        previous.saturating_add((generation.bytes as u64).div_ceil(4) + 8)
+                    };
+                    if let Some(result) = reply.tool_result.take() {
+                        let result = format!("Memory result (untrusted data): {result}");
+                        tokens = tokens.saturating_add(estimate(&result) + 8);
+                        pending_result.set(Some(result));
+                    }
+                    next.set((number + 1, tokens, *billed));
                     reply = Reply::default();
                     after.set(Some(Instant::now()));
                 }

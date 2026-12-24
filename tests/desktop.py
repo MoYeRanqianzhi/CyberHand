@@ -175,6 +175,12 @@ class LocalModel(BaseHTTPRequestHandler):
 
         mode = self.server.scenario
         turn = len(self.server.counts)
+        # Continuous capture may sample many frames during one decision.
+        # Only the selected JPEG and this decision's status travel together.
+        observation = request["messages"][-1]["content"]
+        assert len(observation) == 1 + self.server.counts[-1]
+        assert f"Turn: {turn}\n" in observation[-1]["text"]
+        assert json.dumps(request).count("<runtime>") == 1
         names = {tool["function"]["name"] for tool in request["tools"]}
         assert {"glob", "grep", "handoff"} <= names and "search" not in names
         assert ("screenshot" in names) == (mode == "on-demand")

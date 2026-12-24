@@ -140,6 +140,8 @@ pub struct Checkpoint<'a> {
 /// frees context without undoing the tokens billed for the discarded prefix.
 pub struct TurnInfo {
     pub available: u64,
+    /// Estimated active context before the host provides this observation.
+    /// Previous screenshots and status text expire with their request.
     pub context_tokens: u64,
     pub usage: Usage,
 }
@@ -409,6 +411,7 @@ pub async fn run<R: Runtime>(
     );
     let mut recovering = false;
     let mut retries = Retries::default();
+    let mut measured_view = 0;
     loop {
         runtime.check()?;
         if !recovering
@@ -475,9 +478,15 @@ pub async fn run<R: Runtime>(
             .threshold()
             .saturating_sub(transcript.estimated())
             .saturating_sub(client.live_screen_tokens());
+        // A provider count includes the previous observation. Replace it
+        // when describing the next turn, but keep the full measurement for
+        // conservative compaction and output limits. A checkpoint resets
+        // the measurement, leaving the local projection as the lower bound.
         let turn = TurnInfo {
             available,
-            context_tokens: transcript.pressure(),
+            context_tokens: transcript
+                .estimated()
+                .max(transcript.pressure().saturating_sub(measured_view)),
             usage: stats.usage,
         };
         let view = match runtime.observe(turn).await {
@@ -502,9 +511,10 @@ pub async fn run<R: Runtime>(
             Err(error) => return Err(error),
         };
         runtime.check()?;
+        let view_tokens = view.tokens();
         let input = transcript
             .estimated()
-            .saturating_add(view.tokens())
+            .saturating_add(view_tokens)
             .saturating_add(client.live_screen_tokens());
         // The previous measurement includes an observation which may have
         // expired. Never let it crowd out the entire new response.
@@ -626,6 +636,11 @@ pub async fn run<R: Runtime>(
                 let exchange = Exchange::new(batch, text, outputs)?;
                 if !one_shot {
                     runtime.remember(record.id, &exchange);
+                }
+                // Missing usage leaves the prior measurement in effect.
+                // A retry never installs its discarded view here.
+                if usage.input_tokens != 0 {
+                    measured_view = view_tokens;
                 }
                 transcript.push(exchange, record, usage, one_shot);
             }

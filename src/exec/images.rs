@@ -3,12 +3,12 @@
 mod tools;
 
 use super::{Finish, Turn, memory};
-use crate::{config::Route, operator::Operator};
+use crate::{config::Route, operator::Operator, runtime::STATUS_RESERVE};
 use anyhow::{Context, Result, ensure};
 use cyberhand_agent_core::{
     self as agent, Checkpoint, History, Record, Runtime, Stats, Step, View,
 };
-use cyberhand_model_api::{ContextOverflow, Tool, ToolCall, Usage};
+use cyberhand_model_api::{ContextOverflow, Part, Tool, ToolCall, Usage};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -78,10 +78,31 @@ Wrap a click, double, drag, stroke or scroll to hold modifiers during that gestu
     ))
 }
 
+// Share the encoded part itself with the watch slot. Pairing a frame with
+// a fresh status must not copy a full desktop JPEG while the slot owns it.
+#[derive(Clone)]
+pub(super) struct Jpeg(Arc<Part>);
+
+impl Jpeg {
+    fn new(data: Vec<u8>) -> Self {
+        Self(Arc::new(Part::Image {
+            mime: "image/jpeg".into(),
+            data,
+        }))
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        let Part::Image { data, .. } = self.0.as_ref() else {
+            unreachable!("only JPEG images enter the frame slot")
+        };
+        data
+    }
+}
+
 // A bounded watch slot lets a slow model skip unsent JPEGs. The capture
 // timestamp is taken before reading pixels, so a pre-action frame cannot be
 // mistaken for proof that the action succeeded.
-pub(super) type Frame = Option<(Instant, Arc<Vec<u8>>)>;
+pub(super) type Frame = Option<(Instant, Jpeg)>;
 pub(super) async fn produce(operator: &Operator, tx: watch::Sender<Frame>) -> Result<Finish> {
     let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -89,7 +110,7 @@ pub(super) async fn produce(operator: &Operator, tx: watch::Sender<Frame>) -> Re
         tick.tick().await;
         let start = Instant::now();
         let image = operator.capture().await?;
-        tx.send(Some((start, Arc::new(image))))
+        tx.send(Some((start, Jpeg::new(image))))
             .context("image receiver closed")?;
     }
 }
@@ -399,6 +420,7 @@ struct Driver<'a, 'b> {
     reply: Reply,
     request_id: u64,
     first_event: u64,
+    turns: usize,
     rejected_batches: u8,
     missing_call: u8,
 }
@@ -460,30 +482,16 @@ fn tree_view(mut tree: Value, budget: u64, refs: &mut HashSet<String>) -> Result
     Ok(format!("{LABEL}{tree}"))
 }
 
-impl Runtime for Driver<'_, '_> {
-    type Output = Finish;
-
-    fn check(&self) -> Result<()> {
-        self.turn.operator.stop_token().check()
-    }
-
-    fn observation_reserve(&self) -> u64 {
-        match self.turn.request.route {
-            Route::OnDemand if !self.requested => 0,
-            Route::Accessibility => 512,
-            _ => agent::JPEG_TOKENS,
-        }
-    }
-
-    async fn observe(&mut self, info: agent::TurnInfo) -> Result<View> {
-        let budget = info.available;
+impl Driver<'_, '_> {
+    async fn desktop_view(&mut self, budget: u64) -> Result<Option<Arc<Part>>> {
         let turn = &self.turn;
         let frame = match turn.request.route {
             Route::Accessibility => {
                 let tree = turn.operator.observe().await?;
-                return Ok(View::Text(tree_view(tree, budget, &mut self.refs)?));
+                let text = tree_view(tree, budget, &mut self.refs)?;
+                return Ok(Some(Arc::new(Part::Text { text })));
             }
-            Route::OnDemand if !self.requested => return Ok(View::None),
+            Route::OnDemand if !self.requested => return Ok(None),
             Route::Jpeg => {
                 // Take this timestamp after any checkpoint. The capture
                 // producer can have buffered a frame while the model ran.
@@ -497,7 +505,7 @@ impl Runtime for Driver<'_, '_> {
                     }
                 }
             }
-            _ => Arc::new(turn.operator.capture().await?),
+            _ => Jpeg::new(turn.operator.capture().await?),
         };
         let frame = if turn.request.client.api() == crate::config::LanguageApi::QwenRealtime {
             // Even a small JPEG can exceed the display resolution limit.
@@ -505,12 +513,12 @@ impl Runtime for Driver<'_, '_> {
             tokio::task::spawn_blocking(move || {
                 use std::borrow::Cow;
                 let preview = crate::desktop::jpeg_preview(
-                    &frame,
+                    frame.bytes(),
                     cyberhand_model_api::REALTIME_FRAME_BYTES,
                 )?;
                 anyhow::Ok(match preview {
                     Cow::Borrowed(_) => frame,
-                    Cow::Owned(scaled) => Arc::new(scaled),
+                    Cow::Owned(scaled) => Jpeg::new(scaled),
                 })
             })
             .await??
@@ -518,7 +526,43 @@ impl Runtime for Driver<'_, '_> {
             frame
         };
         turn.frames.set(turn.frames.get() + 1);
-        Ok(View::Jpeg(frame))
+        Ok(Some(frame.0))
+    }
+}
+
+impl Runtime for Driver<'_, '_> {
+    type Output = Finish;
+
+    fn check(&self) -> Result<()> {
+        self.turn.operator.stop_token().check()
+    }
+
+    fn observation_reserve(&self) -> u64 {
+        STATUS_RESERVE
+            + match self.turn.request.route {
+                Route::OnDemand if !self.requested => 0,
+                Route::Accessibility => 512,
+                _ => agent::JPEG_TOKENS,
+            }
+    }
+
+    async fn observe(&mut self, info: agent::TurnInfo) -> Result<View> {
+        // Keep the control tree valid JSON and charge only the nodes that
+        // fit. No screenshot is implied by a status-only on-demand turn.
+        let view = self
+            .desktop_view(info.available.saturating_sub(STATUS_RESERVE))
+            .await?;
+        let tokens = info
+            .context_tokens
+            .saturating_add(view.as_ref().map_or(0, |part| part.estimated_tokens()));
+        let text = self
+            .turn
+            .request
+            .status(self.turn.started, self.turns + 1, tokens, info.usage);
+        let mut parts = Vec::with_capacity(2);
+        parts.extend(view);
+        parts.push(Arc::new(Part::Text { text }));
+        Ok(View::Parts(parts))
     }
 
     async fn consume_delta(&mut self, text: &str) -> Result<bool> {
@@ -535,6 +579,9 @@ impl Runtime for Driver<'_, '_> {
         calls: &[ToolCall],
         usage: Usage,
     ) -> Result<Step<Finish>> {
+        // Retries and checkpoint generation can take fresh observations
+        // without completing another desktop decision.
+        self.turns += 1;
         let turn = &mut self.turn;
         if !turn.request.line_actions && calls.is_empty() {
             // A model can describe a verified result in prose, even if a
@@ -685,6 +732,7 @@ async fn rounds(
     let mut driver = Driver {
         request_id: turn.session.history.last().unwrap().id,
         first_event: turn.session.next_id(),
+        turns: 0,
         turn,
         rx,
         refs: HashSet::new(),

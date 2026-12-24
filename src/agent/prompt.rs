@@ -1,7 +1,7 @@
 //! Keep stable session instructions separate from the per-request clock,
 //! usage and transient media. Only the latter change while a task runs.
-use super::{Client, Config, Host, Modality, Part, ToolCall, Usage, core, files};
-use crate::config::Cost;
+use super::{Client, Config, Host, Modality, Part, ToolCall, core, files};
+use crate::runtime;
 use anyhow::{Context, Result, ensure};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -170,7 +170,7 @@ impl Setup<'_> {
         write!(
             prompt,
             "</model>\n\n<environment>\nOperating system: {}\nArchitecture: {}\n",
-            platform::os(),
+            runtime::os(),
             std::env::consts::ARCH
         )
         .unwrap();
@@ -184,7 +184,7 @@ impl Setup<'_> {
             log.display()
         )
         .unwrap();
-        if let Some(zone) = platform::timezone() {
+        if let Some(zone) = runtime::timezone() {
             writeln!(prompt, "Timezone: {zone}").unwrap();
         }
         prompt.push_str("</environment>");
@@ -244,90 +244,19 @@ impl Host {
     /// enters the checkpoint or the journal as a new user instruction.
     pub(super) fn runtime_status(&self, turn: core::TurnInfo) -> String {
         let model = &self.env.config.models[&self.profile];
-        let mut text = String::new();
-        for notice in &self.notices {
-            writeln!(text, "{notice}").unwrap();
+        runtime::Status {
+            started: self.started,
+            turn: self.turns + 1,
+            context_tokens: turn.context_tokens.saturating_add(self.media_tokens()),
+            window: model.context_window,
+            usage: turn.usage,
+            price: model.cost.as_ref(),
         }
-        text.push_str("<runtime>\n");
-        if let Some(local) = platform::local_time() {
-            writeln!(text, "Local time: {local}").unwrap();
-        }
-        let seconds = self.started.elapsed().as_secs();
-        writeln!(
-            text,
-            "Turn: {}\nElapsed time: {}m {}s",
-            self.turns + 1,
-            seconds / 60,
-            seconds % 60
+        .render(
+            &self.notices,
+            self.jobs.iter().map(|(id, job)| (job.kind, id.as_str())),
         )
-        .unwrap();
-        let tokens = turn.context_tokens.saturating_add(self.media_tokens());
-        if let Some(window) = model.context_window {
-            writeln!(
-                text,
-                "Context: {tokens} / {window} tokens ({:.2}%, estimated)",
-                tokens as f64 * 100.0 / window as f64
-            )
-            .unwrap();
-        } else {
-            writeln!(text, "Context: {tokens} tokens (estimated)").unwrap();
-        }
-        let u = turn.usage;
-        writeln!(
-            text,
-            "Total input: {} tokens\nCached input: {} tokens\nTotal output: {} tokens",
-            u.input_tokens, u.cached_input_tokens, u.output_tokens
-        )
-        .unwrap();
-        if u.cache_write_tokens > 0 {
-            writeln!(text, "Cache writes: {} tokens", u.cache_write_tokens).unwrap();
-        }
-        if let Some(cost) = model.cost.as_ref().and_then(|price| cost(price, u)) {
-            // The model catalog prices tokens. A hosted search can have
-            // a separate price that cannot be inferred from token usage.
-            if u.web_search_requests > 0 || u.web_fetch_requests > 0 {
-                writeln!(
-                    text,
-                    "Estimated token cost: ${cost:.6} (excludes hosted tools)"
-                )
-                .unwrap();
-            } else {
-                writeln!(text, "Total cost: ${cost:.6} (estimated)").unwrap();
-            }
-        }
-        // Active IDs remain actionable even across a model-written summary.
-        for (id, job) in &self.jobs {
-            writeln!(text, "Active task: {} {id}", job.kind).unwrap();
-        }
-        text.push_str("</runtime>");
-        text
     }
-}
-
-/// Providers include cache hits and writes in input. Count each token once
-/// and omit the estimate when prices for the consumed categories are unknown.
-fn cost(price: &Cost, u: Usage) -> Option<f64> {
-    let uncached = u
-        .input_tokens
-        .checked_sub(u.cached_input_tokens)?
-        .checked_sub(u.cache_write_tokens)?;
-    let mut total = 0.;
-    for (tokens, rate) in [
-        (uncached, price.input),
-        (u.cached_input_tokens, price.cache_read),
-        (u.cache_write_tokens, price.cache_write),
-        (u.output_tokens, price.output),
-    ] {
-        if tokens > 0 {
-            total += tokens as f64 * rate?;
-        }
-    }
-    price
-        .input
-        .or(price.output)
-        .or(price.cache_read)
-        .or(price.cache_write)?;
-    Some(total / 1_000_000.)
 }
 
 /// Bounded evidence is only for the summarizer. Its length must not grow
@@ -354,136 +283,4 @@ pub(super) fn tool_evidence(out: &mut String, call: &ToolCall, result: &str) {
         _ => excerpt(out, &call.name, &call.arguments),
     }
     excerpt(out, "Result", result);
-}
-
-#[cfg(windows)]
-mod platform {
-    use windows_sys::{
-        Wdk::System::SystemServices::RtlGetVersion,
-        Win32::{
-            Foundation::SYSTEMTIME,
-            System::{
-                SystemInformation::{GetLocalTime, OSVERSIONINFOEXW},
-                SystemServices::{TIME_ZONE_ID_DAYLIGHT, VER_NT_WORKSTATION},
-                Time::{
-                    DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
-                    TIME_ZONE_ID_INVALID,
-                },
-            },
-        },
-    };
-
-    pub(super) fn os() -> String {
-        let mut info = OSVERSIONINFOEXW {
-            dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
-            ..Default::default()
-        };
-        // RtlGetVersion selects the extended structure by its size. Desktop
-        // Windows 11 and Windows Server can report the same NT 10.0 build.
-        if unsafe { RtlGetVersion((&raw mut info).cast()) } != 0 {
-            return "Windows".into();
-        }
-        if u32::from(info.wProductType) == VER_NT_WORKSTATION
-            && (info.dwMajorVersion, info.dwMinorVersion) == (10, 0)
-        {
-            let version = if info.dwBuildNumber >= 22000 { 11 } else { 10 };
-            return format!("Windows {version} (build {})", info.dwBuildNumber);
-        }
-        format!(
-            "Windows NT {}.{} (build {})",
-            info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
-        )
-    }
-
-    fn zone() -> Option<(DYNAMIC_TIME_ZONE_INFORMATION, i32)> {
-        let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
-        // Windows bias is added to local time to obtain UTC.
-        let state = unsafe { GetDynamicTimeZoneInformation(&mut info) };
-        if state == TIME_ZONE_ID_INVALID {
-            return None;
-        }
-        let bias = info.Bias
-            + if state == TIME_ZONE_ID_DAYLIGHT {
-                info.DaylightBias
-            } else {
-                info.StandardBias
-            };
-        Some((info, -bias))
-    }
-
-    pub(super) fn timezone() -> Option<String> {
-        let key = zone()?.0.TimeZoneKeyName;
-        let end = key.iter().position(|c| *c == 0).unwrap_or(key.len());
-        (end > 0).then(|| String::from_utf16_lossy(&key[..end]))
-    }
-
-    pub(super) fn local_time() -> Option<String> {
-        let (_, offset) = zone()?;
-        let mut t = SYSTEMTIME::default();
-        // GetLocalTime fills a caller-owned SYSTEMTIME synchronously.
-        unsafe { GetLocalTime(&mut t) };
-        let sign = if offset < 0 { '-' } else { '+' };
-        Some(format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}:{:02}",
-            t.wYear,
-            t.wMonth,
-            t.wDay,
-            t.wHour,
-            t.wMinute,
-            t.wSecond,
-            offset.abs() / 60,
-            offset.abs() % 60
-        ))
-    }
-}
-
-#[cfg(unix)]
-mod platform {
-    use std::{env, fs, mem::MaybeUninit};
-
-    pub(super) fn os() -> String {
-        fs::read_to_string("/etc/os-release")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    line.strip_prefix("PRETTY_NAME=")
-                        .map(|v| v.trim_matches('"').to_owned())
-                })
-            })
-            .unwrap_or_else(|| env::consts::OS.to_owned())
-    }
-
-    pub(super) fn timezone() -> Option<String> {
-        if let Ok(name) = env::var("TZ") {
-            return (!name.is_empty()).then_some(name);
-        }
-        let path = fs::canonicalize("/etc/localtime").ok()?;
-        Some(path.to_str()?.split_once("/zoneinfo/")?.1.to_owned())
-    }
-
-    pub(super) fn local_time() -> Option<String> {
-        let mut time = MaybeUninit::<libc::tm>::uninit();
-        // localtime_r applies the host's current DST rule and writes only
-        // to this call's buffer. Never read the buffer if conversion failed.
-        let t = unsafe {
-            let now = libc::time(std::ptr::null_mut());
-            if libc::localtime_r(&now, time.as_mut_ptr()).is_null() {
-                return None;
-            }
-            time.assume_init()
-        };
-        let offset = t.tm_gmtoff / 60;
-        let sign = if offset < 0 { '-' } else { '+' };
-        Some(format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}:{:02}",
-            t.tm_year + 1900,
-            t.tm_mon + 1,
-            t.tm_mday,
-            t.tm_hour,
-            t.tm_min,
-            t.tm_sec,
-            offset.abs() / 60,
-            offset.abs() % 60
-        ))
-    }
 }
