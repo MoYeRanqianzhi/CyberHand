@@ -423,6 +423,7 @@ pub struct Interaction {
     shared: Arc<Shared>,
     presentation: Option<PendingPresentation>,
     pub(super) conversation: Option<Conversation>,
+    pub(super) owner_voice: Option<voice::Owner>,
     pub(super) speech: bool,
     pub(super) live_screen: Option<watch::Sender<bool>>,
     pub(super) harness: bool,
@@ -453,6 +454,7 @@ impl Interaction {
                 shared,
                 presentation: None,
                 conversation: None,
+                owner_voice: None,
                 speech,
                 live_screen: None,
                 harness: false,
@@ -484,6 +486,14 @@ impl Interaction {
     pub fn with_conversation(mut self, conversation: Conversation) -> Self {
         self.conversation = Some(conversation);
         self
+    }
+
+    /// Supply a local voice example to the main audio-capable model.
+    /// Reuse the activation ID across requests and rotate it on replacement
+    /// or re-enabling so an existing session gets a fresh insertion point.
+    pub fn with_owner_voice(mut self, activation: uuid::Uuid, wav: Vec<u8>) -> Result<Self> {
+        self.owner_voice = Some(voice::Owner::new(activation, wav)?);
+        Ok(self)
     }
 
     /// Use the desktop host's in-memory permission for this request and

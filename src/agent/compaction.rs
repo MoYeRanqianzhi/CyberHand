@@ -178,6 +178,18 @@ pub(super) fn commit(
     details["first_kept_id"] = json!(first);
     details["reason"] = json!(p.reason);
     details["spoken_goal"] = json!(spoken_goal);
+    // The checkpoint can archive the only request carrying the current
+    // reference anchor. Preserve its ID across both idle and live cuts.
+    if let Some(id) = log
+        .history
+        .iter()
+        .rev()
+        .filter(|e| e.role == "user")
+        .find_map(|e| e.details["owner_voice"].as_str())
+        .or_else(|| log.compaction.as_ref()?.details["owner_voice"].as_str())
+    {
+        details["owner_voice"] = json!(id);
+    }
     details["tokens_before"] = json!(p.tokens_before);
     details["usage"] = json!(p.usage);
     log.record_event("compaction", p.summary, details)?;

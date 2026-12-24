@@ -753,6 +753,129 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use cyberhand::{
+        agent::{
+            self, Message, Part,
+            interaction::{Conversation, Event, Interaction},
+        },
+        config::Config,
+    };
+    // A two-sample silent WAV deliberately falls well below the suggested
+    // speaking time. The reference has no semantic or duration threshold.
+    let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0";
+    let data = STANDARD.encode(wav);
+    let label = "This is the owner's voice.";
+    for profile in ["local/main", "local/response"] {
+        let peer = Peer::new().await?;
+        let home = peer.root.path();
+        let mut session = None;
+        let conversation = Conversation::default();
+        let mut activation = uuid::Uuid::new_v4();
+        let mut prefix = Value::Null;
+        for step in [
+            "before-setup",
+            "enable-now",
+            "follow-up",
+            "checkpoint-now",
+            "restored",
+            "no-audio",
+            "disabled",
+            "new-session",
+            "replace-now",
+        ] {
+            let (_, ui) = Interaction::new(false, |event| {
+                if let Event::Ready { accept, .. } = event {
+                    accept.send(Ok(())).unwrap();
+                }
+                Ok(())
+            });
+            if step == "replace-now" {
+                activation = uuid::Uuid::new_v4();
+            }
+            let ui = if matches!(step, "before-setup" | "disabled") {
+                ui
+            } else {
+                ui.with_owner_voice(activation, wav.to_vec())?
+            };
+            let model = if step == "no-audio" {
+                "local/limited"
+            } else {
+                profile
+            };
+            let run = agent::run_interactive(
+                home.to_owned(),
+                Config::read(home)?,
+                agent::Options {
+                    session: if step == "new-session" {
+                        None
+                    } else {
+                        session.clone()
+                    },
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+                Message {
+                    voice: false,
+                    content: vec![Part::Text { text: step.into() }],
+                },
+                ui.with_conversation(conversation.clone()),
+            );
+            let respond = async {
+                let request = peer.request().await?;
+                let contains = |s: &str| {
+                    request
+                        .items()
+                        .iter()
+                        .position(|item| item.to_string().contains(s))
+                        .unwrap()
+                };
+                if matches!(step, "before-setup" | "no-audio" | "disabled") {
+                    assert!(request.audio().is_empty());
+                    assert!(!request.body.to_string().contains(label));
+                } else {
+                    assert_eq!(request.audio(), [data.as_str()]);
+                    assert!(contains(label) < contains(step));
+                    match step {
+                        "enable-now" | "follow-up" | "checkpoint-now" => {
+                            request.extends(&prefix);
+                            assert!(contains("before-setup") < contains(label));
+                            assert!(contains(label) < contains("enable-now"));
+                        }
+                        "restored" => assert!(contains(label) < contains("retained summary")),
+                        "replace-now" => assert!(contains("new-session") < contains(label)),
+                        _ => {}
+                    }
+                }
+                prefix = request.prefix();
+                if step == "checkpoint-now" {
+                    request
+                        .calls(&[("compact", json!({"summary":"retained summary"}))])
+                        .await?;
+                    let next = peer.request().await?;
+                    assert_eq!(next.audio(), [data.as_str()]);
+                    let body = serde_json::to_string(next.items())?;
+                    assert!(body.find(label).unwrap() < body.find("retained summary").unwrap());
+                    next.handoff("accepted").await
+                } else {
+                    request.handoff("accepted").await
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(12), async {
+                tokio::try_join!(Box::pin(run), respond)
+            })
+            .await??;
+            let journal = peer.history(&result)?;
+            assert!(!journal.contains(&data) && !journal.contains(label));
+            session = Some(result["session"].as_str().unwrap().to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -> Result<()> {
     use cyberhand::{
         agent::{

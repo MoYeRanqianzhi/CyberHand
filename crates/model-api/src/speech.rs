@@ -8,7 +8,7 @@ mod openai;
 mod pcm;
 mod recognition;
 pub(super) use recognition::recording;
-pub use recognition::{MAX_TRANSCRIPT, Transcriber};
+pub use recognition::{MAX_TRANSCRIPT, Transcriber, recording_pcm};
 
 use super::{destination, realtime};
 use anyhow::{Result, ensure};

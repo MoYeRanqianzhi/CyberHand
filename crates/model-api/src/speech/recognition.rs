@@ -151,13 +151,22 @@ impl Transcriber {
     }
 }
 
-/// The host recorder emits one canonical 16 kHz PCM16 mono WAV. Never send
-/// its header as samples, or reinterpret other codecs as microphone PCM.
 pub(crate) fn recording(wav: &[u8], max_seconds: usize) -> Result<&[u8]> {
+    let pcm = recording_pcm(wav)?;
+    ensure!(
+        pcm.len() <= 32_000 * max_seconds,
+        "recording exceeds the service duration limit"
+    );
+    Ok(pcm)
+}
+
+/// Validate the recorder's canonical 16 kHz PCM16 mono WAV independently
+/// of any particular service's duration limit. The header is never PCM.
+pub fn recording_pcm(wav: &[u8]) -> Result<&[u8]> {
     ensure!(
         wav.len() > 44
             && wav.len().is_multiple_of(2)
-            && wav.len() <= 44 + 32_000 * max_seconds
+            && u32::try_from(wav.len() - 8).is_ok()
             && wav.starts_with(b"RIFF")
             && wav[4..8] == ((wav.len() - 8) as u32).to_le_bytes()
             && &wav[8..24] == b"WAVEfmt \x10\0\0\0\x01\0\x01\0"
@@ -165,7 +174,7 @@ pub(crate) fn recording(wav: &[u8], max_seconds: usize) -> Result<&[u8]> {
             && wav[28..32] == 32_000u32.to_le_bytes()
             && &wav[32..40] == b"\x02\0\x10\0data"
             && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes(),
-        "invalid transcription recording"
+        "expected a nonempty 16 kHz mono PCM16 WAV recording"
     );
     Ok(&wav[44..])
 }

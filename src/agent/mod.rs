@@ -318,7 +318,9 @@ impl Host {
     }
 
     fn history(&self) -> Result<History> {
-        compaction::history(&self.log, &self.env.config.models[&self.profile])
+        let mut history = compaction::history(&self.log, &self.env.config.models[&self.profile])?;
+        history.reference = self.owner_voice().map(|owner| owner.reference(&self.log));
+        Ok(history)
     }
 
     fn recover(&mut self) -> Result<()> {
@@ -424,6 +426,7 @@ impl Host {
         self.request_id = self.log.next_id();
         self.effort = client.effort().map(str::to_owned);
         let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
+        self.mark_owner_voice(&mut meta);
         if let Some(branch) = &self.branch {
             meta["parent"] = json!(branch.parent_id);
             meta["call_id"] = json!(branch.call_id);

@@ -107,22 +107,21 @@ fn tools(host: &Host) -> Vec<Tool> {
 // speech parts use manual commits until the live VAD clock is armed.
 fn previous(history: &History, pending: Option<&Pending>) -> Vec<Exchange> {
     let mut parts = vec![];
-    if let Some(goal) = &history.goal {
-        parts.push(Arc::new(Part::Text {
+    history.visit(|item| match item {
+        core::HistoryItem::Goal(goal) => parts.push(Arc::new(Part::Text {
             text: format!("Previous conversation goal: {goal}"),
-        }));
-    }
-    if !history.summary.is_empty() {
-        parts.push(Arc::new(Part::Text {
-            text: format!("Previous checkpoint: {}", history.summary),
-        }));
-    }
-    for record in &history.records {
-        parts.push(Arc::new(Part::Text {
-            text: record.text.clone(),
-        }));
-        parts.extend(record.input.iter().cloned());
-    }
+        })),
+        core::HistoryItem::Summary(summary) => parts.push(Arc::new(Part::Text {
+            text: format!("Previous checkpoint: {summary}"),
+        })),
+        core::HistoryItem::Reference(input) => parts.extend_from_slice(input),
+        core::HistoryItem::Record(record) => {
+            parts.push(Arc::new(Part::Text {
+                text: record.text.clone(),
+            }));
+            parts.extend_from_slice(&record.input);
+        }
+    });
     if parts.is_empty() {
         return vec![];
     }
@@ -310,6 +309,12 @@ impl Route {
             + core::estimate(history.goal.as_deref().unwrap_or_default())
             + pending.map_or(0, |p| core::estimate(&p.turn.evidence))
             + 128;
+        if let Some(reference) = &history.reference {
+            for part in &reference.input {
+                media.include(part);
+                used += part.estimated_tokens();
+            }
+        }
         for r in history.records.iter().rev().take_while(|r| r.id >= prior) {
             used += core::estimate(&r.text)
                 + 8
@@ -341,7 +346,14 @@ impl Route {
         let mut messages = previous(&history, pending);
         let measure = |history: &History| {
             let mut media = RealtimeMedia::default();
-            for part in history.records.iter().flat_map(|r| &r.input) {
+            // Count the reference as well as completed utterances. Both
+            // consume the provider's independent audio history allowance.
+            for part in history
+                .records
+                .iter()
+                .flat_map(|r| &r.input)
+                .chain(history.reference.iter().flat_map(|r| &r.input))
+            {
                 media.include(part);
             }
             media
@@ -378,8 +390,8 @@ impl Route {
             host.metrics.compactions += usize::from(changed);
             host.metrics.usage.add(stats.usage);
             let kept = host.history()?;
-            media = measure(&kept);
             messages = previous(&kept, pending);
+            media = measure(&kept);
         }
         // Only a new main socket can see retained frames, never the
         // summarizer. Restore them before arming the live microphone clock.
@@ -780,13 +792,9 @@ impl Call<'_> {
                         .context_tokens
                         .saturating_add(part.estimated_tokens());
                     host.request_id = host.log.next_id();
-                    voice::record(
-                        &mut host.log,
-                        "user",
-                        voice::LABEL,
-                        json!({"model":host.profile,"voice":true}),
-                        &part,
-                    )?;
+                    let mut details = json!({"model":host.profile,"voice":true});
+                    host.mark_owner_voice(&mut details);
+                    voice::record(&mut host.log, "user", voice::LABEL, details, &part)?;
                     if self.needs_compaction(host, route) {
                         return Ok(Restart::Compact(Some(Pending {
                             ticket: self.rx.checkpoint(reply)?,

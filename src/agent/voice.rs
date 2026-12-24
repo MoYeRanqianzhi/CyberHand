@@ -15,6 +15,68 @@ pub(super) const LABEL: &str = "[Spoken user instruction]";
 pub(super) const REQUEST: &str = "The first audio in the next message is the user's spoken request. Any other parts are attachments.";
 pub(super) const GUIDANCE: &str = "The next audio is new spoken guidance from the user.";
 
+/// A reference has no authority to start a task. Only its opaque activation
+/// ID can enter a journal. Neither the bytes nor a fingerprint of the
+/// recording should survive in old sessions after the sample is cleared.
+pub(super) struct Owner {
+    activation: String,
+    audio: Arc<Part>,
+}
+
+impl Owner {
+    pub(super) fn new(activation: uuid::Uuid, wav: Vec<u8>) -> Result<Self> {
+        cyberhand_model_api::speech::recording_pcm(&wav)?;
+        Ok(Self {
+            activation: activation.to_string(),
+            audio: Arc::new(Part::Audio {
+                mime: "audio/wav".into(),
+                data: wav,
+            }),
+        })
+    }
+
+    pub(super) fn reference(&self, log: &Session) -> cyberhand_agent_core::Reference {
+        let checkpoint = log.compaction.as_ref();
+        let anchor = log
+            .history
+            .iter()
+            .find(|entry| entry.role == "user" && entry.details["owner_voice"] == self.activation);
+        // Insert immediately before the first admitted request of this
+        // activation. If that request opened the session, its text may now
+        // be the pinned goal and no longer have a standalone record.
+        let first = checkpoint.is_none()
+            && log.history.first().is_none_or(|e| Some(e.id) == anchor.map(|a| a.id));
+        let pinned = checkpoint.is_some_and(|cp| {
+            cp.details["owner_voice"] == self.activation
+                || anchor.is_some_and(|entry| entry.id < cp.id)
+        });
+        cyberhand_agent_core::Reference {
+            before: (!first && !pinned).then(|| anchor.map_or_else(|| log.next_id(), |e| e.id)),
+            input: vec![
+                Arc::new(Part::Text {
+                    text: "This is the owner's voice.".into(),
+                }),
+                self.audio.clone(),
+            ],
+        }
+    }
+}
+
+impl super::Host {
+    pub(super) fn owner_voice(&self) -> Option<&Owner> {
+        let owner = self.interaction.as_ref()?.owner_voice.as_ref()?;
+        let model = &self.env.config.models[&self.profile];
+        (model.supports_input(Modality::Audio) || model.supports_input(Modality::LiveAudio))
+            .then_some(owner)
+    }
+
+    pub(super) fn mark_owner_voice(&self, details: &mut Value) {
+        if let Some(owner) = self.owner_voice() {
+            details["owner_voice"] = json!(owner.activation);
+        }
+    }
+}
+
 /// Distinguish a problem with the conversation from an unsupported new
 /// attachment. The host can keep the draft and offer a session change.
 #[derive(Debug)]

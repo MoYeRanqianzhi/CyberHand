@@ -58,6 +58,48 @@ pub struct History {
     pub goal: Option<String>,
     pub summary: String,
     pub records: VecDeque<Record>,
+    /// A host-selected example belongs to inference, never to the records
+    /// being summarized. It cannot become a turn or a retention boundary.
+    pub reference: Option<Reference>,
+}
+
+pub struct Reference {
+    /// None places the example before even the goal and checkpoint.
+    pub before: Option<u64>,
+    pub input: Vec<Arc<Part>>,
+}
+
+pub enum HistoryItem<'a> {
+    Goal(&'a str),
+    Summary(&'a str),
+    Record(&'a Record),
+    Reference(&'a [Arc<Part>]),
+}
+
+impl History {
+    /// Keep request/response and duplex replay in the same order. When
+    /// the anchor is the upcoming request, emit after all prior events.
+    pub fn visit(&self, mut emit: impl FnMut(HistoryItem<'_>)) {
+        let mut pending = self.reference.as_ref();
+        if let Some(reference) = pending.take_if(|r| r.before.is_none()) {
+            emit(HistoryItem::Reference(&reference.input));
+        }
+        if let Some(goal) = &self.goal {
+            emit(HistoryItem::Goal(goal));
+        }
+        if !self.summary.is_empty() {
+            emit(HistoryItem::Summary(&self.summary));
+        }
+        for record in &self.records {
+            if let Some(reference) = pending.take_if(|r| r.before <= Some(record.id)) {
+                emit(HistoryItem::Reference(&reference.input));
+            }
+            emit(HistoryItem::Record(record));
+        }
+        if let Some(reference) = pending {
+            emit(HistoryItem::Reference(&reference.input));
+        }
+    }
 }
 
 /// The active request stays verbatim even when a single long turn spans
