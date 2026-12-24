@@ -282,7 +282,12 @@ async fn invalid_recording_is_rejected_before_opening_a_connection() -> Result<(
         wav(16_000, 1, &[]),
     ] {
         let err = service.transcribe(None, &clip).await.unwrap_err();
-        assert_eq!(err.to_string(), "invalid transcription recording");
+        // A local format diagnostic distinguishes rejection before upload
+        // from a connection failure at the intentionally unused endpoint.
+        assert_eq!(
+            err.to_string(),
+            "expected a nonempty 16 kHz mono PCM16 WAV recording"
+        );
     }
     Ok(())
 }
