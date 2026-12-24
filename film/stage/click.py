@@ -58,9 +58,12 @@ def build(stage):
     lean = 13 - 16 * ease.bell((t - HIT - 2) / 12.0)
     q = mul(LEAN, quat("x", np.radians(lean)), quat("y", np.radians(-14 + 4 * ease.drift(t, 31, 160))))
     hero = Pointer(stage, flow=1.8, clear=0.46, scale=2.1, bead=4 + 16 * ease.bell((t - HIT - 1) / 5))
-    hero.move(tip, q)
+    # The tail reaches past the button, where there is nothing to run into.
+    over = lambda x, y: np.where((abs(x) < w / 2) & (abs(y) < h / 2), surface[:, None], 0.7)
+    u = ease.ramp(t, 0, stage.length)
+    high, side = 47 - 4 * u, -15 + 9 * u
+    hero.move(hero.clear(tip, q, over, 0.03, sight=(high, side)), q)
 
     pearl.floor(stage, rings=[(tuple(press), HIT + 2)], fade=(26, 90), spec=0.1, paper=(0.30, 0.66, 0.86), blush=(0.36, 0.50, 0.90), backdrop=haze)
     kick = ease.bell((t - HIT - 2) / 3.5)
-    u = ease.ramp(t, 0, stage.length)
-    camera(stage, (0.5, -0.2, 0.9), 47.5 - 3.5 * ease.smooth(u) - 0.5 * kick, 47 - 4 * u, -15 + 9 * u, lens=80, fstop=0.2, focus=np.column_stack([0 * t + 1, 0 * t - 1, surface]))
+    camera(stage, (0.5, -0.2, 0.9), 47.5 - 3.5 * ease.smooth(u) - 0.5 * kick, high, side, lens=80, fstop=0.2, focus=np.column_stack([0 * t + 1, 0 * t - 1, surface]))

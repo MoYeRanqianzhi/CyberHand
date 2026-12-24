@@ -4,7 +4,7 @@ calls every control by its name."""
 from kit import *
 import pearl
 from desk import Planner, ring
-from prep.tour import NAMES, TOUR, visits
+from prep.tour import LABELS, NAMES, TOUR, visits
 
 SWEEP = (30, 66)
 
@@ -64,8 +64,11 @@ def build(stage):
     above = lambda key: np.interp(when[key], t, heights[key]) + 0.9 + 0.42
     path = [(-1, (-25.0, 5.0, 6.0)), (26, (-19.6, 3.4, 4.4)), (150, (-18.4, 2.6, 4.2)), (NAMES - 30, (-12.0, 6.0, 6.4))]
     path += [(when[k] + 3, spot(k) + [0, 0, above(k) + 0.55]) for k in TOUR]
-    last = spot("send") + [0, 0, 0]
-    path += [(446, last + [0.3, -0.2, 4.6]), (stage.length + 4, last + [0.1, 0.0, 2.6])]
+    # It waits over the last button and comes down together with it.
+    last = spot("send")
+    over = lambda f: np.interp(f, t, heights["send"]) + 0.9 + 0.42
+    path += [(f, last + [dx, dy, over(f) + dz]) for f, dx, dy, dz in ((402, 0.1, -0.05, 0.6), (428, 0.2, -0.1, 0.7), (452, 0.3, -0.2, 0.9))]
+    path += [(stage.length + 4, last + [0.1, 0.0, 2.6])]
     tip = ease.flow(t, path) + np.column_stack([0 * t, 0 * t, 0.10 * ease.drift(t, 21, 160)])
     v = np.gradient(tip, axis=0)
     q = mul(quat("y", np.radians(np.clip(v[:, 0] * 46, -26, 26))), quat("x", np.radians(np.clip(-v[:, 1] * 46, -22, 22))),
@@ -74,13 +77,22 @@ def build(stage):
     for f in when.values():
         flash = flash + 7 * ease.bell((t - f) / 4)
     hero = Pointer(stage, flow=1.6, clear=0.46, scale=1.35, bead=4 + flash)
-    hero.move(tip, q)
+
+    def under(x, y):
+        """Height of the highest card below a point, or of the board."""
+        z = np.full(x.shape, 0.9 + desk.BASE)
+        for key, lift in heights.items():
+            p = desk.parts[key]
+            on = (abs(x - p["at"][0]) < p["w"] * UNIT / 2 + 0.2) & (abs(y - p["at"][1]) < p["h"] * UNIT / 2 + 0.2)
+            z = np.where(on, np.maximum(z, 0.9 + p["rest"] + 0.13 + lift[:, None]), z)
+        return z
 
     pearl.floor(stage, fade=(30, 110), spec=0.1, paper=pearl.MIST, blush=(0.66, 0.55, 0.90), backdrop=haze)
-    look = ease.flow(t, [(-1, (0.3, 3.7, 0.0)), (190, (0.4, 3.5, 0.4)), (300, (2.4, 3.8, 1.4)), (412, (3.1, 3.7, 1.6)), (stage.length + 26, (*(last[:2] + [0.2, -0.3]), 1.6))])
-    camera(stage, look,
-           distance=ease.flow(t, [(-1, 134), (190, 128), (300, 121), (412, 114), (stage.length + 26, 30)]),
-           elevation=ease.flow(t, [(-1, 58), (190, 55), (300, 44), (412, 41), (stage.length + 26, 40)]),
-           azimuth=ease.flow(t, [(-1, 8), (190, 2), (300, -12), (412, -19), (stage.length + 26, -18)]),
+    # The board leaves room above and to its right for the names.
+    look = ease.flow(t, [(-1, (0.3, 3.7, 0.0)), (190, (0.4, 3.5, 0.4)), (300, (3.6, 4.6, 1.4)), (412, (4.4, 4.4, 1.6)), (stage.length + 26, (*(last[:2] + [0.2, -0.3]), 1.6))])
+    high = ease.flow(t, [(-1, 58), (190, 55), (300, 44), (412, 41), (stage.length + 26, 40)])
+    side = ease.flow(t, [(-1, 8), (190, 2), (300, -12), (412, -19), (stage.length + 26, -18)])
+    hero.move(hero.clear(tip, q, under, 0.12, sight=(high, side)), q)
+    camera(stage, look, ease.flow(t, [(-1, 134), (190, 128), (300, 121), (412, 114), (stage.length + 26, 30)]), high, side,
            lens=80, fstop=0.16, focus=look * [1, 0, 1])
-    stage.anchors = {k: (desk.objects[k], (0.5 * desk.parts[k]["w"] * UNIT * 0.86, 0.5 * desk.parts[k]["h"] * UNIT, 0.13)) for k in TOUR}
+    stage.anchors = {k: (desk.objects[k], (u * desk.parts[k]["w"] * UNIT, v * desk.parts[k]["h"] * UNIT, 0.13)) for k, ((u, v), _, _) in LABELS.items()}

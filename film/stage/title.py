@@ -27,7 +27,10 @@ def build(stage):
             quat("x", np.radians(17 + 2.5 * ease.drift(t, 12, 200))),
             quat("y", np.radians(-13 + 3 * ease.drift(t, 13, 180))))
     hero = Pointer(stage, flow=1.6, clear=0.46, abbe=14, scale=scale, bead=5 + 10 * ease.bell((t - TAG) / 8))
-    hero.move(tip, q)
+    u = ease.ramp(t, 0, stage.length)
+    high, side = 63 - 5 * u, -7 + 6 * u
+    # At rest the arrow stands on its two lower points, just above the paper.
+    hero.move(hero.clear(tip, q, sight=(high, side)), q)
 
     middle = np.column_stack([x + 2.0, y - 3.0])
     light = caustics(stage, "hero", hero.shell, pearl.SUN, pearl.LIGHT, middle, 6.5)
@@ -38,5 +41,4 @@ def build(stage):
         lights=[dict(light, gain=1.9)],
         fade=(40, 130), spec=0.05,
     )
-    u = ease.ramp(t, 0, stage.length)
-    camera(stage, (0.45, -0.55, 0), 92 - 7 * ease.smooth(u), 63 - 5 * u, -7 + 6 * u, lens=85, fstop=0.22, focus=(0, 0, 0.3))
+    camera(stage, (0.45, -0.55, 0), 92 - 7 * ease.smooth(u), high, side, lens=85, fstop=0.22, focus=(0, 0, 0.3))

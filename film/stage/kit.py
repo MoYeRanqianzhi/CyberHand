@@ -635,6 +635,43 @@ class Pointer:
     def move(self, tip, q, scale=None):
         pose(self.root, tip, q, scale)
 
+    def clear(self, tip, q, below=0.0, gap=0.10, sight=None, calm=8):
+        """Lift a path so that no part of the glass sinks into what lies below.
+
+        A leaning body hangs lower than the tip that everything aims with, and
+        a surface would cut its bright lower edge away. `below` is the height
+        of that surface: a number, one number a frame, or a function of x and
+        y for a set with steps. The path starts to rise `calm` frames ahead
+        and never jumps. With `sight`, the elevation and azimuth of the camera
+        in degrees, the tip rises along the line toward the lens, so it stays
+        where it was in the picture.
+        """
+        me = self.shell.data
+        v = np.empty(3 * len(me.vertices), np.float32)
+        me.vertices.foreach_get("co", v)
+        v = v.reshape(-1, 3)
+        v = (v[np.random.default_rng(1).choice(len(v), 900, replace=False)] - [0, TIP, 0]) * self.root.scale[0]
+        # One rotation matrix per frame turns all the points at once.
+        axes = np.stack([turn(q, e) for e in np.eye(3)], axis=2)
+        body = np.einsum("fij,pj->fpi", axes, v)
+        rise = np.zeros((len(tip), 3)) + [0, 0, 1]
+        if sight is not None:
+            up, side = (np.radians(np.broadcast_to(np.asarray(a, float), len(tip))) for a in sight)
+            rise[:, 0], rise[:, 1] = np.sin(side) / np.tan(up), -np.cos(side) / np.tan(up)
+        window = np.hanning(2 * calm + 3)[1:-1]
+        path = np.array(tip, float)
+        # Moving toward the lens can bring the glass over another step of the
+        # set, so the path is checked again after it has been lifted.
+        for _ in range(3):
+            at = path[:, None] + body
+            floor = below(at[..., 0], at[..., 1]) if callable(below) else np.reshape(np.asarray(below, float), (-1, 1))
+            need = np.maximum((floor + gap - at[..., 2]).max(1), 0)
+            # The highest need nearby, smoothed over the same span, is never
+            # less than what this frame asks for.
+            near = np.lib.stride_tricks.sliding_window_view(np.pad(need, 2 * calm, "edge"), 2 * calm + 1).max(1)
+            path = path + rise * np.convolve(near, window / window.sum(), "valid")[:, None]
+        return path
+
 
 # On the desktop the arrow leans thirty degrees, with its tip at upper left.
 LEAN = quat("z", radians(30))

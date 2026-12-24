@@ -19,7 +19,7 @@ import palette
 import tone
 import typeset
 from prep.ask import SPEECH
-from prep.tour import TOUR, visits
+from prep.tour import LABELS, TOUR, visits
 from words import ROLES, WORDS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,9 +160,6 @@ def tags(lang):
     return [(ROLES[lang][parts[k]["role"]], parts[k]["name"], when[k], track[k]) for k in TOUR]
 
 
-OFFSET = {"head": (-20, -62), "nav1": (-60, -58), "field": (18, -54), "chart": (30, -46), "volume": (34, 40), "live": (40, 4), "check1": (44, -14), "ghost": (-44, -64), "send": (62, -8)}
-
-
 def draw_tags(canvas, lang, frame):
     for key, (role, name, first, path) in zip(TOUR, tags(lang)):
         on = float(ease.spring(frame, first + 3, 26, 0.62)) * (frame >= first + 3)
@@ -170,12 +167,12 @@ def draw_tags(canvas, lang, frame):
         if on <= 0 or gone >= 1:
             continue
         x, y = path[min(frame, len(path) - 1)] * [1920, 1080]
-        dx, dy = OFFSET[key]
+        _, (dx, dy), end = LABELS[key]
         a, b = typeset.line(role, 23, 480, tracking=0), typeset.line(name, 26, 640, tracking=-6)
         w, h = a.width + b.width + 52, 52
         alpha = min(1.0, on * 1.4) * (1 - gone)
         cx, cy = x + dx, y + dy
-        left = cx - 14 if dx >= 0 else cx - w + 14
+        left = cx - 14 - end * (w - 28)
         wire = skia.Paint(AntiAlias=True, Color=0xFF2F6BFF, Style=skia.Paint.kStroke_Style, StrokeWidth=1.6)
         wire.setAlphaf(0.75 * alpha)
         reach = min(1.0, on)
