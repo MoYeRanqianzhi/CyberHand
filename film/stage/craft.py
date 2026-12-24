@@ -87,7 +87,8 @@ def build(stage):
     level = 0.5 + sum(0.55 * ease.smooth(ease.ramp(t, f, f + 10)) + 3.0 * ease.bell((t - f - 1) / 5) for f in ARRIVE.values()) + 9 * ease.bell((t - BLOCK) / 5) + 5 * ease.bell((t - SEAL - 1) / 7)
     lamp = bpy.data.lights.new("Heart", "POINT")
     lamp.color, lamp.shadow_soft_size = (0.55, 0.75, 1.0), 0.6
-    bake(lamp, "energy", 60 * level * shown)
+    # Weak enough to leave the small type on the white cards readable.
+    bake(lamp, "energy", 20 * level * shown)
     heart = add("Heart", lamp, whole, loc=(0, 0, 0.6))
     heart.visible_camera = heart.visible_transmission = heart.visible_glossy = False
     sheet, n = material("Sheet")

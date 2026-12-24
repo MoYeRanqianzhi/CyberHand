@@ -25,7 +25,8 @@ LOOKS = {
     "prism": [(0, NIGHT)],
     "esc": [(30, DAY), (64, HUSH)],
     "done": [(0, HUSH), (26, DAY)],
-    "craft": [(0, NIGHT)],
+    # Neon may flood the lens. White cards behind glass have to stay readable.
+    "craft": [(192, NIGHT), (222, dict(NIGHT, glow=0.20, over=0.62))],
 }
 
 
