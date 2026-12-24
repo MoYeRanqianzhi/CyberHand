@@ -263,6 +263,9 @@ struct Host {
     inbox: Option<mpsc::Receiver<String>>,
     images: bool,
     voice: bool,
+    // An open microphone stream cannot accept a separate attachment
+    // commit. This is independent of which modalities the model supports.
+    duplex: bool,
     // A batch can ask more than one question. The answers follow the
     // complete group of tool results, in the order the user gave them.
     answers: Vec<Arc<Part>>,
@@ -308,6 +311,7 @@ impl Host {
             notices: vec![],
             sources: BTreeSet::new(),
             next_media: vec![],
+            duplex: false,
             live_observation: None,
             started: Instant::now(),
             request_id: 0,
@@ -1081,6 +1085,7 @@ async fn run_request(
         shortcut: StopToken::default(),
     });
     let mut host = Host::new(env.clone(), log, profile.clone(), images);
+    host.duplex = is_duplex;
     if !is_duplex
         && live_screen.is_none()
         && env.config.models[&profile].supports_input(Modality::LiveVideo)

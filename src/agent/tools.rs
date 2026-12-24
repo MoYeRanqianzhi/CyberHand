@@ -482,6 +482,17 @@ impl Host {
         if out.media.is_empty() {
             return;
         }
+        if self.duplex {
+            // Mark the exact read or MCP call that yielded a binary block.
+            // Other results in the batch remain valid. Do not upload data
+            // or open a new media turn in the middle of an utterance.
+            out.media.clear();
+            out.data["error"] = json!("tool_media_unavailable");
+            out.data["message"] = json!(
+                "No attachment was sent during live voice. Request text or use an accessibility snapshot."
+            );
+            return;
+        }
         let model = &self.env.config.models[&self.profile];
         let start = self.next_media.len();
         let used: usize = self.next_media.iter().map(|part| part.byte_len()).sum();

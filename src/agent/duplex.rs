@@ -97,6 +97,10 @@ fn tools(host: &Host) -> Vec<Tool> {
                     "type":"string","enum":["list-windows","snapshot","list-displays","pointer"],
                     "description":"Use snapshot for accessible controls. List displays or query the pointer alone."
                 }));
+            } else if tool.name == "read" {
+                tool.description = "Read text, directories, skills or session logs. Supply path or session. Media attachments are unavailable during live voice.".into();
+                properties.remove("modality");
+                properties["offset"]["description"] = json!("Byte offset from next_offset.");
             }
         }
     }
@@ -905,30 +909,39 @@ impl Call<'_> {
         tools: &[Tool],
         calls: &[ToolCall],
     ) -> Result<(Vec<String>, String)> {
-        for call in calls {
+        // A known call ID still needs a matching reply on this socket.
+        // Preflight the whole batch so a later unsupported operation
+        // cannot strand an earlier effect or disconnect the microphone.
+        let mut rejection = None;
+        for (index, call) in calls.iter().enumerate() {
             let args: Value = serde_json::from_str(&call.arguments)?;
-            ensure!(
-                tools.iter().any(|tool| tool.name == call.name) && args["background"] != true,
-                "unsupported duplex tool"
-            );
+            let reason = if !tools.iter().any(|tool| tool.name == call.name) {
+                "Tool unavailable during live voice. Choose a listed tool."
+            } else if args["background"] == true {
+                "Live voice runs foreground tools only. Omit background."
+            } else if call.name == "computer_use"
+                && (args.get("region").is_some()
+                    || matches!(args["observe"].as_str(), Some("screenshot" | "live")))
+            {
+                "Use snapshot or the authorized live screen. Omit region."
+            } else if call.name == "read" && args.get("modality").is_some() {
+                "Live voice supports text reads only. Omit modality."
+            } else {
+                continue;
+            };
+            rejection = Some(format!("calls[{index}] rejected. {reason} No tools ran."));
+            break;
         }
+        let step = match rejection {
+            Some(reason) => host.reject(calls, &reason)?,
+            None => host.respond("", calls, Default::default()).await?,
+        };
         let Step::Continue {
-            mut outputs,
-            record,
-            ..
-        } = host.respond("", calls, Default::default()).await?
+            outputs, record, ..
+        } = step
         else {
             bail!("unexpected duplex continuation")
         };
-        // A manual attachment commit would split a live utterance. Keep
-        // the stream intact and report the unavailable media explicitly.
-        if !host.next_media.is_empty() {
-            host.next_media.clear();
-            outputs
-                .last_mut()
-                .unwrap()
-                .push_str("\nNo media attached. Use accessibility or the authorized live screen.");
-        }
         Ok((outputs, record.text))
     }
 }

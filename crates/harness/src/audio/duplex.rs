@@ -668,6 +668,12 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
+    async fn duplex_corrects_bad_tools_and_attaches_errors_to_the_right_call() -> Result<()> {
+        exercise(Scenario::ToolErrors).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a desktop session for the passive stop listener"]
     async fn duplex_user_voice_precedes_detection_and_never_opens_a_task() -> Result<()> {
         exercise(Scenario::UserVoice).await?;
         exercise(Scenario::UserVoiceRestore).await
@@ -768,6 +774,7 @@ mod loopback {
         Interrupt,
         Preamble,
         RunningTool,
+        ToolErrors,
         ToolBudget,
         Overflow,
         RepeatedOverflow,
@@ -974,6 +981,86 @@ mod loopback {
             tick.send(Some(1)).await?;
             assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
             if with_sample {
+                control.stop();
+                return Ok(());
+            }
+            if scenario == Scenario::ToolErrors {
+                // A rejected suffix must not run the preceding write or
+                // disconnect the tool channel. Correct both calls on the
+                // same socket, then verify per-call attachment handling.
+                let note = home.path().join("note.txt");
+                let photo = home.path().join("photo.png");
+                fs::write(&photo, b"private image")?;
+                turn(&mut ws, "bad", 0).await?;
+                let write = json!({"path":note,"content":"ok"});
+                for (id, name, args, hint) in [
+                    (
+                        "bad",
+                        "subagent",
+                        json!({"action":"start","task":"x"}),
+                        "listed tool",
+                    ),
+                    (
+                        "bg",
+                        "shell",
+                        json!({"background":true,"command":"echo x"}),
+                        "foreground",
+                    ),
+                    (
+                        "shot",
+                        "computer_use",
+                        json!({"observe":"screenshot"}),
+                        "snapshot",
+                    ),
+                ] {
+                    if id != "bad" {
+                        send(
+                            &mut ws,
+                            json!({"type":"response.created","response":{"id":id}}),
+                        )
+                        .await?;
+                    }
+                    send(&mut ws,json!({"type":"response.done","response":{"id":id,"status":"completed","output":[
+                        {"type":"function_call","status":"completed","call_id":format!("first-{id}"),"name":"write","arguments":write.to_string()},
+                        {"type":"function_call","status":"completed","call_id":format!("last-{id}"),"name":name,"arguments":args.to_string()}
+                    ]}})).await?;
+                    for slot in ["first", "last"] {
+                        let item = read(&mut ws).await?["item"].clone();
+                        assert_eq!(item["call_id"], format!("{slot}-{id}"));
+                        let result: Value = serde_json::from_str(item["output"].as_str().unwrap())?;
+                        let error = result["error"].as_str().unwrap();
+                        assert!(
+                            error.contains("calls[1]")
+                                && error.contains(hint)
+                                && error.contains("No tools ran")
+                        );
+                    }
+                    assert!(!note.exists());
+                    assert_eq!(read(&mut ws).await?["type"], "response.create");
+                }
+                send(
+                    &mut ws,
+                    json!({"type":"response.created","response":{"id":"ok"}}),
+                )
+                .await?;
+                send(&mut ws,json!({"type":"response.done","response":{"id":"ok","status":"completed","output":[
+                    {"type":"function_call","status":"completed","call_id":"media","name":"read","arguments":json!({"path":photo}).to_string()},
+                    {"type":"function_call","status":"completed","call_id":"text","name":"write","arguments":write.to_string()}
+                ]}})).await?;
+                for id in ["media", "text"] {
+                    let item = read(&mut ws).await?["item"].clone();
+                    assert_eq!(item["call_id"], id);
+                    let result: Value = serde_json::from_str(item["output"].as_str().unwrap())?;
+                    if id == "media" {
+                        assert_eq!(result["error"], "tool_media_unavailable");
+                        assert!(result["message"].is_string());
+                    } else {
+                        assert_eq!(result["bytes"], 2);
+                        assert!(result.get("error").is_none());
+                    }
+                }
+                assert_eq!(read(&mut ws).await?["type"], "response.create");
+                assert_eq!(fs::read_to_string(note)?, "ok");
                 control.stop();
                 return Ok(());
             }
@@ -1615,6 +1702,14 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
+        if scenario == Scenario::ToolErrors {
+            assert_eq!(report["status"], "done");
+            let id = report["session"].as_str().unwrap();
+            let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+            assert_eq!(log.matches(r#""role":"rejected""#).count(), 3);
+            assert_eq!(log.matches(r#""role":"intent""#).count(), 1);
+            return Ok(());
+        }
         if with_sample {
             let id = report["session"].as_str().unwrap();
             let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
