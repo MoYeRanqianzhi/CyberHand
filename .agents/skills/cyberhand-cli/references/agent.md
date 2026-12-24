@@ -40,6 +40,8 @@ The session JSONL contains submitted speech, including recordings behind a check
 - For shell and desktop tasks use `"background":true` to get an ID immediately. `wait({})` returns the next completion or `idle`. `stop({"id":"TASK_ID"})` cancels a task you started and all its descendants.
 - Call `compact` alone with `{}`, a `prompt` or a prepared `summary`. Finish with `handoff` alone, supplying `completed`, `text` and optional `files`. The CLI reports `done` or `handoff`.
 
+Check `error` and any `message` before repeating an action. A failed screenshot can follow successful input. Inspect `executed` and the zero-based `failed_index` when present. For a truncated worker report, read its `session` and follow `next_offset`.
+
 ## Desktop pointers
 
 Use `computer_use` with `{"observe":"list-windows"}` to find a target. For a background control, request `{"pointer_id":"orders","window_id":"ID","observe":"snapshot"}`, then reuse the same pointer and window with `"actions":[{"type":"click","ref":"REF"}]`. A delegated `computer_exec` task with `window_id` or `app` also uses accessibility by default.
