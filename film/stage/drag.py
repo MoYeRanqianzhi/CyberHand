@@ -38,7 +38,7 @@ def build(stage):
         x = np.interp(t, fine, xs)
         tilt = np.interp(t, fine, np.gradient(xs, fine))
         middle = g["x"] + g["advance"] / 2
-        me = letter(f"drag{i}", g["contours"], 1.15, 0.09, center=(g["advance"] / 2, 0))
+        me = standing(stage, "drag", i)
         pivot = add(f"Pivot{i}")
         ob = add(f"Glyph{i}", me, pivot, glaze, rot=(pi / 2, 0, 0))
         ob.location = (0, 0, g["y"] - foot)

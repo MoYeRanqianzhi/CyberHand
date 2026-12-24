@@ -260,8 +260,9 @@ def slab(key, w, h, depth, r, bevel=0.02, steps=6, segments=16):
 
 
 def letter(key, contours, depth, bevel=0.05, center=(0, 0), detail=5):
-    """A glyph as a solid with polished edges. The bevel eats inward, so the
-    letter keeps the weight its designer gave it."""
+    """A glyph as a thin plate with polished edges. The bevel eats inward, so
+    the letter keeps the weight its designer gave it. Blender tears the face
+    at sharp corners when the bevel is large, see `standing` for those."""
     if key in bpy.data.meshes:
         return bpy.data.meshes[key]
     curve = bpy.data.curves.new(key, "CURVE")
@@ -285,6 +286,11 @@ def letter(key, contours, depth, bevel=0.05, center=(0, 0), detail=5):
     me.polygons.foreach_set("use_smooth", np.ones(len(me.polygons), bool))
     me.set_sharp_from_angle(angle=radians(28))
     return me
+
+
+def standing(stage, name, i):
+    """Letter `i` of a word that film/solids.py has turned into thick solids."""
+    return mesh(f"{name}{i}", *(stage.cue(f"{name}{i}.{part}") for part in "vfn"))
 
 
 def tube(key, points, radius, sides=20, closed=False, caps=0):

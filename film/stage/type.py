@@ -49,7 +49,7 @@ def build(stage):
     # Tails need room under the baseline, so the whole word floats a little.
     foot = min(0.0, *(p[0][1] for g in glyphs for q in g["contours"] for p in q)) - 0.02
     for i, g in enumerate(glyphs):
-        me = letter(f"type{i}", g["contours"], 1.1, 0.09, center=(g["advance"] / 2, 0))
+        me = standing(stage, "type", i)
         up = ease.spring(t, rise[i], 26, 0.50) * (t >= rise[i])
         ob = add(f"Glyph{i}", me, mat=glaze, rot=(pi / 2, 0, 0))
         tall = 1.25 * size
@@ -58,8 +58,8 @@ def build(stage):
         hide(ob, t >= rise[i] - 1)
     if stage.lang == "zh":
         small = text["pinyin"]
-        for (c, at), g in zip(struck, small["glyphs"]):
-            me = letter(f"pinyin.{c}", g["contours"], 0.5, 0.05, center=(g["advance"] / 2, 0))
+        for i, ((c, at), g) in enumerate(zip(struck, small["glyphs"])):
+            me = standing(stage, "pinyin", i)
             ob = add(f"Pinyin.{c}", me, mat=glaze)
             up = ease.spring(t, at, 22, 0.55) * (t >= at) - ease.into(ease.ramp(t, 43, 50), 2) * 1.2
             pose(ob, np.column_stack([0 * t + left + g["x"] + g["advance"] / 2 + 0.2, 0 * t + back, -3.0 * (1 - up)]), quat("x", 0 * t + pi / 2))
