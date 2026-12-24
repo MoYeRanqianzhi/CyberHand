@@ -1814,6 +1814,8 @@ git push origin refs/tags/v0.1.0
 
 标签格式为 `vMAJOR.MINOR.PATCH`，可加 `-alpha.N`、`-beta.N` 或 `-rc.N`。例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。工作流按依赖顺序发布 crate，并将 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。部分发布后重试时，只有校验值与本次构建一致的已发布包才会被跳过。
 
+Release 会从当前提交可追溯的上一个已发布版本开始汇总改动，包含直接推送和合并分支里的提交。`feat`、`fix` 和 `perf` 分别归入新增功能、问题修复和性能改进。工作流跳过版本号提交，并用本版校验清单核对下载链接。需要突出用户可见的变化或升级事项时，在 `git tag -a` 的标题后再加一个 `-m` 写入 Markdown 正文。正文显示在最前面，自动生成的提交明细可展开查看。
+
 两个注册表都成功后，GitHub Release 会提供 23 个独立文件。Windows 和 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `CyberHand.ico`、`LICENSE.txt` 和 `SHA256SUMS`。各档共用一份可选的 [Windows 快捷方式图标](.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon)。全部下载链接见[安装指南](.agents/skills/cyberhand-install/SKILL.md#downloads)。
 
 ## 许可
