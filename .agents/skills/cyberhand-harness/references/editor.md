@@ -24,6 +24,8 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
 | `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
 | `mic [DEVICE_ID]` | List device IDs, select one or use `mic default` to follow the system |
+| `owner-voice record` | Open the [owner voice recorder](voice.md#owner-voice) without starting capture. Check `owner_recorder` and `recording` in `status` |
+| `owner-voice status`, `owner-voice set FILE`, `owner-voice on`, `owner-voice off`, `owner-voice clear` | Inspect, import and enable, enable, disable or remove the local sample. These work offline. Use `set -` for Base64 on stdin |
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
 | `glass-cursor on`, `glass-cursor off` | Switch the Harness coordinate cursor |
 | `smooth-pointer on`, `smooth-pointer off` | Choose eased or instant pointer travel for new tasks. Use `--temporary` for this session |
