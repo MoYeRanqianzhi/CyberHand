@@ -4,9 +4,12 @@ The bar has the layout of the real one in crates/harness/src/placement.rs:
 352 by 64 pixels, controls 33 pixels from the ends, a 17 pixel button.
 """
 
+from types import SimpleNamespace
+
 from kit import *
 import dusk
 from keys import ink, keycap, legend, stroke
+import prism
 
 ALT, X = 24, 30
 RISE = 36
@@ -39,7 +42,9 @@ def build(stage):
     stage.close = range(stage.length)
     night = ease.swing(ease.ramp(t, HERO, stage.length - 14))
     evening = (0.24 + 0.76 * ease.out(ease.ramp(t, X, X + 60), 2)) * (1 - night)
-    dusk.set_up(stage, evening)
+    # While it gets dark, the lamps of the next shot come up in the glass.
+    dark = ease.smooth(ease.ramp(t, HERO + 6, stage.length - 12))
+    dusk.set_up(stage, evening, then=("night", prism.NIGHT, dark))
     cue = stage.words("ask")
 
     area("Lamp", (16, 5), 1500, (-6, -20, 22), (0, -6, 0), (0.80, 0.86, 1.0)).data.cycles.max_bounces = 2
@@ -51,7 +56,9 @@ def build(stage):
     shell = paint("Key", (0.80, 0.80, 0.90), rough=0.34, spec=0.35, coat=0.2)
     spots = {"alt": (-4.7, 2.75, ALT), "x": (4.6, 1.74, X)}
     for name, (x, w, at) in spots.items():
-        root = add(f"Key.{name}", None, loc=(x, -6.0, 0), scale=big)
+        root = add(f"Key.{name}", None, scale=big)
+        # The keys go down with the light, before other lamps can touch them.
+        pose(root, np.column_stack([0 * t + x, 0 * t - 6.0, -9.0 * ease.swing(ease.ramp(t, HERO + 4, HERO + 58))]))
         cap = add(f"Cap.{name}", keycap(f"cap.{name}", w=w), root, shell)
         held = ease.out(ease.ramp(t, at - 4, at), 2) - ease.spring(t, X + 12, 15, 0.5) * (t >= X + 12)
         pose(cap, np.column_stack([0 * t, 0 * t, 0.10 - 0.38 * held]))
@@ -146,23 +153,29 @@ def build(stage):
         for e, p in enumerate((a, b)):
             part(f"Arrow.{key}{e}", 143, (1, 1, 1), 2.4 + 5 * press, ball("arrowtip", 0.115, 8), at=(p[0], p[1], 0))
 
-    # The drop lets go of the pointer, which turns upright for the next shot.
+    # The drop lets go of the pointer, which turns upright and comes to rest
+    # exactly as the next shot finds it: same pose, same light, same currents.
+    # That shot's clock starts at the end of this one.
+    ahead = t - stage.length
+    late = ease.swing(ease.ramp(t, HERO - 10, stage.length))
     born = ease.spring(t, HERO, 46, 0.70) * (t >= HERO)
     spin = 360 * (1 - ease.out(ease.ramp(t, HERO, stage.length - 4), 3.0))
-    q = mul(quat("x", 0 * t + radians(84)), quat("z", radians(30) * (1 - ease.swing(ease.ramp(t, HERO + 8, stage.length - 8)))), quat("y", np.radians(spin - 14)))
-    hero = Pointer(stage, flow=2.2, clear=0.46, bead=6 + 20 * ease.bell((t - HERO - 6) / 10))
-    middle = home + np.column_stack([0 * t, 0 * t - 3.0 * night, 0 * t + 0.5 * night])
-    hero.move(middle + turn(q, (0, TIP, 0)) * (3.3 * born)[:, None], q, np.maximum(3.3 * born, 1e-3))
+    sway, z, y, flash = prism.poise(ahead)
+    q = mul(quat("z", np.radians(z * late)), quat("x", np.radians(84 + 6 * late)),
+            quat("z", radians(30) * (1 - ease.swing(ease.ramp(t, HERO + 8, stage.length - 8)))), quat("y", np.radians(spin + y)))
+    hero = Pointer(SimpleNamespace(t=ahead), **prism.GLASS, bead=6 + 20 * ease.bell((t - HERO - 6) / 10) + flash)
+    middle = home + np.column_stack([0 * t, -3.0 * night, 0.5 * night]) + sway * late[:, None]
+    hero.move(middle + turn(q, (0, TIP, 0)) * (prism.SCALE * born)[:, None], q, np.maximum(prism.SCALE * born, 1e-3))
     for ob in (hero.shell, hero.core, hero.bead):
         hide(ob, t >= HERO)
 
-    dusk.floor(stage, rings=[((4.6, -6.0), X, 90.0, 2.6), ((0.0, 6.0), SEND, 80.0, 1.2)])
+    dusk.floor(stage, rings=[((4.6, -6.0), X, 90.0, 2.6), ((0.0, 6.0), SEND, 80.0, 1.2)], gone=dark)
     back = ease.bezier(ease.ramp(t, X + 4, 112), 0.45, 0.0, 0.16, 1.0)
-    late = ease.swing(ease.ramp(t, HERO - 10, stage.length))
-    look = np.array([0.1, -6.0, 1.7]) * (1 - back[:, None]) + (home + [0, 0, 0.3]) * back[:, None]
-    camera(stage, look, 47 * (1 - back) + 92 * back - 3 * ease.ramp(t, 112, 380) - 30 * late, 40 * (1 - back) + 7.5 * back - 4.5 * late,
-           (-13 + 5 * ease.ramp(t, 0, 40)) * (1 - back) + (4 - 6 * ease.smooth(ease.ramp(t, 100, 400))) * back * (1 - late), lens=80,
-           fstop=0.12 + 0.05 * back, focus=np.array([0.0, -6.0, 2.0]) * (1 - back[:, None]) + home * back[:, None])
+    rest = home + [0, -3.0, 0.5]
+    look = np.array([0.1, -6.0, 1.7]) * (1 - back[:, None]) + (home + [0, 0, 0.3]) * (back - late)[:, None] + (rest + prism.LOOK) * late[:, None]
+    camera(stage, look, 47 * (1 - back) + (92 - 3 * ease.ramp(t, 112, 380)) * (back - late) + prism.FAR * late, 40 * (1 - back) + 7.5 * (back - late) + prism.HIGH * late,
+           (-13 + 5 * ease.ramp(t, 0, 40)) * (1 - back) + (4 - 6 * ease.smooth(ease.ramp(t, 100, 400))) * (back - late) + prism.SIDE * late, lens=80,
+           fstop=0.12 + 0.05 * (back - late), focus=np.array([0.0, -6.0, 2.0]) * (1 - back[:, None]) + home * (back - late)[:, None] + rest * late[:, None])
 
 
 class _Along:

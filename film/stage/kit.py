@@ -680,12 +680,26 @@ LEAN = quat("z", radians(30))
 # --- light and camera -----------------------------------------------------
 
 
-def studio(stage, name, level=1.0, seen=None):
-    """Surround the glass with softboxes. The camera sees `seen` instead."""
+def studio(stage, name, level=1.0, seen=None, then=None):
+    """Surround the glass with softboxes. The camera sees `seen` instead.
+
+    `then` is the name, the level and the share of a second set of softboxes.
+    Its share runs from 0 to 1, for a shot that ends in the light of the next
+    one. Only glass and polish catch it, everything matte stays dark.
+    """
     n = Nodes(stage.scene.world.node_tree)
-    env = n("TexEnvironment")
-    env.image = image(CACHE / "env" / f"{name}.exr")
-    lit = n("Background", Color=env.outputs[0], Strength=n.value(level))
+
+    def room(name, level):
+        env = n("TexEnvironment")
+        env.image = image(CACHE / "env" / f"{name}.exr")
+        return n("Background", Color=env.outputs[0], Strength=n.value(level))
+
+    lit = room(name, level)
+    if then is not None:
+        path = n("LightPath")
+        blind = n.math("MAXIMUM", path.outputs["Is Camera Ray"], path.outputs["Is Diffuse Ray"])
+        after = n("MixShader", Fac=blind, i1=room(*then[:2]), i2=n("Background", Color=(0, 0, 0), Strength=0.0))
+        lit = n("MixShader", Fac=n.value(then[2]), i1=lit, i2=after)
     if seen is not None:
         ray = n("LightPath").outputs["Is Camera Ray"]
         lit = n("MixShader", Fac=ray, i1=lit, i2=n("Background", Color=n.tint(seen), Strength=1.0))

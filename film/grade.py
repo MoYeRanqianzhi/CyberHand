@@ -20,7 +20,8 @@ NIGHT = dict(knee=0.60, glow=0.34, over=0.30, shade=0.22, lift=0.0)
 HUSH = dict(knee=0.70, glow=0.26, over=0.42, shade=0.25, lift=0.10)
 
 LOOKS = {
-    "ask": [(0, dict(NIGHT, glow=0.24, over=0.55))],
+    # An evening sky has little glow. It ends as the night that follows it.
+    "ask": [(404, dict(NIGHT, glow=0.24, over=0.55)), (472, NIGHT)],
     "prism": [(0, NIGHT)],
     "esc": [(30, DAY), (64, HUSH)],
     "done": [(0, HUSH), (26, DAY)],

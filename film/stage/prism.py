@@ -6,6 +6,22 @@ import dusk
 HIT = 5
 FAN = 9
 LEAVE = 138
+SCALE = 3.3
+
+
+def poise(t):
+    """How the pointer hangs in the dark before anything happens: its middle,
+    its rotation about z and y in degrees and the light in its tip. The shot
+    before this one ends in the same pose."""
+    middle = np.column_stack([0 * t, 0 * t, 0.10 * ease.drift(t, 71, 200)])
+    z = -3 + 9 * ease.smooth(ease.ramp(t, 10, 200))
+    y = -14 + 14 * ease.smooth(ease.ramp(t, -10, 40))
+    return middle, z, y, 26 * ease.bell((t - HIT) / 6)
+
+
+GLASS = dict(flow=2.6, clear=0.5, abbe=9)
+NIGHT = 0.85
+LOOK, FAR, HIGH, SIDE = np.array([0, 0, -0.35]), 59, 3, -2  # the first camera
 
 
 def beam(name, points, width, color, strength, stage, reach, fade=None, halo=8.0, depth=0.0):
@@ -40,20 +56,19 @@ def beam(name, points, width, color, strength, stage, reach, fade=None, halo=8.0
 def build(stage):
     t = stage.t
     stage.close = range(stage.length)
-    studio(stage, "night", 0.85, seen=(0, 0, 0))
+    studio(stage, "night", NIGHT, seen=(0, 0, 0))
     upright = quat("x", 0 * t + radians(90))
-    scale = 3.3
 
     # The glass clears so the light can work inside it.
     veil = 1 - 0.80 * ease.smooth(ease.ramp(t, HIT, HIT + 22)) + 0.5 * ease.smooth(ease.ramp(t, LEAVE, LEAVE + 40))
-    q = mul(quat("z", np.radians(-3 + 9 * ease.smooth(ease.ramp(t, 10, 200)))), upright, quat("y", np.radians(-14 + 14 * ease.smooth(ease.ramp(t, -10, 40)))))
-    middle = np.column_stack([0 * t, 0 * t, 0.10 * ease.drift(t, 71, 200)])
-    hero = Pointer(stage, flow=2.6, clear=0.5, abbe=9, veil=np.clip(veil, 0.2, 1), bead=6 + 26 * ease.bell((t - HIT) / 6))
+    middle, z, y, flash = poise(t)
+    q = mul(quat("z", np.radians(z)), upright, quat("y", np.radians(y)))
+    hero = Pointer(stage, **GLASS, veil=np.clip(veil, 0.2, 1), bead=6 + flash)
     leap = ease.into(ease.ramp(t, 196, 246), 2.4)
     spin = quat("y", leap * 3.0)
     q = mul(q, spin)
     middle = middle + leap[:, None] * np.array([7.0, -70.0, 5.0])
-    hero.move(middle + turn(q, (0, TIP * scale, 0)), q, 0 * t + scale)
+    hero.move(middle + turn(q, (0, TIP * SCALE, 0)), q, 0 * t + SCALE)
 
     # In from the left, slightly uphill, into the flank of the arrowhead.
     enter = np.array([-1.50, 0, 0.75])
@@ -99,5 +114,5 @@ def build(stage):
     base.location.z = -12.5
     wide = ease.bezier(ease.ramp(t, HIT, 74), 0.3, 0.0, 0.2, 1.0)
     late = ease.swing(ease.ramp(t, LEAVE - 20, stage.length + 20))
-    look = np.column_stack([6.3 * wide - 2.0 * late, 0 * t, -0.35 - 0.75 * wide])
-    camera(stage, look, 59 + 27 * wide - 3 * ease.ramp(t, 74, 200) + 8 * late, 3 + 3.5 * wide, -2 + 9 * ease.smooth(ease.ramp(t, 0, 230)) * 1.0, lens=80, fstop=0.12, focus=(4, 0, 0))
+    look = LOOK + np.column_stack([6.3 * wide - 2.0 * late, 0 * t, -0.75 * wide])
+    camera(stage, look, FAR + 27 * wide - 3 * ease.ramp(t, 74, 200) + 8 * late, HIGH + 3.5 * wide, SIDE + 9 * ease.smooth(ease.ramp(t, 0, 230)), lens=80, fstop=0.12, focus=(4, 0, 0))
