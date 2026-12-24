@@ -46,9 +46,10 @@ Blender 5.3 Cycles 渲染三维镜头，输出场景线性 EXR。`film/caustic.p
 
 ## 进度
 
-场景、字幕、配乐、合成和校验脚本都已写完，两种语言的正式帧正在渲染。剩下的步骤：
+2026-12-24 第一遍正式帧已渲完，并合成了两种语言的 1080p 先行版。按原尺寸检查后，对玻璃模型、macro 的纸面颜色、ask 里玻璃泡的路线、craft 的键帽和 esc 字幕时机做了修正，有玻璃特写的镜头正在重渲，包括 page 第 360 帧之后、macro、click、drag、type、draw、ask、prism、craft 和 end。其余镜头里光标很小，新旧模型看不出差别，沿用第一遍的帧。剩下的步骤：
 
-1. 渲完 `.cache/render/` 里两种语言的全部镜头。
-2. 运行 `film/score.py`、`film/cut.py zh`、`film/cut.py en`，再用 `film/check.py` 逐帧校验。
-3. 看一遍成片，按需要局部重渲。改一处要重做什么，见 [film-rebuild](../memory/film-rebuild.md)。
-4. 等用户反馈。成片交付后删除本计划，结论留在 `.agents/memory/`。
+1. 重渲完成后，删掉 macro 第 60 到 119 帧再渲一次，那一段要用更多光子。
+2. 运行 `film/cover.py` 重做封面，先删掉 `.cache/cover/`。
+3. 运行 `film/cut.py zh`、`film/cut.py en`，再用 `film/check.py` 逐帧校验。
+4. 看一遍成片，按需要局部重渲。改一处要重做什么，见 [film-rebuild](../memory/film-rebuild.md)。
+5. 等用户反馈。成片交付后删除本计划，结论留在 `.agents/memory/`。
