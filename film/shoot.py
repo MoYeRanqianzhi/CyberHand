@@ -11,6 +11,7 @@ stay on disk, so an interrupted render picks up where it stopped.
 
 import argparse
 import importlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -22,11 +23,14 @@ sys.path.insert(0, str(ROOT / "film"))
 import plan  # noqa: E402
 
 CACHE = ROOT / ".cache"
-BLENDER = shutil.which("blender") or "D:/Blender/blender.exe"
+# Blender rarely puts itself on the PATH, so its place can be given by hand.
+BLENDER = os.environ.get("BLENDER") or shutil.which("blender")
 KEEP = re.compile(r"FRAME|SHOT|Error|Traceback|File \"")
 
 
 def blender(*args, quiet=False):
+    if not BLENDER:
+        raise SystemExit("Blender is not on the PATH. Set BLENDER to the full path of blender.exe.")
     cmd = [BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python", str(ROOT / "film/stage/run.py"), "--", *map(str, args)]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as job:
         for text in job.stdout:

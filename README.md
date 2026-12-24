@@ -1,8 +1,10 @@
-# CyberHand · 给 AI 一双手
+# 给 AI 一双手
 
 [![一束白光穿过玻璃光标，散成十色光标。给 AI 一双手。](release/cover-zh.jpg)](release/CyberHand-zh-1080p60.mp4?raw=true)
 
-[中文版 1080p](release/CyberHand-zh-1080p60.mp4?raw=true) · [English 1080p](release/CyberHand-en-1080p60.mp4?raw=true) · [中文封面](release/cover-zh.jpg) · [English cover](release/cover-en.jpg) · 85 秒 · 60 fps · 立体声
+CyberHand 的发布片，中文和英文各一版，85 秒，1080p60，立体声。
+
+[中文版](release/CyberHand-zh-1080p60.mp4?raw=true)　[English](release/CyberHand-en-1080p60.mp4?raw=true)　[中文封面](release/cover-zh.jpg)　[English cover](release/cover-en.jpg)
 
 一枚普通光标自己动了起来，改写了眼前的标题，然后变成玻璃。全片讲的就是这枚光标，它是 AI 的手。
 
@@ -19,7 +21,7 @@ $env:BLENDER = "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
 .\.venv\Scripts\python.exe film/make.py
 ```
 
-`make.py` 依次渲染每个镜头、写出配乐、合成两种语言的 1080p 和 4K 成片，最后逐帧校验。中断后重新运行会接着渲染，已有的帧不会重做，所以改动镜头后要先删掉 `.cache/render/` 下对应的文件夹。只看一个镜头时用 `film/shoot.py`。
+`make.py` 依次渲染每个镜头、写出配乐、合成两种语言的 1080p 和 4K 成片，最后逐帧校验。4K 版体积大，不提交到仓库，只留在本地的 `release/`。中断后重新运行会接着渲染，已有的帧不会重做，所以改动镜头后要先删掉 `.cache/render/` 下对应的文件夹。只看一个镜头时用 `film/shoot.py`。
 
 ```powershell
 .\.venv\Scripts\python.exe film/shoot.py prism any --at 20,100     # 两张静帧
