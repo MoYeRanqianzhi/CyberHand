@@ -63,9 +63,9 @@ def build(stage):
     pearl.floor(stage, rings=rings, fade=(40, 130), spec=0.08, paper=(0.80, 0.82, 0.90), blush=(0.84, 0.79, 0.90), backdrop=haze)
 
     # Down the list with the beat, then back to make room for the headline.
-    look = ease.flow(t, [(-1, (0.5, top - 0.2, 0.5)), (HITS[1], (1.0, top - PITCH, 0.5)), (HITS[3], (0.0, top - 2.7 * PITCH, 0.5)), (172, (-11.8, -1.2, 0.0)), (stage.length + 30, (-12.2, -1.2, 0.0))])
+    look = ease.flow(t, [(-1, (0.5, top - 0.2, 0.5)), (HITS[1], (1.0, top - PITCH, 0.5)), (HITS[3], (0.0, top - 2.7 * PITCH, 0.5)), (172, (-12.8, -1.2, 0.0)), (stage.length + 30, (-13.1, -1.2, 0.0))])
     camera(stage, look,
-           distance=ease.flow(t, [(-1, 60), (HITS[1], 63), (HITS[3], 70), (172, 141), (stage.length + 30, 136)]),
+           distance=ease.flow(t, [(-1, 60), (HITS[1], 63), (HITS[3], 70), (172, 157), (stage.length + 30, 151)]),
            elevation=ease.flow(t, [(-1, 40), (HITS[3], 45), (172, 60), (stage.length + 30, 62)]),
            azimuth=ease.flow(t, [(-1, -20), (HITS[3], -11), (172, 2), (stage.length + 30, 4)]),
            lens=80, fstop=0.16, focus=look)
