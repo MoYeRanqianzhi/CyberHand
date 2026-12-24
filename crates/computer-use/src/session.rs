@@ -62,6 +62,21 @@ impl Metadata {
         );
         Ok(header)
     }
+
+    // A caller can own many sessions. Check both fields on the handle
+    // being used, before either exposing events or repairing a torn tail.
+    // A directory entry or an ID copied into a summary is not proof of
+    // the relationship recorded when this journal was created.
+    fn check(&self, id: &str, caller: Option<&str>) -> Result<()> {
+        ensure!(self.session == id, "session ID mismatch");
+        if let Some(caller) = caller {
+            ensure!(
+                self.caller == caller,
+                "session belongs to a different caller"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -639,6 +654,18 @@ pub struct Summary {
 }
 
 impl Session {
+    /// Verify the identity of an already opened journal without taking
+    /// its writer lock. A reader can inspect a running task and seek on
+    /// the same file even if the directory entry changes afterwards.
+    pub fn verify_caller(file: &mut File, id: &str, caller: &str) -> Result<()> {
+        file.rewind()?;
+        let mut header = String::new();
+        BufReader::new(file.take(64 << 10)).read_line(&mut header)?;
+        Metadata::parse(&header)?.check(id, Some(caller))?;
+        file.rewind()?;
+        Ok(())
+    }
+
     /// Resolve a stable byte ID without acquiring the writer lock. Validate
     /// the header on the same handle used for the seek. A binary record is
     /// committed only once Payload::decode verifies its final delimiter.
@@ -763,7 +790,21 @@ impl Session {
     pub fn create(home: &Path, id: String) -> Result<Self> {
         let root = home.join("sessions");
         fs::create_dir_all(&root)?;
-        Self::open_id(&root, id, true, String::new(), String::new(), History::All)
+        Self::open_id(&root, id, Some(Default::default()), None, History::All)
+    }
+
+    /// Reopen a known journal only for its original caller. Explicit
+    /// desktop resume is intentionally independent of the caller, while
+    /// delegated conversations stay attached to their parent session.
+    pub fn resume_for_caller(home: &Path, id: &str, caller: &str) -> Result<Self> {
+        let root = home.join("sessions");
+        ensure!(valid(id), "invalid CyberHand session ID");
+        // An unknown ID must not leave a new lock file in the store.
+        ensure!(
+            root.join(format!("{id}.jsonl")).is_file(),
+            "unknown session"
+        );
+        Self::open_id(&root, id.into(), None, Some(caller), History::All)
     }
 
     pub(crate) fn open_for(
@@ -790,15 +831,14 @@ impl Session {
         } else {
             explicit.unwrap_or_else(|| Uuid::new_v4().to_string())
         };
-        Self::open_id(&root, id, create, caller, dir, load)
+        Self::open_id(&root, id, create.then_some((caller, dir)), None, load)
     }
 
     fn open_id(
         root: &Path,
         id: String,
-        create: bool,
-        caller: String,
-        dir: String,
+        create: Option<(String, String)>,
+        expected_caller: Option<&str>,
         load: History<'_>,
     ) -> Result<Self> {
         ensure!(valid(&id), "invalid CyberHand session ID");
@@ -807,7 +847,7 @@ impl Session {
         };
         let path = root.join(format!("{id}.jsonl"));
         let mut projection = Projection::default();
-        let (log, end) = if create {
+        let (log, end) = if let Some((caller, dir)) = create {
             let mut f = private_file(&path, true)?;
             let meta = Metadata {
                 version: LOG_VERSION,
@@ -827,7 +867,7 @@ impl Session {
             let mut header = String::new();
             reader.read_line(&mut header)?;
             let meta = Metadata::parse(&header)?;
-            ensure!(meta.session == id, "session ID mismatch");
+            meta.check(&id, expected_caller)?;
             let start = header.len() as u64;
             // A complete buffered suffix also proves the file cursor is
             // at EOF. A short read, missing newline or larger log still
@@ -1326,6 +1366,36 @@ mod tests {
             caller(|k| Some(if k == "DSH_SESSION_ID" { "one" } else { " " }.into())),
             "DSH_SESSION_ID:one"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn caller_scoped_resume_checks_the_header_before_tail_recovery() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let home = store.path();
+        let mut task = Session::open(home, None, false, "parent".into(), String::new())?;
+        task.record("user", "first")?;
+        let id = task.id.clone();
+        let path = task.log_path().to_owned();
+        let mut reader = read_private_file(&path)?;
+        Session::verify_caller(&mut reader, &id, "parent")?;
+        assert_eq!(reader.stream_position()?, 0);
+        assert!(Session::verify_caller(&mut reader, &id, "other").is_err());
+        assert!(Session::verify_caller(&mut reader, "different", "parent").is_err());
+        assert!(Session::resume_for_caller(home, &id, "parent").is_err());
+        let committed = task.next_id();
+        task.log.write_all(br#"{"id":0,"text":"partial"#)?;
+        drop(task);
+        let before = fs::read(&path)?;
+        assert!(Session::resume_for_caller(home, &id, "other").is_err());
+        assert_eq!(fs::read(&path)?, before);
+        let resumed = Session::resume_for_caller(home, &id, "parent")?;
+        assert_eq!(resumed.history[0].text, "first");
+        assert_eq!(resumed.history[1].id, committed);
+        assert_eq!(resumed.history[1].role, "interrupted");
+        let missing = Uuid::new_v4().to_string();
+        assert!(Session::resume_for_caller(home, &missing, "parent").is_err());
+        assert!(!home.join(format!("sessions/{missing}.lock")).exists());
         Ok(())
     }
 
