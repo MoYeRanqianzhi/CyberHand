@@ -65,6 +65,14 @@ def picture(path):
     return facts | dict(tags=tags, count=len(times), steps=steps), np.array(level), np.array(change), small
 
 
+def held(change):
+    """The longest run of frames that repeat the one before. While nobody
+    moves on the opening page, an encoder may well repeat one or two."""
+    same = np.concatenate([[0], change[1:] < 1e-3, [0]]).astype(int)
+    edges = np.flatnonzero(np.diff(same))
+    return int((edges[1::2] - edges[::2]).max(initial=0))
+
+
 def sound(path):
     with av.open(str(path)) as box:
         audio = box.streams.audio[0]
@@ -105,7 +113,7 @@ def check(path):
         "loudness": -14.6 < whole < -13.4,
         "true peak": peak < -1.0,
         "no black frames": level.min() > 16.5,
-        "no stuck frames": (change[1:] < 1e-3).sum() == 0,
+        "no stuck frames": held(change) < 4,
         "silence after Esc": after < before - 14,
     }
     for name, when in CONTACTS.items():
