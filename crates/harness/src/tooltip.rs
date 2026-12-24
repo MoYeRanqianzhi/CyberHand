@@ -172,10 +172,12 @@ impl Popup {
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
         let [left, top, right, bottom] = usable(&monitor);
-        let anchor = center.map_or_else(
-            || parent.inner_size().width as i32 / 2,
-            |x| (TEXT_INSET * scale).round() as i32 + (x * scale).round() as i32,
-        );
+        // Match the editor's separate pixel rounding for the inset and
+        // attachment. Only a centered popup needs the native window width.
+        let anchor = match center {
+            Some(x) => (TEXT_INSET * scale).round() as i32 + (x * scale).round() as i32,
+            None => parent.inner_size().width as i32 / 2,
+        };
         let x = origin.x + anchor - size.width as i32 / 2;
         let above = origin.y + (ABOVE * scale).round() as i32 - size.height as i32;
         let below = origin.y + (BELOW * scale).round() as i32;
