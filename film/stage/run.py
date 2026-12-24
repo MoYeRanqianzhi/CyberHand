@@ -39,6 +39,65 @@ def dump(stage):
                  **{k: r[k] for k in ("light", "strength", "center", "half", "angle", "solid", "soul", "photons")})
 
 
+def contact(stage, step=3):
+    """Find the glass that sinks into something solid.
+
+    A surface cuts the bright lower edge off a pointer that dips into it. In
+    motion that is easy to miss and it makes the whole thing look cheap. Two
+    thousand points of every shell are taken into the space of every object
+    that casts a shadow. Light, rings and curtains cast none and may be
+    crossed. A few hits are meant: a pen in its own line, things in a box.
+    """
+    from mathutils.bvhtree import BVHTree
+
+    def points(ob):
+        v = np.empty(3 * len(ob.data.vertices), np.float32)
+        ob.data.vertices.foreach_get("co", v)
+        return v.reshape(-1, 3).astype(float)
+
+    meshes = [o for o in bpy.data.objects if o.type == "MESH" and len(o.data.polygons)]
+    glass = {o: points(o) for o in meshes if o.name.endswith(".Shell")}
+    glass = {o: v[np.random.default_rng(1).choice(len(v), 2000, replace=False)] for o, v in glass.items()}
+    solid, seen = {}, {}
+    for o in meshes:
+        if o.visible_shadow and not o.name.endswith((".Shell", ".Core", ".Bead")):
+            key = o.data.name
+            if key not in seen:
+                v = points(o)
+                seen[key] = v.min(0), v.max(0), BVHTree.FromPolygons(v.tolist(), [tuple(p.vertices) for p in o.data.polygons])
+            solid[o] = seen[key]
+    hits = {}
+    for f in range(0, stage.length, step):
+        stage.scene.frame_set(f)
+        for ob, v in glass.items():
+            m = np.array(ob.matrix_world)
+            if ob.hide_render or abs(np.linalg.det(m[:3, :3])) < 1e-6:
+                continue
+            at = v @ m[:3, :3].T + m[:3, 3]
+            for other, (low, high, tree) in solid.items():
+                m = np.array(other.matrix_world)
+                size = abs(np.linalg.det(m[:3, :3])) ** (1 / 3)
+                if other.hide_render or size < 1e-2:
+                    continue
+                back = np.linalg.inv(m)
+                p = at @ back[:3, :3].T + back[:3, 3]
+                if high[2] - low[2] < 1e-4:  # a sheet: what lies below it
+                    p = p[((p[:, :2] > low[:2]) & (p[:, :2] < high[:2])).all(1)]
+                    deep = min(p[:, 2].max(), -p[:, 2].min()) * size if len(p) else 0
+                else:
+                    deep = 0
+                    for q in p[((p > low) & (p < high)).all(1)]:
+                        near, normal, _, gap = tree.find_nearest(q)
+                        if (Vector(q) - near).dot(normal) < 0:
+                            deep = max(deep, gap * size)
+                if deep > 0.03:
+                    hits.setdefault((ob.name[:-6], other.name), []).append((deep, f))
+    for (a, b), found in sorted(hits.items(), key=lambda h: -max(h[1])[0]):
+        deep, f = max(found)
+        print(f"SHOT {stage.name} {stage.lang}: {a} sinks into {b} on {len(found) * step} frames from {found[0][1]} to {found[-1][1]}, deepest {deep:.2f} at {f}")
+    print(f"SHOT {stage.name} {stage.lang}: {len(hits)} contacts between glass and solid things")
+
+
 def missing(frames):
     """Blender paints a missing sequence frame magenta and carries on."""
     lost = []
@@ -58,6 +117,7 @@ if __name__ == "__main__":
     p.add_argument("shot")
     p.add_argument("lang")
     p.add_argument("--dump", action="store_true")
+    p.add_argument("--contact", action="store_true")
     p.add_argument("--frames", default="")
     p.add_argument("--scale", type=int, default=100)
     p.add_argument("--samples", type=int, default=0)
@@ -70,6 +130,9 @@ if __name__ == "__main__":
     if a.dump:
         dump(stage)
         print(f"SHOT {a.shot} {a.lang}: {len(stage.rigs)} caustic rigs in {time.time() - began:.1f}s")
+        raise SystemExit
+    if a.contact:
+        contact(stage)
         raise SystemExit
 
     r = stage.scene.render

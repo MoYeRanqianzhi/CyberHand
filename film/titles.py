@@ -47,8 +47,9 @@ TITLES = {
     "paint": [Title("paint", 118, 230)],
     "ask": [Title("ask.key", 2, 62, ink=LIGHT), Title("ask.say", 92, 330, ink=LIGHT)],
     "prism": [Title("prism", 34, 132, x=150, y=900, align="left", ink=LIGHT, accent="crew")],
-    # First the stop itself, then the words for it, on the first piano chord.
-    "esc": [Title("esc.keys", 76, 194, ink=LIGHT), Title("esc.you", 210, 350, ink=LIGHT)],
+    # First the stop itself. The words for it wait until the windows have sunk
+    # out of their way.
+    "esc": [Title("esc.keys", 86, 196, ink=LIGHT), Title("esc.you", 210, 350, ink=LIGHT)],
     "craft": [Title("craft.asm", 26, 172, ink=LIGHT), Title("craft.file", 232, 352, y=930, ink=LIGHT), Title("craft.size", 256, 352, y=1012, size=27, weight=450, ink=LIGHT, alpha=0.66)],
     "agents": [Title("agents", 132, 400, x=150, y=462, size=88, align="left", fit=680)],
 }

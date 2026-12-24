@@ -3,6 +3,7 @@
     python film/shoot.py page zh              every frame at full quality
     python film/shoot.py page zh --test 8     a contact sheet of 8 frames
     python film/shoot.py page zh --rough      a small motion proof at 30 fps
+    python film/shoot.py page zh --contact    where a pointer cuts through something
 
 The steps always run in this order: artwork that Python can draw, poses for
 the photon tracer, traced light, and finally the picture. Finished frames
@@ -66,9 +67,12 @@ if __name__ == "__main__":
     p.add_argument("--scale", type=int, default=50)
     p.add_argument("--columns", type=int, default=2)
     p.add_argument("--ready", action="store_true", help="skip preparation")
+    p.add_argument("--contact", action="store_true", help="list every place where glass sinks into something solid")
     a = p.parse_args()
     length = plan.SHOTS[a.shot][1]
-    if a.test or a.at:
+    if a.contact:
+        blender(a.shot, a.lang, "--contact")
+    elif a.test or a.at:
         frames = [int(x) for x in a.at.split(",")] if a.at else [round((i + 0.5) * length / a.test) for i in range(a.test)]
         if not a.ready:
             ready(a.shot, a.lang, frames)
