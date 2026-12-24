@@ -10,6 +10,7 @@ PITCH = 7.6
 
 def build(stage):
     t = stage.t
+    stage.close = range(HITS[-1] + 35)
     haze = (0.90, 0.92, 0.985)
     pearl.set_up(stage, 0.5, backdrop=haze)
     names = stage.words("agents")
