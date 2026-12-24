@@ -201,6 +201,7 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
+            let owner_destination = controls.owner_destination();
             let duplex = if matches!(mode, Submission::Duplex(_)) {
                 let (speech, route) = controls.duplex().context("invalid duplex profile")?;
                 Some((speech.voice.clone(), route, controls.app.microphone.clone()))
@@ -255,6 +256,14 @@ impl Engine {
                             "pinned session changed, use /reload"
                         );
                         let mut config = Config::read(&home)?;
+                        let ui = match owner_destination {
+                            Some(destination) => destination.attach(
+                                &home,
+                                config.models.get(&model).context("unknown main model")?,
+                                ui,
+                            )?,
+                            None => ui,
+                        };
                         let ui = if let Some(endpoint) = endpoint {
                             ensure!(
                                 config

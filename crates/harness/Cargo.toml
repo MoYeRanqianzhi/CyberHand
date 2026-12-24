@@ -9,6 +9,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 cyberhand.workspace = true
 futures-util = "0.3"

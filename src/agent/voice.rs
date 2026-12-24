@@ -45,7 +45,10 @@ impl Owner {
         // activation. If that request opened the session, its text may now
         // be the pinned goal and no longer have a standalone record.
         let first = checkpoint.is_none()
-            && log.history.first().is_none_or(|e| Some(e.id) == anchor.map(|a| a.id));
+            && log
+                .history
+                .first()
+                .is_none_or(|e| Some(e.id) == anchor.map(|a| a.id));
         let pinned = checkpoint.is_some_and(|cp| {
             cp.details["owner_voice"] == self.activation
                 || anchor.is_some_and(|entry| entry.id < cp.id)

@@ -9,6 +9,7 @@ mod focus;
 mod glass;
 mod input;
 mod messages;
+mod owner;
 mod palette;
 mod picker;
 mod placement;
@@ -2789,6 +2790,11 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Operation {
+    /// Manage the optional local voice example for audio-capable main models.
+    OwnerVoice {
+        #[command(subcommand)]
+        action: Option<owner::Action>,
+    },
     #[command(flatten)]
     Install(cyberhand::install::Command),
     #[command(flatten)]
@@ -2803,6 +2809,9 @@ pub fn run() -> Result<()> {
         command,
     } = Args::parse();
     match command {
+        Some(Operation::OwnerVoice { action }) => {
+            return owner::command(action.unwrap_or_default());
+        }
         Some(Operation::Install(command)) => {
             println!("{}", command.run()?);
             return Ok(());

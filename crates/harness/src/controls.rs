@@ -268,6 +268,7 @@ pub struct Menu {
 
 struct Profile {
     audio: bool,
+    owner_destination: Option<crate::owner::Destination>,
     duplex: bool,
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
@@ -375,6 +376,7 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
+                        owner_destination: crate::owner::Destination::for_model(&m),
                         duplex: m.supports_input(Modality::LiveAudio)
                             && m.output.contains(&Modality::LiveAudio)
                             && !m.web_search,
@@ -450,6 +452,10 @@ impl Controls {
         } else {
             Voice::Unavailable
         }
+    }
+
+    pub fn owner_destination(&self) -> Option<crate::owner::Destination> {
+        self.profiles.get(&self.selected)?.owner_destination.clone()
     }
 
     /// Pin changes take effect independently of model selection. Snapshot
