@@ -50,10 +50,10 @@ fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
     let point = match c.get(key) {
         Some(v) => v,
         None if key != "to" => c,
-        None => bail!("missing drag destination"),
+        None => bail!("Supply the drag destination in to"),
     };
     let (x, y) = if let Some(pair) = point.as_array() {
-        ensure!(pair.len() == 2, "invalid point");
+        ensure!(pair.len() == 2, "Supply each point as [x,y]");
         (&pair[0], &pair[1])
     } else {
         (&point["x"], &point["y"])
@@ -61,7 +61,7 @@ fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
     let axes = x.is_object() || y.is_object();
     let absolute = c
         .get("absolute")
-        .map(|v| v.as_bool().context("invalid absolute flag"))
+        .map(|v| v.as_bool().context("absolute must be true or false"))
         .transpose()?;
     let mut xy = [0.; 2];
     for (i, v) in [x, y].into_iter().enumerate() {
@@ -74,7 +74,7 @@ fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
         } else {
             v.as_f64()
         }
-        .context("incomplete point")?;
+        .context("Supply numeric x and y coordinates")?;
         ensure!(xy[i] >= 0., "negative position");
     }
     // Normalized endpoints map to the first and last addressable pixels.
@@ -88,7 +88,12 @@ fn location(c: &Value, key: &str, size: Point) -> Result<Point> {
         };
         (xy[i] * scale).round() as i32
     });
-    ensure!(p[0] < size[0] && p[1] < size[1], "position outside screen");
+    ensure!(
+        p[0] < size[0] && p[1] < size[1],
+        "Position outside the {}x{} screen",
+        size[0],
+        size[1]
+    );
     Ok(p)
 }
 
@@ -102,6 +107,7 @@ fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
             .cloned()
             .map(serde_json::from_value)
             .transpose()
+            .context("Use left, middle or right for button")
             .map(|b| b.unwrap_or_default())
     };
     let delta = |key: &str| -> Result<i32> {
@@ -152,9 +158,11 @@ fn action(kind: &str, c: &Value, size: Point) -> Result<Action> {
             text: c["text"].as_str().context("missing text")?.into(),
         },
         "sleep" | "wait" => Action::Wait {
-            ms: c["ms"].as_u64().context("missing duration")?,
+            ms: c["ms"]
+                .as_u64()
+                .context("Supply ms as a nonnegative integer")?,
         },
-        _ => bail!("unsupported command"),
+        _ => bail!("This command requires direct control"),
     };
     a.validate(size)?;
     Ok(a)
@@ -259,7 +267,8 @@ impl Commands {
         } in updates(input)?
         {
             if op == "cancelled" && !self.receipts.contains_key(id) {
-                let receipt = Arc::new(json!({"status":"failed","code":"cancelled"}));
+                let receipt = Arc::new(json!({"status":"failed","code":"cancelled",
+                    "output":{"error":"Command cancelled before execution."}}));
                 if let Some(limit) = self.remember(id, receipt) {
                     finish = Some(limit);
                     break;
@@ -296,7 +305,9 @@ impl Commands {
                         Ok(input) if input["type"].as_str().is_some_and(memory::is_tool) => {
                             turn.memory.call(input).await
                         }
-                        _ => json!({"error":"invalid memory call"}),
+                        _ => {
+                            json!({"error":"After @memory supply one JSON object with type read, write, edit, glob, grep, move or delete."})
+                        }
                     };
                     receipt["output"] = result.clone();
                     self.last_memory = Some(result);
@@ -316,23 +327,29 @@ impl Commands {
                 }
                 _ => match action(kind, c, size) {
                     Ok(a) => turn.act(serde_json::to_value(a)?).await?,
-                    Err(_) => {
+                    Err(reason) => {
+                        // action() only exposes fixed field diagnostics and
+                        // display bounds. The command and parser sources can
+                        // contain private text. Keep them out of both replies.
                         let (code, message) = if kind == "confirm" {
                             (
                                 "needs_confirmation",
-                                "The desktop task requires confirmation.",
+                                "The desktop task requires confirmation.".to_owned(),
                             )
                         } else {
                             (
                                 "unsupported_action",
-                                "The requested desktop action requires direct control.",
+                                format!(
+                                    "Command rejected. {reason}. Check earlier effects before continuing."
+                                ),
                             )
                         };
                         receipt["status"] = json!("failed");
                         receipt["code"] = json!(code);
+                        receipt["output"]["error"] = json!(message);
                         finish = Some(Finish {
                             status: "handoff",
-                            message: message.into(),
+                            message,
                         });
                     }
                 },
@@ -378,6 +395,18 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&commands.receipts["old"], &first));
         assert!(!commands.receipts.contains_key("new"));
+    }
+
+    #[test]
+    fn command_rejections_identify_the_field_without_echoing_it() {
+        let click = json!({"at":[0,0],"button":"private-value"});
+        let error = action("click", &click, [640, 480]).unwrap_err().to_string();
+        assert!(error.contains("button") && !error.contains("private-value"));
+        let outside = json!({"at":[650,20]});
+        let error = action("move", &outside, [640, 480])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("640x480"));
     }
 
     #[test]

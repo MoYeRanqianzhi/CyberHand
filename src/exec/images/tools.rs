@@ -66,14 +66,6 @@ fn prepare(turn: &Turn<'_>, calls: &[ToolCall], refs: &HashSet<String>) -> Resul
                 Ok(action) if memory::is_tool(&call.name) => {
                     Job::Memory(memory::Operation::parse(action))
                 }
-                Ok(_)
-                    if call.name == "screenshot"
-                        && turn.request.route == Route::OnDemand
-                        && !screenshot =>
-                {
-                    screenshot = true;
-                    Job::Screenshot
-                }
                 Ok(action) if stopped => match handoff(&action) {
                     Ok(done) if !screenshot && !calls[..i].iter().any(|c| c.name == "computer") => {
                         Job::Finish(done)
@@ -81,9 +73,21 @@ fn prepare(turn: &Turn<'_>, calls: &[ToolCall], refs: &HashSet<String>) -> Resul
                     Ok(_) => {
                         Job::Reject("Verify the desktop in the next turn before handoff.".into())
                     }
-                    Err(_) => Job::Reject("Supply completed and text to handoff.".into()),
+                    Err(error) => Job::Reject(error.to_string()),
                 },
-                _ => Job::Reject("Invalid function or arguments. Use the supplied schema.".into()),
+                // The only other accepted function is screenshot. A
+                // duplicate must not schedule a second capture.
+                Ok(_) if turn.request.route != Route::OnDemand => Job::Reject(
+                    "screenshot is unavailable in this mode. Use the supplied observation.".into(),
+                ),
+                Ok(_) if screenshot => Job::Reject(
+                    "Screenshot already requested. Wait for the next observation.".into(),
+                ),
+                Ok(_) => {
+                    screenshot = true;
+                    Job::Screenshot
+                }
+                Err(error) => Job::Reject(error.to_string()),
             }
         };
         jobs.push(job);

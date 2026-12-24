@@ -178,8 +178,14 @@ fn desktop_batch(
             let a: Action = serde_json::from_value(action.clone()).with_context(|| {
                 format!("actions[{i}] has an unsupported type or fields. Use the desktop action examples.")
             })?;
-            a.validate(bounds).with_context(|| {
-                format!("actions[{i}] has invalid values. Check the action limits and stay inside the {}x{} image.", bounds[0], bounds[1])
+            // The pure geometry validator only names the violated limit.
+            // Native key translation below may include private values.
+            a.validate(bounds).map_err(|reason| {
+                anyhow::anyhow!(
+                    "actions[{i}] rejected for the {}x{} image. {reason}.",
+                    bounds[0],
+                    bounds[1]
+                )
             })?;
             if matches!(a, Action::Text { .. }) {
                 validate_keys(&a).with_context(|| format!("actions[{i}] uses unsupported text. Wayland portal input accepts printable ASCII, Tab and line breaks."))?;
@@ -209,17 +215,21 @@ fn desktop_batch(
 // Native calls have their own namespace. An object named "move" here can
 // only address task memory, regardless of its arguments.
 fn function_action(tool: &ToolCall) -> Result<Value> {
-    let mut action: Value = serde_json::from_str(&tool.arguments)?;
+    let mut action: Value =
+        serde_json::from_str(&tool.arguments).context("Supply arguments as one JSON object.")?;
     ensure!(
         action.is_object() && action.get("type").is_none(),
-        "invalid tool arguments"
+        "Supply a JSON object without type. The function name selects the tool."
     );
     if tool.name == "screenshot" {
-        ensure!(action == json!({}), "invalid screenshot tool call");
+        ensure!(
+            action == json!({}),
+            "screenshot takes no arguments. Use {{}}."
+        );
     } else {
         ensure!(
             memory::is_tool(&tool.name) || tool.name == "handoff",
-            "unknown tool"
+            "Tool unavailable in this mode. Choose a listed function."
         );
     }
     action["type"] = json!(tool.name);
@@ -249,12 +259,15 @@ fn handoff(v: &Value) -> Result<Finish> {
         v.as_object().is_some_and(|o| o
             .keys()
             .all(|k| matches!(k.as_str(), "type" | "text" | "completed"))),
-        "invalid completion"
+        "handoff accepts only completed and text."
     );
-    let text = v["text"].as_str().context("invalid result text")?;
+    let text = v["text"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("Supply nonempty text describing the outcome or blocker.")?;
     let completed = v["completed"]
         .as_bool()
-        .context("missing handoff outcome")?;
+        .context("Set completed to true or false for handoff.")?;
     Ok(Finish {
         status: if completed { "done" } else { "handoff" },
         message: text.into(),

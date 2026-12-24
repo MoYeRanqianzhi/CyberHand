@@ -1054,6 +1054,8 @@ async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
             ("move", json!({"at":[-1,-1]})),
             ("move", json!({"from":"草稿","to":"archive"})),
             ("grep", json!({"pattern":"["})),
+            ("screenshot", json!({"path":"private-value"})),
+            ("handoff", json!({"completed":true,"text":" "})),
         ]
     };
     steps.push(("handoff", json!({"completed":true,"text":"verified"})));
@@ -1091,15 +1093,26 @@ async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
             );
             let data: Value =
                 serde_json::from_str(result["content"].as_str().context("missing result")?)?;
-            ensure!(data["tool"] == prev, "wrong response");
+            if !matches!(prev, "screenshot" | "handoff") {
+                ensure!(data["tool"] == prev, "wrong response");
+            }
+            let hint = |expected: &str| {
+                data["error"].as_str().is_some_and(|message| {
+                    message.contains(expected)
+                        && message.len() <= 240
+                        && !message.contains("private-value")
+                })
+            };
             let value = &data["result"];
             let valid = match prev {
                 "write" => value["written"] == true,
                 "edit" => value["edited"] == true,
-                "move" if steps[i - 1].1.get("at").is_some() => data["error"].is_string(),
+                "move" if steps[i - 1].1.get("at").is_some() => hint("from and to"),
                 "move" => value["moved"] == 1,
                 "glob" => value["items"] == json!(["archive/a.md"]),
-                "grep" if !resume => data["error"].is_string(),
+                "grep" if !resume => hint("regular expression"),
+                "screenshot" => hint("no arguments"),
+                "handoff" => hint("nonempty text"),
                 "grep" => {
                     value["items"][0]["line"] == 2
                         && value["items"][0]["text"] == "发票 memory-canary"

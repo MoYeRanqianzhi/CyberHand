@@ -161,6 +161,25 @@ pub(super) fn is_tool(name: &str) -> bool {
     )
 }
 
+// A decoder error can include a whole note. Describe just the shape of
+// the rejected operation, including the overloaded name used for moves.
+fn argument_error(name: &str) -> &'static str {
+    match name {
+        "read" => "Supply path and an optional nonnegative offset. Use . for the root.",
+        "write" => "Supply path and content as strings.",
+        "edit" => "Supply path, old_text and new_text as strings. Match old_text exactly once.",
+        "glob" => "Supply a path pattern and optional nonnegative offset.",
+        "grep" => "Supply a regex pattern, optional path glob and optional nonnegative offset.",
+        "move" => {
+            "The move tool renames notes. Supply from and to paths. Use a desktop action for pointer movement."
+        }
+        "delete" => {
+            "Supply path and optionally recursive (boolean). Only use recursive for a whole directory."
+        }
+        _ => "Choose a memory tool from read, write, edit, glob, grep, move or delete.",
+    }
+}
+
 /// Resolve the same typed paths for scheduling and execution. A failed
 /// parse has no effects and can return its own diagnostic independently.
 pub(super) struct Operation {
@@ -171,7 +190,11 @@ pub(super) struct Operation {
 impl Operation {
     pub fn parse(input: Value) -> Self {
         Self {
-            name: input["type"].as_str().unwrap_or_default().to_owned(),
+            name: input["type"]
+                .as_str()
+                .filter(|name| is_tool(name))
+                .unwrap_or("unknown")
+                .to_owned(),
             call: serde_json::from_value(input).ok(),
         }
     }
@@ -317,15 +340,28 @@ impl Memory {
         let Operation { name, call } = operation;
         let result = match call {
             Some(call) => self.run(call).await,
-            None => Err(anyhow::anyhow!("invalid memory arguments")),
+            None => return json!({"tool":name,"error":argument_error(&name)}),
         };
         // Neither malformed model inputs nor database diagnostics belong in
         // the task log. Only controlled errors are useful for self-correction.
         match result {
             Ok(value) => json!({"tool":name,"result":value}),
             Err(e) => {
-                let message = if e.is::<rusqlite::Error>() {
-                    "memory database unavailable or full".to_owned()
+                let message = if let Some(db) = e.downcast_ref::<rusqlite::Error>() {
+                    use rusqlite::ErrorCode;
+                    match db.sqlite_error_code() {
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                            "Task memory is busy. Wait for the other operation to finish."
+                        }
+                        Some(ErrorCode::DiskFull) => {
+                            "Task memory is full. Check available storage."
+                        }
+                        Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied) => {
+                            "Task memory access denied. Check storage permissions."
+                        }
+                        _ => "Task memory is unavailable. Verify the note before relying on it.",
+                    }
+                    .to_owned()
                 } else {
                     e.to_string()
                 };
@@ -461,7 +497,13 @@ fn execute(db: &Connection, call: Call) -> Result<Value> {
                 if !directory && let Some(body) = text(db, path)? {
                     // Offsets count Unicode characters. Long single-line JSON
                     // documents can be paged without cutting UTF-8 sequences.
-                    let mut chars = body.chars().skip(offset);
+                    let mut chars = body.chars();
+                    if offset > 0 {
+                        ensure!(
+                            chars.nth(offset - 1).is_some(),
+                            "Offset past end of note. Use next_offset or start at 0."
+                        );
+                    }
                     let part: String = chars.by_ref().take(2048).collect();
                     let next = chars.next().map(|_| offset + 2048);
                     return Ok(json!({"content":part,"next_offset":next}));
@@ -486,13 +528,15 @@ fn execute(db: &Connection, call: Call) -> Result<Value> {
         } => {
             validate(&path)?;
             ensure!(!old_text.is_empty(), "old_text cannot be empty");
-            let body = text(db, &path)?.context("note not found")?;
-            let at = body.find(&old_text).context("old_text not found")?;
+            let body = text(db, &path)?.context("Note not found. Use glob to check its path.")?;
+            let at = body
+                .find(&old_text)
+                .context("old_text was not found. Read the current note and match it exactly.")?;
             // Include overlapping matches, e.g. replacing aa in aaa would
             // otherwise silently choose between two valid positions.
             ensure!(
                 body.rfind(&old_text) == Some(at),
-                "old_text must match exactly once"
+                "old_text matches multiple locations. Include more surrounding text."
             );
             ensure!(
                 body.len() - old_text.len() + new_text.len() <= MAX_TEXT,
@@ -521,7 +565,10 @@ fn execute(db: &Connection, call: Call) -> Result<Value> {
                 WHERE (path=?1 AND NOT ?3) OR instr(path,?1||'/')=1",
                 params![from, to, from_dir || to_dir],
             )?;
-            ensure!(count > 0, "source not found");
+            ensure!(
+                count > 0,
+                "Source not found. Check the from path and trailing slash."
+            );
             let too_long: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM notes WHERE length(CAST(path AS BLOB))>?1)",
                 [MAX_PATH as i64],
@@ -539,7 +586,7 @@ fn execute(db: &Connection, call: Call) -> Result<Value> {
             )?;
             ensure!(
                 count > 0,
-                "note not found or directory requires recursive=true"
+                "No note was deleted. Check the path. A directory requires recursive=true."
             );
             Ok(json!({"deleted":count}))
         }
@@ -619,7 +666,7 @@ fn list(db: &Connection, path: &str, offset: usize) -> Result<Value> {
     }
     ensure!(
         prefix.is_empty() || page.seen != 0,
-        "note or directory not found"
+        "Note or directory not found. Read . to list the root."
     );
     Ok(page.finish())
 }
@@ -1020,6 +1067,22 @@ mod tests {
     async fn bounded_results_and_invalid_arguments() -> Result<()> {
         let dir = tempdir()?;
         let mut m = Memory::new(&dir.path().join("one.jsonl"));
+        for (tool, hint) in [
+            ("read", "path"),
+            ("write", "content"),
+            ("edit", "old_text"),
+            ("glob", "pattern"),
+            ("grep", "regex"),
+            ("move", "from and to"),
+            ("delete", "recursive"),
+            ("sensitive", "memory tool"),
+        ] {
+            let result = m.call(json!({"type":tool,"extra":"sensitive"})).await;
+            let error = result["error"].as_str().unwrap();
+            assert!(error.contains(hint) && error.len() <= 160, "{result}");
+            assert!(!result.to_string().contains("sensitive"));
+        }
+        assert!(!m.path.exists());
         for path in [
             "..",
             "../outside",
@@ -1049,6 +1112,10 @@ mod tests {
         }
         let text = format!("{}needle\n{}", "字".repeat(2048), "entry\n".repeat(34));
         ok(&mut m, json!({"type":"write","path":"a","content":text})).await;
+        let missing = m
+            .call(json!({"type":"read","path":"a","offset":10000}))
+            .await;
+        assert!(missing["error"].as_str().unwrap().contains("next_offset"));
         let first = ok(&mut m, json!({"type":"read","path":"a"})).await;
         assert_eq!(first["next_offset"], 2048);
         let rest = ok(
