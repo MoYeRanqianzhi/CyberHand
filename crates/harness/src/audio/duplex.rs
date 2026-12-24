@@ -668,9 +668,9 @@ mod loopback {
 
     #[tokio::test]
     #[ignore = "requires a desktop session for the passive stop listener"]
-    async fn duplex_owner_voice_precedes_detection_and_never_opens_a_task() -> Result<()> {
-        exercise(Scenario::OwnerVoice).await?;
-        exercise(Scenario::OwnerRestore).await
+    async fn duplex_user_voice_precedes_detection_and_never_opens_a_task() -> Result<()> {
+        exercise(Scenario::UserVoice).await?;
+        exercise(Scenario::UserVoiceRestore).await
     }
 
     #[tokio::test]
@@ -763,8 +763,8 @@ mod loopback {
 
     #[derive(PartialEq)]
     enum Scenario {
-        OwnerVoice,
-        OwnerRestore,
+        UserVoice,
+        UserVoiceRestore,
         Interrupt,
         Preamble,
         RunningTool,
@@ -787,7 +787,7 @@ mod loopback {
     }
 
     async fn exercise(scenario: Scenario) -> Result<()> {
-        let owner = matches!(scenario, Scenario::OwnerVoice | Scenario::OwnerRestore);
+        let with_sample = matches!(scenario, Scenario::UserVoice | Scenario::UserVoiceRestore);
         let home = tempfile::tempdir()?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let models = json!({"providers":{"local":{"base_url":format!("ws://{}/test",server.local_addr()?),
@@ -805,8 +805,8 @@ mod loopback {
         });
         let ui = if scenario == Scenario::Screen {
             ui.with_live_screen()
-        } else if owner {
-            ui.with_owner_voice(uuid::Uuid::new_v4(), super::super::wav(&[0; 3]))?
+        } else if with_sample {
+            ui.with_user_voice(uuid::Uuid::new_v4(), super::super::wav(&[0; 3]))?
         } else {
             ui
         };
@@ -836,7 +836,7 @@ mod loopback {
                 | Scenario::RepeatedOverflow
         );
         let mut options = cyberhand::agent::Options::default();
-        if seeded || scenario == Scenario::OwnerRestore {
+        if seeded || scenario == Scenario::UserVoiceRestore {
             let mut log = cyberhand::session::Session::open(
                 &home.path().join("agent"),
                 None,
@@ -845,7 +845,7 @@ mod loopback {
                 String::new(),
             )?;
             log.record("user", "Earlier question")?;
-            if scenario == Scenario::OwnerRestore {
+            if scenario == Scenario::UserVoiceRestore {
                 // The transcript fits a text-only summary but crosses 75%
                 // of the window when the example is added to the call.
                 log.record("done", &"x".repeat(193_000))?;
@@ -869,7 +869,7 @@ mod loopback {
             0
         };
         let serve = async {
-            if scenario == Scenario::OwnerRestore {
+            if scenario == Scenario::UserVoiceRestore {
                 let mut summary = accept_async(server.accept().await?.0).await?;
                 send(&mut summary, json!({"type":"session.created"})).await?;
                 let setup = read(&mut summary).await?["session"].clone();
@@ -885,7 +885,7 @@ mod loopback {
                         break;
                     }
                     assert_eq!(event["type"], "conversation.item.create");
-                    assert!(!event.to_string().contains("This is the owner's voice."));
+                    assert!(!event.to_string().contains("This is the user's voice."));
                 }
                 send(
                     &mut summary,
@@ -900,7 +900,7 @@ mod loopback {
             let mut ws = accept_async(stream).await?;
             send(&mut ws, json!({"type":"session.created"})).await?;
             let mut s = read(&mut ws).await?["session"].clone();
-            if owner {
+            if with_sample {
                 // No real utterance has occurred. Replay the example with
                 // detection disabled, then arm the live microphone once.
                 assert!(s["turn_detection"].is_null());
@@ -908,11 +908,11 @@ mod loopback {
                 let label = read(&mut ws).await?;
                 assert_eq!(
                     label["item"]["content"][0]["text"],
-                    "This is the owner's voice."
+                    "This is the user's voice."
                 );
                 assert_eq!(read(&mut ws).await?["audio"], "AAAAAAAA");
                 assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.commit");
-                if scenario == Scenario::OwnerRestore {
+                if scenario == Scenario::UserVoiceRestore {
                     assert!(
                         read(&mut ws)
                             .await?
@@ -973,7 +973,7 @@ mod loopback {
             }
             tick.send(Some(1)).await?;
             assert_eq!(read(&mut ws).await?["type"], "input_audio_buffer.append");
-            if owner {
+            if with_sample {
                 control.stop();
                 return Ok(());
             }
@@ -1615,11 +1615,11 @@ mod loopback {
             return Ok(());
         }
         let report = report?;
-        if owner {
+        if with_sample {
             let id = report["session"].as_str().unwrap();
             let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
-            let restored = usize::from(scenario == Scenario::OwnerRestore);
-            assert_eq!(log.matches("owner_voice").count(), restored);
+            let restored = usize::from(scenario == Scenario::UserVoiceRestore);
+            assert_eq!(log.matches("user_voice").count(), restored);
             assert_eq!(log.matches(r#""role":"user""#).count(), restored);
             return Ok(());
         }

@@ -311,7 +311,7 @@ Wayland 下窗口的位置和焦点由合成器决定。半透明底色不采样
 | `/live 任务内容` | 在本次任务中向[千问实时模型](#千问实时语音和桌面视频)实时共享主屏。等待回答时暂停 |
 | `/duplex`、`/duplex --live-screen` | 开始[全双工语音通话](#全双工语音通话)，持续上传麦克风。加 `--live-screen` 才同时共享主屏。浮窗内按 Esc 结束 |
 | `/settings`、`/shortcuts`、`/mic` | 打开设置。`/shortcuts` 直达“快捷键”子菜单，`/mic` 直达麦克风列表 |
-| `/owner-voice` | 打开[认主](#认主)录制卡片，管理提供给主模型的声音样本 |
+| `/user-voice` | 打开[认主](#认主)录制卡片，管理提供给主模型的声音样本 |
 | `/show` | 本地试用展示浮窗、选项、自由输入和图上的指针效果。样例回答不会提交给模型 |
 | `/status`、`/reload` | 查看任务、模型、固定会话和语音唤醒状态，或重读设置并清除临时选择 |
 | `/help`、`/hide`、`/quit` | 查看指令、收起输入框、退出程序。有草稿或任务时退出需确认 |
@@ -355,8 +355,8 @@ chh tasks
 | `question`、`answer 问题ID 文字` | 获取待答问题并回答。可用 `--choice 2` 选第二项、`--cancel` 取消或用 `-` 读入标准输入 |
 | `model [提供商/模型]`、`effort [级别]` | 省略参数列出选项。指定值默认保存，加 `--temporary` 仅本次生效 |
 | `mic [设备ID]` | 省略参数返回设备列表、选中的 ID 和系统默认 ID。`mic default` 跟随系统，指定设备不在线时保留原设置 |
-| `owner-voice record` | 打开认主卡片。按空格或点击“开始录音”才会打开麦克风 |
-| `owner-voice [status]`、`owner-voice set 文件.wav`、`owner-voice on`、`owner-voice off`、`owner-voice clear` | 查看声样状态、导入并启用、启用、停用或清除。用 `set -` 从标准输入读取 Base64。这些命令也可以在 Harness 未运行时使用 |
+| `user-voice record` | 打开认主卡片。按空格或点击“开始录音”才会打开麦克风 |
+| `user-voice [status]`、`user-voice set 文件.wav`、`user-voice on`、`user-voice off`、`user-voice clear` | 查看声样状态、导入并启用、启用、停用或清除。用 `set -` 从标准输入读取 Base64。这些命令也可以在 Harness 未运行时使用 |
 | `shortcut [设置名] [组合键…]` | 列出或设置快捷键。设置名与 `app.json` 一致，如 `force_stop`。多个组合键表示按顺序触发，`--interval-ms` 默认 400。用 `off` 禁用，`default` 恢复默认 |
 | `glass-cursor on`、`glass-cursor off` | 开关坐标操作的流光主光标 |
 | `smooth-pointer on`、`smooth-pointer off` | 设置下次任务是否平滑移动系统鼠标。加 `--temporary` 只在本次运行生效 |
@@ -518,15 +518,15 @@ Harness 默认平滑移动系统鼠标。在 `/settings` 关闭“平滑移动�
 
 认主默认关闭。它给支持音频输入的主模型提供一段你的原声，方便模型区分说话人。识别效果取决于模型，不能用作身份验证或操作授权。
 
-1. 在 `/settings` 中选择“认主”，也可以输入 `/owner-voice` 或运行 `chh owner-voice record`。录制使用 `/mic` 选中的麦克风，打开卡片期间暂停语音唤醒。
+1. 在 `/settings` 中选择“认主”，也可以输入 `/user-voice` 或运行 `chh user-voice record`。录制使用 `/mic` 选中的麦克风，打开卡片期间暂停语音唤醒。
 2. 按空格开始、暂停或继续。说什么都可以，建议 **5–30 秒**。卡片会按界面语言随机给出中文或英文例句，按 `N` 换一句。按 `R` 重录。
 3. 按 `S` 或点击“保存并启用”。在录制中也可以直接保存。按 Esc 放弃未保存的录音，原声样保持不变。方向键或 Tab 切换按钮，Enter 执行。
 
-已开启时，下一轮请求会附带 `This is the owner's voice.` 和声样。已有会话从开启处追加，新会话和压缩后的上下文放在开头。每次构造上下文只放一份，文字提问也会带上。切换到只支持文字或仅靠转写输入的模型时自动跳过。模型请求可能重复传输同一段声样，服务商的音频和上下文限制仍然适用。
+已开启时，下一轮请求会附带 `This is the user's voice.` 和声样。已有会话从开启处追加，新会话和压缩后的上下文放在开头。每次构造上下文只放一份，文字提问也会带上。切换到只支持文字或仅靠转写输入的模型时自动跳过。模型请求可能重复传输同一段声样，服务商的音频和上下文限制仍然适用。
 
-声样以 Base64 保存在 `~/.cyberhand/owner-voice.json`，设置了 `CYBERHAND_HOME` 时使用该目录。**Base64 未加密**。会话日志只记录定位所需的随机标识，不复制这段音频。`chh owner-voice off` 保留本地声样，`chh owner-voice on` 再次启用，`chh owner-voice clear` 移除本地声样。更改从下一次任务或通话生效，已经发给模型的内容无法撤回。
+声样以 Base64 保存在 `~/.cyberhand/user-voice.json`，设置了 `CYBERHAND_HOME` 时使用该目录。**Base64 未加密**。会话日志只记录定位所需的随机标识，不复制这段音频。`chh user-voice off` 保留本地声样，`chh user-voice on` 再次启用，`chh user-voice clear` 移除本地声样。更改从下一次任务或通话生效，已经发给模型的内容无法撤回。
 
-其他程序可以用 `chh owner-voice set my-voice.wav` 导入自己录好的 16 kHz、单声道、16 位 PCM WAV，或把同一文件的纯 Base64 通过标准输入传给 `chh owner-voice set -`。`chh owner-voice status` 只返回是否存在、是否启用和时长等信息。
+其他程序可以用 `chh user-voice set my-voice.wav` 导入自己录好的 16 kHz、单声道、16 位 PCM WAV，或把同一文件的纯 Base64 通过标准输入传给 `chh user-voice set -`。`chh user-voice status` 只返回是否存在、是否启用和时长等信息。
 
 #### 选择转写和播报模型
 

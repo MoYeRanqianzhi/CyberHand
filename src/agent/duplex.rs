@@ -793,7 +793,7 @@ impl Call<'_> {
                         .saturating_add(part.estimated_tokens());
                     host.request_id = host.log.next_id();
                     let mut details = json!({"model":host.profile,"voice":true});
-                    host.mark_owner_voice(&mut details);
+                    host.mark_user_voice(&mut details);
                     voice::record(&mut host.log, "user", voice::LABEL, details, &part)?;
                     if self.needs_compaction(host, route) {
                         return Ok(Restart::Compact(Some(Pending {

@@ -497,9 +497,9 @@ impl App {
                 config.agent.effort = effort;
                 // Manual and idle compaction may precede the next user
                 // message. Carry only the activation into the checkpoint.
-                let owner_voice = match config.models.get(&model) {
-                    Some(m) if crate::owner::Destination::for_model(m).is_some() => {
-                        crate::owner::active_id(&home)?
+                let user_voice = match config.models.get(&model) {
+                    Some(m) if crate::user_voice::Destination::for_model(m).is_some() => {
+                        crate::user_voice::active_id(&home)?
                     }
                     _ => None,
                 };
@@ -540,7 +540,7 @@ impl App {
                         &pin,
                         request,
                         &conversation,
-                        owner_voice,
+                        user_voice,
                         guard,
                     );
                     tokio::select! {

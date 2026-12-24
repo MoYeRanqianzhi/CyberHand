@@ -41,10 +41,10 @@ pub enum Switch {
 #[derive(clap::Subcommand, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Operation {
-    // The public command is nested under owner-voice. Only the request
+    // The public command is nested under user-voice. Only the request
     // to open a window needs IPC, never the recording or its Base64.
     #[command(skip)]
-    OwnerRecorder,
+    UserVoiceRecorder,
     /// Read effective settings and task state without opening the editor.
     Status,
     /// Reload settings in the running instance without changing focus.
@@ -678,8 +678,8 @@ impl App {
         };
         // An open endpoint can still be negotiating the input format or
         // draining old packets. Only accepted samples make a take usable.
-        let (recorder, ready, live_audio) = if let Some(owner) = &self.owner {
-            owner.recording()
+        let (recorder, ready, live_audio) = if let Some(editor) = &self.user_voice {
+            editor.recording()
         } else if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take()) {
             (view.recording(), view.recording_ready(), view.live_audio())
         } else {
@@ -733,7 +733,7 @@ impl App {
             "status":"ok", "running":true, "pid":std::process::id(),
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
-            "owner_recorder":self.owner.is_some(),
+            "user_voice_recorder":self.user_voice.is_some(),
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
@@ -792,11 +792,11 @@ impl App {
         // winit reaches about_to_wait. Report a state that is already
         // usable, including any conflicts in its newly active shortcuts.
         self.sync_shortcuts();
-        if self.owner.is_some()
+        if self.user_voice.is_some()
             && !matches!(
                 operation,
                 Operation::Status
-                    | Operation::OwnerRecorder
+                    | Operation::UserVoiceRecorder
                     | Operation::Focus
                     | Operation::Hide
                     | Operation::HideAll
@@ -832,10 +832,12 @@ impl App {
             }
         }
         let response = match operation {
-            Operation::OwnerRecorder if self.owner_busy() => Ok(error("busy")),
-            Operation::OwnerRecorder => self.open_owner(events).map(|_| self.remote_status()),
-            Operation::ForceStop if self.owner.is_some() => {
-                self.close_owner();
+            Operation::UserVoiceRecorder if self.user_voice_busy() => Ok(error("busy")),
+            Operation::UserVoiceRecorder => {
+                self.open_user_voice(events).map(|_| self.remote_status())
+            }
+            Operation::ForceStop if self.user_voice.is_some() => {
+                self.close_user_voice();
                 Ok(self.control_state(Operation::ForceStop))
             }
             Operation::Messages {
@@ -998,7 +1000,7 @@ impl App {
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
             Focus
-            | OwnerRecorder
+            | UserVoiceRecorder
             | Hide
             | HideAll
             | Dismiss

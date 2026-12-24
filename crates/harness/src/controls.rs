@@ -208,7 +208,7 @@ pub enum Command {
     Shortcuts,
     SettingsBack,
     Microphones,
-    OwnerVoice,
+    UserVoice,
     Showcase,
     Capture(Shortcut, Option<Chord>),
     Apply(Setting, bool),
@@ -269,7 +269,7 @@ pub struct Menu {
 
 struct Profile {
     audio: bool,
-    owner_destination: Option<crate::owner::Destination>,
+    user_voice_destination: Option<crate::user_voice::Destination>,
     duplex: bool,
     // Keep the exact route seen at selection time private. A config edit
     // between selection and admission must not redirect a live display.
@@ -377,7 +377,7 @@ impl Controls {
                     id,
                     Profile {
                         audio: m.supports_input(Modality::Audio),
-                        owner_destination: crate::owner::Destination::for_model(&m),
+                        user_voice_destination: crate::user_voice::Destination::for_model(&m),
                         duplex: m.supports_input(Modality::LiveAudio)
                             && m.output.contains(&Modality::LiveAudio)
                             && !m.web_search,
@@ -455,8 +455,11 @@ impl Controls {
         }
     }
 
-    pub fn owner_destination(&self) -> Option<crate::owner::Destination> {
-        self.profiles.get(&self.selected)?.owner_destination.clone()
+    pub fn user_voice_destination(&self) -> Option<crate::user_voice::Destination> {
+        self.profiles
+            .get(&self.selected)?
+            .user_voice_destination
+            .clone()
     }
 
     /// Pin changes take effect independently of model selection. Snapshot
@@ -758,12 +761,12 @@ impl Controls {
                 Microphones,
             ),
             (
-                "owner-voice",
+                "user-voice",
                 self.tr(
                     "认主，录制或管理声音样本",
                     "Record or manage your voice sample",
                 ),
-                OwnerVoice,
+                UserVoice,
             ),
             (
                 "show",

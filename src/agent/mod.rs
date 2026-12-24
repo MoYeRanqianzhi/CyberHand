@@ -319,7 +319,7 @@ impl Host {
 
     fn history(&self) -> Result<History> {
         let mut history = compaction::history(&self.log, &self.env.config.models[&self.profile])?;
-        history.reference = self.owner_voice().map(|owner| owner.reference(&self.log));
+        history.reference = self.user_voice().map(|sample| sample.reference(&self.log));
         Ok(history)
     }
 
@@ -426,7 +426,7 @@ impl Host {
         self.request_id = self.log.next_id();
         self.effort = client.effort().map(str::to_owned);
         let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
-        self.mark_owner_voice(&mut meta);
+        self.mark_user_voice(&mut meta);
         if let Some(branch) = &self.branch {
             meta["parent"] = json!(branch.parent_id);
             meta["call_id"] = json!(branch.call_id);
@@ -881,7 +881,7 @@ impl Runtime for Host {
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
         // A duplex connection may compact on admission, before the
         // microphone has produced a user event carrying this activation.
-        self.mark_owner_voice(&mut details);
+        self.mark_user_voice(&mut details);
         let first = compaction::commit(&mut self.log, self.request_id, p, details)?;
         if let Some(prefix) = &mut self.prefix {
             prefix.compact(first);

@@ -1240,7 +1240,7 @@ mod tests {
         let panel = Controls::default().settings(true);
         assert_eq!(panel.rows.len(), 5);
         assert_eq!(panel.accept(), Some(Command::Microphones));
-        assert_eq!(panel.rows[1].command, Some(Command::OwnerVoice));
+        assert_eq!(panel.rows[1].command, Some(Command::UserVoice));
         assert_eq!(
             panel.rows[2].command,
             Some(Command::Apply(Setting::KeepOpenAfterSend(true), true))

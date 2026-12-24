@@ -215,7 +215,7 @@ impl Card {
             b.shape_until_scroll(&mut line.fonts, true);
             labels.push((b, x, y - 12.));
         };
-        add(tr("认主", "Owner voice"), 32., 37., 18., 128., Align::Left);
+        add(tr("认主", "User voice"), 32., 37., 18., 128., Align::Left);
         let state = if self.busy {
             tr("处理中", "Working").to_owned()
         } else if self.saved.present {
@@ -408,7 +408,7 @@ impl Editor {
             y.clamp(top, bottom - size.height as i32),
         );
         let window = Popup::window(events, at, size, true, false)?;
-        window.set_title("CyberHand Owner Voice");
+        window.set_title("CyberHand User Voice");
         let mut frame = Frame {
             scale,
             info: ink.info,
@@ -707,7 +707,7 @@ impl Editor {
 }
 
 impl App {
-    pub fn owner_busy(&self) -> bool {
+    pub fn user_voice_busy(&self) -> bool {
         self.engine.run.is_some()
             || self.engine.preparing
             || self.engine.dictation.is_some()
@@ -719,11 +719,11 @@ impl App {
             || self.pasting.is_some()
     }
 
-    pub fn open_owner(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if let Some(editor) = &self.owner {
+    pub fn open_user_voice(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if let Some(editor) = &self.user_voice {
             return editor.focus();
         }
-        if self.owner_busy() {
+        if self.user_voice_busy() {
             if let Some(v) = self.preview.as_mut() {
                 v.notice(
                     "请先结束当前录音或任务",
@@ -739,18 +739,18 @@ impl App {
         view.showcase = None;
         view.tooltip.aim(None);
         view.refresh = false;
-        self.owner = Some(Editor::open(
+        self.user_voice = Some(Editor::open(
             events,
             view,
             self.controls.app.microphone.clone(),
-            self.controls.owner_destination().is_some(),
+            self.controls.user_voice_destination().is_some(),
         )?);
         view.window.set_ime_allowed(false);
         Ok(())
     }
 
-    pub fn close_owner(&mut self) {
-        self.owner = None;
+    pub fn close_user_voice(&mut self) {
+        self.user_voice = None;
         if let Some(view) = &self.preview {
             view.window.set_ime_allowed(!view.input.native());
             view.focus();

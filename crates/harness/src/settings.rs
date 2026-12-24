@@ -129,7 +129,7 @@ impl Controls {
         });
         rows.push(Item {
             hint: tr("声音样本", "Voice sample").into(),
-            ..Item::new(tr("认主", "Owner voice"), Command::OwnerVoice)
+            ..Item::new(tr("认主", "User voice"), Command::UserVoice)
         });
         for (label, enabled, setting) in [
             (

@@ -629,7 +629,7 @@ fn highlight(base: vec4f, d: f32, top: f32, chosen: bool) -> vec4f {
 // The recorder uses the same sampled or live lens and adaptive glyphs as
 // the menu. The meter is actual captured PCM. Never animate fake speech
 // when waiting for a device or looking at a paused recording.
-fn ownerVoice(q: vec2f, base: vec4f) -> vec4f {
+fn userVoice(q: vec2f, base: vec4f) -> vec4f {
     var layer = base;
     let local = q - vec2f(select(244.,210.,u.exhibit.z>.5),169.);
     if abs(local.x) < 80. && abs(local.y) < 22. {
@@ -960,9 +960,9 @@ fn details(frag: vec2f) -> vec4f {
     let submit = (exhibit || (result && u.gesture.x > 0.)) && all(abs(buttonPoint) < vec2f(56., 23.));
     // Lower the visual weight of captions and key hints equally on the
     // composited and sampled paths. Keep the question at full strength.
-    let owner = u.exhibit.x == 0. && u.gesture.w < 0.;
+    let voiceCard = u.exhibit.x == 0. && u.gesture.w < 0.;
     let secondary = (exhibit && (q.y < 208. || q.y > 374.))
-        || (owner && (q.y > 239. || (q.y > 56. && q.y < 91. && q.x < 360.)));
+        || (voiceCard && (q.y > 239. || (q.y > 56. && q.y < 91. && q.x < 360.)));
     let coverage = textureLoad(ink, vec2i(pixel), 0).r * select(1., .80, secondary);
     if mask {
         if submit { return vec4f(0.); }
@@ -986,8 +986,8 @@ fn details(frag: vec2f) -> vec4f {
     var layer = polishedRim(vec4f(split, 1.) * select(.88, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
     layer = resolveGlass(layer, uv, inside(d));
-    if owner {
-        layer = ownerVoice(q, layer);
+    if voiceCard {
+        layer = userVoice(q, layer);
     } else if result {
         if submit { return submitButton(buttonPoint, frag, layer); }
         layer = resultCard(q, layer);

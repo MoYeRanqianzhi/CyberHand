@@ -20,15 +20,15 @@ Switching to text or hiding the editor pauses a manual recording. Return to voic
 
 Spoken requests, guidance and replies stay in the pinned conversation across tools, stops and restarts. The unencrypted JSONL in `agent/sessions/` keeps the original audio even after compaction. Resuming sends active speech to the selected model. The agent can retrieve a specific archived recording on request. Use `/model` to select a compatible model or `/new` for an independent conversation.
 
-## Owner voice
+## User voice
 
 Off by default. Use only at the user's request with their own recording. This is a speaker reference for the main model. It cannot verify identity or authorize actions.
 
-Open `/owner-voice`, **Settings → Owner voice** or `chh owner-voice record`. Voice wake pauses while the card is open. Space starts, pauses or resumes capture on the selected microphone. Speak freely or read the suggested sentence in the interface language. Aim for 5–30 seconds. Press N for another sentence, R to start over, S to save and enable, or Esc to discard unsaved changes.
+Open `/user-voice`, **Settings → User voice** or `chh user-voice record`. Voice wake pauses while the card is open. Space starts, pauses or resumes capture on the selected microphone. Speak freely or read the suggested sentence in the interface language. Aim for 5–30 seconds. Press N for another sentence, R to start over, S to save and enable, or Esc to discard unsaved changes.
 
-Use `chh owner-voice status` to check `present`, `enabled` and `duration_ms`. Import an existing 16 kHz mono PCM16 WAV with `chh owner-voice set FILE` or pipe its raw Base64 to `chh owner-voice set -`. Import enables the sample. Use `off` to retain it locally, `on` to reuse it or `clear` to remove it. These changes apply to the next task or call.
+Use `chh user-voice status` to check `present`, `enabled` and `duration_ms`. Import an existing 16 kHz mono PCM16 WAV with `chh user-voice set FILE` or pipe its raw Base64 to `chh user-voice set -`. Import enables the sample. Use `off` to retain it locally, `on` to reuse it or `clear` to remove it. These changes apply to the next task or call.
 
-The unencrypted Base64 lives in `owner-voice.json` in the Harness home. Keep it out of logs and chat. Only an opaque marker enters the session journal. The main model receives the sample with its label once per reconstructed context, including typed turns. An existing session appends it at activation. New sessions and checkpoints put it first. Only native audio inputs qualify. There is no transcription fallback for this sample.
+The unencrypted Base64 lives in `user-voice.json` in the Harness home. Keep it out of logs and chat. Only an opaque marker enters the session journal. The main model receives the sample with its label once per reconstructed context, including typed turns. An existing session appends it at activation. New sessions and checkpoints put it first. Only native audio inputs qualify. There is no transcription fallback for this sample.
 
 ## Select speech models
 

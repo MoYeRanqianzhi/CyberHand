@@ -1,6 +1,10 @@
 //! The reference is a separate opt-in setting. Ordinary app reloads, status
 //! replies and copies of a draft must never carry the recording. Only the
-//! selected agent worker reads it when admitting a new audio-capable turn.
+//! selected agent worker can attach it to an audio-capable turn.
+//!
+//! Use `user-voice` in both command surfaces and `user_voice` in Rust and
+//! JSON. The card, saved sample and model prompt describe the same user.
+//! The shorter `voice` command switches input mode without editing a sample.
 mod editor;
 pub use editor::Editor;
 
@@ -18,7 +22,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-const FILE: &str = "owner-voice.json";
+const FILE: &str = "user-voice.json";
 
 /// Snapshot both possible destinations. A catalog edit while the editor
 /// is open must not redirect a sample behind the selected profile name.
@@ -37,9 +41,9 @@ impl Destination {
         };
         ensure!(
             Self::for_model(model).as_ref() == Some(self),
-            "owner voice destination changed, use /reload"
+            "user voice destination changed, use /reload"
         );
-        ui.with_owner_voice(Uuid::parse_str(&sample.activation)?, sample.decode()?)
+        ui.with_user_voice(Uuid::parse_str(&sample.activation)?, sample.decode()?)
     }
 }
 
@@ -61,7 +65,7 @@ impl Sample {
     fn decode(&self) -> Result<Vec<u8>> {
         let wav = STANDARD
             .decode(&self.data)
-            .context("invalid owner voice Base64")?;
+            .context("invalid user voice Base64")?;
         recording_pcm(&wav)?;
         Ok(wav)
     }
@@ -105,10 +109,10 @@ fn read(home: &Path) -> Result<Option<Sample>> {
     file.read_to_end(&mut bytes)?;
     // Never print arbitrary JSON values from a malformed voice file.
     let sample: Sample =
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid owner voice file"))?;
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid user voice file"))?;
     ensure!(
         session::valid(&sample.activation),
-        "invalid owner voice activation"
+        "invalid user voice activation"
     );
     Ok(Some(sample))
 }
@@ -140,14 +144,14 @@ enum Change {
 fn change(home: &Path, change: Change, expected: Option<Status>) -> Result<Status> {
     fs::create_dir_all(home)?;
     let _lease = session::lock(
-        &home.join("owner-voice.lock"),
-        "owner voice settings are busy",
+        &home.join("user-voice.lock"),
+        "user voice settings are busy",
     )?;
     let path = home.join(FILE);
     if let Some(old) = expected {
         ensure!(
             old == status(home)?,
-            "owner voice changed, reopen the recorder"
+            "user voice changed, reopen the recorder"
         );
     }
     let (sample, bytes) = match change {
@@ -164,7 +168,7 @@ fn change(home: &Path, change: Change, expected: Option<Status>) -> Result<Statu
         }
         Change::Enable(enabled) => {
             let Some(mut sample) = read(home)? else {
-                ensure!(!enabled, "record an owner voice first");
+                ensure!(!enabled, "record your voice first");
                 return Ok(Status::default());
             };
             if sample.enabled == enabled {
@@ -181,7 +185,7 @@ fn change(home: &Path, change: Change, expected: Option<Status>) -> Result<Statu
             if path.try_exists()? {
                 ensure!(
                     fs::symlink_metadata(&path)?.is_file(),
-                    "expected an owner voice file"
+                    "expected a user voice file"
                 );
                 fs::remove_file(path)?;
             }
@@ -242,7 +246,7 @@ fn apply(action: Action) -> Result<Status> {
 
 pub fn command(action: Action) -> Result<()> {
     if matches!(action, Action::Record) {
-        return crate::remote::call(crate::remote::Operation::OwnerRecorder);
+        return crate::remote::call(crate::remote::Operation::UserVoiceRecorder);
     }
     match apply(action) {
         Ok(info) => {
@@ -254,7 +258,7 @@ pub fn command(action: Action) -> Result<()> {
         Err(error) => {
             println!(
                 "{}",
-                serde_json::json!({"status":"error","error":"owner_voice_unavailable"})
+                serde_json::json!({"status":"error","error":"user_voice_unavailable"})
             );
             Err(error)
         }

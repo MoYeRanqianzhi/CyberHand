@@ -181,17 +181,17 @@ pub(super) fn commit(
     // An explicitly supplied activation can be newer than every turn.
     // Otherwise carry the latest anchor forward, even when a checkpoint
     // has kept earlier requests with a different sample in its suffix.
-    if details.get("owner_voice").is_none()
+    if details.get("user_voice").is_none()
         && let Some(id) = log
             .history
             .iter()
             .rev()
             .take_while(|e| log.compaction.as_ref().is_none_or(|cp| e.id > cp.id))
             .filter(|e| e.role == "user")
-            .find_map(|e| e.details["owner_voice"].as_str())
-            .or_else(|| log.compaction.as_ref()?.details["owner_voice"].as_str())
+            .find_map(|e| e.details["user_voice"].as_str())
+            .or_else(|| log.compaction.as_ref()?.details["user_voice"].as_str())
     {
-        details["owner_voice"] = json!(id);
+        details["user_voice"] = json!(id);
     }
     details["tokens_before"] = json!(p.tokens_before);
     details["usage"] = json!(p.usage);
@@ -210,7 +210,7 @@ pub enum Request {
 struct Writer<'a, F> {
     log: &'a mut Session,
     conversation: &'a Conversation,
-    owner_voice: Option<uuid::Uuid>,
+    user_voice: Option<uuid::Uuid>,
     guard: F,
 }
 
@@ -222,8 +222,8 @@ impl<F: Fn() -> Result<()>> compact::Store for Writer<'_, F> {
     fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()> {
         let previous = Prefix::journal(self.log);
         let mut details = json!({"pointers": super::desktop::pointers(self.log)});
-        if let Some(id) = self.owner_voice {
-            details["owner_voice"] = json!(id.to_string());
+        if let Some(id) = self.user_voice {
+            details["user_voice"] = json!(id.to_string());
         }
         // A failed or cancelled summary has not consumed the in-memory
         // prefix. Update it only after the matching journal append.
@@ -245,7 +245,7 @@ pub async fn run(
     session: &str,
     request: Request,
     conversation: &Conversation,
-    owner_voice: Option<uuid::Uuid>,
+    user_voice: Option<uuid::Uuid>,
     guard: impl Fn() -> Result<()>,
 ) -> Result<bool> {
     guard()?;
@@ -301,7 +301,7 @@ pub async fn run(
     let mut writer = Writer {
         log: &mut log,
         conversation,
-        owner_voice: owner_voice.filter(|_| {
+        user_voice: user_voice.filter(|_| {
             model.supports_input(Modality::Audio) || model.supports_input(Modality::LiveAudio)
         }),
         guard,

@@ -753,7 +753,7 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
-async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -> Result<()> {
+async fn user_voice_is_a_single_chronological_reference_outside_the_journal() -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use cyberhand::{
         agent::{
@@ -766,7 +766,7 @@ async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -
     // speaking time. The reference has no semantic or duration threshold.
     let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0";
     let data = STANDARD.encode(wav);
-    let label = "This is the owner's voice.";
+    let label = "This is the user's voice.";
     for profile in ["local/main", "local/response"] {
         let peer = Peer::new().await?;
         let home = peer.root.path();
@@ -825,7 +825,7 @@ async fn owner_voice_is_a_single_chronological_reference_outside_the_journal() -
             let ui = if matches!(step, "before-setup" | "disabled") {
                 ui
             } else {
-                ui.with_owner_voice(activation, wav.to_vec())?
+                ui.with_user_voice(activation, wav.to_vec())?
             };
             let model = if step == "no-audio" {
                 "local/limited"

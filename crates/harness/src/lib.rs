@@ -9,7 +9,6 @@ mod focus;
 mod glass;
 mod input;
 mod messages;
-mod owner;
 mod palette;
 mod picker;
 mod placement;
@@ -26,6 +25,7 @@ mod thumbnail;
 mod tooltip;
 mod transcription;
 mod tray;
+mod user_voice;
 mod voice;
 mod wake;
 
@@ -822,7 +822,7 @@ impl Preview {
                                 Command::Shortcuts
                                     | Command::Capture(..)
                                     | Command::Microphones
-                                    | Command::OwnerVoice
+                                    | Command::UserVoice
                             )
                         ) {
                             self.choose();
@@ -1264,7 +1264,7 @@ impl Activation {
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
-    owner: Option<owner::Editor>,
+    user_voice: Option<user_voice::Editor>,
     #[cfg(target_os = "linux")]
     unmapping: Option<Arc<Window>>,
     parked: Input,
@@ -1473,8 +1473,8 @@ impl App {
     }
 
     fn shortcut_scope(&self) -> Scope {
-        let (state, voice) = if let Some(owner) = &self.owner {
-            (owner.recording().0, false)
+        let (state, voice) = if let Some(editor) = &self.user_voice {
+            (editor.recording().0, false)
         } else if self.engine.duplex().is_some() {
             (audio::State::Off, false)
         } else if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting()) {
@@ -1526,8 +1526,8 @@ impl App {
     // guidance while leaving those cards hidden. Neither action should
     // dismiss a question or submit a recording.
     fn focus_surface(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if let Some(owner) = &self.owner {
-            return owner.focus();
+        if let Some(editor) = &self.user_voice {
+            return editor.focus();
         }
         self.reveal_spoken_question(events)?;
         if let Some(window) = &mut self.delivery
@@ -1737,13 +1737,13 @@ impl App {
         // The modal recorder owns the microphone. In particular, a second
         // wake gesture cannot turn its sample or the parked draft into a
         // task, even when the editor no longer has keyboard focus.
-        if let Some(owner) = &mut self.owner {
+        if let Some(editor) = &mut self.user_voice {
             match cmd {
                 Hide | Quit | ConfirmExit | Key(Shortcut::HideAll | Shortcut::ForceStop) => {
-                    self.close_owner()
+                    self.close_user_voice()
                 }
-                Key(key) => return owner.shortcut(key),
-                _ => return owner.focus(),
+                Key(key) => return editor.shortcut(key),
+                _ => return editor.focus(),
             }
         }
         if self.snip.is_some() {
@@ -1993,7 +1993,7 @@ impl App {
                 tooltip::Popup::focus(&window)?;
             }
             Settings => self.panel(events, c.settings(wayland()))?,
-            OwnerVoice => self.open_owner(events)?,
+            UserVoice => self.open_user_voice(events)?,
             Shortcuts => self.panel(events, c.shortcuts())?,
             SettingsBack => {
                 if let Some(v) = &self.preview {
@@ -2352,18 +2352,18 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
-        if let Some(owner) = &mut self.owner
+        if let Some(editor) = &mut self.user_voice
             && let Some(view) = &mut self.preview
         {
-            if id == owner.id()
+            if id == editor.id()
                 || (id == view.window.id()
                     && matches!(
                         event,
                         WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_)
                     ))
             {
-                if owner.event(event, &mut view.line)? {
-                    self.close_owner();
+                if editor.event(event, &mut view.line)? {
+                    self.close_user_voice();
                 }
                 return Ok(());
             }
@@ -2379,7 +2379,7 @@ impl App {
                 )
             {
                 if matches!(event, WindowEvent::CloseRequested) {
-                    self.close_owner();
+                    self.close_user_voice();
                 } else if matches!(
                     event,
                     WindowEvent::MouseInput {
@@ -2387,7 +2387,7 @@ impl App {
                         ..
                     }
                 ) {
-                    owner.focus()?;
+                    editor.focus()?;
                 }
                 return Ok(());
             }
@@ -2697,7 +2697,7 @@ impl ApplicationHandler<Event> for App {
                 {
                     Some(Command::Capture(kind, Some(key)))
                 } else if matched == Some(Shortcut::HideAll)
-                    && self.owner.is_none()
+                    && self.user_voice.is_none()
                     && !self.show_visible()
                     && self.snip.is_none()
                     && self.engine.duplex().is_none()
@@ -2740,8 +2740,8 @@ impl ApplicationHandler<Event> for App {
                 self.preview.is_none().then_some(Command::Show)
             }
             Event::Popup(x, y) => {
-                if let Some(owner) = &self.owner {
-                    let _ = owner.focus();
+                if let Some(editor) = &self.user_voice {
+                    let _ = editor.focus();
                     return;
                 }
                 self.menu = None;
@@ -2818,7 +2818,7 @@ impl ApplicationHandler<Event> for App {
                 self.idle_deadline(now)
             },
             self.result_window_mut().and_then(|window| window.tick(now)),
-            self.owner.as_ref().and_then(|owner| owner.tick(now)),
+            self.user_voice.as_ref().and_then(|editor| editor.tick(now)),
             self.menu.as_ref().and_then(|menu| menu.tick(now)),
             self.preview.as_ref().and_then(|view| view.panel.tick(now)),
         ]
@@ -2861,9 +2861,9 @@ struct Args {
 #[derive(clap::Subcommand)]
 enum Operation {
     /// Manage the optional local voice example for audio-capable main models.
-    OwnerVoice {
+    UserVoice {
         #[command(subcommand)]
-        action: Option<owner::Action>,
+        action: Option<user_voice::Action>,
     },
     #[command(flatten)]
     Install(cyberhand::install::Command),
@@ -2879,8 +2879,8 @@ pub fn run() -> Result<()> {
         command,
     } = Args::parse();
     match command {
-        Some(Operation::OwnerVoice { action }) => {
-            return owner::command(action.unwrap_or_default());
+        Some(Operation::UserVoice { action }) => {
+            return user_voice::command(action.unwrap_or_default());
         }
         Some(Operation::Install(command)) => {
             println!("{}", command.run()?);
