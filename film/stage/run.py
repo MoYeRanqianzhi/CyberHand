@@ -36,7 +36,7 @@ def dump(stage):
         np.savez(CACHE / "cue" / f"anchors-{stage.name}-{stage.lang}.npz", **{k: np.array(v) for k, v in track.items()})
     for r in stage.rigs:
         np.savez(out / f"{r['name']}.npz", model=np.array(poses[r["name"]]),
-                 **{k: r[k] for k in ("light", "strength", "center", "half", "angle", "solid", "soul")})
+                 **{k: r[k] for k in ("light", "strength", "center", "half", "angle", "solid", "soul", "photons")})
 
 
 def missing(frames):

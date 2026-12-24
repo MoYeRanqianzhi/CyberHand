@@ -34,7 +34,7 @@ def build(stage):
     hero.move(tip, q)
 
     c = (0.62, -0.80)
-    light = caustics(stage, "hero", hero.shell, pearl.SUN, pearl.LIGHT, c, 3.6)
+    light = caustics(stage, "hero", hero.shell, pearl.SUN, pearl.LIGHT, c, 3.6, photons=160e6)
     pearl.floor(stage, lights=[dict(light, gain=pick(1.8, 2.4, 1.8, 1.8))], fade=(6, 30), rough=0.3, spec=0.3, paper=sheets, backdrop=skies)
 
     pool = np.column_stack([0 * t + 0.66, 0 * t - 0.86, 0 * t])

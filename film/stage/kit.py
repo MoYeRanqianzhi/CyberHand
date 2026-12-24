@@ -703,15 +703,16 @@ def camera(stage, target, distance, elevation, azimuth=0.0, roll=0.0, lens=85.0,
     return ob
 
 
-def caustics(stage, name, ob, light, strength, center, half, angle=0.6, solid="pointer", soul=1.0):
+def caustics(stage, name, ob, light, strength, center, half, angle=0.6, solid="pointer", soul=1.0, photons=40e6):
     """Ask film/caustic.py for the light that `ob` throws on the floor.
 
     `strength` is the sun's irradiance. `center` is one floor position, or a
-    row per frame when the lit area travels with the glass. Returns what a
-    floor material needs to show the result.
+    row per frame when the lit area travels with the glass. On dark paper
+    with a high gain the grain of too few `photons` starts to swim. Returns
+    what a floor material needs to show the result.
     """
     center = np.broadcast_to(np.asarray(center, float), (len(stage.t), 2))
     stage.rigs.append(dict(name=name, ob=ob, light=np.asarray(light, float), strength=strength,
-                           center=center[1:-1], half=half, angle=angle, solid=solid, soul=soul))
+                           center=center[1:-1], half=half, angle=angle, solid=solid, soul=soul, photons=photons))
     first = CACHE / "caustic" / f"{stage.name}-{stage.lang}" / name / "0000.exr"
     return dict(path=first, center=center, half=half, frames=stage.length)

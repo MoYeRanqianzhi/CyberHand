@@ -219,7 +219,7 @@ class Tracer:
         return cv2.GaussianBlur(img, (0, 0), blur) if blur else img
 
 
-def sequence(folder, name, frames=None, photons=40_000_000, size=1280):
+def sequence(folder, name, frames=None, size=1280):
     """Trace the poses that film/stage/run.py --dump recorded for a shot."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -248,7 +248,7 @@ def sequence(folder, name, frames=None, photons=40_000_000, size=1280):
             c = np.array([*rig["center"][f], 0.0])
             img = tracer.trace(
                 model[f], c + rig["light"] * far, far * np.tan(np.radians(float(rig["angle"])) / 2),
-                float(rig["strength"]) * far**2, c, (half, 0, 0), (0, half, 0), photons, soul,
+                float(rig["strength"]) * far**2, c, (half, 0, 0), (0, half, 0), float(rig["photons"]), soul,
             )
             pool.submit(save, img, out / f"{f:04d}.exr")
 
