@@ -701,7 +701,9 @@ def master(x, target=-14.0):
     x *= np.concatenate([np.ones(n - int(0.5 * RATE)), np.cos(np.linspace(0, np.pi / 2, int(0.5 * RATE)))])[:, None]
     meter = pyloudnorm.Meter(RATE)
     for _ in range(3):
-        x = band.limit(x * gain(target - meter.integrated_loudness(x)), -1.2)
+        # AAC lifts single peaks by up to 0.7 dB. The film should still stay
+        # below -1 after that, or phones and televisions clip it.
+        x = band.limit(x * gain(target - meter.integrated_loudness(x)), -1.9)
     return x
 
 

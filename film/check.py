@@ -47,7 +47,8 @@ def picture(path):
     with av.open(str(path)) as box:
         video = box.streams.video[0]
         video.codec_context.thread_type = "AUTO"
-        facts = dict(size=(video.width, video.height), rate=video.average_rate, codec=video.codec_context.name, format=video.codec_context.pix_fmt)
+        coder = video.codec_context
+        facts = dict(size=(coder.width, coder.height), rate=video.average_rate, codec=coder.name, format=coder.pix_fmt)
         tags = None
         times = []
         for frame in box.decode(video):
@@ -67,7 +68,7 @@ def picture(path):
 def sound(path):
     with av.open(str(path)) as box:
         audio = box.streams.audio[0]
-        rate = audio.rate
+        rate = audio.codec_context.rate
         x = np.concatenate([f.to_ndarray() for f in box.decode(audio)], 1).T
     return x[: plan.TOTAL * rate // plan.FPS], rate
 
@@ -102,7 +103,7 @@ def check(path):
         "Rec.709, limited range": facts["tags"] == (1, 1, 1, 1),
         "sound as long as the picture": abs(len(x) / rate - plan.TOTAL / plan.FPS) < 0.03,
         "loudness": -14.6 < whole < -13.4,
-        "true peak": peak < -0.7,
+        "true peak": peak < -1.0,
         "no black frames": level.min() > 16.5,
         "no stuck frames": (change[1:] < 1e-3).sum() == 0,
         "silence after Esc": after < before - 14,
