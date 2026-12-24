@@ -89,4 +89,7 @@ def build(stage):
 
     pearl.floor(stage, fade=(26, 90), spec=0.12, paper=(0.60, 0.40, 0.90), blush=(0.90, 0.46, 0.74), backdrop=haze)
     u = ease.ramp(t, 0, stage.length)
-    camera(stage, (0.3, 0.2, 1.35), 46 - 3.5 * ease.smooth(u), 27 - 2 * u, 11 - 15 * u, lens=80, fstop=0.16, focus=(0, back, 2.2))
+    # The picture follows the caret until word and pointer sit in it together.
+    right = stops[-1][1] + 2.3 + 2.7
+    aim = 0.3 + (0.45 * (left + right) - 0.3) * ease.swing(ease.ramp(t, 8, 76))
+    camera(stage, np.column_stack([aim, 0 * t + 0.2, 0 * t + 1.35]), (46 - 3.5 * ease.smooth(u)) * max(1, (right - left) / 14.2), 27 - 2 * u, 11 - 15 * u, lens=80, fstop=0.16, focus=(0, back, 2.2))

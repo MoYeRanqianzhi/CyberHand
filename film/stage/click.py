@@ -17,7 +17,9 @@ def build(stage):
     down = ease.out(ease.ramp(t, HIT - 1, HIT + 3), 2) - ease.spring(t, HIT + 9, 20, 0.42) * (t >= HIT + 9)
     travel = 0.95 * down
     spread = np.where(t < HIT, -1.0, 24 * ease.out(ease.ramp(t, HIT, HIT + 42), 2.2))
-    press = np.array([w * 0.30, -1.1])
+    # The finger lands on the free end of the button, past the full stop.
+    ends = [word["glyphs"][-1]["x"] + p[0][0] - word["width"] / 2 for q in word["glyphs"][-1]["contours"] for p in q]
+    press = np.array([max(w * 0.30, max(ends) + 0.5), -1.1])
 
     tray, n = material("Tray")
     n.surface(n("BsdfPrincipled", Base_Color=(0.93, 0.95, 0.98), Roughness=0.4, Specular_IOR_Level=0.2))
@@ -66,4 +68,6 @@ def build(stage):
 
     pearl.floor(stage, rings=[(tuple(press), HIT + 2)], fade=(26, 90), spec=0.1, paper=(0.30, 0.66, 0.86), blush=(0.36, 0.50, 0.90), backdrop=haze)
     kick = ease.bell((t - HIT - 2) / 3.5)
-    camera(stage, (0.5, -0.2, 0.9), 47.5 - 3.5 * ease.smooth(u) - 0.5 * kick, high, side, lens=80, fstop=0.2, focus=np.column_stack([0 * t + 1, 0 * t - 1, surface]))
+    # Button and pointer together fill the same share of the picture.
+    left, right = -w / 2 - 0.75, press[0] + 4.1
+    camera(stage, (0.1 + (left + right) / 2, -0.2, 0.9), (47.5 - 3.5 * ease.smooth(u)) * max(1, (right - left) / 16.6) - 0.5 * kick, high, side, lens=80, fstop=0.2, focus=np.column_stack([0 * t + 1, 0 * t - 1, surface]))
