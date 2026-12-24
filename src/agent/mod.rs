@@ -876,9 +876,12 @@ impl Runtime for Host {
         );
     }
     fn checkpoint(&mut self, p: Checkpoint<'_>) -> Result<()> {
-        let details = json!({"pointers":self.pointers,"active_request":(self.request_id != 0).then_some(self.request_id),
+        let mut details = json!({"pointers":self.pointers,"active_request":(self.request_id != 0).then_some(self.request_id),
             "tasks":self.jobs.iter().filter(|(_, job)| job.kind!="subagent").map(|(id,job)|(id,job.kind)).collect::<BTreeMap<_,_>>(),
             "children":self.jobs.iter().filter(|(_, job)| job.kind=="subagent").map(|(id,_)|id).collect::<Vec<_>>()});
+        // A duplex connection may compact on admission, before the
+        // microphone has produced a user event carrying this activation.
+        self.mark_owner_voice(&mut details);
         let first = compaction::commit(&mut self.log, self.request_id, p, details)?;
         if let Some(prefix) = &mut self.prefix {
             prefix.compact(first);
