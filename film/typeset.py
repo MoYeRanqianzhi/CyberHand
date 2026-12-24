@@ -118,9 +118,8 @@ def canvas(width, height, scale=1.0, clear=0):
 
 
 def pixels(surface):
-    """Premultiplied RGBA, float, row 0 at the top."""
-    a = surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)
-    return a.astype(np.float32) / 255
+    """Premultiplied RGBA, one byte each, row 0 at the top."""
+    return surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)
 
 
 def outlines(line):

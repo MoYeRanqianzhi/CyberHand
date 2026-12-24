@@ -13,6 +13,7 @@ import numpy as np
 
 import cut
 import grade
+import pixels
 import plan
 import shoot
 import titles
@@ -40,8 +41,7 @@ def poster(img, lang):
     late = 10_000  # long after every letter has landed
     titles.draw_title(canvas, titles.Title("cover.name", 0, late, x=154, y=776, size=56, align="left", ink=titles.LIGHT, weight=600), lang, late - 1)
     titles.draw_title(canvas, titles.Title("cover", 0, late, x=148, y=906, size=150, align="left", ink=titles.LIGHT, weight=680, accent="crew"), lang, late - 1)
-    page = typeset.pixels(surface)
-    return np.clip(img * (1 - page[..., 3:]) + page[..., :3], 0, 1)
+    return pixels.lay(img.copy(), typeset.pixels(surface))
 
 
 if __name__ == "__main__":

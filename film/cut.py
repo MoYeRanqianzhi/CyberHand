@@ -20,6 +20,7 @@ import numpy as np
 import soundfile as sf
 
 import grade
+import pixels
 import plan
 import titles
 import tone
@@ -54,40 +55,16 @@ def scene(frame, lang, proof=False):
 def picture(frame, lang, width, height, img):
     """One finished frame at output size, display values from 0 to 1."""
     shot, local = where(frame)
-    if img.shape[1] != width:
-        up = width > img.shape[1]
-        img = cv2.resize(img, (width, height), interpolation=cv2.INTER_LANCZOS4 if up else cv2.INTER_AREA)
-        if up:
-            # Give back the little bite that enlarging takes away.
-            img = img + 0.35 * (img - cv2.GaussianBlur(img, (0, 0), 1.1 * width / 2560))
-        img = np.clip(img, 0, 1)
-    page = titles.overlay(shot, lang, local, width, height)
-    if page is not None:
-        img = np.clip(img * (1 - page[..., 3:]) + page[..., :3], 0, 1)
+    if img.shape[1] < width:
+        # Give back in advance the little bite that enlarging takes away.
+        img = cv2.addWeighted(img, 1.35, cv2.GaussianBlur(img, (0, 0), 1.1 * img.shape[1] / 2560), -0.35, 0)
+        img = cv2.resize(img, (width, height), interpolation=cv2.INTER_LANCZOS4)
+    elif img.shape[1] > width:
+        img = cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA)
+    else:
+        img = img.copy()
     # Paper is white from the very first frame, but nobody likes a slap.
-    if frame < 18:
-        img = 1 - (1 - img) * (frame / 18) ** 0.8
-    return img
-
-
-# Rec.709, limited range.
-MATRIX = np.array([[0.2126, 0.7152, 0.0722], [-0.114572, -0.385428, 0.5], [0.5, -0.454153, -0.045847]], np.float32)
-
-
-def planes(img, bits, seed):
-    """Y, U and V with chroma at half size. A whisper of noise, finer than
-    one step of the output, keeps slow gradients from breaking into bands."""
-    rng = np.random.default_rng(seed)
-    grain = rng.standard_normal(img.shape[:2], np.float32)[..., None] * (0.75 / 255)
-    yuv = (img + grain) @ MATRIX.T
-    top = 1 << (bits - 8)
-    kind = np.uint8 if bits == 8 else np.uint16
-    h, w = img.shape[:2]
-    small = cv2.resize(yuv[..., 1:], (w // 2, h // 2), interpolation=cv2.INTER_AREA)
-    dither = lambda shape: rng.random(shape, np.float32) - 0.5
-    y = np.clip((16 + 219 * yuv[..., 0]) * top + dither((h, w)) + 0.5, 16 * top, 235 * top).astype(kind)
-    uv = np.clip((128 + 224 * small) * top + dither(small.shape) + 0.5, 16 * top, 240 * top).astype(kind)
-    return y, np.ascontiguousarray(uv[..., 0]), np.ascontiguousarray(uv[..., 1])
+    return pixels.lay(img, titles.overlay(shot, lang, local, width, height), min(frame / 18, 1) ** 0.8)
 
 
 class Reel:
@@ -101,15 +78,16 @@ class Reel:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.box = av.open(str(self.path), "w", options={"movflags": "+faststart"})
         self.video = video = self.box.add_stream(self.codec, rate=plan.FPS, options=self.options)
-        video.width, video.height = self.width, self.height
-        video.pix_fmt = "yuv420p" if self.bits == 8 else "yuv420p10le"
         video.time_base = Fraction(1, plan.FPS)
-        video.codec_context.color_range = 1
-        video.codec_context.colorspace = video.codec_context.color_primaries = video.codec_context.color_trc = 1
+        coder = video.codec_context
+        coder.width, coder.height = self.width, self.height
+        coder.pix_fmt = "yuv420p" if self.bits == 8 else "yuv420p10le"
+        coder.color_range = 1
+        coder.colorspace = coder.color_primaries = coder.color_trc = 1
         if self.codec == "libx265":
-            video.codec_context.codec_tag = "hvc1"
+            coder.codec_tag = "hvc1"
         audio = self.box.add_stream("aac", rate=sample_rate, options={"b": "320k"})
-        audio.layout = "stereo"
+        audio.codec_context.layout = "stereo"
         for start in range(0, len(sound), 1024):
             part = av.AudioFrame.from_ndarray(np.ascontiguousarray(sound[start : start + 1024].T), "fltp", "stereo")
             part.sample_rate, part.pts, part.time_base = sample_rate, start, Fraction(1, sample_rate)
@@ -117,7 +95,7 @@ class Reel:
         self.box.mux(audio.encode(None))
 
     def add(self, i, parts):
-        image = av.VideoFrame(self.width, self.height, self.video.pix_fmt)
+        image = av.VideoFrame(self.width, self.height, self.video.codec_context.pix_fmt)
         for plane, data in zip(image.planes, parts):
             rows = np.frombuffer(plane, data.dtype).reshape(-1, plane.line_size // data.itemsize)
             rows[: data.shape[0], : data.shape[1]] = data
@@ -134,7 +112,7 @@ def _job(args):
     frame, lang, sizes, proof = args
     cv2.setNumThreads(1)
     img = scene(frame, lang, proof)
-    return [planes(picture(frame, lang, w, h, img), bits, frame) for w, h, bits in sizes]
+    return [pixels.planes(picture(frame, lang, w, h, img), bits, frame) for w, h, bits in sizes]
 
 
 def export(lang, reels, proof=False, frames=None, workers=20):
@@ -144,6 +122,7 @@ def export(lang, reels, proof=False, frames=None, workers=20):
     if lost:
         shot, local = where(lost[0])
         raise SystemExit(f"{lang}: {len(lost)} frames are not rendered yet, first {source(shot, lang, local, proof)}")
+    pixels.warm()
     titles.warm(lang, {where(f)[0] for f in frames})
     sound, rate = sf.read(CACHE / "audio" / f"{lang}.wav", dtype="float32")
     sound = sound[round(frames[0] / plan.FPS * rate) : round((frames[-1] + 1) / plan.FPS * rate)]

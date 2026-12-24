@@ -8,10 +8,11 @@ numbers when a shot moves between day and night.
 import cv2
 import numpy as np
 
+import pixels
 import plan
 import tone
 
-# knee: where the highlights start to roll off (see film/tone.py)
+# knee: where the highlights start to roll off (see film/pixels.py)
 # glow, over: strength of the bloom and the light level where it begins
 # shade: how much the corners fall off
 DAY = dict(knee=0.86, glow=0.10, over=1.05, shade=0.0, lift=0.0)
@@ -36,46 +37,26 @@ def look(shot, frame):
 def bloom(rgb, over):
     """Light that scatters inside the lens: four soft copies, each wider and
     fainter than the one before. Only what is brighter than `over` leaks."""
-    peak = rgb.max(-1, keepdims=True)
-    leak = np.clip((peak - over) / (2.0 * over), 0, 1)
-    src = np.minimum(rgb, 24.0) * leak * leak * (3 - 2 * leak)
-    h, w = rgb.shape[:2]
-    small = cv2.resize(src, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+    small = pixels.sparks(rgb, over)
+    h, w = small.shape[:2]
     out = np.zeros_like(small)
-    k = h / 1440
+    k = 2 * h / 1440
     for sigma, share in ((3, 0.42), (9, 0.28), (26, 0.19), (76, 0.11)):
         s, layer = sigma * k, small
         step = max(1, int(s // 5))
         if step > 1:
-            layer = cv2.resize(small, (small.shape[1] // step, small.shape[0] // step), interpolation=cv2.INTER_AREA)
+            layer = cv2.resize(small, (w // step, h // step), interpolation=cv2.INTER_AREA)
         layer = cv2.GaussianBlur(layer, (0, 0), s / step)
         if step > 1:
-            layer = cv2.resize(layer, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_LINEAR)
-        out += share * layer
-    return cv2.resize(out, (w, h), interpolation=cv2.INTER_LINEAR)
-
-
-_corner = {}
-
-
-def corner(shape):
-    """Distance from the middle, 0 to 1 in the corners."""
-    if shape not in _corner:
-        h, w = shape
-        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
-        _corner[shape] = ((((x + 0.5) / w - 0.5) ** 2 + ((y + 0.5) / h - 0.5) ** 2) * 2)[..., None]
-    return _corner[shape]
+            layer = cv2.resize(layer, (w, h), interpolation=cv2.INTER_LINEAR)
+        cv2.scaleAdd(layer, share, out, out)
+    return cv2.resize(out, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
 
 
 def develop(rgb, shot, frame):
     """Linear scene light to display values between 0 and 1."""
     g = look(shot, frame)
-    if g["glow"]:
-        rgb = rgb + g["glow"] * bloom(rgb, g["over"])
-    if g["shade"]:
-        d = corner(rgb.shape[:2])
-        rgb = rgb * (1 - g["shade"] * d * d * (3 - 2 * d))
-    return tone.display(rgb, exposure=g["lift"], knee=g["knee"]).astype(np.float32)
+    return pixels.develop(rgb, bloom(rgb, g["over"]), g["glow"], g["shade"], g["lift"], g["knee"])
 
 
 def still(path, shot, frame=None):

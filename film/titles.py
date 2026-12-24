@@ -47,7 +47,8 @@ TITLES = {
     "paint": [Title("paint", 118, 230)],
     "ask": [Title("ask.key", 2, 62, ink=LIGHT), Title("ask.say", 92, 330, ink=LIGHT)],
     "prism": [Title("prism", 34, 132, x=150, y=900, align="left", ink=LIGHT, accent="crew")],
-    "esc": [Title("esc.keys", 54, 190, ink=LIGHT), Title("esc.you", 208, 350, ink=LIGHT)],
+    # First the stop itself, then the words for it, on the first piano chord.
+    "esc": [Title("esc.keys", 76, 194, ink=LIGHT), Title("esc.you", 210, 350, ink=LIGHT)],
     "craft": [Title("craft.asm", 26, 172, ink=LIGHT), Title("craft.file", 232, 352, y=930, ink=LIGHT), Title("craft.size", 256, 352, y=1012, size=27, weight=450, ink=LIGHT, alpha=0.66)],
     "agents": [Title("agents", 132, 400, x=150, y=462, size=88, align="left", fit=680)],
 }
@@ -236,7 +237,7 @@ def draw_speech(canvas, lang, frame, y=744, size=52):
 
 
 def overlay(shot, lang, frame, width, height):
-    """Premultiplied RGBA for one frame, or None when nothing is written."""
+    """Premultiplied RGBA bytes for one frame, or None when nothing is written."""
     busy = [t for t in TITLES.get(shot, []) if t.first <= frame < t.last + 15]
     talk = shot == "ask" and 150 <= frame < 368
     named = shot == "see" and 250 <= frame < 426
