@@ -26,6 +26,7 @@ $env:BLENDER = "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
 ```powershell
 .\.venv\Scripts\python.exe film/shoot.py prism any --at 20,100     # 两张静帧
 .\.venv\Scripts\python.exe film/shoot.py swarm zh --rough          # 动态小样
+.\.venv\Scripts\python.exe film/shoot.py swarm zh --contact        # 列出光标插进物体的地方
 .\.venv\Scripts\python.exe film/cut.py zh --proof --shots swarm    # 带配乐和字幕的样片
 ```
 
