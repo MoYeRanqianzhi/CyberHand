@@ -11,7 +11,7 @@ mod video;
 
 use crate::{
     config::{Input, Model, Route, Stop, Vision},
-    desktop::Takeover,
+    desktop::{InputError, Takeover},
     operator::Operator,
     session::Session,
 };
@@ -55,6 +55,25 @@ struct Turn<'a> {
     memory: memory::Memory,
     actions: usize,
     frames: &'a Cell<usize>,
+}
+
+// Both the lead and the desktop worker need to distinguish contention
+// from a stop. Only the lead can switch to a different input backend.
+pub(crate) fn input_failure(reason: InputError, lead: bool) -> String {
+    let advice = match reason {
+        InputError::KeyboardBusy | InputError::MouseButtonBusy if lead => {
+            "Wait for release or use a background accessibility control if available."
+        }
+        InputError::KeyboardBusy | InputError::MouseButtonBusy => {
+            "Wait for release. If input stays busy, report the blocker with handoff."
+        }
+        InputError::FocusChanged | InputError::FocusUnavailable => {
+            "Check the focused window and field before entering more input."
+        }
+        InputError::InputRejected => "Check whether the system permits input to the target.",
+        _ => "Check the current pointer and target.",
+    };
+    format!("{reason}. {advice} The gesture may be partial. Inspect the result before retrying.")
 }
 
 impl<'a> Request<'a> {
@@ -245,13 +264,22 @@ impl<'a> Request<'a> {
         } else {
             // Network and native failures can occur after delivery. Persist
             // uncertainty without copying private provider diagnostics.
-            if result.is_err()
-                && let Err(error) = task.session.record(
-                    "failed",
-                    "Execution ended unexpectedly. Verify the last operation before repeating it.",
-                )
-            {
-                out["cleanup_errors"]["session"] = json!(format!("{error:#}"));
+            if let Err(error) = &result {
+                // Streaming action lines have no tool response channel.
+                // Retain a typed input diagnosis for the parent and resume,
+                // without persisting transport or remote response contents.
+                let message = if let Some(reason) = error.downcast_ref::<InputError>() {
+                    out["error_code"] = json!(reason);
+                    format!("{reason}. Verify the last operation before repeating it.")
+                } else {
+                    out["error_code"] = json!("execution_failed");
+                    "Execution ended unexpectedly. Verify the last operation before repeating it."
+                        .into()
+                };
+                let details = json!({"error_code":out["error_code"],"executed":out["actions"]});
+                if let Err(error) = task.session.record_event("failed", &message, details) {
+                    out["cleanup_errors"]["session"] = json!(format!("{error:#}"));
+                }
             }
             // Publish success only after the listener has been removed
             // and any last synchronous stop event has been accounted for.

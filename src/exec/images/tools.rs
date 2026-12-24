@@ -4,6 +4,7 @@
 use super::{Finish, Route, ToolCall, Turn, desktop_batch, function_action, handoff, memory};
 use anyhow::Result;
 use cyberhand_agent_core::schedule;
+use cyberhand_computer_use::desktop::InputError;
 use cyberhand_model_api::Usage;
 use serde_json::{Value, json};
 use std::{
@@ -106,6 +107,7 @@ pub(super) struct Results {
     pub requested: bool,
     pub finish: Option<Finish>,
     pub rejected_desktop: bool,
+    pub input_error: Option<InputError>,
 }
 
 pub(super) async fn dispatch(
@@ -148,16 +150,44 @@ pub(super) async fn dispatch(
     let requested = Cell::new(false);
     let rejected = Cell::new(false);
     let rejected_desktop = Cell::new(false);
+    // A busy device can clear between two calls in the same model turn.
+    // The later gesture still depends on a target the earlier one may
+    // have missed. Allow the observation, never the queued gestures.
+    let input_error = Cell::new(None);
     let finish = Cell::new(None);
     let run = async |i: usize, job: Job| {
         let (id, name) = ids[i];
         stop.check()?;
         let value = match job {
             Job::Memory(operation) => memory.apply(operation).await,
-            Job::Desktop(batch) => {
+            Job::Desktop(_) if input_error.get().is_some() => {
+                json!({"executed":0,"error_code":"skipped_after_input_failure",
+                    "error":"Skipped after an earlier input failure. Inspect the target before continuing."})
+            }
+            Job::Desktop(batch) => 'desktop: {
                 let count = batch.len();
-                for action in batch {
-                    let summary = super::super::deliver(operator, action).await?;
+                for (index, action) in batch.into_iter().enumerate() {
+                    let summary = match super::super::deliver(operator, action).await {
+                        Ok(summary) => summary,
+                        Err(error) => {
+                            // Only a known, non-sensitive input failure is
+                            // recoverable here. Stops, lost sessions and
+                            // transport failures stay on the terminal path.
+                            let Some(&reason) = error.downcast_ref::<InputError>() else {
+                                return Err(error);
+                            };
+                            // Never reuse a device with an unconfirmed
+                            // release or an incomplete native event batch.
+                            if reason == InputError::InputRejected
+                                || !operator.desktop()?.input_released()
+                            {
+                                return Err(error);
+                            }
+                            input_error.set(Some(reason));
+                            break 'desktop json!({"error_code":reason,"executed":index,"failed_index":index,
+                                "error":super::super::input_failure(reason, false)});
+                        }
+                    };
                     actions.set(actions.get() + 1);
                     session
                         .borrow_mut()
@@ -191,11 +221,25 @@ pub(super) async fn dispatch(
         } else {
             "delivered"
         };
-        session.borrow_mut().record_event(
-            "tool",
-            &format!("{name} {outcome}"),
-            json!({"call_id":id,"ok":!failed}),
-        )?;
+        let mut details = json!({"call_id":id,"ok":!failed});
+        let text = if name == "computer"
+            && let Some(code) = value["error_code"].as_str()
+        {
+            // The text projection also reaches a resumed execution. Do
+            // not store the model's raw actions or a native error chain.
+            details["error_code"] = json!(code);
+            details["executed"] = value["executed"].clone();
+            if let Some(index) = value["failed_index"].as_u64() {
+                details["failed_index"] = json!(index);
+            }
+            format!(
+                "computer {code}. {} complete actions. Verify effects before continuing.",
+                value["executed"]
+            )
+        } else {
+            format!("{name} {outcome}")
+        };
+        session.borrow_mut().record_event("tool", &text, details)?;
         Ok(value.to_string())
     };
     let outputs = schedule(jobs, 4, Job::conflicts, run).await?;
@@ -204,5 +248,6 @@ pub(super) async fn dispatch(
         requested: requested.get(),
         finish: finish.take(),
         rejected_desktop: rejected_desktop.get(),
+        input_error: input_error.get(),
     })
 }

@@ -231,6 +231,10 @@ impl Host {
     // against other file access, including path aliases and directory reads.
     pub(super) async fn dispatch(&mut self, mut calls: &[ToolCall]) -> Result<Vec<Result<Output>>> {
         let mut results = Vec::with_capacity(calls.len());
+        // One response can address the same physical desktop through
+        // several pointers. A fresh model turn can reassess a failure,
+        // whereas jobs already queued by this response cannot.
+        let input_blocked = std::rc::Rc::new(std::cell::Cell::new(false));
         while !calls.is_empty() {
             self.check()?;
             let count = calls
@@ -250,7 +254,7 @@ impl Host {
                 // Only the work overlaps. Media and receipts keep that order.
                 let mut jobs = Vec::new();
                 for call in calls.iter().take(4).take_while(|c| desktop(c)) {
-                    let job = self.desktop(call);
+                    let job = self.desktop(call, input_blocked.clone());
                     let ends_group = matches!(job, Ok((_, true)));
                     jobs.push(job);
                     if ends_group {

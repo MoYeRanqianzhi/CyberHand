@@ -743,6 +743,12 @@ impl Runtime for Host {
         for (call, result) in calls.iter().zip(results) {
             let output = match result {
                 Ok(out) => out.data,
+                // No desktop job exists for a rejected request. Keep it
+                // distinct from a started job that delivered an unknown
+                // prefix, including after a checkpoint or restart.
+                Err(err) if matches!(call.name.as_str(), "computer_use" | "computer_exec") => {
+                    desktop::rejected(&err)
+                }
                 Err(err) => json!({"error":err.to_string()}),
             };
             // A threshold checkpoint can fold the receipt before the
@@ -799,9 +805,18 @@ impl Runtime for Host {
             if matches!(
                 call.name.as_str(),
                 "computer_use" | "computer_exec" | "wait" | "stop"
-            ) && let Some(count) = output.get("executed").or_else(|| output.get("actions"))
-            {
-                receipt["executed"] = count.clone();
+            ) {
+                if let Some(count) = output.get("executed").or_else(|| output.get("actions")) {
+                    receipt["executed"] = count.clone();
+                }
+                if matches!(call.name.as_str(), "computer_use" | "computer_exec")
+                    || matches!(
+                        output["tool"].as_str(),
+                        Some("computer_use" | "computer_exec")
+                    )
+                {
+                    desktop::record_failure(&mut receipt, &output);
+                }
             }
             // Each answer already has one event carrying both call IDs.
             // Preserve the modality in each receipt without repeating it.

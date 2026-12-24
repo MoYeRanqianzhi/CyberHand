@@ -49,6 +49,8 @@ To glide before a coordinate gesture use `cyberhand use --smooth click 120 80`. 
 
 Use `left` (default), `right` or `middle` after click, double or drag. For stroke use `--button` before the points. Append `--duration-ms 400` to hold a press or click. Append `--modifiers ctrl+shift` to click, double, drag, stroke or scroll.
 
+On `keyboard_busy` or `mouse_button_busy`, wait for release or use a background control. On `focus_changed`, check the active window and field. Inspect the result before retrying a gesture. In a batch, `failed_index` starts at zero and `executed` counts complete operations. Even a count of zero can mean partial input. If only the screenshot failed, request a new screenshot.
+
 ## Address controls
 
 ```sh

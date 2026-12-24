@@ -599,9 +599,16 @@ impl Runtime for Driver<'_, '_> {
             if results.rejected_desktop {
                 self.rejected_batches += 1;
                 if self.rejected_batches == 3 {
+                    // The last tool result has no next worker turn. Carry
+                    // its diagnosis to the caller instead of making device
+                    // contention look like a malformed model response.
+                    let message = match results.input_error {
+                        Some(reason) => super::input_failure(reason, true),
+                        None => "Three consecutive turns contained rejected computer calls. Check earlier actions before continuing.".into(),
+                    };
                     return Ok(Step::Finish(Finish {
                         status: "handoff",
-                        message: "Three consecutive turns contained rejected computer calls. Check earlier actions before continuing.".into(),
+                        message,
                     }));
                 }
             } else {

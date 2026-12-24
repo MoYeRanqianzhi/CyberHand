@@ -1353,6 +1353,87 @@ fn desktop_agent(home: &Path, server: &TcpListener, cursor: bool) -> Result<Comm
     Ok(cmd)
 }
 
+// A new observation can follow the receipts. Match the call ID rather
+// than reading the last message, which could contain a private image.
+fn desktop_receipt(body: &Value, id: &str) -> Result<Value> {
+    let receipt = body["messages"]
+        .as_array()
+        .context("missing messages")?
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .context("missing desktop receipt")?;
+    Ok(serde_json::from_str(
+        receipt["content"].as_str().context("missing tool output")?,
+    )?)
+}
+
+#[tokio::test]
+#[ignore = "uses desktop geometry only, sends no images or physical input"]
+async fn desktop_preflight_distinguishes_rejection_from_partial_delivery() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cmd = desktop_agent(home.path(), &server, false)?;
+    let peer = async {
+        let (mut parent, _) = request(&server).await?;
+        let calls = [
+            (
+                "bad",
+                "computer_use",
+                json!({"actions":[{"type":"wait","ms":1},
+                {"type":"click","at":[0,0],"button":"private-value"}]}),
+            ),
+            (
+                "query",
+                "computer_use",
+                json!({"actions":[{"type":"wait","ms":1}],"observe":"pointer"}),
+            ),
+            (
+                "bounds",
+                "computer_use",
+                json!({"actions":[{"type":"wait","ms":1},
+                {"type":"move","at":[-1,-1]}]}),
+            ),
+        ];
+        respond(&mut parent, model_batch(COMPLETIONS, "", &calls, 10)).await?;
+        let (mut parent, next) = request(&server).await?;
+        let bad = desktop_receipt(&next, "bad")?;
+        ensure!(bad["status"] == "rejected" && bad["failed_index"] == 1 && bad["executed"] == 0);
+        ensure!(!bad.to_string().contains("private-value"));
+        let query = desktop_receipt(&next, "query")?;
+        ensure!(query["error_code"] == "desktop_request_rejected" && query["executed"] == 0);
+        let bounds = desktop_receipt(&next, "bounds")?;
+        ensure!(
+            bounds["error_code"] == "invalid_action"
+                && bounds["executed"] == 0
+                && bounds["failed_index"] == 1
+                && bounds["display_size"].is_array(),
+            "{bounds}"
+        );
+        let finish = (
+            "finish",
+            "handoff",
+            json!({"completed":false,"text":"Invalid batch."}),
+        );
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(finish), 10)).await
+    };
+    let (out, ()) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
+    })
+    .await??;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(out.status.success() && result["status"] == "handoff");
+    let id = result["session"].as_str().unwrap();
+    let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+    ensure!(!log.contains("private-value") && log.matches("invalid_action").count() == 2);
+    let desktop = result["desktop_session"]
+        .as_str()
+        .context("missing journal")?;
+    let log = fs::read_to_string(home.path().join(format!("sessions/{desktop}.jsonl")))?;
+    ensure!(!log.contains("direct"), "preflight delivered a prefix");
+    Ok(())
+}
+
 /// Lose the next worker reply after a real batch was delivered. Recovery
 /// may repeat that inference with its receipt, never the preceding actions.
 /// A terminal response still has to report the delivered count to the lead.
@@ -1402,6 +1483,7 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         ensure!(
             receipt["status"] == "error"
                 && receipt["executed"] == 2
+                && receipt["error_code"] == "execution_failed"
                 && receipt["error"].is_string(),
             "missing delivery information: {receipt}"
         );
@@ -1426,7 +1508,11 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         .find(|event| event["role"] == "tools")
         .context("missing tool receipt")?;
     let saved: Value = serde_json::from_str(receipt["text"].as_str().unwrap())?;
-    ensure!(saved[0]["executed"] == 2 && saved[0]["ok"] == false);
+    ensure!(
+        saved[0]["executed"] == 2
+            && saved[0]["ok"] == false
+            && saved[0]["error_code"] == "execution_failed"
+    );
     let desktop = result["desktop_session"]
         .as_str()
         .context("missing worker journal")?;
@@ -1436,6 +1522,12 @@ async fn delegated_delivery_survives_disconnect_loopback() -> Result<()> {
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
     ensure!(entries.iter().filter(|e| e["role"] == "action").count() == 2);
+    let last = entries.last().unwrap();
+    ensure!(
+        last["role"] == "failed"
+            && last["details"]["error_code"] == "execution_failed"
+            && last["details"]["executed"] == 2
+    );
     Ok(())
 }
 
@@ -1887,6 +1979,158 @@ fn xvfb_f8() -> Result<impl Fn() -> Result<bool>> {
         let keys = conn.query_keymap()?.reply()?.keys;
         Ok(keys[usize::from(key / 8)] & (1 << (key % 8)) != 0)
     })
+}
+
+/// A separate client owns the interfering input. No test transition is
+/// issued until xvfb_key has verified the private display. Keep the
+/// external button down until the worker actually reports contention.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn desktop_contention_reaches_both_models_without_replaying_gestures() -> Result<()> {
+    use x11rb::protocol::{xproto::*, xtest::ConnectionExt as _};
+    let _lease = DESKTOP.lock().await;
+    let (conn, root, key) = xvfb_key(0xffc5)?;
+    let held = xvfb_f8()?;
+    let inject = |kind, detail| -> Result<()> {
+        conn.xtest_fake_input(kind, detail, 0, root, 0, 0, 0)?
+            .check()?;
+        Ok(())
+    };
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cmd = desktop_agent(home.path(), &server, false)?;
+    let start = desktop::pointer()?.0;
+    let goal = [start[0] ^ 1, start[1]];
+    let batch = json!({"actions":[{"type":"wait","ms":1},{"type":"move","at":goal}]});
+    let later = json!({"actions":[{"type":"move","at":goal}]});
+    let peer = async {
+        let (mut parent, _) = request(&server).await?;
+        inject(KEY_PRESS_EVENT, key)?;
+        let direct = [
+            ("first", "computer_use", batch.clone()),
+            // A different journal still shares the same system pointer.
+            (
+                "later",
+                "computer_use",
+                json!({"pointer_id":"second","actions":later["actions"]}),
+            ),
+            (
+                "pause",
+                "computer_use",
+                json!({"actions":[{"type":"wait","ms":1}]}),
+            ),
+            ("where", "computer_use", json!({"observe":"pointer"})),
+        ];
+        respond(&mut parent, model_batch(COMPLETIONS, "", &direct, 10)).await?;
+        let (mut parent, next) = request(&server).await?;
+        let first = desktop_receipt(&next, "first")?;
+        ensure!(
+            first["error_code"] == "keyboard_busy"
+                && first["executed"] == 1
+                && first["failed_index"] == 1,
+            "{first}"
+        );
+        ensure!(desktop_receipt(&next, "later")?["error_code"] == "skipped_after_input_failure");
+        ensure!(desktop_receipt(&next, "pause")?["executed"] == 1);
+        ensure!(desktop_receipt(&next, "where")?["status"] == "ok");
+        ensure!(
+            held()? && desktop::pointer()?.0 == start,
+            "input leaked across contention"
+        );
+        inject(KEY_RELEASE_EVENT, key)?;
+
+        let delegate = ("delegate", "computer_exec", json!({"task":"move once"}));
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(delegate), 10)).await?;
+        let (mut worker, task) = request(&server).await?;
+        ensure!(task["model"] == "fast");
+        inject(BUTTON_PRESS_EVENT, 1)?;
+        let calls = [
+            ("blocked", "computer", batch),
+            ("dependent", "computer", later.clone()),
+            ("look", "screenshot", json!({})),
+        ];
+        respond(&mut worker, model_batch(COMPLETIONS, "", &calls, 10)).await?;
+        let (mut worker, retry) = request(&server).await?;
+        ensure!(
+            retry["model"] == "fast",
+            "input contention terminated the worker"
+        );
+        let blocked = desktop_receipt(&retry, "blocked")?;
+        ensure!(
+            blocked["error_code"] == "mouse_button_busy"
+                && blocked["executed"] == 1
+                && blocked["failed_index"] == 1,
+            "{blocked}"
+        );
+        ensure!(
+            desktop_receipt(&retry, "dependent")?["error_code"] == "skipped_after_input_failure"
+        );
+        ensure!(
+            desktop_receipt(&retry, "look")?["requested"] == true
+                && retry.to_string().contains("data:image")
+        );
+        ensure!(
+            desktop::pointer()?.0 == start
+                && conn
+                    .query_pointer(root)?
+                    .reply()?
+                    .mask
+                    .contains(KeyButMask::BUTTON1)
+        );
+        inject(BUTTON_RELEASE_EVENT, 1)?;
+
+        // Only a newly generated turn can act on the fresh observation.
+        respond(
+            &mut worker,
+            model_turn(COMPLETIONS, "", Some(("recover", "computer", later)), 10),
+        )
+        .await?;
+        let (mut worker, next) = request(&server).await?;
+        ensure!(
+            desktop_receipt(&next, "recover")?["executed"] == 1 && desktop::pointer()?.0 == goal
+        );
+        let done = ("finish", "handoff", json!({"completed":true,"text":"done"}));
+        respond(
+            &mut worker,
+            model_turn(COMPLETIONS, "", Some(done.clone()), 10),
+        )
+        .await?;
+        let (mut parent, next) = request(&server).await?;
+        let result = desktop_receipt(&next, "delegate")?;
+        ensure!(
+            result["status"] == "done" && result["actions"] == 2,
+            "{result}"
+        );
+        respond(&mut parent, model_turn(COMPLETIONS, "", Some(done), 10)).await
+    };
+    let outcome = timeout(Duration::from_secs(16), async {
+        tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)
+    })
+    .await;
+    // Leave the server usable for the following tests on any failure.
+    if held()? {
+        inject(KEY_RELEASE_EVENT, key)?;
+    }
+    if conn
+        .query_pointer(root)?
+        .reply()?
+        .mask
+        .contains(KeyButMask::BUTTON1)
+    {
+        inject(BUTTON_RELEASE_EVENT, 1)?;
+    }
+    let (out, ()) = outcome??;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(out.status.success() && result["status"] == "done");
+    let id = result["session"].as_str().unwrap();
+    let desktop = result["desktop_session"].as_str().unwrap();
+    let log = fs::read_to_string(home.path().join(format!("agent/sessions/{id}.jsonl")))?;
+    let worker = fs::read_to_string(home.path().join(format!("sessions/{desktop}.jsonl")))?;
+    ensure!(log.contains("keyboard_busy") && log.contains("skipped_after_input_failure"));
+    ensure!(worker.contains("mouse_button_busy") && worker.contains("skipped_after_input_failure"));
+    ensure!(!worker.contains("data:image") && !worker.contains("private-thinking"));
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

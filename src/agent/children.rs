@@ -251,9 +251,16 @@ impl Host {
             )?;
         } else {
             let status = output.data["status"].as_str().unwrap_or("done");
-            self.log.record_event("task_result", &format!("{} task {id}: {status}",job.kind),
-                json!({"task":id,"tool":job.kind,"status":status,
-                    "exit_code":output.data.get("exit_code"),"executed":output.data.get("executed").or_else(||output.data.get("actions"))}))?;
+            let mut details = json!({"task":id,"tool":job.kind,"status":status,
+                "exit_code":output.data.get("exit_code"),"executed":output.data.get("executed").or_else(||output.data.get("actions"))});
+            if matches!(job.kind, "computer_use" | "computer_exec") {
+                super::desktop::record_failure(&mut details, &output.data);
+            }
+            self.log.record_event(
+                "task_result",
+                &format!("{} task {id}: {status}", job.kind),
+                details,
+            )?;
         }
         Ok(output)
     }

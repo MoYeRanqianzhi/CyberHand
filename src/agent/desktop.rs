@@ -4,11 +4,18 @@
 use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
 use anyhow::{Context, Result, bail, ensure};
-use cyberhand_computer_use::{Action, Options, Request, access, desktop::Region};
+use cyberhand_computer_use::{
+    Action, Options, Request, access,
+    desktop::{Action as Gesture, InputError, Region},
+};
 use cyberhand_model_api::REALTIME_FRAME_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 // The observation name also identifies its frame count and screen size
@@ -270,14 +277,42 @@ struct Delegate {
     window_id: Option<String>,
 }
 
+// A malformed gesture never reaches the core's batch validator. Keep
+// its position just as we do for a well-formed but out-of-bounds action.
+// Serde's underlying error can quote the supplied text or field name.
+#[derive(Debug)]
+struct InvalidAction(usize, &'static str);
+
+impl std::fmt::Display for InvalidAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid actions[{}]. {} No actions ran.", self.0, self.1)
+    }
+}
+
+pub(super) fn rejected(error: &anyhow::Error) -> Value {
+    let mut result = json!({"status":"rejected","error_code":"desktop_request_rejected",
+        "error":error.to_string(),"executed":0});
+    if let Some(InvalidAction(index, _)) = error.downcast_ref::<InvalidAction>() {
+        result["error_code"] = json!("invalid_action");
+        result["failed_index"] = json!(index);
+    }
+    result
+}
+
 fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
     ensure!(args.actions.len() <= 32, "at most 32 actions");
     let mut ops = Vec::new();
-    for a in &args.actions {
+    for (i, a) in args.actions.iter().enumerate() {
         let op = if a.get("ref").is_some() || a["type"] == "find" {
-            Action::Accessibility(serde_json::from_value(a.clone())?)
+            Action::Accessibility(serde_json::from_value(a.clone()).context(InvalidAction(
+                i,
+                "Use find or a control ref without coordinates.",
+            ))?)
         } else {
-            Action::Coordinate(serde_json::from_value(a.clone())?)
+            Action::Coordinate(serde_json::from_value(a.clone()).context(InvalidAction(
+                i,
+                "Check the action type and fields. Use at for pixels or ref for a control.",
+            ))?)
         };
         ops.push(op);
     }
@@ -300,14 +335,15 @@ fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
                 );
                 // Observe-only requests need a real interval between samples.
                 if ops.is_empty() {
-                    ops.push(Action::Coordinate(
-                        cyberhand_computer_use::desktop::Action::Wait { ms: 1000 },
-                    ));
+                    ops.push(Action::Coordinate(Gesture::Wait { ms: 1000 }));
                 }
                 Action::Screenshot
             }
             "snapshot" => Action::Snapshot,
             "list-windows" => Action::ListWindows,
+            "list-displays" | "pointer" if !ops.is_empty() => {
+                bail!("Request {view} alone without actions. No actions ran.")
+            }
             "list-displays" => Action::ListDisplays,
             "pointer" => Action::Pointer,
             _ => bail!("unknown observation"),
@@ -322,12 +358,74 @@ fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
     Ok(ops)
 }
 
+// Native and provider errors can contain window text, typed values or HTTP
+// bodies. Only typed input errors and the core's stage identifiers may cross
+// this boundary. A count of completed actions is not a rollback guarantee.
+fn failure(error: &anyhow::Error, info: &Value, delegated: bool) -> Output {
+    let (code, message) = if let Some(&reason) = error.downcast_ref::<InputError>() {
+        (json!(reason), exec::input_failure(reason, true))
+    } else {
+        let (code, message) = match info["error_code"].as_str() {
+            Some("invalid_action") => (
+                "invalid_action",
+                "Batch validation failed. Check the indicated action, coordinates and limits. No actions ran.",
+            ),
+            Some("screenshot_failed") => (
+                "screenshot_failed",
+                "Screenshot failed. Request a new observation without repeating the actions.",
+            ),
+            Some("accessibility_failed") => (
+                "accessibility_failed",
+                "Accessibility operation failed. Inspect the target window and refresh the control references before retrying.",
+            ),
+            Some("input_failed") => (
+                "input_failed",
+                "Physical input failed. Check the display and verify any partial effects before retrying.",
+            ),
+            _ if delegated => (
+                "execution_failed",
+                "The delegated desktop task could not finish. Inspect the target before retrying.",
+            ),
+            _ => (
+                "desktop_failed",
+                "Desktop operation failed. Effects may already be visible. Inspect the target before retrying.",
+            ),
+        };
+        (json!(code), message.to_owned())
+    };
+    let mut failure = json!({"status":"error","error_code":code,"error":message});
+    let field = if delegated { "actions" } else { "executed" };
+    if let Some(count) = info[field].as_u64() {
+        failure["executed"] = json!(count);
+    }
+    if let Some(index) = info["failed_index"].as_u64() {
+        failure["failed_index"] = json!(index);
+    }
+    if let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64()) {
+        failure["display_size"] = json!([w, h]);
+    }
+    Output::data(failure)
+}
+
+// Foreground calls, explicit waits and automatic background collection must
+// leave the same evidence. Never archive a free-form error or action payload.
+pub(super) fn record_failure(receipt: &mut Value, output: &Value) {
+    if output.get("error").is_none() {
+        return;
+    }
+    receipt["error_code"] = json!(output["error_code"].as_str().unwrap_or("desktop_failed"));
+    if let Some(index) = output["failed_index"].as_u64() {
+        receipt["failed_index"] = json!(index);
+    }
+}
+
 impl Host {
     /// A foreground screenshot ends the group so the next desktop call
     /// sees the pending image before it can allocate a pointer or act.
     pub(super) fn desktop(
         &mut self,
         call: &super::ToolCall,
+        blocked: Rc<Cell<bool>>,
     ) -> Result<(super::children::Started, bool)> {
         ensure!(
             self.next_media.is_empty()
@@ -349,7 +447,8 @@ impl Host {
                 !self.env.config.exec.model.is_empty(),
                 "execution model unavailable"
             );
-            let d: Delegate = serde_json::from_str(&call.arguments)?;
+            let d: Delegate = serde_json::from_str(&call.arguments)
+                .context("Invalid computer_exec request. Check task, input and target fields. No actions ran.")?;
             pointer = d.pointer_id;
             background = d.background;
             task = d.task;
@@ -365,7 +464,8 @@ impl Host {
             options.app = d.app;
             options.window_id = d.window_id;
         } else {
-            let direct: Direct = serde_json::from_str(&call.arguments)?;
+            let direct: Direct = serde_json::from_str(&call.arguments)
+                .context("Invalid computer_use request. Check actions, observe and target fields. No actions ran.")?;
             batch = actions(&direct, self.images, self.live_observation.is_some())?;
             if direct.observe.as_deref() == Some(LIVE) {
                 live = self.live_observation.clone();
@@ -458,6 +558,20 @@ impl Host {
                 reservation.acquire().await;
             }
             ensure!(!env.user_stopped(), "user_stop");
+            // Check only after acquiring the reservation. A previous
+            // gesture may still be in flight when this job is created.
+            // Leave observations and independent semantic actions usable.
+            // A live observation can contain a synthetic wait between
+            // samples even when the caller requested no input.
+            let physical = options.input == Input::Coordinate
+                && (delegate || batch.iter().any(|a| {
+                    matches!(a, Action::Coordinate(gesture) if !matches!(gesture, Gesture::Wait { .. }))
+                }));
+            if physical && blocked.get() {
+                return Ok(Output::data(json!({"status":"skipped","executed":0,
+                    "error_code":"skipped_after_input_failure",
+                    "error":"Skipped after an earlier physical input failure. Inspect the target before continuing."})));
+            }
             let computer = &env.computer;
             if query {
                 let response = computer
@@ -548,19 +662,11 @@ impl Host {
             }
             let jpeg = match result {
                 Ok(image) => image,
-                Err(_) => {
-                    // Delivery can precede a failed observation or model reply.
-                    // Keep the known count without forwarding private diagnostics
-                    // or interpreting a missing receipt as zero delivered actions.
-                    let mut failure = json!({
-                        "status":"error",
-                        "error":"Desktop operation failed. Effects may already be visible. Inspect the target before retrying.",
-                    });
-                    let field = if delegate { "actions" } else { "executed" };
-                    if let Some(count) = info[field].as_u64() {
-                        failure["executed"] = json!(count);
+                Err(error) => {
+                    if physical {
+                        blocked.set(true);
                     }
-                    return Ok(Output::data(failure));
+                    return Ok(failure(&error, &info, delegate));
                 }
             };
             Ok(Output {
@@ -581,6 +687,57 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_gestures_keep_the_index_without_echoing_private_arguments() -> Result<()> {
+        let request: Direct = serde_json::from_value(json!({"actions":[
+            {"type":"wait","ms":10},{"type":"click","at":[1,2],"button":"private-value"}
+        ]}))?;
+        let result = rejected(&actions(&request, true, false).err().unwrap());
+        assert_eq!(result["error_code"], "invalid_action");
+        assert_eq!(result["failed_index"], 1);
+        assert_eq!(result["executed"], 0);
+        assert!(!result.to_string().contains("private-value"));
+        for view in ["pointer", "list-displays"] {
+            let request: Direct = serde_json::from_value(json!({
+                "actions":[{"type":"wait","ms":1}], "observe":view
+            }))?;
+            assert!(actions(&request, true, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failure_reports_only_known_delivery_and_safe_diagnostics() {
+        let error = anyhow::Error::new(InputError::MouseButtonBusy).context("private target");
+        let info = json!({"executed":1,"failed_index":1,"width":1280,"height":800});
+        let output = failure(&error, &info, false).data;
+        assert_eq!(output["error_code"], "mouse_button_busy");
+        assert_eq!(output["executed"], 1);
+        assert_eq!(output["display_size"], json!([1280, 800]));
+        assert!(!output.to_string().contains("private"));
+        let mut receipt = json!({});
+        record_failure(&mut receipt, &output);
+        assert_eq!(
+            receipt,
+            json!({"error_code":"mouse_button_busy","failed_index":1})
+        );
+
+        let opaque = anyhow::anyhow!("private response body");
+        let output = failure(&opaque, &json!({}), true).data;
+        assert_eq!(output["error_code"], "execution_failed");
+        assert!(output.get("executed").is_none());
+        assert!(!output.to_string().contains("private"));
+        let info = json!({"error_code":"screenshot_failed","executed":2,"failed_index":2});
+        let output = failure(&opaque, &info, false).data;
+        assert_eq!(output["executed"], 2);
+        assert!(
+            output["error"]
+                .as_str()
+                .unwrap()
+                .contains("without repeating")
+        );
+    }
 
     #[test]
     fn live_is_foreground_coordinate_only_and_keeps_the_final_observation() -> Result<()> {
