@@ -105,6 +105,10 @@ class Office:
             v, p = crew.sample(crew.follow(speed, 10), tau), crew.sample(press, tau)
             q = mul(quat("y", np.radians(np.clip(v[:, 0] * 30, -24, 24))), quat("x", np.radians(np.clip(-v[:, 1] * 30, -20, 20))),
                     LEAN, quat("x", np.radians(11 - 15 * p)), quat("y", np.radians(-12)))
+            acts = [a for a in crew.ACTS if a[1] == i]
+            flash = sum(16 * ease.bell((tau - a[2] - 1) / 4) for a in acts)
+            hero = Pointer(clock, f"Agent{i}", solid="agent", hue=color, glow=1.05, flow=1.8, clear=0.30, bead=4 + flash)
+            tip = hero.clear(tip, q, face, 0.04, scale=SCALE)
             size, shown, plate = 0 * t + SCALE, t > -99, 0 * t + 1.0
             if self.merge is not None:
                 # They fold into one spiral, and the spiral into one point.
@@ -117,9 +121,6 @@ class Office:
                 tip = np.column_stack([x * (1 - s), y * (1 - s), rel[:, 2] * (1 - s) + 8.0 * np.sin(np.pi * np.minimum(s * 1.04, 1))]) + CENTER
                 q = mul(quat("z", arc), q)
                 size, shown, plate = SCALE * (1 - 0.72 * s**2), t < last, np.maximum(1 - ease.smooth(ease.ramp(t, go - 6, go + 10)), 1e-3)
-            acts = [a for a in crew.ACTS if a[1] == i]
-            flash = sum(16 * ease.bell((tau - a[2] - 1) / 4) for a in acts)
-            hero = Pointer(clock, f"Agent{i}", solid="agent", hue=color, glow=1.05, flow=1.8, clear=0.30, bead=4 + flash)
             hero.move(tip, q, size)
             hero.shell.visible_shadow = False
             for ob in (hero.shell, hero.core, hero.bead) if self.merge is not None else ():
@@ -141,7 +142,8 @@ class Office:
         pack = self.cue["names"][i]
         w, h = pack["width"] + 1.35, 1.72
         root = add(f"Badge{i}", None)
-        plate = add(f"Plate{i}", slab(f"Plate{i}", w, h, 0.26, 0.62, bevel=0.08), root, paint(f"Plate{i}", ink(i), rough=0.22, spec=0.5, coat=0.5, emit=0.16))
+        # Matte, or a softbox that happens to mirror in it wipes out the name.
+        plate = add(f"Plate{i}", slab(f"Plate{i}", w, h, 0.26, 0.62, bevel=0.08), root, paint(f"Plate{i}", ink(i), rough=0.6, spec=0.12, emit=0.20))
         white = glow_mat(f"Name{i}", (1.0, 1.0, 1.0), 0.98)
         for k, g in enumerate(pack["glyphs"]):
             if g["contours"]:

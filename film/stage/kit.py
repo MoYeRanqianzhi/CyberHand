@@ -635,7 +635,7 @@ class Pointer:
     def move(self, tip, q, scale=None):
         pose(self.root, tip, q, scale)
 
-    def clear(self, tip, q, below=0.0, gap=0.10, sight=None, calm=8):
+    def clear(self, tip, q, below=0.0, gap=0.10, sight=None, calm=8, scale=None):
         """Lift a path so that no part of the glass sinks into what lies below.
 
         A leaning body hangs lower than the tip that everything aims with, and
@@ -644,13 +644,14 @@ class Pointer:
         y for a set with steps. The path starts to rise `calm` frames ahead
         and never jumps. With `sight`, the elevation and azimuth of the camera
         in degrees, the tip rises along the line toward the lens, so it stays
-        where it was in the picture.
+        where it was in the picture. `scale` is needed only for a pointer that
+        gets its size from `move`.
         """
         me = self.shell.data
         v = np.empty(3 * len(me.vertices), np.float32)
         me.vertices.foreach_get("co", v)
         v = v.reshape(-1, 3)
-        v = (v[np.random.default_rng(1).choice(len(v), 900, replace=False)] - [0, TIP, 0]) * self.root.scale[0]
+        v = (v[np.random.default_rng(1).choice(len(v), 900, replace=False)] - [0, TIP, 0]) * (scale or self.root.scale[0])
         # One rotation matrix per frame turns all the points at once.
         axes = np.stack([turn(q, e) for e in np.eye(3)], axis=2)
         body = np.einsum("fij,pj->fpi", axes, v)

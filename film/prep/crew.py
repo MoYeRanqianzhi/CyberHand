@@ -85,6 +85,10 @@ ACTS = [
 ]
 ACTS = [(w, a, n * E, x, y, what, *(rest or [None])) for w, a, n, x, y, what, *rest in ACTS]
 
+# Where a hand waits between two clicks, so that it does not stand on the hand
+# or on the name of a colleague: agent, eighth note of arrival, window pixels.
+WAITS = {1: (25, 176, 170), 3: (19, 232, 112)}
+
 # The name on each cursor, in the same order as the colors.
 NAMES = {
     "zh": ["海报", "邀请", "审稿", "预算", "核算", "日程", "统筹", "插画", "演示", "文案"],
@@ -126,7 +130,11 @@ def journey(agent):
     A hand rests where it last worked, leaves as late as it can afford to,
     and arrives a moment before the beat.
     """
-    acts = sorted((a for a in ACTS if a[1] == agent), key=lambda a: a[2])
+    acts = [a for a in ACTS if a[1] == agent]
+    if agent in WAITS:
+        n, x, y = WAITS[agent]
+        acts.append((acts[0][0], agent, n * E, x, y, None, None))
+    acts.sort(key=lambda a: a[2])
     t, rng = FINE, np.random.default_rng(40 + agent)
     here = spot(acts[0][0], acts[0][3], acts[0][4])
     # They came past the lens, so they drop in from above.
@@ -154,7 +162,7 @@ def journey(agent):
             at[t >= f] += (move * pull[:, None])[t >= f]
             goal, hold = goal + move, drag[2]
         down = ease.smooth(ease.ramp(t, f - 4, f)) * (1 - ease.smooth(ease.ramp(t, f + hold, f + hold + 9)))
-        press = np.maximum(press, down)
+        press = np.maximum(press, down * (what is not None))
         from_, lift, left = goal, 2.0, f + hold + 9
     calm = ease.smooth(ease.ramp(t, acts[0][2], acts[0][2] + 20))
     drift = np.column_stack([ease.drift(t, 300 + agent, 190), ease.drift(t, 320 + agent, 230)]) * 0.16
