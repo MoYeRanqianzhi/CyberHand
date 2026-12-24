@@ -550,21 +550,30 @@ impl Host {
             #[serde(default)]
             files: Vec<String>,
         }
-        let Ok(finish) = serde_json::from_str::<Finish>(&call.arguments) else {
-            return self.reject(
-                std::slice::from_ref(call),
-                "Supply completed and text to handoff.",
-            );
+        let finish = match tools::decode::<Finish>(
+            call,
+            "Supply completed (boolean), text (string) and optionally files (array of paths).",
+        ) {
+            Ok(value) => value,
+            Err(error) => return self.reject(std::slice::from_ref(call), &tools::problem(&error)),
         };
         let pending = self.inbox.as_ref().is_some_and(|rx| !rx.is_empty());
-        if !self.jobs.is_empty()
-            || self.guidance.is_some()
-            || pending
-            || finish.text.trim().is_empty()
-        {
+        if self.guidance.is_some() || pending {
             return self.reject(
                 std::slice::from_ref(call),
-                "Read pending messages and use wait() or stop(id) for outstanding tasks. Supply a nonempty answer.",
+                "Read the pending guidance before handoff.",
+            );
+        }
+        if !self.jobs.is_empty() {
+            return self.reject(
+                std::slice::from_ref(call),
+                "Tasks are outstanding. Use wait() for a result or stop(id) to cancel.",
+            );
+        }
+        if finish.text.trim().is_empty() {
+            return self.reject(
+                std::slice::from_ref(call),
+                "Supply nonempty text for handoff.",
             );
         }
         if self.output.is_some() && finish.completed && finish.files.len() != 1 {
@@ -581,13 +590,13 @@ impl Host {
         } else {
             self.env.config.agent.file_access
         };
-        for file in &finish.files {
+        for (index, file) in finish.files.iter().enumerate() {
             match files::deliverable(&self.env.root, access, file) {
                 Ok(path) => paths.push(path),
                 Err(e) => {
                     return self.reject(
                         std::slice::from_ref(call),
-                        &format!("Invalid handoff file {file:?}: {e}"),
+                        &format!("Invalid files[{index}]. {}", tools::problem(&e)),
                     );
                 }
             }
@@ -628,16 +637,41 @@ impl Host {
             prompt: Option<String>,
             summary: Option<String>,
         }
-        let mode = match serde_json::from_str::<Args>(&call.arguments) {
-            Ok(Args { prompt: None, summary: None }) => Compact::Default,
-            Ok(Args { prompt: Some(s), summary: None })
-                if !s.trim().is_empty() && s.len() <= 4096 => Compact::Focus(s),
-            Ok(Args { prompt: None, summary: Some(s) })
-                if !s.trim().is_empty() && s.len() <= 32768 => Compact::Summary(s),
-            _ => return self.reject(
-                std::slice::from_ref(call),
-                "Use {}, prompt or summary alone. Limit prompt to 4096 bytes and summary to 32768 bytes.",
-            ),
+        // Validate against this model before leaving the tool exchange.
+        // Once compaction starts, an invalid checkpoint would end the run.
+        let limit =
+            core::compact::summary_bytes(self.env.config.models[&self.profile].context_window);
+        let calls = std::slice::from_ref(call);
+        let mode = match tools::decode::<Args>(call, "Use {}, prompt or summary alone.") {
+            Ok(Args {
+                prompt: None,
+                summary: None,
+            }) => Compact::Default,
+            Ok(Args {
+                prompt: Some(s),
+                summary: None,
+            }) => {
+                if s.trim().is_empty() || s.len() > 4096 {
+                    return self.reject(calls, "Supply a nonempty prompt of at most 4096 bytes.");
+                }
+                Compact::Focus(s)
+            }
+            Ok(Args {
+                prompt: None,
+                summary: Some(s),
+            }) => {
+                if s.trim().is_empty() || s.len() > limit {
+                    return self.reject(calls, &format!("Supply a nonempty summary of at most {limit} bytes, or use {{}} for automatic compaction."));
+                }
+                Compact::Summary(s)
+            }
+            Ok(_) => {
+                return self.reject(
+                    calls,
+                    "Choose either prompt or summary. Omit both for automatic compaction.",
+                );
+            }
+            Err(error) => return self.reject(calls, &tools::problem(&error)),
         };
         Ok(Step::Compact(mode))
     }
@@ -757,7 +791,7 @@ impl Runtime for Host {
                 Err(err) if matches!(call.name.as_str(), "computer_use" | "computer_exec") => {
                     desktop::rejected(&err)
                 }
-                Err(err) => json!({"error":err.to_string()}),
+                Err(err) => json!({"error":tools::problem(&err)}),
             };
             // A threshold checkpoint can fold the receipt before the
             // first inference that sees its pixels. Keep native geometry
@@ -835,17 +869,11 @@ impl Runtime for Host {
                 receipt["voice_answer"] = json!(true);
             }
             receipts.push(receipt);
-            let mut raw = output.to_string();
-            if raw.len() > 65536 {
-                raw.truncate(raw.floor_char_boundary(65536));
-                raw.push_str("\n[truncated]");
-                // A retained result should not keep the much larger
-                // allocation of the original file or web response.
-                raw.shrink_to_fit();
-            }
             // A wait or stop can claim a worker's entire report as its
             // result. The durable child event below already carries it.
-            if output["tool"] != "subagent" || !output["session"].is_string() {
+            let child_report = output["tool"] == "subagent" && output["session"].is_string();
+            let raw = tools::render(output);
+            if !child_report {
                 prompt::tool_evidence(&mut evidence, call, &raw);
             }
             outputs.push(raw);

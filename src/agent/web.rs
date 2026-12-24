@@ -16,7 +16,7 @@ use cyberhand_config::Service;
 use cyberhand_model_api::DeepSeekTool;
 
 fn url(raw: &str) -> Result<Url> {
-    let url = Url::parse(raw)?;
+    let url = Url::parse(raw).context("Supply a complete public HTTP(S) URL.")?;
     ensure!(
         raw.len() <= 8192
             && url.as_str().len() <= 8192
@@ -24,7 +24,7 @@ fn url(raw: &str) -> Result<Url> {
             && url.host().is_some()
             && url.username().is_empty()
             && url.password().is_none(),
-        "expected HTTP(S) URL without user information"
+        "Use an HTTP(S) URL of at most 8192 bytes without embedded credentials."
     );
     Ok(url)
 }
@@ -107,9 +107,13 @@ async fn get(mut target: Url) -> Result<(String, String)> {
             .trim_matches(['[', ']']);
         let addresses: Vec<_> =
             tokio::net::lookup_host((host, target.port_or_known_default().unwrap()))
-                .await?
+                .await
+                .context("Cannot resolve the hostname. Check the URL.")?
                 .collect();
-        ensure!(!addresses.is_empty(), "no addresses");
+        ensure!(
+            !addresses.is_empty(),
+            "The hostname has no addresses. Check the URL."
+        );
         ensure!(
             addresses.iter().all(|x| public(x.ip())),
             "webfetch only accepts public addresses"
@@ -128,8 +132,12 @@ async fn get(mut target: Url) -> Result<(String, String)> {
                 .headers()
                 .get("location")
                 .context("redirect missing location")?
-                .to_str()?;
-            let next = url(target.join(next)?.as_str())?;
+                .to_str()
+                .context("Invalid redirect location.")?;
+            let next = url(target
+                .join(next)
+                .context("Invalid redirect target.")?
+                .as_str())?;
             ensure!(
                 target.scheme() != "https" || next.scheme() == "https",
                 "insecure redirect"
@@ -150,7 +158,7 @@ async fn get(mut target: Url) -> Result<(String, String)> {
                 || mime.starts_with("application/xhtml+xml"),
             "expected a text page"
         );
-        let data = String::from_utf8(body(res).await?)?;
+        let data = String::from_utf8(body(res).await?).context("The page is not UTF-8 text.")?;
         // Keep the URL separate so a page cannot replace its provenance.
         let text = if mime.contains("html") {
             html_text(&data)
@@ -159,7 +167,7 @@ async fn get(mut target: Url) -> Result<(String, String)> {
         };
         return Ok((target.to_string(), text));
     }
-    bail!("too many redirects")
+    bail!("Too many redirects. Use the final public URL.")
 }
 
 async fn post(service: &Service, op: DeepSeekTool, data: Value) -> Result<Value> {
@@ -184,12 +192,13 @@ async fn post(service: &Service, op: DeepSeekTool, data: Value) -> Result<Value>
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    Ok(serde_json::from_slice(&body(res).await?)?)
+    serde_json::from_slice(&body(res).await?)
+        .context("The retrieval service returned invalid JSON.")
 }
 
 pub(super) async fn search(s: &Service, args: &Value) -> Result<Output> {
     let query = string(args, "query")?;
-    ensure!(query.len() <= 4096, "query too long");
+    ensure!(query.len() <= 4096, "Shorten query to at most 4096 bytes.");
     let raw = post(
         s,
         DeepSeekTool::Search,
@@ -201,8 +210,8 @@ pub(super) async fn search(s: &Service, args: &Value) -> Result<Output> {
         .context("missing search results")?;
     let mut results = vec![];
     for row in rows.iter().take(8) {
-        let source = string(row, "url")?;
-        url(source)?;
+        let source = string(row, "url").context("Search result is missing its URL.")?;
+        url(source).context("Search result contains an invalid URL.")?;
         results.push(json!({"url":source,"title":row["title"],"snippet":row["snippet"],"summary":row["summary"],"date":row["date"]}));
     }
     Ok(Output::data(json!({"results":results})))
@@ -221,7 +230,10 @@ struct Page {
 
 impl Page {
     fn read(&self, offset: usize) -> Result<(Output, bool)> {
-        ensure!(self.text.is_char_boundary(offset), "invalid offset");
+        ensure!(
+            self.text.is_char_boundary(offset),
+            "Invalid page offset. Use the previous next_offset."
+        );
         let mut end = self
             .text
             .floor_char_boundary((offset + 24 * 1024).min(self.text.len()));
@@ -231,7 +243,7 @@ impl Page {
         loop {
             let more = end < self.text.len();
             let value = json!({"url":self.source,"content":&self.text[offset..end],"next_offset":more.then_some(end)});
-            if value.to_string().len() <= 65536 {
+            if value.to_string().len() <= super::tools::RECEIPT_BYTES {
                 return Ok((Output::data(value), more));
             }
             end = self.text.floor_char_boundary(offset + (end - offset) / 2);
@@ -243,7 +255,10 @@ impl Pages {
     pub(super) async fn fetch(&self, service: Option<&Service>, args: &Value) -> Result<Output> {
         let target = url(string(args, "url")?)?;
         let offset = match args.get("offset") {
-            Some(v) => usize::try_from(v.as_u64().context("expected byte offset")?)?,
+            Some(v) => usize::try_from(
+                v.as_u64()
+                    .context("Use a nonnegative byte offset from next_offset.")?,
+            )?,
             None => 0,
         };
         if offset != 0 {
@@ -254,7 +269,7 @@ impl Pages {
             let index = pages
                 .iter()
                 .position(|p| p.requested == target)
-                .context("page unavailable; reopen the original URL at offset 0")?;
+                .context("Page unavailable. Reopen the original URL at offset 0.")?;
             let (out, more) = pages[index].read(offset)?;
             if !more {
                 pages.remove(index);
@@ -264,9 +279,16 @@ impl Pages {
 
         let (source, text) = if let Some(s) = service {
             let data = post(s, DeepSeekTool::Fetch, json!({"url":target.as_str()})).await?;
-            (target.to_string(), string(&data, "content")?.to_string())
+            (
+                target.to_string(),
+                string(&data, "content")
+                    .context("The retrieval service returned no page content.")?
+                    .to_string(),
+            )
         } else {
-            tokio::time::timeout(Duration::from_secs(30), get(target.clone())).await??
+            tokio::time::timeout(Duration::from_secs(30), get(target.clone()))
+                .await
+                .context("Page retrieval timed out after 30 seconds.")??
         };
         let page = Page {
             requested: target,

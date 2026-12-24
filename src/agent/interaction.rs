@@ -654,15 +654,15 @@ impl Card {
                 || self.image.is_some()
                 || !self.files.is_empty()
                 || !self.table.is_empty(),
-            "provide content to show"
+            "Supply a title, text, image, files or table to show."
         );
         ensure!(
             self.title.len() <= 512 && self.text.len() <= 16384,
-            "display text too long"
+            "Limit title to 512 bytes and text to 16384 bytes."
         );
         ensure!(
             self.options.is_empty() || self.wait_for_reply,
-            "options require wait_for_reply"
+            "Set wait_for_reply to true when providing options."
         );
         ensure!(
             self.options.len() <= 8
@@ -670,23 +670,32 @@ impl Card {
                     .options
                     .iter()
                     .all(|s| !s.trim().is_empty() && s.len() <= 512),
-            "invalid options"
+            "Supply up to 8 nonempty options of at most 512 bytes each."
         );
         ensure!(
             self.table.len() <= 64
                 && self.table.iter().all(|row| (1..=8).contains(&row.len())
                     && row.len() == self.table[0].len()
                     && row.iter().all(|s| s.len() <= 512)),
-            "provide a rectangular table of up to 64 rows and 8 columns"
+            "Use a rectangular table of up to 64 rows and 8 columns, with at most 512 bytes per cell."
         );
-        ensure!(self.files.len() <= 16, "too many files");
+        ensure!(self.files.len() <= 16, "Show accepts up to 16 files.");
         Ok(())
     }
 
     fn check(&mut self, root: &std::path::Path, access: FileAccess) -> Result<()> {
         self.validate_contents()?;
-        for path in self.files.iter_mut().chain(&mut self.image) {
-            *path = files::deliverable(root, access, path.to_str().context("invalid file path")?)?;
+        let count = self.files.len();
+        for (index, path) in self.files.iter_mut().chain(&mut self.image).enumerate() {
+            *path = files::deliverable(root, access, path.to_str().context("invalid file path")?)
+                .map_err(|e| {
+                let field = if index == count {
+                    "image".into()
+                } else {
+                    format!("files[{index}]")
+                };
+                anyhow::anyhow!("Invalid show {field}. {}", super::tools::problem(&e))
+            })?;
         }
         Ok(())
     }
@@ -843,21 +852,27 @@ impl Host {
         for call in calls {
             match call.name.as_str() {
                 "show" => {
-                    let mut display: Card = serde_json::from_str(&call.arguments)?;
+                    let mut display: Card = super::tools::decode(
+                        call,
+                        "Invalid show fields. Use strings for title, text and image, arrays for files, options and table, and a boolean for wait_for_reply.",
+                    )?;
                     display.check(&self.env.root, self.env.config.agent.file_access)?;
                     wait |= display.wait_for_reply;
                     card = Some(display);
                 }
                 "speak" if ui.speech => {
-                    let spoken: Speech = serde_json::from_str(&call.arguments)?;
+                    let spoken: Speech = super::tools::decode(
+                        call,
+                        "Supply speak text as a string and optional wait_for_reply as a boolean.",
+                    )?;
                     ensure!(
                         !spoken.text.trim().is_empty() && spoken.text.len() <= 8192,
-                        "invalid speech length"
+                        "Supply nonempty speech text of at most 8192 bytes."
                     );
                     wait |= spoken.wait_for_reply;
                     speech = Some(spoken.text);
                 }
-                _ => bail!("unavailable presentation tool"),
+                _ => bail!("Speech is unavailable. Use show to display the message."),
             }
         }
         let options = card.as_ref().map(|c| c.options.clone()).unwrap_or_default();

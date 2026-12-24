@@ -102,10 +102,12 @@ fn request(client: &str, mut params: Value, no_cursor: bool) -> Result<Request> 
         }
         Some("screenshot") => {
             let shot: Screenshot =
-                serde_json::from_value(args).context("invalid screenshot arguments")?;
+                serde_json::from_value(args).context(
+                    "Screenshot accepts display, region [x,y,width,height], session and resume (boolean)."
+                )?;
             ensure!(
                 !(shot.resume && shot.session.is_some()),
-                "choose session or resume"
+                "Use session for a task UUID or resume for the previous task. Omit the other field."
             );
             let action = match shot.region {
                 Some([x, y, width, height]) => {
@@ -132,7 +134,7 @@ fn request(client: &str, mut params: Value, no_cursor: bool) -> Result<Request> 
                 caller(client, &params["_meta"])?,
             )
         }
-        _ => bail!("unknown desktop tool"),
+        _ => bail!("Unknown desktop tool. Choose screenshot or list_displays."),
     }
 }
 
@@ -317,7 +319,9 @@ impl Server {
                         });
                         Ok(())
                     }
-                    Err(e) => error(id, -32602, &format!("{e:#}")),
+                    // The outer message describes the schema. The parser's
+                    // source can quote arbitrary client arguments.
+                    Err(e) => error(id, -32602, &e.to_string()),
                 }
             }
             _ => error(id, -32601, "Method not found"),

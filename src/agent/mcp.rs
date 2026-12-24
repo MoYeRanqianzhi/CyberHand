@@ -131,7 +131,10 @@ fn tool_output(mut result: Value) -> Result<Output> {
             fields.insert("omitted".into(), json!("Tool reported an error"));
             continue;
         }
-        ensure!(media.len() < 63, "too many MCP media items");
+        ensure!(
+            media.len() < 63,
+            "Request at most 63 MCP media items per turn."
+        );
         let encoded = encoded.as_str().context("invalid MCP media")?;
         ensure!(
             encoded.len() <= remaining.div_ceil(3) * 4,
@@ -179,7 +182,8 @@ impl Connection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .context("Cannot start the MCP server. Check its executable and permissions.")?;
         let mut this = Self {
             retirement: retirement.clone(),
             output: BufReader::new(child.stdout.take().unwrap()),
@@ -268,7 +272,8 @@ impl Connection {
                 "closed or oversized MCP message"
             );
             budget -= line.len();
-            let mut msg: Value = serde_json::from_slice(&line)?;
+            let mut msg: Value =
+                serde_json::from_slice(&line).context("The MCP server returned invalid JSON.")?;
             drop(line);
             ensure!(msg["jsonrpc"] == "2.0", "invalid MCP envelope");
             if msg["method"].is_string() {
@@ -293,7 +298,15 @@ impl Connection {
                 if method == "initialize" && matches!(code, -32601 | -32022) {
                     return Ok(Value::Null);
                 }
-                bail!("MCP {method} failed with code {code}");
+                // JSON-RPC errors can quote the full request. The numeric
+                // code identifies the repair without copying server text.
+                let reason = match code {
+                    -32601 => "Method unavailable.",
+                    -32602 => "Invalid parameters. Check the listed tool schema.",
+                    -32603 => "Internal server error.",
+                    _ => "Server rejected the request.",
+                };
+                bail!("MCP {method} ({code}). {reason}");
             }
             ensure!(msg["result"].is_object(), "invalid MCP result");
             if self.stateless {
@@ -310,10 +323,8 @@ impl Connection {
     }
 
     async fn tool(&mut self, args: &Value) -> Result<Output> {
-        if let Some(tool) = args.get("tool") {
-            let name = tool.as_str().context("invalid tool name")?;
+        if let Some(name) = args.get("tool").and_then(Value::as_str) {
             let params = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            ensure!(params.is_object(), "expected an arguments object");
             let result = self
                 .request("tools/call", json!({"name":name,"arguments":params}))
                 .await?;
@@ -323,8 +334,8 @@ impl Connection {
         let mut list = vec![];
         let mut names = BTreeSet::new();
         let mut cursors = BTreeSet::new();
-        // Count the array wrapper and separators too. A catalogue that
-        // reaches the host truncation threshold would cease to be JSON.
+        // Count the wrapper and separators so discovery never advertises
+        // names whose schemas the host would have to truncate.
         let mut size = r#"{"tools":[]}"#.len();
         loop {
             let page = self.request("tools/list", params).await?;
@@ -338,8 +349,8 @@ impl Connection {
                 ensure!(names.insert(name.to_owned()), "duplicate MCP tool");
                 size += item.to_string().len() + usize::from(!list.is_empty());
                 ensure!(
-                    size <= 64 << 10 && list.len() < 128,
-                    "MCP catalog too large"
+                    size <= super::tools::RECEIPT_BYTES && list.len() < 128,
+                    "MCP catalog exceeds 128 tools or 64 KiB."
                 );
                 list.push(item);
             }
@@ -369,14 +380,27 @@ pub(super) async fn call(
     args: &Value,
 ) -> Result<Output> {
     let name = string(args, "server")?;
-    let command = servers.get(name).context("unknown MCP server")?;
-    if let Some(tool) = args.get("tool") {
-        let tool = tool.as_str().context("invalid tool name")?;
+    let command = servers
+        .get(name)
+        .context("Unknown MCP server. Choose a server listed in the tool schema.")?;
+    // Validate before borrowing a connection. A malformed local call
+    // cannot have changed remote state or invalidated the tool catalog.
+    if args.get("tool").is_some() {
+        let tool = string(args, "tool")?;
+        ensure!(
+            args.get("arguments").is_none_or(Value::is_object),
+            "Supply MCP arguments as a JSON object."
+        );
         ensure!(
             connections
                 .get(name)
                 .is_some_and(|c| c.names.contains(tool)),
-            "list this server's tools first"
+            "Unknown MCP tool. To list this server's tools, supply only server."
+        );
+    } else {
+        ensure!(
+            args.get("arguments").is_none(),
+            "Supply tool with arguments, or only server to list tools."
         );
     }
     // Take ownership across awaits. A canceled exchange must never leave a
@@ -394,13 +418,14 @@ pub(super) async fn call(
         Ok::<_, anyhow::Error>(result)
     })
     .await
-    .context("MCP timeout")
+    .context("MCP timed out after 45 seconds.")
     .and_then(|r| r);
     result.map_err(|error| {
+        let reason = super::tools::problem(&error);
         if action {
-            anyhow::anyhow!("MCP call failed. Verify any effects before retrying. {error}")
+            anyhow::anyhow!("{reason} Verify any effects before retrying.")
         } else {
-            anyhow::anyhow!("MCP tool discovery failed. {error}")
+            anyhow::anyhow!("MCP discovery failed. {reason}")
         }
     })
 }

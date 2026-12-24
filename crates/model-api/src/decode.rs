@@ -150,7 +150,10 @@ impl Decoder {
     }
 
     fn begin_call(&mut self, id: &Value, name: &Value) -> Result<&mut ToolCall> {
-        ensure!(self.batch.calls.len() < MAX_CALLS, "too many tool calls");
+        ensure!(
+            self.batch.calls.len() < MAX_CALLS,
+            "Tool batch exceeds {MAX_CALLS} calls. Batch rejected."
+        );
         let mut call = ToolCall::default();
         append(&mut call.id, id, 512)?;
         append(&mut call.name, name, 128)?;
@@ -161,21 +164,27 @@ impl Decoder {
         // Do not deliver a valid prefix of a malformed or truncated batch.
         // A duplicate ID would make a later result ambiguous on replay.
         let mut ids = HashSet::with_capacity(self.batch.calls.len());
-        for call in &self.batch.calls {
+        for (index, call) in self.batch.calls.iter().enumerate() {
             ensure!(
                 !call.id.is_empty() && !call.name.is_empty(),
-                "incomplete tool identity"
+                "calls[{index}] needs a tool name and call ID. Batch rejected."
             );
-            ensure!(ids.insert(&call.id), "duplicate tool call ID");
+            ensure!(
+                ids.insert(&call.id),
+                "calls[{index}] repeats a tool call ID. Batch rejected."
+            );
             ensure!(
                 call.arguments.len() <= 256 << 10,
-                "oversized tool arguments"
+                "calls[{index}] arguments exceed 256 KiB. Batch rejected."
             );
-            let args: Value =
-                serde_json::from_str(&call.arguments).context("invalid function arguments")?;
+            // Keep the slot and JSON location, never the argument text.
+            // This is a protocol failure before any native call is admitted.
+            let args: Value = serde_json::from_str(&call.arguments).map_err(|e|
+                anyhow::anyhow!("calls[{index}] has invalid JSON arguments at line {}, column {}. Batch rejected.",
+                    e.line(), e.column()))?;
             ensure!(
                 args.is_object(),
-                "expected an object for function arguments"
+                "calls[{index}] arguments must be a JSON object. Batch rejected."
             );
         }
         self.queue.push_back(Event::Done {

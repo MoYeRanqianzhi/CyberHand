@@ -120,7 +120,7 @@ pub(super) fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args[key]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .with_context(|| format!("expected nonempty {key}"))
+        .with_context(|| format!("Supply {key} as a nonempty string."))
 }
 
 /// Only materialize a workspace when a tool needs it. Verify both new
@@ -206,7 +206,13 @@ fn resolve(
             path.canonicalize()?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && write => {
-            let parent = path.parent().context("missing parent")?.canonicalize()?;
+            let parent = path
+                .parent()
+                .context("missing parent")?
+                .canonicalize()
+                .context(
+                    "Cannot open the parent directory. Choose an existing, accessible directory.",
+                )?;
             parent.join(path.file_name().context("missing file name")?)
         }
         Err(e) => return Err(e.into()),
@@ -340,7 +346,10 @@ const PAGE: usize = 24 * 1024;
 fn offset(args: &Value) -> Result<u64> {
     Ok(args
         .get("offset")
-        .map(|v| v.as_u64().context("expected byte offset"))
+        .map(|v| {
+            v.as_u64()
+                .context("offset must be a nonnegative integer. Use next_offset for the next page.")
+        })
         .transpose()?
         .unwrap_or(0))
 }
@@ -366,8 +375,17 @@ fn text_page(bytes: &[u8], offset: u64) -> Result<Output> {
         Err(_) => bail!("invalid UTF-8 offset or unsupported binary file"),
     };
     ensure!(!text.contains('\0'), "unsupported binary file");
+    // C0 controls can expand to six bytes in JSON. Only advance the
+    // cursor by text actually delivered, including on an escaped last
+    // page. Ordinary UTF-8 needs at most two bytes per source byte.
+    let mut end = text.len();
+    while end * 6 > super::tools::RECEIPT_BYTES - 64
+        && json!(&text[..end]).to_string().len() > super::tools::RECEIPT_BYTES - 64
+    {
+        end = text.floor_char_boundary(end / 2);
+    }
     Ok(Output::data(
-        json!({"text":text,"next_offset":more.then_some(offset + text.len() as u64)}),
+        json!({"text":&text[..end],"next_offset":(more || end < text.len()).then_some(offset + end as u64)}),
     ))
 }
 
@@ -541,7 +559,7 @@ pub(super) fn read(
     );
     let input = if args.get("session").is_some() {
         let id = string(args, "session")?;
-        if !log.file_stem().is_some_and(|stem| stem == id) {
+        if log.file_stem().is_none_or(|stem| stem != id) {
             return child_page(root, log, id, args);
         }
         log.to_str().context("Session path is not UTF-8.")?
@@ -615,15 +633,12 @@ pub(super) fn read(
         return journal_page(regular(&path)?, offset(args)?);
     }
     let file = open_regular(&path, access)?;
-    let hint: Option<Modality> = args
-        .get("modality")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?;
-    ensure!(
-        !matches!(hint, Some(Modality::LiveAudio | Modality::LiveVideo)),
-        "live streams cannot be read as files"
-    );
+    let hint = match args.get("modality") {
+        None => None,
+        Some(v) if v == "audio" => Some(Modality::Audio),
+        Some(v) if v == "video" => Some(Modality::Video),
+        Some(_) => bail!("Use audio or video for modality, or omit it for automatic detection."),
+    };
     let mime = Part::file_mime(&path, hint);
     if mime == "text/plain" {
         return page(file, args);
@@ -645,16 +660,23 @@ pub(super) fn write(root: &Path, access: FileAccess, name: &str, args: &Value) -
     let text = if name == "edit" {
         let content = read_text(open_regular(&path, access)?)?;
         let old = string(args, "old_text")?;
-        let replacement = args["new_text"].as_str().context("missing new_text")?;
+        let replacement = args["new_text"]
+            .as_str()
+            .context("Supply new_text as a string.")?;
+        // A forward iterator skips overlapping candidates. The first
+        // and last position agree only when the edit is unambiguous.
+        let first = content
+            .find(old)
+            .context("old_text was not found. Read the current file and match it exactly.")?;
         ensure!(
-            content.matches(old).count() == 1,
-            "old_text must match exactly once"
+            content.rfind(old) == Some(first),
+            "old_text matches multiple locations. Include more surrounding text."
         );
         content.replacen(old, replacement, 1)
     } else {
         args["content"]
             .as_str()
-            .context("missing content")?
+            .context("Supply content as a string.")?
             .to_owned()
     };
     // Commit in one rename, so cancellation or a short write cannot
@@ -710,6 +732,25 @@ pub(super) fn export(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_do_not_skip_bytes_between_text_pages() -> Result<()> {
+        let source = "\u{0001}\u{0002}\u{0003}界".repeat(5300);
+        let mut text = String::new();
+        loop {
+            let data = text_page(&source.as_bytes()[text.len()..], text.len() as u64)?.data;
+            assert!(data.to_string().len() <= super::super::tools::RECEIPT_BYTES);
+            let part = data["text"].as_str().unwrap();
+            assert!(!part.is_empty());
+            text.push_str(part);
+            if data["next_offset"].is_null() {
+                break;
+            }
+            assert_eq!(data["next_offset"], text.len());
+        }
+        assert_eq!(text, source);
+        Ok(())
+    }
 
     #[test]
     fn journal_read_stops_at_the_last_committed_record() -> Result<()> {

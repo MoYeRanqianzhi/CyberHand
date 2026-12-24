@@ -92,6 +92,13 @@ pub fn reserved_output(client: &Client) -> Result<Option<u32>> {
     budget.output_limit(budget.threshold())
 }
 
+/// A host can reject an oversized manual checkpoint while the model
+/// still has a chance to shorten it. Use the same UTF-8 budget as the
+/// summarizer, including the smaller reserve on short context windows.
+pub fn summary_bytes(context_window: Option<u64>) -> usize {
+    Budget::from_window(context_window).summary_bytes()
+}
+
 pub(super) struct Budget {
     window: u64,
     declared: bool,
@@ -101,13 +108,17 @@ pub(super) struct Budget {
 
 impl Budget {
     pub fn new(client: &Client) -> Self {
+        Self::from_window(client.context_window())
+    }
+
+    fn from_window(context_window: Option<u64>) -> Self {
         // Use Pi's default reserve and recent-history target on large
         // windows. Scale them down on small local deployments so neither
         // allocation can consume the whole window.
-        let window = client.context_window().unwrap_or(65_536);
+        let window = context_window.unwrap_or(65_536);
         Self {
             window,
-            declared: client.context_window().is_some(),
+            declared: context_window.is_some(),
             reserve: (window / 4).clamp(1, 16_384),
             keep: (window / 3).clamp(1, 20_000),
         }
@@ -119,6 +130,10 @@ impl Budget {
 
     pub fn summary_limit(&self) -> u32 {
         (self.reserve / 2).max(1) as u32
+    }
+
+    fn summary_bytes(&self) -> usize {
+        (self.summary_limit() as usize * 4).min(32 << 10)
     }
 
     pub fn output_limit(&self, input: u64) -> Result<Option<u32>> {
@@ -559,10 +574,9 @@ impl Transcript {
         let supplied = matches!(trigger, Trigger::Manual(Compact::Summary(_)));
         if let Trigger::Manual(Compact::Summary(value)) = trigger {
             ensure!(
-                !value.trim().is_empty()
-                    && value.len() <= 32 << 10
-                    && estimate(&value) <= u64::from(budget.summary_limit()),
-                "invalid compaction summary"
+                !value.trim().is_empty() && value.len() <= budget.summary_bytes(),
+                "Supply a nonempty summary of at most {} bytes.",
+                budget.summary_bytes()
             );
             summary = value;
         } else if shorten {
@@ -617,7 +631,7 @@ impl Transcript {
                     &instructions,
                     &input,
                     &messages,
-                    (budget.summary_limit() as usize * 4).min(32 << 10),
+                    budget.summary_bytes(),
                     &mut usage,
                 )
                 .await;

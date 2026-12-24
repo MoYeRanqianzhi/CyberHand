@@ -2,10 +2,168 @@
 //! Tool names are fixed. An MCP server cannot replace a local function.
 use super::{Host, Output, Part, UnsupportedModality, files, mcp, shell, web};
 use crate::config::FileAccess;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::{Runtime, schedule};
 use cyberhand_model_api::{Tool, ToolCall};
 use serde_json::{Value, json};
+
+/// The transport has already checked that every call is a JSON object.
+/// Keep typed field errors local. Parser messages can quote command
+/// text or credentials supplied in an unexpected field.
+pub(super) fn decode<T: serde::de::DeserializeOwned>(
+    call: &ToolCall,
+    fields: &'static str,
+) -> Result<T> {
+    serde_json::from_str(&call.arguments).context(fields)
+}
+
+/// These tools consume JSON directly. Enforce their closed schemas
+/// before a misspelled field can turn an intended partial operation
+/// into a write, a new web request or a different MCP invocation.
+fn arguments(call: &ToolCall) -> Result<Value> {
+    let args: Value = decode(call, "Supply arguments as a JSON object.")?;
+    let allowed: &[&str] = match call.name.as_str() {
+        "read" => &["path", "session", "offset", "modality"],
+        "write" => &["path", "content"],
+        "edit" => &["path", "old_text", "new_text"],
+        "websearch" => &["query"],
+        "webfetch" => &["url", "offset"],
+        "mcp" => &["server", "tool", "arguments"],
+        _ => return Ok(args),
+    };
+    ensure!(
+        args.as_object()
+            .is_some_and(|object| object.keys().all(|k| allowed.contains(&k.as_str()))),
+        "Unexpected field. Accepted fields are {}.",
+        allowed.join(", ")
+    );
+    Ok(args)
+}
+
+/// Only the outer diagnostic belongs in a tool receipt. A contextual
+/// error already explains the operation, whereas an unwrapped OS error
+/// can be localized and a transport error can include a private URL.
+pub(super) fn problem(error: &anyhow::Error) -> String {
+    let outer: &(dyn std::error::Error + 'static) = error.as_ref();
+    if let Some(io) = outer.downcast_ref::<std::io::Error>() {
+        use std::io::ErrorKind::*;
+        return match io.kind() {
+            NotFound => "Path not found. Check the file and its parent directory.",
+            PermissionDenied => "Access denied. Check permissions or use a different path.",
+            AlreadyExists => "The destination already exists. Choose a different path.",
+            InvalidData => "Invalid file data. Text files must be UTF-8.",
+            InvalidInput => "Invalid path or input. Check the supplied values.",
+            NotADirectory => "A path component is not a directory.",
+            IsADirectory => "Expected a file, received a directory.",
+            StorageFull => "Storage is full. No space is available for this operation.",
+            UnexpectedEof => "The file ended during the read. Check whether it changed.",
+            _ => {
+                return format!(
+                    "I/O error ({:?}). Check the target and its availability.",
+                    io.kind()
+                );
+            }
+        }
+        .into();
+    }
+    if let Some(e) = outer.downcast_ref::<reqwest::Error>() {
+        return if e.is_timeout() {
+            "The network request timed out."
+        } else if e.is_connect() {
+            "Connection failed. Check the host and network availability."
+        } else {
+            "The network request failed. Check the endpoint and response format."
+        }
+        .into();
+    }
+    if outer.is::<serde_json::Error>() {
+        return "Invalid JSON data. Check the required fields and types.".into();
+    }
+    if outer.is::<tokio::task::JoinError>() {
+        return "The worker exited unexpectedly. Check for partial results before retrying.".into();
+    }
+    // Even an embedded host can supply an empty or multiline diagnostic.
+    // Keep the first useful line, with a hard bound on the model's prompt.
+    let message = error.to_string();
+    let line = message
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("No result was returned. Verify the target before retrying.");
+    if line.len() > 320 {
+        format!("{}…", &line[..line.floor_char_boundary(317)])
+    } else {
+        line.to_owned()
+    }
+}
+
+pub(super) const RECEIPT_BYTES: usize = 64 << 10;
+
+/// A truncated JSON string can lose a trailing failure or task ID and
+/// become impossible to parse. Keep the control fields first, then fit
+/// payloads at UTF-8 or whole-item boundaries. Paged tools calculate
+/// their own limit before advancing their byte cursor.
+pub(super) fn render(data: Value) -> String {
+    let raw = data.to_string();
+    if raw.len() <= RECEIPT_BYTES {
+        return raw;
+    }
+    drop(raw);
+    let Value::Object(mut fields) = data else {
+        return json!({"truncated":true,"error":"Result exceeds 64 KiB. Request a smaller result."}).to_string();
+    };
+    let mut out = json!({"truncated":true});
+    if fields.get("tool").and_then(Value::as_str) == Some("subagent") {
+        out["hint"] = json!("Use read with session for the full report.");
+    }
+    // IDs and codes must remain exact. Drop an oversized field from an
+    // external tool rather than creating a plausible but invalid handle.
+    let mut remaining = RECEIPT_BYTES - out.to_string().len();
+    for key in [
+        "error",
+        "error_code",
+        "status",
+        "tool",
+        "id",
+        "session",
+        "session_log",
+        "pointer_id",
+        "executed",
+        "failed_index",
+        "display_size",
+        "exit_code",
+        "completed",
+        "timeout_s",
+    ] {
+        if let Some(value) = fields.remove(key) {
+            let size = key.len() + 4 + value.to_string().len();
+            if size <= remaining.min(4096) {
+                remaining -= size;
+                out[key] = value;
+            }
+        }
+    }
+    for (key, mut value) in fields {
+        if key == "truncated" || out.get(&key).is_some() {
+            continue;
+        }
+        let overhead = json!(key).to_string().len() + 2;
+        while overhead < remaining {
+            let size = overhead + value.to_string().len();
+            if size <= remaining {
+                remaining -= size;
+                out[key] = value;
+                break;
+            }
+            match &mut value {
+                Value::String(s) if !s.is_empty() => s.truncate(s.floor_char_boundary(s.len() / 2)),
+                Value::Array(a) if !a.is_empty() => a.truncate(a.len() / 2),
+                _ => break,
+            }
+        }
+    }
+    out.to_string()
+}
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Tool {
     Tool {
@@ -93,8 +251,8 @@ impl super::prompt::Setup<'_> {
             ),
             tool(
                 "read",
-                "Read a file, directory, listed skill or session log. Supply exactly one of path or session. Logs show speech metadata. To hear a recording in your own session, use modality audio and its event ID as offset.",
-                json!({"path":file_path,
+                "Read text, images, audio, video, directories, skills or session logs. Supply path or session, never both. For speech in your own log, use modality audio and the event ID as offset.",
+                json!({"path":{"type":"string","description":if restricted {"Workspace path, listed skill or authorized session log."} else {"Absolute path or path relative to the session workspace."}},
                     "session":{"type":"string","description":"Your session UUID or a direct child's session UUID. Reads the JSONL history, including archived events. Omit path."},
                     "offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
                 &[],
@@ -284,7 +442,7 @@ impl Host {
                 if pair {
                     let second = match &result {
                         Ok(out) => Ok(Output::data(out.data.clone())),
-                        Err(error) => Err(anyhow::anyhow!(error.to_string())),
+                        Err(error) => Err(anyhow::anyhow!(problem(error))),
                     };
                     vec![result, second]
                 } else {
@@ -331,7 +489,8 @@ impl Host {
         // not leave earlier parts of the same tool result in the prompt.
         if start + out.media.len() > 63 {
             out.media.clear();
-            out.data["error"] = json!("too many media items in one observation");
+            out.data["error"] =
+                json!("At most 63 media items fit in one turn. Request fewer items.");
             return;
         }
         for (index, media) in std::mem::take(&mut out.media).into_iter().enumerate() {
@@ -366,7 +525,7 @@ impl Host {
                     // before enqueueing media that could poison every retry.
                     if let Err(error) = Part::validate(std::slice::from_ref(&part), model) {
                         self.next_media.truncate(start);
-                        out.data["error"] = json!(error.to_string());
+                        out.data["error"] = json!(problem(&error));
                         return;
                     }
                     remaining -= part.byte_len();
@@ -374,7 +533,7 @@ impl Host {
                 }
                 Err(error) => {
                     self.next_media.truncate(start);
-                    out.data["error"] = json!(error.to_string());
+                    out.data["error"] = json!(problem(&error));
                     return;
                 }
             }
@@ -382,11 +541,11 @@ impl Host {
     }
 
     async fn exclusive(&mut self, call: &ToolCall) -> Result<Output> {
-        let mut args: Value = serde_json::from_str(&call.arguments)?;
+        let mut args = arguments(call)?;
         let background = if call.name == "shell" {
             args.as_object_mut()
                 .and_then(|a| a.remove("background"))
-                .map(serde_json::from_value::<bool>)
+                .map(|v| v.as_bool().context("background must be true or false."))
                 .transpose()?
                 .unwrap_or(false)
         } else {
@@ -407,7 +566,7 @@ impl Host {
                 let work = shell::start(program, &env.root, env.harness, args)?;
                 Ok(self.launch("shell", background, None, work)?.result().await)
             }
-            "mcp" => {
+            "mcp" if !env.config.agent.mcp.is_empty() => {
                 mcp::call(
                     &env.config.agent.mcp,
                     &env.mcp_retirement,
@@ -417,12 +576,12 @@ impl Host {
                 )
                 .await
             }
-            _ => bail!("unavailable tool or invalid control call"),
+            _ => bail!("Tool unavailable in this session. Choose a listed tool."),
         }
     }
 
     async fn independent(&self, call: &ToolCall) -> Result<Output> {
-        let args: Value = serde_json::from_str(&call.arguments)?;
+        let args = arguments(call)?;
         let env = &self.env;
         match call.name.as_str() {
             "webfetch" => {
@@ -448,7 +607,66 @@ impl Host {
             "edit" | "write" => {
                 files::write(&env.root, env.config.agent.file_access, &call.name, &args)
             }
-            _ => bail!("unavailable tool or invalid control call"),
+            _ => bail!("Search unavailable as a local tool. Use a listed retrieval tool."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_receipts_keep_job_identity_and_failure_details() -> Result<()> {
+        let body = "测\n\u{0001}\"".repeat(24_000);
+        for data in [
+            json!({"tool":"subagent","status":"error","id":"task","session":"child",
+                "session_log":"child.jsonl","message":body,"error":"Model request failed."}),
+            json!({"tool":"shell","id":"task","status":"failed","exit_code":1,
+                "stderr":body,"stdout":body,"error":"Shell command failed."}),
+            json!({"tool":"computer_use","id":"task","status":"error","error_code":"invalid_action",
+                "executed":3,"failed_index":3,"results":vec!["测";30_000],"error":"Check actions[3]."}),
+        ] {
+            let raw = render(data.clone());
+            assert!(raw.len() <= RECEIPT_BYTES);
+            let parsed: Value = serde_json::from_str(&raw)?;
+            assert_eq!(parsed["truncated"], true);
+            for key in [
+                "tool",
+                "id",
+                "status",
+                "error",
+                "error_code",
+                "executed",
+                "failed_index",
+                "session",
+                "session_log",
+                "exit_code",
+            ] {
+                assert_eq!(parsed[key], data[key]);
+            }
+            for key in ["message", "stderr", "stdout"] {
+                if let Some(text) = data[key].as_str() {
+                    let prefix = parsed[key].as_str().unwrap();
+                    assert!(!prefix.is_empty() && text.starts_with(prefix));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_are_one_bounded_line_and_preserve_context() {
+        assert_eq!(
+            problem(&anyhow::anyhow!("\n Reason\nprivate detail")),
+            "Reason"
+        );
+        assert!(!problem(&anyhow::anyhow!(" ")).is_empty());
+        assert!(problem(&anyhow::anyhow!("界".repeat(2048))).len() <= 320);
+        let e = serde_json::from_str::<bool>("\"private\"").unwrap_err();
+        assert_eq!(
+            problem(&anyhow::Error::new(e).context("Use a boolean.")),
+            "Use a boolean."
+        );
     }
 }

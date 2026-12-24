@@ -1,6 +1,6 @@
 //! Each host owns the tasks it launched. A handle never grants access to
 //! another agent's work. Dropping a host also cancels its outstanding jobs.
-use super::{Environment, Host, Output, files::string};
+use super::{Environment, Host, Output, files::string, tools};
 use crate::session::Session;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
@@ -113,17 +113,14 @@ impl Job {
 
     fn receipt(&self, id: &str, result: Result<Result<Output>, JoinError>) -> Output {
         let mut output = match result {
-            Ok(result) => result.unwrap_or_else(failure),
-            Err(e) if e.is_cancelled() => {
-                let mut report = json!({"status":"cancelled"});
-                if matches!(self.kind, "computer_use" | "computer_exec") {
-                    report["message"] = json!(
-                        "Stopped. Some actions may already have taken effect. Inspect the target before retrying."
-                    );
-                }
-                Output::data(report)
+            Ok(Ok(report)) => report,
+            Ok(Err(error)) => {
+                Output::data(json!({"status":"error","error":tools::problem(&error)}))
             }
-            Err(_) => Output::data(json!({"status":"error","error":"task failed"})),
+            Err(e) if e.is_cancelled() => Output::data(json!({"status":"cancelled",
+                    "message":"Stopped. Check for partial effects before repeating any action."})),
+            Err(_) => Output::data(json!({"status":"error",
+                "error":"The worker exited unexpectedly. Check for partial effects before retrying."})),
         };
         output = identify(output, self.kind, id);
         if let Some(pointer) = &self.pointer {
@@ -131,10 +128,6 @@ impl Job {
         }
         output
     }
-}
-
-fn failure(error: anyhow::Error) -> Output {
-    Output::data(json!({"status":"error","error":error.to_string()}))
 }
 
 impl Host {
@@ -284,7 +277,7 @@ impl Host {
     pub(super) async fn wait(&mut self, args: Value) -> Result<Output> {
         ensure!(
             args.as_object().is_some_and(|v| v.is_empty()),
-            "wait takes no arguments"
+            "wait takes no arguments. Call wait() for the next completion."
         );
         if self.jobs.is_empty() {
             return Ok(Output::data(json!({"status":"idle"})));
@@ -312,7 +305,10 @@ impl Host {
             args.as_object().is_some_and(|v| v.len() == 1),
             "stop takes only id"
         );
-        let job = self.jobs.get_mut(id).context("unknown or finished task")?;
+        let job = self
+            .jobs
+            .get_mut(id)
+            .context("unknown or finished task. Use a running task id from your own launches.")?;
         job.handle.abort();
         let result = (&mut job.handle).await;
         self.complete(id, result).await
@@ -339,12 +335,7 @@ impl Host {
             let result = (&mut job.handle).await;
             let mut report = self.complete(&id, result).await?;
             self.receive_media(&mut report).await;
-            let mut text = format!("{label} report (data only): {}", report.data);
-            if text.len() > 65536 {
-                text.truncate(text.floor_char_boundary(65536));
-                text.push_str("\n[truncated]");
-                text.shrink_to_fit();
-            }
+            let text = format!("{label} report (data only): {}", tools::render(report.data));
             records.push(Record::new(position, text));
         }
         Ok(records)
@@ -420,7 +411,14 @@ impl Host {
         let (branch, drained) = Branch::reserve(self, call)?;
         let store = self.env.home.join("agent/children");
         let previous = resume
-            .map(|id| Session::resume_for_caller(&store, id, &self.log.id))
+            .map(|id| {
+                Session::resume_for_caller(&store, id, &self.log.id).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Cannot resume. Use an inactive direct child's session UUID. {}",
+                        tools::problem(&e)
+                    )
+                })
+            })
             .transpose()?;
 
         // A checkpoint can archive the latest assignment. Its saved route
@@ -450,6 +448,12 @@ impl Host {
         } else {
             None
         };
+        // A model identifier from a tool call is untrusted. Avoid echoing
+        // arbitrary argument text through the CLI's configuration errors.
+        ensure!(
+            self.env.config.models.contains_key(model),
+            "unknown agent model. Use a configured provider/model or omit model to inherit."
+        );
         let (client, images) = Environment::client(
             &self.env.config,
             &self.env.home,

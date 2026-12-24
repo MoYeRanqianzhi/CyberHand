@@ -122,8 +122,13 @@ pub(super) fn start(
     harness: bool,
     args: Value,
 ) -> Result<impl Future<Output = Result<Output>> + use<>> {
-    let args: Args = serde_json::from_value(args)?;
-    ensure!(!args.command.trim().is_empty(), "missing command");
+    let args: Args = serde_json::from_value(args).context(
+        "Supply command as a string. Optional fields are background (boolean) and timeout_s (integer 1 to 4294967295)."
+    )?;
+    ensure!(
+        !args.command.trim().is_empty(),
+        "Supply a nonempty shell command."
+    );
     let dir = workspace(root)?;
     let seconds = args.timeout_s.get();
     let deadline = Instant::now() + Duration::from_secs(seconds.into());
@@ -143,13 +148,20 @@ pub(super) fn start(
     // Tool receipts render the outer error. Include the OS detail there
     // to distinguish a missing executable, a policy denial and a job error
     // without echoing a potentially private command line.
-    let mut child = command
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("cannot start shell {}: {e}", program.display()))?;
+    let mut child = command.spawn().map_err(|e| {
+        let code = e
+            .raw_os_error()
+            .map(|n| format!(", OS code {n}"))
+            .unwrap_or_default();
+        anyhow::anyhow!(
+            "Shell did not start ({:?}{code}). Check the interpreter and execution permissions.",
+            e.kind()
+        )
+    })?;
     let group = platform::Group::attach(&child).map_err(|e| {
         anyhow::anyhow!(
-            "cannot manage shell process tree for {}: {e:#}",
-            program.display()
+            "Cannot track the shell process tree. Check for partial effects. {}",
+            super::tools::problem(&e)
         )
     })?;
     Ok(async move {
@@ -158,8 +170,13 @@ pub(super) fn start(
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let run = async move {
-            let (out, err) = tokio::try_join!(collect(stdout), collect(stderr))?;
-            let status = child.wait().await?;
+            let ((out, cut_out), (err, cut_err)) =
+                tokio::try_join!(collect(stdout), collect(stderr)).context(
+                    "Shell output was interrupted. Check for partial effects before retrying.",
+                )?;
+            let status = child.wait().await.context(
+                "Shell exit status unavailable. Check for partial effects before retrying.",
+            )?;
             group.finished();
             // A successful spawn and complete output do not imply command
             // success. Report the native exit code to both the model and
@@ -167,6 +184,9 @@ pub(super) fn start(
             let mut data = json!({
                 "status":"done","exit_code":status.code(),"stdout":out,"stderr":err
             });
+            if cut_out || cut_err {
+                data["truncated"] = json!(true);
+            }
             if !status.success() {
                 data["status"] = json!("failed");
                 data["error"] = json!(format!("Shell command failed ({status})"));
@@ -176,7 +196,8 @@ pub(super) fn start(
         match timeout_at(deadline, run).await {
             Ok(result) => result,
             Err(_) => Ok(Output::data(json!({
-                "status":"timeout","error":"shell timed out","timeout_s":seconds
+                "status":"timeout","timeout_s":seconds,
+                "error":"Shell timed out. Check for partial effects before using a larger timeout_s."
             }))),
         }
     })
@@ -184,17 +205,20 @@ pub(super) fn start(
 
 // Always drain the pipes, even after reaching the retained byte budget.
 // Stopping a reader at the limit would deadlock a verbose child.
-async fn collect(mut reader: impl AsyncRead + Unpin) -> Result<String> {
+async fn collect(mut reader: impl AsyncRead + Unpin) -> Result<(String, bool)> {
     let mut bytes = Vec::new();
+    let mut truncated = false;
     let mut buf = [0u8; 4096];
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        bytes.extend_from_slice(&buf[..n.min(16384 - bytes.len())]);
+        let kept = n.min(16384 - bytes.len());
+        truncated |= kept < n;
+        bytes.extend_from_slice(&buf[..kept]);
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 #[cfg(unix)]

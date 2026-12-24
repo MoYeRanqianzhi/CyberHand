@@ -291,7 +291,7 @@ impl std::fmt::Display for InvalidAction {
 
 pub(super) fn rejected(error: &anyhow::Error) -> Value {
     let mut result = json!({"status":"rejected","error_code":"desktop_request_rejected",
-        "error":error.to_string(),"executed":0});
+        "error":super::tools::problem(error),"executed":0});
     if let Some(InvalidAction(index, _)) = error.downcast_ref::<InvalidAction>() {
         result["error_code"] = json!("invalid_action");
         result["failed_index"] = json!(index);
@@ -346,7 +346,9 @@ fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
             }
             "list-displays" => Action::ListDisplays,
             "pointer" => Action::Pointer,
-            _ => bail!("unknown observation"),
+            _ => bail!(
+                "Unknown observe value. Choose from the listed observations or omit observe for actions only."
+            ),
         };
         ops.push(observation);
     }
@@ -447,8 +449,10 @@ impl Host {
                 !self.env.config.exec.model.is_empty(),
                 "execution model unavailable"
             );
-            let d: Delegate = serde_json::from_str(&call.arguments)
-                .context("Invalid computer_exec request. Check task, input and target fields. No actions ran.")?;
+            let d: Delegate = super::tools::decode(
+                call,
+                "Invalid computer_exec fields. Provide task and use accessibility or coordinate for input. No actions ran.",
+            )?;
             pointer = d.pointer_id;
             background = d.background;
             task = d.task;
@@ -464,8 +468,10 @@ impl Host {
             options.app = d.app;
             options.window_id = d.window_id;
         } else {
-            let direct: Direct = serde_json::from_str(&call.arguments)
-                .context("Invalid computer_use request. Check actions, observe and target fields. No actions ran.")?;
+            let direct: Direct = super::tools::decode(
+                call,
+                "Invalid computer_use fields. Check actions, observe and target. Use {at:[x,y],size:[width,height]} for region. No actions ran.",
+            )?;
             batch = actions(&direct, self.images, self.live_observation.is_some())?;
             if direct.observe.as_deref() == Some(LIVE) {
                 live = self.live_observation.clone();
@@ -495,6 +501,20 @@ impl Host {
                 "Only accessibility accepts app or window_id. Use accessibility for a window or omit both for coordinates. No actions ran."
             );
         }
+        ensure!(
+            options
+                .app
+                .iter()
+                .chain(&options.window_id)
+                .all(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.contains('\0')),
+            "Use a nonempty app or window_id from list-windows, or omit both. No actions ran."
+        );
+        ensure!(
+            options.display.as_ref().is_none_or(|s| !s.trim().is_empty()
+                && s.len() <= 256
+                && !s.chars().any(char::is_control)),
+            "Use a display ID from list-displays, or omit display. No actions ran."
+        );
         let kind = if delegate {
             "computer_exec"
         } else {

@@ -2512,6 +2512,152 @@ async fn read_rejects_unsupported_formats_and_paginates_at_utf8_boundaries() -> 
 }
 
 #[tokio::test]
+async fn invalid_tool_calls_explain_the_repair_without_echoing_arguments() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["tool errors"], None).await?;
+    let first = p.request().await?;
+    let workspace = first.workspace();
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("note"), "aaa")?;
+    // Inspect only tool messages. The provider also receives its own
+    // original assistant calls as part of the stable conversation prefix.
+    let cases = [
+        ("read", json!({"path":"private-value"}), "Path not found"),
+        (
+            "read",
+            json!({"path":"note","modality":"private-value"}),
+            "audio or video",
+        ),
+        (
+            "write",
+            json!({"path":"note","content":"private-value","append":true}),
+            "Accepted fields",
+        ),
+        (
+            "edit",
+            json!({"path":"note","old_text":"aa","new_text":"private-value"}),
+            "multiple locations",
+        ),
+        (
+            "edit",
+            json!({"path":"note","old_text":"private-value","new_text":""}),
+            "not found",
+        ),
+        (
+            "shell",
+            json!({"command":"echo unintended > unwanted","private-value":true}),
+            "timeout_s",
+        ),
+        (
+            "shell",
+            json!({"command":"echo unintended > unwanted","background":"private-value"}),
+            "true or false",
+        ),
+        (
+            "computer_use",
+            json!({"actions":[{"type":"private-value"}]}),
+            "actions[0]",
+        ),
+        (
+            "computer_exec",
+            json!({"task":"private-value","input":"private-value"}),
+            "accessibility",
+        ),
+        ("webfetch", json!({"url":"private-value"}), "HTTP(S)"),
+        (
+            "subagent",
+            json!({"action":"start","task":"test","model":"private-value"}),
+            "provider/model",
+        ),
+        ("wait", json!({"id":"private-value"}), "no arguments"),
+        ("stop", json!({"id":"private-value"}), "running task id"),
+        ("unknown", json!({}), "listed tool"),
+    ];
+    let calls: Vec<_> = cases
+        .iter()
+        .map(|(name, args, _)| (*name, args.clone()))
+        .collect();
+    first.calls(&calls).await?;
+    let mut r = p.request().await?;
+    let outputs: Vec<_> = r.items().iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(outputs.len(), cases.len());
+    for (item, (name, _, hint)) in outputs.iter().zip(&cases) {
+        let output: Value = serde_json::from_str(item["content"].as_str().unwrap())?;
+        let error = output["error"].as_str().unwrap();
+        assert!(
+            error.contains(hint) && error.len() <= 320 && !error.contains("private-value"),
+            "{name}: {error}"
+        );
+    }
+    assert_eq!(fs::read_to_string(workspace.join("note"))?, "aaa");
+    assert!(!workspace.join("unwanted").exists());
+    for (args, hint) in [
+        (json!({"completed":true,"text":" "}), "nonempty text"),
+        (
+            json!({"completed":true,"text":"ok","files":["note","private-value"]}),
+            "files[1]",
+        ),
+        (json!({"completed":"private-value","text":"ok"}), "boolean"),
+    ] {
+        r.calls(&[("handoff", args)]).await?;
+        r = p.request().await?;
+        let report = r.last()?;
+        assert!(report["error"].as_str().unwrap().contains(hint), "{report}");
+        assert!(!report.to_string().contains("private-value"));
+    }
+    r.handoff("done").await?;
+    assert!(
+        !p.history(&end(proc, true).await?)?
+            .contains("private-value")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_protocol_batch_identifies_the_call_without_running_its_prefix() -> Result<()> {
+    let p = Peer::new().await?;
+    let proc = p.start(&["invalid batch"], None).await?;
+    let r = p.request().await?;
+    let workspace = r.workspace();
+    r.calls(&[
+        ("write", json!({"path":"unexpected","content":"x"})),
+        ("handoff", json!([true, "private-value"])),
+    ])
+    .await?;
+    let report = end(proc, false).await?;
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("calls[1]") && error.contains("JSON object"),
+        "{report}"
+    );
+    assert!(!error.contains("private-value") && !workspace.join("unexpected").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn over_budget_manual_summary_is_recoverable_in_the_same_turn_loop() -> Result<()> {
+    let p = Peer::new().await?;
+    p.write(
+        "models.json",
+        json!({"providers":{"local":{"base_url":p.url(),"models":[
+            {"id":"main","context_window":32768},{"id":"limited","input":["text","image"]}
+        ]}}}),
+    )?;
+    let proc = p.start(&["short window"], None).await?;
+    p.request()
+        .await?
+        .calls(&[("compact", json!({"summary":"s".repeat(16385)}))])
+        .await?;
+    let r = p.request().await?;
+    assert!(r.last()?["error"].as_str().unwrap().contains("16384 bytes"));
+    r.handoff("continued").await?;
+    let report = end(proc, true).await?;
+    assert_eq!(report["message"], "continued");
+    assert_eq!(report["compactions"], 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn ambiguous_targets_are_rejected_before_opening_the_desktop() -> Result<()> {
     let peer = Peer::new().await?;
     let proc = peer.start(&["inspect a window"], None).await?;
