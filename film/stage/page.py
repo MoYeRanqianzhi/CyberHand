@@ -8,6 +8,7 @@ WAKE = 360
 
 def build(stage):
     t = stage.t
+    stage.close = range(WAKE, stage.length)
     pearl.set_up(stage)
     tip = stage.cue("tip")
     close = stage.cue("close")

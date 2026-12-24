@@ -18,6 +18,7 @@ LINE = 4.2  # height of the writing over the floor
 def build(stage):
     t = stage.t
     studio(stage, "night", 0.9, seen=(0, 0, 0))
+    stage.close = range(BLOCK - 5, stage.length)
     points, when, count = stage.cue("points"), stage.cue("when"), stage.cue("count")
     cuts = np.concatenate([[0], np.cumsum(count)])
     strokes = [(points[a:b], when[a:b]) for a, b in zip(cuts, cuts[1:]) if b - a > 1]
@@ -127,7 +128,9 @@ def build(stage):
     key.parent = whole
     cap = add("KeyCap", keycap("craftkey", w=1.9), key, paint("KeyCap", (0.90, 0.91, 0.97), rough=0.4, spec=0.2, emit=0.5))
     cap.location = (0, 0, -0.45)
-    legend(cap, "craftesc", stage.words("office")["esc"], (0, 0, 0.905), ink(stage, "CraftInk", (0.03, 0.03, 0.07), (0.30, 0.62, 1.0), 0 * t + 0.0))
+    # This cap is narrower than the one in "esc", so its dish climbs sooner.
+    # The type has to float a little higher or both ends sink into the key.
+    legend(cap, "craftesc", stage.words("office")["esc"], (0, 0, 0.938), ink(stage, "CraftInk", (0.03, 0.03, 0.07), (0.30, 0.62, 1.0), 0 * t + 0.0))
     fly(key, "key", (2.35, 1.80, 0.35), 0.86, 3.4, (22, -10, 14), (-40, -80, 30))
     # The crew files in last and lines up in two rows of five.
     for i, hue in enumerate(palette.AGENTS):

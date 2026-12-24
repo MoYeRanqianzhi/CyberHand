@@ -74,9 +74,9 @@ if __name__ == "__main__":
 
     r = stage.scene.render
     r.resolution_percentage = a.scale
+    c = stage.scene.cycles
     if a.samples:
-        stage.scene.cycles.samples = a.samples
-        stage.scene.cycles.adaptive_min_samples = min(16, a.samples)
+        c.adaptive_min_samples = min(16, a.samples)
     r.image_settings.file_format = "OPEN_EXR"
     r.image_settings.color_mode = "RGB"
     r.image_settings.color_depth = "16"
@@ -97,6 +97,10 @@ if __name__ == "__main__":
         # A finished file means this frame survived an interrupted run.
         if path.exists() and path.stat().st_size:
             continue
+        # After denoising, 64 samples differ from 128 by less than one level
+        # in 255 and take half the time. Behind thick glass that is not
+        # enough: small type smears and the edges fray.
+        c.samples, c.adaptive_threshold = (a.samples, 0.03) if a.samples else (192, 0.012) if f in stage.close else (64, 0.03)
         stage.scene.frame_set(f)
         r.filepath = str(path.with_name(f"~{f:04d}.exr"))
         t0 = time.time()

@@ -41,6 +41,9 @@ class Stage:
         # One extra frame on each side keeps the shutter open past the cut.
         self.t = np.arange(-1, self.length + 1)
         self.rigs = []
+        # Frames on which glass is so near that every ripple shows. They get
+        # three times the light paths, see film/stage/run.py.
+        self.close = range(0)
         CUTS.clear()
         bpy.ops.wm.read_factory_settings(use_empty=True)
         prefs = bpy.context.preferences.addons["cycles"].preferences
@@ -59,11 +62,8 @@ class Stage:
         s.view_settings.view_transform = "Standard"
         c = s.cycles
         c.device = "GPU"
-        # Against 128 samples this differs by less than one level in 255
-        # after denoising, and takes half the time.
-        c.samples = 64
+        # The number of samples is set for each frame in film/stage/run.py.
         c.use_adaptive_sampling = True
-        c.adaptive_threshold = 0.03
         c.adaptive_min_samples = 16
         c.use_denoising = True
         c.denoiser = "OPENIMAGEDENOISE"

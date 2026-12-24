@@ -39,6 +39,7 @@ def beam(name, points, width, color, strength, stage, reach, fade=None, halo=8.0
 
 def build(stage):
     t = stage.t
+    stage.close = range(stage.length)
     studio(stage, "night", 0.85, seen=(0, 0, 0))
     upright = quat("x", 0 * t + radians(90))
     scale = 3.3

@@ -9,6 +9,7 @@ TAG, OPEN, URL, TAP = 120, 240, 300, 420
 
 def build(stage):
     t = stage.t
+    stage.close = range(110)
     pearl.set_up(stage, 0.52)
     art = CACHE / "art" / f"end-{stage.lang}"
     scale = 1.75
