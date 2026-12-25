@@ -244,7 +244,18 @@ pub struct Window {
     _physical: PhysicalPixels,
 }
 
+// A drawing can outlive the command that created it, including when it
+// belongs to an embedded controller in another process. Mark the native
+// surface itself so observers need no title, executable or PID heuristics.
+const OVERLAY_PROPERTY: *const u16 = w!("CyberHand.ComputerUse.Overlay");
+
 impl Window {
+    pub(crate) fn is_overlay(hwnd: HWND) -> bool {
+        // SAFETY: User32 looks up a non-owning property on a window handle.
+        // A disappearing window simply has no property to report.
+        unsafe { GetPropW(hwnd, OVERLAY_PROPERTY) == hwnd }
+    }
+
     pub fn new() -> Result<Self> {
         Self::overlay(w!("CyberHand cursor"))
     }
@@ -277,7 +288,14 @@ impl Window {
                 null_mut(),
                 null(),
             );
-            ensure!(!hwnd.is_null(), "cannot create cursor window");
+            ensure!(!hwnd.is_null(), "cannot create overlay window");
+            // The HWND is a marker, never a pointer to process memory.
+            // Install before showing the window and release it on teardown.
+            if SetPropW(hwnd, OVERLAY_PROPERTY, hwnd) == 0 {
+                let error = std::io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                return Err(error).context("cannot mark overlay window");
+            }
             let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
             Ok(Self {
                 hwnd,
@@ -551,6 +569,7 @@ impl Drop for Window {
         // Restore native visibility on normal exit, broken pipes and errors.
         drop(self.pointer.take());
         unsafe {
+            RemovePropW(self.hwnd, OVERLAY_PROPERTY);
             DestroyWindow(self.hwnd);
         }
     }

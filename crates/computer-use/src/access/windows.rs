@@ -90,9 +90,13 @@ fn window(hwnd: isize) -> Option<(Window, Owner)> {
             return None;
         }
         let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-        // A window on another virtual desktop or a parked overlay may
-        // retain WS_VISIBLE. Neither is a target on the current desktop.
-        if n == 0 || cloak_state(hwnd).is_some_and(|mask| mask != 0) {
+        // A window on another virtual desktop may retain WS_VISIBLE.
+        // Visible ink and agent cursors also have titles, but their input
+        // passes through to the underlying application, even across processes.
+        if n == 0
+            || crate::cursor::Window::is_overlay(hwnd)
+            || cloak_state(hwnd).is_some_and(|mask| mask != 0)
+        {
             return None;
         }
         let mut app = String::new();

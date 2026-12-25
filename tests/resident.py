@@ -128,6 +128,38 @@ def check_idle_cursor(binary, env):
     assert invoke(binary, env, "--once", "--no-cursor", "wait", "0")["status"] == "ok"
 
 
+def check_annotation_target(binary, env):
+    """A visible overlay is a real HWND but must not become a UIA target."""
+    if os.name != "nt":
+        return
+    import ctypes as c
+    user = c.windll.user32
+    user.FindWindowW.restype = c.c_void_p
+    user.FindWindowW.argtypes = [c.c_wchar_p, c.c_wchar_p]
+    user.CreateWindowExW.restype = c.c_void_p
+    title = "CyberHand annotations"
+    mark = invoke(binary, env, "annotate", "arrow", "35", "45", "85", "70")
+    twin = None
+    try:
+        hwnd = user.FindWindowW("STATIC", title)
+        assert hwnd and cursor_presented(hwnd)
+        # A same-class, same-title window must remain discoverable. Create
+        # the fixture offscreen and without activation or a taskbar entry.
+        twin = user.CreateWindowExW(0x08000080, "STATIC", title, 0x90000000,
+                                    -30000, -30000, 1, 1, None, None, None, None)
+        assert twin and cursor_presented(twin)
+        # Observe from a third process so an in-process handle list cannot pass.
+        reply = invoke(binary, env, "--once", "--input", "accessibility", "--no-cursor", "list-windows")
+        matches = [w["id"] for w in reply["data"]["windows"] if w["title"] == title]
+        assert not any(key.endswith(f"-{hwnd:x}") for key in matches)
+        assert any(key.endswith(f"-{twin:x}") for key in matches)
+        assert cursor_presented(hwnd)
+    finally:
+        if twin:
+            user.DestroyWindow(c.c_void_p(twin))
+        invoke(binary, env, "--session", mark["session"], "annotate", "clear")
+
+
 def exercise(binary):
     with tempfile.TemporaryDirectory(prefix="cyberhand-ipc-") as name:
         root = Path(name)
@@ -163,6 +195,7 @@ def exercise(binary):
             assert Path(b["path"]).is_relative_to(temp)
             assert Path(b["path"]).read_bytes().startswith(b"\xff\xd8")
             check_idle_cursor(binary, client)
+            check_annotation_target(binary, env)
             invoke(binary, other, "--continue", "screenshot", cwd=work, fail=True)
             # An unidentified client must resume from its own working directory.
             c = invoke(binary, env, "screenshot", cwd=work)
