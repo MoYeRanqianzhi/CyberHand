@@ -682,8 +682,12 @@ impl Engine {
                         );
                     }
                 }
+                let pressure = edits
+                    .iter()
+                    .filter_map(|edit| edit.data.as_ref())
+                    .any(super::Picture::under_pressure);
                 let scope = self.scopes.get(&isolation);
-                let (next, values) = scope.unwrap_or(&Scope::default()).prepare(
+                let (mut next, values) = scope.unwrap_or(&Scope::default()).prepare(
                     edits,
                     &self.displays,
                     display.as_deref(),
@@ -694,6 +698,16 @@ impl Engine {
                     let mut summary = results.pop().unwrap();
                     summary["isolation"] = json!(isolation);
                     return Ok(summary);
+                }
+                if pressure {
+                    let others = self
+                        .scopes
+                        .iter()
+                        .filter_map(|(id, s)| (id != &isolation).then_some(s));
+                    let dropped = next.fit_images(others, super::picture::RETAINED_PIXELS)?;
+                    if dropped > 0 {
+                        result["undo_evicted"] = json!(dropped);
+                    }
                 }
                 if scope.is_none() && self.scopes.len() >= MAX_SCOPES {
                     let vacant = self

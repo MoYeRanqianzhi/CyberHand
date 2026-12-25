@@ -16,7 +16,12 @@ use tiny_skia::Pixmap;
 /// Maximum combined encoded image bytes in one annotation batch.
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: usize = 16_777_216;
-const RETAINED_PIXELS: usize = MAX_PIXELS * 2;
+pub(super) const RETAINED_PIXELS: usize = MAX_PIXELS * 2;
+
+// Decoding a replacement needs room for both versions until validation
+// and presentation succeed. Share that headroom across *all* in-flight
+// batches. The committed board remains subject to the lower retained cap.
+const DECODE_PIXELS: usize = RETAINED_PIXELS + MAX_PIXELS;
 
 /// A PNG or JPEG. JSON uses a Base64 string without a data URL prefix.
 #[derive(Clone, Debug)]
@@ -31,7 +36,7 @@ enum Source {
 #[derive(Debug)]
 struct Bitmap {
     pixels: Pixmap,
-    _reservation: Reservation,
+    reservation: Reservation,
 }
 
 // Count retained pixels once, including the undo and safety histories.
@@ -54,10 +59,10 @@ impl Reservation {
         );
         total
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n + pixels <= RETAINED_PIXELS).then_some(n + pixels)
+                (n + pixels <= DECODE_PIXELS).then_some(n + pixels)
             })
             .map_err(|_| {
-                anyhow::anyhow!("annotation image memory is full. Use a smaller image.")
+                anyhow::anyhow!("annotation decode memory is full. Try fewer or smaller images.")
             })?;
         Ok(Self(total.clone(), pixels))
     }
@@ -102,6 +107,13 @@ impl Picture {
         }
     }
 
+    // Most edits need no history walk. The reservation belongs to the
+    // whole board, including concurrent decodes and pending commands.
+    pub(super) fn under_pressure(&self) -> bool {
+        matches!(&self.0, Source::Decoded(bitmap)
+            if bitmap.reservation.0.load(Ordering::Relaxed) > RETAINED_PIXELS)
+    }
+
     pub(super) fn decode(&mut self, total: &Arc<AtomicUsize>) -> Result<()> {
         let Source::Bytes(bytes) = &self.0 else {
             return Ok(());
@@ -144,7 +156,7 @@ impl Picture {
             };
         self.0 = Source::Decoded(Arc::new(Bitmap {
             pixels,
-            _reservation: reservation,
+            reservation,
         }));
         Ok(())
     }

@@ -402,6 +402,14 @@ pub(super) struct History {
     redo: Vec<Sheet>,
 }
 
+impl History {
+    fn sheets(&self) -> impl Iterator<Item = &Sheet> {
+        std::iter::once(&self.sheet)
+            .chain(&self.undo)
+            .chain(&self.redo)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     pub active: History,
@@ -409,6 +417,48 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    /// Reserve the committed pixels before touching the live drawing.
+    /// Only the oldest undo states in this candidate may be dropped. A
+    /// rejected batch must preserve all histories, including the caller's.
+    pub fn fit_images<'a>(
+        &mut self,
+        others: impl Iterator<Item = &'a Scope>,
+        mut available: usize,
+    ) -> Result<usize> {
+        // A copied bitmap and every occurrence in history share the same
+        // immutable allocation. All sheets live throughout this count.
+        let mut seen = HashSet::new();
+        let mut fits = |sheet: &Sheet| {
+            for mark in sheet.marks() {
+                if let Some(image) = &mark.edit.data {
+                    let pixels = image.pixels();
+                    if seen.insert(std::ptr::from_ref(pixels)) {
+                        let Some(left) = available.checked_sub(pixels.data().len() / 4) else {
+                            return false;
+                        };
+                        available = left;
+                    }
+                }
+            }
+            true
+        };
+        let mut protected = others
+            .flat_map(|s| std::iter::once(&s.active).chain(&s.saved))
+            .chain(&self.saved)
+            .flat_map(History::sheets)
+            .chain(std::iter::once(&self.active.sheet))
+            .chain(&self.active.redo);
+        ensure!(
+            protected.all(&mut fits),
+            "annotation image memory is full. Remove an unused image or pin a smaller crop."
+        );
+        let undo = &mut self.active.undo;
+        let keep = undo.iter().rev().take_while(|s| fits(s)).count();
+        let dropped = undo.len() - keep;
+        undo.drain(..dropped);
+        Ok(dropped)
+    }
+
     pub fn expire(&mut self, now: Instant) {
         self.active.sheet.remove_timed(|end| end <= now);
     }
@@ -795,6 +845,46 @@ mod tests {
         run(&mut a, json!({"type":"redo"}))?;
         assert!(a.active.sheet.0[1].marks.is_empty());
         assert_eq!(b.describe()["layers"][0]["strokes"][0]["id"], other);
+        Ok(())
+    }
+
+    #[test]
+    fn image_budget_counts_copies_once_and_preserves_safety_checkpoints() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let total = Arc::new(AtomicUsize::new(0));
+        let add = |scope: &mut Scope| -> Result<()> {
+            let png = tiny_skia::Pixmap::new(4, 4).unwrap().encode_png()?;
+            let mut picture = super::super::Picture::new(png)?;
+            picture.decode(&total)?;
+            let mut edit = Edit::new(Kind::Image);
+            edit.data = Some(picture);
+            edit.points.push([1, 1]);
+            *scope = scope
+                .prepare(vec![edit], &[display()], Some("left"), Instant::now())?
+                .0;
+            Ok(())
+        };
+        let mut saved = Scope::default();
+        add(&mut saved)?;
+        assert!(saved.stash());
+        let mut active = Scope::default();
+        add(&mut active)?;
+        run(
+            &mut active,
+            json!({"type":"copy","layer":"main","delta":[20,0]}),
+        )?;
+        assert_eq!(active.fit_images([&saved].into_iter(), 32)?, 0);
+        run(&mut active, json!({"type":"clear"}))?;
+        add(&mut active)?;
+        assert_eq!(total.load(Ordering::Relaxed), 48);
+        assert!(active.fit_images([&saved].into_iter(), 31).is_err());
+        assert_eq!(active.active.undo.len(), 4);
+        assert_eq!(active.fit_images([&saved].into_iter(), 32)?, 3);
+        assert_eq!(total.load(Ordering::Relaxed), 32);
+        run(&mut active, json!({"type":"undo"}))?;
+        assert!(active.active.sheet.0.is_empty());
+        saved.restore()?;
+        assert_eq!(saved.active.sheet.marks().count(), 1);
         Ok(())
     }
 
