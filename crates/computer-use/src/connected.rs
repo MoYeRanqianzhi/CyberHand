@@ -35,6 +35,7 @@ struct Listener {
 pub(crate) struct Connection {
     pub cursor: Presentation,
     listener: Option<Listener>,
+    pub annotations: Option<(String, tokio::sync::watch::Receiver<()>)>,
 }
 
 /// A presentation owns the physical lease only *between* tasks. During an
@@ -161,6 +162,7 @@ impl Connection {
         !matches!(
             action,
             Action::Pointer
+                | Action::Annotate(_)
                 | Action::ListDisplays
                 | Action::ListWindows
                 | Action::Snapshot
@@ -224,6 +226,23 @@ impl Connection {
     /// owner must still see revocation before submitting another action.
     /// A plain connection with neither resource waits only for IPC input.
     pub async fn idle(&mut self) -> Result<()> {
+        // Keep the subscription in the connection across cancelled waits.
+        // A new request repeatedly cancels this future while the pipe lives.
+        let Some((_, stopped)) = &self.annotations else {
+            return self.wait_pointer().await;
+        };
+        let mut stopped = stopped.clone();
+        tokio::select! {
+            biased;
+            end = stopped.changed() => {
+                end?;
+                Err(Takeover.into())
+            }
+            result = self.wait_pointer() => result,
+        }
+    }
+
+    async fn wait_pointer(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         let grant = self.cursor.grant.borrow().clone();
         #[cfg(target_os = "linux")]
@@ -267,6 +286,9 @@ impl Connection {
             if let Err(e) = shown.ui.finish() {
                 info["cleanup_errors"]["close_cursor"] = json!(format!("{e:#}"));
             }
+        } else if let Some((session, _)) = self.annotations.take() {
+            info["session"] = json!(session);
+            info["cursor"] = json!(false);
         }
         self.listener = None;
         Response { info, jpeg: None }

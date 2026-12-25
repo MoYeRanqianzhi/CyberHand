@@ -14,6 +14,7 @@
 //! # Ok(()) }
 //! ```
 pub mod access;
+pub mod annotation;
 mod command;
 mod connected;
 pub use cyberhand_config::desktop as config;
@@ -97,6 +98,7 @@ pub struct Computer {
     #[cfg(target_os = "linux")]
     wayland_access: Option<desktop::WaylandAccess>,
     cursor: cursor::Cache,
+    annotations: annotation::Board,
     continuous: Option<Arc<connected::Presentation>>,
     painter: Option<cursor::PointerPainter>,
     goal_index: GoalIndex,
@@ -121,6 +123,7 @@ impl Computer {
             #[cfg(target_os = "linux")]
             wayland_access: None,
             cursor: cursor::Cache::default(),
+            annotations: annotation::Board::default(),
             continuous: None,
             painter: None,
             goal_index: GoalIndex::default(),
@@ -128,6 +131,17 @@ impl Computer {
             #[cfg(windows)]
             isolate_capture: false,
         })
+    }
+
+    /// Keep annotations across controller lifetimes, e.g. between turns in
+    /// a desktop app. Each conversation still supplies its own isolation.
+    pub fn with_annotations(mut self, board: annotation::Board) -> Self {
+        self.annotations = board;
+        self
+    }
+
+    pub fn annotations(&self) -> &annotation::Board {
+        &self.annotations
     }
 
     /// Customize only the physical pointer's artwork for this controller.
@@ -307,6 +321,38 @@ impl Computer {
         // Query the live desktop during an action without reserving input,
         // touching its cursor, or changing what --continue will resume.
         match action {
+            Action::Annotate(edits) => {
+                // Screen ink must never contend for the input lock or
+                // replace a retained pointer. Reuse only the journal ID.
+                options.validate()?;
+                let stop = DesktopSettings::read(&self.home)?.stop;
+                let mut session = Session::open_for(
+                    &self.home,
+                    options.session,
+                    options.resume,
+                    origin.caller,
+                    origin.directory,
+                    History::Header,
+                )?;
+                info["session"] = json!(session.id);
+                let stopped = connection
+                    .as_ref()
+                    .map(|_| self.annotations.stop_events())
+                    .transpose()?;
+                let data = self
+                    .annotations
+                    .apply(&session.id, options.display.as_deref(), edits, &stop)
+                    .await?;
+                if let (Some(link), Some(stopped)) = (connection, stopped)
+                    && let Some(visible) = data["visible"].as_bool()
+                {
+                    link.annotations = visible.then(|| (session.id.clone(), stopped));
+                }
+                info["data"] = data;
+                session.record("direct", "annotate")?;
+                info["status"] = json!("ok");
+                return Ok(None);
+            }
             Action::ListDisplays => {
                 options.validate()?;
                 ensure!(
@@ -636,6 +682,7 @@ impl Computer {
         Ok(Task {
             operator: Operator {
                 backend,
+                annotations: self.annotations.clone(),
                 ui: Mutex::new(ui),
             },
             session,
@@ -719,7 +766,7 @@ impl Task<'_> {
                                 device.resolve_region(*area)?;
                             }
                         }
-                        Action::ListDisplays | Action::Pointer => {
+                        Action::ListDisplays | Action::Pointer | Action::Annotate(_) => {
                             anyhow::bail!("use a standalone desktop query")
                         }
                     }
@@ -737,7 +784,9 @@ impl Task<'_> {
                         Action::Accessibility(_) | Action::Snapshot | Action::ListWindows => {
                             "accessibility_failed"
                         }
-                        Action::ListDisplays | Action::Pointer => unreachable!("validated above"),
+                        Action::ListDisplays | Action::Pointer | Action::Annotate(_) => {
+                            unreachable!("validated above")
+                        }
                     };
                     pending = Some((index, stage));
                     let (summary, data, image) = op.perform(action).await?;

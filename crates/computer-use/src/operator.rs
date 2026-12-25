@@ -35,6 +35,7 @@ pub enum Backend {
 pub struct Operator {
     pub backend: Backend,
     pub ui: Mutex<Overlay>,
+    pub annotations: crate::annotation::Board,
 }
 
 // Full screenshots already have the task's display metadata. Only a crop
@@ -122,12 +123,14 @@ impl Operator {
         // Prepare the hidden native pointer while reading the first frame.
         // Painting still waits for the read and overlaps JPEG compression.
         let mut ui = self.ui.lock().await;
+        let annotations = self.annotations.hide().await?;
         ui.send(true)?;
         #[cfg(windows)]
         ui.prepare_capture()?;
         let mut hidden = HiddenCursor(Some(ui));
         let encode = d.capture_jpeg(display, region).await;
         hidden.restore()?;
+        drop(annotations);
         encode?.await?
     }
     pub async fn act(&self, value: Value) -> Result<(String, Value)> {
@@ -149,7 +152,7 @@ impl Operator {
     ) -> Result<(String, Value, Option<Captured>)> {
         use crate::Action as Op;
         match action {
-            Op::ListDisplays | Op::Pointer => {
+            Op::ListDisplays | Op::Pointer | Op::Annotate(_) => {
                 unreachable!("read-only desktop queries do not open an operator")
             }
             Op::Screenshot => {

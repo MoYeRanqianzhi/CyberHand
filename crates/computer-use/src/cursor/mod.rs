@@ -1,13 +1,16 @@
 //! One pointer follows the actual desktop during exclusive input. An
 //! accessibility session gets an independently positioned, colored indicator.
 mod render;
+pub(crate) use render::{FontFile, font};
 pub use render::{PointerFrame, PointerPainter};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+use windows::Image;
+#[cfg(windows)]
 pub use windows::Magnification;
 #[cfg(windows)]
-use windows::{Image, Wake, Window};
+pub(crate) use windows::{Wake, Window};
 #[cfg(target_os = "linux")]
 mod linux;
 use crate::{
@@ -17,7 +20,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "linux")]
-use linux::{Image, Wake, Window};
+use linux::Image;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{Wake, Window};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,

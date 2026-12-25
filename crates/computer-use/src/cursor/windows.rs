@@ -32,7 +32,7 @@ use windows_sys::{
 
 // An auto-reset event wakes the native message wait for a new view or
 // disconnect. It stays signalled if the update arrives just before the wait.
-pub(super) struct Wake(OwnedHandle);
+pub(crate) struct Wake(OwnedHandle);
 
 impl Wake {
     pub fn new() -> Result<Self> {
@@ -222,7 +222,7 @@ impl Drop for Pointer {
 
 // UpdateLayeredWindow copies the selected DIB. Retain that DIB on this
 // UI thread only when its caption can be presented again during a burst.
-pub(super) struct Image {
+pub(crate) struct Image {
     bitmap: Bitmap,
     size: SIZE,
 }
@@ -246,6 +246,14 @@ pub struct Window {
 
 impl Window {
     pub fn new() -> Result<Self> {
+        Self::overlay(w!("CyberHand cursor"))
+    }
+
+    pub(crate) fn annotation() -> Result<Self> {
+        Self::overlay(w!("CyberHand annotations"))
+    }
+
+    fn overlay(title: *const u16) -> Result<Self> {
         let physical = PhysicalPixels::enter()?;
         // SAFETY: the built-in STATIC class needs no custom window procedure.
         // WS_EX_TRANSPARENT on a layered window passes clicks through every pixel.
@@ -258,7 +266,7 @@ impl Window {
             let hwnd = CreateWindowExW(
                 style,
                 w!("STATIC"),
-                w!("CyberHand cursor"),
+                title,
                 WS_POPUP,
                 0,
                 0,
@@ -515,6 +523,9 @@ impl Window {
             }
         }
         Ok(())
+    }
+    pub(crate) fn needs_hide(&self) -> bool {
+        !self.excluded
     }
     pub fn hide(&mut self, for_capture: bool) -> Result<()> {
         if !for_capture || !self.excluded {

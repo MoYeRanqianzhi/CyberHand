@@ -23,7 +23,7 @@ use x11rb::{
 
 /// An event counter coalesces wakeups. No timer or socket traffic is
 /// needed while the pointer and the command stream are both stationary.
-pub(super) struct Wake(OwnedFd);
+pub(crate) struct Wake(OwnedFd);
 
 impl Wake {
     pub fn new() -> Result<Self> {
@@ -41,7 +41,7 @@ impl Wake {
 // Each retained pixmap belongs to one window's connection. The wrapper
 // sends FreePixmap on eviction, while X keeps its own reference to the
 // current background for Expose events on a non-composited desktop.
-pub(super) struct Image {
+pub(crate) struct Image {
     bitmap: PixmapWrapper<Rc<RustConnection>>,
     spans: Box<[Rectangle]>,
     size: [u16; 2],
@@ -125,6 +125,14 @@ fn alpha_visual(conn: &RustConnection, screen: usize) -> Result<Option<Visualid>
 }
 
 impl Window {
+    pub(crate) fn annotation() -> Result<Self> {
+        ensure!(
+            !crate::desktop::is_wayland(),
+            "native Wayland annotations require layer-shell"
+        );
+        Self::new(true)
+    }
+
     pub fn new(custom: bool) -> Result<Self> {
         let (conn, i) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[i];
@@ -391,6 +399,9 @@ impl Window {
         );
         Ok(())
     }
+    pub(crate) fn needs_hide(&self) -> bool {
+        true
+    }
     pub fn hide(&mut self, _for_capture: bool) -> Result<()> {
         self.conn.unmap_window(self.id)?.check()?;
         Ok(())
@@ -425,23 +436,40 @@ impl Window {
             spans: spans.into(),
             size: [w, h],
         };
-        let upload = c.put_image(
-            ImageFormat::Z_PIXMAP,
-            bitmap,
-            self.gc,
-            w,
-            h,
-            0,
-            0,
-            0,
-            self.depth,
-            &bgra(pix),
-        )?;
+        // A full monitor exceeds the BIG-REQUESTS limit on some servers.
+        // Split only on scanline boundaries and queue every chunk before
+        // checking replies, so small cursor images still take one trip.
+        let bytes = bgra(pix);
+        let stride = usize::from(w) * 4;
+        let limit = usize::from(c.setup().maximum_request_length) * 4;
+        let limit = if bytes.len() + 32 <= limit {
+            limit
+        } else {
+            c.maximum_request_bytes()
+        };
+        let rows = (limit.saturating_sub(32) / stride).max(1);
+        let mut uploads = Vec::new();
+        for (index, chunk) in bytes.chunks(rows * stride).enumerate() {
+            uploads.push(c.put_image(
+                ImageFormat::Z_PIXMAP,
+                bitmap,
+                self.gc,
+                w,
+                (chunk.len() / stride) as u16,
+                0,
+                (index * rows).try_into()?,
+                0,
+                self.depth,
+                chunk,
+            )?);
+        }
         // Queue the paint before waiting. Its replies cover the preceding
         // upload as well. Check both operations before revealing a window.
         let painted = self.paint(&image, at);
         create.check()?;
-        upload.check()?;
+        for upload in uploads {
+            upload.check()?;
+        }
         painted?;
         Ok(image)
     }

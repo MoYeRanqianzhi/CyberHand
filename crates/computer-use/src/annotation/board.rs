@@ -1,0 +1,606 @@
+//! One bounded command queue and native owner thread per active board. An
+//! idle host pays for neither a hook nor a window. The renderer can sleep on
+//! native messages between edits, with deadlines only for effects and expiry.
+use super::{Edit, Kind, render::Renderer, scene::Scope};
+use crate::{
+    config::Stop,
+    cursor::{Wake, Window},
+    desktop::{self, Display, Point, StopToken, Takeover},
+    operator::Operator,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tokio::sync::{oneshot, watch};
+
+/// A host may shade the freshly rasterized artwork without sampling screen
+/// content, changing input regions or replacing the platform compositor.
+/// RGBA channels are premultiplied. Keep the alpha invariant on output.
+pub struct Frame<'a> {
+    pub pixels: &'a mut [u8],
+    pub width: usize,
+    pub origin: Point,
+    pub elapsed: Duration,
+}
+
+/// Called on the native owner thread for a short burst after a change.
+/// The final frame stays visible without scheduling periodic repaints.
+pub type Painter = fn(&mut Frame<'_>);
+
+const EFFECT: Duration = Duration::from_millis(900);
+const STEP: Duration = Duration::from_millis(33);
+const MAX_SCOPES: usize = 32;
+
+enum Command {
+    Apply {
+        isolation: String,
+        display: Option<String>,
+        edits: Vec<Edit>,
+        stop: Stop,
+    },
+    RestoreAll(Stop),
+    Style(Option<Painter>),
+    Capture(bool),
+}
+
+struct Request {
+    epoch: u64,
+    command: Command,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+struct Signal {
+    wake: Wake,
+    needs_hide: AtomicBool,
+    stopped: watch::Sender<()>,
+    // A stop must invalidate work already queued, including a long batch
+    // that was still rasterizing when the user asked for a blank desktop.
+    epoch: AtomicU64,
+}
+
+impl Signal {
+    fn stop(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.stopped.send_replace(());
+        self.wake.notify();
+    }
+}
+
+struct Worker {
+    tx: Option<mpsc::SyncSender<Request>>,
+    signal: Arc<Signal>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.tx.take();
+        self.signal.wake.notify();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Worker {
+    fn start(painter: Option<Painter>) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let signal = Arc::new(Signal {
+            wake: Wake::new()?,
+            needs_hide: AtomicBool::new(false),
+            stopped: watch::channel(()).0,
+            epoch: AtomicU64::new(0),
+        });
+        let send = signal.clone();
+        let thread = thread::Builder::new()
+            .name("cyberhand-annotations".into())
+            .spawn(move || {
+                let mut engine = Engine::new(send, painter);
+                engine.run(rx);
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            signal,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, command: Command) -> Result<oneshot::Receiver<Result<Value>>> {
+        let (reply, rx) = oneshot::channel();
+        let epoch = self.signal.epoch.load(Ordering::Acquire);
+        self.tx
+            .as_ref()
+            .unwrap()
+            .try_send(Request {
+                epoch,
+                command,
+                reply,
+            })
+            .map_err(|_| {
+                anyhow::anyhow!("annotation queue unavailable. Check the drawing before retrying.")
+            })?;
+        self.signal.wake.notify();
+        Ok(rx)
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    worker: Option<Worker>,
+    painter: Option<Painter>,
+}
+
+impl Control {
+    fn worker(&mut self) -> Result<&Worker> {
+        if self.worker.is_none() {
+            self.worker = Some(Worker::start(self.painter)?);
+        }
+        Ok(self.worker.as_ref().unwrap())
+    }
+}
+
+/// Clone this handle to share native resources between concurrent agents.
+/// The last handle releases all windows, volatile checkpoints and listeners.
+/// A stopped drawing can be restored only by a subsequent explicit command.
+#[derive(Clone, Default)]
+pub struct Board(Arc<Mutex<Control>>);
+
+// Install the guard before awaiting the hide acknowledgement. Cancellation
+// in that await still owes the renderer a matching resume in queue order.
+pub(crate) struct Hidden(Board);
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let c = self.0.0.lock().unwrap();
+        if let Some(worker) = &c.worker {
+            // A resume cannot be discarded on queue pressure. The native
+            // thread never waits for its caller to consume a receipt.
+            let _ = worker.tx.as_ref().unwrap().send(Request {
+                epoch: 0,
+                command: Command::Capture(false),
+                reply: oneshot::channel().0,
+            });
+            worker.signal.wake.notify();
+        }
+    }
+}
+
+impl Board {
+    // A retained IPC connection can be idle while its annotations remain
+    // on screen. Observe the existing keyboard listener without registering
+    // another hook for every client.
+    pub(crate) fn stop_events(&self) -> Result<watch::Receiver<()>> {
+        Ok(self.0.lock().unwrap().worker()?.signal.stopped.subscribe())
+    }
+
+    pub(crate) async fn hide(&self) -> Result<Option<Hidden>> {
+        let pending = {
+            let c = self.0.lock().unwrap();
+            let Some(worker) = &c.worker else {
+                return Ok(None);
+            };
+            if !worker.signal.needs_hide.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            worker.send(Command::Capture(true))?
+        };
+        let guard = Hidden(self.clone());
+        pending.await.context("annotation renderer stopped")??;
+        Ok(Some(guard))
+    }
+    fn send(&self, cmd: Command) -> Result<oneshot::Receiver<Result<Value>>> {
+        self.0.lock().unwrap().worker()?.send(cmd)
+    }
+
+    /// Apply one atomic batch. An omitted display uses signed global pixels.
+    /// The host binds isolation to a conversation UUID rather than trusting
+    /// a model-supplied identity. No physical input lease is acquired.
+    pub async fn apply(
+        &self,
+        isolation: &str,
+        display: Option<&str>,
+        edits: Vec<Edit>,
+        stop: &Stop,
+    ) -> Result<Value> {
+        ensure!(
+            crate::session::valid(isolation),
+            "expected a conversation UUID for annotation isolation"
+        );
+        ensure!(
+            (1..=256).contains(&edits.len()),
+            "expected 1..256 annotation edits"
+        );
+        stop.validate()?;
+        self.send(Command::Apply {
+            isolation: isolation.into(),
+            display: display.map(str::to_owned),
+            edits,
+            stop: stop.clone(),
+        })?
+        .await
+        .context("annotation renderer stopped")?
+    }
+
+    /// A trusted user control can withdraw all agents at once. This is a
+    /// priority signal, so even a saturated command queue cannot delay it.
+    pub fn safety_stop(&self) {
+        if let Some(worker) = &self.0.lock().unwrap().worker {
+            worker.signal.stop();
+        }
+    }
+
+    /// Restore only empty isolations. Active drawings are never overwritten.
+    /// Do not expose this cross-conversation operation to a model.
+    pub async fn restore_all(&self, stop: &Stop) -> Result<Value> {
+        stop.validate()?;
+        self.send(Command::RestoreAll(stop.clone()))?
+            .await
+            .context("annotation renderer stopped")?
+    }
+
+    /// Retint the current board immediately, or remember the painter for its
+    /// first use. This does not initialize a graphics device or open a window.
+    pub async fn set_painter(&self, painter: Option<Painter>) -> Result<()> {
+        let pending = {
+            let mut c = self.0.lock().unwrap();
+            let pending = c
+                .worker
+                .as_ref()
+                .map(|w| w.send(Command::Style(painter)))
+                .transpose()?;
+            c.painter = painter;
+            pending
+        };
+        if let Some(rx) = pending {
+            rx.await.context("annotation renderer stopped")??;
+        }
+        Ok(())
+    }
+}
+
+// Keep listening when the originating CLI, model turn or pointer is idle.
+// Wait for the native subscription before revealing even the first frame.
+// A listener failure after admission is treated as a stop, never as consent
+// to keep an uncontrollable overlay on the user's screen.
+struct Guard {
+    policy: Stop,
+    close: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.close.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Guard {
+    fn start(policy: Stop, signal: Arc<Signal>) -> Result<Self> {
+        let config = policy.clone();
+        let (ready, started) = mpsc::sync_channel(1);
+        let (close, done) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("cyberhand-annotation-stop".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready.send(Err(e.into()));
+                        return;
+                    }
+                };
+                runtime.block_on(async {
+                    let listener = Operator::listen(&config, StopToken::default());
+                    tokio::pin!(listener);
+                    tokio::select! {
+                        biased;
+                        result=&mut listener=>{let _=ready.send(result);return;}
+                        _=std::future::ready(())=>{if ready.send(Ok(())).is_err(){return;}}
+                    }
+                    tokio::select! {
+                        biased;
+                        _=listener=>signal.stop(),
+                        _=done=>{}
+                    }
+                });
+            })?;
+        started.recv()??;
+        Ok(Self {
+            policy,
+            close: Some(close),
+            thread: Some(thread),
+        })
+    }
+}
+
+struct Engine {
+    scopes: BTreeMap<String, Scope>,
+    displays: Vec<Display>,
+    windows: BTreeMap<String, Window>,
+    renderer: Renderer,
+    painter: Option<Painter>,
+    started: Instant,
+    next: Option<Instant>,
+    hidden: usize,
+    signal: Arc<Signal>,
+    epoch: u64,
+    stop: Stop,
+    guard: Option<Guard>,
+}
+
+impl Engine {
+    fn new(signal: Arc<Signal>, painter: Option<Painter>) -> Self {
+        Self {
+            scopes: BTreeMap::new(),
+            displays: Vec::new(),
+            windows: BTreeMap::new(),
+            renderer: Renderer::default(),
+            painter,
+            started: Instant::now(),
+            next: None,
+            hidden: 0,
+            signal,
+            epoch: 0,
+            stop: Stop::default(),
+            guard: None,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.epoch != self.signal.epoch.load(Ordering::Acquire) {
+            return Err(Takeover.into());
+        }
+        Ok(())
+    }
+
+    fn withdraw(&mut self) {
+        self.windows.clear();
+        self.signal.needs_hide.store(false, Ordering::Release);
+        self.guard = None;
+        self.epoch = self.signal.epoch.load(Ordering::Acquire);
+        for scope in self.scopes.values_mut() {
+            scope.stash();
+        }
+        self.next = None;
+        self.renderer = Renderer::default();
+    }
+
+    fn run(&mut self, rx: mpsc::Receiver<Request>) {
+        loop {
+            if self.check().is_err() {
+                self.withdraw();
+            }
+            if self.next.is_some_and(|t| t <= Instant::now()) && self.refresh().is_err() {
+                self.withdraw();
+            }
+            let input = if let Some(window) = self.windows.values_mut().next() {
+                // Windows must also dispatch synchronous window messages.
+                // Do not let a stream of edit requests starve its queue.
+                window.pump();
+                match rx.try_recv() {
+                    Ok(r) => r,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if window.wait(&self.signal.wake, self.next).is_err() {
+                            self.withdraw();
+                        }
+                        continue;
+                    }
+                }
+            } else if let Some(end) = self.next {
+                match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    Ok(r) => r,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            } else {
+                let Ok(r) = rx.recv() else { return };
+                r
+            };
+            if self.check().is_err() {
+                self.withdraw();
+            }
+            // A cancelled caller no longer wants its queued drawing.
+            // Capture guards still release in order, including on Drop.
+            if input.reply.is_closed()
+                && matches!(
+                    input.command,
+                    Command::Apply { .. } | Command::RestoreAll(_)
+                )
+            {
+                continue;
+            }
+            let result =
+                if input.epoch != self.epoch && !matches!(input.command, Command::Capture(_)) {
+                    Err(Takeover.into())
+                } else {
+                    self.command(input.command)
+                };
+            let _ = input.reply.send(result);
+        }
+    }
+
+    fn command(&mut self, cmd: Command) -> Result<Value> {
+        let mut results = Vec::new();
+        let mut result = json!({});
+        // Shallow snapshots make the display commit reversible. In particular
+        // a disconnected display must not consume its only recovery copy.
+        let previous = self.scopes.clone();
+        match cmd {
+            Command::Capture(hide) => {
+                if hide {
+                    self.hidden += 1;
+                    if self.hidden == 1 {
+                        for window in self.windows.values_mut() {
+                            window.hide(true)?;
+                        }
+                    }
+                    return Ok(result);
+                }
+                self.hidden = self.hidden.saturating_sub(1);
+            }
+            Command::Style(painter) => {
+                self.painter = painter;
+                self.started = Instant::now();
+            }
+            Command::RestoreAll(stop) => {
+                self.displays = desktop::displays()?;
+                self.stop = stop;
+                let mut count = 0;
+                for scope in self.scopes.values_mut().filter(|s| s.can_restore()) {
+                    scope.restore()?;
+                    count += 1;
+                }
+                ensure!(
+                    count > 0,
+                    "no saved drawings available for empty isolations"
+                );
+                result["restored"] = json!(count);
+                self.started = Instant::now();
+            }
+            Command::Apply {
+                isolation,
+                display,
+                edits,
+                stop,
+            } => {
+                let listing = edits.len() == 1 && edits[0].kind == Kind::List;
+                if !listing {
+                    self.displays = desktop::displays()?;
+                    if let Some(id) = &display {
+                        ensure!(
+                            self.displays.iter().any(|d| d.id == *id),
+                            "unknown display. Use list-displays."
+                        );
+                    }
+                }
+                let scope = self.scopes.get(&isolation);
+                ensure!(
+                    listing || scope.is_some() || self.scopes.len() < MAX_SCOPES,
+                    "annotation isolation limit reached"
+                );
+                let (next, values) = scope.unwrap_or(&Scope::default()).prepare(
+                    edits,
+                    &self.displays,
+                    display.as_deref(),
+                    Instant::now(),
+                )?;
+                results = values;
+                if listing {
+                    let mut summary = results.pop().unwrap();
+                    summary["isolation"] = json!(isolation);
+                    return Ok(summary);
+                }
+                self.stop = stop;
+                self.started = Instant::now();
+                result["isolation"] = json!(isolation);
+                self.scopes.insert(isolation, next);
+            }
+        }
+        if let Err(error) = self.refresh() {
+            self.scopes = previous;
+            if self.check().is_err() || self.refresh().is_err() {
+                self.withdraw();
+            }
+            return Err(error);
+        }
+        result["visible"] = json!(!self.windows.is_empty() && self.hidden == 0);
+        if !results.is_empty() {
+            result["results"] = Value::Array(results);
+        }
+        Ok(result)
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        self.check()?;
+        let now = Instant::now();
+        self.scopes.retain(|_, s| {
+            s.expire(now);
+            !s.empty()
+        });
+        // A hidden layer can still contain a timed mark. Its expiry must
+        // release the object even if the user never opens that layer again.
+        let mut next = None;
+        let mut animate = false;
+        for layer in self.scopes.values().flat_map(|s| s.active.sheet.0.iter()) {
+            for mark in &layer.marks {
+                if let Some(end) = mark.end {
+                    next = Some(next.map_or(end, |old: Instant| old.min(end)));
+                    animate |= layer.visible && mark.edit.kind == Kind::Laser;
+                }
+            }
+        }
+        self.next = next;
+        if self.hidden > 0 {
+            return Ok(());
+        }
+        let mut keep = Vec::new();
+        let mut effect = false;
+        for display in &self.displays {
+            let Some(mut image) = self.renderer.compose(&self.scopes, display, now)? else {
+                continue;
+            };
+            self.check()?;
+            if self.guard.as_ref().is_none_or(|g| g.policy != self.stop) {
+                self.guard = Some(Guard::start(self.stop.clone(), self.signal.clone())?);
+            }
+            let origin = display.desktop_point(image.offset)?;
+            let entry = self.windows.entry(display.id.clone());
+            let window = match entry {
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(Window::annotation()?),
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+            };
+            let elapsed = now.saturating_duration_since(self.started);
+            if !window.alpha() {
+                image.binary_alpha();
+            } else if let Some(paint) = self.painter {
+                let width = image.pixels.width() as usize;
+                // A full-display spotlight has no moving content of its
+                // own. Leave very large surfaces at the settled material.
+                let small = image.pixels.data().len() <= 4 * 1024 * 1024;
+                effect |= small && elapsed < EFFECT;
+                paint(&mut Frame {
+                    width,
+                    pixels: image.pixels.data_mut(),
+                    origin,
+                    elapsed: if small { elapsed.min(EFFECT) } else { EFFECT },
+                });
+            }
+            window.upload(image.pixels, origin)?;
+            if window.needs_hide() {
+                self.signal.needs_hide.store(true, Ordering::Release);
+            }
+            if self.epoch != self.signal.epoch.load(Ordering::Acquire) {
+                return Err(Takeover.into());
+            }
+            window.reveal(false)?;
+            keep.push(display.id.as_str());
+        }
+        self.check()?;
+        self.windows.retain(|key, _| keep.contains(&key.as_str()));
+        if self.windows.is_empty() {
+            self.signal.needs_hide.store(false, Ordering::Release);
+            self.guard = None;
+            self.renderer = Renderer::default();
+        } else if animate || effect {
+            let frame = Instant::now() + STEP;
+            self.next = Some(next.map_or(frame, |end| end.min(frame)));
+        }
+        Ok(())
+    }
+}

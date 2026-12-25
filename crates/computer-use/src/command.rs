@@ -56,6 +56,8 @@ pub enum Action {
     ListDisplays,
     /// Inspect the live system pointer without acquiring physical input.
     Pointer,
+    /// A click-through presentation, independent of both input backends.
+    Annotate(Vec<crate::annotation::Edit>),
     Screenshot,
     /// Capture a single rectangle. Its origin is a signed desktop point
     /// unless the request explicitly selects a display.
@@ -152,6 +154,7 @@ impl Action {
     pub fn input(&self) -> Input {
         match self {
             Self::ListDisplays
+            | Self::Annotate(_)
             | Self::Pointer
             | Self::Screenshot
             | Self::ScreenshotRegion(_)
@@ -166,6 +169,9 @@ impl Action {
         let action = match (input, name) {
             (Input::Coordinate, Some("list-displays")) if args.len() == 1 => Self::ListDisplays,
             (Input::Coordinate, Some("pointer")) if args.len() == 1 => Self::Pointer,
+            (Input::Coordinate, Some("annotate")) => {
+                Self::Annotate(crate::annotation::parse(&args[1..])?)
+            }
             (Input::Coordinate, Some("screenshot")) => {
                 let options = Screenshot::try_parse_from(args)?;
                 let action = match options.region.as_slice() {

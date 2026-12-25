@@ -139,7 +139,7 @@ impl Animation {
 // A CJK font collection can exceed 18 MiB. Keep a read-only file view
 // during a burst and fault in just the tables and glyphs the label uses.
 // A parsed face borrows this mapping only while drawing a new bitmap.
-struct FontFile {
+pub(crate) struct FontFile {
     bytes: Mmap,
     index: u32,
 }
@@ -175,7 +175,7 @@ impl FontFile {
         Some(font)
     }
 
-    fn face(&self) -> Option<FontRef<'_>> {
+    pub(crate) fn face(&self) -> Option<FontRef<'_>> {
         FontRef::try_from_slice_and_index(&self.bytes, self.index).ok()
     }
 }
@@ -247,7 +247,7 @@ impl<T> Captions<T> {
     }
 }
 
-fn font(chinese: bool) -> Option<FontFile> {
+pub(crate) fn font(chinese: bool) -> Option<FontFile> {
     #[cfg(windows)]
     let fonts = {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
