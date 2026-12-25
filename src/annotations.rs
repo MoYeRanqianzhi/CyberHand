@@ -296,6 +296,39 @@ mod tests {
     }
 
     #[test]
+    fn listing_large_drawings_preserves_every_id_in_paint_order() {
+        let points: Vec<_> = (0..30).map(|x| [x, x + 1]).collect();
+        let layer = |first: usize| {
+            let strokes: Vec<_> = (first..first + 512)
+                .map(|id| json!({"id":id.to_string(),"type":"path","points":points}))
+                .collect();
+            json!({"strokes": strokes})
+        };
+        let drawing = json!({"layers":[layer(0),layer(512)]});
+        let mut offset = 0;
+        loop {
+            let start = offset;
+            let page = receipt(drawing.clone(), offset);
+            assert_eq!(page["stroke_count"], 1024);
+            assert!(page.to_string().len() < 60 * 1024);
+            for layer in page["layers"].as_array().unwrap() {
+                for stroke in layer["strokes"].as_array().unwrap() {
+                    assert_eq!(stroke["id"], offset.to_string());
+                    assert_eq!(stroke["points"], json!([[0, 1], [29, 30]]));
+                    assert_eq!(stroke["point_count"], 30);
+                    offset += 1;
+                }
+            }
+            if offset == 1024 {
+                assert!(page.get("next_offset").is_none());
+                break;
+            }
+            assert_eq!(page["next_offset"], offset);
+            assert!(offset > start);
+        }
+    }
+
+    #[test]
     fn workers_may_only_reuse_the_current_frame() -> Result<()> {
         let image = json!({"type":"image","points":[[0,0]],"screenshot":true});
         assert!(Batch::parse(json!({"edits":[image],"display":"other"}), false).is_err());

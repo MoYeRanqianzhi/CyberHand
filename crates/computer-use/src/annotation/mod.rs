@@ -7,7 +7,7 @@ pub(crate) use board::Overlay;
 mod picture;
 mod render;
 
-pub use board::{Board, Frame, Isolation, LayerInfo, Painter};
+pub use board::{Board, CaptureGuard, Frame, Isolation, LayerInfo, Painter};
 pub use picture::MAX_BYTES;
 pub use picture::Picture;
 mod scene;

@@ -124,19 +124,16 @@ impl Operator {
         // Prepare the hidden native pointer while reading the first frame.
         // Painting still waits for the read and overlaps JPEG compression.
         let mut ui = self.ui.lock().await;
-        let annotations = self.annotations.hide().await?;
-        let peer = if let Some(home) = self.annotation_service.as_deref() {
-            crate::ipc::hide_annotations(home).await?
-        } else {
-            None
-        };
+        let annotations = self
+            .annotations
+            .hide_for_capture(self.annotation_service.as_deref())
+            .await?;
         ui.send(true)?;
         #[cfg(windows)]
         ui.prepare_capture()?;
         let mut hidden = HiddenCursor(Some(ui));
         let encode = d.capture_jpeg(display, region).await;
         hidden.restore()?;
-        drop(peer);
         drop(annotations);
         encode?.await?
     }

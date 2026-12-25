@@ -479,7 +479,7 @@ async fn serve_client(
             Call::HideAnnotations => {
                 // One capture per connection. Bound the time a stalled
                 // peer can keep the user's annotations out of sight.
-                let _hidden = computer.annotations().hide().await?;
+                let _hidden = computer.annotations().hide_for_capture(None).await?;
                 timeout(TRANSFER, reply(&mut pipe, &status(true))).await??;
                 let _ = timeout(TRANSFER, pipe.read_u8()).await;
                 return Ok(None);

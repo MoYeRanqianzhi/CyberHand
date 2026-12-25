@@ -121,7 +121,7 @@ enum Command {
     StashAll,
     Overview(oneshot::Sender<Vec<Isolation>>),
     Style(Option<Painter>),
-    Capture(bool),
+    Capture,
 }
 
 struct Request {
@@ -132,6 +132,7 @@ struct Request {
 
 struct Signal {
     wake: Wake,
+    captures: Arc<AtomicUsize>,
     needs_hide: AtomicBool,
     stopped: watch::Sender<()>,
     // A stop must invalidate work already queued, including a long batch
@@ -164,10 +165,11 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn start(painter: Option<Painter>) -> Result<Self> {
+    fn start(painter: Option<Painter>, captures: Arc<AtomicUsize>) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel(16);
         let signal = Arc::new(Signal {
             wake: Wake::new()?,
+            captures,
             needs_hide: AtomicBool::new(false),
             stopped: watch::channel(()).0,
             epoch: AtomicU64::new(0),
@@ -218,12 +220,13 @@ struct Control {
     worker: Option<Worker>,
     painter: Option<Painter>,
     image_pixels: Arc<AtomicUsize>,
+    captures: Arc<AtomicUsize>,
 }
 
 impl Control {
     fn worker(&mut self) -> Result<&Worker> {
         if self.worker.is_none() {
-            self.worker = Some(Worker::start(self.painter)?);
+            self.worker = Some(Worker::start(self.painter, self.captures.clone())?);
         }
         Ok(self.worker.as_ref().unwrap())
     }
@@ -235,21 +238,23 @@ impl Control {
 #[derive(Clone, Default)]
 pub struct Board(Arc<Mutex<Control>>);
 
-// Install the guard before awaiting the hide acknowledgement. Cancellation
-// in that await still owes the renderer a matching resume in queue order.
-pub(crate) struct Hidden(Board);
+/// Hold through the native pixel read. Overlapping readers keep ink hidden
+/// until the last guard drops, including on cancellation or an error.
+#[must_use = "keep the guard alive until the screen has been read"]
+pub struct CaptureGuard {
+    board: Board,
+    _peer: Option<crate::ipc::Client>,
+}
 
-impl Drop for Hidden {
+impl Drop for CaptureGuard {
     fn drop(&mut self) {
-        let c = self.0.0.lock().unwrap();
-        if let Some(worker) = &c.worker {
-            // A resume cannot be discarded on queue pressure. The native
-            // thread never waits for its caller to consume a receipt.
-            let _ = worker.tx.as_ref().unwrap().send(Request {
-                epoch: 0,
-                command: Command::Capture(false),
-                reply: oneshot::channel().0,
-            });
+        let c = self.board.0.lock().unwrap();
+        // No blocking send in Drop. Even a full drawing queue must allow
+        // a cancelled reader to release the overlay and the control lock.
+        if c.captures.fetch_sub(1, Ordering::SeqCst) == 1
+            && let Some(worker) = &c.worker
+            && worker.signal.needs_hide.load(Ordering::SeqCst)
+        {
             worker.signal.wake.notify();
         }
     }
@@ -262,20 +267,37 @@ impl Board {
         Ok(self.0.lock().unwrap().worker()?.signal.stopped.subscribe())
     }
 
-    pub(crate) async fn hide(&self) -> Result<Option<Hidden>> {
+    /// Exclude this board from a custom screen reader. In-process hosts
+    /// pass None. Only clients using a separate desktop service need its
+    /// home path, and absence of a running peer never starts a service.
+    pub async fn hide_for_capture(
+        &self,
+        service: Option<&std::path::Path>,
+    ) -> Result<CaptureGuard> {
         let pending = {
             let c = self.0.lock().unwrap();
-            let Some(worker) = &c.worker else {
-                return Ok(None);
-            };
-            if !worker.signal.needs_hide.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            worker.send(Command::Capture(true))?
+            // Publish the reader even before the first window exists.
+            // A racing first paint publishes needs_hide before reading
+            // this count. One side must observe the other in that order.
+            c.captures.fetch_add(1, Ordering::SeqCst);
+            c.worker
+                .as_ref()
+                .filter(|w| w.signal.needs_hide.load(Ordering::SeqCst))
+                .map(|w| w.send(Command::Capture))
         };
-        let guard = Hidden(self.clone());
-        pending.await.context("annotation renderer stopped")??;
-        Ok(Some(guard))
+        // Install before any fallible step so queue pressure and cancelled
+        // acknowledgements release the same reservation as a normal read.
+        let mut guard = CaptureGuard {
+            board: self.clone(),
+            _peer: None,
+        };
+        if let Some(rx) = pending {
+            rx?.await.context("annotation renderer stopped")??;
+        }
+        if let Some(home) = service {
+            guard._peer = crate::ipc::hide_annotations(home).await?;
+        }
+        Ok(guard)
     }
     fn send(&self, cmd: Command) -> Result<oneshot::Receiver<Result<Value>>> {
         self.0.lock().unwrap().worker()?.send(cmd)
@@ -398,13 +420,12 @@ impl Board {
     pub async fn set_painter(&self, painter: Option<Painter>) -> Result<()> {
         let pending = {
             let mut c = self.0.lock().unwrap();
-            let pending = c
-                .worker
-                .as_ref()
-                .map(|w| w.send(Command::Style(painter)))
-                .transpose()?;
-            c.painter = painter;
-            pending
+            if let Some(worker) = c.worker.as_ref() {
+                Some(worker.send(Command::Style(painter))?)
+            } else {
+                c.painter = painter;
+                None
+            }
         };
         if let Some(rx) = pending {
             rx.await.context("annotation renderer stopped")??;
@@ -482,7 +503,7 @@ struct Engine {
     painter: Option<Painter>,
     started: Instant,
     next: Option<Instant>,
-    hidden: usize,
+    hidden: bool,
     signal: Arc<Signal>,
     epoch: u64,
     stop: Stop,
@@ -499,7 +520,7 @@ impl Engine {
             painter,
             started: Instant::now(),
             next: None,
-            hidden: 0,
+            hidden: false,
             signal,
             epoch: 0,
             stop: Stop::default(),
@@ -516,7 +537,8 @@ impl Engine {
 
     fn withdraw(&mut self) {
         self.windows.clear();
-        self.signal.needs_hide.store(false, Ordering::Release);
+        self.hidden = false;
+        self.signal.needs_hide.store(false, Ordering::SeqCst);
         self.guard = None;
         self.epoch = self.signal.epoch.load(Ordering::Acquire);
         for scope in self.scopes.values_mut() {
@@ -531,7 +553,9 @@ impl Engine {
             if self.check().is_err() {
                 self.withdraw();
             }
-            if self.next.is_some_and(|t| t <= Instant::now()) && self.refresh().is_err() {
+            let resume = self.hidden && self.signal.captures.load(Ordering::SeqCst) == 0;
+            if (resume || self.next.is_some_and(|t| t <= Instant::now())) && self.refresh().is_err()
+            {
                 self.withdraw();
             }
             let input = if let Some(window) = self.windows.values_mut().next() {
@@ -562,7 +586,6 @@ impl Engine {
                 self.withdraw();
             }
             // A cancelled caller no longer wants its queued drawing.
-            // Capture guards still release in order, including on Drop.
             if input.reply.is_closed()
                 && matches!(
                     input.command,
@@ -571,22 +594,46 @@ impl Engine {
             {
                 continue;
             }
-            let result =
-                if input.epoch != self.epoch && !matches!(input.command, Command::Capture(_)) {
-                    Err(Takeover.into())
-                } else {
-                    self.command(input.command)
-                };
+            let result = if input.epoch != self.epoch && !matches!(input.command, Command::Capture)
+            {
+                Err(Takeover.into())
+            } else {
+                self.command(input.command)
+            };
             let _ = input.reply.send(result);
         }
     }
 
+    fn conceal(&mut self) -> Result<()> {
+        if !self.hidden && !self.windows.is_empty() {
+            for window in self.windows.values_mut() {
+                if let Err(error) = window.hide() {
+                    // A partially concealed desktop must not be sampled.
+                    // Preserve the drawings for recovery on a stable screen.
+                    self.withdraw();
+                    return Err(error);
+                }
+            }
+            self.hidden = true;
+        }
+        Ok(())
+    }
+
     fn command(&mut self, cmd: Command) -> Result<Value> {
+        if matches!(cmd, Command::Capture) {
+            if self.signal.captures.load(Ordering::SeqCst) > 0 {
+                self.conceal()?;
+            }
+            return Ok(Value::Null);
+        }
         let mut results = Vec::new();
         let mut result = json!({});
         // Shallow snapshots make the display commit reversible. In particular
         // a disconnected display must not consume its only recovery copy.
         let previous = self.scopes.clone();
+        let painter = self.painter;
+        let stop = self.stop.clone();
+        let started = self.started;
         match cmd {
             Command::Overview(reply) => {
                 let _ = reply.send(self.scopes.iter().map(|(id, s)| s.summary(id)).collect());
@@ -599,18 +646,7 @@ impl Engine {
                 }
                 result["stashed"] = json!(count);
             }
-            Command::Capture(hide) => {
-                if hide {
-                    self.hidden += 1;
-                    if self.hidden == 1 {
-                        for window in self.windows.values_mut() {
-                            window.hide()?;
-                        }
-                    }
-                    return Ok(result);
-                }
-                self.hidden = self.hidden.saturating_sub(1);
-            }
+            Command::Capture => unreachable!(),
             Command::Style(painter) => {
                 self.painter = painter;
                 self.started = Instant::now();
@@ -678,13 +714,16 @@ impl Engine {
         }
         if let Err(error) = self.refresh() {
             self.scopes = previous;
+            self.painter = painter;
+            self.stop = stop;
+            self.started = started;
             if self.check().is_err() || self.refresh().is_err() {
                 self.withdraw();
             }
             return Err(error);
         }
         if result.get("visible").is_none() {
-            result["visible"] = json!(!self.windows.is_empty() && self.hidden == 0);
+            result["visible"] = json!(!self.windows.is_empty() && !self.hidden);
         }
         if !results.is_empty() {
             result["results"] = Value::Array(results);
@@ -712,8 +751,11 @@ impl Engine {
             }
         }
         self.next = next;
-        if self.hidden > 0 {
-            return Ok(());
+        if self.hidden {
+            if self.signal.captures.load(Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
+            self.hidden = false;
         }
         let mut keep = Vec::new();
         let mut effect = false;
@@ -751,7 +793,10 @@ impl Engine {
                 });
             }
             if window.needs_hide() {
-                self.signal.needs_hide.store(true, Ordering::Release);
+                self.signal.needs_hide.store(true, Ordering::SeqCst);
+                if self.signal.captures.load(Ordering::SeqCst) > 0 {
+                    return self.conceal();
+                }
             }
             if self.epoch != self.signal.epoch.load(Ordering::Acquire) {
                 return Err(Takeover.into());
@@ -762,7 +807,7 @@ impl Engine {
         self.check()?;
         self.windows.retain(|key, _| keep.contains(&key.as_str()));
         if self.windows.is_empty() {
-            self.signal.needs_hide.store(false, Ordering::Release);
+            self.signal.needs_hide.store(false, Ordering::SeqCst);
             self.guard = None;
             self.renderer = Renderer::default();
         } else if animate || effect {

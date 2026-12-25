@@ -214,6 +214,8 @@ async fn events(
     .await
     .context("Skydive session did not become ready")??;
     let source = turn.operator.desktop()?.capture_source().await?;
+    let board = turn.operator.annotations.clone();
+    let service = turn.operator.annotation_service.clone();
     let frames = turn.frames;
     let commands = async {
         send(
@@ -258,7 +260,7 @@ async fn events(
     // Video keeps flowing while an acknowledged action awaits its timer.
     // Cancellation releases held input and closes the capture request queue.
     tokio::select! {
-        r=video::stream(source,track,frames)=>r,
+        r=video::stream(source,track,frames,&board,service.as_deref())=>r,
         r=commands=>r,
     }
 }

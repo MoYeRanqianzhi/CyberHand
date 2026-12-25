@@ -3,6 +3,7 @@
 //! of stale frames or force a reference frame to be discarded mid-stream.
 use crate::desktop::{CaptureSource, Point};
 use anyhow::{Context, Result, ensure};
+use cyberhand_computer_use::annotation::{Board, CaptureGuard};
 use openh264::{
     OpenH264API, Timestamp,
     encoder::{
@@ -84,8 +85,10 @@ pub(super) async fn stream(
     source: CaptureSource,
     track: &TrackLocalStaticRTP,
     frames: &Cell<usize>,
+    board: &Board,
+    service: Option<&std::path::Path>,
 ) -> Result<super::Finish> {
-    let (request, mut work) = mpsc::channel::<oneshot::Sender<Vec<u8>>>(1);
+    let (request, mut work) = mpsc::channel::<(oneshot::Sender<Vec<u8>>, CaptureGuard)>(1);
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut screen = source.open()?;
         #[cfg(windows)]
@@ -94,11 +97,15 @@ pub(super) async fn stream(
         let start = Instant::now();
         // Platform capture state stays on one thread. Dropping the stream
         // wakes blocking_recv immediately and cancels any unsent request.
-        while let Some(reply) = work.blocking_recv() {
+        while let Some((reply, guard)) = work.blocking_recv() {
             if reply.is_closed() {
                 break;
             }
-            let data = video.encode(screen.frame()?, start.elapsed())?;
+            // Do not hide the board for the lifetime of a stream. The
+            // encoder owns a stable frame once the native read completes.
+            let pixels = screen.frame()?;
+            drop(guard);
+            let data = video.encode(pixels, start.elapsed())?;
             if reply.send(data).is_err() {
                 break;
             }
@@ -128,7 +135,8 @@ pub(super) async fn stream(
         let timestamp =
             (epoch.elapsed().as_micros() * u128::from(codec.clock_rate) / 1_000_000) as u32;
         let (reply, frame) = oneshot::channel();
-        if request.send(reply).await.is_err() {
+        let guard = board.hide_for_capture(service).await?;
+        if request.send((reply, guard)).await.is_err() {
             break;
         }
         let Ok(data) = frame.await else { break };

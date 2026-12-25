@@ -261,9 +261,7 @@ impl Conversation {
         host.metrics.model = host.profile.clone();
         let link = route.open(host, history, &mut frames, false, None).await?;
         let reader = if screen {
-            Some(desktop::Reader::new(
-                host.env.computer.primary_capture_source().await?,
-            ))
+            Some(desktop::Reader::primary(&host.env.computer).await?)
         } else {
             None
         };

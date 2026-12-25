@@ -2566,6 +2566,10 @@ async fn annotations_survive_disconnect_but_yield_to_the_stop_shortcut() -> Resu
         };
         let rect = json!({"type":"rect","points":[[at[0]-40,at[1]-40],[at[0]+40,at[1]+40]],
             "fill":true,"color":"#f39528","layer":"shared"});
+        // Two independent readers straddle the first native paint. A
+        // reader that saw an empty board still owns its capture interval.
+        let reader = cyberhand_computer_use::annotation::Board::default();
+        let first = reader.hide_for_capture(Some(home.path())).await?;
         let a = peer
             .execute(request(json!([rect]), None)?)
             .await?
@@ -2574,6 +2578,25 @@ async fn annotations_survive_disconnect_but_yield_to_the_stop_shortcut() -> Resu
         let sid = a["session"].as_str().unwrap();
         let mark = &a["data"]["results"][0]["id"];
         drop(peer);
+        ensure!(
+            sample(&mut screen)? == baseline,
+            "first paint leaked into capture"
+        );
+        let second = reader.hide_for_capture(Some(home.path())).await?;
+        drop(first);
+        sleep(Duration::from_millis(30)).await;
+        ensure!(
+            sample(&mut screen)? == baseline,
+            "a nested capture revealed ink"
+        );
+        drop(second);
+        timeout(Duration::from_secs(1), async {
+            while sample(&mut screen)? == baseline {
+                sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
         ensure!(
             sample(&mut screen)? == [40, 149, 243],
             "the overlay did not survive disconnect"
