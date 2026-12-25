@@ -16,4 +16,6 @@
 
 On Wayland a connection can reuse its own portal grant. A read-only grant may need a second prompt for input. Closing stdin releases the grant. The desktop can revoke it while the connection is idle.
 
-`cyberhand use daemon stop` stops the service for all clients.
+An `annotate` command can start the service automatically. Closing the bridge keeps its ink. Send per-session edits as ordinary actions. Use a separate CLI call for cross-session [annotation controls](desktop.md#screen-annotations).
+
+`cyberhand use daemon stop` stops the service for all clients and releases every drawing and recovery checkpoint.

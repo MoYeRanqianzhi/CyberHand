@@ -97,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 需要宿主取消时，用 `desktop::Cancellation::default()` 创建信号，传给 `computer.execute_cancellable(request, &signal).await`。可把信号克隆到其他线程调用 `cancel()`。取消后 `response.cancelled()` 为真，回执为 `handoff` 和 `cancelled`，与用户的物理停止键分开。已发出的操作无法撤回，同步系统调用可能先完成，收到回执前不要重试。信号永久有效，下一次操作应创建新信号。
 
-`Computer::execute` 每次创建或恢复任务时从 `config.json` 读取 `stop`。Windows 和 X11 只在 `Action::Coordinate` 和 `Action::Accessibility` 期间监听快捷键。单独截图、枚举显示器或窗口、查询指针、读取整棵控件树时不监听。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
+`Computer::execute` 每次创建或恢复任务时从 `config.json` 读取 `stop`。Windows 和 X11 在 `Action::Coordinate` 和 `Action::Accessibility` 期间监听快捷键。单独截图、枚举显示器或窗口、查询指针、读取整棵控件树时不监听。可见的屏幕批注独立监听，直到撤下。默认 `{"keys":["esc","esc"],"interval_ms":400}` 要求在 400 毫秒内按两次 Esc，中间必须松开。也可配置其他有序单键序列。只排除 CyberHand 自己发出的按键。鼠标移动不会终止操作。
 
 Wayland 没有全局停止快捷键，也无法检查所有物理按键。请提供显式取消入口。取消授权、撤销共享或在操作期间观察到指针偏离预期轨迹时，库会交还控制。指针追踪取决于光标元数据，不应当作唯一的停止手段。
 
@@ -116,6 +116,41 @@ Wayland 没有全局停止快捷键，也无法检查所有物理按键。请提
 若 `work` 的输出是 `anyhow::Result<()>`，调用 `task.finish(result, &mut info).await?`。若输出带有返回值，先保存需要的值，再传入 `result.map(|_| ())`。`finish` 将用户停止写入 `info` 并返回 `Ok(())`，因此还要检查 `info["reason"]`。若停止后需要保留会话写收尾说明，可在识别出 `desktop::Takeover` 后改用 `let session = task.interrupt(&mut info);` 释放桌面并保留会话。
 
 阻塞工作线程可以持有 `task.operator.stop_token()`，在执行写入等操作前调用 `check()`。已经进入系统或应用的调用可能无法撤回。
+
+### 屏幕批注
+
+`annotation::Board` 在进程内持有绘图线程、透明窗口和撤回记录。宿主为每个对话分配一个小写、带连字符的 UUID。克隆同一个 `Board` 给不同控制器可以共用窗口，图层名和笔迹 ID 只在对应对话里解析。批注不持有物理输入锁，鼠标点击会穿透到下方应用。
+
+```rust
+use cyberhand_computer_use::{
+    annotation::{Board, Edit, Kind, Picture},
+    config::Stop,
+};
+
+async fn pin(
+    board: &Board,
+    conversation: &str,
+    display: &str,
+    jpeg: Vec<u8>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut image = Edit::new(Kind::Image);
+    image.points.push([120, 80]);
+    image.layer = Some("details".into());
+    image.data = Some(Picture::new(jpeg)?);
+    image.scale = Some(2.0);
+    let result = board.apply(conversation, Some(display), vec![image], &Stop::default()).await?;
+    Ok(result["results"][0]["id"].as_str().ok_or("missing image ID")?.to_owned())
+}
+```
+
+也可用 `Computer::new(home)?.with_annotations(board.clone())` 接收 `Action::Annotate(Vec<Edit>)`。指定 `Options.session` 时用该 UUID 定位内存中的画面，不要求存在同名日志。没有指定时按桌面会话规则创建或恢复。`Board::apply` 的显示器参数为 `None` 时使用全桌面坐标，指定 ID 后使用屏内坐标。`Kind::List` 单独调用，返回图层、可见性、显示器和局部坐标。
+
+- `Move` 和 `Copy` 用 `id`、`ids` 或 `layer` 选择笔迹，`delta` 指定偏移。复制可用 `to_layer` 新建目标层。回执 `results[i].strokes` 给出原 ID 和新 ID。`Delete` 删除笔迹，重画时传 `id` 可替换原笔迹。`Erase` 只影响同一层较早的笔迹。`Undo` 和 `Redo` 在当前隔离区内工作。
+- 一批最多 256 条编辑，全部校验后显示。每个画板最多容纳 32 个隔离区，每区最多 32 层、1024 笔、32768 个点、64 步撤回与 8 次暂存。贴图采用 PNG 或 JPEG，每批文件总计最多 8 MiB，单图最多 16,777,216 像素。复制共享已解码像素。整个画板为图片保留最多 128 MiB 像素数据，解码期间可临时多用 64 MiB。空间紧张时只回收当前隔离区最旧的撤回记录，回执提供 `undo_evicted`。
+- `Board::stop_events` 可在第一次绘制前订阅用户停止通知。`safety_stop()` 使尚未完成的编辑失效，撤下所有图层并暂存持久笔迹。激光和限时笔迹不进历史。应由用户通过 `Restore` 恢复空画面。跨隔离区的 `overview()`、`stash_all()` 和 `restore_all(&stop)` 留给可信的宿主界面。Wayland 需要 layer-shell，宿主必须提供显式停止入口。
+- `Board::set_painter` 接受处理预乘 RGBA 的函数。`Frame::pictures` 是帧内贴图矩形，可用于保留图片颜色。`Computer` 自动从截图排除自己的画板。自建采集循环应在读取每帧前用 `let guard = board.hide_for_capture(None).await?;`，取得像素后 `drop(guard);`。最后一个读取者释放后恢复显示，独立的原始采集器没有隐含的画板绑定。
+
+最后一个画板句柄释放时，窗口和全部历史一同释放。无需 CLI、后台服务或模型。更完整的操作示例见[屏幕批注指南](https://github.com/MoYeRanqianzhi/CyberHand#屏幕批注)。
 
 ### 连续拖动和绘画
 

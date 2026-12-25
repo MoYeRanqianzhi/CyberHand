@@ -19,6 +19,7 @@
 - **低延迟读屏**　[双屏实测](#直接控制与常驻服务)中，从逐次启动 CLI 改为复用长连接，2560 × 1600 主屏截图的中位耗时从 111.10 ms 降至 **20.38 ms**，含 JPEG 编码和写盘。
 - **为了极致性能，我们不惜手写汇编。** x86-64 上的 JPEG 编码由 libjpeg-turbo 的 NASM 汇编加速。为了加快连续截图时的像素比对，我们在 [15 种场景下逐帧对比](docs/jpeg-avx2.md)了手写汇编和 Rust AVX2，最终保留了 Rust 版。虽然手写版未能稳定胜出，但是我们仍会不断尝试用汇编优化关键路径，进一步缩短每一帧的处理时间。
 - **多 Agent 并行操作**　不同任务可同时操作独立的无障碍控件，用[不同颜色的光标](#agent-光标)标出各自的目标。坐标任务共用输入锁。[停止方式](#停止操作)随桌面环境而异。
+- **屏幕批注**　用[箭头、文字、激光笔和贴图](#屏幕批注)在屏幕上解释操作。点击可穿透到原应用，每个 Agent 独立管理图层和撤回记录。
 - **语音唤醒**　为 Harness 配置[唤醒服务](#语音播报和语音唤醒)后，浮窗收起时也能用声音唤出。原声模式可接入话轮判断，在你说完后自动提交。还可让 Agent 朗读结果。
 
 ## 安装与试用
@@ -116,6 +117,7 @@ npx skills sync -a universal -y
 | 命令 | 用途 |
 | --- | --- |
 | `cyberhand use screenshot` | [直接控制](#单次操作与常驻服务)，无需模型。截图后返回文件路径和尺寸 |
+| `cyberhand use annotate --help` | [在桌面上批注](#屏幕批注)，无需移动鼠标或修改画布 |
 | `cyberhand models` | 离线查看模型、输入与输出能力和可选的推理强度 |
 | `cyberhand exec "找出当前文档的交付日期"` | [委托执行模型](#把任务交出去再接手)操作电脑，支持按需截图、连续 JPEG 和 Skydive 实时视频 |
 | `cyberhand agent "核对未发货数量并生成报告" "@订单.csv"` | 由[内置 Agent](#内置-agent)规划、调用工具、分派子任务并验证结果 |
@@ -134,6 +136,10 @@ npx skills sync -a universal -y
 ![湖畔落日，雪山和松林环绕湖面，一艘帆船驶过夕阳的倒影](docs/paint-demo.png)
 
 《湖畔落日》由 Agent 通过 `cyberhand use` 在画图软件里逐笔绘制。Agent 根据截图选取颜色和工具，用点击、拖动和连续笔画完成画面。上图裁自实际画布截图。
+
+![只用屏幕批注重绘的湖畔落日，编号和箭头分别标出主帆与水面倒影](docs/annotations.jpg)
+
+同一场景也可以直接画在桌面上方。第二张图来自隔离桌面的实际截图，山峰、帆船、湖水、文字、编号和箭头共用了 **186 条批注**。复现时无需打开画图软件，也没有载入第一张图。运行 `python tests/annotations.py --emit | cyberhand use annotate batch -` 可在屏幕左上角重绘，完成后用 `cyberhand use --continue annotate clear` 撤下。
 
 ## 安装选项与源码构建
 
@@ -220,6 +226,8 @@ cyberhand install-aliases
 
 只构建两个程序时用 `cargo build --release --locked -p cyberhand`。合装包和独立包的二进制目标同名，构建工作区时用 `cargo build --workspace --exclude cyberhand`，避免输出文件冲突。
 
+在精简的 Wayland 桌面上，如果系统没有 `libwayland-client.so.0`，请用 `cargo build --release --locked -p cyberhand-cli --bin cyberhand` 单独构建 CLI。这样会使用内置的 Rust Wayland 客户端。与 Harness 在同一次 Cargo 调用中构建时，Cargo 会合并依赖特性，CLI 访问 Wayland 时也会加载这套系统库。
+
 仓库的 `release` 配置使用优化级别 3、完整 LTO 和单个代码生成单元，关闭增量编译并剥离符号。完整 LTO 会增加链接时间和构建时的内存占用。保留栈展开，让输入和光标的清理逻辑有机会在发生 panic 时运行。外部项目嵌入核心库时，发布配置由宿主工作区决定。
 
 下面以 PowerShell 为例，Linux 可将可执行文件路径改为 `./target/release/cyberhand`。
@@ -305,6 +313,7 @@ Wayland 下窗口的位置和焦点由合成器决定。半透明底色不采样
 | `/pause`、`/resume-recording`、`/retake` | 暂停、继续或重录 |
 | `/attach`、`/history`、`/send`、`/focus` | 选择文件、复用历史文字、发送当前输入或聚焦输入框 |
 | `/messages`、`/timeline` | 打开最新一条展示或播报，或直接打开时间线。可跨会话查看和引用 |
+| `/annotations` | 管理[屏幕批注](#屏幕批注)，按会话撤回、重做、切换图层、暂存或恢复 |
 | `/shows`、`/hide-shows`、`/hide-all` | 恢复未关闭的卡片、只收起卡片或收起所有窗口 |
 | `/dismiss`、`/dismiss-all` | 关闭当前卡片，或关闭全部通知并保留待答问题 |
 | `/context`、`/usage`、`/compact` | 查看上下文或用量，按需[压缩会话](#固定会话的闲时压缩) |
@@ -359,6 +368,8 @@ chh tasks
 | `user-voice [status]`、`user-voice set 文件.wav`、`user-voice on`、`user-voice off`、`user-voice clear` | 查看声样状态、导入并启用、启用、停用或清除。用 `set -` 从标准输入读取 Base64。这些命令也可以在 Harness 未运行时使用 |
 | `shortcut [设置名] [组合键…]` | 列出或设置快捷键。设置名与 `app.json` 一致，如 `force_stop`。多个组合键表示按顺序触发，`--interval-ms` 默认 400。用 `off` 禁用，`default` 恢复默认 |
 | `glass-cursor on`、`glass-cursor off` | 开关坐标操作的流光主光标 |
+| `glass-annotations on`、`glass-annotations off` | 独立开关流光批注。加 `--temporary` 仅本次生效 |
+| `annotate [--session UUID] [--display ID] 操作` | 操作 [Harness 的批注](#屏幕批注)。省略会话时跟随固定会话，无固定会话时使用本次运行的临时画面 |
 | `smooth-pointer on`、`smooth-pointer off` | 设置下次任务是否平滑移动系统鼠标。加 `--temporary` 只在本次运行生效 |
 | `keep-open-after-send on`、`keep-open-after-send off` | 发送文字或原声后保留浮窗或自动收起 |
 | `auto-record-next-turn on`、`auto-record-next-turn off` | 开关原声回复后的自动录音。`status` 的 `next_recording_pending` 表示正在等待本轮结束 |
@@ -475,6 +486,7 @@ MimeTypes=all/allfiles;
   "wake": { "keys": ["alt+x"], "interval_ms": 400 },
   "attach": null,
   "glass_cursor": true,
+  "glass_annotations": true,
   "microphone": null
 }
 ```
@@ -492,6 +504,8 @@ Windows 和 X11 的输入框默认位于指针所在屏幕的工作区底部居�
 系统不允许读取桌面背景时，输入框、提问和菜单仍可使用，玻璃折射效果会减弱。请求实际截图时，采集失败会返回错误。
 
 Windows 和 X11 上，Harness 发起的坐标操作默认使用流光主光标。可在设置中关闭，或设置 `"glass_cursor": false`。关闭流光或桌面无法透明合成时沿用普通坐标光标。无障碍多光标和独立 CLI 沿用[原有样式](#agent-光标)。
+
+Harness 默认开启流光批注。可用 `/settings` 的“流光批注”或 `"glass_annotations": false` 单独关闭。高光短暂扫过笔迹后静止，贴图区域保留原色。普通 CLI 使用纯色笔迹。
 
 Harness 默认平滑移动系统鼠标。在 `/settings` 关闭“平滑移动鼠标”、运行 `chh smooth-pointer off` 或在 `app.json` 设置 `"smooth_pointer": false`，下次任务就会直接定位。它和流光外观独立。
 
@@ -750,6 +764,8 @@ Harness 以 HTTP POST 和 Bearer 认证上传一个 `multipart/form-data` 的 `f
 
 偶尔操作时直接运行 `cyberhand use screenshot`。没有后台时，当前进程完成动作后退出，不会自动启动服务。需要连续操作时，先在目标桌面启动后台。之后普通 `use` 命令会自动连接，返回的 `execution` 字段为 `once` 或 `daemon`。服务运行期间仍可用 `--once` 强制单次执行。两种方式共用任务记录和输入锁。
 
+[屏幕批注](#屏幕批注)需要在命令退出后保留画面，默认按需启动桌面服务。只需短暂指示时可用 `--once annotate laser` 或为笔迹指定 `--duration-ms` 并加 `--once`。
+
 ```sh
 cyberhand use --once screenshot
 cyberhand use daemon start
@@ -867,6 +883,56 @@ env_vars = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "CYB
 `--region X Y WIDTH HEIGHT` 由系统直接采集矩形内的像素。默认按全桌面坐标定位，允许负原点。指定 `--display ID` 时，`X Y` 从这块屏幕的左上角算起。宽高必须为正，矩形必须完整落在一块屏幕内。越界、跨屏或落入屏幕间隙都会报错。
 
 返回的 `origin` 始终是图片左上角的全桌面坐标。将图片内的点加上 `origin`，即可用不带 `--display` 的 `move` 或 `click` 操作。继续使用同一个 `--display` 时，只需加上截取时传入的 `X Y`。例如，区域从屏内 `(120, 80)` 开始，图片中的 `(10, 20)` 对应屏内的 `(130, 100)`。
+
+## 屏幕批注
+
+`cyberhand use annotate` 在应用上方绘制，保留应用焦点和系统指针位置。用户可以直接点击笔迹下方的控件。要把线条画进应用内的文档，请使用 `use stroke`。
+
+```sh
+cyberhand use annotate arrow 150 240 350 280 --layer guide
+cyberhand use --continue annotate text 120 200 --text "从这里开始" --size 20 --layer guide
+cyberhand use --continue annotate copy 0 100 --layer guide --to-layer draft
+cyberhand use --continue annotate move 20 -10 --layer draft
+cyberhand use --continue annotate undo
+cyberhand use --continue annotate list
+cyberhand use --continue annotate clear
+cyberhand use --once annotate laser 120 160 260 155 380 200 --duration-ms 850
+```
+
+首条命令返回 `session`。同一调用方可用 `--continue`，并行工作时建议用 `--session UUID` 明确指定隔离区。CLI 默认采用全桌面像素，`--display ID` 切换为屏内像素。单条笔迹必须落在同一块屏幕内。`list` 返回的点始终相对笔迹所在的显示器。
+
+| 操作 | 用法 |
+| --- | --- |
+| 线条与区域 | `line`、`arrow`、`rect`、`ellipse`、`highlight`、`spotlight` 后跟两点。`path` 和 `polygon` 接收连续顶点。可选 `--color "#RRGGBB"` 和 `--width 像素`，矩形、椭圆和多边形支持 `--fill` |
+| 文字、编号与贴图 | `text X Y --text "说明"`、`badge X Y --text 1`、`image 文件 X Y --scale 2`。坐标为左上角，字号用 `--size`。PNG 和 JPEG 等比缩放，整张图需放得下 |
+| 激光笔与橡皮 | `laser` 沿路径移动并从起点逐段消退，默认 1200 ms，可设 100 至 10000 ms。`erase` 接受一个点或路径，`--width` 控制直径，只擦除同层较早的笔迹，可撤回 |
+| 笔迹 | 从 `data.results` 或 `list` 取 ID。`delete ID` 删除，重画时加 `--id ID` 原位替换。`move DX DY` 和 `copy DX DY` 用一个或多个 `--id ID` 选择，也可用 `--layer 名称` 选择整层。移动保留 ID，复制返回新旧 ID 对照 |
+| 图层 | 新名字自动建层，默认 `main`。`create`、`show`、`hide`、`raise`、`lower`、`remove-layer` 后跟层名。整层复制会新建图层，`--to-layer` 可指定新名称 |
+| 历史 | `undo` 和 `redo` 作用于当前隔离区。`clear 层名` 清空该层，省略层名则清空当前画面。`stash` 暂存并撤下，`restore` 在空画面恢复最近一次暂存及其撤回记录 |
+
+贴图可以直接使用已有文件。例如，在 PowerShell 中截取 120 × 80 像素的区域，将返回的图片按两倍大小贴到旁边，再移动贴图。看完后执行最后一行，只移除这张贴图。
+
+```powershell
+$shot = cyberhand use screenshot --region 120 80 120 80 | ConvertFrom-Json
+$pin = cyberhand use --session $shot.session annotate image $shot.path 280 80 --scale 2 | ConvertFrom-Json
+cyberhand use --session $shot.session annotate move 40 20 --id ($pin.data.results[0].id)
+cyberhand use --session $shot.session annotate delete ($pin.data.results[0].id)
+```
+
+`annotate batch -` 从标准输入接收 JSON 数组，最多 256 条编辑，整批校验成功后一起显示。批量贴图在 `data` 中传入 PNG 或 JPEG 的 Base64，解码前的图片文件合计最多 8 MiB。命令行单张贴图由调用进程读取，服务只收到字节。`cyberhand use annotate --help` 列出全部参数。
+
+```json
+[
+  {"type":"rect","points":[[100,90],[290,160]],"layer":"guide","color":"#1768DD"},
+  {"type":"copy","layer":"guide","to_layer":"second","delta":[0,100]}
+]
+```
+
+**安全停止与恢复**　在 Windows 和 X11，默认双击 Esc 会撤下该桌面上监听此手势的批注，保留持久笔迹。激光和限时笔迹不进入暂存。`cyberhand use annotate overview` 列出服务内的会话 ID、图层和数量。`stash-all` 暂存全部，`restore-all` 只恢复空闲画面，不覆盖已有笔迹。Wayland 需要合成器提供 layer-shell，不能全局监听 Esc，请用 `stash-all` 或 Harness 菜单。无合成器的 X11 用疏密条纹表示半透明区域。
+
+**作用范围**　CLI 的 `use`、`agent` 和支持原生工具调用的图像模式 `exec` 共享桌面服务。主模型和子代理各用自己的会话 UUID，执行模型使用桌面任务 UUID。Harness 在进程内维护独立画面，用 `/annotations` 管理，也可执行 `chh annotate overview` 或 `chh annotate --session UUID undo`。截图时会排除当前控制器管理的批注。独立进程或其他屏幕录制工具仍可能看到画面。
+
+批注、撤回记录和暂存只保存在内存中。每个隔离区最多 32 层、1024 条笔迹、64 步撤回和 8 次暂存。贴图共享解码后的像素。达到图片预算时，新贴图可回收本会话最旧的撤回记录，回执中的 `undo_evicted` 给出步数。退出 Harness 或停止桌面服务会释放对应的全部画面和暂存。
 
 ## 多显示器与坐标
 
@@ -1049,6 +1115,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | 工具 | 用途 |
 | --- | --- |
 | `computer_use` | 主模型直接观察桌面或执行一批有序动作。坐标相对选定屏幕，默认主屏。同一批次只用一种输入方式，可在末尾取图或读取控件树 |
+| `annotate` | 在当前会话中[批注屏幕](#屏幕批注)。`edits` 接受一组编辑，默认主屏。图片来源可选 `path` 或 `"screenshot":true` 复用本次任务最近一次静态截图。文件权限与 `read` 一致 |
 | `computer_exec` | 仅在配置了 `exec.model` 时提供。把目标交给执行模型。提供 `window_id` 或 `app` 时默认无障碍操作，否则默认使用坐标。可显式指定 `input` |
 | `read` | 列出目录，读取 UTF-8 文本、图片、音频或视频。文本每页最多 24 KiB，使用返回的 `next_offset` 继续读取。日志默认展示录音信息，可[按事件 ID 回听当前会话原声](#原声历史) |
 | `write`、`edit` | 在文件权限范围内创建或覆盖文本文件、替换唯一匹配的文本 |
@@ -1346,6 +1413,8 @@ Skydive 会将大帧的 RTP 包分批发送，降低密集画面瞬间填满接�
 
 Windows 和 X11 默认**双击 Esc** 停止当前操作。按下 Esc，松开，再按一次。两次按下间隔最多 400 毫秒。单击、长按自动重复、同时按下多个键或中途按了别的键都不算双击。移动鼠标不会停止任务。
 
+可见的[屏幕批注](#屏幕批注)在绘制命令退出后仍监听停止手势。停止会暂存持久笔迹，只有用户主动恢复时才重新显示。Harness 的 `/force-stop` 也会暂存批注。
+
 只排除 CyberHand 自己发出的按键。远程控制、无障碍键盘和其他软件发送的按键仍可触发停止。Windows 核对注入标志和 CyberHand 的输入标记。X11 坐标任务核对本连接的 XTEST 请求序号，并发的无障碍任务通过 XFixes 检查 CyberHand 的按键标记和输入设备。标记缺失或来源不明确时，按普通输入处理。
 
 同一桌面上同时监听相同快捷键的任务会一起停止。即使新任务在 CyberHand 长按某个键期间启动，它也能响应停止快捷键。用户或其他软件按住的键仍参与组合键判断。
@@ -1488,7 +1557,14 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 在 Windows 或 X11 上用实体键盘核对默认快捷键时，选择可安全接收 Esc 的前台应用，运行 `cyberhand use --once wait 8000`。先间隔约一秒按两次，让等待正常结束并返回 `ok`。重新运行同一命令，400 毫秒内按下、松开并再次按下 Esc，应立即返回 `handoff` 和 `user_stop`。
 
-在 Linux 上用 `python3 -B tests/wayland.py target/release/cyberhand --samples 50 --idle 5` 验证原生 Wayland。测试主机需要 Sway、GTK 4、PyGObject、Pycairo 和 Pillow。脚本在独立的无头 Sway 会话中禁用 Xwayland，复制单个 CLI 并清空其 `PATH`，核对整屏和局部像素、输入事件、跨窗口焦点变化、常驻服务延迟和空闲开销。
+在 Linux 的独立 Xvfb 中验证[屏幕批注](#屏幕批注)，需要 Pillow。下例按像素检查帆船画面和贴图，随后验证 Harness 的流光开关、双会话暂存和键盘恢复。只测 CLI 时可省略 `--harness` 及其路径。
+
+```sh
+dbus-run-session -- xvfb-run -a -s "-noreset -screen 0 1280x800x24" \
+  python3 -B tests/annotations.py target/release/cyberhand --xvfb --harness target/release/cyberhand-harness
+```
+
+在 Linux 上用 `python3 -B tests/wayland.py target/release/cyberhand --samples 50 --idle 5` 验证原生 Wayland。测试主机需要 Sway、GTK 4、PyGObject、Pycairo 和 Pillow。脚本在独立的无头 Sway 会话中禁用 Xwayland，复制单个 CLI 并清空其 `PATH`，核对整屏和局部像素、批注穿透、输入事件、跨窗口焦点变化、常驻服务延迟和空闲开销。独立的 `pointer` 查询需要合成器支持光标位置元数据。
 
 请在空闲的交互式桌面上运行桌面测试。Windows 路径加 `.exe`。`tests/desktop.py` 使用 Tk 和 Pillow，会移动鼠标、发送按键并在画布上画一笔。用 `--output pad.png` 可以只保存画布区域，文件名须未使用。Windows 可加 `--secondary` 在副屏测试全桌面输入、局部截图和模型坐标。
 
@@ -1800,7 +1876,10 @@ cargo build --release --locked
 python tests/benchmark.py target/release/cyberhand --samples 24 --stress 500 --idle 10
 python tests/benchmark.py target/release/cyberhand --resume --samples 24
 python tests/benchmark.py target/release/cyberhand --lookup --samples 64
+python tests/benchmark.py target/release/cyberhand --annotations --samples 16 --idle 4
 ```
+
+`--annotations` 在临时配置下显示小箭头，分别统计单次绘制（含 8 毫秒展示）、冷启动服务并绘制、长连接移动和静置资源占用。全程不发送键鼠输入。
 
 `--resume` 单独测量会话恢复。测试生成两份已压缩的临时日志，分别包含 100 和 100,000 条旧操作。每次新建 `exec` 进程，计时到本机回环端收到首个请求，采样进程截至此时的峰值工作集。回环端核对初始目标、最新摘要和保留事件各出现一次，随后直接交接。此测试不调用在线模型，不截图，不发送桌面输入。
 

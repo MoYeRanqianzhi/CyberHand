@@ -47,6 +47,9 @@ The envelope contains a required `action` and optional `options`. A typed action
 {"action":{"kind":"pointer"}}
 {"action":{"kind":"screenshot"},"options":{"no_cursor":true}}
 {"action":{"kind":"screenshot-region","action":{"at":[0,0],"size":[320,200]}}}
+{"action":{"kind":"annotate","action":[{"type":"arrow","points":[[40,60],[240,120]],"layer":"guide"}]}}
+{"action":{"kind":"annotate","action":[{"type":"copy","layer":"guide","to_layer":"draft","delta":[0,100]}]},"options":{"session":"TASK_UUID"}}
+{"action":{"kind":"annotate","action":[{"type":"undo"}]},"options":{"session":"TASK_UUID"}}
 {"action":{"kind":"coordinate","action":{"type":"click","at":[200,140]}},"options":{"display":"DISPLAY_ID","smooth_pointer":true}}
 {"action":{"kind":"list-windows"}}
 {"action":{"kind":"snapshot"},"options":{"window_id":"WINDOW_ID"}}
@@ -57,6 +60,10 @@ The envelope contains a required `action` and optional `options`. A typed action
 Use the exact IDs from results. With no task selector the core uses `CYBERHAND_SESSION` if present and otherwise starts a new task. Set `options.session` to a task UUID to reuse it, or `options.resume` to true to restore the current caller's most recent task. Pointer and display queries create no history. A new tree or find operation replaces earlier control references. UTF-8 state directories contain task metadata and history. Screenshots stay in memory.
 
 Set `options.smooth_pointer` to true for eased motion before a coordinate gesture, false for instant targeting, or omit it to inherit `cursor.smooth` (off by default). Intermediate positions can trigger hover. Explicit stroke timing stays unchanged.
+
+Keep the controller alive to keep its click-through annotations. Reuse the returned `session` for edits. `list` returns layer names and stroke IDs. To move or copy, select by `id`, `ids` or `layer` and supply `delta`. For `image` pass one top-left point, a Base64 PNG or JPEG in `data` and an optional `scale`. The entire UTF-8 envelope must fit the 1 MiB ABI limit. See [the annotation schema](https://github.com/MoYeRanqianzhi/CyberHand/blob/main/crates/computer-use/src/annotation/mod.rs) for all edit types.
+
+A safety stop saves untimed marks in the controller. Wait for explicit user input before issuing `restore`. Closing the controller releases all drawings. Native Wayland requires layer-shell and explicit stop controls. A separate raw frame reader has no controller association.
 
 Supported options include `display`, `no_cursor`, `cursor_detail`, `cursor_color`, `app` and `window_id`. For coordinate actions and JPEG regions, a display selector makes coordinates local to that output. Without it, signed coordinates address the virtual desktop. A crop must fit one output. In the [core source](https://github.com/MoYeRanqianzhi/CyberHand/tree/main/crates/computer-use/src), see `command.rs`, `desktop/mod.rs` and `access.rs` for the full request, gesture and accessibility schemas.
 

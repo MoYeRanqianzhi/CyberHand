@@ -1,6 +1,6 @@
 ---
 name: cyberhand-cli
-description: Use CyberHand from a terminal or another agent to control a desktop, delegate screen tasks, run the built-in agent, resume sessions or configure CLI models and tools.
+description: Use CyberHand from a terminal or another agent to control or annotate a desktop, delegate screen tasks, run the built-in agent, resume sessions or configure CLI models and tools.
 license: MIT
 ---
 
@@ -11,6 +11,7 @@ Read the guide for the requested operation.
 | Goal | Example | Guide |
 | --- | --- | --- |
 | Choose each action yourself | `cyberhand use screenshot` | [Screens, input and accessibility](references/desktop.md) |
+| Point something out or pin an image | `cyberhand use annotate --help` | [Screen annotations](references/desktop.md#screen-annotations) |
 | Receive an image in your current agent turn | Start `cyberhand mcp` from a trusted MCP client | [Image delivery](references/desktop.md#receive-an-image-in-the-current-turn) |
 | Keep a connection open | `cyberhand use daemon start`, then `cyberhand use connect` | [Resident service](references/resident.md) |
 | Delegate a screen task | `cyberhand exec "Find the delivery date"` | [Observation and handoff](references/exec.md) |

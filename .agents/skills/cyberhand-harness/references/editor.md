@@ -28,6 +28,8 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `user-voice status`, `user-voice set FILE`, `user-voice on`, `user-voice off`, `user-voice clear` | Inspect, import and enable, enable, disable or remove the local sample. These work offline. Use `set -` for Base64 on stdin |
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
 | `glass-cursor on`, `glass-cursor off` | Switch the Harness coordinate cursor |
+| `glass-annotations on`, `glass-annotations off` | Switch glass highlights on ink. Add `--temporary` for this run |
+| `annotate overview`, `annotate [--session UUID] [--display ID] OPERATION` | Inspect or edit the running app's [screen annotations](#screen-annotations) |
 | `smooth-pointer on`, `smooth-pointer off` | Choose eased or instant pointer travel for new tasks. Use `--temporary` for this session |
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
 | `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior. Enable only at the user's request |
@@ -37,7 +39,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
 
-Model, effort, mic, shortcut, glass cursor, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+Model, effort, mic, shortcut, glass cursor, glass annotation, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 
@@ -66,6 +68,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
+| `/annotations` | Select a drawing, manage layers, undo, redo, stash or recover ink |
 | `/hide`, `/quit` | Hide with the draft intact or exit and discard it |
 | `/shows`, `/hide-shows`, `/hide-all` | Restore open cards, hide the cards or hide every window |
 | `/dismiss`, `/dismiss-all` | Close the current card or all notices |
@@ -95,3 +98,22 @@ On X11, direct file selection requires the active view to offer local file URIs 
 Files are read for submission in draft order. If any file moved or became unreadable, the message stays unsent. Restore or replace the missing item before sending the draft again. Submitting a cloud placeholder can make the OS download it.
 
 Ask for a visible result when needed. The agent uses `show` for text, images, tables, files or questions and can use `speak` for audio. Scroll results or select Copy path for a file. Select an option or type in the last row, then click Submit or press Enter. Voice replies are also available. Use the wake shortcut to answer a spoken question in writing.
+
+## Screen annotations
+
+Open `/annotations`. Pick a session to hide or show layers, undo, redo, clear, stash or restore. For an interrupted task, choose **Restore available drawings** to bring back the most recent saved drawing in each empty session. A safety stop or `force-stop` withdraws ink and saves untimed marks in memory. Wait for the user before restoring. Quitting Harness releases the drawings and history.
+
+The running app owns a separate board from `cyberhand use`. `cyberhand-harness annotate` targets the pin by default or a temporary drawing before the first pin. Set `--session UUID` to choose another drawing. Pass `--display ID` before the operation for output-local pixels. Without it, use desktop pixels.
+
+```sh
+cyberhand-harness annotate overview
+cyberhand-harness annotate arrow 70 80 220 160 --layer steps
+cyberhand-harness annotate image crop.jpg 130 240 --scale 2 --layer steps
+cyberhand-harness annotate copy 280 0 --layer steps --to-layer example
+cyberhand-harness annotate list
+cyberhand-harness annotate move 20 0 --id STROKE_ID
+cyberhand-harness annotate undo
+cyberhand-harness glass-annotations off --temporary
+```
+
+Use the same drawing operations as `cyberhand use annotate --help`. `batch -` accepts a JSON array on stdin. Prefer `image FILE X Y` for PNG or JPEG files up to 8 MiB. `stash-all` and `restore-all` span the running app. Native Wayland requires layer-shell and has no global Esc listener. Use the menu or `cyberhand-harness annotate stash-all` there.

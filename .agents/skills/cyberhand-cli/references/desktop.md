@@ -34,6 +34,27 @@ To allow simultaneous observations from different tasks, use `["mcp","--no-curso
 
 Full screenshots default to the primary display. Pointer actions use desktop pixels. Add the image's `origin` to the target in the original `width` and `height`. With `--display ID`, use local pixels and add only the region offset for crops. Repeat the display flag on each call. Keyboard input follows focus.
 
+## Screen annotations
+
+Use `annotate` for click-through ink above applications. Use `stroke` to draw inside an application. Annotations do not move the pointer. On Wayland they require layer-shell.
+
+```sh
+cyberhand use annotate arrow 150 240 350 280 --layer guide
+cyberhand use --session UUID annotate text 120 200 --text "Start here" --size 20 --layer guide
+cyberhand use --session UUID annotate copy 0 100 --layer guide --to-layer draft
+cyberhand use --session UUID annotate move 20 -10 --id STROKE_ID
+cyberhand use --session UUID annotate undo
+cyberhand use --once annotate laser 120 160 260 155 380 200 --duration-ms 850
+```
+
+- Replace `UUID` with the returned `session`. Each conversation has its own layers and history. Use `list` for layers, display-local points and IDs. The owner's screenshots omit its ink. Read `data.results` to verify edits.
+- Draw a `line`, `arrow`, `rect`, `ellipse`, `highlight` or `spotlight` with two points. Use vertices for `path` or `polygon`. Add `--color "#RRGGBB"`, `--width N` or `--fill` where applicable. Use `text` or `badge` with a top-left point and `--text`. An `erase` point or path cuts earlier marks on its layer.
+- Use `image FILE X Y --scale 2` to pin a PNG or JPEG at twice its size. A prior `screenshot --region X Y W H` supplies a ready-to-use `path`. The image must fit on one display. Keep source bytes under 8 MiB per batch.
+- Use `--id ID` on a drawing to replace it. Repeat `--id` for a selection to move or copy by DX DY. Copies receive new IDs. Use `delete ID`, `clear [LAYER]`, `undo` or `redo`. Follow `create`, `hide`, `show`, `raise`, `lower` or `remove-layer` with a layer name.
+- For one atomic update pipe a JSON array to `cyberhand use --session UUID annotate batch -`, e.g. `[{"type":"line","points":[[45,30],[210,90]],"layer":"guide"}]`. Image edits take Base64 `data`. See `cyberhand use annotate --help` for the full grammar.
+
+The first persistent annotation starts the desktop service. `--once` requires a duration or a laser. A safety stop withdraws all ink and preserves untimed drawings in memory. Wait for the user before restoring. Use `stash` or `restore` in one session. The user's `overview`, `stash-all` and `restore-all` controls span the service and take no session selector. Stopping the service loses drawings and recovery history.
+
 ## Act
 
 Append one action to `cyberhand use --session UUID`. Use the screenshot's `session` and observed positions.
