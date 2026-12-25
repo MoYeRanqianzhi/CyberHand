@@ -1,6 +1,8 @@
 //! One pointer follows the actual desktop during exclusive input. An
 //! accessibility session gets an independently positioned, colored indicator.
 mod render;
+#[cfg(target_os = "linux")]
+pub(crate) use render::bgra;
 pub(crate) use render::{FontFile, font};
 pub use render::{PointerFrame, PointerPainter};
 #[cfg(windows)]

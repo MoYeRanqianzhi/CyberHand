@@ -32,6 +32,8 @@ use wayland_protocols::{
     },
 };
 
+mod annotation;
+pub(crate) use annotation::Layer;
 mod capture;
 mod eis;
 mod pipewire;
@@ -201,6 +203,7 @@ struct Events {
     changed: bool,
     live: bool,
     active_window: u32,
+    layer: annotation::State,
     frame: capture::Frame,
 }
 

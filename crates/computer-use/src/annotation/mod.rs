@@ -2,6 +2,8 @@
 //! not to the pointer lease. Use one isolation UUID per agent conversation.
 //! Layer names and stroke IDs are resolved only inside that conversation.
 mod board;
+#[cfg(target_os = "linux")]
+pub(crate) use board::Overlay;
 mod picture;
 mod render;
 

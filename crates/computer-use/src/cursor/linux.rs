@@ -36,6 +36,42 @@ impl Wake {
     pub fn notify(&self) {
         while rustix::io::write(&self.0, &1u64.to_ne_bytes()) == Err(rustix::io::Errno::INTR) {}
     }
+
+    /// The native owner sleeps on both the desktop and its command queue.
+    /// Return whether the desktop has data so a prepared Wayland read can
+    /// be cancelled when only the command counter or a timer woke us.
+    pub(crate) fn wait_with(
+        &self,
+        display: &impl std::os::fd::AsFd,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let mut fds = [
+            PollFd::new(&self.0, PollFlags::IN),
+            PollFd::new(display, PollFlags::IN),
+        ];
+        loop {
+            let timeout = deadline
+                .map(|end| end.saturating_duration_since(Instant::now()).try_into())
+                .transpose()?;
+            match poll(&mut fds, timeout.as_ref()) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        if fds[0].revents().contains(PollFlags::IN) {
+            rustix::io::read(&self.0, &mut [0u8; 8])?;
+        }
+        ensure!(
+            !fds[1]
+                .revents()
+                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL),
+            "desktop connection closed"
+        );
+        Ok(fds[1].revents().contains(PollFlags::IN))
+    }
 }
 
 // Each retained pixmap belongs to one window's connection. The wrapper
@@ -126,10 +162,6 @@ fn alpha_visual(conn: &RustConnection, screen: usize) -> Result<Option<Visualid>
 
 impl Window {
     pub(crate) fn annotation() -> Result<Self> {
-        ensure!(
-            !crate::desktop::is_wayland(),
-            "native Wayland annotations require layer-shell"
-        );
         Self::new(true)
     }
 
@@ -374,29 +406,7 @@ impl Window {
         if self.events()? {
             return Ok(());
         }
-        let mut fds = [
-            PollFd::new(&wake.0, PollFlags::IN),
-            PollFd::new(self.conn.stream(), PollFlags::IN),
-        ];
-        loop {
-            let timeout = deadline
-                .map(|end| end.saturating_duration_since(Instant::now()).try_into())
-                .transpose()?;
-            match poll(&mut fds, timeout.as_ref()) {
-                Err(rustix::io::Errno::INTR) => continue,
-                result => {
-                    result?;
-                    break;
-                }
-            }
-        }
-        if fds[0].revents().contains(PollFlags::IN) {
-            rustix::io::read(&wake.0, &mut [0u8; 8])?;
-        }
-        ensure!(
-            !fds[1].revents().intersects(PollFlags::HUP | PollFlags::ERR),
-            "cursor display disconnected"
-        );
+        wake.wait_with(self.conn.stream(), deadline)?;
         Ok(())
     }
     pub(crate) fn needs_hide(&self) -> bool {

@@ -21,7 +21,54 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use tiny_skia::Pixmap;
 use tokio::sync::{oneshot, watch};
+
+// Annotation surfaces have no pointer tracking or cursor ownership.
+// Native Wayland has its own role and must never open an Xwayland window,
+// even if the compositor also exports DISPLAY.
+pub(crate) trait Overlay {
+    fn alpha(&self) -> bool {
+        true
+    }
+    fn needs_hide(&self) -> bool {
+        true
+    }
+    fn pump(&self) {}
+    fn wait(&mut self, wake: &Wake, deadline: Option<Instant>) -> Result<()>;
+    fn hide(&mut self) -> Result<()>;
+    fn present(&mut self, pixels: Pixmap, origin: Point) -> Result<()>;
+}
+
+impl Overlay for Window {
+    fn alpha(&self) -> bool {
+        self.alpha()
+    }
+    fn needs_hide(&self) -> bool {
+        self.needs_hide()
+    }
+    fn pump(&self) {
+        self.pump()
+    }
+    fn wait(&mut self, wake: &Wake, deadline: Option<Instant>) -> Result<()> {
+        self.wait(wake, deadline)
+    }
+    fn hide(&mut self) -> Result<()> {
+        Window::hide(self, true)
+    }
+    fn present(&mut self, pixels: Pixmap, origin: Point) -> Result<()> {
+        self.upload(pixels, origin)?;
+        self.reveal(false)
+    }
+}
+
+fn overlay(_display: &Display) -> Result<Box<dyn Overlay>> {
+    #[cfg(target_os = "linux")]
+    if desktop::is_wayland() {
+        return Ok(Box::new(desktop::wayland::Layer::new(_display)?));
+    }
+    Ok(Box::new(Window::annotation()?))
+}
 
 /// A host may shade the freshly rasterized artwork without sampling screen
 /// content, changing input regions or replacing the platform compositor.
@@ -430,7 +477,7 @@ impl Guard {
 struct Engine {
     scopes: BTreeMap<String, Scope>,
     displays: Vec<Display>,
-    windows: BTreeMap<String, Window>,
+    windows: BTreeMap<String, Box<dyn Overlay>>,
     renderer: Renderer,
     painter: Option<Painter>,
     started: Instant,
@@ -557,7 +604,7 @@ impl Engine {
                     self.hidden += 1;
                     if self.hidden == 1 {
                         for window in self.windows.values_mut() {
-                            window.hide(true)?;
+                            window.hide()?;
                         }
                     }
                     return Ok(result);
@@ -681,7 +728,7 @@ impl Engine {
             let origin = display.desktop_point(image.offset)?;
             let entry = self.windows.entry(display.id.clone());
             let window = match entry {
-                std::collections::btree_map::Entry::Vacant(v) => v.insert(Window::annotation()?),
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(overlay(display)?),
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
             };
             let elapsed = now.saturating_duration_since(self.started);
@@ -703,14 +750,13 @@ impl Engine {
                     pictures: &image.pictures,
                 });
             }
-            window.upload(image.pixels, origin)?;
             if window.needs_hide() {
                 self.signal.needs_hide.store(true, Ordering::Release);
             }
             if self.epoch != self.signal.epoch.load(Ordering::Acquire) {
                 return Err(Takeover.into());
             }
-            window.reveal(false)?;
+            window.present(image.pixels, origin)?;
             keep.push(display.id.as_str());
         }
         self.check()?;

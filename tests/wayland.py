@@ -164,6 +164,36 @@ def desktop(root, overlap=False):
                 assert compositor.wait(timeout=5) == 0
 
 
+def annotation(binary, env, click):
+    # The observer has no connection to the board and sees the composed
+    # output. A screenshot taken through the owner must see the GTK canvas.
+    def row(once):
+        reply = invoke(binary, env, *(["--once"] if once else []), "--display", "HEADLESS-1",
+                       "screenshot", "--region", "300", "200", "256", "64", "--base64")
+        image = Image.open(io.BytesIO(base64.b64decode(reply["jpeg_base64"])))
+        return [300+x for x in range(image.width) if image.getpixel((x, 22))[1] > 128]
+
+    with service(binary, env):
+        drawing = invoke(binary, env, "--display", "HEADLESS-1", "annotate", "rect",
+                         "323", "203", "407", "249", "--fill", "--color", "#ffffff")
+        def edit(*args):
+            return invoke(binary, env, "--session", drawing["session"], "annotate", *args)
+
+        # Odd physical edges expose the common one-pixel shift at 2x.
+        assert row(True) == list(range(323, 407))
+        assert not row(False)
+        assert row(True) == list(range(323, 407))
+        click()
+        edit("move", "100", "0", "--layer", "main")
+        assert row(True) == list(range(423, 507))
+        edit("stash")
+        assert not row(True)
+        edit("restore")
+        assert row(True) == list(range(423, 507))
+        edit("clear")
+        assert not row(True)
+
+
 def exercise(binary, env, received):
     def once(*args):
         reply = invoke(binary, env, "--once", *args)
@@ -189,6 +219,13 @@ def exercise(binary, env, received):
     assert crop.size == (31, 17) and crop.getpixel((0, 0))[2] < 4
     invoke(binary, env, "--once", "screenshot", "--region", "1279", "0", "2", "1",
            "--base64", fail=True)
+
+    def through_ink():
+        once("click", "360", "222")
+        received("pressed 360.0 222.0")
+        received("released 360.0 222.0")
+
+    annotation(binary, env, through_ink)
 
     # A headless seat has no physical devices. Query the compositor while
     # the virtual pointer is alive, before the single-action client exits.
@@ -224,12 +261,13 @@ def exercise_overlap(binary, root):
     with desktop(root, overlap=True) as (env, received, _):
         expected = []
 
-        def click(display, pixel, x, y):
-            invoke(binary, env, "--once", "--display", display, "click", str(pixel), "310")
+        def click(display, pixel, x, y, row=310):
+            invoke(binary, env, "--once", "--display", display, "click", str(pixel), str(row))
             for phase in ("pressed", "released"):
                 expected.append(f"{display} {phase} {x}.0 {y}.0")
                 received(expected[-1])
 
+        annotation(binary, env, lambda: click("HEADLESS-1", 360, 180, 111, 222))
         click("HEADLESS-1", 820, 410, 155)
         for args in [("move", "820", "310"), ("drag", "300", "200", "1500", "200"),
                      ("--display", "HEADLESS-1", "move", "1220", "310"),
