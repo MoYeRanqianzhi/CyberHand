@@ -17,6 +17,37 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+/// Explicit user controls for a whole board. Keeping these out of `Edit`
+/// prevents a per-conversation batch from reaching other agents' layers.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Management {
+    Overview,
+    StashAll,
+    RestoreAll,
+}
+
+impl Management {
+    pub fn parse(words: &[String]) -> Option<Self> {
+        let [word] = words else { return None };
+        Self::from_str(word, false).ok()
+    }
+
+    /// Use only the owning application's settings for a restore. Inspection
+    /// and withdrawal must remain available even with a broken config file.
+    pub async fn execute(self, board: &Board, home: &std::path::Path) -> Result<serde_json::Value> {
+        match self {
+            Self::Overview => Ok(serde_json::json!({"isolations":board.overview().await?})),
+            Self::StashAll => board.stash_all().await,
+            Self::RestoreAll => {
+                board
+                    .restore_all(&crate::config::DesktopSettings::read(home)?.stop)
+                    .await
+            }
+        }
+    }
+}
+
 /// Geometry is specified in screenshot pixels. Two corners define a box,
 /// the first point of an arrow is its tail and text starts at its top left.
 /// Drawing into a new layer creates it above the existing layers.

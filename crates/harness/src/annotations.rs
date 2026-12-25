@@ -296,18 +296,12 @@ pub(super) async fn remote(
 ) -> Result<serde_json::Value> {
     use anyhow::ensure;
     use cyberhand_computer_use::annotation::parse;
-    if let [op] = action.as_slice()
-        && matches!(op.as_str(), "overview" | "stash-all" | "restore-all")
-    {
+    if let Some(op) = cyberhand_computer_use::annotation::Management::parse(&action) {
         ensure!(
-            session.is_none() && display.is_none(),
+            session.is_none() && display.is_none() && picture.is_none(),
             "global commands take no session or display"
         );
-        return match op.as_str() {
-            "overview" => Ok(serde_json::json!({"isolations":board.overview().await?})),
-            "stash-all" => board.stash_all().await,
-            _ => board.restore_all(&DesktopSettings::read(home)?.stop).await,
-        };
+        return op.execute(board, home).await;
     }
     let edits = if let Some(bytes) = picture {
         ensure!(

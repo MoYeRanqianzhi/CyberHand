@@ -105,6 +105,7 @@ enum Call {
     Stop,
     KeepCursor,
     HideAnnotations,
+    ManageAnnotations(annotation::Management),
     Use(Box<Request>),
     // Descriptors refer to edits in this single request. Only the byte
     // payload follows the JSON frame. Paths never reach the service.
@@ -373,6 +374,18 @@ impl Client {
         }
     }
 
+    /// Board-wide user controls have no session selector and never enter
+    /// the model's desktop action grammar or its conversation log.
+    pub async fn manage_annotations(&mut self, op: annotation::Management) -> Result<Response> {
+        self.check_compatibility()?;
+        ensure!(
+            self.supports_annotations,
+            "restart the desktop service to use annotations"
+        );
+        ensure!(self.can_execute(), "annotation service is unavailable");
+        self.exchange(Call::ManageAnnotations(op)).await
+    }
+
     /// Keep a visible pointer and its stop listener between requests. The
     /// physical input lease lasts until the pointer is retired or the pipe
     /// closes. Use [Self::next] to receive stops while waiting for input.
@@ -476,6 +489,13 @@ async fn serve_client(
         let response = match call {
             Call::Images { .. } => unreachable!("receive_call already assembled image payloads"),
             Call::Status => status(true),
+            Call::ManageAnnotations(op) => {
+                let info = match op.execute(computer.annotations(), &computer.home).await {
+                    Ok(data) => json!({"status":"ok","cursor":false,"data":data}),
+                    Err(e) => json!({"status":"error","cursor":false,"error":format!("{e:#}")}),
+                };
+                Response { info, jpeg: None }
+            }
             Call::HideAnnotations => {
                 // One capture per connection. Bound the time a stalled
                 // peer can keep the user's annotations out of sight.

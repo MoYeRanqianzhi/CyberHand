@@ -167,6 +167,8 @@ def exercise(binary, env, output):
         return Path(shot["path"])
 
     assert not invoke(binary, env, "daemon", "status")["running"]
+    assert invoke(binary, env, "annotate", "overview")["data"]["isolations"] == []
+    assert not invoke(binary, env, "daemon", "status")["running"]
     pointer = invoke(binary, env, "pointer")["data"]
     topleft = (40, 30)
     edits = sailboat()
@@ -182,6 +184,18 @@ def exercise(binary, env, output):
         assert result.returncode == 0 and data["execution"] == "daemon", data
         assert len(data["data"]["results"]) == len(edits) and data["data"]["visible"]
         session = data["session"]
+        # Recovery should not depend on keeping a UUID from an earlier
+        # terminal. Global controls cannot be embedded in an edit batch.
+        def manage(op):
+            return invoke(binary, env, "annotate", op)["data"]
+
+        assert manage("overview")["isolations"][0]["isolation"] == session
+        invoke(binary, env, "--session", session, "annotate", "stash-all", fail=True)
+        invoke(binary, env, "annotate", "batch", '[{"type":"stash-all"}]', fail=True)
+        assert manage("stash-all")["stashed"] == 1
+        assert manage("overview")["isolations"][0]["can_restore"]
+        assert manage("restore-all")["restored"] == 1
+        invoke(binary, env, "annotate", "restore-all", fail=True)
 
         def apply(*args, fail=False):
             return invoke(binary, env, "--session", session, "annotate", *args, fail=fail)["status"]

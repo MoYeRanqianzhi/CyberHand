@@ -235,6 +235,10 @@ Reuse the returned session with --session or --continue to edit its drawing.
   clear [LAYER]                clear a layer or the current isolation
   undo | redo | stash | restore
 
+Across all sessions on this desktop service, omit --session, --display and --once:
+  overview                     isolation IDs, layer names, counts and recovery status
+  stash-all | restore-all      withdraw all or restore only empty isolations
+
 The local desktop service retains drawings and history only in memory.
 The stop shortcut withdraws all drawings and saves permanent strokes for explicit
 restore. Stopping the service releases everything. Use --once for timed marks only.
@@ -307,6 +311,25 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             if action == ["annotate", "--help"] || action == ["annotate"] {
                 println!("{ANNOTATIONS}");
                 *out = Value::Null;
+                return Ok(());
+            }
+            if action[0] == "annotate"
+                && let Some(op) = annotation::Management::parse(&action[1..])
+            {
+                resident::check_management_options(&options, once)?;
+                // Looking for a lost session ID must not start a daemon,
+                // create a session or advance the --continue index.
+                if let Some(mut client) = Client::connect(&home).await? {
+                    return deliver(client.manage_annotations(op).await?, None, "daemon", out);
+                }
+                let data = match op {
+                    annotation::Management::Overview => json!({"isolations":[]}),
+                    annotation::Management::StashAll => json!({"stashed":0,"visible":false}),
+                    annotation::Management::RestoreAll => {
+                        anyhow::bail!("no running desktop service with saved drawings")
+                    }
+                };
+                *out = json!({"status":"ok","cursor":false,"running":false,"data":data});
                 return Ok(());
             }
             if action == ["annotate", "batch", "-"] {
