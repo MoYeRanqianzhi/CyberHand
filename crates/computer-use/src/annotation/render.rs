@@ -149,6 +149,10 @@ impl Stroke {
         if self.edit.kind == Kind::Spotlight {
             return [[0, 0], size];
         }
+        if let Some([w, h]) = self.image_size() {
+            hi[0] = hi[0].saturating_add(w);
+            hi[1] = hi[1].saturating_add(h);
+        }
         let pad = if self.edit.kind == Kind::Arrow {
             (self.width() * 4.).ceil() as i32 + 10
         } else {
@@ -248,6 +252,28 @@ impl Renderer {
             brush.blend_mode = BlendMode::Clear;
         }
         match kind {
+            Image => {
+                let source = s.edit.data.as_ref().unwrap().pixels();
+                let [width, height] = s.image_size().unwrap();
+                let scale = Transform::from_scale(
+                    width as f32 / source.width() as f32,
+                    height as f32 / source.height() as f32,
+                );
+                // Translate after scaling. The top-left anchor stays on
+                // the requested pixel even when the image is magnified.
+                let style = tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bilinear,
+                    ..Default::default()
+                };
+                pix.draw_pixmap(
+                    0,
+                    0,
+                    source.as_ref(),
+                    &style,
+                    scale.post_translate(x, y),
+                    None,
+                );
+            }
             Text | Badge => return self.label(pix, s, [x, y]),
             Rect | Highlight | Ellipse | Spotlight => {
                 let [r, b] = coords[1];
@@ -501,6 +527,47 @@ mod tests {
         assert_eq!(sample(&end, 70, 50).alpha(), 0);
         assert_ne!(sample(&end, 180, 50).alpha(), 0);
         assert!(draw(1000)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_images_use_display_pixels_and_share_decoded_storage() -> Result<()> {
+        use crate::annotation::{Edit, Picture};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let budget = Arc::new(AtomicUsize::new(0));
+        let mut source = Pixmap::new(8, 5).unwrap();
+        source.fill(tiny_skia::Color::from_rgba8(240, 20, 30, 128));
+        let mut picture = Picture::new(source.encode_png()?)?;
+        picture.decode(&budget)?;
+        let mut edit = Edit::new(Kind::Image);
+        edit.points.push([56, 48]);
+        edit.data = Some(picture);
+        edit.scale = Some(3.);
+        let now = Instant::now();
+        let (state, receipt) = Scope::default().prepare(vec![edit], &[output()], None, now)?;
+        let id = receipt[0]["id"].clone();
+        assert_eq!(receipt[0]["size"], json!([24, 15]));
+        let copy = serde_json::from_value(json!({"type":"copy","id":id,"delta":[30,0]}))?;
+        let (both, _) = state.prepare(vec![copy], &[output()], None, now)?;
+        let outside = serde_json::from_value(json!({"type":"move","id":id,"delta":[250,0]}))?;
+        assert!(both.prepare(vec![outside], &[output()], None, now).is_err());
+        assert_eq!(budget.load(Ordering::Relaxed), 40);
+        let scopes = BTreeMap::from([("a".into(), both)]);
+        let image = Renderer::default()
+            .compose(&scopes, &output(), now)?
+            .unwrap();
+        for x in [56, 86] {
+            assert_eq!(sample(&image, x - 1, 48).alpha(), 0);
+            assert_eq!(sample(&image, x, 48).alpha(), 128);
+            assert_eq!(sample(&image, x + 23, 62).alpha(), 128);
+            assert_eq!(sample(&image, x + 24, 62).alpha(), 0);
+        }
+        drop((scopes, state));
+        assert_eq!(budget.load(Ordering::Relaxed), 0);
         Ok(())
     }
 

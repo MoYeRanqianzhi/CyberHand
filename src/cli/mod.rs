@@ -5,16 +5,21 @@ use crate::{
     config::{self, Config, Input, Vision},
     exec,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cyberhand_computer_use::{
-    Action, Computer, Options, Request, Response, cursor, ipc::Client, screenshot::Screenshot,
+    Action, Computer, Options, Request, Response, annotation, cursor, ipc::Client,
+    screenshot::Screenshot,
 };
 mod agent_input;
 mod mcp;
 mod resident;
 use serde_json::{Value, json};
-use std::{env, io::Write, time::Duration};
+use std::{
+    env,
+    io::{Read, Write},
+    time::Duration,
+};
 
 #[derive(Parser)]
 #[command(name = "cyberhand", version, about)]
@@ -87,6 +92,9 @@ A user_stop handoff ends desktop control before any text-only closing report."#)
   cyberhand use --continue press ctrl+s
   cyberhand use press right --duration-ms 400
   cyberhand use stroke --duration-ms 600 100 100 250 100 250 250 100 100
+  cyberhand use annotate arrow 100 100 300 220 --layer guide
+  cyberhand use --continue annotate undo
+  cyberhand use annotate --help
 
 Local service (optional)
   cyberhand use daemon start|status|stop
@@ -94,6 +102,7 @@ Local service (optional)
                             A visible cursor stays between actions until hidden or disconnected.
                             A stop sends one final receipt even while waiting for input.
   By default, use connects to an existing service or runs once locally.
+  Annotations start the service on demand to keep drawings visible between calls.
   On Windows and X11 tap Esc twice within 400 ms by default (stop.keys and stop.interval_ms).
   On Wayland use Ctrl+C or stop desktop sharing. The system pointer is shared.
   GNOME and KDE can prompt for a monitor and input permission. Choose the intended display.
@@ -203,6 +212,54 @@ impl AgentArgs {
     }
 }
 
+const ANNOTATIONS: &str = r#"cyberhand use [--session UUID | --continue] [--display ID] annotate OPERATION
+
+Draw in physical desktop pixels. With --display use pixels local to that display.
+Keep each mark on one display. New layers appear on top. Nothing takes input focus.
+  arrow|line|rect|ellipse|highlight|spotlight X1 Y1 X2 Y2
+  path|polygon|laser|erase X1 Y1 X2 Y2 ...     erase also accepts one point
+  text|badge X Y --text TEXT [--size PIXELS]  position is the top left
+  image FILE X Y [--scale FACTOR]             PNG or JPEG, 8 MiB per batch
+  batch JSON | batch -                       array of edits, - reads stdin
+  Options: --layer NAME (default main), --color #RRGGBB, --width PIXELS,
+           --fill for rect, ellipse or polygon, --duration-ms MS for timed ink.
+           A laser lasts 100..10000 ms (default 1200) and never enters history.
+
+Reuse the returned session with --session or --continue to edit its drawing.
+  list                         layers and stroke IDs, points local to each display
+  create|hide|show|raise|lower|remove-layer LAYER
+  move DX DY --id ID [--id ID ...] | --layer LAYER
+  copy DX DY --id ID [--id ID ...] | --layer LAYER  [--to-layer NEW]
+  delete ID                    replace a stroke by drawing again with --id ID
+  clear [LAYER]                clear a layer or the current isolation
+  undo | redo | stash | restore
+
+The local desktop service retains drawings and history only in memory.
+The stop shortcut withdraws all drawings and saves permanent strokes for explicit
+restore. Stopping the service releases everything. Use --once for timed marks only.
+Example: cyberhand use annotate batch '[{"type":"line","points":[[10,20],[30,40]]}]'"#;
+
+// Keep file access in the invoking process. In particular, a service may
+// be running with a different working directory and no caller environment.
+fn parse_action(input: Input, args: &[String]) -> Result<(Action, Option<Screenshot>)> {
+    if let [op, kind, file, geometry @ ..] = args
+        && input == Input::Coordinate
+        && op == "annotate"
+        && kind == "image"
+    {
+        let words = std::iter::once(kind)
+            .chain(geometry)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut edits = annotation::parse(&words)?;
+        let path = std::path::Path::new(file);
+        ensure!(path.is_file(), "expected a PNG or JPEG file");
+        edits[0].data = Some(annotation::Picture::read(std::fs::File::open(path)?)?);
+        return Ok((Action::Annotate(edits), None));
+    }
+    Action::parse(input, args)
+}
+
 fn deliver(
     response: Response,
     destination: Option<Screenshot>,
@@ -244,8 +301,28 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         Cli::Use {
             options,
             once,
-            action,
+            mut action,
         } => {
+            if action == ["annotate", "--help"] || action == ["annotate"] {
+                println!("{ANNOTATIONS}");
+                *out = Value::Null;
+                return Ok(());
+            }
+            if action == ["annotate", "batch", "-"] {
+                let mut data = String::new();
+                // Leave space for Base64 pictures and JSON. The service
+                // checks binary payloads and geometry independently.
+                const LIMIT: u64 = 12 * 1024 * 1024;
+                std::io::stdin()
+                    .lock()
+                    .take(LIMIT + 1)
+                    .read_to_string(&mut data)?;
+                ensure!(
+                    data.len() as u64 <= LIMIT,
+                    "annotation batch exceeds 12 MiB"
+                );
+                action[2] = data.trim_start_matches('\u{feff}').to_owned();
+            }
             match action[0].as_str() {
                 "daemon" => {
                     resident::check_management_options(&options, once)?;
@@ -260,14 +337,62 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
                 }
                 _ => (),
             }
-            let (action, destination) = Action::parse(options.input, &action)?;
+            let (action, destination) = parse_action(options.input, &action)?;
             let request = Request::new(action, options)?;
-            if !once && let Some(mut client) = Client::connect(&home).await? {
+            let mut lifetime = None;
+            let client = if let Action::Annotate(edits) = &request.action {
+                ensure!(
+                    (1..=256).contains(&edits.len()),
+                    "expected 1..256 annotation edits"
+                );
+                if once {
+                    let mut ms = 0;
+                    for edit in edits {
+                        let duration = edit.duration_ms.or_else(|| (edit.kind == annotation::Kind::Laser).then_some(1200))
+                            .context("--once annotations need --duration-ms or laser. Omit --once to retain a drawing.")?;
+                        ms = ms.max(duration);
+                    }
+                    lifetime = Some(Duration::from_millis(ms.into()));
+                    None
+                } else {
+                    Some(resident::start(&home).await?)
+                }
+            } else if once {
+                None
+            } else {
+                Client::connect(&home).await?
+            };
+            if let Some(mut client) = client {
                 let response = client.execute(request).await?;
                 deliver(response, destination, "daemon", out)
             } else {
                 let computer = Computer::new(home)?.with_cli_badges();
-                let response = computer.execute(request).await;
+                let pending = lifetime
+                    .map(|duration| {
+                        computer
+                            .annotations()
+                            .stop_events()
+                            .map(|events| (duration, events))
+                    })
+                    .transpose()?;
+                let mut response = computer.execute(request).await;
+                if let Some((duration, mut events)) = pending
+                    && response.info["status"] == "ok"
+                {
+                    // Keep the native window alive without polling. Ctrl+C
+                    // drops the whole controller through the outer select.
+                    tokio::select! {
+                        biased;
+                        stop = events.changed() => {
+                            stop?;
+                            response.info["status"] = json!("handoff");
+                            response.info["reason"] = json!("user_stop");
+                            response.info["message"] = json!(cyberhand_computer_use::desktop::Takeover.to_string());
+                        }
+                        _ = tokio::time::sleep(duration) => {}
+                    }
+                    response.info["data"]["visible"] = json!(false);
+                }
                 deliver(response, destination, "once", out)
             }
         }

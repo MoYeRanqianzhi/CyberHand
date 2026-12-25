@@ -4,7 +4,7 @@ use super::{Cli, deliver};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, FromArgMatches};
 use cyberhand_computer_use::{
-    Action, Options, Request, config,
+    Options, Request, config,
     ipc::{Client, MAX_REQUEST, Next, Server},
     screenshot::Screenshot,
 };
@@ -145,8 +145,31 @@ pub async fn manage(home: &Path, args: &[String]) -> Result<Value> {
         matches!(verb.as_str(), "start" | "status" | "stop"),
         "expected 'use daemon start|status|stop'"
     );
+    let mut client = if verb == "start" {
+        Some(start(home).await?)
+    } else {
+        Client::connect(home).await?
+    };
+    if verb == "stop"
+        && let Some(active) = client.take()
+    {
+        active.stop().await?;
+    }
+    let mut info =
+        json!({"status":"ok","running":client.is_some(),"pid":client.as_ref().map(Client::pid)});
+    if let Some(active) = client
+        && let Err(error) = active.check_compatibility()
+    {
+        info["warning"] = json!(error.to_string());
+    }
+    Ok(info)
+}
+
+// A persistent overlay must retain its native owner after the submitting
+// command exits. All other desktop actions keep their usual one-shot path.
+pub(crate) async fn start(home: &Path) -> Result<Client> {
     let mut client = Client::connect(home).await?;
-    if verb == "start" && client.is_none() {
+    if client.is_none() {
         let mut exit_status = launch(home)?;
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut backoff = Duration::from_millis(5);
@@ -168,22 +191,9 @@ pub async fn manage(home: &Path, args: &[String]) -> Result<Value> {
             backoff = (backoff * 2).min(Duration::from_millis(100));
         }
     }
-    if verb == "stop"
-        && let Some(active) = client.take()
-    {
-        active.stop().await?;
-    }
-    let mut info =
-        json!({"status":"ok","running":client.is_some(),"pid":client.as_ref().map(Client::pid)});
-    if let Some(active) = client
-        && let Err(error) = active.check_compatibility()
-    {
-        if verb == "start" {
-            return Err(error);
-        }
-        info["warning"] = json!(error.to_string());
-    }
-    Ok(info)
+    let client = client.context("desktop service failed to start")?;
+    client.check_compatibility()?;
+    Ok(client)
 }
 
 pub async fn serve() -> Result<()> {
@@ -261,7 +271,7 @@ fn parse_line(parser: &mut clap::Command, line: &[u8]) -> Result<(Request, Optio
     else {
         bail!("expected one desktop action")
     };
-    let (op, destination) = Action::parse(options.input, &action)?;
+    let (op, destination) = super::parse_action(options.input, &action)?;
     Ok((Request::new(op, options)?, destination))
 }
 
@@ -317,6 +327,7 @@ pub fn check_management_options(options: &Options, once: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cyberhand_computer_use::Action;
 
     #[test]
     fn bridge_reuses_the_grammar_without_retaining_request_options() -> Result<()> {

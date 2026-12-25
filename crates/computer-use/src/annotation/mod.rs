@@ -2,9 +2,12 @@
 //! not to the pointer lease. Use one isolation UUID per agent conversation.
 //! Layer names and stroke IDs are resolved only inside that conversation.
 mod board;
+mod picture;
 mod render;
 
 pub use board::{Board, Frame, Painter};
+pub(crate) use picture::MAX_BYTES;
+pub use picture::Picture;
 mod scene;
 
 use crate::desktop::Point;
@@ -28,6 +31,8 @@ pub enum Kind {
     Spotlight,
     Text,
     Badge,
+    /// Pin a bitmap at one top-left point, preserving its aspect ratio.
+    Image,
     /// A reversible cut in the current layer, including only earlier strokes.
     Erase,
     /// A traveling beam. It never enters the persistent undo or safety history.
@@ -73,6 +78,10 @@ pub struct Edit {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
@@ -96,6 +105,8 @@ impl Edit {
             delta: None,
             to_layer: None,
             points: Vec::new(),
+            data: None,
+            scale: None,
             text: None,
             color: None,
             width: None,
@@ -119,6 +130,8 @@ struct Arguments {
     id: Vec<String>,
     #[arg(long)]
     to_layer: Option<String>,
+    #[arg(long)]
+    scale: Option<f32>,
     #[arg(long, allow_hyphen_values = true)]
     text: Option<String>,
     #[arg(long)]
@@ -153,6 +166,8 @@ pub fn parse(words: &[String]) -> Result<Vec<Edit>> {
         ids: a.id,
         delta: None,
         to_layer: a.to_layer,
+        data: None,
+        scale: a.scale,
         text: a.text,
         color: a.color,
         width: a.width,

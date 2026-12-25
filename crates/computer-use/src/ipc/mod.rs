@@ -10,7 +10,7 @@ pub use native::x11_display;
 #[path = "windows.rs"]
 mod native;
 
-use crate::{Computer, Request, Response, connected::Connection};
+use crate::{Action, Computer, Request, Response, annotation, connected::Connection};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -105,6 +105,42 @@ enum Call {
     Stop,
     KeepCursor,
     Use(Box<Request>),
+    // Descriptors refer to edits in this single request. Only the byte
+    // payload follows the JSON frame. Paths never reach the service.
+    Images {
+        request: Box<Request>,
+        parts: Vec<(usize, usize)>,
+    },
+}
+
+fn prepare_call(call: Call) -> Result<(Call, Vec<Vec<u8>>)> {
+    let Call::Use(mut request) = call else {
+        return Ok((call, Vec::new()));
+    };
+    let mut parts = Vec::new();
+    let mut images = Vec::new();
+    let mut total = 0;
+    if let Action::Annotate(edits) = &mut request.action {
+        for (index, edit) in edits.iter_mut().enumerate() {
+            if let Some(picture) = edit.data.take() {
+                ensure!(edit.kind == annotation::Kind::Image, "data requires image");
+                let bytes = picture.into_bytes()?;
+                total += bytes.len();
+                ensure!(
+                    total <= annotation::MAX_BYTES,
+                    "annotation images exceed 8 MiB per batch"
+                );
+                parts.push((index, bytes.len()));
+                images.push(bytes);
+            }
+        }
+    }
+    let call = if parts.is_empty() {
+        Call::Use(request)
+    } else {
+        Call::Images { request, parts }
+    };
+    Ok((call, images))
 }
 
 // Serialize into the final wire buffer. Reserve space for the header first
@@ -156,7 +192,30 @@ async fn receive_call(stream: &mut (impl AsyncRead + Unpin)) -> Result<Call> {
         let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
         ensure!((1..=MAX_REQUEST).contains(&len), "invalid request length");
         let bytes = payload(stream, len).await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let call = serde_json::from_slice(&bytes)?;
+        let Call::Images { mut request, parts } = call else {
+            return Ok(call);
+        };
+        let Action::Annotate(edits) = &mut request.action else {
+            anyhow::bail!("image payload requires annotations")
+        };
+        ensure!(
+            (1..=256).contains(&edits.len()) && !parts.is_empty() && parts.len() <= edits.len(),
+            "invalid image count"
+        );
+        let mut remaining = annotation::MAX_BYTES;
+        for (index, len) in parts {
+            let edit = edits.get_mut(index).context("invalid image index")?;
+            ensure!(
+                edit.kind == annotation::Kind::Image
+                    && edit.data.is_none()
+                    && (1..=remaining).contains(&len),
+                "invalid image descriptor"
+            );
+            remaining -= len;
+            edit.data = Some(annotation::Picture::new(payload(stream, len).await?)?);
+        }
+        Ok(Call::Use(request))
     })
     .await
     .context("partial IPC request timed out")?
@@ -203,6 +262,7 @@ pub struct Client {
     control_only: bool,
     compatible: bool,
     supports_cursor: bool,
+    supports_annotations: bool,
 }
 
 /// Idle interactive connections may receive a final stop receipt even
@@ -231,6 +291,7 @@ impl Client {
                 control_only: false,
                 compatible: false,
                 supports_cursor: false,
+                supports_annotations: false,
             };
             let response = client.exchange(Call::Status).await?;
             ensure!(
@@ -244,6 +305,7 @@ impl Client {
             client.control_only = response.info["control_only"] == true;
             client.compatible = response.info["stop_protocol"] == STOP_PROTOCOL;
             client.supports_cursor = response.info["keep_cursor"] == true;
+            client.supports_annotations = response.info["annotations"] == true;
             Ok(Some(client))
         })
         .await
@@ -271,12 +333,16 @@ impl Client {
     }
 
     async fn exchange(&mut self, call: Call) -> Result<Response> {
+        let (call, images) = prepare_call(call)?;
         let bytes = frame(&call, None)?;
         drop(call);
         let mut pipe = self.pipe.take().context("desktop connection closed")?;
         let response = timeout(ACTION + TRANSFER, async {
             pipe.write_all(&bytes).await?;
             drop(bytes);
+            for image in images {
+                pipe.write_all(&image).await?;
+            }
             pipe.flush().await?;
             receive_reply(&mut pipe).await
         })
@@ -294,6 +360,10 @@ impl Client {
         self.check_compatibility()?;
         ensure!(!self.control_only, "desktop service is at capacity");
         ensure!(self.pipe.is_some(), "desktop connection closed");
+        ensure!(
+            !matches!(request.action, Action::Annotate(_)) || self.supports_annotations,
+            "the running desktop service predates annotations. Restart it with the current CyberHand binary."
+        );
         let result = self.exchange(Call::Use(Box::new(request))).await;
         if self.pipe.is_none() {
             result.context("desktop response lost; inspect the desktop before retrying")
@@ -353,7 +423,7 @@ impl Client {
 
 fn status(running: bool) -> Response {
     Response {
-        info: json!({"status":"ok", "pid":std::process::id(), "running":running, "stop_protocol":STOP_PROTOCOL, "keep_cursor":true}),
+        info: json!({"status":"ok", "pid":std::process::id(), "running":running, "stop_protocol":STOP_PROTOCOL, "keep_cursor":true,"annotations":true}),
         jpeg: None,
     }
 }
@@ -385,6 +455,7 @@ async fn serve_client(
     let mut connection = None;
     loop {
         let response = match call {
+            Call::Images { .. } => unreachable!("receive_call already assembled image payloads"),
             Call::Status => status(true),
             Call::KeepCursor => {
                 connection.get_or_insert_with(Connection::default);
@@ -535,6 +606,46 @@ mod tests {
         ] {
             assert!(receive_reply(&mut &packet[..]).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn image_attachments_are_bounded_and_do_not_consume_the_next_request() -> Result<()> {
+        use annotation::{Edit, Kind, Picture};
+        let mut edit = Edit::new(Kind::Image);
+        edit.data = Some(Picture::new(vec![35; MAX_REQUEST + 1])?);
+        edit.points.push([10, 20]);
+        let request = Request::new(Action::Annotate(vec![edit]), Options::default())?;
+        let (call, images) = prepare_call(Call::Use(Box::new(request)))?;
+        let mut packet = frame(&call, None)?;
+        assert!(packet.len() < 2048);
+        assert!(receive_call(&mut packet.as_slice()).await.is_err());
+        packet.extend_from_slice(&images[0]);
+        packet.extend_from_slice(&frame(&Call::Status, None)?);
+        let mut input = packet.as_slice();
+        let Call::Use(request) = receive_call(&mut input).await? else {
+            unreachable!()
+        };
+        let Action::Annotate(mut edits) = request.action else {
+            unreachable!()
+        };
+        assert_eq!(edits[0].data.take().unwrap().into_bytes()?, images[0]);
+        assert!(matches!(receive_call(&mut input).await?, Call::Status));
+        let Call::Images { request, .. } = call else {
+            unreachable!()
+        };
+        let bad = Call::Images {
+            request,
+            parts: vec![(0, annotation::MAX_BYTES + 1)],
+        };
+        assert!(
+            receive_call(&mut frame(&bad, None)?.as_slice())
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("descriptor")
+        );
+        Ok(())
     }
 
     #[tokio::test]

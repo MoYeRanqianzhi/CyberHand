@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -115,8 +115,16 @@ impl Worker {
     }
 
     fn send(&self, command: Command) -> Result<oneshot::Receiver<Result<Value>>> {
+        self.send_at(command, None)
+    }
+
+    fn send_at(
+        &self,
+        command: Command,
+        issued: Option<u64>,
+    ) -> Result<oneshot::Receiver<Result<Value>>> {
         let (reply, rx) = oneshot::channel();
-        let epoch = self.signal.epoch.load(Ordering::Acquire);
+        let epoch = issued.unwrap_or_else(|| self.signal.epoch.load(Ordering::Acquire));
         self.tx
             .as_ref()
             .unwrap()
@@ -137,6 +145,7 @@ impl Worker {
 struct Control {
     worker: Option<Worker>,
     painter: Option<Painter>,
+    image_pixels: Arc<AtomicUsize>,
 }
 
 impl Control {
@@ -175,10 +184,9 @@ impl Drop for Hidden {
 }
 
 impl Board {
-    // A retained IPC connection can be idle while its annotations remain
-    // on screen. Observe the existing keyboard listener without registering
-    // another hook for every client.
-    pub(crate) fn stop_events(&self) -> Result<watch::Receiver<()>> {
+    /// Subscribe before drawing to receive the next safety stop, even if
+    /// the application is idle. This shares the board's keyboard listener.
+    pub fn stop_events(&self) -> Result<watch::Receiver<()>> {
         Ok(self.0.lock().unwrap().worker()?.signal.stopped.subscribe())
     }
 
@@ -220,14 +228,48 @@ impl Board {
             "expected 1..256 annotation edits"
         );
         stop.validate()?;
-        self.send(Command::Apply {
+        // Decoding can be slower than the safety shortcut. Keep it off the
+        // native event loop and reject the result if a stop raced the decode.
+        let (edits, decoded_epoch) = if edits.iter().any(|e| e.data.is_some()) {
+            let (budget, epoch) = {
+                let mut c = self.0.lock().unwrap();
+                (
+                    c.image_pixels.clone(),
+                    c.worker()?.signal.epoch.load(Ordering::Acquire),
+                )
+            };
+            let decode = move || -> Result<_> {
+                let mut edits = edits;
+                for e in &mut edits {
+                    if let Some(picture) = &mut e.data {
+                        ensure!(e.kind == Kind::Image, "data requires image");
+                        picture.decode(&budget)?;
+                    }
+                }
+                Ok(edits)
+            };
+            let decoded = if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(decode).await??
+            } else {
+                decode()?
+            };
+            (decoded, Some(epoch))
+        } else {
+            (edits, None)
+        };
+        let request = Command::Apply {
             isolation: isolation.into(),
             display: display.map(str::to_owned),
             edits,
             stop: stop.clone(),
-        })?
-        .await
-        .context("annotation renderer stopped")?
+        };
+        let result = self
+            .0
+            .lock()
+            .unwrap()
+            .worker()?
+            .send_at(request, decoded_epoch)?;
+        result.await.context("annotation renderer stopped")?
     }
 
     /// A trusted user control can withdraw all agents at once. This is a

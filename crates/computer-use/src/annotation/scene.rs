@@ -30,6 +30,23 @@ pub(super) struct Stroke {
 }
 
 impl Stroke {
+    pub fn image_size(&self) -> Option<[i32; 2]> {
+        let picture = self.edit.data.as_ref()?.pixels();
+        let scale = self.edit.scale.unwrap_or(1.);
+        Some([picture.width(), picture.height()].map(|n| (n as f32 * scale).round().max(1.) as i32))
+    }
+
+    fn fit_image(&self, display: &Display) -> Result<()> {
+        if let Some([w, h]) = self.image_size() {
+            let [x, y] = self.edit.points[0];
+            ensure!(
+                w <= display.width - x && h <= display.height - y,
+                "image is {w}x{h} pixels. Choose a smaller scale or move the top left further inside the display."
+            );
+        }
+        Ok(())
+    }
+
     // Movement operates on the stored local points. Converting a second
     // time from desktop coordinates would offset marks on a secondary
     // display. Copies keep absolute expiry so no edit can extend a beam.
@@ -57,6 +74,7 @@ impl Stroke {
             }
             display.desktop_point(*point)?;
         }
+        next.fit_image(display)?;
         if copy {
             next.id = Uuid::new_v4().to_string();
         }
@@ -103,6 +121,20 @@ impl Stroke {
             );
         }
         match edit.kind {
+            Image => {
+                ensure!(
+                    count == 1 && edit.data.is_some(),
+                    "image needs one X Y position and PNG or JPEG data"
+                );
+                ensure!(
+                    edit.width.is_none() && edit.color.is_none(),
+                    "image accepts scale instead of width or color"
+                );
+                ensure!(
+                    (0.001..=32.).contains(&edit.scale.unwrap_or(1.)),
+                    "image scale must be 0.001..32"
+                );
+            }
             Text | Badge => {
                 let s = edit.text.as_deref().context("provide text")?;
                 let limit = if edit.kind == Badge { 8 } else { 256 };
@@ -188,14 +220,16 @@ impl Stroke {
         let end = edit
             .duration_ms
             .map(|ms| now + Duration::from_millis(ms.into()));
-        Ok(Self {
+        let stroke = Self {
             id,
             edit,
             color,
             started: now,
             end,
             display: display.id.clone(),
-        })
+        };
+        stroke.fit_image(display)?;
+        Ok(stroke)
     }
 }
 
@@ -426,7 +460,13 @@ impl Scope {
                 let strokes = l
                     .marks
                     .iter()
-                    .map(|s| json!({"id":s.id,"type":s.edit.kind,"display":s.display}))
+                    .map(|s| {
+                        let mut info = json!({"id":s.id,"type":s.edit.kind,"display":s.display,"points":s.edit.points});
+                        if let Some(size) = s.image_size() {
+                            info["size"] = json!(size);
+                        }
+                        info
+                    })
                     .collect::<Vec<_>>();
                 json!({"layer":l.name,"visible":l.visible,"strokes":strokes})
             })
@@ -443,6 +483,10 @@ impl Scope {
     ) -> Result<Value> {
         use Kind::*;
         let kind = edit.kind;
+        ensure!(
+            kind == Image || edit.data.is_none() && edit.scale.is_none(),
+            "image data and scale require image"
+        );
         ensure!(
             matches!(kind, Move | Copy) || edit.ids.is_empty() && edit.delta.is_none(),
             "ids and delta require move or copy"
@@ -612,6 +656,9 @@ impl Scope {
                 };
                 result["id"] = json!(stroke.id);
                 result["layer"] = json!(sheet.0[index].name);
+                if let Some(size) = stroke.image_size() {
+                    result["size"] = json!(size);
+                }
                 sheet.check_limits()?;
             }
         }

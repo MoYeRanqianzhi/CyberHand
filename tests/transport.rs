@@ -2513,6 +2513,168 @@ async fn model_cursor_sleeps_follows_and_preserves_the_covered_app() -> Result<(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a private Xvfb desktop"]
+async fn annotations_survive_disconnect_but_yield_to_the_stop_shortcut() -> Result<()> {
+    use cyberhand_computer_use::{
+        Action, Options, Request,
+        annotation::{Edit, Kind},
+        ipc::{Client, Next, Server},
+    };
+    use tokio::time::sleep;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let _lease = DESKTOP.lock().await;
+    let (conn, root, _) = xvfb_key(0xff1b)?;
+    let home = tempfile::tempdir()?;
+    let server = Server::bind(home.path())?;
+    let run = async {
+        // Read the actual X root separately from the service screenshot.
+        // The first must see the annotations, the second must see through
+        // them, and the same pixel must still target the original window.
+        let pointer = conn.query_pointer(root)?.reply()?;
+        let at = [i32::from(pointer.root_x), i32::from(pointer.root_y)];
+        let mut screen = desktop::ScreenCapture::open()?;
+        let width = screen.size()[0];
+        let index = ((at[1] * width + at[0]) * 4) as usize;
+        let sample = |screen: &mut desktop::ScreenCapture| -> Result<[u8; 3]> {
+            Ok(screen.frame()?[index..index + 3].try_into()?)
+        };
+        let baseline = sample(&mut screen)?;
+        let mut peer = Client::connect(home.path()).await?.unwrap();
+        let shot = || {
+            Request::new(
+                Action::Screenshot,
+                Options {
+                    no_cursor: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let original = peer
+            .execute(shot()?)
+            .await?
+            .into_result()?
+            .jpeg
+            .context("missing baseline")?;
+        let request = |edits: Value, id: Option<&str>| {
+            Request::new(
+                Action::Annotate(serde_json::from_value(edits)?),
+                Options {
+                    session: id.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+        };
+        let rect = json!({"type":"rect","points":[[at[0]-40,at[1]-40],[at[0]+40,at[1]+40]],
+            "fill":true,"color":"#f39528","layer":"shared"});
+        let a = peer
+            .execute(request(json!([rect]), None)?)
+            .await?
+            .into_result()?
+            .info;
+        let sid = a["session"].as_str().unwrap();
+        let mark = &a["data"]["results"][0]["id"];
+        drop(peer);
+        ensure!(
+            sample(&mut screen)? == [40, 149, 243],
+            "the overlay did not survive disconnect"
+        );
+        let after = conn.query_pointer(root)?.reply()?;
+        ensure!(
+            (after.root_x, after.root_y, after.child)
+                == (pointer.root_x, pointer.root_y, pointer.child),
+            "annotation intercepted or moved the pointer"
+        );
+        let mut peer = Client::connect(home.path()).await?.unwrap();
+        ensure!(
+            peer.execute(shot()?).await?.into_result()?.jpeg == Some(original),
+            "ink in model screenshot"
+        );
+        let mut owner = Client::connect(home.path()).await?.unwrap();
+        owner.keep_cursor().await?;
+        let b = owner
+            .execute(request(json!([rect]), None)?)
+            .await?
+            .into_result()?
+            .info;
+        let second = b["session"].as_str().unwrap();
+        ensure!(sid != second);
+        let denied = peer
+            .execute(request(json!([{"type":"delete","id":mark}]), Some(second))?)
+            .await?;
+        ensure!(
+            denied.info["status"] == "error",
+            "another isolation deleted the stroke"
+        );
+        for _ in 0..2 {
+            let action =
+                Action::Coordinate(serde_json::from_value(json!({"type":"press","key":"esc"}))?);
+            peer.execute(Request::new(
+                action,
+                Options {
+                    no_cursor: true,
+                    ..Default::default()
+                },
+            )?)
+            .await?
+            .into_result()?;
+        }
+        sleep(Duration::from_millis(50)).await;
+        ensure!(
+            sample(&mut screen)? == [40, 149, 243],
+            "the agent stopped its own annotations"
+        );
+        xvfb_stop()?;
+        let Next::End(stopped) = owner.next(std::future::pending::<()>()).await? else {
+            unreachable!()
+        };
+        ensure!(
+            stopped.user_stopped()
+                && stopped.info["session"] == second
+                && stopped.info["cursor"] == false
+        );
+        for id in [sid, second] {
+            let receipt = peer
+                .execute(request(json!([{"type":"list"}]), Some(id))?)
+                .await?
+                .into_result()?
+                .info;
+            ensure!(
+                receipt["data"]["saved"] == 1 && receipt["data"]["layers"] == json!([]),
+                "{receipt}"
+            );
+        }
+        ensure!(
+            sample(&mut screen)? == baseline,
+            "stop left pixels on screen"
+        );
+        peer.execute(request(json!([{"type":"restore"}]), Some(sid))?)
+            .await?
+            .into_result()?;
+        ensure!(sample(&mut screen)? == [40, 149, 243]);
+        let undo = Request::new(
+            Action::Annotate(vec![Edit::new(Kind::Undo)]),
+            Options {
+                session: Some(sid.into()),
+                ..Default::default()
+            },
+        )?;
+        peer.execute(undo).await?.into_result()?;
+        ensure!(
+            sample(&mut screen)? == baseline,
+            "undo after restore failed"
+        );
+        peer.stop().await
+    };
+    timeout(Duration::from_secs(12), async {
+        tokio::try_join!(server.serve(), run)
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
 async fn connected_cursor_survives_observation_and_stops_between_requests() -> Result<()> {
     use cyberhand_computer_use::{
         Action, Options, Request,
