@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     cursor::{FontFile, font},
-    desktop::{Display, Point},
+    desktop::{Display, Point, Region},
 };
 use ab_glyph::{Font, ScaleFont, point};
 use anyhow::{Context, Result, ensure};
@@ -25,6 +25,8 @@ pub(super) struct Renderer {
 pub(super) struct Image {
     pub pixels: Pixmap,
     pub offset: Point,
+    pub pictures: Vec<Region>,
+    pub has_ink: bool,
 }
 
 impl Image {
@@ -409,6 +411,8 @@ impl Renderer {
         let blank = || Pixmap::new(width, height).context("invalid annotation dimensions");
         let mut pixels = blank()?;
         let mut cutout = None;
+        let mut pictures = Vec::new();
+        let mut has_ink = false;
         for l in layers() {
             let mut marks = l.marks.iter().filter(on_display).peekable();
             if marks.peek().is_none() {
@@ -428,6 +432,15 @@ impl Renderer {
                 &mut pixels
             };
             for mark in marks {
+                if let Some(size) = mark.image_size() {
+                    let [x, y] = mark.edit.points[0];
+                    pictures.push(Region {
+                        at: [x - offset[0], y - offset[1]],
+                        size,
+                    });
+                } else {
+                    has_ink |= mark.edit.kind != Kind::Erase;
+                }
                 self.stroke(buffer, offset, mark, now)?;
             }
             if erase {
@@ -441,7 +454,12 @@ impl Renderer {
                 );
             }
         }
-        Ok(Some(Image { pixels, offset }))
+        Ok(Some(Image {
+            pixels,
+            offset,
+            pictures,
+            has_ink,
+        }))
     }
 }
 

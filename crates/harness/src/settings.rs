@@ -16,6 +16,7 @@ pub enum Setting {
     Model(String),
     Effort(String, Option<String>),
     Glass(bool),
+    GlassAnnotations(bool),
     SmoothPointer(bool),
     KeepOpenAfterSend(bool),
     AutoRecordNextTurn(bool),
@@ -132,6 +133,11 @@ impl Controls {
             ..Item::new(tr("认主", "User voice"), Command::UserVoice)
         });
         for (label, enabled, setting) in [
+            (
+                tr("流光批注", "Glass annotations"),
+                self.app.glass_annotations,
+                Setting::GlassAnnotations(!self.app.glass_annotations),
+            ),
             (
                 tr("发送后保留浮窗", "Keep open after sending"),
                 self.app.keep_open_after_send,
@@ -399,6 +405,7 @@ impl Setting {
                 ("pinned_session", serde_json::to_string(id)?)
             }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
+            Self::GlassAnnotations(value) => ("glass_annotations", value.to_string()),
             Self::SmoothPointer(value) => ("smooth_pointer", value.to_string()),
             Self::KeepOpenAfterSend(value) => ("keep_open_after_send", value.to_string()),
             Self::AutoRecordNextTurn(value) => ("auto_record_next_turn", value.to_string()),
@@ -763,6 +770,11 @@ mod tests {
         assert!(!home.path().join("app.json").exists());
         let app: AppSettings = cyberhand_config::read_jsonc(home.path(), "app")?;
         assert!(!app.glass_cursor && app.wake.is_none());
+        assert!(app.glass_annotations);
+        Setting::GlassAnnotations(false).save(home.path())?;
+        Setting::Glass(true).save(home.path())?;
+        let app: AppSettings = cyberhand_config::read_jsonc(home.path(), "app")?;
+        assert!(app.glass_cursor && !app.glass_annotations);
         Setting::Shortcut(Shortcut::Wake, Some(Wake::default())).save(home.path())?;
         assert_eq!(
             parse(&fs::read_to_string(path)?)?.1.wake,

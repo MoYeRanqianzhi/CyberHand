@@ -7,7 +7,11 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use cyberhand::agent::compaction;
-use cyberhand_computer_use::{ipc::LocalListener, session::Session};
+use cyberhand_computer_use::{
+    annotation::{self, Board, Picture},
+    ipc::LocalListener,
+    session::Session,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -137,6 +141,30 @@ pub enum Operation {
         value: Switch,
         #[arg(long)]
         temporary: bool,
+    },
+    /// Switch the glass finish on screen annotations independently of the cursor.
+    GlassAnnotations {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
+    /// Draw and manage this Harness's overlays. Defaults to the pinned session.
+    #[command(
+        after_help = "Use the same drawing words as cyberhand use annotate. Pass batch - for JSON on stdin.
+  cyberhand-harness annotate arrow 70 80 220 160 --layer guide
+  cyberhand-harness annotate image crop.jpg 130 240 --scale 2
+  cyberhand-harness annotate list
+  cyberhand-harness annotate --session UUID undo
+  cyberhand-harness annotate overview | stash-all | restore-all
+Without a pin the current Harness instance keeps a separate temporary drawing."
+    )]
+    Annotate {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        display: Option<String>,
+        #[arg(required = true, trailing_var_arg = true)]
+        action: Vec<String>,
     },
     /// Ease physical pointer movement on the next desktop task.
     SmoothPointer {
@@ -305,7 +333,33 @@ async fn write(stream: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> Result<()
     Ok(())
 }
 
-async fn exchange(home: &Path, op: Operation) -> Result<Value> {
+async fn exchange(home: &Path, mut op: Operation) -> Result<Value> {
+    // Read local files only in the invoking process. A resident never
+    // resolves input paths, and a large bitmap gets its own bounded frame.
+    let mut picture = None;
+    if let Operation::Annotate { action, .. } = &mut op
+        && let [kind, file, ..] = action.as_mut_slice()
+        && kind == "image"
+    {
+        use std::io::Read;
+        let path = std::mem::take(file);
+        let mut bytes = Vec::new();
+        let read = || -> Result<Vec<u8>> {
+            ensure!(Path::new(&path).is_file(), "expected a regular image file");
+            std::fs::File::open(path)?
+                .take(annotation::MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                (1..=annotation::MAX_BYTES).contains(&bytes.len()),
+                "expected up to 8 MiB"
+            );
+            Ok(bytes)
+        };
+        let Ok(bytes) = read() else {
+            return Ok(error("invalid_image_file"));
+        };
+        picture = Some(bytes);
+    }
     let body = serde_json::to_vec(&op)?;
     if body.len() > MAX_CALL {
         return Ok(error("request_too_large"));
@@ -316,12 +370,26 @@ async fn exchange(home: &Path, op: Operation) -> Result<Value> {
     // After writing, a missing receipt is ambiguous. Never replay a
     // mutation, especially a request to create a new conversation.
     write(&mut pipe, &body).await?;
+    if let Some(bytes) = picture {
+        write(&mut pipe, &bytes).await?;
+    }
     Ok(serde_json::from_slice(&read(&mut pipe, MAX_REPLY).await?)?)
 }
 
 // Only the client knows its working directory and owns its stdin. Never
 // interpret a literal '-' from a wire peer as a read on the desktop process.
 fn prepare_client(op: &mut Operation) -> Result<()> {
+    if let Operation::Annotate { action, .. } = op
+        && action == &["batch", "-"]
+    {
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin()
+            .take(MAX_CALL as u64 + 1)
+            .read_to_string(&mut input)?;
+        ensure!(input.len() <= MAX_CALL, "input too large");
+        action[1] = input.trim_start_matches('\u{feff}').to_owned();
+    }
     if let Operation::Send { text, .. } | Operation::Answer { text, .. } = op
         && text.as_deref() == Some("-")
     {
@@ -387,8 +455,20 @@ fn history(home: &Path, mut response: Value, sessions: bool) -> Result<Value> {
 async fn dispatch(
     home: &Path,
     proxy: &EventLoopProxy<Event>,
-    operation: Operation,
+    mut operation: Operation,
+    board: &Board,
+    picture: Option<Picture>,
 ) -> Result<Value> {
+    // The UI validates its current modal state and supplies the live pin.
+    // Keep parsing, image decoding and the native commit off that thread.
+    let drawing = match &mut operation {
+        Operation::Annotate {
+            session,
+            display,
+            action,
+        } => Some((session.take(), display.take(), std::mem::take(action))),
+        _ => None,
+    };
     let sessions = operation == Operation::Sessions;
     let context = operation == Operation::Context;
     let messages = match &operation {
@@ -434,6 +514,25 @@ async fn dispatch(
         .map_err(|_| anyhow::anyhow!("editor closed"))?;
     let mut response = wait.await?;
     if response["status"] == "ok"
+        && let Some((session, display, action)) = drawing
+    {
+        let result = crate::annotations::remote(
+            board,
+            home,
+            session,
+            display,
+            action,
+            picture,
+            response["default_session"].as_str().unwrap(),
+        )
+        .await;
+        return Ok(match result {
+            Ok(data) => json!({"status":"ok","session":data["isolation"],"data":data}),
+            Err(e) if e.is::<cyberhand_computer_use::desktop::Takeover>() => error("user_stop"),
+            Err(e) => json!({"status":"error","error":"annotation_failed","message":e.to_string()}),
+        });
+    }
+    if response["status"] == "ok"
         && let Some((all, key, before)) = messages
     {
         let home = home.to_owned();
@@ -475,18 +574,29 @@ async fn dispatch(
 async fn serve(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     proxy: EventLoopProxy<Event>,
+    board: Board,
 ) -> Result<()> {
     let body = timeout(Duration::from_secs(2), read(&mut stream, MAX_CALL)).await??;
     let response = match serde_json::from_slice::<Operation>(&body) {
         Err(_) => error("invalid_request"),
         Ok(operation) => {
             let home = cyberhand_config::home()?;
+            let mut picture = None;
+            if let Operation::Annotate { action, .. } = &operation
+                && let [kind, file, ..] = action.as_slice()
+                && kind == "image"
+            {
+                ensure!(file.is_empty(), "no image path on the wire");
+                picture = Some(Picture::new(
+                    timeout(DEADLINE, read(&mut stream, annotation::MAX_BYTES)).await??,
+                )?);
+            }
             // A disconnected client relinquishes a still-queued operation.
             // The reply channel closes before the UI can accept it.
             tokio::select! {
                 biased;
                 _ = stream.read_u8() => return Ok(()),
-                result = timeout(DEADLINE, dispatch(&home, &proxy, operation)) => {
+                result = timeout(DEADLINE, dispatch(&home, &proxy, operation, &board, picture)) => {
                     match result {
                         Ok(result) => result?,
                         Err(_) => error("timeout"),
@@ -515,7 +625,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(proxy: EventLoopProxy<Event>) -> Result<Self> {
+    pub fn start(proxy: EventLoopProxy<Event>, board: Board) -> Result<Self> {
         let runtime = runtime::runtime()?;
         let mut listener = {
             let _entered = runtime.enter();
@@ -534,7 +644,7 @@ impl Server {
                             Some(_) = active.join_next(), if !active.is_empty() => {},
                             client = listener.accept(), if active.len() < 8 => {
                                 let Ok(client) = client else { break };
-                                active.spawn(serve(client, proxy.clone()));
+                                active.spawn(serve(client, proxy.clone(),board.clone()));
                             }
                         }
                     }
@@ -743,6 +853,7 @@ impl App {
             "retry":retry, "config_valid":!c.failed,
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
+            "glass_annotations":c.app.glass_annotations,
             "voice_input":voice, "input_mode":if duplex.is_some() {"duplex"}else{mode},
             "recording":if calling {"listening"}else{recording}, "recording_ready":ready,
             "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
@@ -1045,6 +1156,19 @@ impl App {
                 }
             }
             Status | Sessions => return self.remote_status(),
+            Annotate { .. } => {
+                let id = self
+                    .controls
+                    .app
+                    .pinned_session
+                    .as_ref()
+                    .unwrap_or_else(|| {
+                        self.engine
+                            .unpinned_drawing
+                            .get_or_init(|| uuid::Uuid::new_v4().to_string())
+                    });
+                return json!({"status":"ok","default_session":id});
+            }
             Model { profile: None, .. } => {
                 let mut reply = self.remote_status();
                 reply["models"] = json!(self.controls.profile_ids());
@@ -1126,6 +1250,10 @@ impl App {
             }
             GlassCursor { value, temporary } => {
                 return self.control_setting(Setting::Glass(value == Switch::On), temporary);
+            }
+            GlassAnnotations { value, temporary } => {
+                return self
+                    .control_setting(Setting::GlassAnnotations(value == Switch::On), temporary);
             }
             SmoothPointer { value, temporary } => {
                 return self
@@ -1276,6 +1404,7 @@ impl App {
         match result {
             Ok(()) => self.remote_status(),
             Err(SettingsError::Register(_)) => error("shortcut_conflict"),
+            Err(SettingsError::Annotations(_)) => error("annotation_unavailable"),
             Err(SettingsError::Save(_)) => error("save_failed"),
         }
     }
@@ -1291,6 +1420,32 @@ mod tests {
     fn typed_control_commands_do_not_launch_a_second_editor() {
         let cases = [
             (vec!["status"], Operation::Status),
+            (
+                vec!["glass-annotations", "off", "--temporary"],
+                Operation::GlassAnnotations {
+                    value: Switch::Off,
+                    temporary: true,
+                },
+            ),
+            (
+                vec![
+                    "annotate",
+                    "--display",
+                    "left",
+                    "copy",
+                    "-40",
+                    "0",
+                    "--layer",
+                    "notes",
+                ],
+                Operation::Annotate {
+                    session: None,
+                    display: Some("left".into()),
+                    action: ["copy", "-40", "0", "--layer", "notes"]
+                        .map(String::from)
+                        .to_vec(),
+                },
+            ),
             (vec!["show"], Operation::Focus),
             (vec!["shows"], Operation::Shows { page: None }),
             (vec!["shows", "2"], Operation::Shows { page: Some(2) }),

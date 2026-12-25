@@ -127,6 +127,12 @@ impl Drop for Dictation {
 pub struct Engine {
     pub proxy: Option<EventLoopProxy<Event>>,
     pub conversation: interaction::Conversation,
+    // A published explanation remains visible after the request and when
+    // the editor is hidden. Each participant still owns a separate journal.
+    pub annotations: cyberhand_computer_use::annotation::Board,
+    // Remote drawing also works on a fresh install with no model or pin.
+    // Keep that temporary namespace independent of the first conversation.
+    pub unpinned_drawing: std::sync::OnceLock<String>,
     pub run: Option<Run>,
     // Owned by the primary instance, independent of conversation pins,
     // editor visibility, settings reloads and per-request runtimes.
@@ -233,6 +239,7 @@ impl Engine {
             });
             let ui = ui
                 .with_harness_skill()
+                .with_annotations(self.annotations.clone())
                 .with_conversation(self.conversation.clone());
             #[cfg(target_os = "linux")]
             let ui = match &self.wayland_access {
@@ -576,6 +583,7 @@ impl App {
     }
 
     pub fn emergency_stop(&mut self) {
+        self.engine.annotations.safety_stop();
         // Even a pending closing report or approval must be interruptible.
         // Suspend live keyword detection for this run so it cannot start
         // another task until the person explicitly re-enables listening.

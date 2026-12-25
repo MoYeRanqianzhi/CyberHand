@@ -1,5 +1,6 @@
 //! Desktop application. Hiding the editor releases surfaces and closes
 //! manual input devices. A paused recording stays in the editor's memory.
+mod annotations;
 mod audio;
 mod clipboard;
 mod context;
@@ -1233,6 +1234,7 @@ impl Preview {
 #[derive(Debug)]
 enum SettingsError {
     Register(anyhow::Error),
+    Annotations(anyhow::Error),
     Save(anyhow::Error),
 }
 
@@ -1649,7 +1651,7 @@ impl App {
         self.clear_listener();
         self.voice_failed = false;
         self.shortcuts = wake::Shortcuts::default();
-        if wayland() {
+        let result = if wayland() {
             // A compositor owns global shortcuts. Leave saved bindings
             // intact and keep every recording scope off the X11 listener.
             let result = self.controls.reload(|_| Ok(()));
@@ -1657,10 +1659,16 @@ impl App {
                 self.controls.app.set_shortcut(kind, None);
             }
             self.controls.app.glass_cursor = false;
-            return result;
-        }
-        self.controls
-            .reload(|keys| Self::bind(&mut self.tray, keys))
+            result
+        } else {
+            self.controls
+                .reload(|keys| Self::bind(&mut self.tray, keys))
+        };
+        annotations::material(
+            &self.engine.annotations,
+            self.controls.app.glass_annotations,
+        )?;
+        result
     }
 
     fn apply(&mut self, setting: Setting, save: bool) -> Result<(), SettingsError> {
@@ -1694,12 +1702,22 @@ impl App {
             self.shortcuts = wake::Shortcuts::default();
             requested = Some((previous, keys));
         }
+        // Retint existing layers as well as future ones. The old setting
+        // remains authoritative if a busy renderer or a disk write fails.
+        if let Setting::GlassAnnotations(enabled) = setting {
+            annotations::material(&self.engine.annotations, enabled)
+                .map_err(SettingsError::Annotations)?;
+        }
         if save
             && let Err(error) = cyberhand_config::home()
                 .and_then(|home| setting.save_with_voice(&home, app.voice_wake.as_ref()))
         {
             if let Some((previous, _)) = requested.as_ref() {
                 Self::bind(&mut self.tray, previous).map_err(SettingsError::Register)?;
+            }
+            if matches!(setting, Setting::GlassAnnotations(_)) {
+                annotations::material(&self.engine.annotations, app.glass_annotations)
+                    .map_err(SettingsError::Annotations)?;
             }
             return Err(SettingsError::Save(error));
         }
@@ -1711,6 +1729,7 @@ impl App {
             Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
+            Setting::GlassAnnotations(enabled) => self.controls.app.glass_annotations = enabled,
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
@@ -1993,6 +2012,7 @@ impl App {
                 tooltip::Popup::focus(&window)?;
             }
             Settings => self.panel(events, c.settings(wayland()))?,
+            Annotations(action) => self.annotation_menu(events, action)?,
             UserVoice => self.open_user_voice(events)?,
             Shortcuts => self.panel(events, c.shortcuts())?,
             SettingsBack => {
@@ -2060,6 +2080,13 @@ impl App {
                         c.tr(
                             "快捷键不可用，原设置已保留",
                             "Shortcut unavailable. Previous setting kept",
+                        )
+                    }
+                    Err(SettingsError::Annotations(e)) => {
+                        eprintln!("Cannot update annotation material: {e:#}");
+                        c.tr(
+                            "批注暂时不可用，请重试",
+                            "Annotations unavailable. Try again",
                         )
                     }
                 };
@@ -2590,6 +2617,10 @@ impl ApplicationHandler<Event> for App {
                 self.control(events, request);
                 None
             }
+            Event::Annotations(token, result) => {
+                self.annotation_ready(token, result);
+                None
+            }
             Event::Context(id, summary) => {
                 let result = self.context_loaded(events, id, summary);
                 self.check(events, result);
@@ -2930,9 +2961,10 @@ pub fn run() -> Result<()> {
     app.controls.app.wake = None;
     app.controls.app.attach = None;
     let _ = app.reload();
-    let _server = remote::Server::start(events.create_proxy()).map_err(|e| {
-        eprintln!("Harness control unavailable: {e:#}");
-    });
+    let _server = remote::Server::start(events.create_proxy(), app.engine.annotations.clone())
+        .map_err(|e| {
+            eprintln!("Harness control unavailable: {e:#}");
+        });
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

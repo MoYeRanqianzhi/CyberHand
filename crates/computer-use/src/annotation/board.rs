@@ -9,6 +9,7 @@ use crate::{
     operator::Operator,
 };
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -30,6 +31,9 @@ pub struct Frame<'a> {
     pub width: usize,
     pub origin: Point,
     pub elapsed: Duration,
+    /// Unstyled bitmap rectangles in frame-local pixels. A host can
+    /// protect the exact colors of a pinned image from its material.
+    pub pictures: &'a [desktop::Region],
 }
 
 /// Called on the native owner thread for a short burst after a change.
@@ -40,6 +44,25 @@ const EFFECT: Duration = Duration::from_millis(900);
 const STEP: Duration = Duration::from_millis(33);
 const MAX_SCOPES: usize = 32;
 
+/// User-facing summary. Excludes every path, label and pinned pixel.
+/// Use the per-isolation list operation to inspect individual strokes.
+#[derive(Debug, Serialize)]
+pub struct Isolation {
+    pub isolation: String,
+    pub layers: Vec<LayerInfo>,
+    pub undo: usize,
+    pub redo: usize,
+    pub saved: usize,
+    pub can_restore: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LayerInfo {
+    pub layer: String,
+    pub visible: bool,
+    pub strokes: usize,
+}
+
 enum Command {
     Apply {
         isolation: String,
@@ -48,6 +71,8 @@ enum Command {
         stop: Stop,
     },
     RestoreAll(Stop),
+    StashAll,
+    Overview(oneshot::Sender<Vec<Isolation>>),
     Style(Option<Painter>),
     Capture(bool),
 }
@@ -289,6 +314,29 @@ impl Board {
         }
     }
 
+    /// Inspect only metadata across agents. A trusted user can recover an
+    /// interrupted child even after its parent has completed or changed pin.
+    pub async fn overview(&self) -> Result<Vec<Isolation>> {
+        let (tx, rx) = oneshot::channel();
+        let queued = {
+            let c = self.0.lock().unwrap();
+            let Some(worker) = &c.worker else {
+                return Ok(Vec::new());
+            };
+            worker.send(Command::Overview(tx))?
+        };
+        queued.await.context("annotation renderer stopped")??;
+        Ok(rx.await?)
+    }
+
+    /// Withdraw all drawings without interrupting the running agent. Unlike
+    /// a safety stop, this is ordered with ordinary edits on the same queue.
+    pub async fn stash_all(&self) -> Result<Value> {
+        self.send(Command::StashAll)?
+            .await
+            .context("annotation renderer stopped")?
+    }
+
     /// Restore only empty isolations. Active drawings are never overwritten.
     /// Do not expose this cross-conversation operation to a model.
     pub async fn restore_all(&self, stop: &Stop) -> Result<Value> {
@@ -471,7 +519,7 @@ impl Engine {
             if input.reply.is_closed()
                 && matches!(
                     input.command,
-                    Command::Apply { .. } | Command::RestoreAll(_)
+                    Command::Apply { .. } | Command::RestoreAll(_) | Command::StashAll
                 )
             {
                 continue;
@@ -493,6 +541,17 @@ impl Engine {
         // a disconnected display must not consume its only recovery copy.
         let previous = self.scopes.clone();
         match cmd {
+            Command::Overview(reply) => {
+                let _ = reply.send(self.scopes.iter().map(|(id, s)| s.summary(id)).collect());
+                return Ok(result);
+            }
+            Command::StashAll => {
+                let mut count = 0;
+                for scope in self.scopes.values_mut() {
+                    count += usize::from(scope.stash());
+                }
+                result["stashed"] = json!(count);
+            }
             Command::Capture(hide) => {
                 if hide {
                     self.hidden += 1;
@@ -628,7 +687,9 @@ impl Engine {
             let elapsed = now.saturating_duration_since(self.started);
             if !window.alpha() {
                 image.binary_alpha();
-            } else if let Some(paint) = self.painter {
+            } else if let Some(paint) = self.painter
+                && image.has_ink
+            {
                 let width = image.pixels.width() as usize;
                 // A full-display spotlight has no moving content of its
                 // own. Leave very large surfaces at the settled material.
@@ -639,6 +700,7 @@ impl Engine {
                     pixels: image.pixels.data_mut(),
                     origin,
                     elapsed: if small { elapsed.min(EFFECT) } else { EFFECT },
+                    pictures: &image.pictures,
                 });
             }
             window.upload(image.pixels, origin)?;

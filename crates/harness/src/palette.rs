@@ -142,6 +142,7 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
+    pub loading_annotations: Option<uuid::Uuid>,
     pub move_origin: Option<winit::dpi::PhysicalPosition<i32>>,
 }
 
@@ -1238,19 +1239,23 @@ mod tests {
     #[test]
     fn wayland_settings_only_offer_available_actions() {
         let panel = Controls::default().settings(true);
-        assert_eq!(panel.rows.len(), 5);
+        assert_eq!(panel.rows.len(), 6);
         assert_eq!(panel.accept(), Some(Command::Microphones));
         assert_eq!(panel.rows[1].command, Some(Command::UserVoice));
         assert_eq!(
             panel.rows[2].command,
-            Some(Command::Apply(Setting::KeepOpenAfterSend(true), true))
+            Some(Command::Apply(Setting::GlassAnnotations(false), true))
         );
         assert_eq!(
             panel.rows[3].command,
-            Some(Command::Apply(Setting::AutoRecordNextTurn(true), true))
+            Some(Command::Apply(Setting::KeepOpenAfterSend(true), true))
         );
         assert_eq!(
             panel.rows[4].command,
+            Some(Command::Apply(Setting::AutoRecordNextTurn(true), true))
+        );
+        assert_eq!(
+            panel.rows[5].command,
             Some(Command::Apply(Setting::SmoothPointer(false), true))
         );
     }

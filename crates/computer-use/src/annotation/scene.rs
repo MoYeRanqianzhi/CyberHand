@@ -466,6 +466,27 @@ impl Scope {
         !self.saved.is_empty() && !self.active.sheet.populated()
     }
 
+    pub fn summary(&self, id: &str) -> super::Isolation {
+        super::Isolation {
+            isolation: id.to_owned(),
+            layers: self
+                .active
+                .sheet
+                .0
+                .iter()
+                .map(|l| super::LayerInfo {
+                    layer: l.name.clone(),
+                    visible: l.visible,
+                    strokes: l.marks.len(),
+                })
+                .collect(),
+            undo: self.active.undo.len(),
+            redo: self.active.redo.len(),
+            saved: self.saved.len(),
+            can_restore: self.can_restore(),
+        }
+    }
+
     fn describe(&self) -> Value {
         let layers = self
             .active

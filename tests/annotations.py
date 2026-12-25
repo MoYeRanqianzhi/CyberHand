@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 from resident import connection, environment, invoke
 
@@ -234,12 +235,96 @@ def exercise(binary, env, output):
         invoke(binary, env, "daemon", "stop")
 
 
+def exercise_harness(binary, app, env):
+    """Run the actual background host. All UI input stays on a private X server."""
+    from PIL import Image
+    from harness import Xvfb, until
+
+    home = Path(env["CYBERHAND_HOME"])
+    env = dict(env, HOME=str(home), XDG_CACHE_HOME=str(home))
+    desk = Xvfb()
+    settings = home / "app.jsonc"
+    settings.write_text('// retain comment\n{"glass_cursor":false}')
+
+    def control(*args, starting=False):
+        result = subprocess.run([app, *args], env=env, capture_output=True, timeout=12)
+        reply = json.loads(result.stdout)
+        if starting and reply.get("error") == "not_running":
+            return None
+        assert result.returncode == 0 and reply["status"] == "ok", (args, reply)
+        return reply
+
+    assert control("status", starting=True) is None
+    parent = subprocess.Popen([app, "--background"], env=env)
+    try:
+        state = until(lambda: control("status", starting=True), "Harness did not start")
+        assert state["pid"] == parent.pid and state["glass_annotations"] and not state["glass_cursor"]
+        assert not control("glass-annotations", "off", "--temporary")["glass_annotations"]
+        assert "glass_annotations" not in settings.read_text()
+        assert control("reload")["glass_annotations"]
+        assert not control("glass-annotations", "off")["glass_annotations"]
+        assert not control("reload")["glass_annotations"]
+        assert "// retain comment" in settings.read_text()
+        assert control("glass-annotations", "on")["glass_annotations"]
+
+        def draw(*args):
+            return control("annotate", *args)["data"]
+
+        pin = control("new")["pinned_session"]
+        other = str(uuid.uuid4())
+        first = draw("rect", "50", "55", "135", "110", "--fill", "--color", "#d2608b")
+        assert first["isolation"] == pin
+        copy = draw("copy", "100", "0", "--id", first["results"][0]["id"])
+        assert copy["results"][0]["strokes"][0]["id"] != first["results"][0]["id"]
+        draw("--session", other, "badge", "270", "45", "--text", "1")
+        assert {s["isolation"] for s in draw("overview")["isolations"]} == {pin, other}
+        source = home / "pin.png"
+        Image.new("RGB", (80, 60), (25, 210, 52)).save(source)
+        image = draw("image", str(source), "350", "40", "--scale", "2")
+        assert image["results"][0]["size"] == [160, 120]
+
+        def pixel():
+            shot = invoke(binary, env, "--once", "--no-cursor", "screenshot", "--region",
+                          "360", "60", "48", "48")
+            with Image.open(shot["path"]) as capture:
+                return capture.getpixel((24,24))
+
+        original = pixel()
+        assert max(abs(a-b) for a,b in zip(original,(25,210,52))) < 8, original
+        assert draw("stash-all")["stashed"] == 2 and pixel() != original
+        assert draw("restore-all")["restored"] == 2 and pixel() == original
+        control("force-stop")
+        until(lambda: draw("list")["saved"] == 1, "safety stop did not stash drawings")
+        assert pixel() != original
+        # A keyboard user must also be able to recover an interrupted child
+        # without knowing either conversation ID or selecting a model.
+        control("focus")
+        until(lambda: desk.focused(parent.pid, "CyberHand Harness"), "editor did not receive focus")
+        for word, value in [("text", "/annotations"), ("press", "enter"), ("press", "enter")]:
+            assert desk.focused(parent.pid, "CyberHand Harness")
+            invoke(binary, env, "--once", "--no-cursor", word, value)
+            time.sleep(.25)
+        until(lambda: draw("list")["saved"] == 0, "menu did not restore drawing")
+        assert pixel() == original and draw("--session", other, "list")["saved"] == 0
+        draw("undo")
+        assert pixel() != original
+        draw("clear")
+        draw("--session", other, "clear")
+        print("Harness restored two isolations from /annotations and preserved pinned pixels")
+    finally:
+        if parent.poll() is None and control("status", starting=True):
+            control("quit")
+        assert parent.wait(timeout=10) == 0
+        desk.lib.XCloseDisplay(desk.display)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", type=Path)
     parser.add_argument("--emit", action="store_true")
     parser.add_argument("--xvfb", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--harness", type=Path, help="also check a private Harness with a private D-Bus")
     args = parser.parse_args()
     if args.emit:
         print(json.dumps(sailboat(), separators=(",", ":")))
@@ -249,6 +334,8 @@ def main():
         parser.error("use a private 1280x800 Xvfb, or pass --emit")
     with tempfile.TemporaryDirectory(prefix="cyberhand-annotations-") as name:
         exercise(str(args.binary.resolve()), environment(Path(name)), args.output)
+        if args.harness:
+            exercise_harness(str(args.binary.resolve()), str(args.harness.resolve()), environment(Path(name)))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ mod board;
 mod picture;
 mod render;
 
-pub use board::{Board, Frame, Painter};
+pub use board::{Board, Frame, Isolation, LayerInfo, Painter};
 pub use picture::MAX_BYTES;
 pub use picture::Picture;
 mod scene;

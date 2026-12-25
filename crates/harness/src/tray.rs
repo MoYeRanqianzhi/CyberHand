@@ -16,6 +16,7 @@ pub use linux::Tray;
 
 pub enum Event {
     Control(crate::remote::Request),
+    Annotations(uuid::Uuid, anyhow::Result<crate::annotations::Menu>),
     Context(u64, anyhow::Result<crate::context::Summary>),
     Compacted(u64, anyhow::Result<bool>),
     Messages(Box<crate::messages::Loaded>),
