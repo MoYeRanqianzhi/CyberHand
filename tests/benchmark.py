@@ -503,6 +503,59 @@ def benchmark(binary, samples, stress, idle, move):
             observe_idle(pid, idle, connected=False)
 
 
+def benchmark_annotations(binary, samples, idle):
+    """Time one small, click-through arrow. Never send input to the desktop."""
+    def report(mode, times):
+        log(annotation=mode, samples=len(times), median_ms=round(statistics.median(times), 3),
+            p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 3))
+
+    with tempfile.TemporaryDirectory(prefix="cyberhand-ink-") as home:
+        env = environment(home)
+        sid = str(uuid.uuid4())
+        args = ["--session", sid, "annotate", "arrow", "30", "30", "78", "54"]
+        # A one-shot process owns its window through expiry. Include that
+        # explicit lifetime in the measurement rather than subtracting it.
+        once = []
+        for _ in range(samples):
+            start = time.perf_counter_ns()
+            reply = invoke(binary, env, "--once", *args, "--duration-ms", "8")
+            once.append((time.perf_counter_ns() - start) / 1e6)
+            assert reply["execution"] == "once" and not reply["data"]["visible"]
+        report("once_including_8ms", once)
+
+        # Each initial paint starts its own native owner, hook and service.
+        # Stopping a private service is outside the timed interval.
+        cold = []
+        for _ in range(samples):
+            assert not invoke(binary, env, "daemon", "status")["running"]
+            try:
+                start = time.perf_counter_ns()
+                reply = invoke(binary, env, *args)
+                cold.append((time.perf_counter_ns() - start) / 1e6)
+                assert reply["execution"] == "daemon" and reply["data"]["visible"]
+            finally:
+                invoke(binary, env, "daemon", "stop")
+        report("cold_daemon", cold)
+
+        with service(binary, env) as pid:
+            log(baseline=resources(pid))
+            stroke = invoke(binary, env, *args)["data"]["results"][0]["id"]
+            with connection(binary, env) as send:
+                times = []
+                for i in range(samples + 1):
+                    start = time.perf_counter_ns()
+                    reply = send("--session", sid, "annotate", "move",
+                                 "1" if i % 2 == 0 else "-1", "0", "--id", stroke)
+                    times.append((time.perf_counter_ns() - start) / 1e6)
+                    assert reply["status"] == "ok" and not reply["cursor"], reply
+                    assert reply["data"]["results"][0]["strokes"][0]["id"] == stroke
+                report("connected_move", times[1:])
+            log(visible=resources(pid))
+            observe_idle(pid, idle, connected=False)
+            invoke(binary, env, "--session", sid, "annotate", "clear")
+            log(cleared=resources(pid))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -515,10 +568,13 @@ if __name__ == "__main__":
     mode.add_argument("--lookup", action="store_true", help="measure use --continue in a large task directory")
     mode.add_argument("--xvfb-input", action="store_true", help="type and scroll in a Tk widget on a private Xvfb")
     mode.add_argument("--agent", action="store_true", help="measure local agent startup, wait tools and idle cost")
+    mode.add_argument("--annotations", action="store_true", help="show and time a small click-through arrow")
     args = parser.parse_args()
     if args.samples < 1 or args.stress < 0 or args.idle < 0:
         parser.error("expected at least one sample and non-negative stress and idle durations")
-    if args.agent:
+    if args.annotations:
+        benchmark_annotations(str(args.binary.resolve()), args.samples, args.idle)
+    elif args.agent:
         if args.samples > 254 or args.idle >= 120:
             parser.error("agent requires at most 254 samples and an idle time below the 120-second request timeout")
         benchmark_agent(str(args.binary.resolve()), args.samples, args.idle)
