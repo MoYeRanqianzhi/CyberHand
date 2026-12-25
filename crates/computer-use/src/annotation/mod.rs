@@ -6,7 +6,7 @@ mod picture;
 mod render;
 
 pub use board::{Board, Frame, Painter};
-pub(crate) use picture::MAX_BYTES;
+pub use picture::MAX_BYTES;
 pub use picture::Picture;
 mod scene;
 

@@ -281,6 +281,17 @@ pub(super) fn regular(path: &Path) -> Result<fs::File> {
     open_regular(path, FileAccess::Workspace)
 }
 
+// Pinning an image is a file read. Use exactly the same canonicalization
+// and descriptor checks, including links, as the other workspace tools.
+pub(super) fn annotation_picture(
+    root: &Path,
+    access: FileAccess,
+    name: &str,
+) -> Result<cyberhand_computer_use::annotation::Picture> {
+    let path = resolve(&workspace(root)?, access, &[], name, false)?;
+    cyberhand_computer_use::annotation::Picture::read(open_regular(&path, access)?)
+}
+
 fn open_regular(path: &Path, access: FileAccess) -> Result<fs::File> {
     ensure!(
         path.symlink_metadata()?.is_file(),

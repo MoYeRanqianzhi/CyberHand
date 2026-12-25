@@ -3505,3 +3505,137 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a private Xvfb desktop"]
+async fn annotations_follow_agent_and_worker_sessions_without_feeding_back_into_screenshots()
+-> Result<()> {
+    use cyberhand_computer_use::ipc::{Client, Server};
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cmd = desktop_agent(home.path(), &server, false)?;
+    let models = home.path().join("models.json");
+    let mut catalog: Value = serde_json::from_slice(&fs::read(&models)?)?;
+    catalog["providers"]["lab"]["models"][0]["input"] = json!(["text", "image"]);
+    fs::write(models, catalog.to_string())?;
+    let desktop = Server::bind(home.path())?;
+    // Compare the same native crop before and after the overlay is
+    // published. The raw observer below must see the opposite result.
+    let crop = json!({"observe":"screenshot","region":{"at":[60,60],"size":[72,48]}});
+    let image = |body: &Value| -> Result<String> {
+        let parts = body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_array()
+            .context("no observation")?;
+        Ok(parts
+            .iter()
+            .find_map(|p| p["image_url"]["url"].as_str())
+            .context("no desktop image")?
+            .to_owned())
+    };
+    let step = |id, name, args| model_turn(COMPLETIONS, "", Some((id, name, args)), 10);
+    let draw = json!({"edits":[{"type":"rect","layer":"notes","points":[[64,64],[120,100]],"fill":true,"color":"#ff0000"}]});
+    let done = json!({"completed":true,"text":"done"});
+    let peer = async {
+        let (mut parent, body) = request(&server).await?;
+        ensure!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "annotate")
+        );
+        respond(&mut parent, step("a", "computer_use", crop.clone())).await?;
+        let (mut parent, body) = request(&server).await?;
+        let before = image(&body)?;
+        respond(&mut parent, step("b", "annotate", draw.clone())).await?;
+        let (mut parent, body) = request(&server).await?;
+        let mark = desktop_receipt(&body, "b")?;
+        ensure!(mark["visible"] == true, "{mark}");
+        let mut screen = desktop::ScreenCapture::open()?;
+        let index = ((80 * screen.size()[0] + 88) * 4) as usize;
+        ensure!(screen.frame()?[index..index + 3] == [0, 0, 255]);
+        respond(&mut parent, step("c", "computer_use", crop)).await?;
+        let (mut parent, body) = request(&server).await?;
+        ensure!(
+            image(&body)? == before,
+            "the remote overlay leaked into the agent screenshot"
+        );
+        respond(
+            &mut parent,
+            step(
+                "d",
+                "annotate",
+                json!({"edits":[{"type":"image","screenshot":true,"scale":2,"points":[[180,80]]}]}),
+            ),
+        )
+        .await?;
+        let (mut parent, body) = request(&server).await?;
+        let pin = desktop_receipt(&body, "d")?;
+        ensure!(pin["results"][0]["size"] == json!([144, 96]), "{pin}");
+        respond(
+            &mut parent,
+            step(
+                "e",
+                "computer_exec",
+                json!({"task":"mark a separate layer"}),
+            ),
+        )
+        .await?;
+        let (mut worker, body) = request(&server).await?;
+        ensure!(body["model"] == "fast");
+        respond(&mut worker, step("f", "annotate", draw)).await?;
+        let (mut worker, body) = request(&server).await?;
+        let second = desktop_receipt(&body, "f")?;
+        ensure!(
+            second["visible"] == true && second["isolation"] != mark["isolation"],
+            "{second}"
+        );
+        // The worker owns a live desktop journal. It must be able to undo
+        // its drawing without reopening the writer or touching the lead.
+        respond(
+            &mut worker,
+            step("g", "annotate", json!({"edits":[{"type":"undo"}]})),
+        )
+        .await?;
+        let (mut worker, body) = request(&server).await?;
+        let undo = desktop_receipt(&body, "g")?;
+        ensure!(
+            undo["visible"] == false && screen.frame()?[index..index + 3] == [0, 0, 255],
+            "{undo}"
+        );
+        respond(&mut worker, step("h", "handoff", done.clone())).await?;
+        let (mut parent, body) = request(&server).await?;
+        ensure!(body["model"] == "lead");
+        respond(
+            &mut parent,
+            step("i", "annotate", json!({"edits":[{"type":"restore"}]})),
+        )
+        .await?;
+        let (mut parent, body) = request(&server).await?;
+        let denied = desktop_receipt(&body, "i")?;
+        ensure!(
+            denied["error"].as_str().is_some_and(|s| s.contains("user")),
+            "{denied}"
+        );
+        respond(&mut parent, step("j", "handoff", done)).await?;
+        Ok::<_, anyhow::Error>(mark["isolation"].clone())
+    };
+    let run = async {
+        let (out, isolation) =
+            tokio::try_join!(async { Ok::<_, anyhow::Error>(cmd.output().await?) }, peer)?;
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        ensure!(
+            out.status.success() && result["status"] == "done" && result["session"] == isolation,
+            "{result}"
+        );
+        Client::connect(home.path()).await?.unwrap().stop().await
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::try_join!(desktop.serve(), run)
+    })
+    .await??;
+    Ok(())
+}

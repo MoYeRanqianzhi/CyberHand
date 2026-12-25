@@ -104,6 +104,7 @@ enum Call {
     Status,
     Stop,
     KeepCursor,
+    HideAnnotations,
     Use(Box<Request>),
     // Descriptors refer to edits in this single request. Only the byte
     // payload follows the JSON frame. Paths never reach the service.
@@ -421,6 +422,24 @@ impl Client {
     }
 }
 
+// Holding this dedicated pipe is the entire capture lease. Dropping a
+// screenshot future closes it, even on cancellation or a process exit.
+// Older peers have no overlays and need no extra request.
+pub(crate) async fn hide_annotations(home: &Path) -> Result<Option<Client>> {
+    let Some(mut client) = Client::connect(home).await? else {
+        return Ok(None);
+    };
+    if !client.supports_annotations {
+        return Ok(None);
+    }
+    ensure!(client.can_execute(), "annotation service is at capacity");
+    client
+        .exchange(Call::HideAnnotations)
+        .await?
+        .into_result()?;
+    Ok(Some(client))
+}
+
 fn status(running: bool) -> Response {
     Response {
         info: json!({"status":"ok", "pid":std::process::id(), "running":running, "stop_protocol":STOP_PROTOCOL, "keep_cursor":true,"annotations":true}),
@@ -457,6 +476,14 @@ async fn serve_client(
         let response = match call {
             Call::Images { .. } => unreachable!("receive_call already assembled image payloads"),
             Call::Status => status(true),
+            Call::HideAnnotations => {
+                // One capture per connection. Bound the time a stalled
+                // peer can keep the user's annotations out of sight.
+                let _hidden = computer.annotations().hide().await?;
+                timeout(TRANSFER, reply(&mut pipe, &status(true))).await??;
+                let _ = timeout(TRANSFER, pipe.read_u8()).await;
+                return Ok(None);
+            }
             Call::KeepCursor => {
                 connection.get_or_insert_with(Connection::default);
                 status(true)

@@ -231,6 +231,15 @@ impl Board {
         // Decoding can be slower than the safety shortcut. Keep it off the
         // native event loop and reject the result if a stop raced the decode.
         let (edits, decoded_epoch) = if edits.iter().any(|e| e.data.is_some()) {
+            ensure!(
+                edits
+                    .iter()
+                    .filter_map(|e| e.data.as_ref())
+                    .map(super::Picture::encoded_len)
+                    .sum::<usize>()
+                    <= super::MAX_BYTES,
+                "annotation images exceed 8 MiB per batch"
+            );
             let (budget, epoch) = {
                 let mut c = self.0.lock().unwrap();
                 (
@@ -532,10 +541,6 @@ impl Engine {
                     }
                 }
                 let scope = self.scopes.get(&isolation);
-                ensure!(
-                    listing || scope.is_some() || self.scopes.len() < MAX_SCOPES,
-                    "annotation isolation limit reached"
-                );
                 let (next, values) = scope.unwrap_or(&Scope::default()).prepare(
                     edits,
                     &self.displays,
@@ -548,9 +553,20 @@ impl Engine {
                     summary["isolation"] = json!(isolation);
                     return Ok(summary);
                 }
+                if scope.is_none() && self.scopes.len() >= MAX_SCOPES {
+                    let vacant = self
+                        .scopes
+                        .iter()
+                        .find_map(|(id, s)| s.cleared().then(|| id.clone()))
+                        .context("annotation isolation limit reached. Clear an unused drawing.")?;
+                    self.scopes.remove(&vacant);
+                }
                 self.stop = stop;
                 self.started = Instant::now();
                 result["isolation"] = json!(isolation);
+                // Another agent's overlay must never keep this drawing's
+                // connection armed after its last stroke was removed.
+                result["visible"] = json!(next.visible(&self.displays));
                 self.scopes.insert(isolation, next);
             }
         }
@@ -561,7 +577,9 @@ impl Engine {
             }
             return Err(error);
         }
-        result["visible"] = json!(!self.windows.is_empty() && self.hidden == 0);
+        if result.get("visible").is_none() {
+            result["visible"] = json!(!self.windows.is_empty() && self.hidden == 0);
+        }
         if !results.is_empty() {
             result["results"] = Value::Array(results);
         }

@@ -99,6 +99,7 @@ pub struct Computer {
     wayland_access: Option<desktop::WaylandAccess>,
     cursor: cursor::Cache,
     annotations: annotation::Board,
+    annotation_service: Option<Arc<std::path::Path>>,
     continuous: Option<Arc<connected::Presentation>>,
     painter: Option<cursor::PointerPainter>,
     goal_index: GoalIndex,
@@ -124,6 +125,7 @@ impl Computer {
             wayland_access: None,
             cursor: cursor::Cache::default(),
             annotations: annotation::Board::default(),
+            annotation_service: None,
             continuous: None,
             painter: None,
             goal_index: GoalIndex::default(),
@@ -142,6 +144,17 @@ impl Computer {
 
     pub fn annotations(&self) -> &annotation::Board {
         &self.annotations
+    }
+
+    /// Pair an in-process desktop task with the local CLI's overlay owner.
+    /// Ordinary embedded controllers never discover or start a service.
+    pub fn with_annotation_service(mut self) -> Self {
+        self.annotation_service = Some(Arc::from(self.home.as_path()));
+        self
+    }
+
+    pub fn annotation_service(&self) -> Option<&std::path::Path> {
+        self.annotation_service.as_deref()
     }
 
     /// Customize only the physical pointer's artwork for this controller.
@@ -322,34 +335,43 @@ impl Computer {
         // touching its cursor, or changing what --continue will resume.
         match action {
             Action::Annotate(edits) => {
-                // Screen ink must never contend for the input lock or
-                // replace a retained pointer. Reuse only the journal ID.
+                // Explicit IDs name a volatile drawing. An agent may own a
+                // different log store, or still hold its desktop writer.
+                // Never open a path or acquire that writer for an explicit
+                // annotation scope. Only new and implicit scopes need the
+                // desktop resume index.
                 options.validate()?;
                 let stop = DesktopSettings::read(&self.home)?.stop;
-                let mut session = Session::open_for(
-                    &self.home,
-                    options.session,
-                    options.resume,
-                    origin.caller,
-                    origin.directory,
-                    History::Header,
-                )?;
-                info["session"] = json!(session.id);
+                let isolation = match options.session {
+                    Some(id) => id,
+                    None => {
+                        let mut session = Session::open_for(
+                            &self.home,
+                            None,
+                            options.resume,
+                            origin.caller,
+                            origin.directory,
+                            History::Header,
+                        )?;
+                        session.record("direct", "annotate")?;
+                        session.id.clone()
+                    }
+                };
+                info["session"] = json!(isolation);
                 let stopped = connection
                     .as_ref()
                     .map(|_| self.annotations.stop_events())
                     .transpose()?;
                 let data = self
                     .annotations
-                    .apply(&session.id, options.display.as_deref(), edits, &stop)
+                    .apply(&isolation, options.display.as_deref(), edits, &stop)
                     .await?;
                 if let (Some(link), Some(stopped)) = (connection, stopped)
                     && let Some(visible) = data["visible"].as_bool()
                 {
-                    link.annotations = visible.then(|| (session.id.clone(), stopped));
+                    link.annotations = visible.then_some((isolation, stopped));
                 }
                 info["data"] = data;
-                session.record("direct", "annotate")?;
                 info["status"] = json!("ok");
                 return Ok(None);
             }
@@ -683,6 +705,7 @@ impl Computer {
             operator: Operator {
                 backend,
                 annotations: self.annotations.clone(),
+                annotation_service: self.annotation_service.clone(),
                 ui: Mutex::new(ui),
             },
             session,

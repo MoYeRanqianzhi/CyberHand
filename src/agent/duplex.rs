@@ -72,6 +72,7 @@ pub async fn run(
         message,
         Some(ui),
         Some(Conversation { voice, device }),
+        false,
     )
     .await
 }

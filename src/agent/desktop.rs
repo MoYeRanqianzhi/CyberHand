@@ -4,6 +4,7 @@
 use super::{Host, Output};
 use crate::{config::Input, exec, session::Session};
 use anyhow::{Context, Result, bail, ensure};
+use cyberhand_agent_core::Runtime;
 use cyberhand_computer_use::{
     Action, Options, Request, access,
     desktop::{Action as Gesture, InputError, Region},
@@ -421,6 +422,57 @@ pub(super) fn record_failure(receipt: &mut Value, output: &Value) {
 }
 
 impl Host {
+    /// Draw without reserving a pointer. A child has its own log ID even
+    /// when several agents work on the same monitor simultaneously.
+    pub(super) async fn annotate(&mut self, args: Value) -> Result<Output> {
+        let batch = crate::annotations::Batch::parse(args, true)?;
+        let env = &self.env;
+        let display = match batch.display.as_deref() {
+            Some(id) => id.to_owned(),
+            None => {
+                crate::desktop::displays()?
+                    .into_iter()
+                    .find(|d| d.primary)
+                    .context("Primary display unavailable. Choose an ID from list-displays.")?
+                    .id
+            }
+        };
+        let root = env.root.clone();
+        let access = env.config.agent.file_access;
+        let screenshot = self.screenshot.clone();
+        let files = batch.edits.iter().any(|e| e.get("path").is_some());
+        let prepare = move || {
+            batch.typed(screenshot.as_deref(), |name| {
+                super::files::annotation_picture(&root, access, name)
+            })
+        };
+        let edits = if files {
+            tokio::task::spawn_blocking(prepare).await??
+        } else {
+            prepare()?
+        };
+        self.check()?;
+        env.desktop_started.notify_one();
+        let result = crate::annotations::apply(
+            env.computer.annotations(),
+            env.computer.annotation_service(),
+            &self.log.id,
+            &display,
+            edits,
+            &env.config.stop,
+        )
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<cyberhand_computer_use::desktop::Takeover>())
+        {
+            env.stopped.send_replace(true);
+            bail!("user_stop");
+        }
+        self.check()?;
+        Ok(Output::data(result?))
+    }
+
     /// A foreground screenshot ends the group so the next desktop call
     /// sees the pending image before it can allocate a pointer or act.
     pub(super) fn desktop(

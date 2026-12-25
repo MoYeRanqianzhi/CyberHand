@@ -14,6 +14,7 @@ use cyberhand_computer_use::{
 mod agent_input;
 mod mcp;
 mod resident;
+pub(crate) use resident::start as start_desktop;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -208,7 +209,7 @@ impl AgentArgs {
         if let Some(smooth) = self.smooth_pointer {
             cfg.cursor.smooth = smooth;
         }
-        agent::run(home, cfg, options, message).await
+        agent::run_cli(home, cfg, options, message).await
     }
 }
 
@@ -411,7 +412,9 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             let vision =
                 vision.or_else(|| (options.input == Input::Coordinate).then_some(cfg.exec.vision));
             let req = exec::Request::new(profile, options.input, vision, level, &home, &task)?;
-            let computer = Computer::new(home)?.with_cli_badges();
+            let computer = Computer::new(home)?
+                .with_cli_badges()
+                .with_annotation_service();
             let origin = options.resolve()?;
             let state = computer
                 .begin(&options, origin, style, Some(&task), out)

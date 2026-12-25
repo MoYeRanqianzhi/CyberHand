@@ -54,6 +54,7 @@ struct Finish {
 
 struct Turn<'a> {
     request: &'a Request<'a>,
+    stop: &'a Stop,
     started: Instant,
     operator: &'a Operator,
     session: &'a mut Session,
@@ -189,6 +190,7 @@ impl<'a> Request<'a> {
         let mut stats = Stats::default();
         let mut turn = Turn {
             request: self,
+            stop,
             started: Instant::now(),
             operator: &task.operator,
             session: &mut task.session,

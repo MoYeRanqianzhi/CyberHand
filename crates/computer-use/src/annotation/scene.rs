@@ -1,5 +1,5 @@
-//! The journal contains vector geometry, never screen pixels. Restoring a
-//! safety checkpoint must not change the user's desktop or replay any input.
+//! History shares immutable geometry and pinned images. Restoring a safety
+//! checkpoint must not change the user's desktop or replay any input.
 use super::{Edit, Kind};
 use crate::desktop::{Display, MAX_STROKE_POINTS};
 use anyhow::{Context, Result, bail, ensure};
@@ -420,6 +420,22 @@ impl Scope {
             && self.saved.is_empty()
     }
 
+    // Only cleared histories are candidates for reclaiming a saturated
+    // board. Neither a hidden layer nor a safety checkpoint is disposable.
+    pub fn cleared(&self) -> bool {
+        self.active.sheet.0.is_empty() && self.saved.is_empty()
+    }
+
+    pub fn visible(&self, displays: &[Display]) -> bool {
+        self.active.sheet.0.iter().any(|layer| {
+            layer.visible
+                && layer.marks.iter().any(|stroke| {
+                    stroke.edit.kind != Kind::Erase
+                        && displays.iter().any(|d| d.id == stroke.display)
+                })
+        })
+    }
+
     pub fn stash(&mut self) -> bool {
         // The safety key can fire in two listeners during an agent run.
         // An empty second stop must never replace the recovery checkpoint.
@@ -691,12 +707,20 @@ impl Scope {
         );
         let mut next = self.clone();
         next.expire(now);
+        // Repeated translations can each return an entire layer even if
+        // the final sheet is tiny. Bound the complete atomic receipt before
+        // accepting the next operation or committing any geometry.
+        let mut translated = 0;
         let results = edits
             .into_iter()
             .enumerate()
             .map(|(index, edit)| {
-                next.edit(edit, displays, selected, now)
-                    .map_err(|e| anyhow::anyhow!("annotation {index}: {e}"))
+                let value = next
+                    .edit(edit, displays, selected, now)
+                    .map_err(|e| anyhow::anyhow!("annotation {index}: {e}"))?;
+                translated += value["strokes"].as_array().map_or(0, Vec::len);
+                ensure!(translated <= 4096, "batch exceeds 4096 translated strokes");
+                Ok(value)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok((next, results))

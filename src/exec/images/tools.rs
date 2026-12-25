@@ -14,6 +14,7 @@ use std::{
 
 enum Job {
     Desktop(Vec<Value>),
+    Annotate(crate::annotations::Batch),
     Memory(memory::Operation),
     Screenshot,
     Finish(Finish),
@@ -27,7 +28,10 @@ impl Job {
             (Self::Memory(a), Self::Memory(b)) => a.conflicts(b),
             // All refs come from one window generation. Distinct controls
             // can still affect each other, as can a focus change and input.
-            (Self::Desktop(_) | Self::Screenshot, Self::Desktop(_) | Self::Screenshot) => true,
+            (
+                Self::Desktop(_) | Self::Screenshot | Self::Annotate(_),
+                Self::Desktop(_) | Self::Screenshot | Self::Annotate(_),
+            ) => true,
             _ => false,
         }
     }
@@ -41,6 +45,21 @@ fn prepare(turn: &Turn<'_>, calls: &[ToolCall], refs: &HashSet<String>) -> Resul
     for (i, call) in calls.iter().enumerate() {
         let job = if stopped {
             Job::Reject("No tools may follow handoff.".into())
+        } else if call.name == "annotate"
+            && !turn.request.line_actions
+            && turn.request.route != Route::Accessibility
+        {
+            if screenshot {
+                Job::Reject("Wait for the requested observation before drawing.".into())
+            } else {
+                match serde_json::from_str(&call.arguments)
+                    .map_err(|_| anyhow::anyhow!("Supply an edits array."))
+                    .and_then(|args| crate::annotations::Batch::parse(args, false))
+                {
+                    Ok(batch) => Job::Annotate(batch),
+                    Err(error) => Job::Reject(error.to_string()),
+                }
+            }
         } else if call.name == "computer" && !turn.request.line_actions {
             if screenshot {
                 Job::Reject("Wait for the requested observation before acting.".into())
@@ -67,7 +86,12 @@ fn prepare(turn: &Turn<'_>, calls: &[ToolCall], refs: &HashSet<String>) -> Resul
                     Job::Memory(memory::Operation::parse(action))
                 }
                 Ok(action) if stopped => match handoff(&action) {
-                    Ok(done) if !screenshot && !calls[..i].iter().any(|c| c.name == "computer") => {
+                    Ok(done)
+                        if !screenshot
+                            && !calls[..i]
+                                .iter()
+                                .any(|c| matches!(c.name.as_str(), "computer" | "annotate")) =>
+                    {
                         Job::Finish(done)
                     }
                     Ok(_) => {
@@ -119,6 +143,7 @@ pub(super) async fn dispatch(
     calls: &[ToolCall],
     refs: &HashSet<String>,
     usage: Usage,
+    current: Option<&cyberhand_model_api::Part>,
 ) -> Result<Results> {
     let jobs = prepare(turn, calls, refs)?;
     let batch = turn.session.next_id();
@@ -127,7 +152,7 @@ pub(super) async fn dispatch(
     // leave several missing receipts, including for jobs still in the queue.
     for call in calls {
         let name = match call.name.as_str() {
-            known @ ("computer" | "screenshot" | "handoff") => known,
+            known @ ("computer" | "annotate" | "screenshot" | "handoff") => known,
             known if memory::is_tool(known) => known,
             _ => "unknown",
         };
@@ -146,6 +171,8 @@ pub(super) async fn dispatch(
     // The local futures share only synchronous bookkeeping. Never borrow
     // the journal across an await. Each receipt is durable immediately,
     // even if a slower sibling is interrupted before the turn completes.
+    let isolation = turn.session.id.clone();
+    let policy = turn.stop;
     let session = RefCell::new(&mut *turn.session);
     let actions = Cell::from_mut(&mut turn.actions);
     let operator = turn.operator;
@@ -164,6 +191,30 @@ pub(super) async fn dispatch(
         stop.check()?;
         let value = match job {
             Job::Memory(operation) => memory.apply(operation).await,
+            Job::Annotate(batch) => {
+                // Bind to the observed display before decoding any images.
+                // A delegation has no access to the main agent's files.
+                let display = &operator.desktop()?.capture_display().id;
+                let result = async {
+                    let edits =
+                        batch.typed(current, |_| anyhow::bail!("File access unavailable."))?;
+                    crate::annotations::apply(
+                        &operator.annotations,
+                        operator.annotation_service.as_deref(),
+                        &isolation,
+                        display,
+                        edits,
+                        policy,
+                    )
+                    .await
+                }
+                .await;
+                match result {
+                    Ok(value) => value,
+                    Err(e) if e.is::<cyberhand_computer_use::desktop::Takeover>() => return Err(e),
+                    Err(e) => json!({"error":e.to_string()}),
+                }
+            }
             Job::Desktop(_) if input_error.get().is_some() => {
                 json!({"executed":0,"error_code":"skipped_after_input_failure",
                     "error":"Skipped after an earlier input failure. Inspect the target before continuing."})

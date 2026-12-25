@@ -427,6 +427,9 @@ fn history(session: &crate::session::Session) -> Result<History> {
 
 struct Driver<'a, 'b> {
     turn: &'a mut Turn<'b>,
+    // Only the frame sent with this decision can be pinned as an image.
+    // An on-demand turn without observation cannot reuse a stale screen.
+    current: Option<Arc<Part>>,
     rx: watch::Receiver<Frame>,
     refs: HashSet<String>,
     requested: bool,
@@ -565,6 +568,7 @@ impl Runtime for Driver<'_, '_> {
         let view = self
             .desktop_view(info.available.saturating_sub(STATUS_RESERVE))
             .await?;
+        self.current = view.clone();
         let tokens = info
             .context_tokens
             .saturating_add(view.as_ref().map_or(0, |part| part.estimated_tokens()));
@@ -649,7 +653,8 @@ impl Runtime for Driver<'_, '_> {
                 !reply.requested && reply.finish.is_none() && reply.tool_result.is_none(),
                 "function after a terminal action line"
             );
-            let results = tools::dispatch(turn, calls, &self.refs, usage).await?;
+            let results =
+                tools::dispatch(turn, calls, &self.refs, usage, self.current.as_deref()).await?;
             if let Some(done) = results.finish {
                 return Ok(Step::Finish(done));
             }
@@ -733,6 +738,9 @@ async fn rounds(
     let mut tools = memory::tools(req.route == Route::OnDemand);
     if !req.line_actions {
         tools.insert(0, computer_tool(req.route));
+        if req.route != Route::Accessibility {
+            tools.push(crate::annotations::tool(false));
+        }
     }
     let session = turn.session.id.clone();
     let context = agent::Context {
@@ -743,6 +751,7 @@ async fn rounds(
         history: history(turn.session)?,
     };
     let mut driver = Driver {
+        current: None,
         request_id: turn.session.history.last().unwrap().id,
         first_event: turn.session.next_id(),
         turns: 0,

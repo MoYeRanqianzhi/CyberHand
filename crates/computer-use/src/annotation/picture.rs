@@ -13,7 +13,8 @@ use std::{
 };
 use tiny_skia::Pixmap;
 
-pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum combined encoded image bytes in one annotation batch.
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: usize = 16_777_216;
 const RETAINED_PIXELS: usize = MAX_PIXELS * 2;
 
@@ -63,6 +64,15 @@ impl Reservation {
 }
 
 impl Picture {
+    /// The encoded size before the board takes ownership. History entries
+    /// share decoded pixels and retain no source bytes.
+    pub fn encoded_len(&self) -> usize {
+        match &self.0 {
+            Source::Bytes(b) => b.len(),
+            Source::Decoded(_) => 0,
+        }
+    }
+
     pub fn new(bytes: Vec<u8>) -> Result<Self> {
         ensure!(
             (1..=MAX_BYTES).contains(&bytes.len()),

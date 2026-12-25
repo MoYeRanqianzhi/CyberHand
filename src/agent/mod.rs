@@ -272,6 +272,9 @@ struct Host {
     // Retained through a provider retry only. Multiple read results preserve
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
+    // Keep just the latest delivered screenshot within a request. A model
+    // may reuse it as image ink without a file, another capture or Base64.
+    screenshot: Option<Arc<Part>>,
     // Only the main host can publish a live foreground observation. Children
     // and the execution model have their own clients and observation rules.
     live_observation: Option<cyberhand_model_api::LiveObservation>,
@@ -311,6 +314,7 @@ impl Host {
             notices: vec![],
             sources: BTreeSet::new(),
             next_media: vec![],
+            screenshot: None,
             duplex: false,
             live_observation: None,
             started: Instant::now(),
@@ -945,7 +949,16 @@ pub async fn run(
     options: Options,
     message: Message,
 ) -> Result<Value> {
-    run_request(home, config, options, message, None, None).await
+    run_request(home, config, options, message, None, None, false).await
+}
+
+pub(crate) async fn run_cli(
+    home: PathBuf,
+    config: Config,
+    options: Options,
+    message: Message,
+) -> Result<Value> {
+    run_request(home, config, options, message, None, None, true).await
 }
 
 /// An interactive host owns its conversation selection, task control and
@@ -961,7 +974,7 @@ pub async fn run_interactive(
         !options.resume,
         "interactive sessions require an explicit ID or a new conversation"
     );
-    run_request(home, config, options, message, Some(ui), None).await
+    run_request(home, config, options, message, Some(ui), None, false).await
 }
 
 async fn run_request(
@@ -971,6 +984,7 @@ async fn run_request(
     message: Message,
     ui: Option<interaction::Interaction>,
     mut duplex: Option<duplex::Conversation>,
+    annotation_service: bool,
 ) -> Result<Value> {
     let profile = options.model.unwrap_or_else(|| config.agent.model.clone());
     ensure!(
@@ -1062,6 +1076,11 @@ async fn run_request(
     // Constructing the controller opens no desktop connection. Only a
     // visible coordinate task starts a renderer and reserves the pointer.
     let mut computer = Computer::new(home.clone())?.with_continuous_pointer();
+    if annotation_service {
+        computer = computer.with_annotation_service();
+    } else if let Some(board) = ui.as_ref().and_then(|host| host.annotations.as_ref()) {
+        computer = computer.with_annotations(board.clone());
+    }
     if let Some(painter) = ui.as_ref().and_then(|host| host.painter) {
         computer = computer.with_pointer_painter(painter);
     }

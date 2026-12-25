@@ -36,6 +36,7 @@ pub struct Operator {
     pub backend: Backend,
     pub ui: Mutex<Overlay>,
     pub annotations: crate::annotation::Board,
+    pub annotation_service: Option<std::sync::Arc<std::path::Path>>,
 }
 
 // Full screenshots already have the task's display metadata. Only a crop
@@ -124,12 +125,18 @@ impl Operator {
         // Painting still waits for the read and overlaps JPEG compression.
         let mut ui = self.ui.lock().await;
         let annotations = self.annotations.hide().await?;
+        let peer = if let Some(home) = self.annotation_service.as_deref() {
+            crate::ipc::hide_annotations(home).await?
+        } else {
+            None
+        };
         ui.send(true)?;
         #[cfg(windows)]
         ui.prepare_capture()?;
         let mut hidden = HiddenCursor(Some(ui));
         let encode = d.capture_jpeg(display, region).await;
         hidden.restore()?;
+        drop(peer);
         drop(annotations);
         encode?.await?
     }

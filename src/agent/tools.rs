@@ -249,6 +249,7 @@ impl super::prompt::Setup<'_> {
                 direct,
                 &[],
             ),
+            crate::annotations::tool(true),
             tool(
                 "read",
                 "Read text, images, audio, video, directories, skills or session logs. Supply path or session, never both. For speech in your own log, use modality audio and the event ID as offset.",
@@ -506,6 +507,7 @@ impl Host {
             return;
         }
         for (index, media) in std::mem::take(&mut out.media).into_iter().enumerate() {
+            let screenshot = matches!(media, files::Media::Screenshot(_));
             let (kind, mime) = media.format();
             let live = match &media {
                 files::Media::Speech(clip) => clip.replay(model, &self.log.id),
@@ -541,7 +543,11 @@ impl Host {
                         return;
                     }
                     remaining -= part.byte_len();
-                    self.next_media.push(std::sync::Arc::new(part));
+                    let part = std::sync::Arc::new(part);
+                    if screenshot {
+                        self.screenshot = Some(part.clone());
+                    }
+                    self.next_media.push(part);
                 }
                 Err(error) => {
                     self.next_media.truncate(start);
@@ -565,6 +571,7 @@ impl Host {
         };
         let env = &self.env;
         match call.name.as_str() {
+            "annotate" => self.annotate(args).await,
             "subagent" if env.config.agent.max_subagents > 0 => self.child(&call.id, args),
             "wait" => self.wait(args).await,
             "stop" => self.stop(args).await,

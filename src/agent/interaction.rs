@@ -431,6 +431,7 @@ pub struct Interaction {
     pub(super) live_screen: Option<watch::Sender<bool>>,
     pub(super) harness: bool,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
+    pub(super) annotations: Option<cyberhand_computer_use::annotation::Board>,
     #[cfg(target_os = "linux")]
     pub(super) wayland_access: Option<cyberhand_computer_use::desktop::WaylandAccess>,
     post: Box<dyn Fn(Event) -> Result<()> + Send + Sync>,
@@ -462,6 +463,7 @@ impl Interaction {
                 live_screen: None,
                 harness: false,
                 painter: None,
+                annotations: None,
                 #[cfg(target_os = "linux")]
                 wayland_access: None,
                 post: Box::new(post),
@@ -507,6 +509,13 @@ impl Interaction {
         access: cyberhand_computer_use::desktop::WaylandAccess,
     ) -> Self {
         self.wayland_access = Some(access);
+        self
+    }
+
+    /// Reuse the host's overlay across model turns, without sharing layer
+    /// names, stroke IDs or undo stacks between conversations.
+    pub fn with_annotations(mut self, board: cyberhand_computer_use::annotation::Board) -> Self {
+        self.annotations = Some(board);
         self
     }
 
