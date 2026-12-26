@@ -1241,6 +1241,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_appends_without_replaying_the_model_journal() -> Result<()> {
+        use crate::{Computer, Options, Origin, config::Input};
+        use serde_json::json;
+
+        let home = tempfile::tempdir()?;
+        let computer = Computer::new(home.path().into())?;
+        let origin = || Origin {
+            caller: String::new(),
+            directory: "test".into(),
+        };
+        let mut session = Session::open(home.path(), None, false, String::new(), "test".into())?;
+        session.record("user", "inspect")?;
+        session.record("direct", "first")?;
+        let options = Options {
+            session: Some(session.id.clone()),
+            input: Input::Accessibility,
+            no_cursor: true,
+            ..Options::default()
+        };
+        drop(session);
+
+        // An invisible semantic task needs neither a display nor a
+        // caption. The next model task still sees both batches in order.
+        let mut info = json!({});
+        let mut batch = computer
+            .begin_batch(&options, origin(), Default::default(), &mut info)
+            .await?;
+        assert!(batch.session.history.is_empty());
+        batch.session.record("direct", "second")?;
+        batch.finish(Ok(()), &mut info).await?;
+        let model = computer
+            .begin(
+                &options,
+                origin(),
+                Default::default(),
+                Some("next"),
+                &mut info,
+            )
+            .await?;
+        assert_eq!(model.session.goal("fallback"), "inspect");
+        let texts: Vec<_> = model
+            .session
+            .history
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(texts, ["inspect", "first", "second"]);
+        model.finish(Ok(()), &mut info).await
+    }
+
+    #[tokio::test]
     async fn failed_log_append_cannot_turn_a_stop_into_a_retryable_error() -> Result<()> {
         use crate::{Computer, Options, Origin, config::Input, desktop::Takeover};
         use serde_json::json;

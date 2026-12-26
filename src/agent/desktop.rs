@@ -622,22 +622,23 @@ impl Host {
             options.session = session;
             let mut info = json!({});
             let origin = options.resolve()?;
-            let lease = computer
-                .begin(
-                    &options,
-                    origin,
-                    env.config.cursor.clone(),
-                    Some(if delegate { &task } else { "Computer control" }),
-                    &mut info,
-                )
-                .await
-                .inspect_err(|e| {
-                    // Revocation can race the transfer from an idle
-                    // controller to a new task, before it has a receipt.
-                    if e.is::<cyberhand_computer_use::desktop::Takeover>() {
-                        env.stopped.send_replace(true);
-                    }
-                })?;
+            let style = env.config.cursor.clone();
+            let lease = if delegate {
+                computer
+                    .begin(&options, origin, style, Some(&task), &mut info)
+                    .await
+            } else {
+                computer
+                    .begin_batch(&options, origin, style, &mut info)
+                    .await
+            }
+            .inspect_err(|e| {
+                // Revocation can race the transfer from an idle
+                // controller to a new task, before it has a receipt.
+                if e.is::<cyberhand_computer_use::desktop::Takeover>() {
+                    env.stopped.send_replace(true);
+                }
+            })?;
             env.desktop_started.notify_one();
             // Physical jobs hold an exclusive reservation. Arm the latch
             // before the first possible effect, so cancellation at an

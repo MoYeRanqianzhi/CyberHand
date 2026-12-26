@@ -209,13 +209,7 @@ impl Desktop<'_> {
         let mut info = json!({});
         let task = self
             .computer
-            .begin(
-                &options,
-                origin,
-                self.settings.cursor.clone(),
-                Some("Computer control"),
-                &mut info,
-            )
+            .begin_batch(&options, origin, self.settings.cursor.clone(), &mut info)
             .await?;
         self.pin(task.session.id.clone(), out);
         self.token.check()?;

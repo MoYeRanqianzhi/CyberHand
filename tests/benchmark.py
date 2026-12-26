@@ -202,6 +202,80 @@ def benchmark_lookup(binary, samples):
                 measure(1000, rank)
 
 
+def benchmark_run(binary, samples, idle):
+    """Include interpreter startup, then amortize it across real zero-delay batches."""
+    with tempfile.TemporaryDirectory(prefix="cyberhand-run-") as home:
+        root = Path(home)
+        env = environment(root)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        sessions = root / "sessions"
+        sessions.mkdir()
+
+        def measure(label, sid, count):
+            source = """
+                for (let i = 0; i < args; i++)
+                    await tools.computer_use({actions:[{type:"wait",ms:0}]})
+                return args
+            """
+            command = [binary, "run", "--no-cursor", "--args", str(count), source]
+            if sid:
+                command.extend(["--session", sid])
+            elapsed = []
+            for _ in range(samples + 1):
+                start = time.perf_counter_ns()
+                result = subprocess.run(command, cwd=home, env=env, capture_output=True,
+                                        timeout=60, creationflags=flags)
+                elapsed.append((time.perf_counter_ns() - start) / 1e6)
+                out = json.loads(result.stdout)
+                assert result.returncode == 0 and out["status"] == "ok", out
+                assert out["calls"] == out["executed"] == out["result"] == count
+                if sid:
+                    assert out["session"] == sid
+            first, repeats = elapsed[0], elapsed[1:]
+            log(script=label, calls_per_process=count, first_ms=round(first, 3), samples=samples,
+                median_ms=round(statistics.median(repeats), 3),
+                p95_ms=round(sorted(repeats)[math.ceil(.95 * samples) - 1], 3))
+
+        measure("compute", None, 0)
+        measure("first_desktop", None, 1)
+        measure("repeat_desktop", None, 32)
+        # A script may resume a long task. Each batch appends to the same
+        # journal, so reading the entire prefix at every call is quadratic.
+        sid = str(uuid.uuid4())
+        path = sessions / (sid + ".jsonl")
+        with path.open("wb") as file:
+            header = dict(version=2, timestamp_ms=1000000000000, session=sid, caller="a", dir="test")
+            file.write(json.dumps(header).encode() + b"\n")
+            for _ in range(16384):
+                event = dict(id=file.tell(), timestamp_ms=1100000000000, role="direct", text="wait")
+                file.write(json.dumps(event).encode() + b"\n")
+        measure("resume_16384", sid, 32)
+
+        # Wait for the first committed action before sampling the process.
+        # The second wait leaves the stop listener active without input.
+        offset = path.stat().st_size
+        code = """
+            await tools.computer_use({actions:[{type:"wait",ms:0}]})
+            await tools.computer_use({actions:[{type:"wait",ms:args}]})
+            return true
+        """
+        command = [binary, "run", "--no-cursor", "--session", sid, "--args",
+                   str(math.ceil((idle + 1) * 1000)), code]
+        with subprocess.Popen(command, cwd=home, env=env, stdout=subprocess.PIPE, creationflags=flags) as p:
+            deadline = time.monotonic() + 10
+            while path.stat().st_size == offset:
+                assert p.poll() is None and time.monotonic() < deadline
+                time.sleep(.01)
+            time.sleep(.25)
+            before = resources(p.pid)
+            time.sleep(idle)
+            after = resources(p.pid)
+            out = json.loads(p.communicate(timeout=10)[0])
+            assert p.returncode == 0 and out.get("result") is True and out["executed"] == 2, out
+            log(script="waiting", seconds=idle, idle_cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+                idle_start=before, idle_end=after)
+
+
 def benchmark_agent(binary, samples, idle):
     """Separate startup, tool round trips and waiting with the stop listener armed."""
     class AgentPeer(BaseHTTPRequestHandler):
@@ -568,12 +642,17 @@ if __name__ == "__main__":
     mode.add_argument("--lookup", action="store_true", help="measure use --continue in a large task directory")
     mode.add_argument("--xvfb-input", action="store_true", help="type and scroll in a Tk widget on a private Xvfb")
     mode.add_argument("--agent", action="store_true", help="measure local agent startup, wait tools and idle cost")
+    mode.add_argument("--run", action="store_true", help="measure JS startup, repeated desktop batches and stop listening")
     mode.add_argument("--annotations", action="store_true", help="show and time a small click-through arrow")
     args = parser.parse_args()
     if args.samples < 1 or args.stress < 0 or args.idle < 0:
         parser.error("expected at least one sample and non-negative stress and idle durations")
     if args.annotations:
         benchmark_annotations(str(args.binary.resolve()), args.samples, args.idle)
+    elif args.run:
+        if args.idle > 59:
+            parser.error("run requires an idle time up to 59 seconds")
+        benchmark_run(str(args.binary.resolve()), args.samples, args.idle)
     elif args.agent:
         if args.samples > 254 or args.idle >= 120:
             parser.error("agent requires at most 254 samples and an idle time below the 120-second request timeout")

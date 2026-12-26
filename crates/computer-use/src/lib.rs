@@ -85,6 +85,7 @@ impl Response {
 // can issue arbitrary later input even if its first action is a screenshot.
 enum Work<'a> {
     Single(&'a Action),
+    Batch,
     Task(Option<&'a str>),
 }
 
@@ -538,12 +539,39 @@ impl Computer {
         goal: Option<&str>,
         info: &mut Value,
     ) -> Result<Task<'a>> {
+        self.begin_task(options, origin, style, Work::Task(goal), info)
+            .await
+    }
+
+    /// Prepare [Task::perform_batch] with coordinates relative to the
+    /// selected display (the primary by default). The returned session is
+    /// ready to append receipts, but loads at most the first user goal for
+    /// the visible cursor. Use [Self::begin] with a goal for model history.
+    pub async fn begin_batch<'a>(
+        &'a self,
+        options: &Options,
+        origin: Origin,
+        style: Cursor,
+        info: &mut Value,
+    ) -> Result<Task<'a>> {
+        self.begin_task(options, origin, style, Work::Batch, info)
+            .await
+    }
+
+    async fn begin_task<'a>(
+        &'a self,
+        options: &Options,
+        origin: Origin,
+        style: Cursor,
+        work: Work<'_>,
+        info: &mut Value,
+    ) -> Result<Task<'a>> {
         let pointer = self
             .continuous
             .as_deref()
             .filter(|_| options.input == Input::Coordinate);
         let mut task = self
-            .begin_with_cursor(options, origin, style, Work::Task(goal), info, pointer)
+            .begin_with_cursor(options, origin, style, work, info, pointer)
             .await?;
         task.continuation = pointer;
         Ok(task)
@@ -574,6 +602,7 @@ impl Computer {
         };
         let (goal, shared) = match work {
             Work::Task(goal) => (goal, false),
+            Work::Batch => (Some("Computer control"), false),
             Work::Single(Action::Screenshot | Action::ScreenshotRegion(_)) => (None, !visible),
             Work::Single(_) => (None, false),
         };
@@ -606,7 +635,9 @@ impl Computer {
         } else {
             None
         };
-        let load = if goal.is_some() {
+        // A batch needs the same display and overlay as a model task,
+        // but replaying the growing journal for each batch is quadratic.
+        let load = if matches!(work, Work::Task(Some(_))) {
             History::All
         } else if visible && matches!(style.detail, Detail::Title | Detail::Summary) {
             History::FirstGoal(&self.goal_index)
