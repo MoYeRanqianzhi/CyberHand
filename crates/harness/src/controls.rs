@@ -221,6 +221,7 @@ pub enum Command {
     Compact(Option<String>),
     CancelCompaction(u64),
     Models,
+    Providers,
     Efforts,
     Reload,
     Stop,
@@ -339,16 +340,19 @@ impl Controls {
         self.load_with(home, |_| Ok(()))
     }
 
-    fn load_with(
-        &mut self,
-        home: &Path,
-        mut bind: impl FnMut(&[Chord]) -> Result<()>,
-    ) -> Result<()> {
-        let config = Config::read(home)?;
-        let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
+    // A speech service cannot run the main tool loop. The catalog editor
+    // and the quick picker must agree on which models can be activated.
+    pub(super) fn main_model(m: &cyberhand_config::Model) -> bool {
+        m.language_api().is_ok()
+            && m.tools
+            && m.input.contains(&Modality::Text)
+            && m.output.contains(&Modality::Text)
+    }
+
+    pub(super) fn profiles_for(home: &Path, config: &Config, app: &AppSettings) -> Result<Self> {
         app.validate()?;
         if let Some(service) = &app.transcription {
-            service.validate_profile(&config)?;
+            service.validate_profile(config)?;
         }
         if let Some(speech) = &app.speech {
             let model = config
@@ -359,28 +363,21 @@ impl Controls {
         }
         let profiles = config
             .models
-            .into_iter()
-            .filter(|(_, m)| {
-                // An audio service cannot run a tool loop, even if a
-                // shared catalog gives it extra modalities and tools.
-                m.language_api().is_ok()
-                    && m.tools
-                    && m.input.contains(&Modality::Text)
-                    && m.output.contains(&Modality::Text)
-            })
+            .iter()
+            .filter(|(_, m)| Self::main_model(m))
             .map(|(id, m)| {
-                let level = app.efforts.get(&id).cloned().unwrap_or_else(|| {
-                    if id == config.agent.model {
+                let level = app.efforts.get(id).cloned().unwrap_or_else(|| {
+                    if id == &config.agent.model {
                         config.agent.effort.clone()
                     } else {
                         None
                     }
                 });
                 (
-                    id,
+                    id.clone(),
                     Profile {
                         audio: m.supports_input(Modality::Audio),
-                        user_voice_destination: crate::user_voice::Destination::for_model(&m),
+                        user_voice_destination: crate::user_voice::Destination::for_model(m),
                         duplex: m.supports_input(Modality::LiveAudio)
                             && m.output.contains(&Modality::LiveAudio)
                             && !m.web_search,
@@ -395,12 +392,12 @@ impl Controls {
                         }),
                         live_screen_endpoint: m
                             .supports_input(Modality::LiveVideo)
-                            .then_some(m.base_url),
+                            .then(|| m.base_url.clone()),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
-                        name: m.name,
-                        levels: m.efforts,
-                        default: m.default_effort,
+                        name: m.name.clone(),
+                        levels: m.efforts.clone(),
+                        default: m.default_effort.clone(),
                         level,
                     },
                 )
@@ -415,6 +412,25 @@ impl Controls {
         if !id.is_empty() {
             next.select(&Setting::Model(id.to_owned()), None)?;
         }
+        Ok(next)
+    }
+
+    // A catalog edit must not re-enable a temporarily disabled microphone
+    // or discard an unsaved shortcut. Replace just the selection metadata.
+    pub(super) fn adopt_profiles(&mut self, next: Self) {
+        self.profiles = next.profiles;
+        self.selected = next.selected;
+        self.level = next.level;
+    }
+
+    fn load_with(
+        &mut self,
+        home: &Path,
+        mut bind: impl FnMut(&[Chord]) -> Result<()>,
+    ) -> Result<()> {
+        let config = Config::read(home)?;
+        let app: AppSettings = cyberhand_config::read_jsonc(home, "app")?;
+        let next = Self::profiles_for(home, &config, &app)?;
         // A busy shortcut should not prevent loading the rest of the
         // catalog on first launch. Keep the actual active shortcut visible.
         let mut app = app;
@@ -436,9 +452,7 @@ impl Controls {
         self.stop = config.stop;
         self.transcription = app.transcription.is_some();
         self.app = app;
-        self.profiles = next.profiles;
-        self.selected = next.selected;
-        self.level = next.level;
+        self.adopt_profiles(next);
         Ok(())
     }
 
@@ -670,6 +684,11 @@ impl Controls {
         let mut items = vec![
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
+            (
+                "providers",
+                self.tr("配置渠道与模型", "Manage providers and models"),
+                Providers,
+            ),
             ("attach", self.tr("选择文件", "Choose a file"), Attach),
             (
                 "snip",
@@ -931,6 +950,13 @@ impl Controls {
     pub fn menu(&self, task: Task, visible: bool) -> Menu {
         use Command::*;
         let title = format!("CyberHand    {}", clean(&self.status(task)));
+        // Give a fresh installation an actionable model menu without
+        // pushing stop or quit below the tray's first visible screen.
+        let mut models = self.models();
+        models.push(Item::new(
+            self.tr("配置渠道与模型", "Manage providers and models"),
+            Providers,
+        ));
         let mut items = vec![
             Item::new(self.tr("打开输入框", "Show input"), Show),
             Item {
@@ -939,7 +965,7 @@ impl Controls {
                     self.tr("主模型", "Model"),
                     clean(self.current())
                 ),
-                children: self.models(),
+                children: models,
                 ..Item::default()
             },
             Item {

@@ -25,6 +25,18 @@ pub fn activate(window: &Window) {
     }
 }
 
+/// A mapped top-level window receives no keyboard focus from bare X11.
+/// Defer to the compositor or window manager whenever one is present.
+#[cfg(target_os = "linux")]
+pub fn activate(window: &Window) {
+    window.focus_window();
+    if !crate::wayland()
+        && let Err(error) = crate::placement::activate_unmanaged(window)
+    {
+        eprintln!("Cannot focus the X11 editor: {error}");
+    }
+}
+
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Previous {

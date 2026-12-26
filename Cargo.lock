@@ -990,6 +990,7 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tokio-tungstenite",
  "unicode-segmentation",

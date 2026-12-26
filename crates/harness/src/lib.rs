@@ -14,6 +14,7 @@ mod palette;
 mod picker;
 mod placement;
 mod pointer;
+mod providers;
 mod remote;
 mod render;
 mod runtime;
@@ -260,17 +261,7 @@ impl Preview {
     }
 
     fn focus(&self) {
-        #[cfg(windows)]
         focus::activate(&self.window);
-        #[cfg(target_os = "linux")]
-        {
-            self.window.focus_window();
-            if !wayland()
-                && let Err(error) = placement::activate_unmanaged(&self.window)
-            {
-                eprintln!("Cannot focus the X11 editor: {error}");
-            }
-        }
     }
 
     // Inline choices extend the surface below the editor. Text, IME
@@ -824,6 +815,7 @@ impl Preview {
                                     | Command::Capture(..)
                                     | Command::Microphones
                                     | Command::UserVoice
+                                    | Command::Providers
                             )
                         ) {
                             self.choose();
@@ -1267,6 +1259,8 @@ impl Activation {
 struct App {
     preview: Option<Preview>,
     user_voice: Option<user_voice::Editor>,
+    providers: Option<providers::Editor>,
+    providers_only: bool,
     #[cfg(target_os = "linux")]
     unmapping: Option<Arc<Window>>,
     parked: Input,
@@ -1753,6 +1747,15 @@ impl App {
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
         use Command::*;
+        if matches!(cmd, Quit | Hide)
+            && (cmd == Quit || !self.controls.available)
+            && let Some(editor) = self.providers.as_mut().filter(|e| e.dirty())
+        {
+            // Never let a tray action silently discard a partially typed
+            // credential. Resolve this window before quitting the resident.
+            editor.confirm_close();
+            return Ok(());
+        }
         // The modal recorder owns the microphone. In particular, a second
         // wake gesture cannot turn its sample or the parked draft into a
         // task, even when the editor no longer has keyboard focus.
@@ -1897,6 +1900,9 @@ impl App {
             }
             Hide | Key(Shortcut::HideAll) if c.available => {
                 if matches!(cmd, Key(Shortcut::HideAll)) {
+                    if let Some(editor) = &mut self.providers {
+                        editor.hide();
+                    }
                     // A submission can be reading attachments while the
                     // user hides everything. Do not rearm on admission.
                     self.engine.submitting_voice = false;
@@ -2012,6 +2018,18 @@ impl App {
                 tooltip::Popup::focus(&window)?;
             }
             Settings => self.panel(events, c.settings(wayland()))?,
+            Providers => {
+                if let Err(error) = self.open_providers(events) {
+                    eprintln!("Cannot open model settings: {error}");
+                    self.panel(
+                        events,
+                        Panel::notice(self.controls.tr(
+                            "无法打开模型配置，请检查 models.json 与 auth.json",
+                            "Cannot open model settings. Check models.json and auth.json.",
+                        )),
+                    )?;
+                }
+            }
             Annotations(action) => self.annotation_menu(events, action)?,
             UserVoice => self.open_user_voice(events)?,
             Shortcuts => self.panel(events, c.shortcuts())?,
@@ -2279,17 +2297,27 @@ impl App {
     }
 
     fn change_profile(&mut self, cmd: Command) -> Result<()> {
+        let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
+        self.transition_profile(destination, |app| match cmd {
+            Command::Apply(setting, save) => {
+                let home = save.then(cyberhand_config::home).transpose()?;
+                app.controls.select(&setting, home.as_deref())
+            }
+            _ => app.reload(),
+        })
+    }
+
+    // File reloads, direct selections and visual edits all invalidate
+    // stale media destinations and context estimates in the same order.
+    fn transition_profile(
+        &mut self,
+        destination: bool,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let previous = self.controls.app.pinned_session.clone();
         let previous_model = self.controls.selected.clone();
         let previous_live = self.controls.live_audio();
-        let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
-        let result = match cmd {
-            Command::Apply(setting, save) => {
-                let home = save.then(cyberhand_config::home).transpose()?;
-                self.controls.select(&setting, home.as_deref())
-            }
-            _ => self.reload(),
-        };
+        let result = change(self);
         if destination && result.is_ok() {
             self.engine.dictation = None;
             self.clear_listener();
@@ -2298,6 +2326,9 @@ impl App {
         let c = &self.controls;
         if result.is_ok() {
             self.context.invalidate();
+            if let Some(editor) = &mut self.providers {
+                editor.selection(&c.selected);
+            }
         }
         if previous != c.app.pinned_session
             || previous_model != c.selected
@@ -2379,6 +2410,13 @@ impl App {
     }
 
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
+        if self
+            .providers
+            .as_ref()
+            .is_some_and(|editor| editor.id() == id)
+        {
+            return self.provider_event(events, event);
+        }
         if let Some(editor) = &mut self.user_voice
             && let Some(view) = &mut self.preview
         {
@@ -2596,6 +2634,11 @@ impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if !self.started {
             self.started = true;
+            if self.providers_only {
+                let result = self.open_providers(events);
+                self.check(events, result);
+                return;
+            }
             // Background and hands-free launches do not need a surface,
             // fonts or a graphics device until something must be shown.
             if self.controls.available
@@ -2682,7 +2725,16 @@ impl ApplicationHandler<Event> for App {
                     && id == target
                     && !self.engine.preparing
                 {
-                    if let Some(view) = self.delivery.as_mut().filter(|v| v.id() == Some(id)) {
+                    if let Some(editor) = self
+                        .providers
+                        .as_mut()
+                        .filter(|e| e.id() == id && e.changed == before)
+                    {
+                        if let Ok(clipboard::Clip::Text(text)) = result {
+                            editor.paste(&text);
+                        }
+                    } else if let Some(view) = self.delivery.as_mut().filter(|v| v.id() == Some(id))
+                    {
                         if let Ok(clipboard::Clip::Text(text)) = result {
                             view.paste(&text);
                         }
@@ -2826,7 +2878,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if !events.exiting() {
+        if !events.exiting() && !self.providers_only {
             self.settle_shows(events);
             // Manual microphone controls always take precedence over
             // replay. A history clip must never enter a new voice turn.
@@ -2843,13 +2895,14 @@ impl ApplicationHandler<Event> for App {
         // The tray can scroll with the editor hidden. Once scrolling
         // settles neither popup needs a timer or a background redraw.
         let next = [
-            if events.exiting() {
+            if events.exiting() || self.providers_only {
                 None
             } else {
                 self.idle_deadline(now)
             },
             self.result_window_mut().and_then(|window| window.tick(now)),
             self.user_voice.as_ref().and_then(|editor| editor.tick(now)),
+            self.providers.as_ref().and_then(|editor| editor.tick(now)),
             self.menu.as_ref().and_then(|menu| menu.tick(now)),
             self.preview.as_ref().and_then(|view| view.panel.tick(now)),
         ]
@@ -2909,7 +2962,7 @@ pub fn run() -> Result<()> {
         background,
         command,
     } = Args::parse();
-    match command {
+    let providers_only = match command {
         Some(Operation::UserVoice { action }) => {
             return user_voice::command(action.unwrap_or_default());
         }
@@ -2917,9 +2970,15 @@ pub fn run() -> Result<()> {
             println!("{}", command.run()?);
             return Ok(());
         }
+        Some(Operation::Control(remote::Operation::Providers)) => {
+            if remote::open_providers()? {
+                return Ok(());
+            }
+            true
+        }
         Some(Operation::Control(command)) => return remote::call(command),
-        None => {}
-    }
+        None => false,
+    };
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "linux")]
     if wayland() {
@@ -2930,6 +2989,22 @@ pub fn run() -> Result<()> {
         builder.with_x11();
     }
     let events = builder.build()?;
+    // A standalone settings page has no microphone, global bindings or
+    // desktop-control portal. Closing its only window ends this process.
+    if providers_only {
+        let mut app = App {
+            providers_only,
+            ..Default::default()
+        };
+        app.engine.proxy = Some(events.create_proxy());
+        let _ = app.controls.reload(|_| Ok(()));
+        #[cfg(target_os = "linux")]
+        if wayland() {
+            app.clipboard.connect(events.owned_display_handle())?;
+        }
+        events.run_app(&mut app)?;
+        return app.error.map_or(Ok(()), Err);
+    }
     let tray = match Tray::start(events.create_proxy()) {
         Ok(Some(tray)) => Some(tray),
         Ok(None) => return Ok(()),

@@ -49,6 +49,8 @@ pub enum Operation {
     // to open a window needs IPC, never the recording or its Base64.
     #[command(skip)]
     UserVoiceRecorder,
+    /// Open the visual provider and model editor, also when Harness is not running.
+    Providers,
     /// Read effective settings and task state without opening the editor.
     Status,
     /// Reload settings in the running instance without changing focus.
@@ -410,12 +412,8 @@ fn prepare_client(op: &mut Operation) -> Result<()> {
     Ok(())
 }
 
-pub fn call(mut op: Operation) -> Result<()> {
-    if prepare_client(&mut op).is_err() {
-        println!("{}", error("invalid_input"));
-        anyhow::bail!("check stdin and local files");
-    }
-    let response = runtime::runtime()?
+fn request(op: Operation) -> Result<Value> {
+    Ok(runtime::runtime()?
         .block_on(async {
             let home = cyberhand_config::home()?;
             match timeout(DEADLINE + Duration::from_secs(3), exchange(&home, op)).await {
@@ -423,7 +421,27 @@ pub fn call(mut op: Operation) -> Result<()> {
                 Err(_) => Ok(error("timeout")),
             }
         })
-        .unwrap_or_else(|_: anyhow::Error| error("control_unavailable"));
+        .unwrap_or_else(|_: anyhow::Error| error("control_unavailable")))
+}
+
+// An explicit absence permits an isolated settings-only window. Never
+// start another writer when a running owner's response is ambiguous.
+pub fn open_providers() -> Result<bool> {
+    let reply = request(Operation::Providers)?;
+    if reply["error"] == "not_running" {
+        return Ok(false);
+    }
+    println!("{reply}");
+    ensure!(reply["status"] == "ok", "Cannot open model settings");
+    Ok(true)
+}
+
+pub fn call(mut op: Operation) -> Result<()> {
+    if prepare_client(&mut op).is_err() {
+        println!("{}", error("invalid_input"));
+        anyhow::bail!("check stdin and local files");
+    }
+    let response = request(op)?;
     println!("{response}");
     ensure!(response["status"] == "ok", "Harness command failed");
     Ok(())
@@ -844,6 +862,7 @@ impl App {
             "version":env!("CARGO_PKG_VERSION"), "visible":self.preview.is_some() && self.snip.is_none(),
             "snipping":self.snip.is_some(),
             "user_voice_recorder":self.user_voice.is_some(),
+            "providers_visible":self.providers.as_ref().is_some_and(|e|e.visible()),
             "show_visible":self.show_visible(), "waiting_for_reply":waiting,
             "confirming_skip":self.delivery.as_ref().is_some_and(|v| v.confirming_skip()),
             "active":self.engine.run.is_some(), "task":task, "preparing":self.engine.preparing,
@@ -943,6 +962,7 @@ impl App {
             }
         }
         let response = match operation {
+            Operation::Providers => self.open_providers(events).map(|_| self.remote_status()),
             Operation::UserVoiceRecorder if self.user_voice_busy() => Ok(error("busy")),
             Operation::UserVoiceRecorder => {
                 self.open_user_voice(events).map(|_| self.remote_status())
@@ -1077,7 +1097,8 @@ impl App {
                     || self.pending_question()
                 {
                     Ok(error("busy"))
-                } else if !input.empty()
+                } else if self.providers.as_ref().is_some_and(|e| e.dirty())
+                    || !input.empty()
                     || self
                         .preview
                         .as_ref()
@@ -1112,6 +1133,7 @@ impl App {
         match operation {
             Focus
             | UserVoiceRecorder
+            | Providers
             | Hide
             | HideAll
             | Dismiss

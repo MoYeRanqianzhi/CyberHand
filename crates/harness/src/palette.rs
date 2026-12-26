@@ -247,12 +247,22 @@ impl Panel {
     }
 
     pub fn models(c: &Controls) -> Self {
+        let models = c.models();
+        if models.is_empty() {
+            return Self::choices(
+                c.tr("还没有可用的主模型", "No main model configured"),
+                vec![Item {
+                    hint: c.tr("配置渠道与模型", "Manage providers and models").into(),
+                    ..Item::new("/providers", Command::Providers)
+                }],
+            );
+        }
         Self::choices(
             c.tr(
                 "主模型    Enter 保存    S 仅本次",
                 "Model    Enter Save    S This session",
             ),
-            c.models(),
+            models,
         )
     }
 
@@ -860,7 +870,9 @@ impl Panel {
                 .split_once(char::is_whitespace)
                 .map_or((s.as_str(), ""), |(n, a)| (n, a.trim()));
             if arg.is_empty() && matches!(name, "model" | "effort") {
-                return Some(if name == "model" {
+                return Some(if command == Command::Providers {
+                    command
+                } else if name == "model" {
                     Command::Models
                 } else {
                     Command::Efforts
@@ -1239,7 +1251,8 @@ mod tests {
     #[test]
     fn wayland_settings_only_offer_available_actions() {
         let panel = Controls::default().settings(true);
-        assert_eq!(panel.rows.len(), 6);
+        assert_eq!(panel.rows.len(), 7);
+        assert_eq!(panel.rows[6].command, Some(Command::Providers));
         assert_eq!(panel.accept(), Some(Command::Microphones));
         assert_eq!(panel.rows[1].command, Some(Command::UserVoice));
         assert_eq!(

@@ -25,6 +25,7 @@ mod contrast;
 #[cfg(any(test, target_os = "linux"))]
 mod offscreen;
 mod region;
+pub(super) mod sheet;
 #[cfg(target_os = "linux")]
 mod x11;
 

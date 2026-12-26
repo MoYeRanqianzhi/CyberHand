@@ -64,7 +64,7 @@ pub enum Event {
 const SIDE: usize = 32;
 type Pixel = [u8; 4];
 
-fn pixels(task: Task, waiting: bool) -> Vec<Pixel> {
+pub(super) fn pixels(task: Task, waiting: bool) -> Vec<Pixel> {
     use std::sync::OnceLock;
     static ICON: OnceLock<[Pixel; SIDE * SIDE]> = OnceLock::new();
     let base = ICON.get_or_init(|| {

@@ -24,6 +24,9 @@ http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+# Use the same in-process vector rasterizer as the desktop core for
+# the static provider form. The floating editor retains its glass pass.
+tiny-skia = "0.11"
 # Decode local previews in process. Keep animation, parallel decoding and
 # unrelated formats out of the desktop application and the CLI.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

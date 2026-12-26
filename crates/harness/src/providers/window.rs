@@ -1,0 +1,611 @@
+//! The settings window owns its form and surface independently from the
+//! floating draft. No redraw timer runs once a scroll has settled.
+use super::{
+    Language,
+    draw::{Fonts, Painter, Theme},
+    layout,
+    page::{Action, Effect, Geometry, Page},
+    store::Catalog,
+};
+use crate::{
+    clipboard::Clipboard,
+    input::{Line, Task},
+    placement,
+    render::{Graphics, sheet::Sheet},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use winit::{
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::ActiveEventLoop,
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, Icon, Window, WindowId},
+};
+
+pub(crate) struct Editor {
+    window: Arc<Window>,
+    sheet: Sheet,
+    pixels: tiny_skia::Pixmap,
+    fonts: Fonts,
+    geo: Geometry,
+    pub(super) page: Page,
+    pub changed: Instant,
+    dark: bool,
+    scale: f32,
+    mouse: [f32; 2],
+    modifiers: ModifiersState,
+    pressed: Option<Action>,
+    drag: Option<(usize, f32)>,
+    last_click: Option<(Instant, Action)>,
+    scrolling: Option<Instant>,
+    visible: bool,
+}
+
+impl Editor {
+    pub(super) fn open(
+        events: &ActiveEventLoop,
+        gpu: Option<&Graphics>,
+        current: &str,
+    ) -> Result<Self> {
+        let catalog = Catalog::open(&cyberhand_config::home()?)?;
+        let monitor = placement::monitor_at(events, placement::pointer())
+            .context("no monitor for model settings")?;
+        let [left, top, right, bottom] = placement::usable(&monitor);
+        let dpi = monitor.scale_factor();
+        let w = (1040. * dpi).round().min((right - left - 40).max(1) as f64) as u32;
+        let h = (718. * dpi).round().min((bottom - top - 80).max(1) as f64) as u32;
+        let at = PhysicalPosition::new(
+            left + (right - left - w as i32) / 2,
+            top + (bottom - top - h as i32 - 36) / 2,
+        );
+        let line = Line::new(800, 1.);
+        let lang = Language(line.chinese);
+        let fonts = line.into_fonts();
+        #[cfg(windows)]
+        let fonts = {
+            let mut fonts = fonts;
+            let dir = std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+            )
+            .join("Fonts");
+            for face in ["seguisb.ttf", "msyhbd.ttc"] {
+                let _ = fonts.db_mut().load_font_file(dir.join(face));
+            }
+            fonts
+        };
+        let icon = Icon::from_rgba(
+            crate::tray::pixels(Task::Idle, false)
+                .into_iter()
+                .flatten()
+                .collect(),
+            32,
+            32,
+        )
+        .ok();
+        let attrs = Window::default_attributes()
+            .with_visible(false)
+            .with_title(lang.tr("CyberHand   模型配置", "CyberHand   Model settings"))
+            .with_window_icon(icon)
+            .with_position(at)
+            .with_inner_size(PhysicalSize::new(w, h))
+            .with_min_inner_size(LogicalSize::new(780., 500.))
+            .with_resizable(true);
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs
+                .with_no_redirection_bitmap(true)
+                .with_drag_and_drop(false)
+        };
+        let window = Arc::new(events.create_window(attrs)?);
+        let sheet = pollster::block_on(Sheet::new(window.clone(), gpu))?;
+        let dark = window.theme() == Some(winit::window::Theme::Dark);
+        let mut editor = Self {
+            window,
+            sheet,
+            fonts: Fonts::new(fonts),
+            pixels: tiny_skia::Pixmap::new(1, 1).unwrap(),
+            geo: Geometry::default(),
+            page: Page::new(catalog, lang, current),
+            changed: Instant::now(),
+            dark,
+            scale: dpi as f32,
+            mouse: [-1.; 2],
+            modifiers: ModifiersState::empty(),
+            pressed: None,
+            drag: None,
+            last_click: None,
+            scrolling: None,
+            visible: false,
+        };
+        editor.redraw()?;
+        editor.show();
+        Ok(editor)
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+    pub fn dirty(&self) -> bool {
+        self.page.dirty()
+    }
+    // A tray or IPC selection changes only the indicator, never the
+    // currently edited provider, the search query or an unsaved draft.
+    pub fn selection(&mut self, id: &str) {
+        if self.page.current != id {
+            self.page.current = id.to_owned();
+            self.window.request_redraw();
+        }
+    }
+    pub fn show(&mut self) {
+        self.window.set_visible(true);
+        self.window.set_minimized(false);
+        crate::focus::activate(&self.window);
+        self.visible = true;
+        self.window.request_redraw();
+    }
+
+    pub fn confirm_close(&mut self) {
+        self.show();
+        self.choose(Action::Close);
+    }
+
+    pub fn hide(&mut self) {
+        self.window.set_visible(false);
+        self.visible = false;
+        self.scrolling = None;
+    }
+
+    pub(super) fn update(&mut self) {
+        self.changed = Instant::now();
+        self.window
+            .set_ime_allowed(self.page.field().is_some_and(|k| k != "secret"));
+        self.window.request_redraw();
+    }
+
+    pub fn tick(&self, now: Instant) -> Option<Instant> {
+        let last = self.scrolling?;
+        let next = last + Duration::from_millis(12);
+        if now >= next {
+            self.window.request_redraw();
+        }
+        Some(next)
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        let size = self.window.inner_size();
+        let (w, h) = (size.width, size.height);
+        if w == 0 || h == 0 {
+            self.scrolling = None;
+            return Ok(());
+        }
+        ensure!(
+            w.max(h) <= 8192,
+            "model settings exceeds maximum surface size"
+        );
+        if w != self.pixels.width() || h != self.pixels.height() {
+            self.pixels = tiny_skia::Pixmap::new(w, h).context("settings surface too large")?;
+            self.page.menu = None;
+        }
+        // A small work area or an intermediate DPI-change event can be
+        // narrower than the logical minimum. Keep the form reachable.
+        let scale = (self.window.scale_factor() as f32)
+            .min(w as f32 / 780.)
+            .min(h as f32 / 500.);
+        self.scale = scale;
+        let now = Instant::now();
+        if let Some(prev) = self.scrolling.take() {
+            let blend = 1. - (-now.duration_since(prev).as_secs_f32() * 23.).exp();
+            for i in 0..2 {
+                let delta = self.page.target[i] - self.page.scroll[i];
+                if delta.abs() < 0.6 {
+                    self.page.scroll[i] = self.page.target[i];
+                } else {
+                    self.page.scroll[i] += delta * blend;
+                    self.scrolling = Some(now);
+                }
+            }
+        }
+        // An edit, search or resize can reduce the document height.
+        // Clamp on the new geometry before presenting a blank viewport.
+        for _ in 0..2 {
+            let mut p = Painter {
+                pix: &mut self.pixels,
+                fonts: &mut self.fonts,
+                scale,
+                theme: Theme::new(self.dark),
+                clip: [0., h as f32 / scale],
+            };
+            self.geo = layout::paint(&mut p, &self.page, w as f32 / scale, h as f32 / scale);
+            let mut changed = false;
+            for (i, scroll) in self.geo.scroll.iter().enumerate() {
+                self.page.target[i] = self.page.target[i].min(scroll.max);
+                if self.page.scroll[i] > scroll.max + 0.1 {
+                    self.page.scroll[i] = scroll.max;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if self.page.field().is_some() {
+            let [x, y] = self.fonts.caret.map(|n| (n * scale).round() as i32);
+            self.window.set_ime_cursor_area(
+                PhysicalPosition::new(x, y),
+                PhysicalSize::new(1u32, (scale * 18.) as u32),
+            );
+        }
+        self.sheet.present(&self.window, size, self.pixels.data())
+    }
+
+    fn scroll(&mut self, i: usize, delta: f32) {
+        self.page.target[i] = (self.page.target[i] + delta).clamp(0., self.geo.scroll[i].max);
+        self.scrolling.get_or_insert(Instant::now());
+        self.page.hover = None;
+        self.window.request_redraw();
+    }
+
+    fn traverse(&mut self, forward: bool) {
+        let hits = &self.geo.hits[..self.geo.menu_start.unwrap_or(self.geo.hits.len())];
+        let n = hits.len();
+        if n == 0 {
+            return;
+        }
+        let next = hits
+            .iter()
+            .position(|h| Some(&h.action) == self.page.focus.as_ref())
+            .map_or(if forward { 0 } else { n - 1 }, |i| {
+                (i + if forward { 1 } else { n - 1 }) % n
+            });
+        let hit = &hits[next];
+        self.page.focus(Some(hit.action.clone()), true);
+        if let Some(i) = hit.area {
+            let (r, b) = (hit.rect, self.geo.scroll[i].view);
+            let diff = (r.y - b.y - 6.).min(0.) + (r.y + r.h - b.y - b.h + 6.).max(0.);
+            self.page.scroll[i] = (self.page.scroll[i] + diff).clamp(0., self.geo.scroll[i].max);
+            self.page.target[i] = self.page.scroll[i];
+        }
+    }
+
+    fn choose(&mut self, action: Action) -> Effect {
+        let effect = self.page.choose(action, &self.geo);
+        self.update();
+        effect
+    }
+
+    fn navigate_menu(&mut self, forward: bool) {
+        if let Some(menu) = &mut self.page.menu {
+            let n = menu.items.len();
+            menu.index = (menu.index + if forward { 1 } else { n - 1 }) % n;
+            self.page.hover = None;
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.page.field() == Some("secret") {
+            self.page.secret(text, None);
+        } else if self.page.field().is_some() && self.page.edit.insert_plain(text) {
+            self.page.typed();
+        }
+        self.update();
+    }
+
+    fn key(&mut self, key: KeyEvent, clipboard: &Clipboard) -> Effect {
+        let shift = self.modifiers.shift_key();
+        let ctrl = self.modifiers.control_key();
+        let k = key.logical_key.as_ref();
+        if key.repeat && matches!(k, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
+            return Effect::None;
+        }
+        if let Some(menu) = &self.page.menu {
+            match k {
+                Key::Named(NamedKey::Escape) => self.page.menu = None,
+                Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                    return self.choose(Action::Pick(menu.index));
+                }
+                Key::Named(NamedKey::ArrowUp) => self.navigate_menu(false),
+                Key::Named(NamedKey::ArrowDown) => self.navigate_menu(true),
+                Key::Named(NamedKey::Tab) => {
+                    self.page.menu = None;
+                    self.traverse(!shift);
+                }
+                _ => {}
+            }
+            self.update();
+            return Effect::None;
+        }
+        if self.page.confirm.is_some() {
+            match k {
+                Key::Named(NamedKey::Escape) => return self.choose(Action::Cancel),
+                Key::Named(NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                    self.traverse(!shift)
+                }
+                Key::Named(NamedKey::Enter | NamedKey::Space) if !key.repeat => {
+                    if let Some(a @ (Action::Confirm | Action::Cancel)) = self.page.focus.clone() {
+                        return self.choose(a);
+                    }
+                }
+                _ => {}
+            }
+            self.update();
+            return Effect::None;
+        }
+        if !self.page.edit.pending.is_empty() {
+            return Effect::None;
+        }
+        if ctrl && !key.repeat {
+            match k {
+                Key::Character("s" | "S") if self.page.form.is_some() => {
+                    return self.choose(Action::Save);
+                }
+                Key::Character("n" | "N") => {
+                    return self.choose(if shift {
+                        Action::NewProvider
+                    } else {
+                        Action::NewModel
+                    });
+                }
+                Key::Character("f" | "F") => {
+                    self.page.focus(Some(Action::Field("search")), true);
+                    self.page.edit.place(0, false);
+                    self.page.edit.place(usize::MAX, true);
+                    self.update();
+                    return Effect::None;
+                }
+                Key::Character("w" | "W") => return self.choose(Action::Close),
+                Key::Character("v" | "V") if self.page.field().is_some() => return Effect::Paste,
+                _ => {}
+            }
+        }
+        let field = self.page.field();
+        match k {
+            Key::Named(NamedKey::Escape)
+                if field == Some("search") && !self.page.filter.is_empty() =>
+            {
+                return self.choose(Action::ClearSearch);
+            }
+            Key::Named(NamedKey::Escape) => {
+                return self.choose(if self.page.form.is_some() {
+                    Action::Back
+                } else {
+                    Action::Close
+                });
+            }
+            Key::Named(NamedKey::F5) => return self.choose(Action::Reload),
+            Key::Named(NamedKey::Tab) => self.traverse(!shift),
+            Key::Named(NamedKey::PageUp | NamedKey::PageDown) => {
+                let delta = if k == Key::Named(NamedKey::PageUp) {
+                    -1.
+                } else {
+                    1.
+                };
+                self.scroll(1, delta * self.geo.scroll[1].view.h * 0.85);
+            }
+            Key::Named(NamedKey::Enter) if field == Some("search") => {
+                if let Some(name) = self
+                    .page
+                    .catalog
+                    .names
+                    .iter()
+                    .find(|p| self.page.matches(p))
+                {
+                    return self.choose(Action::Provider(name.clone()));
+                }
+            }
+            Key::Named(NamedKey::Enter) if field.is_some() => self.traverse(true),
+            Key::Named(NamedKey::Space | NamedKey::Enter) if field.is_none() && !key.repeat => {
+                if let Some(action) = self.page.focus.clone() {
+                    return self.choose(action);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => {
+                self.traverse(k == Key::Named(NamedKey::ArrowDown));
+            }
+            _ if field == Some("secret") => match k {
+                Key::Named(NamedKey::Backspace | NamedKey::Delete) => self
+                    .page
+                    .secret("", Some(k == Key::Named(NamedKey::Delete))),
+                Key::Named(
+                    NamedKey::Home | NamedKey::End | NamedKey::ArrowLeft | NamedKey::ArrowRight,
+                )
+                | Key::Character("a" | "A")
+                    if ctrl || matches!(k, Key::Named(_)) =>
+                {
+                    self.page.edit.edit_key(&key, self.modifiers);
+                }
+                _ if !ctrl && !self.modifiers.super_key() => {
+                    if let Some(text) = key.text {
+                        self.page.secret(&text, None);
+                    }
+                }
+                _ => {}
+            },
+            _ if field.is_some() => {
+                if ctrl && matches!(k, Key::Character("c" | "C" | "x" | "X")) {
+                    if self.page.edit.copy_selection(
+                        clipboard,
+                        &self.window,
+                        matches!(k, Key::Character("x" | "X")),
+                    ) {
+                        self.page.typed();
+                    }
+                } else if self.page.edit.edit_key(&key, self.modifiers) {
+                    self.page.typed();
+                }
+            }
+            _ => {}
+        }
+        self.update();
+        Effect::None
+    }
+
+    fn mouse_down(&mut self) {
+        if self.page.confirm.is_none() && self.page.menu.is_none() {
+            for (i, s) in self.geo.scroll.iter().enumerate() {
+                if s.max > 0. && s.thumb.inset(-3.).hit(self.mouse) {
+                    self.drag = Some((i, self.mouse[1] - s.thumb.y));
+                    return;
+                }
+            }
+        }
+        let hit = self.geo.hit(self.mouse);
+        if self.page.menu.is_some() && hit.is_none() {
+            self.page.menu = None;
+            self.update();
+            return;
+        }
+        if self.page.confirm.is_some() && hit.is_none() {
+            return;
+        }
+        let double = hit.as_ref().is_some_and(|a| {
+            self.last_click
+                .as_ref()
+                .is_some_and(|(t, old)| old == a && t.elapsed() < Duration::from_millis(380))
+        });
+        let same = hit.is_some() && self.page.focus == hit;
+        self.last_click = hit.clone().map(|a| (Instant::now(), a));
+        self.page.focus(hit.clone(), false);
+        if let Some(Action::Field(_)) = hit {
+            if double {
+                self.page.edit.place(0, false);
+                self.page.edit.place(usize::MAX, true);
+            } else {
+                // The last frame only cached the previously focused
+                // field. Shape a fresh one before placing the first click.
+                if !same {
+                    let _ = self.redraw();
+                }
+                if let Some(pos) = self.fonts.position(self.mouse[0], self.scale) {
+                    self.page
+                        .edit
+                        .place_displayed(pos, self.modifiers.shift_key() && same);
+                }
+            }
+        }
+        self.pressed = hit;
+        self.update();
+    }
+
+    fn pointer(&mut self, point: [f32; 2]) {
+        self.mouse = point;
+        if let Some((i, dy)) = self.drag {
+            let s = self.geo.scroll[i];
+            let pos = (point[1] - dy - s.view.y) / (s.view.h - s.thumb.h).max(1.);
+            self.page.scroll[i] = s.max * pos.clamp(0., 1.);
+            self.page.target[i] = self.page.scroll[i];
+            self.window.request_redraw();
+            return;
+        }
+        if matches!(self.pressed, Some(Action::Field(_)))
+            && self.page.field().is_some()
+            && let Some(pos) = self.fonts.position(point[0], self.scale)
+        {
+            self.page.edit.place_displayed(pos, true);
+            self.update();
+            return;
+        }
+        let over = self.geo.hit(point);
+        if self.page.hover != over {
+            let cursor = match over {
+                Some(Action::Field(_)) => CursorIcon::Text,
+                Some(_) => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            };
+            self.window.set_cursor(cursor);
+            self.page.hover = over;
+            self.window.request_redraw();
+        }
+    }
+
+    pub(super) fn event(&mut self, event: WindowEvent, clipboard: &Clipboard) -> Result<Effect> {
+        match event {
+            WindowEvent::RedrawRequested => self.redraw()?,
+            // A hidden or minimized surface can stop delivering redraw
+            // events. Do not keep an already-due scroll deadline alive.
+            WindowEvent::Occluded(true) => {
+                self.scrolling = None;
+                self.page.target = self.page.scroll;
+            }
+            WindowEvent::Occluded(false) => self.window.request_redraw(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.window.request_redraw()
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.dark = theme == winit::window::Theme::Dark;
+                self.window.request_redraw();
+            }
+            WindowEvent::CloseRequested => return Ok(self.choose(Action::Close)),
+            WindowEvent::Destroyed => return Ok(Effect::Close),
+            WindowEvent::Focused(false) => {
+                self.pressed = None;
+                self.drag = None;
+                self.modifiers = ModifiersState::empty();
+                self.page.edit.pending.clear();
+                self.page.menu = None;
+                self.update();
+            }
+            WindowEvent::CursorMoved { position, .. } => self.pointer([
+                position.x as f32 / self.scale,
+                position.y as f32 / self.scale,
+            ]),
+            WindowEvent::CursorLeft { .. } => {
+                self.page.hover = None;
+                self.window.request_redraw();
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                if state == ElementState::Pressed {
+                    self.mouse_down();
+                } else {
+                    self.drag = None;
+                    if let Some(a) = self.pressed.take()
+                        && !matches!(a, Action::Field(_))
+                        && self.geo.hit(self.mouse).as_ref() == Some(&a)
+                    {
+                        return Ok(self.choose(a));
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.page.confirm.is_none() => {
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * 52.,
+                    MouseScrollDelta::PixelDelta(p) => -p.y as f32 / self.scale,
+                };
+                if self.page.menu.is_some() {
+                    self.navigate_menu(d > 0.);
+                    self.window.request_redraw();
+                } else {
+                    let i = usize::from(self.mouse[0] >= self.geo.scroll[0].view.w);
+                    self.scroll(i, d);
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => {
+                return Ok(self.key(event, clipboard));
+            }
+            WindowEvent::Ime(ime) if self.page.field().is_some_and(|k| k != "secret") => {
+                if self.page.edit.ime(ime) {
+                    self.page.typed();
+                    self.update();
+                }
+            }
+            _ => {}
+        }
+        Ok(Effect::None)
+    }
+}

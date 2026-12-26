@@ -1,0 +1,349 @@
+use super::{Language, form::Form, store::Catalog};
+use crate::controls::Controls;
+use anyhow::Result;
+use cyberhand_config::{Config, LanguageApi, Modality};
+use std::fs;
+
+const EN: Language = Language(false);
+
+#[test]
+fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let live = Controls::default();
+    let c = Catalog::open(home)?;
+    let mut p = Form::provider(&c, None);
+    p.set("id", "lab".into());
+    p.set("base_url", "http://127.0.0.1:8000/v1".into());
+    p.set("api", "openai-responses".into());
+    p.secret.push_str("only-in-auth");
+    c.save("", &p, false, &live, EN)?;
+    let c = Catalog::open(home)?;
+    assert!(c.names.contains("lab") && c.keys.contains("lab"));
+    assert!(!fs::read_to_string(home.join("models.json"))?.contains("only-in-auth"));
+    let mut m = Form::model(&c, "lab", None);
+    m.set("id", "vendor/fancy".into());
+    m.set("name", "中文名称".into());
+    m.toggle("input", "image");
+    m.set("efforts", "low, high".into());
+    m.set("default_effort", "high".into());
+    m.set("cost_input", "0.5".into());
+    m.set("context_window", "40000".into());
+    let (_, next) = c.save("lab", &m, false, &live, EN)?;
+    let name = "lab/vendor/fancy";
+    assert!(next.unwrap().profile_ids().contains(&name));
+    let cfg = Config::read(home)?;
+    let model = &cfg.models[name];
+    assert_eq!(model.name, "中文名称");
+    assert_eq!(model.language_api()?, LanguageApi::OpenaiResponses);
+    assert_eq!(model.key(home)?.as_deref(), Some("only-in-auth"));
+    assert_eq!(model.default_effort.as_deref(), Some("high"));
+    assert_eq!(model.cost.as_ref().unwrap().input, Some(0.5));
+    assert_eq!(model.context_window, Some(40000));
+    assert!(model.input.contains(&Modality::Image));
+
+    let c = Catalog::open(home)?;
+    let mut edit = Form::provider(&c, Some("lab"));
+    assert!(edit.secret.is_empty());
+    edit.set("base_url", "https://other.example/v1".into());
+    assert!(c.save("lab", &edit, false, &live, EN).is_err());
+    edit.clear_key = true;
+    c.save("lab", &edit, false, &live, EN)?;
+    assert_eq!(Config::read(home)?.models[name].key(home)?, None);
+    let c = Catalog::open(home)?;
+    let m = Form::model(&c, "lab", Some(model));
+    fs::write(home.join("app.json"), r#"{"model":"lab/vendor/fancy"}"#)?;
+    assert!(c.save("lab", &m, true, &live, EN).is_err());
+    fs::write(home.join("app.json"), "{}")?;
+    c.save("lab", &m, true, &live, EN)?;
+    let c = Catalog::open(home)?;
+    assert!(c.models("lab").next().is_none());
+    c.save("lab", &Form::provider(&c, Some("lab")), true, &live, EN)?;
+    assert!(!Catalog::open(home)?.names.contains("lab"));
+    Ok(())
+}
+
+#[test]
+fn editing_a_single_model_preserves_user_defaults_and_neighbors() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let live = Controls::default();
+    let path = home.join("models.jsonc");
+    let id = "lab/fast";
+    fs::write(
+        &path,
+        "\u{feff}{// 注释\n\"providers\":{\"lab\":{\"base_url\":\"https://example.com/v1\",\"api\":\"openai-responses\",\"session_header\":\"x-test\",\"models\":[{\"id\":\"fast\"},{\"id\":\"other\"},],},},}",
+    )?;
+    let c = Catalog::open(home)?;
+    let mut form = Form::model(&c, "lab", Some(&c.config.models[id]));
+    form.set("name", "Fast".into());
+    c.save("lab", &form, false, &live, EN)?;
+    let doc = fs::read_to_string(&path)?;
+    assert!(doc.contains("// 注释") && doc.starts_with('\u{feff}'));
+    assert!(!doc.contains("input") && !doc.contains("cost"));
+    assert_eq!(doc.matches("openai-responses").count(), 1);
+    let c = Catalog::open(home)?;
+    assert_eq!(c.config.models[id].name, "Fast");
+    assert_eq!(c.models("lab").count(), 2);
+    let form = Form::model(&c, "lab", Some(&c.config.models[id]));
+    c.save("lab", &form, true, &live, EN)?;
+    let c = Catalog::open(home)?;
+    assert!(!c.config.models.contains_key(id));
+    assert_eq!(
+        c.config.models["lab/other"].session_header.as_deref(),
+        Some("x-test")
+    );
+    assert!(!home.join("models.json").exists());
+    Ok(())
+}
+
+#[test]
+fn fresh_installation_has_no_providers_or_models() -> Result<()> {
+    use super::page::{Action, Geometry, Page};
+    use crate::{Command, input::Task, palette::Panel};
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("auth.json"),
+        r#"{"unused":{"api_key":"test-only"}}"#,
+    )?;
+    let catalog = Catalog::open(home.path())?;
+    assert!(catalog.names.is_empty() && catalog.config.models.is_empty());
+    let mut page = Page::new(catalog, EN, "");
+    assert!(page.provider.is_empty());
+    let controls = Controls::default();
+    for query in ["model", "providers"] {
+        assert_eq!(
+            Panel::query(&controls, Task::Idle, query).accept(),
+            Some(Command::Providers)
+        );
+    }
+    page.choose(Action::NewModel, &Geometry::default());
+    assert!(!page.form.unwrap().model);
+    assert!(!home.path().join("models.json").exists());
+    Ok(())
+}
+
+#[test]
+fn changing_a_destination_needs_consent_for_a_models_own_key_variable() -> Result<()> {
+    use super::page::{Action, Effect, Geometry, Page};
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("models.json"),
+        r#"{"providers":{"a":{"base_url":"https://old.example","models":[{"id":"m","api_key_env":"MODEL_KEY","input":["audio","text"]}]}}}"#,
+    )?;
+    let mut page = Page::new(Catalog::open(home.path())?, EN, "");
+    let geo = Geometry::default();
+    page.choose(Action::EditProvider, &geo);
+    page.form
+        .as_mut()
+        .unwrap()
+        .set("base_url", "https://new.example".into());
+    assert!(matches!(page.choose(Action::Save, &geo), Effect::None));
+    assert_eq!(page.confirm, Some(Action::Save));
+    assert!(matches!(
+        page.choose(Action::Confirm, &geo),
+        Effect::Save(false)
+    ));
+    let mut form = Form::model(&page.catalog, "a", Some(&page.catalog.config.models["a/m"]));
+    form.set("type", "omni".into());
+    assert!(form.has_mode("input", "audio"));
+    form.duplicate();
+    assert_eq!(form.get("id"), "");
+    assert_eq!(form.get("api_key_env"), "");
+    assert!(form.has_mode("input", "audio"));
+    Ok(())
+}
+
+#[test]
+fn a_dangling_selection_can_be_repaired_without_inventing_a_provider() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let path = home.join("app.jsonc");
+    fs::write(
+        &path,
+        r#"{/* keep */"model":"missing/old","smooth_pointer":false}"#,
+    )?;
+    let mut live = Controls::default();
+    assert!(live.load(home).is_err());
+    live.failed = true;
+    let catalog = Catalog::open(home)?;
+    assert!(catalog.names.is_empty());
+    let mut provider = Form::provider(&catalog, None);
+    provider.set("id", "custom".into());
+    provider.set("base_url", "https://example.org/v1".into());
+    assert!(catalog.save("", &provider, false, &live, EN)?.1.is_none());
+    let catalog = Catalog::open(home)?;
+    let mut form = Form::model(&catalog, "custom", None);
+    form.set("id", "new".into());
+    assert!(catalog.save("custom", &form, false, &live, EN)?.1.is_none());
+    let catalog = Catalog::open(home)?;
+    assert_eq!(catalog.config.models.len(), 1);
+    assert!(catalog.recover_selection("missing/old").is_err());
+    assert!(fs::read_to_string(&path)?.contains("missing/old"));
+    catalog.recover_selection("custom/new")?;
+    live.load(home)?;
+    assert_eq!(live.selected, "custom/new");
+    assert!(!live.app.smooth_pointer);
+    assert!(fs::read_to_string(path)?.contains("/* keep */"));
+    Ok(())
+}
+
+#[test]
+fn editing_does_not_drop_a_temporary_selection_or_break_other_roles() -> Result<()> {
+    use crate::settings::Setting;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    fs::write(
+        home.join("models.json"),
+        r#"{"providers":{"p":{
+        "base_url":"https://example.org/v1",
+        "models":[{"id":"saved"},{"id":"temporary","efforts":["low","high"]},
+        {"id":"worker"},{"id":"voice","api":"openai-tts","type":"tts","output":["audio"]},
+        {"id":"hear","api":"openai-asr","type":"asr","input":["audio"]}]
+    }}}"#,
+    )?;
+    fs::write(
+        home.join("app.json"),
+        r#"{"model":"p/saved","speech":{"model":"p/voice","voice":"test"},"transcription":{"model":"p/hear"}}"#,
+    )?;
+    fs::write(home.join("config.json"), r#"{"exec":{"model":"p/worker"}}"#)?;
+    let mut live = Controls::default();
+    live.load(home)?;
+    let id = "p/temporary";
+    live.select(&Setting::Model(id.into()), None)?;
+    live.select(&Setting::Effort(id.into(), Some("high".into())), None)?;
+    let c = Catalog::open(home)?;
+    for (id, reason) in [
+        ("saved", "Harness"),
+        ("temporary", "Harness"),
+        ("worker", "exec.model"),
+        ("voice", "speech"),
+        ("hear", "transcription"),
+    ] {
+        let form = Form::model(&c, "p", Some(&c.config.models[&format!("p/{id}")]));
+        let err = c.save("p", &form, true, &live, EN).err().unwrap();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let mut f = Form::provider(&c, Some("p"));
+    f.set("base_url", String::new());
+    assert!(c.save("p", &f, false, &live, EN).is_err());
+    let mut m = Form::model(&c, "p", None);
+    m.set("id", "another".into());
+    live.adopt_profiles(c.save("p", &m, false, &live, EN)?.1.unwrap());
+    assert_eq!(live.selected, id);
+    assert_eq!(live.level.as_deref(), Some("high"));
+    assert!(live.profile_ids().contains(&"p/another"));
+    live.load(home)?;
+    assert_eq!(live.selected, "p/saved");
+    Ok(())
+}
+
+#[test]
+fn failed_validation_or_an_external_edit_never_publishes_the_draft() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    fs::write(
+        home.join("models.json"),
+        r#"{"providers":{"lab":{"base_url":"https://example.com/v1"}}}"#,
+    )?;
+    let c = Catalog::open(home)?;
+    let live = Controls::default();
+    let mut model = Form::model(&c, "lab", None);
+    model.set("id", "new".into());
+    model.set("type", "tts".into());
+    assert_eq!(model.get("api"), "openai-tts");
+    assert!(model.has_mode("output", "audio") && !model.enabled("tools"));
+    model.set("default_effort", "unknown".into());
+    assert!(c.save("lab", &model, false, &live, EN).is_err());
+    model.set("default_effort", String::new());
+    model.set("max_tokens", "-1".into());
+    assert!(c.save("lab", &model, false, &live, EN).is_err());
+    model.set("max_tokens", "128".into());
+    fs::write(home.join("models.json"), "{\"providers\":{}}")?;
+    assert!(c.save("lab", &model, false, &live, EN).is_err());
+    assert_eq!(
+        fs::read_to_string(home.join("models.json"))?,
+        "{\"providers\":{}}"
+    );
+    Ok(())
+}
+
+#[test]
+fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
+    use super::{
+        draw::{Fonts, Painter, Theme},
+        layout,
+        page::{Action, Geometry, Page},
+    };
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("models.json"),
+        r#"{"providers":{"lab":{"models":[{"id":"one"}]}}}"#,
+    )?;
+    let mut fonts = Fonts::new(crate::input::Line::new(800, 1.).into_fonts());
+    for (lang, w, h, dark) in [(EN, 800, 520, false), (Language(true), 1030, 705, true)] {
+        let mut pix = tiny_skia::Pixmap::new(w, h).unwrap();
+        let mut page = Page::new(Catalog::open(home.path())?, lang, "lab/one");
+        let mut paint = |page: &Page| {
+            let mut p = Painter {
+                pix: &mut pix,
+                theme: Theme::new(dark),
+                fonts: &mut fonts,
+                scale: 1.,
+                clip: [0., h as f32],
+            };
+            layout::paint(&mut p, page, w as f32, h as f32)
+        };
+        let reachable = |geo: &Geometry, action: Action| {
+            let b = geo.hits.iter().find(|h| h.action == action).unwrap().rect;
+            assert_eq!(geo.hit([b.x + b.w / 2., b.y + b.h / 2.]), Some(action));
+        };
+        let geo = paint(&page);
+        reachable(&geo, Action::EditProvider);
+        reachable(&geo, Action::NewModel);
+        reachable(&geo, Action::NewProvider);
+        page.choose(Action::NewModel, &geo);
+        let geo = paint(&page);
+        reachable(&geo, Action::Field("id"));
+        reachable(&geo, Action::Save);
+        page.choose(Action::Select("api"), &geo);
+        let pick = paint(&page);
+        reachable(&pick, Action::Pick(1));
+        let save = geo
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Save)
+            .unwrap()
+            .rect;
+        assert_eq!(pick.hit([save.x + 2., save.y + 2.]), None);
+        page.choose(Action::Pick(1), &pick);
+        page.choose(Action::Advanced, &geo);
+        let geo = paint(&page);
+        assert!(geo.scroll[1].max > 0.);
+        page.scroll[1] = geo.scroll[1].max;
+        let geo = paint(&page);
+        reachable(&geo, Action::Field("cost_write"));
+        reachable(&geo, Action::Save);
+        page.choose(Action::Close, &geo);
+        let geo = paint(&page);
+        reachable(&geo, Action::Confirm);
+        reachable(&geo, Action::Cancel);
+    }
+    Ok(())
+}
+
+#[test]
+fn credential_typing_only_exposes_placeholders_to_layout() -> Result<()> {
+    use super::page::{Action, Geometry, Page};
+    let home = tempfile::tempdir()?;
+    let mut p = Page::new(Catalog::open(home.path())?, EN, "");
+    p.choose(Action::NewProvider, &Geometry::default());
+    p.focus(Some(Action::Field("secret")), false);
+    p.secret("sample", None);
+    p.edit.place(3, false);
+    p.secret("", Some(true));
+    assert_eq!(p.text("secret"), "•••••");
+    assert_eq!(p.edit.display_text().0, "•••••");
+    assert_eq!(p.form.as_ref().unwrap().secret.as_str(), "smple");
+    Ok(())
+}

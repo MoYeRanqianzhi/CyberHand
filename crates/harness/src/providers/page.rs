@@ -1,0 +1,455 @@
+//! Navigation and form state independent of window-system events. Use
+//! the same actions and hit geometry for keyboard and pointer navigation.
+use super::{
+    Language,
+    draw::Rect,
+    form::{APIS, Form, KINDS, SERVICE},
+    store::Catalog,
+};
+use crate::input::Input;
+use zeroize::Zeroize;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Provider(String),
+    NewProvider,
+    EditProvider,
+    NewModel,
+    Edit(String),
+    Use(String),
+    Copy,
+    Field(&'static str),
+    Select(&'static str),
+    Pick(usize),
+    Toggle(&'static str, &'static str),
+    ClearKey,
+    ClearSearch,
+    Advanced,
+    Back,
+    Save,
+    Remove,
+    Reload,
+    Close,
+    Confirm,
+    Cancel,
+    Details,
+}
+
+pub enum Effect {
+    None,
+    Close,
+    Save(bool),
+    Use(String),
+    Reload,
+    Paste,
+}
+
+pub struct Hit {
+    pub rect: Rect,
+    pub action: Action,
+    pub area: Option<usize>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Scroll {
+    pub view: Rect,
+    pub max: f32,
+    pub thumb: Rect,
+}
+
+#[derive(Default)]
+pub struct Geometry {
+    pub hits: Vec<Hit>,
+    // Separate offsets let a long model list coexist with a long list
+    // of channels. The header and save bar are never scroll targets.
+    pub scroll: [Scroll; 2],
+    pub menu_start: Option<usize>,
+}
+
+impl Geometry {
+    pub fn hit(&self, point: [f32; 2]) -> Option<Action> {
+        self.hits[self.menu_start.unwrap_or(0)..]
+            .iter()
+            .rev()
+            .find(|hit| {
+                hit.rect.hit(point) && hit.area.is_none_or(|i| self.scroll[i].view.hit(point))
+            })
+            .map(|h| h.action.clone())
+    }
+}
+
+pub struct Menu {
+    pub key: &'static str,
+    pub items: Vec<(String, String)>,
+    pub index: usize,
+    pub anchor: Rect,
+}
+
+pub struct Page {
+    pub catalog: Catalog,
+    pub lang: Language,
+    pub current: String,
+    pub provider: String,
+    pub filter: String,
+    pub form: Option<Form>,
+    pub focus: Option<Action>,
+    pub hover: Option<Action>,
+    pub keyboard: bool,
+    pub edit: Input,
+    pub menu: Option<Menu>,
+    pub confirm: Option<Action>,
+    pub notice: Option<(String, bool)>,
+    pub scroll: [f32; 2],
+    pub target: [f32; 2],
+}
+
+impl Page {
+    pub fn new(catalog: Catalog, lang: Language, current: &str) -> Self {
+        let provider = current
+            .split_once('/')
+            .map(|(p, _)| p)
+            .filter(|p| catalog.names.contains(*p))
+            .or_else(|| catalog.names.first().map(String::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        Self {
+            catalog,
+            lang,
+            current: current.into(),
+            provider,
+            filter: String::new(),
+            form: None,
+            focus: None,
+            hover: None,
+            keyboard: false,
+            edit: Input::default(),
+            menu: None,
+            confirm: None,
+            notice: None,
+            scroll: [0.; 2],
+            target: [0.; 2],
+        }
+    }
+
+    pub fn matches(&self, provider: &str) -> bool {
+        let filter = self.filter.trim().to_lowercase();
+        filter.is_empty()
+            || provider.to_lowercase().contains(&filter)
+            || self.catalog.models(provider).any(|(_, m)| {
+                m.name.to_lowercase().contains(&filter) || m.id.to_lowercase().contains(&filter)
+            })
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.form.as_ref().is_some_and(Form::dirty)
+    }
+
+    pub fn field(&self) -> Option<&'static str> {
+        match self.focus {
+            Some(Action::Field(key)) if self.confirm.is_none() && self.menu.is_none() => Some(key),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self, key: &str) -> String {
+        if key == "search" {
+            return self.filter.clone();
+        }
+        let Some(f) = &self.form else {
+            return String::new();
+        };
+        if key == "secret" {
+            return "•".repeat(f.secret.len());
+        }
+        f.get(key).to_string()
+    }
+
+    pub fn focus(&mut self, action: Option<Action>, keyboard: bool) {
+        self.keyboard = keyboard;
+        if self.focus == action {
+            return;
+        }
+        self.focus = action;
+        self.edit = Input::default();
+        if let Some(key) = self.field() {
+            self.edit.fill_text(&self.text(key));
+            if keyboard {
+                self.edit.place(0, true);
+            }
+        }
+    }
+
+    pub fn typed(&mut self) {
+        let Some(field) = self.field() else { return };
+        self.notice = None;
+        if field == "search" {
+            self.filter = self.edit.value().to_owned();
+            // Filtering a list must never retarget an open model form.
+            if self.form.is_none()
+                && !self.matches(&self.provider)
+                && let Some(name) = self.catalog.names.iter().find(|p| self.matches(p))
+            {
+                self.provider = name.clone();
+            }
+            self.scroll = [0.; 2];
+            self.target = [0.; 2];
+        } else if field != "secret"
+            && let Some(f) = &mut self.form
+        {
+            f.set(field, self.edit.value().to_owned());
+        }
+    }
+
+    // Never put a real key in the text engine, undo snapshots, glyph
+    // cache, clipboard export, event diagnostics or a rendered frame.
+    // Header tokens are printable ASCII, one byte per displayed bullet.
+    pub fn secret(&mut self, value: &str, delete: Option<bool>) {
+        let Some(f) = &mut self.form else {
+            return;
+        };
+        let s = value.trim();
+        let width = "•".len();
+        let span = self.edit.range();
+        let mut range = span.start / width..span.end / width;
+        if range.is_empty()
+            && let Some(right) = delete
+        {
+            if right {
+                range.end = (range.end + 1).min(f.secret.len());
+            } else {
+                range.start = range.start.saturating_sub(1);
+            }
+        }
+        if !s.bytes().all(|b| b.is_ascii_graphic())
+            || (f.secret.len() - range.len() + s.len()) > 4096
+        {
+            self.notice = Some((
+                self.lang
+                    .tr(
+                        "密钥应为不含空格的可打印字符",
+                        "Use a printable API key without spaces.",
+                    )
+                    .into(),
+                true,
+            ));
+            return;
+        }
+        let mut next = String::with_capacity(f.secret.len() - range.len() + s.len());
+        next.push_str(&f.secret[..range.start]);
+        next.push_str(s);
+        next.push_str(&f.secret[range.end..]);
+        f.secret.zeroize();
+        *f.secret = next;
+        f.clear_key = false;
+        self.edit = Input::default();
+        self.edit.fill_text(&"•".repeat(f.secret.len()));
+        self.edit.place((range.start + s.len()) * width, false);
+        self.notice = None;
+    }
+
+    pub fn reset_body(&mut self) {
+        self.scroll[1] = 0.;
+        self.target[1] = 0.;
+        self.focus(None, false);
+        self.hover = None;
+        self.menu = None;
+        self.confirm = None;
+    }
+
+    fn show_form(&mut self, form: Form) {
+        let first = if form.existing.is_none() {
+            "id"
+        } else if form.model {
+            "name"
+        } else {
+            "base_url"
+        };
+        self.reset_body();
+        self.form = Some(form);
+        self.focus(Some(Action::Field(first)), true);
+    }
+
+    pub fn refresh(&mut self, catalog: Catalog, current: &str, name: &str) {
+        let old = self.provider.clone();
+        let left = self.scroll[0];
+        *self = Self::new(catalog, self.lang, current);
+        if self.catalog.names.contains(name) {
+            self.provider = name.to_owned();
+        }
+        if self.provider == old {
+            self.scroll[0] = left;
+            self.target[0] = left;
+        }
+    }
+
+    fn select(&mut self, k: &'static str, geo: &Geometry) {
+        let Some(f) = &self.form else {
+            return;
+        };
+        let Some(h) = geo.hits.iter().find(|h| h.action == Action::Select(k)) else {
+            return;
+        };
+        let tr = |z, e| self.lang.tr(z, e);
+        let mut items = Vec::new();
+        match k {
+            "api" => {
+                if f.model {
+                    items.push((
+                        String::new(),
+                        format!("{}  {}", tr("继承", "Inherit"), f.inherited),
+                    ));
+                }
+                items.extend(APIS.map(|v| (v.into(), v.into())));
+            }
+            "type" => items.extend(KINDS.map(|v| (v.into(), v.into()))),
+            "default_effort" => {
+                items.push((String::new(), tr("自动", "Automatic").into()));
+                items.push((
+                    SERVICE.into(),
+                    tr("由服务商决定", "Provider default").into(),
+                ));
+                items.extend(
+                    f.get("efforts")
+                        .split([',', '，'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (s.to_owned(), s.to_owned())),
+                );
+            }
+            _ => return,
+        }
+        let index = items
+            .iter()
+            .position(|(v, _)| v == f.get(k))
+            .unwrap_or_default();
+        self.menu = Some(Menu {
+            key: k,
+            items,
+            index,
+            anchor: h.rect,
+        });
+    }
+
+    pub fn choose(&mut self, action: Action, geo: &Geometry) -> Effect {
+        use Action::*;
+        let approved = action == Confirm;
+        let action = if approved {
+            self.confirm.take().unwrap_or(Cancel)
+        } else {
+            action
+        };
+        if action == Cancel {
+            self.confirm = None;
+            self.menu = None;
+            self.focus(None, false);
+            return Effect::None;
+        }
+        if !approved
+            && (matches!(action, Remove | Details)
+                || (matches!(
+                    action,
+                    Back | Close | Reload | NewProvider | NewModel | Provider(_) | Copy
+                ) && self.dirty())
+                || (action == Save
+                    && self
+                        .form
+                        .as_ref()
+                        .is_some_and(|f| f.clear_key || self.reusing_env(f))))
+        {
+            self.confirm = Some(action);
+            self.menu = None;
+            self.focus(Some(Cancel), true);
+            return Effect::None;
+        }
+        self.notice = None;
+        match action {
+            Provider(p) => {
+                self.form = None;
+                self.provider = p.clone();
+                self.reset_body();
+                self.focus(Some(Provider(p)), true);
+            }
+            NewModel if self.provider.is_empty() => {
+                // A fresh installation has no providers. Ctrl+N should
+                // always lead to a form that can actually be saved.
+                self.show_form(Form::provider(&self.catalog, None));
+            }
+            NewProvider => self.show_form(Form::provider(&self.catalog, None)),
+            EditProvider => self.show_form(Form::provider(&self.catalog, Some(&self.provider))),
+            NewModel => self.show_form(Form::model(&self.catalog, &self.provider, None)),
+            Edit(id) => {
+                if let Some(model) = self.catalog.config.models.get(&id) {
+                    self.show_form(Form::model(&self.catalog, &self.provider, Some(model)));
+                }
+            }
+            Copy => {
+                if let Some(mut f) = self.form.take() {
+                    f.duplicate();
+                    self.show_form(f);
+                }
+            }
+            Use(id) => return Effect::Use(id),
+            Select(key) => self.select(key, geo),
+            Pick(i) => {
+                if let Some(menu) = self.menu.take()
+                    && let Some(f) = &mut self.form
+                    && let Some((value, _)) = menu.items.get(i)
+                {
+                    f.set(menu.key, value.clone());
+                    self.focus(Some(Select(menu.key)), self.keyboard);
+                }
+            }
+            ClearKey => {
+                if let Some(f) = &mut self.form {
+                    f.secret.zeroize();
+                    f.clear_key = !f.clear_key;
+                }
+                self.focus(Some(ClearKey), self.keyboard);
+            }
+            ClearSearch => {
+                self.filter.clear();
+                self.focus(None, false);
+                self.focus(Some(Field("search")), true);
+                self.scroll = [0.; 2];
+                self.target = [0.; 2];
+            }
+            Toggle(k, v) => {
+                if let Some(f) = &mut self.form {
+                    f.toggle(k, v);
+                }
+            }
+            Advanced => {
+                if let Some(f) = &mut self.form {
+                    f.advanced = !f.advanced;
+                }
+            }
+            Save | Remove if self.form.is_some() => return Effect::Save(action == Remove),
+            Back => {
+                self.form = None;
+                self.reset_body();
+            }
+            Reload => return Effect::Reload,
+            Close => return Effect::Close,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    // Changing a provider can redirect a model's own environment key
+    // even when the provider has no key variable of its own. Request
+    // confirmation for the resolved destination, without reading a key.
+    fn reusing_env(&self, f: &Form) -> bool {
+        if !f.destination_changed() {
+            return false;
+        }
+        !f.get("api_key_env").trim().is_empty()
+            || (!f.model
+                && self.catalog.provider(&self.provider)["models"]
+                    .as_array()
+                    .is_some_and(|models| {
+                        models
+                            .iter()
+                            .any(|m| m.get("base_url").is_none() && m["api_key_env"].is_string())
+                    }))
+    }
+}

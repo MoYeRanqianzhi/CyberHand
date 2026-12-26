@@ -1119,7 +1119,7 @@ impl Input {
         self.cursor != self.anchor && self.pending.is_empty()
     }
 
-    fn range(&self) -> Range<usize> {
+    pub(super) fn range(&self) -> Range<usize> {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 

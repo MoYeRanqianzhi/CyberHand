@@ -165,6 +165,10 @@ impl Controls {
                 ..Item::new(label, Command::Apply(setting, true))
             });
         }
+        rows.push(Item {
+            hint: "›".into(),
+            ..Item::new(tr("渠道与模型", "Providers and models"), Command::Providers)
+        });
         if let Some(service) = &self.app.voice_wake {
             let label = if service.enabled {
                 tr("关闭语音唤醒", "Turn off voice wake")
