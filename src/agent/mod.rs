@@ -868,6 +868,9 @@ impl Runtime for Host {
             if call.name == "run" && output["calls"].is_u64() {
                 receipt["calls"] = output["calls"].clone();
                 receipt["executed"] = output["executed"].clone();
+                if output["partial"] == true {
+                    receipt["partial"] = json!(true);
+                }
             }
             if matches!(
                 call.name.as_str(),

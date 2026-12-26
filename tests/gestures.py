@@ -584,12 +584,23 @@ def exercise(binary, env):
             keyboard.user_key(esc, True)
             keyboard.user_key(esc, False)
 
-    def interrupt(how):
+    def interrupt(how, *, script=False):
         events.clear()
-        with subprocess.Popen([binary, "use", "stroke", "--duration-ms", "4000",
-                               "100", "790", "100", "790", "1300", "790",
-                               "--modifiers", "ctrl+shift"],
-                              env=env, stdout=subprocess.PIPE) as running:
+        command = [binary, "use", "stroke", "--duration-ms", "4000",
+                   "100", "790", "100", "790", "1300", "790", "--modifiers", "ctrl+shift"]
+        if script:
+            # The stop lands after one complete operation and before the
+            # held gesture releases. Neither the tail nor another call may run.
+            command = [binary, "run", """
+                await tools.computer_use({actions:[
+                    {type:"wait",ms:0},
+                    {type:"modified",modifiers:["ctrl","shift"],action:{
+                        type:"stroke",duration_ms:4000,points:[[100,790],[100,790],[1300,790]]}},
+                    {type:"click",at:[500,790]}
+                ]})
+                return await tools.computer_use({actions:[{type:"click",at:[600,790]}]})
+            """]
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE) as running:
             pump(lambda: events and events[0][0] == "down")
             started = time.monotonic()
             if how == "takeover":
@@ -606,6 +617,9 @@ def exercise(binary, env):
                 xvfb()
             pump(lambda: running.poll() is not None and any(e[0] == "up" for e in events))
             response = json.loads(running.stdout.read())
+            if script:
+                assert response["calls"] == response["executed"] == 1, response
+                assert response["partial"] and "result" not in response, response
             assert [e[0] for e in events].count("up") == 1
             assert not keyboard.held()
             assert all(e[1][0] < 300 for e in events), events[-4:]
@@ -616,7 +630,7 @@ def exercise(binary, env):
                 assert running.returncode and expected in response["error"], response
             elapsed = time.monotonic() - started
             assert elapsed < 1, (how, elapsed)
-            print(how, "released after", round(elapsed * 1000), "ms", flush=True)
+            print("run" if script else "use", how, "released after", round(elapsed * 1000), "ms", flush=True)
 
     star = [(round(310+162*math.sin(4*math.pi*i/5)), round(430-162*math.cos(4*math.pi*i/5)))
             for i in range(6)]
@@ -691,6 +705,9 @@ def exercise(binary, env):
             run(send, "--no-cursor", "wait", 0)
             for how in ("user", "cancel", "once"):
                 interrupt_keys(how)
+                assert send("--no-cursor", "wait", "1")["status"] == "ok"
+            for how in ("takeover", "cancel"):
+                interrupt(how, script=True)
                 assert send("--no-cursor", "wait", "1")["status"] == "ok"
             for how in ("takeover", "cancel", "layout"):
                 interrupt(how)

@@ -5,7 +5,7 @@ use super::{Host, Output};
 pub(super) use crate::direct::LIVE;
 use crate::{
     config::Input,
-    direct::{Direct, InvalidAction, actions},
+    direct::{Delivery, Direct, InvalidAction, actions},
     exec,
     session::Session,
 };
@@ -572,6 +572,7 @@ impl Host {
             };
         // Own the request state so cancellation drops the real desktop lease
         // before the job receipt. The computer cache survives the operation.
+        let progress = self.script_context.as_ref().map(|run| run.delivery.clone());
         let work = async move {
             if let Some(reservation) = &reservation {
                 reservation.acquire().await;
@@ -646,6 +647,15 @@ impl Host {
             if physical {
                 blocked.set(true);
             }
+            let delivery = Delivery {
+                info: &mut info,
+                report: |count, partial| {
+                    if let Some(progress) = &progress {
+                        let (previous, uncertain) = progress.get();
+                        progress.set((previous + count, uncertain || partial));
+                    }
+                },
+            };
             let result = if let Some(req) = delegation {
                 // Keep the native capture and live transport state out of every
                 // main-agent and child future when no delegation is in progress.
@@ -653,12 +663,19 @@ impl Host {
                     lease,
                     &env.config.stop,
                     exec::StopRecipient::MainAgent,
-                    &mut info,
+                    delivery.info,
                 ))
                 .await
                 .map(|_| None)
             } else if let Some(live) = live {
-                Box::pin(live_batch(live, lease, batch, &env.config.stop, &mut info)).await
+                Box::pin(live_batch(
+                    live,
+                    lease,
+                    batch,
+                    &env.config.stop,
+                    delivery.info,
+                ))
+                .await
             } else {
                 // A still screenshot uses the same size-limited image
                 // buffer. Keep the crop and full display coordinates exact.
@@ -668,10 +685,10 @@ impl Host {
                         Some(Action::Screenshot | Action::ScreenshotRegion(_))
                     )
                 {
-                    info["display_size"] = json!(lease.operator.desktop()?.size());
+                    delivery.info["display_size"] = json!(lease.operator.desktop()?.size());
                 }
                 match lease
-                    .perform_batch(batch, &env.config.stop, &mut info)
+                    .perform_batch(batch, &env.config.stop, delivery.info)
                     .await
                 {
                     Ok(Some(jpeg)) if realtime => {
@@ -682,6 +699,7 @@ impl Host {
                     result => result,
                 }
             };
+            drop(delivery);
             if info["reason"] == "user_stop" {
                 env.stopped.send_replace(true);
                 bail!("user_stop");

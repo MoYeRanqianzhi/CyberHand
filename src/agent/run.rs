@@ -23,6 +23,9 @@ use uuid::Uuid;
 /// cannot observe a still-held key, button or desktop lease.
 pub(super) struct Foreground {
     pub id: String,
+    // A desktop job can be cancelled before the dispatcher receives its
+    // output. Collect delivery at the job, then read it after drain().
+    pub delivery: Rc<Cell<(u64, bool)>>,
     releases: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -104,7 +107,6 @@ struct Run {
     id: String,
     blocked: Rc<Cell<bool>>,
     calls: usize,
-    executed: u64,
     children: BTreeMap<String, Child>,
     // A foreground tool may be borrowing the journal when another
     // branch finishes. Hold only its metadata until the next safe write.
@@ -152,7 +154,6 @@ impl Host {
             id: Uuid::new_v4().to_string(),
             blocked,
             calls: 0,
-            executed: 0,
             children: BTreeMap::new(),
             records: Vec::new(),
         };
@@ -160,6 +161,7 @@ impl Host {
         let id = run.id.clone();
         self.script_context = Some(Foreground {
             id: id.clone(),
+            delivery: Default::default(),
             releases: Vec::new(),
         });
         let (running, handle) = abortable(run.drive(self, script));
@@ -171,12 +173,14 @@ impl Host {
         run.cancel(None).await;
         self.script_context.as_mut().unwrap().drain().await;
         let recorded = run.flush(self);
-        self.script_context = None;
+        let (executed, partial) = self.script_context.take().unwrap().delivery.get();
         recorded?;
         self.interrupted_presentation()?;
         self.check()?;
-        let mut receipt =
-            json!({"tool":"run","id":run.id,"calls":run.calls,"executed":run.executed});
+        let mut receipt = json!({"tool":"run","id":run.id,"calls":run.calls,"executed":executed});
+        if partial {
+            receipt["partial"] = json!(true);
+        }
         match result {
             Ok(Ok(_)) if abandoned => {
                 receipt["status"] = json!("error");
@@ -518,12 +522,6 @@ impl Run {
                 }
                 Err(error) => json!({"error": tools::problem(&error)}),
             };
-            if matches!(call.name.as_str(), "computer_use" | "computer_exec") {
-                self.executed += data["executed"]
-                    .as_u64()
-                    .or_else(|| data["actions"].as_u64())
-                    .unwrap_or(0);
-            }
             let _ = reply.send(
                 if data.get("error").is_some() || data["status"] == "cancelled" {
                     Err(data)

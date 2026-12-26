@@ -213,11 +213,19 @@ impl Desktop<'_> {
             .await?;
         self.pin(task.session.id.clone(), out);
         self.token.check()?;
+        let delivery = direct::Delivery {
+            info: &mut info,
+            report: |count, partial| {
+                out["executed"] = json!(out["executed"].as_u64().unwrap() + count);
+                if partial {
+                    out["partial"] = json!(true);
+                }
+            },
+        };
         let image = task
-            .perform_batch(actions, &self.settings.stop, &mut info)
+            .perform_batch(actions, &self.settings.stop, delivery.info)
             .await;
-        out["executed"] =
-            json!(out["executed"].as_u64().unwrap() + info["executed"].as_u64().unwrap_or(0));
+        drop(delivery);
         if info["reason"] == "user_stop" {
             return Err(Takeover.into());
         }

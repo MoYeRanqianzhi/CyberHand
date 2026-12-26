@@ -498,6 +498,86 @@ async fn harness_run_can_be_stopped_while_js_is_computing() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires an idle desktop for the stop listener and the input lease"]
+async fn harness_run_retains_the_completed_prefix_of_an_interrupted_batch() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.write(
+        "config.json",
+        json!({"agent":{"model":"local/main"},"cursor":{"enabled":false}}),
+    )?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let request = peer.request().await?;
+        let workspace = request.workspace();
+        request
+            .calls(&[(
+                "run",
+                json!({"code":r#"
+            await tools.computer_use({actions:[{type:"wait",ms:0}]})
+            await tools.computer_use({actions:[{type:"wait",ms:0},{type:"wait",ms:10000}]})
+            await tools.write({path:"late",content:"no"})
+        "#}),
+            )])
+            .await?;
+        // Synchronize on a durable action in the second batch, not a
+        // scheduling delay or a registry entry created before dispatch.
+        let sessions = peer.root.path().join("sessions");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(entries) = fs::read_dir(&sessions)
+                    && entries.flatten().any(|e| {
+                        let path = e.path();
+                        path.extension().is_some_and(|s| s == "jsonl")
+                            && fs::read_to_string(path)
+                                .is_ok_and(|s| s.matches(r#""role":"direct""#).count() == 2)
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let task = control
+            .tasks()
+            .into_iter()
+            .find(|t| t.tool == "run")
+            .unwrap();
+        control.stop_task(&task.id)?;
+        let request = peer.request().await?;
+        let out = request.last()?;
+        assert_eq!(out["status"], "cancelled", "{out}");
+        assert_eq!(out["calls"], 2);
+        assert_eq!(out["executed"], 2);
+        assert_eq!(out["partial"], true);
+        assert!(!workspace.join("late").exists());
+        assert!(control.tasks().is_empty());
+
+        // The cancelled job has relinquished its lease. A new invocation
+        // starts with its own delivery counters and the same pointer.
+        request
+            .calls(&[(
+                "run",
+                json!({"code":r#"
+            const r = await tools.computer_use({actions:[{type:"wait",ms:0}]})
+            return r.status
+        "#}),
+            )])
+            .await?;
+        let next = peer.request().await?;
+        let out = next.last()?;
+        assert_eq!(out["result"], "ok", "{out}");
+        assert_eq!(out["executed"], 1);
+        assert!(out.get("partial").is_none());
+        next.handoff("ok").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    let log = peer.history(&result)?;
+    assert!(log.contains(r#"\"partial\":true"#), "{log}");
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
 async fn harness_workflow_pipelines_dynamic_reviews_and_keeps_reports_private() -> Result<()> {
     let peer = Peer::new().await?;

@@ -12,6 +12,28 @@ use serde_json::Value;
 // in a tool result, including when compaction separates it from the frames.
 pub(crate) const LIVE: &str = "live";
 
+/// Keep the confirmed prefix even when a stop drops the desktop future.
+/// The native batch updates its in-place receipt after every action. An
+/// unfinished action can already have affected the target, even at zero.
+pub(crate) struct Delivery<'a, F: FnMut(u64, bool)> {
+    pub info: &'a mut Value,
+    pub report: F,
+}
+
+impl<F: FnMut(u64, bool)> Drop for Delivery<'_, F> {
+    fn drop(&mut self) {
+        let count = self.info["executed"]
+            .as_u64()
+            .or_else(|| self.info["actions"].as_u64())
+            .unwrap_or(0);
+        // Validation rejects the complete batch before any dispatch.
+        // Both a dropped future and a native error can lack a final status.
+        let partial = self.info["reason"] == "user_stop"
+            || self.info["status"].is_null() && self.info["error_code"] != "invalid_action";
+        (self.report)(count, partial);
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Direct {
