@@ -503,7 +503,10 @@ def exercise_run(control, pending):
     control("send", "Exercise workflow cancellation")
     turn = pending.get(timeout=12)
     turn.call("run", code="""
-        const decision = workflow(async w => w.agent({task:"decide"}))
+        const decision = workflow(async w => {
+            const first = await w.agent({task:"decide"})
+            return await w.agent({task:first.message})
+        })
         const card = workflow(async w => w.tools.show({text:"First",wait_for_reply:true}))
         if ((await decision.wait()).message === "change") await card.stop()
         return (await tools.show({text:"Replacement",wait_for_reply:true})).answer
@@ -514,7 +517,10 @@ def exercise_run(control, pending):
     parent, = [t for t in tasks if t["tool"] == "run"]
     worker, = [t for t in tasks if t["tool"] == "subagent"]
     assert worker["parent"] == parent["id"] and not parent["background"]
-    child.finish("change")
+    child.finish("review the question")
+    review = pending.get(timeout=12)
+    assert "review the question" in review.text and control("question")["id"] == first
+    review.finish("change")
     second = question("Replacement")
     assert second != first
     control("answer", first, "late", error="stale_question")

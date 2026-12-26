@@ -120,6 +120,15 @@ struct Child {
     stopper: Option<Reply>,
 }
 
+// A presentation can wait for a person indefinitely. Keep its position
+// in the foreground queue while unrelated children finish or start new
+// stages. The actual answer and playback channels live on Interaction.
+struct Presentation {
+    scope: Option<Arc<Scope>>,
+    calls: Vec<ToolCall>,
+    replies: Vec<Reply>,
+}
+
 fn same_group(a: &Option<Arc<Scope>>, b: &Option<Arc<Scope>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -388,9 +397,11 @@ impl Run {
         let env = host.env.clone();
         let mut queue = VecDeque::<Call>::new();
         let mut waiting = VecDeque::<Call>::new();
+        let mut presentation: Option<Presentation> = None;
         let launch =
             |c: &Call| c.name == "agent" || (c.name == "subagent" && c.args["action"] != "send");
         let control = |c: &Call| matches!(c.name, "agent" | "subagent" | "wait" | "stop" | "close");
+        let present = |c: &Call| matches!(c.name, "show" | "speak");
         loop {
             tokio::task::yield_now().await;
             host.check()?;
@@ -403,16 +414,36 @@ impl Run {
             }) {
                 queue.push_front(ready);
             }
-            if queue.is_empty() {
+            if presentation
+                .as_ref()
+                .and_then(|p| p.scope.as_ref())
+                .is_some_and(|s| s.closed())
+            {
+                host.interrupted_presentation()?;
+                for reply in presentation.take().unwrap().replies {
+                    let _ = reply.send(Err(cancelled()));
+                }
+            }
+            if queue.is_empty() || presentation.is_some() && !queue.iter().any(control) {
                 tokio::select! {
                     biased;
                     event = script.next() => match event {
                         Event::Done(value) => return value,
                         Event::Call(call) => queue.push_back(call),
                     },
-                    _ = self.completed() => continue,
-                    _ = env.subagent_available.notified(), if !waiting.is_empty() => continue,
+                    _ = self.completed() => (),
+                    _ = env.subagent_available.notified(), if !waiting.is_empty() => (),
+                    // This branch can resume only this single presentation.
+                    // A file write or a desktop dispatch must never be replayed.
+                    values = async {
+                        let p = presentation.as_ref().unwrap();
+                        host.dispatch_presentation(&p.calls).await
+                    }, if presentation.is_some() => {
+                        let p = presentation.take().unwrap();
+                        self.respond(p.calls, p.replies, values);
+                    }
                 }
+                continue;
             }
             queue.extend(std::iter::from_fn(|| script.queued()));
             // Service sibling launches and control messages ahead of
@@ -442,17 +473,32 @@ impl Run {
                 continue;
             };
             let scope = first.scope.clone();
+            if present(&first) {
+                let mut group = vec![first];
+                if queue.front().is_some_and(|c| {
+                    same_group(&scope, &c.scope) && host.pair_presentation(group[0].name, c.name)
+                }) {
+                    group.push(queue.pop_front().unwrap());
+                }
+                let (calls, replies) = self.batch(group);
+                presentation = Some(Presentation {
+                    scope,
+                    calls,
+                    replies,
+                });
+                continue;
+            }
             let mut group = vec![first];
             while group.len() < 4
                 && queue
                     .front()
-                    .is_some_and(|c| !control(c) && same_group(&scope, &c.scope))
+                    .is_some_and(|c| !control(c) && !present(c) && same_group(&scope, &c.scope))
             {
                 group.push(queue.pop_front().unwrap());
             }
             let (batch, replies) = self.batch(group);
             // Keep polling the interpreter and child reports while a
-            // scoped question or desktop action waits. A stop can thus
+            // scoped desktop action waits. A stop can thus
             // interrupt the foreground future without taking the host.
             let values = {
                 let work = host.dispatch_tools(&batch, self.blocked.clone());
@@ -480,7 +526,6 @@ impl Run {
             if let Some(values) = values {
                 self.respond(batch, replies, values);
             } else {
-                host.interrupted_presentation()?;
                 for reply in replies {
                     let _ = reply.send(Err(cancelled()));
                 }

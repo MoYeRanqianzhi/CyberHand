@@ -914,9 +914,12 @@ impl Host {
         Ok(Record::new(id, format!("User guidance{note}: {text}")))
     }
 
-    /// A visual question and its narration in the same turn share one
-    /// reply. Separate tool receipts still match the provider's call IDs.
-    pub(super) async fn present(&mut self, calls: &[ToolCall]) -> Result<Vec<Output>> {
+    pub(super) fn pair_presentation(&self, first: &str, next: &str) -> bool {
+        matches!((first, next), ("show", "speak") | ("speak", "show"))
+            && self.interaction.as_ref().is_some_and(|ui| ui.speech)
+    }
+
+    fn post_presentation(&mut self, calls: &[ToolCall]) -> Result<()> {
         let ui = self
             .interaction
             .as_mut()
@@ -975,7 +978,7 @@ impl Host {
             reply,
             history: Some(history),
         })))?;
-        let pending = PendingPresentation {
+        ui.presentation = Some(PendingPresentation {
             question: wait.then(|| Question {
                 ids: calls.iter().map(|call| call.id.clone()).collect(),
                 options,
@@ -983,8 +986,28 @@ impl Host {
             reply: rx,
             history: receipts,
             recording: None,
-        };
-        let answer = ui.presentation.insert(pending).receive(&mut self.log).await;
+        });
+        Ok(())
+    }
+
+    /// A visual question and its narration share one reply. Only one
+    /// presentation can occupy the foreground. The wait can yield the host
+    /// to a child launch and resume with the original channels and card.
+    pub(super) async fn present(&mut self, calls: &[ToolCall]) -> Result<Vec<Output>> {
+        if self
+            .interaction
+            .as_ref()
+            .is_none_or(|ui| ui.presentation.is_none())
+        {
+            self.post_presentation(calls)?;
+        }
+        let ui = self.interaction.as_mut().expect("interactive presentation");
+        let answer = ui
+            .presentation
+            .as_mut()
+            .unwrap()
+            .receive(&mut self.log)
+            .await;
         let pending = ui.presentation.take().expect("pending presentation");
         let result = if let Some(question) = pending.question {
             if let Some(sharing) = &ui.live_screen {

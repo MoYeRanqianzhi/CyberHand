@@ -756,6 +756,7 @@ async fn harness_workflow_stop_is_scoped_and_releases_slots() -> Result<()> {
 async fn harness_workflow_stop_revokes_a_pending_question_and_keeps_the_request() -> Result<()> {
     use cyberhand::agent::interaction::{Answer, Event, Interaction};
     let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":1}))?;
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let (_, ui) = Interaction::new(false, move |event| {
         match event {
@@ -767,7 +768,10 @@ async fn harness_workflow_stop_revokes_a_pending_question_and_keeps_the_request(
     let run = peer.harness_request(ui)?;
     let model = async {
         let source = r#"
-            const signal = workflow(async w => w.agent({task:"decide"}))
+            const signal = workflow(async w => {
+                const first = await w.agent({task:"decide"})
+                return await w.agent({task:first.message})
+            })
             const question = workflow(async w => {
                 await w.tools.show({text:"pending", wait_for_reply:true})
                 await w.tools.write({path:"not-reached",content:"late"})
@@ -785,7 +789,12 @@ async fn harness_workflow_stop_revokes_a_pending_question_and_keeps_the_request(
             panic!("expected question")
         };
         assert_eq!(old.card.unwrap().text, "pending");
-        worker.handoff("stop").await?;
+        // A question in a sibling group must not prevent a new stage
+        // from using the released slot or cause the card to be posted twice.
+        worker.handoff("review-decision").await?;
+        let reviewer = peer.request().await?;
+        assert!(reviewer.body.to_string().contains("review-decision"));
+        reviewer.handoff("stop").await?;
         assert!(matches!(
             events.recv().await,
             Some(Event::PresentationCancelled)

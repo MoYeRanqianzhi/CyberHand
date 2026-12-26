@@ -438,6 +438,24 @@ impl Host {
         Ok(results)
     }
 
+    // A paired card and narration have one delivery outcome but two
+    // tool calls. Preserve both positions even on a validation error.
+    pub(super) async fn dispatch_presentation(
+        &mut self,
+        group: &[ToolCall],
+    ) -> Vec<Result<Output>> {
+        match self.present(group).await {
+            Ok(results) => results.into_iter().map(Ok).collect(),
+            Err(error) => {
+                let reason = problem(&error);
+                group
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!(reason.clone())))
+                    .collect()
+            }
+        }
+    }
+
     pub(super) async fn dispatch_tools(
         &mut self,
         mut calls: &[ToolCall],
@@ -478,23 +496,11 @@ impl Host {
             } else if matches!(calls[0].name.as_str(), "show" | "speak")
                 && self.interaction.is_some()
             {
-                let pair = calls.get(1).is_some_and(|call| {
-                    matches!(
-                        (calls[0].name.as_str(), call.name.as_str()),
-                        ("show", "speak") | ("speak", "show")
-                    )
-                }) && self.interaction.as_ref().is_some_and(|ui| ui.speech);
+                let pair = calls
+                    .get(1)
+                    .is_some_and(|call| self.pair_presentation(&calls[0].name, &call.name));
                 let group = &calls[..if pair { 2 } else { 1 }];
-                match self.present(group).await {
-                    Ok(results) => results.into_iter().map(Ok).collect(),
-                    Err(error) => {
-                        let reason = problem(&error);
-                        group
-                            .iter()
-                            .map(|_| Err(anyhow::anyhow!(reason.clone())))
-                            .collect()
-                    }
-                }
+                self.dispatch_presentation(group).await
             } else if count == 0 {
                 vec![self.exclusive(&calls[0]).await]
             } else {
