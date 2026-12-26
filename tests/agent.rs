@@ -399,17 +399,23 @@ async fn harness_run_returns_selected_values_and_preserves_authority() -> Result
         let source = r#"
             const rows = (await tools.read({path:args.path})).text.split("\n")
             const count = rows.filter(s => s === "yes").length
-            await tools.write({path:"output.txt",content:String(count)})
-            const [one, two] = await Promise.all([tools.read({path:"output.txt"}), tools.read({path:args.path})])
+            // The read depends on a write issued without a separate await.
+            // A parallel scheduler must preserve that dependency.
+            const [, one, two] = await Promise.all([
+                tools.write({path:"output.txt",content:String(count)}),
+                tools.read({path:"output.txt"}),
+                tools.read({path:args.path})
+            ])
             let denied = false
             try { await tools.write({path:"../outside.txt",content:"oops"}) }
             catch(e) { denied = !!e.error }
             // The interpreter only sees the metadata. Even when it
             // discards that receipt, the model must receive the image.
-            await tools.read({path:"frame.png"})
-            let blocked = false
-            try { await tools.computer_use({observe:"pointer"}) }
-            catch(e) { blocked = e.error.includes("pending media") }
+            const [, blocked] = await Promise.all([
+                tools.read({path:"frame.png"}),
+                tools.computer_use({observe:"pointer"}).then(
+                    () => false, e => e.error.includes("pending media"))
+            ])
             const reply = await tools.show({text:"filtered "+count,wait_for_reply:true,options:["accept"]})
             return [one.text, two.text.length, denied, blocked, reply.answer, typeof tools.run,
               typeof tools.shell, typeof tools.speak, typeof tools.subagent, typeof workflow]
@@ -511,6 +517,29 @@ async fn harness_run_can_be_stopped_while_js_is_computing() -> Result<()> {
     Ok(())
 }
 
+// A registered job may still be waiting for a lease. Synchronize on the
+// journal so a stop really interrupts an action after a known prefix.
+async fn wait_for_direct_actions(peer: &Peer, count: usize) -> Result<()> {
+    let sessions = peer.root.path().join("sessions");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(entries) = fs::read_dir(&sessions)
+                && entries.flatten().any(|e| {
+                    let path = e.path();
+                    path.extension().is_some_and(|s| s == "jsonl")
+                        && fs::read_to_string(path)
+                            .is_ok_and(|s| s.matches(r#""role":"direct""#).count() == count)
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires an idle desktop for the stop listener and the input lease"]
 async fn harness_run_retains_the_completed_prefix_of_an_interrupted_batch() -> Result<()> {
@@ -533,25 +562,7 @@ async fn harness_run_retains_the_completed_prefix_of_an_interrupted_batch() -> R
         "#}),
             )])
             .await?;
-        // Synchronize on a durable action in the second batch, not a
-        // scheduling delay or a registry entry created before dispatch.
-        let sessions = peer.root.path().join("sessions");
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(entries) = fs::read_dir(&sessions)
-                    && entries.flatten().any(|e| {
-                        let path = e.path();
-                        path.extension().is_some_and(|s| s == "jsonl")
-                            && fs::read_to_string(path)
-                                .is_ok_and(|s| s.matches(r#""role":"direct""#).count() == 2)
-                    })
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        wait_for_direct_actions(&peer, 2).await?;
         let task = control
             .tasks()
             .into_iter()
@@ -588,6 +599,56 @@ async fn harness_run_retains_the_completed_prefix_of_an_interrupted_batch() -> R
     let (result, _) = tokio::try_join!(run, model)?;
     let log = peer.history(&result)?;
     assert!(log.contains(r#"\"partial\":true"#), "{log}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an idle desktop for the stop listener and the input lease"]
+async fn workflow_can_stop_a_sibling_mid_batch_then_reuse_the_pointer() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.write(
+        "config.json",
+        json!({"agent":{"model":"local/main","max_subagents":1},"cursor":{"enabled":false}}),
+    )?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let code = r#"
+            const decision = workflow(async w => {
+                const first = await w.agent({task:"inspect"})
+                return await w.agent({task:first.message})
+            })
+            const desktop = workflow(async w => {
+                await w.tools.computer_use({actions:[{type:"wait",ms:0},{type:"wait",ms:10000}]})
+                await w.tools.write({path:"late",content:"no"})
+                return {status:"finished"}
+            })
+            if ((await decision.wait()).message === "stop") await desktop.stop()
+            const again = await tools.computer_use({actions:[{type:"wait",ms:0}]})
+            return [(await desktop.wait()).status, again.status]
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":code}))])
+            .await?;
+        let first = peer.request().await?;
+        wait_for_direct_actions(&peer, 1).await?;
+        // The second stage needs both the slot and access to the parent
+        // journal while a separate workflow still holds the input lease.
+        first.handoff("decide now").await?;
+        let review = timeout(Duration::from_secs(5), peer.request()).await??;
+        assert!(review.body.to_string().contains("decide now"));
+        review.handoff("stop").await?;
+        let parent = peer.request().await?;
+        let out = parent.last()?;
+        assert_eq!(out["result"], json!(["cancelled", "ok"]), "{out}");
+        assert_eq!(out["calls"], 4);
+        assert_eq!(out["executed"], 2);
+        assert_eq!(out["partial"], true);
+        assert!(!parent.workspace().join("late").exists());
+        assert!(control.tasks().is_empty());
+        parent.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
     Ok(())
 }
 

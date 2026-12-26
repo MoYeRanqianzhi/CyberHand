@@ -5,8 +5,13 @@ use crate::config::FileAccess;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::{Runtime, schedule};
 use cyberhand_model_api::{Tool, ToolCall};
+use futures_util::future::LocalBoxFuture;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
+
+/// Foreground work owns the minimum inputs it needs across I/O. Keeping
+/// the journal outside the future lets a script record child activity.
+pub(super) type Work = LocalBoxFuture<'static, Result<Vec<Result<Output>>>>;
 
 /// The transport has already checked that every call is a JSON object.
 /// Keep typed field errors local. Parser messages can quote command
@@ -456,7 +461,73 @@ impl Host {
         }
     }
 
-    pub(super) async fn dispatch_tools(
+    /// Start one contiguous group. Reserve desktop conflicts in call order
+    /// and stop at a screenshot so later actions see the pending image.
+    /// Presentation and model-only controls keep their own reply channels.
+    pub(super) fn begin_tools(
+        &mut self,
+        calls: &[ToolCall],
+        blocked: Rc<Cell<bool>>,
+    ) -> Option<Work> {
+        let first = &calls[0];
+        let desktop = |c: &ToolCall| matches!(c.name.as_str(), "computer_use" | "computer_exec");
+        if desktop(first) {
+            let mut jobs = Vec::new();
+            for call in calls.iter().take(4).take_while(|c| desktop(c)) {
+                let job = self.desktop(call, blocked.clone());
+                let ends_group = matches!(job, Ok((_, true)));
+                jobs.push(job);
+                if ends_group {
+                    break;
+                }
+            }
+            return Some(Box::pin(async move {
+                Ok(futures_util::future::join_all(
+                    jobs.into_iter()
+                        .map(|job| async { Ok(job?.0.result().await) }),
+                )
+                .await)
+            }));
+        }
+        if first.name == "annotate" {
+            let edits = self.annotate(arguments(first));
+            return Some(Box::pin(async move { Ok(vec![edits.await]) }));
+        }
+        // File writes depend on all earlier file operations. Web tools
+        // can overlap them. Each operation keeps the original agent's
+        // permissions and checks for takeover when its dependencies clear.
+        let jobs: Vec<_> = calls
+            .iter()
+            .take(4)
+            .map_while(|call| {
+                let file_write = match call.name.as_str() {
+                    "webfetch" | "websearch" => None,
+                    "read" => Some(false),
+                    "write" | "edit" => Some(true),
+                    _ => return None,
+                };
+                Some((file_write, self.independent(call)))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return None;
+        }
+        let env = self.env.clone();
+        Some(Box::pin(schedule(
+            jobs,
+            4,
+            |a, b| a.0.zip(b.0).is_some_and(|(x, y)| x || y),
+            move |_, (_, work)| {
+                let stopped = env.user_stopped();
+                async move {
+                    ensure!(!stopped, "user_stop");
+                    Ok(work.await)
+                }
+            },
+        )))
+    }
+
+    async fn dispatch_tools(
         &mut self,
         mut calls: &[ToolCall],
         input_blocked: Rc<Cell<bool>>,
@@ -464,85 +535,56 @@ impl Host {
         let mut results = Vec::with_capacity(calls.len());
         while !calls.is_empty() {
             self.check()?;
-            let count = calls
-                .iter()
-                .take_while(|c| {
-                    matches!(
-                        c.name.as_str(),
-                        "webfetch" | "websearch" | "read" | "write" | "edit"
-                    )
-                })
-                .count()
-                .min(4);
-            let desktop =
-                |call: &ToolCall| matches!(call.name.as_str(), "computer_use" | "computer_exec");
-            let group = if desktop(&calls[0]) {
-                // Allocate journals and reserve conflicts in provider order.
-                // Only the work overlaps. Media and receipts keep that order.
-                let mut jobs = Vec::new();
-                for call in calls.iter().take(4).take_while(|c| desktop(c)) {
-                    let job = self.desktop(call, input_blocked.clone());
-                    let ends_group = matches!(job, Ok((_, true)));
-                    jobs.push(job);
-                    if ends_group {
-                        break;
-                    }
-                }
-                futures_util::future::join_all(
-                    jobs.into_iter()
-                        .map(|job| async { Ok(job?.0.result().await) }),
-                )
-                .await
+            let mut group = if let Some(work) = self.begin_tools(calls, input_blocked.clone()) {
+                work.await?
             } else if matches!(calls[0].name.as_str(), "show" | "speak")
                 && self.interaction.is_some()
             {
                 let pair = calls
                     .get(1)
                     .is_some_and(|call| self.pair_presentation(&calls[0].name, &call.name));
-                let group = &calls[..if pair { 2 } else { 1 }];
-                self.dispatch_presentation(group).await
-            } else if count == 0 {
-                vec![self.exclusive(&calls[0]).await]
+                self.dispatch_presentation(&calls[..if pair { 2 } else { 1 }])
+                    .await
             } else {
-                let file = |c: &&ToolCall| matches!(c.name.as_str(), "read" | "write" | "edit");
-                schedule(
-                    calls[..count].iter().collect(),
-                    4,
-                    |a, b| file(a) && file(b) && (a.name != "read" || b.name != "read"),
-                    async |_, call| {
-                        self.check()?;
-                        Ok(self.independent(call).await)
-                    },
-                )
-                .await?
+                vec![self.exclusive(&calls[0]).await]
             };
-            self.check()?;
-            let (handled, rest) = calls.split_at(group.len());
-            calls = rest;
-            for (call, mut result) in handled.iter().zip(group) {
-                if let Ok(out) = &mut result {
-                    // Attribute public retrieval even if a script returns
-                    // only the filtered data and omits the original URLs.
-                    if matches!(call.name.as_str(), "websearch" | "webfetch") {
-                        for row in out.data["results"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .chain(std::iter::once(&out.data))
-                        {
-                            if let Some(url) = row["url"].as_str()
-                                && self.sources.len() < 128
-                            {
-                                self.sources.insert(url.to_owned());
-                            }
-                        }
-                    }
-                    self.receive_media(out).await;
-                }
-                results.push(result);
-            }
+            self.finish_tools(calls, &mut group).await?;
+            calls = &calls[group.len()..];
+            results.extend(group);
         }
         Ok(results)
+    }
+
+    /// Side channels belong to the conversation even if a script keeps
+    /// only one field from the corresponding JSON result.
+    pub(super) async fn finish_tools(
+        &mut self,
+        calls: &[ToolCall],
+        group: &mut [Result<Output>],
+    ) -> Result<()> {
+        self.check()?;
+        for (call, result) in calls.iter().zip(group) {
+            if let Ok(out) = result {
+                // Attribute public retrieval even if a script returns
+                // only the filtered data and omits the original URLs.
+                if matches!(call.name.as_str(), "websearch" | "webfetch") {
+                    for row in out.data["results"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(std::iter::once(&out.data))
+                    {
+                        if let Some(url) = row["url"].as_str()
+                            && self.sources.len() < 128
+                        {
+                            self.sources.insert(url.to_owned());
+                        }
+                    }
+                }
+                self.receive_media(out).await;
+            }
+        }
+        Ok(())
     }
 
     // Completed background observations share a single budget with this
@@ -639,7 +681,6 @@ impl Host {
         };
         let env = &self.env;
         match call.name.as_str() {
-            "annotate" => self.annotate(args).await,
             "subagent" if env.config.agent.max_subagents > 0 => self.child(&call.id, args),
             "wait" => self.wait(args).await,
             "stop" => self.stop(args).await,
@@ -667,34 +708,36 @@ impl Host {
         }
     }
 
-    async fn independent(&self, call: &ToolCall) -> Result<Output> {
-        let args = arguments(call)?;
-        let env = &self.env;
-        match call.name.as_str() {
-            "webfetch" => {
-                self.pages
-                    .fetch(env.config.agent.fetch.as_ref(), &args)
-                    .await
+    fn independent(&self, call: &ToolCall) -> impl Future<Output = Result<Output>> + use<> {
+        let args = arguments(call);
+        let name = call.name.clone();
+        let env = self.env.clone();
+        let pages = self.pages.clone();
+        let search = self.setup().external_search();
+        let log = self.log.log_path().to_owned();
+        async move {
+            let args = args?;
+            match name.as_str() {
+                "webfetch" => pages.fetch(env.config.agent.fetch.as_ref(), &args).await,
+                "websearch" if search => {
+                    web::search(env.config.agent.search.as_ref().unwrap(), &args).await
+                }
+                "read" => {
+                    // A blocked filesystem must not stall model streams or stop
+                    // handling. Only read-only work may outlive cancellation.
+                    let root = env.root.clone();
+                    let skills = env.skills.clone();
+                    let access = env.config.agent.file_access;
+                    tokio::task::spawn_blocking(move || {
+                        files::read(&root, access, &log, &skills, &args)
+                    })
+                    .await?
+                }
+                "edit" | "write" => {
+                    files::write(&env.root, env.config.agent.file_access, &name, &args)
+                }
+                _ => bail!("Search unavailable as a local tool. Use a listed retrieval tool."),
             }
-            "websearch" if self.setup().external_search() => {
-                web::search(env.config.agent.search.as_ref().unwrap(), &args).await
-            }
-            "read" => {
-                // A blocked filesystem must not stall model streams or stop
-                // handling. Only read-only work may outlive cancellation.
-                let root = env.root.clone();
-                let skills = env.skills.clone();
-                let log = self.log.log_path().to_owned();
-                let access = env.config.agent.file_access;
-                tokio::task::spawn_blocking(move || {
-                    files::read(&root, access, &log, &skills, &args)
-                })
-                .await?
-            }
-            "edit" | "write" => {
-                files::write(&env.root, env.config.agent.file_access, &call.name, &args)
-            }
-            _ => bail!("Search unavailable as a local tool. Use a listed retrieval tool."),
         }
     }
 }

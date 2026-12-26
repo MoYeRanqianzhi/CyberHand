@@ -288,7 +288,9 @@ struct Host {
     started: Instant,
     pointers: BTreeMap<String, String>,
     mcp: BTreeMap<String, mcp::Connection>,
-    pages: web::Pages,
+    // An in-flight retrieval can outlive a borrow of the host. Its page
+    // cursor still belongs only to this agent and this request.
+    pages: Rc<web::Pages>,
     notices: Vec<String>,
     sources: BTreeSet<String>,
     request_id: u64,
@@ -318,7 +320,7 @@ impl Host {
             guidance: None,
             inbox: None,
             mcp: BTreeMap::new(),
-            pages: web::Pages::default(),
+            pages: Rc::default(),
             notices: vec![],
             sources: BTreeSet::new(),
             next_media: vec![],

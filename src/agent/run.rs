@@ -120,13 +120,16 @@ struct Child {
     stopper: Option<Reply>,
 }
 
-// A presentation can wait for a person indefinitely. Keep its position
-// in the foreground queue while unrelated children finish or start new
-// stages. The actual answer and playback channels live on Interaction.
-struct Presentation {
+// Preserve the single foreground queue without borrowing the parent
+// journal during I/O or a user question. A sibling workflow may need a
+// second child to decide whether to stop this work.
+struct Pending {
     scope: Option<Arc<Scope>>,
     calls: Vec<ToolCall>,
     replies: Vec<Reply>,
+    // Presentations keep their channels on Interaction. All other tools
+    // retain the same future across polls to avoid replaying any effects.
+    work: Option<tools::Work>,
 }
 
 fn same_group(a: &Option<Arc<Scope>>, b: &Option<Arc<Scope>>) -> bool {
@@ -397,7 +400,7 @@ impl Run {
         let env = host.env.clone();
         let mut queue = VecDeque::<Call>::new();
         let mut waiting = VecDeque::<Call>::new();
-        let mut presentation: Option<Presentation> = None;
+        let mut pending: Option<Pending> = None;
         let launch =
             |c: &Call| c.name == "agent" || (c.name == "subagent" && c.args["action"] != "send");
         let control = |c: &Call| matches!(c.name, "agent" | "subagent" | "wait" | "stop" | "close");
@@ -414,17 +417,23 @@ impl Run {
             }) {
                 queue.push_front(ready);
             }
-            if presentation
+            if pending
                 .as_ref()
                 .and_then(|p| p.scope.as_ref())
                 .is_some_and(|s| s.closed())
             {
-                host.interrupted_presentation()?;
-                for reply in presentation.take().unwrap().replies {
+                let p = pending.take().unwrap();
+                if let Some(jobs) = p.work {
+                    drop(jobs);
+                    host.script_context.as_mut().unwrap().drain().await;
+                } else {
+                    host.interrupted_presentation()?;
+                }
+                for reply in p.replies {
                     let _ = reply.send(Err(cancelled()));
                 }
             }
-            if queue.is_empty() || presentation.is_some() && !queue.iter().any(control) {
+            if queue.is_empty() || pending.is_some() && !queue.iter().any(control) {
                 tokio::select! {
                     biased;
                     event = script.next() => match event {
@@ -433,14 +442,31 @@ impl Run {
                     },
                     _ = self.completed() => (),
                     _ = env.subagent_available.notified(), if !waiting.is_empty() => (),
-                    // This branch can resume only this single presentation.
-                    // A file write or a desktop dispatch must never be replayed.
                     values = async {
-                        let p = presentation.as_ref().unwrap();
-                        host.dispatch_presentation(&p.calls).await
-                    }, if presentation.is_some() => {
-                        let p = presentation.take().unwrap();
-                        self.respond(p.calls, p.replies, values);
+                        let p = pending.as_mut().unwrap();
+                        match &mut p.work {
+                            Some(jobs) => jobs.await,
+                            None => Ok(host.dispatch_presentation(&p.calls).await),
+                        }
+                    }, if pending.is_some() => {
+                        let mut p = pending.take().unwrap();
+                        let mut values = values?;
+                        host.script_context.as_mut().unwrap().drain().await;
+                        host.finish_tools(&p.calls, &mut values).await?;
+                        p.respond(values);
+                        // A screenshot or a different kind of operation
+                        // ends one group. Recheck the scope before starting
+                        // the suffix with the updated media and input state.
+                        if !p.calls.is_empty() {
+                            if p.scope.as_ref().is_some_and(|s| s.closed()) {
+                                for reply in p.replies {
+                                    let _ = reply.send(Err(cancelled()));
+                                }
+                            } else {
+                                p.work = host.begin_tools(&p.calls, self.blocked.clone());
+                                pending = Some(p);
+                            }
+                        }
                     }
                 }
                 continue;
@@ -473,61 +499,30 @@ impl Run {
                 continue;
             };
             let scope = first.scope.clone();
-            if present(&first) {
-                let mut group = vec![first];
+            let mut group = vec![first];
+            if present(&group[0]) {
                 if let Some(partner) = queue.pop_front_if(|c| {
                     same_group(&scope, &c.scope) && host.pair_presentation(group[0].name, c.name)
                 }) {
                     group.push(partner);
                 }
-                let (calls, replies) = self.batch(group);
-                presentation = Some(Presentation {
+            } else {
+                while group.len() < 4
+                    && let Some(next) = queue.pop_front_if(|c| {
+                        !control(c) && !present(c) && same_group(&scope, &c.scope)
+                    })
+                {
+                    group.push(next);
+                }
+            }
+            let (calls, replies) = self.batch(group);
+            if !calls.is_empty() {
+                pending = Some(Pending {
                     scope,
+                    work: host.begin_tools(&calls, self.blocked.clone()),
                     calls,
                     replies,
                 });
-                continue;
-            }
-            let mut group = vec![first];
-            while group.len() < 4
-                && let Some(next) = queue
-                    .pop_front_if(|c| !control(c) && !present(c) && same_group(&scope, &c.scope))
-            {
-                group.push(next);
-            }
-            let (batch, replies) = self.batch(group);
-            // Keep polling the interpreter and child reports while a
-            // scoped desktop action waits. A stop can thus
-            // interrupt the foreground future without taking the host.
-            let values = {
-                let work = host.dispatch_tools(&batch, self.blocked.clone());
-                tokio::pin!(work);
-                loop {
-                    if scope.as_ref().is_some_and(|s| s.closed()) {
-                        break None;
-                    }
-                    tokio::select! {
-                        biased;
-                        event = script.next() => match event {
-                            Event::Done(value) => return value,
-                            Event::Call(call) if call.name == "close" && !same_group(&scope, &call.scope) => {
-                                self.close(call, &mut queue, &mut waiting).await;
-                            }
-                            Event::Call(call) if control(&call) && !launch(&call) && call.name != "close" => self.control(call),
-                            Event::Call(call) => queue.push_back(call),
-                        },
-                        _ = self.completed() => (),
-                        result = &mut work => break Some(result?),
-                    }
-                }
-            };
-            host.script_context.as_mut().unwrap().drain().await;
-            if let Some(values) = values {
-                self.respond(batch, replies, values);
-            } else {
-                for reply in replies {
-                    let _ = reply.send(Err(cancelled()));
-                }
             }
         }
     }
@@ -554,11 +549,19 @@ impl Run {
         }
         (batch, replies)
     }
+}
 
+impl Pending {
     // Responses are transient, including errors. Deliver media via
     // the normal model channel, never as unbounded JS byte arrays.
-    fn respond(&mut self, batch: Vec<ToolCall>, replies: Vec<Reply>, values: Vec<Result<Output>>) {
-        for ((value, call), reply) in values.into_iter().zip(batch).zip(replies) {
+    fn respond(&mut self, values: Vec<Result<Output>>) {
+        let n = values.len();
+        debug_assert!(n > 0);
+        for ((value, call), reply) in values
+            .into_iter()
+            .zip(self.calls.drain(..n))
+            .zip(self.replies.drain(..n))
+        {
             let data = match value {
                 Ok(output) => output.data,
                 Err(error) if matches!(call.name.as_str(), "computer_use" | "computer_exec") => {
