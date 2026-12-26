@@ -569,6 +569,36 @@ def run(env, palette):
     return [x["cursor_color"] for x in done]
 
 
+def exercise_script(env):
+    """Find, edit and verify a field using only the interpreter's desktop API."""
+    text = 'Script "汉字" & data'
+    script = """
+        const listed = await tools.computer_use({app:args.title, observe:"list-windows"})
+        const windows = listed.data[0].windows.filter(w => w.title === args.title)
+        if (windows.length !== 1) throw Error("expected the test window")
+        const window_id = windows[0].id
+        const act = actions => tools.computer_use({window_id, actions})
+        const found = await act([{type:"find", role:"textfield"}])
+        const nodes = found.data[0].nodes
+        if (nodes.length !== 1) throw Error("expected one field")
+        const ref = nodes[0].ref_id
+        await act([{type:"set-value", ref, text:args.text}])
+        const read = await act([{type:"read", ref}])
+        return {ref, value:read.data[0].node.value}
+    """
+    proc = subprocess.run([binary, "run", "--no-cursor", "--file", "-", "--args",
+                           json.dumps(dict(title=title, text=text))],
+                          input=script.encode(), env=env, capture_output=True, timeout=30,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    receipt = json.loads(proc.stdout)
+    assert proc.returncode == 0 and receipt["status"] == "ok", receipt
+    assert receipt["calls"] == receipt["executed"] == 4, receipt
+    assert receipt["result"]["value"] == text
+    # A fresh process must also be able to resolve the script's last
+    # reference. Preserve the field contents for the modal window checks.
+    return receipt["session"], receipt["result"]["ref"], text
+
+
 def details():
     """Create a second, overlapping window only for the control tests."""
     if os.name == "nt":
@@ -786,6 +816,12 @@ if __name__ == "__main__":
             settle()
             assert not locations(pair) and checked() == [True, True]
             assert state() == initial
+
+        if not daemon:
+            session, ref, text = responsive(exercise_script, env)
+            assert field_value() == text and state() == initial
+            responsive(caller(env), "--session", session, "--no-cursor", "set-value", ref, field_text)
+            assert field_value() == field_text and state() == initial
 
         # Keep a verified ref across the transition. Modality must block
         # updates to the original window, even if the old field still

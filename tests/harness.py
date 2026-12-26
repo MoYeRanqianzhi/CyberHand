@@ -483,6 +483,56 @@ class Question(BaseHTTPRequestHandler):
         self.wfile.write(result)
 
 
+def exercise_run(control, pending):
+    """Cancel a workflow question, then a whole script, in the real editor."""
+    def question(text):
+        def ready():
+            if control("status")["waiting_for_reply"]:
+                card = control("question")
+                if card["text"] == text:
+                    return card["id"]
+        return until(ready, "missing question " + text)
+
+    def result():
+        turn = pending.get(timeout=12)
+        data = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
+                    if m["role"] == "tool")
+        assert data["tool"] == "run" and not control("tasks")["tasks"], data
+        return turn, data
+
+    control("send", "Exercise workflow cancellation")
+    turn = pending.get(timeout=12)
+    turn.call("run", code="""
+        const decision = workflow(async w => w.agent({task:"decide"}))
+        const card = workflow(async w => w.tools.show({text:"First",wait_for_reply:true}))
+        if ((await decision.wait()).message === "change") await card.stop()
+        return (await tools.show({text:"Replacement",wait_for_reply:true})).answer
+    """)
+    child = pending.get(timeout=12)
+    first = question("First")
+    tasks = control("tasks")["tasks"]
+    parent, = [t for t in tasks if t["tool"] == "run"]
+    worker, = [t for t in tasks if t["tool"] == "subagent"]
+    assert worker["parent"] == parent["id"] and not parent["background"]
+    child.finish("change")
+    second = question("Replacement")
+    assert second != first
+    control("answer", first, "late", error="stale_question")
+    control("answer", second, "received")
+    turn, data = result()
+    assert data["result"] == "received" and data["id"] == parent["id"], data
+    turn.call("run", code='return await tools.show({text:"Stop me",wait_for_reply:true})')
+    question("Stop me")
+    script, = control("tasks")["tasks"]
+    control("stop", script["id"])
+    turn, data = result()
+    assert data["status"] == "cancelled" and data["id"] == script["id"], data
+    control("question", error="no_question")
+    assert not control("status")["waiting_for_reply"]
+    turn.finish("stopped only the script")
+    log(run="workflow stop, question replacement, task tree and individual stop")
+
+
 def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
@@ -1331,6 +1381,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         turn.finish("file manager")
         settled()
         log(remote_input="draft, send, attachments, steering, answers and stale IDs")
+        exercise_run(control, server.pending)
+        settled()
 
         # Nothing edits the line between an attachment arriving while
         # hidden and sampling the card. A placeholder can have the right

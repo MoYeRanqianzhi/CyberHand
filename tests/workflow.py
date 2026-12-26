@@ -6,8 +6,10 @@ control and typing into it. No real applications or models are required.
 """
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as c
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -177,6 +179,49 @@ def exercise(ui, root, pool):
         assert resumed["data"]["node"]["value"] == start + suffix
         assert call(launch, *controls, "set-value", ref, "verified")["session"] == sid
         wait(lambda: ui.field_value() == "verified", "resumed edit")
+        if os.name != "nt":
+            # Only the disposable X server permits a script to click, type
+            # and paint without an independent foreground check in between.
+            # Read a reference from the earlier process before using pixels.
+            script = """
+                const use = tools.computer_use
+                const read = async () => (await use({window_id:args.id,
+                    actions:[{type:"read",ref:args.ref}]})).data[0].node
+                const box = (await read()).bounds
+                const at = [Math.floor(box.x + box.width/2), Math.floor(box.y + box.height/2)]
+                const region = {at:[10,10],size:[64,64]}
+                const before = await use({actions:[
+                    {type:"click",at}, {type:"press",key:"end"}, {type:"text",text:"!"}
+                ],observe:"screenshot",region})
+                await tools.annotate({edits:[
+                    {type:"image",screenshot:true,points:[[100,100]]},
+                    {type:"rect",points:[[12,12],[70,70]],color:"#e42138",fill:true}
+                ]})
+                const list = await tools.annotate({edits:[{type:"list"}]})
+                const after = await use({observe:"screenshot",region})
+                return [(await read()).value, list.stroke_count, before.path, after.path]
+            """
+            command = [ui.binary, "run", "--no-cursor", *task, "--args",
+                       json.dumps(dict(id=target["id"], ref=ref)), script]
+            run = pool.submit(subprocess.run, command, capture_output=True, env=env, timeout=20)
+            wait(run.done, "scripted form edit and annotated screenshot")
+            proc = run.result()
+            output = json.loads(proc.stdout)
+            assert proc.returncode == 0 and output["session"] == sid, output
+            assert output["calls"] == 6 and output["executed"] == 7, output
+            value, strokes, before, after = output["result"]
+            assert value == ui.field_value() == "verified!" and strokes == 2
+            assert before != after
+            with Image.open(before) as original, Image.open(after) as painted:
+                assert original.size == painted.size == (64, 64)
+                pixel = painted.getpixel((32, 32))
+                assert pixel != original.getpixel((32, 32))
+                assert max(abs(a-b) for a, b in zip(pixel, (228, 33, 56))) < 8, pixel
+            # CLI ink belongs to this interpreter only. A new process sees
+            # the same background as the first crop after the script exits.
+            shot = call(launch, *task, "--no-cursor", "screenshot", "--region", 10, 10, 64, 64)
+            with Image.open(shot["path"]) as clean:
+                assert clean.getpixel((32, 32)) != pixel
         log = base.with_suffix(".jsonl").read_text(encoding="utf-8")
         assert all(value not in log for value in (start, suffix, ui.title))
         assert len(list(base.parent.glob("*.jsonl"))) == 1
