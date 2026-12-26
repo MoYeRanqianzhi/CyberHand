@@ -30,6 +30,8 @@ cargo run --release --locked -p cyberhand-harness
 
 **登录后隐藏待命**　用 `cyberhand-harness --background` 启动，后台待命时不创建绘图设备。单击托盘图标或再次启动程序即可唤出浮窗，Windows 与 X11 上还可以按 **Alt+X**。在 Windows 上从后台进程唤出时，系统可能仍把键盘焦点留给原来的应用，此时点击输入框或按唤醒键即可输入。
 
+同一桌面只运行一个常驻实例。再次启动和发送控制命令时，请使用相同的 `CYBERHAND_HOME`。目录不一致时会提示无法连接，并保持原窗口的状态。要切换目录，请先退出原实例。
+
 **Linux 环境**　支持原生 Wayland 与 X11，需要可用的 Vulkan 或 OpenGL ES 驱动，以及所用语言的字体。X11 另需 XKB 键盘库，精简的 Debian 或 Ubuntu 桌面可能要补装 `libxkbcommon-x11-0`。托盘通过 StatusNotifierItem 注册，桌面面板可以借助 DBusMenu 绘制菜单；没有托盘时，也能通过指令操作。
 
 ### Wayland 上的授权

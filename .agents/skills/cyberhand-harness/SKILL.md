@@ -8,6 +8,8 @@ license: MIT
 
 Use `cyberhand-harness status` to inspect the running instance and `cyberhand-harness reload` after editing settings. Both return JSON without opening a window. If the app is stopped, launch `cyberhand-harness` or start hidden with `cyberhand-harness --background`. Use the tray or launch again to open the editor. On Windows and X11 you can also press Alt+X and drag the left pointer to move the editor. On Wayland the compositor places the window.
 
+Use the same `CYBERHAND_HOME` for startup and control commands. Only one instance owns a desktop. To change homes, exit the running instance first.
+
 On Wayland, Harness requests screen and input access once at startup, even in the background. Select the intended monitor if prompted. Check `/status` for access. After cancellation or revocation, text chat still works. Use `/quit` and relaunch to request access again.
 
 Inside Harness, use `read` on the listed guide and resolve links under `builtin://cyberhand-harness/`, for example `builtin://cyberhand-harness/references/editor.md`. A configured local guide uses its own directory.

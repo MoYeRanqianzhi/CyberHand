@@ -2810,18 +2810,6 @@ impl ApplicationHandler<Event> for App {
                 }
                 Some(Command::Show)
             }
-            #[cfg(target_os = "linux")]
-            Event::RecallLost => {
-                self.controls.available = false;
-                if let Some(v) = &mut self.preview
-                    && (v.input.command().is_some() || v.picker.line.is_some())
-                {
-                    v.panel.source = None;
-                    v.refresh_picker(&self.controls);
-                    v.window.request_redraw();
-                }
-                self.preview.is_none().then_some(Command::Show)
-            }
             Event::Popup(x, y) => {
                 if let Some(editor) = &self.user_voice {
                     let _ = editor.focus();
@@ -3007,7 +2995,7 @@ pub fn run() -> Result<()> {
     }
     let tray = match Tray::start(events.create_proxy()) {
         Ok(Some(tray)) => Some(tray),
-        Ok(None) => return Ok(()),
+        Ok(None) => return remote::recall(),
         Err(error) => {
             eprintln!("Tray unavailable: {error}");
             None
@@ -3021,16 +3009,14 @@ pub fn run() -> Result<()> {
     app.engine.proxy = Some(events.create_proxy());
     #[cfg(target_os = "linux")]
     if wayland() {
-        // Tray::start has already redirected a second launch to the
-        // running instance. Only the owner may open a consent dialog.
+        // Only the desktop owner may open a consent dialog.
         app.engine.wayland_access =
             Some(cyberhand_computer_use::desktop::WaylandAccess::request()?);
         if let Err(e) = app.clipboard.connect(events.owned_display_handle()) {
             eprintln!("Wayland clipboard unavailable: {e:#}");
         }
     }
-    // A second launch can recall the editor via the Windows owner HWND
-    // or the Linux session bus even when no shell hosts tray icons.
+    // Only park the editor if it can be recalled without a panel.
     app.controls.available = app.tray.is_some();
     // Until the first successful registration no shortcut is active.
     app.controls.app.wake = None;
@@ -3038,6 +3024,7 @@ pub fn run() -> Result<()> {
     let _ = app.reload();
     let _server = remote::Server::start(events.create_proxy(), app.engine.annotations.clone())
         .map_err(|e| {
+            app.controls.available = false;
             eprintln!("Harness control unavailable: {e:#}");
         });
     events.run_app(&mut app)?;

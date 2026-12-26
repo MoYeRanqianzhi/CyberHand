@@ -38,6 +38,9 @@ const PATH: &str = "/MenuBar";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub struct Tray {
+    // The socket name reserves this desktop across bus and panel
+    // restarts. It never accepts activation requests or carries data.
+    _owner: UnixListener,
     proxy: EventLoopProxy<Event>,
     listener: Option<shortcut::Listener>,
     latest: Arc<Mutex<Option<Menu>>>,
@@ -56,6 +59,13 @@ impl Tray {
             cyberhand_computer_use::ipc::x11_display().hash(&mut hash);
         }
         let service = format!("org.cyberhand.Harness.x{:x}", hash.finish());
+        let uid = rustix::process::geteuid().as_raw();
+        let address = SocketAddr::from_abstract_name(format!("{service}.{uid}").as_bytes())?;
+        let owner = match UnixListener::bind_addr(&address) {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let address = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
         let Some(mut channel) = address
             .split(';')
@@ -63,15 +73,19 @@ impl Tray {
             .then(|| Channel::get_private(BusType::Session).ok())
             .flatten()
         else {
-            return Self::without_bus(&service, proxy);
+            return Ok(Some(Self {
+                _owner: owner,
+                proxy,
+                listener: None,
+                latest: Arc::default(),
+                wake: None,
+            }));
         };
         channel.set_watch_enabled(true);
         let conn = Connection::from(channel);
         if conn.request_name(service.as_str(), false, false, true)?
             != RequestNameReply::PrimaryOwner
         {
-            let target = conn.with_proxy(service, ITEM, Duration::from_secs(3));
-            target.method_call::<(), _, _, _>(SNI, "Activate", (0i32, 0i32))?;
             return Ok(None);
         }
         conn.add_match_no_cb(&format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{WATCHER}'"))?;
@@ -83,57 +97,15 @@ impl Tray {
         thread::Builder::new().name("panel".into()).spawn(move || {
             if let Err(e) = serve(conn, read, inbox, &proxy) {
                 eprintln!("Desktop panel disconnected: {e}");
-                let _ = proxy.send_event(Event::RecallLost);
             }
         })?;
         // Activation is available whether or not a panel owns the watcher.
         Ok(Some(Self {
+            _owner: owner,
             proxy: events,
             listener: None,
             latest,
             wake: Some(wake),
-        }))
-    }
-
-    // A Linux abstract socket is automatically released at process exit.
-    // Both ends check kernel-supplied credentials. Connecting can only show
-    // the window, it never transports a path, a command or a draft.
-    fn without_bus(name: &str, proxy: EventLoopProxy<Event>) -> Result<Option<Self>> {
-        use rustix::{net::sockopt::socket_peercred, process::geteuid};
-        let uid = geteuid();
-        let address =
-            SocketAddr::from_abstract_name(format!("{name}.{}", uid.as_raw()).as_bytes())?;
-        let listener = match UnixListener::bind_addr(&address) {
-            Ok(socket) => socket,
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                let socket = UnixStream::connect_addr(&address)?;
-                ensure!(
-                    socket_peercred(&socket)?.uid == uid,
-                    "different desktop owner"
-                );
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let events = proxy.clone();
-        thread::Builder::new()
-            .name("recall".into())
-            .spawn(move || {
-                for client in listener.incoming() {
-                    let Ok(client) = client else { break };
-                    if socket_peercred(&client).is_ok_and(|peer| peer.uid == uid)
-                        && proxy.send_event(Event::Invoke(Command::Show)).is_err()
-                    {
-                        return;
-                    }
-                }
-                let _ = proxy.send_event(Event::RecallLost);
-            })?;
-        Ok(Some(Self {
-            proxy: events,
-            listener: None,
-            latest: Arc::default(),
-            wake: None,
         }))
     }
 

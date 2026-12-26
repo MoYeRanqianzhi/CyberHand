@@ -96,6 +96,20 @@ fn resident_rejoins_a_restarted_status_notifier_watcher() -> Result<()> {
     let mut child = app("--background").spawn()?;
     let check = || -> Result<()> {
         let sender = registration(&conn)?;
+        // A panel activation belongs to this desktop. A second launch
+        // also has a configuration identity and must not reveal another
+        // home's parked editor, even on the same session bus.
+        let mismatch = app("--background")
+            .env("CYBERHAND_HOME", home.path().join("other"))
+            .output()?;
+        ensure!(!mismatch.status.success());
+        ensure!(String::from_utf8_lossy(&mismatch.stderr).contains("CYBERHAND_HOME"));
+        let hidden: Value = serde_json::from_slice(&app("status").output()?.stdout)?;
+        ensure!(hidden["pid"] == child.id() && hidden["visible"] == false);
+        ensure!(app("--background").output()?.status.success());
+        let recalled: Value = serde_json::from_slice(&app("status").output()?.stdout)?;
+        ensure!(recalled["pid"] == child.id() && recalled["visible"] == true);
+        ensure!(app("hide").output()?.status.success());
         let mut current = conn;
         for _ in 0..2 {
             drop(current);

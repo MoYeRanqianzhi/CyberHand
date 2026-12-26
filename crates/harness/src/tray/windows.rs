@@ -21,7 +21,6 @@ use windows_sys::Win32::{
 use winit::event_loop::EventLoopProxy;
 
 const NOTIFY: u32 = WM_APP + 1;
-const RECALL: u32 = WM_APP + 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -51,7 +50,6 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     }
                     _ => None,
                 },
-                RECALL => Some(Event::Invoke(Command::Show)),
                 WM_HOTKEY => Some(Event::Shortcut(
                     Chord {
                         modifiers: l as u8 & 15,
@@ -82,7 +80,8 @@ pub struct Tray {
 
 // Serialize just discovery and owner creation. The logon id scopes the
 // rendezvous to the user session, FindWindow further limits it to this
-// desktop. The only cross-process request is to show the input window.
+// desktop. A matching window only establishes occupancy. Activation
+// goes through the control channel for the requested configuration home.
 struct Startup(HANDLE);
 impl Drop for Startup {
     fn drop(&mut self) {
@@ -129,12 +128,6 @@ impl Tray {
             let _startup = Startup(mutex);
             let other = FindWindowW(class.as_ptr(), null());
             if !other.is_null() {
-                let mut pid = 0;
-                GetWindowThreadProcessId(other, &mut pid);
-                if pid != 0 {
-                    AllowSetForegroundWindow(pid);
-                }
-                ensure!(PostMessageW(other, RECALL, 0, 0) != 0);
                 return Ok(None);
             }
             let wc = WNDCLASSW {

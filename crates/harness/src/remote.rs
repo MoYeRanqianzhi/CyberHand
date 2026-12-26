@@ -49,6 +49,10 @@ pub enum Operation {
     // to open a window needs IPC, never the recording or its Base64.
     #[command(skip)]
     UserVoiceRecorder,
+    // A second launch behaves like a tray click, including the recorder
+    // and pending-answer rules. Focus can instead reveal an older card.
+    #[command(skip)]
+    Recall,
     /// Open the visual provider and model editor, also when Harness is not running.
     Providers,
     /// Read effective settings and task state without opening the editor.
@@ -422,6 +426,39 @@ fn request(op: Operation) -> Result<Value> {
             }
         })
         .unwrap_or_else(|_: anyhow::Error| error("control_unavailable")))
+}
+
+/// A desktop has one shortcut and microphone owner. Only the home-scoped
+/// control channel can establish that the owner uses this configuration.
+/// A startup race can precede binding the pipe, so retry only the probe
+/// and only on an explicit absence. Never replay the activation.
+pub(super) fn recall() -> Result<()> {
+    let mut reply = request(Operation::Status)?;
+    for delay in [25, 75, 150] {
+        if reply["error"] != "not_running" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay));
+        reply = request(Operation::Status)?;
+    }
+    ensure!(
+        reply["status"] == "ok",
+        "Harness is already running on this desktop but cannot be reached with this CYBERHAND_HOME. Check the directory or exit the other instance first."
+    );
+    #[cfg(windows)]
+    if let Some(pid) = reply["pid"].as_u64().and_then(|n| u32::try_from(n).ok())
+        && pid != 0
+        && pid != u32::MAX
+    {
+        // SAFETY: The authenticated owner supplied its process ID. Only
+        // that process may receive the launcher's foreground permission.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
+    }
+    ensure!(
+        request(Operation::Recall)?["status"] == "ok",
+        "Cannot recall the running Harness window"
+    );
+    Ok(())
 }
 
 // An explicit absence permits an isolated settings-only window. Never
@@ -927,6 +964,7 @@ impl App {
                 operation,
                 Operation::Status
                     | Operation::UserVoiceRecorder
+                    | Operation::Recall
                     | Operation::Focus
                     | Operation::Hide
                     | Operation::HideAll
@@ -962,6 +1000,9 @@ impl App {
             }
         }
         let response = match operation {
+            Operation::Recall => self
+                .execute(events, Command::Show)
+                .map(|_| self.remote_status()),
             Operation::Providers => self.open_providers(events).map(|_| self.remote_status()),
             Operation::UserVoiceRecorder if self.user_voice_busy() => Ok(error("busy")),
             Operation::UserVoiceRecorder => {
@@ -1132,6 +1173,7 @@ impl App {
         let busy = taking_input || self.engine.run.is_some() || self.context.busy();
         match operation {
             Focus
+            | Recall
             | UserVoiceRecorder
             | Providers
             | Hide
