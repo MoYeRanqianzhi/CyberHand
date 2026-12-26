@@ -539,6 +539,79 @@ def exercise_run(control, pending):
     log(run="workflow stop, question replacement, task tree and individual stop")
 
 
+def exercise_pipeline(control, pending, pid):
+    """Fill one run's call budget with a list known only to a child."""
+    control("send", "Check the items and review any exceptions")
+    turn = pending.get(timeout=12)
+    # One list, 3,640 checks and 455 conditional reviews are exactly
+    # 4,096 calls. The script learns both the list and which items need
+    # another pass from the child reports.
+    count = 3640
+    code = """
+        const h = workflow(async w => {
+            const list = await w.agent({task:"enumerate items"})
+            const items = JSON.parse(list.message)
+            const rows = await w.pipeline(items,
+                n => w.agent({task:"verify-item-" + n}),
+                async (report, i) => {
+                    if (report.message === "review")
+                        report = await w.agent({task:"recheck-item-" + items[i]})
+                    if (report.status !== "done") throw Error(report.status)
+                    return Number(report.message)
+                })
+            if (!rows.every((value, i) => value === i)) throw Error("out of order")
+            return [rows.length, rows.reduce((sum, n) => sum + n, 0)]
+        })
+        return await h.wait()
+    """
+    before = resources(pid)
+    start = time.monotonic()
+    turn.call("run", code=code)
+    first = pending.get(timeout=12)
+    assert "enumerate items" in first.text
+    first.finish(json.dumps(list(range(count))))
+
+    # Hold all four default slots before replying in reverse. A serial
+    # implementation would otherwise pass even with no concurrent work.
+    initial = [pending.get(timeout=12) for _ in range(4)]
+    checked, reviewed = set(), set()
+    for i in range(4095):
+        request = initial.pop() if initial else pending.get(timeout=12)
+        if i % 64 == 0:
+            tasks = control("tasks")["tasks"]
+            parent, = [task for task in tasks if task["tool"] == "run"]
+            children = [task for task in tasks if task["tool"] == "subagent"]
+            assert 1 <= len(children) <= 4, tasks
+            if i == 0:
+                assert len(children) == 4, tasks
+            assert all(task["parent"] == parent["id"] for task in children)
+        match = re.search(r"(verify|recheck)-item-(\d+)", request.text)
+        assert match, request.text[-384:]
+        key = int(match[2])
+        if match[1] == "verify":
+            assert key < count and key not in checked
+            checked.add(key)
+            request.finish("review" if key % 8 == 0 else str(key))
+        else:
+            assert key in checked and key % 8 == 0 and key not in reviewed
+            reviewed.add(key)
+            request.finish(str(key))
+    parent = pending.get(timeout=12)
+    elapsed = time.monotonic() - start
+    after = resources(pid)
+    data = next(m["content"] for m in reversed(parent.payload["messages"]) if m["role"] == "tool")
+    result = json.loads(data)
+    assert len(checked) == count and len(reviewed) == 455
+    assert result["calls"] == 4096 and result["result"] == [count, count * (count - 1) // 2], result
+    assert not re.search(r"(verify|recheck)-item-\d+", parent.text)
+    assert not control("tasks")["tasks"]
+    parent.finish("checked")
+    log(workflow_calls=result["calls"], checked=len(checked), reviewed=len(reviewed),
+        receipt_bytes=len(data.encode()), elapsed_ms=round(elapsed * 1000, 3),
+        cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3),
+        before_mib=before["rss_mib"], after_mib=after["rss_mib"])
+
+
 def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
@@ -1388,6 +1461,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         settled()
         log(remote_input="draft, send, attachments, steering, answers and stale IDs")
         exercise_run(control, server.pending)
+        settled()
+        exercise_pipeline(control, server.pending, proc.pid)
         settled()
 
         # Nothing edits the line between an attachment arriving while
