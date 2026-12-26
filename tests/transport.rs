@@ -1198,6 +1198,7 @@ async fn rtc(
     server: &TcpListener,
     display: &Display,
     stop: Option<fn() -> Result<()>>,
+    marked: bool,
 ) -> Result<()> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
@@ -1305,7 +1306,8 @@ async fn rtc(
         gaps == 0,
         "first H.264 picture has {gaps} RTP discontinuities"
     );
-    let decoded = Decoder::new()?
+    let mut decoder = Decoder::new()?;
+    let decoded = decoder
         .decode(&picture)
         .with_context(|| {
             format!(
@@ -1313,9 +1315,18 @@ async fn rtc(
                 picture.len()
             )
         })?
-        .context("invalid first H.264 picture")?
-        .dimensions();
-    ensure!(decoded == (width, height), "wrong video size: {decoded:?}");
+        .context("invalid first H.264 picture")?;
+    let size = decoded.dimensions();
+    ensure!(size == (width, height), "wrong video size: {size:?}");
+    if marked {
+        // Sample well inside both annotation boxes. Limited-range YUV
+        // keeps white near 235 and black near 16, even after compression.
+        let row = 64 * decoded.strides().0;
+        ensure!(
+            decoded.y()[row + 64] > 215 && decoded.y()[row + 128] < 35,
+            "H.264 peer missed the annotation swatches"
+        );
+    }
     println!("Decoded {} at {width}x{height}", display.id);
     if let Some(stop) = stop {
         let (closed, mut done) = mpsc::channel(1);
@@ -3115,9 +3126,9 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
         )?;
         let peer = async {
             if video {
-                rtc(&server, &primary, Some(xvfb_stop)).await
+                rtc(&server, &primary, Some(xvfb_stop), false).await
             } else {
-                live_jpeg(&server, Some(xvfb_stop)).await
+                live_jpeg(&server, Some(xvfb_stop), None).await
             }
         };
         let (out, ()) = timeout(Duration::from_secs(35), async {
@@ -3334,7 +3345,11 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
     Ok(())
 }
 
-async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Result<()> {
+async fn live_jpeg(
+    server: &TcpListener,
+    stop: Option<fn() -> Result<()>>,
+    mut capture: Option<&mut String>,
+) -> Result<()> {
     let mut ws = accept_async(server.accept().await?.0).await?;
     let mut images = 0;
     let mut creates = 0;
@@ -3356,6 +3371,21 @@ async fn live_jpeg(server: &TcpListener, stop: Option<fn() -> Result<()>>) -> Re
                 let parts = item["item"]["content"]
                     .as_array()
                     .context("missing live image")?;
+                if let Some(frame) = capture.as_deref_mut() {
+                    let encoded = parts[0]["image_url"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("data:image/jpeg;base64,")
+                        .unwrap();
+                    if images == 0 {
+                        frame.push_str(encoded);
+                    } else {
+                        ensure!(
+                            frame == encoded,
+                            "static desktop changed between live JPEGs"
+                        );
+                    }
+                }
                 if images == 0 {
                     let status = parts[1]["text"].as_str().context("no initial runtime")?;
                     ensure!(
@@ -3513,7 +3543,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
         let (result, ()) = timeout(Duration::from_secs(40), async {
             tokio::try_join!(
                 launch(home.path(), model.clone(), args),
-                rtc(&server, display, None)
+                rtc(&server, display, None, false)
             )
         })
         .await
@@ -3532,7 +3562,10 @@ async fn video_and_jpeg_loopback() -> Result<()> {
     }
     let model = json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")});
     let (jpeg, peer) = timeout(Duration::from_secs(20), async {
-        tokio::join!(launch(home.path(), model, &[]), live_jpeg(&server, None))
+        tokio::join!(
+            launch(home.path(), model, &[]),
+            live_jpeg(&server, None, None)
+        )
     })
     .await
     .context("JPEG timeout")?;
@@ -3548,6 +3581,87 @@ async fn video_and_jpeg_loopback() -> Result<()> {
             && jpeg["frames"].as_u64().unwrap() >= 2,
         "unexpected JPEG outcome"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a private Xvfb desktop"]
+async fn annotations_reach_both_continuous_video_transports() -> Result<()> {
+    use cyberhand_computer_use::{
+        Action, Options, Request,
+        ipc::{Client, Server},
+    };
+    let _lease = DESKTOP.lock().await;
+    require_xvfb()?;
+    let home = tempfile::tempdir()?;
+    let desktop = Server::bind(home.path())?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = server.local_addr()?;
+    let primary = desktop::displays()?
+        .into_iter()
+        .find(|d| d.primary)
+        .context("no primary display")?;
+    let run = async {
+        // Paint through the same resident board that the isolated exec
+        // process can reach. A separate board would miss unintended IPC
+        // suppression for the duration of an entire stream.
+        let mut peer = Client::connect(home.path()).await?.unwrap();
+        let swatches = json!([
+            {"type":"rect","points":[[40,40],[88,88]],"fill":true,"color":"#ffffff"},
+            {"type":"rect","points":[[104,40],[152,88]],"fill":true,"color":"#000000"}
+        ]);
+        let drawing = peer
+            .execute(Request::new(
+                Action::Annotate(serde_json::from_value(swatches)?),
+                Options {
+                    display: Some(primary.id.clone()),
+                    ..Default::default()
+                },
+            )?)
+            .await?
+            .into_result()?;
+        let model = json!({"model":"gpt-6.1-terra","supports_skydive":true,"skydive_url":format!("http://{addr}/rtc")});
+        tokio::try_join!(
+            launch(home.path(), model, &[]),
+            rtc(&server, &primary, None, true)
+        )?;
+        let model = json!({"model":"test","jpeg_stream_url":format!("ws://{addr}/realtime")});
+        let mut jpeg = String::new();
+        tokio::try_join!(
+            launch(home.path(), model, &[]),
+            live_jpeg(&server, None, Some(&mut jpeg))
+        )?;
+        // Replace both marks with the image received by the peer. This
+        // decodes the real wire bytes without assuming a particular JPEG
+        // restart interval, or allowing the original overlay to show through.
+        let replay = json!([
+            {"type":"clear"},
+            {"type":"image","points":[[0,0]],"data":jpeg}
+        ]);
+        peer.execute(Request::new(
+            Action::Annotate(serde_json::from_value(replay)?),
+            Options {
+                display: Some(primary.id.clone()),
+                session: Some(drawing.info["session"].as_str().unwrap().to_owned()),
+                ..Default::default()
+            },
+        )?)
+        .await?
+        .into_result()?;
+        let mut screen = desktop::ScreenCapture::for_display(&primary)?;
+        let row = 64 * screen.size()[0] as usize;
+        let pixels = screen.frame()?;
+        ensure!(
+            pixels[(row + 64) * 4] > 235 && pixels[(row + 128) * 4] < 20,
+            "JPEG peer missed the annotation swatches"
+        );
+        peer.stop().await
+    };
+    timeout(Duration::from_secs(60), async {
+        tokio::try_join!(desktop.serve(), run)
+    })
+    .await??;
     Ok(())
 }
 
