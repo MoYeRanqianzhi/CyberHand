@@ -164,7 +164,7 @@ ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.ag
 
 ## 参与贡献
 
-欢迎提交 Issue 与 Pull Request。可以借助 AI 编写代码，但贡献须由人发起、经人审阅或测试并由人负责，并在 Pull Request 中披露所用的模型和 Agent 工具；我们不接受全自动 Agent 批量提交的贡献。开发环境、测试、提交规范与发版流程见[贡献指南](docs/CONTRIBUTING.md)。
+欢迎提交 Issue 与 Pull Request。可以借助 AI 编写代码，但贡献须由人发起、经人审阅或测试并由人负责。任何大语言模型的参与都须在 Pull Request 中披露所用的模型和 Agent 工具，只有纯人工编写的代码无需披露，未披露的一律拒绝；我们也不接受全自动 Agent 批量提交的贡献。开发环境、测试、提交规范与发版流程见[贡献指南](docs/CONTRIBUTING.md)。
 
 ## 许可
 

@@ -166,7 +166,7 @@ The guides below are written in Simplified Chinese, except the C ABI guide, whic
 
 ## Contributing
 
-Issues and pull requests are welcome, and so is help from AI, provided a person asked for the change, reviewed or tested the result and takes responsibility for it, and the pull request names the model and the agent tool used. We do not accept contributions from fully automated agents that scan repositories and submit changes in bulk. The [contributor guide](docs/CONTRIBUTING.md), in Chinese, covers the development setup, tests, commit conventions and the release process.
+Issues and pull requests are welcome, and so is help from AI, provided a person asked for the change, reviewed or tested the result and takes responsibility for it. Any use of a language model, however small, must be disclosed in the pull request along with the model and the agent tool used. Only purely human-written code is exempt, and AI-written code that is not disclosed will be rejected. We do not accept contributions from fully automated agents that scan repositories and submit changes in bulk. The [contributor guide](docs/CONTRIBUTING.md), in Chinese, covers the development setup, tests, commit conventions and the release process.
 
 ## License
 
