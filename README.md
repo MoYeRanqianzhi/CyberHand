@@ -99,7 +99,7 @@ npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 | Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Windows x64 | `.\install.ps1 cli -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Dir "$HOME\.local\bin"` |
 | npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
-| Cargo | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand` |
+| Cargo | `cargo install --locked --version 0.1.0-alpha.13 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.13 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.13 cyberhand` |
 
 Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
 

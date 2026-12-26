@@ -99,7 +99,7 @@ The scripts and npm install the latest release. Cargo passes over pre-releases u
 | Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Windows x64 | `.\install.ps1 cli -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Dir "$HOME\.local\bin"` |
 | npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
-| Cargo | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand` |
+| Cargo | `cargo install --locked --version 0.1.0-alpha.13 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.13 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.13 cyberhand` |
 
 On Linux the short commands are relative symlinks. On Windows they are small forwarding files that work from PowerShell, cmd and Git Bash without Python. Add the install directory to `PATH`, then check with `ch --version` or `chh --version`.
 

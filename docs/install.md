@@ -84,14 +84,14 @@ Cargo 需要[原生构建工具](#从源码构建)。从注册表安装时，Car
 # Linux x86-64 GNU
 export CXXSTDLIB_x86_64_unknown_linux_gnu=''
 export RUSTFLAGS='-C link-arg=-l:libstdc++.a'
-cargo install --locked --version 0.1.0-alpha.12 cyberhand
+cargo install --locked --version 0.1.0-alpha.13 cyberhand
 cyberhand install-aliases
 ```
 
 ```powershell
 # Windows x64 MSVC
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
-cargo install --locked --version 0.1.0-alpha.12 cyberhand
+cargo install --locked --version 0.1.0-alpha.13 cyberhand
 cyberhand install-aliases
 ```
 
