@@ -19,8 +19,6 @@ For updates, keep the existing method and components. For guides alone, skip to 
 
 Scripts install the latest release, verify SHA-256, select the highest supported x86-64 level and leave PATH unchanged. Use `-Dir DIR` or `--dir DIR` for a custom directory. Use `-Force` or `--force` only for a known CyberHand upgrade. Check PATH for conflicts and verify matching `--version` output for each program and alias.
 
-When upgrading from an earlier alpha, flag obsolete language `api` values. Replace `chat` with `openai-completions`, `openai` with `openai-responses`, and `anthropic` with `anthropic-messages`. Leave `type` unchanged. For dedicated speech models, check the [speech protocols](https://github.com/MoYeRanqianzhi/CyberHand/blob/main/docs/harness.md#选择转写与播报模型).
-
 ## Downloads
 
 Links point to the latest release. For another [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases), replace `latest/download` with `download/TAG` in the URLs and pass `-Version TAG` or `--version TAG` to the script. Pin a lower level with `-Cpu v1` or `--cpu v1` if needed.

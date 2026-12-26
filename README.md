@@ -116,9 +116,6 @@ ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.ag
 
 模型目录初始为空。已运行 Harness 时，输入 `/providers` 也能打开[渠道与模型](docs/harness.md#渠道与模型)。手动设置模型、凭据与快捷键的方法见[配置参考](docs/configuration.md)。
 
-> [!NOTE]
-> **从旧版升级**　语言模型的 `api` 值 `chat`、`openai`、`anthropic` 已分别改名为 `openai-completions`、`openai-responses` 与 `anthropic-messages`，旧值会报错，`type` 字段不受影响。专用语音模型也请核对所用的协议名。详见[接口协议](docs/configuration.md#接口协议)。
-
 ### x86-64 指令集
 
 安装脚本与 npm 入口包会检测处理器指令，以及操作系统保存寄存器状态的能力，自动选择本机支持的最高档位。每个组件只下载这一档的程序。

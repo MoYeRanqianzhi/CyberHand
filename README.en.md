@@ -116,9 +116,6 @@ ch skill install both     # optional: install the bundled agent skills offline i
 
 The catalog starts empty. In a running Harness, type `/providers` to open [model settings](docs/harness.md#渠道与模型). To edit models, credentials and shortcuts by hand, see the [configuration reference](docs/configuration.md).
 
-> [!NOTE]
-> **Upgrading from an earlier version**　The language-model `api` values `chat`, `openai` and `anthropic` are now `openai-completions`, `openai-responses` and `anthropic-messages`. The old values are rejected with an error, while the `type` field is unaffected. Check the protocol names of any dedicated speech models as well. See [API protocols](docs/configuration.md#接口协议).
-
 ### x86-64 levels
 
 The install scripts and the npm entry packages check both the processor's instructions and the operating system's support for saving register state, then pick the highest level the machine can run. Each component downloads the build for that level only.

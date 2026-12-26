@@ -200,8 +200,6 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | `deepseek-tts` | `tts` | 官方根地址追加 `/v1/tools/tts`，兼容网关追加 `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
 | `elevenlabs-tts` | `tts` | `/v1/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
 
-**从旧版升级**　语言模型的 `api` 值 `chat`、`openai`、`anthropic` 已分别改名为 `openai-completions`、`openai-responses` 和 `anthropic-messages`。旧值会报错并提示新名称，`type` 仍可写 `chat`。
-
 `base_url` 的填法因协议而异：
 
 - **OpenAI 兼容协议**　保留服务要求的版本前缀，例如 `http://127.0.0.1:8000/v1`。
