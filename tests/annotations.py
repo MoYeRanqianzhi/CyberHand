@@ -158,8 +158,8 @@ def sailboat():
 
 def exercise(binary, env, output):
     from PIL import Image
-    # An independent one-shot observer sees the actual X root, including
-    # overlays. The resident service excludes its own ink during captures.
+    # Compare an independent X root observer with the drawing's own
+    # service. Neither should lose ink or paint translucent marks twice.
     def crop(x, y, w, h, raw=True):
         args = ["--once"] if raw else []
         shot = invoke(binary, env, *args, "--no-cursor", "screenshot", "--region",
@@ -228,7 +228,7 @@ def exercise(binary, env, output):
         assert crop(*topleft,880,568).read_bytes() != frame.read_bytes()
         apply("show","sky")
         assert crop(*topleft,880,568).read_bytes() == frame.read_bytes()
-        assert crop(*topleft,880,568,raw=False).read_bytes() != frame.read_bytes()
+        assert crop(*topleft,880,568,raw=False).read_bytes() == frame.read_bytes()
         apply("copy","1","2","--layer","sails","--to-layer","trial")
         apply("move","3000","3","--layer","trial",fail=True)
         apply("undo")

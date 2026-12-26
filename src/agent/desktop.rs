@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Runtime;
 use cyberhand_computer_use::{
     Action, Options, Request, access,
-    annotation::{Board, CaptureGuard},
     desktop::{Action as Gesture, InputError, Region},
 };
 use cyberhand_model_api::REALTIME_FRAME_BYTES;
@@ -47,47 +46,35 @@ pub(super) fn delegation_inputs(config: &crate::config::Config) -> Vec<Input> {
 /// a backlog of old frames. Dropping the request closes the worker queue,
 /// and even an in-flight native read has no path to the next request.
 pub(super) struct Reader {
-    request: mpsc::Sender<(oneshot::Sender<Result<Vec<u8>>>, CaptureGuard)>,
-    board: Board,
-    service: Option<std::sync::Arc<std::path::Path>>,
+    request: mpsc::Sender<oneshot::Sender<Result<Vec<u8>>>>,
 }
 
 impl Reader {
     pub(super) async fn primary(computer: &cyberhand_computer_use::Computer) -> Result<Self> {
-        Ok(Self::new(
-            computer.primary_capture_source().await?,
-            computer.annotations().clone(),
-            computer.annotation_service().map(Into::into),
-        ))
+        Ok(Self::new(computer.primary_capture_source().await?))
     }
 
-    fn new(
-        source: cyberhand_computer_use::desktop::CaptureSource,
-        board: Board,
-        service: Option<std::sync::Arc<std::path::Path>>,
-    ) -> Self {
-        let (request, mut work) =
-            mpsc::channel::<(oneshot::Sender<Result<Vec<u8>>>, CaptureGuard)>(1);
+    fn new(source: cyberhand_computer_use::desktop::CaptureSource) -> Self {
+        let (request, mut work) = mpsc::channel::<oneshot::Sender<Result<Vec<u8>>>>(1);
         tokio::task::spawn_blocking(move || {
             let mut screen = match source.open() {
                 Ok(screen) => screen,
                 Err(error) => {
-                    if let Some((reply, _guard)) = work.blocking_recv() {
+                    if let Some(reply) = work.blocking_recv() {
                         let _ = reply.send(Err(error));
                     }
                     return;
                 }
             };
             let size = screen.size();
-            while let Some((reply, guard)) = work.blocking_recv() {
+            while let Some(reply) = work.blocking_recv() {
                 if reply.is_closed() {
                     break;
                 }
-                // Only the native read borrows the desktop. Reveal ink
-                // before compression, even if the consumer has gone away.
-                let pixels = screen.frame();
-                drop(guard);
-                let frame = pixels
+                // Live and still observations share the visible desktop.
+                // Never blink the annotation windows between video frames.
+                let frame = screen
+                    .frame()
                     .and_then(|pixels| cyberhand_computer_use::desktop::jpeg(pixels, size))
                     .and_then(preview);
                 if reply.send(frame).is_err() {
@@ -95,18 +82,13 @@ impl Reader {
                 }
             }
         });
-        Self {
-            request,
-            board,
-            service,
-        }
+        Self { request }
     }
 
     pub(super) async fn capture(&self) -> Result<Vec<u8>> {
         let (give, take) = oneshot::channel();
-        let guard = self.board.hide_for_capture(self.service.as_deref()).await?;
         self.request
-            .send((give, guard))
+            .send(give)
             .await
             .ok()
             .context("screen capture reader ended")?;
@@ -143,11 +125,7 @@ async fn live_batch(
 ) -> Result<Option<Vec<u8>>> {
     let device = lease.operator.desktop()?;
     let size = device.size();
-    let reader = Reader::new(
-        device.capture_source().await?,
-        lease.operator.annotations.clone(),
-        lease.operator.annotation_service.clone(),
-    );
+    let reader = Reader::new(device.capture_source().await?);
     let mut recording = live.begin()?;
     recording.sample(reader.capture().await?).await?;
     let result = {

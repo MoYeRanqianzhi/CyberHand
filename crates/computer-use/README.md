@@ -148,7 +148,7 @@ async fn pin(
 - `Move` 和 `Copy` 用 `id`、`ids` 或 `layer` 选择笔迹，`delta` 指定偏移。复制可用 `to_layer` 新建目标层。回执 `results[i].strokes` 给出原 ID 和新 ID。`Delete` 删除笔迹，重画时传 `id` 可替换原笔迹。`Erase` 只影响同一层较早的笔迹。`Undo` 和 `Redo` 在当前隔离区内工作。
 - 一批最多 256 条编辑，全部校验后显示。每个画板最多容纳 32 个隔离区，每区最多 32 层、1024 笔、32768 个点、64 步撤回与 8 次暂存。贴图采用 PNG 或 JPEG，每批文件总计最多 8 MiB，单图最多 16,777,216 像素。复制共享已解码像素。整个画板为图片保留最多 128 MiB 像素数据，解码期间可临时多用 64 MiB。空间紧张时只回收当前隔离区最旧的撤回记录，回执提供 `undo_evicted`。
 - `Board::stop_events` 可在第一次绘制前订阅用户停止通知。`safety_stop()` 使尚未完成的编辑失效，撤下所有图层并暂存持久笔迹。激光和限时笔迹不进历史。应由用户通过 `Restore` 恢复空画面。跨隔离区的 `overview()`、`stash_all()` 和 `restore_all(&stop)` 留给可信的宿主界面。Wayland 需要 layer-shell，宿主必须提供显式停止入口。
-- `Board::set_painter` 接受处理预乘 RGBA 的函数。`Frame::pictures` 是帧内贴图矩形，可用于保留图片颜色。`Computer` 自动从截图排除自己的画板。自建采集循环应在读取每帧前用 `let guard = board.hide_for_capture(None).await?;`，取得像素后 `drop(guard);`。最后一个读取者释放后恢复显示，独立的原始采集器没有隐含的画板绑定。
+- `Board::set_painter` 接受处理预乘 RGBA 的函数。`Frame::pictures` 是帧内贴图矩形，可用于保留图片颜色。默认截图和视频包含可见批注。若宿主需要临时隐藏本画板，可在采集前用 `let guard = board.hide_for_capture(None).await?;`，取得像素后 `drop(guard);`。最后一个读取者释放后恢复显示。该操作会短暂影响用户看到的画面，连续录屏时请避免逐帧切换。
 
 最后一个画板句柄释放时，窗口和全部历史一同释放。无需 CLI、后台服务或模型。更完整的操作示例见[屏幕批注指南](https://github.com/MoYeRanqianzhi/CyberHand#屏幕批注)。
 

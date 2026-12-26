@@ -246,7 +246,9 @@ impl Bitmap {
         unsafe {
             let dc = GetDC(null_mut());
             ensure!(!dc.is_null(), "cannot acquire screen");
-            let ok = BitBlt(self.dc, 0, 0, w, h, dc, x, y, SRCCOPY);
+            // Ink lives in independent layered windows. Include those
+            // pixels even for a small crop that never uses duplication.
+            let ok = BitBlt(self.dc, 0, 0, w, h, dc, x, y, SRCCOPY | CAPTUREBLT);
             ReleaseDC(null_mut(), dc);
             ensure!(ok != 0 && GdiFlush() != 0, "cannot capture desktop");
             Ok(std::slice::from_raw_parts(self.data, self.len))

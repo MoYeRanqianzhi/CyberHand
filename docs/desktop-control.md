@@ -200,7 +200,9 @@ cyberhand use --session $shot.session annotate delete ($pin.data.results[0].id)
 
 **安全停止与恢复**　在 Windows 与 X11 上，默认的双击 Esc 会撤下该桌面上监听此手势的批注，并暂存持久笔迹；激光和限时笔迹不进入暂存。`cyberhand use annotate overview` 列出服务内的会话 ID、图层及数量，`stash-all` 暂存全部，`restore-all` 只恢复空闲的画面，不覆盖已有笔迹。Wayland 需要合成器提供 layer-shell，且无法全局监听 Esc，请用 `stash-all` 或 Harness 菜单撤下批注。没有合成器的 X11 用疏密条纹表示半透明区域。
 
-**作用范围**　CLI 的 `use`、`agent` 和支持原生工具调用的图像模式 `exec` 共享常驻服务中的画面：主模型和子代理各用自己的会话 UUID，执行模型使用桌面任务 UUID。Harness 在进程内维护独立的画面，可以用 `/annotations` 管理，也可以执行 `chh annotate overview` 或 `chh annotate --session UUID undo`，详见 [Harness 命令行](harness.md#从命令行控制常驻实例)。截图时会排除当前控制器管理的批注，但独立进程或其他录屏工具仍可能看到它们。
+**作用范围**　CLI 的 `use`、`agent` 和支持原生工具调用的图像模式 `exec` 共享常驻服务中的画面。主模型和子代理各用自己的会话 UUID，执行模型使用桌面任务 UUID。Harness 在进程内维护独立的画面，可以用 `/annotations` 管理，也可以执行 `chh annotate overview` 或 `chh annotate --session UUID undo`，详见 [Harness 命令行](harness.md#从命令行控制常驻实例)。
+
+**截图与录屏**　屏幕上可见的笔迹和贴图会进入桌面截图、发给模型的画面和屏幕共享，包括其他会话显示的内容。会话隔离限制的是编辑和撤回权限。截取或分享前，可用 `hide 层名` 隐藏一层，或用 `stash` 暂存当前画面。使用系统截图或录屏工具时，请选显示器或屏幕区域。只捕获某个应用窗口时，位于应用上方的独立批注窗口可能不会入画。
 
 **内存与上限**　批注、撤回记录和暂存只保存在内存中。每个隔离区最多 32 层、1024 条笔迹、64 步撤回和 8 次暂存。贴图共享解码后的像素；达到图片预算时，新贴图可以回收本会话最旧的撤回记录，回执中的 `undo_evicted` 给出回收的步数。退出 Harness 或停止常驻服务，会释放对应的全部画面和暂存。
 

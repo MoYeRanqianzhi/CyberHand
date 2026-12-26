@@ -409,9 +409,6 @@ impl Window {
         wake.wait_with(self.conn.stream(), deadline)?;
         Ok(())
     }
-    pub(crate) fn needs_hide(&self) -> bool {
-        true
-    }
     pub fn hide(&mut self, _for_capture: bool) -> Result<()> {
         self.conn.unmap_window(self.id)?.check()?;
         Ok(())

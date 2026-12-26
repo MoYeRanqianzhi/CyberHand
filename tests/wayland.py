@@ -165,8 +165,8 @@ def desktop(root, overlap=False):
 
 
 def annotation(binary, env, click):
-    # The observer has no connection to the board and sees the composed
-    # output. A screenshot taken through the owner must see the GTK canvas.
+    # The independent observer and the board's own capture must agree on
+    # every edge of the visible surface, even at fractional logical offsets.
     def row(once):
         reply = invoke(binary, env, *(["--once"] if once else []), "--display", "HEADLESS-1",
                        "screenshot", "--region", "300", "200", "256", "64", "--base64")
@@ -181,13 +181,14 @@ def annotation(binary, env, click):
 
         # Odd physical edges expose the common one-pixel shift at 2x.
         assert row(True) == list(range(323, 407))
-        assert not row(False)
+        assert row(False) == list(range(323, 407))
         assert row(True) == list(range(323, 407))
         click()
         edit("move", "100", "0", "--layer", "main")
         assert row(True) == list(range(423, 507))
         edit("stash")
         assert not row(True)
+        assert not row(False)
         edit("restore")
         assert row(True) == list(range(423, 507))
         edit("clear")

@@ -2533,9 +2533,9 @@ async fn annotations_survive_disconnect_but_yield_to_the_stop_shortcut() -> Resu
     let home = tempfile::tempdir()?;
     let server = Server::bind(home.path())?;
     let run = async {
-        // Read the actual X root separately from the service screenshot.
-        // The first must see the annotations, the second must see through
-        // them, and the same pixel must still target the original window.
+        // Compare the actual X root with the service screenshot. Only
+        // an explicit clean-frame guard may temporarily conceal the ink.
+        // The same pixel must still target the underlying application.
         let pointer = conn.query_pointer(root)?.reply()?;
         let at = [i32::from(pointer.root_x), i32::from(pointer.root_y)];
         let mut screen = desktop::ScreenCapture::open()?;
@@ -2614,10 +2614,22 @@ async fn annotations_survive_disconnect_but_yield_to_the_stop_shortcut() -> Resu
             "annotation intercepted or moved the pointer"
         );
         let mut peer = Client::connect(home.path()).await?.unwrap();
+        let annotated = peer
+            .execute(shot()?)
+            .await?
+            .into_result()?
+            .jpeg
+            .context("missing drawing")?;
+        ensure!(
+            annotated != original && sample(&mut screen)? == [40, 149, 243],
+            "service screenshot missed or hid the drawing"
+        );
+        let clean = reader.hide_for_capture(Some(home.path())).await?;
         ensure!(
             peer.execute(shot()?).await?.into_result()?.jpeg == Some(original),
-            "ink in model screenshot"
+            "explicit capture guard did not hide an existing drawing"
         );
+        drop(clean);
         let mut owner = Client::connect(home.path()).await?.unwrap();
         owner.keep_cursor().await?;
         let b = owner
@@ -3542,8 +3554,7 @@ async fn video_and_jpeg_loopback() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a private Xvfb desktop"]
-async fn annotations_follow_agent_and_worker_sessions_without_feeding_back_into_screenshots()
--> Result<()> {
+async fn annotations_are_visible_in_agent_screenshots_but_edits_stay_isolated() -> Result<()> {
     use cyberhand_computer_use::ipc::{Client, Server};
     let _lease = DESKTOP.lock().await;
     require_xvfb()?;
@@ -3555,8 +3566,8 @@ async fn annotations_follow_agent_and_worker_sessions_without_feeding_back_into_
     catalog["providers"]["lab"]["models"][0]["input"] = json!(["text", "image"]);
     fs::write(models, catalog.to_string())?;
     let desktop = Server::bind(home.path())?;
-    // Compare the same native crop before and after the overlay is
-    // published. The raw observer below must see the opposite result.
+    // Reuse the actual screenshot sent to the model as a magnified pin.
+    // Inspect its pixels to distinguish visible ink from any other change.
     let crop = json!({"observe":"screenshot","region":{"at":[60,60],"size":[72,48]}});
     let image = |body: &Value| -> Result<String> {
         let parts = body["messages"].as_array().unwrap().last().unwrap()["content"]
@@ -3593,8 +3604,8 @@ async fn annotations_follow_agent_and_worker_sessions_without_feeding_back_into_
         respond(&mut parent, step("c", "computer_use", crop)).await?;
         let (mut parent, body) = request(&server).await?;
         ensure!(
-            image(&body)? == before,
-            "the remote overlay leaked into the agent screenshot"
+            image(&body)? != before,
+            "the agent received an unannotated screenshot"
         );
         respond(
             &mut parent,
@@ -3608,6 +3619,14 @@ async fn annotations_follow_agent_and_worker_sessions_without_feeding_back_into_
         let (mut parent, body) = request(&server).await?;
         let pin = desktop_receipt(&body, "d")?;
         ensure!(pin["results"][0]["size"] == json!([144, 96]), "{pin}");
+        // (88, 80) inside a crop starting at (60, 60) maps to
+        // (236, 120) in the doubled pin. Allow for JPEG quantization.
+        let sample = ((120 * screen.size()[0] + 236) * 4) as usize;
+        let color = &screen.frame()?[sample..sample + 3];
+        ensure!(
+            color[0] < 16 && color[1] < 16 && color[2] > 235,
+            "the pinned model screenshot did not retain the red annotation"
+        );
         respond(
             &mut parent,
             step(

@@ -31,9 +31,6 @@ pub(crate) trait Overlay {
     fn alpha(&self) -> bool {
         true
     }
-    fn needs_hide(&self) -> bool {
-        true
-    }
     fn pump(&self) {}
     fn wait(&mut self, wake: &Wake, deadline: Option<Instant>) -> Result<()>;
     fn hide(&mut self) -> Result<()>;
@@ -43,9 +40,6 @@ pub(crate) trait Overlay {
 impl Overlay for Window {
     fn alpha(&self) -> bool {
         self.alpha()
-    }
-    fn needs_hide(&self) -> bool {
-        self.needs_hide()
     }
     fn pump(&self) {
         self.pump()
@@ -815,11 +809,12 @@ impl Engine {
                     pictures: &image.pictures,
                 });
             }
-            if window.needs_hide() {
-                self.signal.needs_hide.store(true, Ordering::SeqCst);
-                if self.signal.captures.load(Ordering::SeqCst) > 0 {
-                    return self.conceal();
-                }
+            // Only an explicit host guard requests a clean frame. Publish
+            // the pending surface before checking for such a reader so a
+            // concurrent first paint cannot slip through its reservation.
+            self.signal.needs_hide.store(true, Ordering::SeqCst);
+            if self.signal.captures.load(Ordering::SeqCst) > 0 {
+                return self.conceal();
             }
             if self.epoch != self.signal.epoch.load(Ordering::Acquire) {
                 return Err(Takeover.into());

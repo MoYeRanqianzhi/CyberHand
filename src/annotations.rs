@@ -73,7 +73,7 @@ pub(crate) fn tool(main: bool) -> Tool {
     }
     Tool {
         name: "annotate".into(),
-        description: "Draw click-through screen overlays for the user without modifying apps or moving the pointer. Verify ink via receipts or list, as screenshots omit it. Submit ordered edits. Move or copy by delta [dx,dy] using id, ids or a whole layer. List alone returns your layers and IDs.".into(),
+        description: "Draw click-through annotations without modifying apps or moving the pointer. Visible annotations appear in desktop captures. Submit ordered edits. Move or copy by delta [dx,dy] using id, ids or a whole layer. List alone returns your layers and IDs.".into(),
         parameters: json!({"type":"object","properties":properties,"required":["edits"],"additionalProperties":false}),
     }
 }

@@ -121,20 +121,16 @@ impl Operator {
     }
 
     async fn capture_on(&self, d: &Desktop, display: &Display, region: Region) -> Result<Vec<u8>> {
-        // Prepare the hidden native pointer while reading the first frame.
-        // Painting still waits for the read and overlaps JPEG compression.
+        // Only the pointer is hidden. Sample the compositor's visible ink
+        // exactly once, including other windows' marks and pinned images.
+        // Repainting a second copy here would double translucent coverage.
         let mut ui = self.ui.lock().await;
-        let annotations = self
-            .annotations
-            .hide_for_capture(self.annotation_service.as_deref())
-            .await?;
         ui.send(true)?;
         #[cfg(windows)]
         ui.prepare_capture()?;
         let mut hidden = HiddenCursor(Some(ui));
         let encode = d.capture_jpeg(display, region).await;
         hidden.restore()?;
-        drop(annotations);
         encode?.await?
     }
     pub async fn act(&self, value: Value) -> Result<(String, Value)> {

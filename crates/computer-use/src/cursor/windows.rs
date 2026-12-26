@@ -257,7 +257,14 @@ impl Window {
     }
 
     pub fn new() -> Result<Self> {
-        Self::overlay(w!("CyberHand cursor"))
+        let mut cursor = Self::overlay(w!("CyberHand cursor"))?;
+        // Only the agent's pointer is presentation chrome. Annotations
+        // are shared desktop content, including in a user's own recording.
+        // SAFETY: the new top-level HWND is owned by this thread. On a
+        // desktop without capture exclusion we hide the cursor on demand.
+        cursor.excluded =
+            unsafe { SetWindowDisplayAffinity(cursor.hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 };
+        Ok(cursor)
     }
 
     pub(crate) fn annotation() -> Result<Self> {
@@ -296,14 +303,13 @@ impl Window {
                 DestroyWindow(hwnd);
                 return Err(error).context("cannot mark overlay window");
             }
-            let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
             Ok(Self {
                 hwnd,
                 motion: null_mut(),
                 bounds: RECT::default(),
                 scale: 1.,
                 pointer: None,
-                excluded,
+                excluded: false,
                 cloaked: false,
                 _physical: physical,
             })
@@ -542,9 +548,6 @@ impl Window {
         }
         Ok(())
     }
-    pub(crate) fn needs_hide(&self) -> bool {
-        !self.excluded
-    }
     pub fn hide(&mut self, for_capture: bool) -> Result<()> {
         if !for_capture || !self.excluded {
             unsafe {
@@ -595,6 +598,51 @@ fn visibility_retries_only_when_a_physical_hide_was_attempted() -> Result<()> {
     assert!(visibility.restore_pending);
     visibility.set(false, |show| show)?;
     assert!(!visibility.restore_pending);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "briefly displays a click-through swatch on the interactive Windows desktop"]
+fn annotation_pixels_are_available_to_an_independent_screen_reader() -> Result<()> {
+    use crate::desktop::{Region, ScreenCapture, displays};
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+
+    // Verify the OS policy for external recorders as well as a native
+    // read from the same small region. No user desktop image is saved.
+    let display = displays()?
+        .into_iter()
+        .find(|d| d.primary)
+        .context("no primary display")?;
+    let at = display.desktop_point([128, 128])?;
+    let mut overlay = Window::annotation()?;
+    let mut affinity = u32::MAX;
+    // SAFETY: the top-level window and DWORD remain alive until return.
+    ensure!(unsafe { GetWindowDisplayAffinity(overlay.hwnd, &mut affinity) } != 0);
+    ensure!(
+        affinity == WDA_NONE,
+        "annotations excluded from desktop capture"
+    );
+    let mut patch = Pixmap::new(24, 24).unwrap();
+    patch.fill(tiny_skia::Color::from_rgba8(231, 49, 86, 255));
+    overlay.upload(patch, at)?;
+    overlay.reveal(false)?;
+    // SAFETY: wait for the test window's first composed presentation.
+    ensure!(unsafe { DwmFlush() } >= 0);
+    let region = Region {
+        at: at.map(|p| p + 8),
+        size: [8, 8],
+    };
+    let mut screen = ScreenCapture::for_region(&display, region)?;
+    for _ in 0..3 {
+        ensure!(
+            screen
+                .frame()?
+                .chunks_exact(4)
+                .all(|p| p[..3] == [86, 49, 231]),
+            "missing annotation in desktop pixels"
+        );
+    }
     Ok(())
 }
 
