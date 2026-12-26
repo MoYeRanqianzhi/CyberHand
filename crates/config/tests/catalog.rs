@@ -75,6 +75,34 @@ fn an_empty_or_partial_catalog_never_invents_deployments() -> Result<()> {
 }
 
 #[test]
+fn only_inline_capture_protocols_imply_visual_input() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"models":{
+            "plain":{"id":"m","base_url":"https://example.test"},
+            "empty":{"id":"m","image_url":"","jpeg_stream_url":""},
+            "image":{"model":"m","image_url":"https://example.test/chat"},
+            "jpeg":{"id":"m","jpeg_stream_url":"wss://example.test/live"},
+            "video":{"id":"m","supports_skydive":true,"skydive_url":"https://example.test/rtc"},
+            "explicit":{"id":"m","input":["text","audio"],"base_url":"https://example.test"}
+        }}"#,
+    )?;
+    let config = Config::read(dir.path())?;
+    for (key, expected) in [
+        ("plain", vec![Text]),
+        ("empty", vec![Text]),
+        ("image", vec![Text, Image]),
+        ("jpeg", vec![Text, Image]),
+        ("video", vec![Text, Image, Video]),
+        ("explicit", vec![Text, Audio]),
+    ] {
+        assert_eq!(config.models[key].input, expected, "{key}");
+    }
+    Ok(())
+}
+
+#[test]
 fn preview_is_the_normal_resolver_without_publishing_a_draft() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

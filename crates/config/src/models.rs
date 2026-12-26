@@ -249,14 +249,22 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
     let kind = fields.entry("type").or_insert(json!("chat"));
     let tools = matches!(kind.as_str(), Some("chat" | "omni"));
     fields.entry("tools").or_insert(json!(tools));
-    // Old image_url profiles predate the explicit modality lists. New entries
-    // default to text only, so missing metadata cannot cause an image upload.
-    let input = if !legacy {
-        json!(["text"])
-    } else if fields.get("supports_skydive") == Some(&Value::Bool(true)) {
+    // Only the original screen transports predate explicit modality lists.
+    // A plain language endpoint says nothing about image support, even if
+    // the user defined it inline. Never offer a screenshot on that basis.
+    let input = if legacy && fields.get("supports_skydive") == Some(&Value::Bool(true)) {
         json!(["text", "image", "video"])
-    } else {
+    } else if legacy
+        && ["image_url", "jpeg_stream_url"].iter().any(|key| {
+            fields
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    {
         json!(["text", "image"])
+    } else {
+        json!(["text"])
     };
     fields.entry("input").or_insert(input);
     fields.entry("output").or_insert(json!(["text"]));

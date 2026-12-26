@@ -16,6 +16,7 @@ The catalog starts empty. Define the provider and deployments in `models.json`, 
 ```
 
 - `agent` and `exec` each accept `effort`. Command flags override mode settings, which override model defaults. A different profile uses its own levels. The desktop app can save independent choices in `app.json`.
+- An ID without a provider prefix refers to an inline `models` entry in `config.json` or `config.jsonc`. A plain `base_url` defaults to text input. Declare `input` explicitly before using images.
 - `agent.max_subagents` limits concurrent workers across all levels of one request. The default is 4, excluding the main agent. Set it to 0 to disable delegation.
 - `agent.file_access` defaults to `full` for local files. Use `workspace` to restrict file tools and deliverables to the session directory. Your journal, direct children's journals and listed skills remain readable. Control Shell separately with `agent.shell` or `--no-shell`. MCP and desktop access are independent.
 - Shell defaults to enabled. `agent.shell_program` defaults to `auto`. Windows tries Git Bash, PowerShell 7, Windows PowerShell and cmd in order. Linux prefers Bash and falls back to sh. Choose `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path without arguments. Custom shells other than PowerShell and cmd must accept `-c`.

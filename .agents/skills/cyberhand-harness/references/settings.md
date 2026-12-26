@@ -53,7 +53,9 @@ Run `chh providers` or enter `/providers` in the editor. You can also open **Pro
 2. Add a model with its service ID, input and output modalities, tool support and effort levels. **Advanced settings** includes per-model endpoints, live screen routes and prices. Saving updates the shared `models.json` or `models.jsonc` locally.
 3. Choose **Use model** for a tool-capable language model with text input and output. This saves the Harness selection in `app.json`. CLI defaults stay unchanged.
 
-Open a model card to edit, duplicate or delete it. A duplicate needs a new ID. Switch active selections before removing a model. Ctrl+F searches, Ctrl+Shift+N adds a provider, Ctrl+N adds a model, Ctrl+S saves, Esc goes back and F5 reloads a catalog changed on disk.
+Open a provider's model card to edit, duplicate or delete it. A duplicate needs a new ID. Switch active selections before removing a model. Ctrl+F searches, Ctrl+Shift+N adds a provider, Ctrl+N adds a model, Ctrl+S saves, Esc goes back and F5 reloads a catalog changed on disk.
+
+Inline profiles appear under their source file, `config.json` or `config.jsonc`. Search by alias, display name or service ID. You can select these profiles here. Edit their definitions in the file and press F5.
 
 After changing files outside the editor, check the destination and run `chh reload` before sending. A changed deployment can return `reload_required` even when its ID is unchanged. Check `chh status` for `unavailable_services`. Repair a missing or incompatible speech or transcription model independently of the main model.
 

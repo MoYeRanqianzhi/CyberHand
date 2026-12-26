@@ -390,14 +390,8 @@ impl Editor {
                 self.scroll(1, delta * self.geo.scroll[1].view.h * 0.85);
             }
             Key::Named(NamedKey::Enter) if field == Some("search") => {
-                if let Some(name) = self
-                    .page
-                    .catalog
-                    .names
-                    .iter()
-                    .find(|p| self.page.matches(p))
-                {
-                    return self.choose(Action::Provider(name.clone()));
+                if let Some(name) = self.page.first_match() {
+                    return self.choose(Action::Provider(name));
                 }
             }
             Key::Named(NamedKey::Enter) if field.is_some() => self.traverse(true),

@@ -127,7 +127,9 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 
 ### 早期写法
 
-早期版本直接在 `config.json` 中写 `default` 和内联的 `models`，这种写法仍然可用，模型名不带服务商前缀。内联条目可以用完整的 `image_url` 继续走旧版 Chat 的动作行协议，`models.json` 中的条目则一律使用原生函数调用。不要同时设置 `default` 和 `exec.model`。
+早期版本直接在 `config.json` 中写 `default` 和内联的 `models`，这种写法仍然可用。内联模型以配置中的名称引用，不带渠道前缀。不要同时设置 `default` 和 `exec.model`。
+
+内联模型只填 `base_url` 时默认仅接受文字。要上传图片，请显式加入 `"input":["text","image"]`。省略 `input` 时，旧式 `image_url` 或 `jpeg_stream_url` 会启用图片输入，`supports_skydive: true` 会启用图片和视频输入。完整的 `image_url` 使用旧版 Chat 动作行协议，`models.json` 中的条目使用原生函数调用。
 
 ## models.json
 

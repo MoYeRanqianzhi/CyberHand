@@ -7,6 +7,7 @@ use super::{
     store::Catalog,
 };
 use crate::input::Input;
+use cyberhand_config::Model;
 use zeroize::Zeroize;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,11 +106,9 @@ pub struct Page {
 
 impl Page {
     pub fn new(catalog: Catalog, lang: Language, current: &str) -> Self {
-        let provider = current
-            .split_once('/')
-            .map(|(p, _)| p)
-            .filter(|p| catalog.names.contains(*p))
-            .or_else(|| catalog.names.first().map(String::as_str))
+        let provider = catalog
+            .source_for(current)
+            .or_else(|| catalog.sources().next())
             .unwrap_or_default()
             .to_owned();
         Self {
@@ -131,13 +130,42 @@ impl Page {
         }
     }
 
+    pub fn matching_models<'a>(
+        &'a self,
+        provider: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a Model)> {
+        let filter = self.filter.trim().to_lowercase();
+        let all = filter.is_empty()
+            || self
+                .catalog
+                .source_label(provider)
+                .to_lowercase()
+                .contains(&filter);
+        // The name saved in app.json can differ from both the display
+        // name and the wire ID. Make all three searchable on either side.
+        self.catalog.models(provider).filter(move |(id, m)| {
+            all || id.to_lowercase().contains(&filter)
+                || m.name.to_lowercase().contains(&filter)
+                || m.id.to_lowercase().contains(&filter)
+        })
+    }
+
     pub fn matches(&self, provider: &str) -> bool {
         let filter = self.filter.trim().to_lowercase();
         filter.is_empty()
-            || provider.to_lowercase().contains(&filter)
-            || self.catalog.models(provider).any(|(_, m)| {
-                m.name.to_lowercase().contains(&filter) || m.id.to_lowercase().contains(&filter)
-            })
+            || self
+                .catalog
+                .source_label(provider)
+                .to_lowercase()
+                .contains(&filter)
+            || self.matching_models(provider).next().is_some()
+    }
+
+    pub fn first_match(&self) -> Option<String> {
+        self.catalog
+            .sources()
+            .find(|p| self.matches(p))
+            .map(str::to_owned)
     }
 
     pub fn dirty(&self) -> bool {
@@ -187,9 +215,9 @@ impl Page {
             // Filtering a list must never retarget an open model form.
             if self.form.is_none()
                 && !self.matches(&self.provider)
-                && let Some(name) = self.catalog.names.iter().find(|p| self.matches(p))
+                && let Some(name) = self.first_match()
             {
-                self.provider = name.clone();
+                self.provider = name;
             }
             self.scroll = [0.; 2];
             self.target = [0.; 2];
@@ -273,7 +301,7 @@ impl Page {
         let old = self.provider.clone();
         let left = self.scroll[0];
         *self = Self::new(catalog, self.lang, current);
-        if self.catalog.names.contains(name) {
+        if self.catalog.sources().any(|p| p == name) {
             self.provider = name.to_owned();
         }
         if self.provider == old {
@@ -375,9 +403,11 @@ impl Page {
                 self.show_form(Form::provider(&self.catalog, None));
             }
             NewProvider => self.show_form(Form::provider(&self.catalog, None)),
-            EditProvider => self.show_form(Form::provider(&self.catalog, Some(&self.provider))),
+            EditProvider if !self.provider.is_empty() => {
+                self.show_form(Form::provider(&self.catalog, Some(&self.provider)))
+            }
             NewModel => self.show_form(Form::model(&self.catalog, &self.provider, None)),
-            Edit(id) => {
+            Edit(id) if !self.provider.is_empty() => {
                 if let Some(model) = self.catalog.config.models.get(&id) {
                     self.show_form(Form::model(&self.catalog, &self.provider, Some(model)));
                 }

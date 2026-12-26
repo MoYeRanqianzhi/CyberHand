@@ -124,6 +124,70 @@ fn fresh_installation_has_no_providers_or_models() -> Result<()> {
 }
 
 #[test]
+fn a_provider_never_claims_an_inline_profile_with_the_same_name() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let file = home.join("config.jsonc");
+    let inline = r#"{/* keep */"models":{"lab":{"id":"m","base_url":"https://example.org/path?version=1"}}}"#;
+    fs::write(&file, inline)?;
+    let c = Catalog::open(home)?;
+    let mut form = Form::provider(&c, None);
+    form.set("id", "lab".into());
+    form.set("base_url", "https://another.example.org/v1".into());
+    c.save("", &form, false, &Controls::default(), EN)?;
+    let c = Catalog::open(home)?;
+    assert!(c.models("lab").next().is_none());
+    assert_eq!(fs::read_to_string(file)?, inline);
+    Ok(())
+}
+
+#[test]
+fn inline_aliases_are_searchable_selectable_and_read_only() -> Result<()> {
+    use super::{
+        draw::{Fonts, Painter, Theme},
+        layout,
+        page::{Action, Page},
+    };
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("config.jsonc"),
+        r#"{"models":{"mine":{"id":"one","base_url":"https://example.test/v1"},
+                      "other":{"id":"two","base_url":"https://example.test/v1"}}}"#,
+    )?;
+    fs::write(
+        home.path().join("models.json"),
+        r#"{"providers":{"mine":{}}}"#,
+    )?;
+    let mut page = Page::new(Catalog::open(home.path())?, EN, "mine");
+    assert!(page.provider.is_empty());
+    assert_eq!(page.catalog.names.len(), 1);
+    let mut fonts = Fonts::new(crate::input::Line::new(800, 1.).into_fonts());
+    let mut pix = tiny_skia::Pixmap::new(800, 520).unwrap();
+    let mut p = Painter {
+        pix: &mut pix,
+        theme: Theme::new(false),
+        fonts: &mut fonts,
+        scale: 1.,
+        clip: [0., 520.],
+    };
+    for search in ["", "other", "two", "config.jsonc"] {
+        page.filter = search.into();
+        let geo = layout::paint(&mut p, &page, 800., 520.);
+        assert!(
+            geo.hits
+                .iter()
+                .any(|h| h.action == Action::Use("other".into()))
+        );
+        assert!(geo.hits.iter().any(|h| h.action == Action::NewProvider));
+        assert!(!geo.hits.iter().any(|h| matches!(
+            h.action,
+            Action::Edit(_) | Action::EditProvider | Action::NewModel
+        )));
+    }
+    Ok(())
+}
+
+#[test]
 fn changing_a_destination_needs_consent_for_a_models_own_key_variable() -> Result<()> {
     use super::page::{Action, Effect, Geometry, Page};
     let home = tempfile::tempdir()?;

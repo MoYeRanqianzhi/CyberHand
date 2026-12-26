@@ -29,6 +29,9 @@ pub struct Catalog {
     auth: File,
     local: Value,
     pub names: BTreeSet<String>,
+    // Only user-defined providers belong to names. The inline section points
+    // to a separate document which this editor never writes or deletes.
+    pub inline_file: Option<&'static str>,
     pub keys: BTreeSet<String>,
     pub config: Config,
 }
@@ -93,6 +96,15 @@ impl Catalog {
         let local =
             jsonc::parse(file.source(EMPTY)).context("Check models.json or models.jsonc")?;
         let config = Config::with_catalog(home, local.clone())?;
+        let inline_file = if config.models.keys().any(|id| !id.contains('/')) {
+            Some(if home.join("config.jsonc").try_exists()? {
+                "config.jsonc"
+            } else {
+                "config.json"
+            })
+        } else {
+            None
+        };
         let names = local["providers"]
             .as_object()
             .into_iter()
@@ -110,6 +122,7 @@ impl Catalog {
             auth,
             local,
             names,
+            inline_file,
             keys,
             config,
         })
@@ -127,14 +140,48 @@ impl Catalog {
         row(&self.local, name, id).unwrap_or(&Value::Null)
     }
 
+    // Provider IDs cannot be empty. An empty selection means there is
+    // no editable provider, including when viewing the inline file. Its
+    // filename stays a label so a real channel may use the same name.
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        self.names
+            .iter()
+            .map(String::as_str)
+            .chain(self.inline_file.map(|_| ""))
+    }
+
+    pub fn source_label<'a>(&self, name: &'a str) -> &'a str {
+        if name.is_empty() {
+            self.inline_file.unwrap_or_default()
+        } else {
+            name
+        }
+    }
+
+    pub fn source_for(&self, id: &str) -> Option<&str> {
+        self.config.models.get(id).map(|m| {
+            if id.contains('/') {
+                m.provider.as_str()
+            } else {
+                ""
+            }
+        })
+    }
+
     pub fn models<'a>(&'a self, name: &str) -> impl Iterator<Item = (&'a str, &'a Model)> {
         // Qualified names use only the first slash as a separator. A
         // router may itself publish models such as vendor/model-v2.
-        let prefix = format!("{name}/");
+        let inline = name.is_empty();
+        let prefix = if inline {
+            String::new()
+        } else {
+            format!("{name}/")
+        };
         self.config
             .models
             .range(prefix.clone()..)
             .take_while(move |(k, _)| k.starts_with(&prefix))
+            .filter(move |(k, _)| !inline || !k.contains('/'))
             .map(|(k, m)| (k.as_str(), m))
     }
 
@@ -372,8 +419,12 @@ impl Catalog {
         let next = self.proposal(name, form, remove, lang)?;
         let config = Config::with_catalog(&self.home, next.clone())?;
         if !remove {
-            for (_, model) in config.models.iter().filter(|(_, m)| {
-                m.provider == name && (!form.model || m.id == form.get("id").trim())
+            // Inline aliases also populate Model.provider. Only qualified
+            // keys refer to deployments owned by the edited provider.
+            for (_, model) in config.models.iter().filter(|(k, m)| {
+                k.contains('/')
+                    && m.provider == name
+                    && (!form.model || m.id == form.get("id").trim())
             }) {
                 if !model.base_url.is_empty()
                     || (form.model

@@ -303,34 +303,31 @@ impl Ui<'_, '_> {
             "",
             tr("搜索渠道或模型", "Find providers or models"),
         );
+        let catalog = &self.page.catalog;
+        let sources = catalog.sources().count();
         self.p.title(
             r(22., 136., w - 65., 25.),
-            tr("渠道", "Providers"),
+            if catalog.inline_file.is_some() {
+                tr("模型来源", "Sources")
+            } else {
+                tr("渠道", "Providers")
+            },
             13.,
             t.sub,
         );
-        self.p.center(
-            r(w - 47., 136., 30., 25.),
-            &self.page.catalog.names.len().to_string(),
-            13.,
-            t.sub,
-        );
+        self.p
+            .center(r(w - 47., 136., 30., 25.), &sources.to_string(), 13., t.sub);
         self.start(0, r(0., 167., w, h - 245.));
         let mut y = 171. - self.page.scroll[0];
-        for name in self
-            .page
-            .catalog
-            .names
-            .iter()
-            .filter(|p| self.page.matches(p))
-        {
+        let current = catalog.source_for(&self.page.current);
+        for name in catalog.sources().filter(|p| self.page.matches(p)) {
             let b = r(12., y, w - 26., 57.);
             y += 63.;
-            let (hot, focus) = self.hit(b, Action::Provider(name.clone()));
+            let (hot, focus) = self.hit(b, Action::Provider(name.to_owned()));
             if b.clip(self.p.clip).h <= 0. {
                 continue;
             }
-            let selected = *name == self.page.provider
+            let selected = name == self.page.provider
                 && !self
                     .page
                     .form
@@ -349,20 +346,27 @@ impl Ui<'_, '_> {
             let (from, to) = gradient(name);
             self.p
                 .shade(r(b.x + 11., b.y + 12., 33., 33.), 10., from, to, 255);
-            self.p.center(
-                r(b.x + 11., b.y + 12., 33., 33.),
-                &initials(name),
-                16.,
-                0xffffff,
-            );
+            if name.is_empty() {
+                self.p
+                    .icon(Icon::Layers, b.x + 27.5, b.y + 28.5, 22., 0xffffff);
+            } else {
+                self.p.center(
+                    r(b.x + 11., b.y + 12., 33., 33.),
+                    &initials(name),
+                    16.,
+                    0xffffff,
+                );
+            }
             self.p.title(
                 r(b.x + 55., b.y + 6., b.w - 75., 24.),
-                &clean(name),
+                &clean(catalog.source_label(name)),
                 14.,
                 if selected { t.accent } else { t.text },
             );
-            let count = self.page.catalog.models(name).count();
-            let meta = if self.page.lang.0 {
+            let count = catalog.models(name).count();
+            let meta = if name.is_empty() {
+                tr("内联模型，只读", "Inline, read-only").into()
+            } else if self.page.lang.0 {
                 format!("{count} 个模型")
             } else if count == 1 {
                 "1 model".into()
@@ -371,12 +375,7 @@ impl Ui<'_, '_> {
             };
             self.p
                 .text(r(b.x + 55., b.y + 29., b.w - 70., 20.), &meta, 12., t.muted);
-            if self
-                .page
-                .current
-                .split_once('/')
-                .is_some_and(|(p, _)| p == name)
-            {
+            if current == Some(name) {
                 self.p
                     .fill(r(b.x + b.w - 16., b.y + 14., 7., 7.), 3.5, t.green);
             }
@@ -384,7 +383,7 @@ impl Ui<'_, '_> {
         if y == 171. - self.page.scroll[0] {
             self.p.center(
                 r(12., y + 4., w - 24., 35.),
-                if self.page.catalog.names.is_empty() {
+                if sources == 0 {
                     tr("暂无渠道", "No providers yet")
                 } else {
                     tr("未找到渠道", "No matches")
@@ -394,7 +393,7 @@ impl Ui<'_, '_> {
             );
         }
         self.end(y + 3.);
-        if self.page.catalog.names.is_empty() {
+        if sources == 0 {
             // The empty state already has a primary action. Repeating
             // it in the sidebar would trap Tab on two identical targets.
             return;
@@ -416,7 +415,7 @@ impl Ui<'_, '_> {
         let h = self.height;
         let name = &self.page.provider;
         let c = &self.page.catalog;
-        if name.is_empty() {
+        if name.is_empty() && c.inline_file.is_none() {
             let y = (h - 72.) / 2.;
             let cx = x + w / 2.;
             self.p.shade(
@@ -452,57 +451,73 @@ impl Ui<'_, '_> {
             self.footer(None);
             return;
         }
-        let p = c.provider(name);
-        let title = clean(name);
-        self.p.title(r(x, 22., w - 162., 39.), &title, 24., t.text);
-        self.button(
-            r(x + w - 143., 27., 143., 35.),
-            tr("编辑渠道", "Edit provider"),
-            Some(Icon::Edit),
-            Style::Plain,
-            Action::EditProvider,
-        );
-
-        let url = p["base_url"].as_str().unwrap_or_default();
-        let link = if url.is_empty() {
-            tr("由模型指定地址", "Per-model endpoints")
+        if name.is_empty() {
+            self.p
+                .title(r(x, 22., w, 39.), c.source_label(name), 24., t.text);
+            self.p.text(
+                r(x, 67., w, 26.),
+                tr(
+                    "内联模型可以直接设为主模型。",
+                    "You can select an inline profile as your main model.",
+                ),
+                14.,
+                t.sub,
+            );
+            self.p.text(
+                r(x, 95., w, 26.),
+                tr(
+                    "此处只读。请在文件中编辑 models，然后按 F5 刷新。",
+                    "Read-only here. Edit models in this file and press F5 to reload.",
+                ),
+                13.,
+                t.sub,
+            );
         } else {
-            url
-        };
-        self.p.icon(Icon::Link, x + 9., 80., 17., t.muted);
-        self.p.text(r(x + 26., 67., w - 27., 26.), link, 14., t.sub);
+            let p = c.provider(name);
+            let title = clean(name);
+            self.p.title(r(x, 22., w - 162., 39.), &title, 24., t.text);
+            self.button(
+                r(x + w - 143., 27., 143., 35.),
+                tr("编辑渠道", "Edit provider"),
+                Some(Icon::Edit),
+                Style::Plain,
+                Action::EditProvider,
+            );
 
-        let env = p["api_key_env"].as_str().filter(|k| !k.is_empty());
-        let key = c.keys.contains(name);
-        let info = match (env, key) {
-            (Some(e), true) => format!("{e}  /  {}", tr("本地密钥", "Stored key")),
-            (Some(e), _) => e.to_owned(),
-            (_, true) => tr("已保存本地密钥", "Local key saved").into(),
-            _ => tr("未设置密钥", "No key configured").into(),
-        };
-        self.p.icon(Icon::Key, x + 9., 108., 17., t.muted);
-        self.p
-            .text(r(x + 26., 95., w - 26., 26.), &info, 13., t.sub);
+            let url = p["base_url"].as_str().unwrap_or_default();
+            let link = if url.is_empty() {
+                tr("由模型指定地址", "Per-model endpoints")
+            } else {
+                url
+            };
+            self.p.icon(Icon::Link, x + 9., 80., 17., t.muted);
+            self.p.text(r(x + 26., 67., w - 27., 26.), link, 14., t.sub);
+
+            let env = p["api_key_env"].as_str().filter(|k| !k.is_empty());
+            let key = c.keys.contains(name);
+            let info = match (env, key) {
+                (Some(e), true) => format!("{e}  /  {}", tr("本地密钥", "Stored key")),
+                (Some(e), _) => e.to_owned(),
+                (_, true) => tr("已保存本地密钥", "Local key saved").into(),
+                _ => tr("未设置密钥", "No key configured").into(),
+            };
+            self.p.icon(Icon::Key, x + 9., 108., 17., t.muted);
+            self.p
+                .text(r(x + 26., 95., w - 26., 26.), &info, 13., t.sub);
+        }
         self.p.fill(r(x, 139., w, 1.), 0., t.line);
-        let query = self.page.filter.trim().to_lowercase();
-        let models = c
-            .models(name)
-            .filter(|(_, m)| {
-                query.is_empty()
-                    || name.to_lowercase().contains(&query)
-                    || m.name.to_lowercase().contains(&query)
-                    || m.id.to_lowercase().contains(&query)
-            })
-            .collect::<Vec<_>>();
+        let models = self.page.matching_models(name).collect::<Vec<_>>();
         let label = format!("{}  {}", tr("模型", "Models"), models.len());
         self.p.title(r(x, 155., w - 165., 36.), &label, 18., t.text);
-        self.button(
-            r(x + w - 126., 155., 126., 36.),
-            tr("添加模型", "Add model"),
-            Some(Icon::Plus),
-            Style::Primary,
-            Action::NewModel,
-        );
+        if !name.is_empty() {
+            self.button(
+                r(x + w - 126., 155., 126., 36.),
+                tr("添加模型", "Add model"),
+                Some(Icon::Plus),
+                Style::Primary,
+                Action::NewModel,
+            );
+        }
 
         self.start(1, r(self.side, 201., self.width - self.side, h - 264.));
         let mut y = 208. - self.page.scroll[1];
@@ -513,7 +528,7 @@ impl Ui<'_, '_> {
             self.p.icon(Icon::Box, x + w / 2., y + 44., 28., t.accent);
             self.p.center(
                 r(x + 15., y + 70., w - 30., 26.),
-                if query.is_empty() {
+                if self.page.filter.trim().is_empty() {
                     tr(
                         "添加第一个模型以使用此渠道",
                         "Add a model to start using this provider.",
@@ -539,9 +554,16 @@ impl Ui<'_, '_> {
         let tr = |z, e| self.page.lang.tr(z, e);
         let (x, y, w) = (b.x, b.y, b.w);
         let selected = id == self.page.current;
-        let (hot, focus) = self.hit(b, Action::Edit(id.into()));
+        // Inline profiles have no editable row in models.json. Leave the
+        // selection button reachable without adding a dead Tab stop.
+        let inline = self.page.provider.is_empty();
+        let (hot, focus) = if inline {
+            (false, false)
+        } else {
+            self.hit(b, Action::Edit(id.into()))
+        };
         let usable = Controls::main_model(m);
-        let use_button = r(x + w - 153., y + 17., 89., 34.);
+        let use_button = r(x + w - if inline { 110. } else { 153. }, y + 17., 89., 34.);
         if b.clip(self.p.clip).h <= 0. {
             if usable && !selected {
                 self.hit(use_button, Action::Use(id.into()));
@@ -566,11 +588,18 @@ impl Ui<'_, '_> {
         );
         self.p.fill(r(x + 17., y + 16., 38., 38.), 12., t.selected);
         self.p.icon(Icon::Box, x + 36., y + 35., 22., t.accent);
-        let width = w - 228.;
-        let title = clean(&m.name);
+        let width = use_button.x - x - 75.;
+        let title = clean(if inline { id } else { &m.name });
         self.p
             .title(r(x + 68., y + 11., width, 26.), &title, 16., t.text);
-        let detail = if m.name == m.id {
+        let detail = if inline && m.name != m.id && m.name != id {
+            format!(
+                "{}   /   {}   /   {}",
+                clean(&m.name),
+                clean(&m.id),
+                api_name(m)
+            )
+        } else if title == m.id {
             api_name(m)
         } else {
             format!("{}   /   {}", clean(&m.id), api_name(m))
@@ -607,7 +636,7 @@ impl Ui<'_, '_> {
             t.sub,
         );
         if selected {
-            self.badge(x + w - 151., y + 35., tr("当前主模型", "In use"), true);
+            self.badge(use_button.x + 2., y + 35., tr("当前主模型", "In use"), true);
         } else if usable {
             self.button(
                 use_button,
@@ -617,13 +646,15 @@ impl Ui<'_, '_> {
                 Action::Use(id.into()),
             );
         }
-        self.p.icon(
-            Icon::Edit,
-            x + w - 34.,
-            y + 34.,
-            17.,
-            if hot { t.accent } else { t.muted },
-        );
+        if !inline {
+            self.p.icon(
+                Icon::Edit,
+                x + w - 34.,
+                y + 34.,
+                17.,
+                if hot { t.accent } else { t.muted },
+            );
+        }
     }
 
     fn editor(&mut self, f: &Form) {
