@@ -12,7 +12,7 @@ def git(*args):
 def previous_release(tag, published):
     # A failed build leaves a tag but no release. Walk reachable tags in
     # ancestry order so retries, backports and unpublished tags cannot hide
-    # changes. GitHub's latest stable release also omits all pre-releases.
+    # changes.
     history = git("log", "--topo-order", "--simplify-by-decoration", "--decorate=short",
                   "--decorate-refs=refs/tags", "--format=%D", f"refs/tags/{tag}")
     for name in re.findall(r"tag: (v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[0-9]+)?)(?=,|$)",

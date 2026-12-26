@@ -14,7 +14,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.version.outputs.tag }}
-      npm_tag: ${{ steps.version.outputs.npm_tag }}
       commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,11 +45,6 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [[ "$tag" == *-* ]]; then
-            echo "npm_tag=next" >> "$GITHUB_OUTPUT"
-          else
-            echo "npm_tag=latest" >> "$GITHUB_OUTPUT"
-          fi
 
   checks:
     # A tag can point to a commit that never ran the main branch checks.
@@ -417,7 +411,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
-          NPM_TAG: ${{ needs.version.outputs.npm_tag }}
           COMMIT: ${{ needs.version.outputs.commit }}
         run: |
           set -euo pipefail
@@ -437,7 +430,9 @@ jobs:
               test "$existing" = "sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
               continue
             fi
-            npm publish "./$file" --ignore-scripts --access public --provenance --tag "$NPM_TAG"
+            # Alpha builds go to latest as well, matching the GitHub release,
+            # so installing a package without a version gets this build.
+            npm publish "./$file" --ignore-scripts --access public --provenance --tag latest
           done
 
   publish:
@@ -467,12 +462,12 @@ jobs:
             echo "::error::The release tag no longer points to the tested commit"
             exit 1
           fi
-          flags=()
-          if [[ "$TAG" == *-* ]]; then
-            flags+=(--prerelease --latest=false)
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "CyberHand $TAG" --notes-file notes/notes.md "${flags[@]}" \
+          # Publish alpha builds as ordinary releases and mark each one as the
+          # latest. GitHub never treats a pre-release as latest, so while only
+          # alpha builds exist, the documented releases/latest links and the
+          # installers' default version would otherwise find nothing.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "CyberHand $TAG" --notes-file notes/notes.md \
             cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
             cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
             cyberhand-cpu-{linux-x64,windows-x64.exe} \

@@ -45,7 +45,7 @@ stage=$(mktemp -d "$dir/.cyberhand.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# Resolve the stable version once, then pin every download to that tag.
+# Resolve the latest release once, then pin every download to that tag.
 # A local directory with SHA256SUMS and the selected programs works offline.
 releases=https://github.com/MoYeRanqianzhi/CyberHand/releases
 download() {
