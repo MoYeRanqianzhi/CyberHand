@@ -397,10 +397,15 @@ impl Controls {
     // A speech service cannot run the main tool loop. The catalog editor
     // and the quick picker must agree on which models can be activated.
     pub(super) fn main_model(m: &cyberhand_config::Model) -> bool {
-        m.language_api().is_ok()
-            && m.tools
+        m.tools
             && m.input.contains(&Modality::Text)
             && m.output.contains(&Modality::Text)
+            && cyberhand::model_api::Client::validate_route(
+                m,
+                cyberhand_config::Route::Single,
+                m.default_effort.as_deref(),
+            )
+            .is_ok()
     }
 
     pub(super) fn profiles_for(home: &Path, config: &Config, app: &AppSettings) -> Result<Self> {
@@ -1211,10 +1216,23 @@ mod tests {
         assert!(controls.profile_ids().is_empty());
         fs::write(
             home.path().join("models.json"),
-            r#"{"providers":{"local":{"models":[{"id":"chat"}]}}}"#,
+            r#"{"providers":{"local":{"models":[
+                {"id":"chat","base_url":"http://127.0.0.1:9/v1"},
+                {"id":"draft"},
+                {"id":"bad","base_url":"http://example.org"},
+                {"id":"bad-header","base_url":"https://example.org","session_header":"Authorization"}
+            ]}}}"#,
         )?;
         controls.load(home.path())?;
         assert_eq!(controls.profile_ids(), ["local/chat"]);
+        for id in ["draft", "bad", "bad-header"] {
+            assert!(
+                controls
+                    .select(&Setting::Model(format!("local/{id}")), Some(home.path()))
+                    .is_err()
+            );
+        }
+        assert!(!home.path().join("app.json").exists());
         assert_eq!(controls.models().len(), 1);
         assert_eq!(
             controls.menu(Task::Idle, false).items[1].children[0].label,
@@ -1430,7 +1448,8 @@ mod tests {
         fs::write(
             root.join("models.json"),
             r#"{"providers":{"local":{"models":[
-            {"id":"text"},{"id":"native","input":["text","audio"]},
+            {"id":"text","base_url":"http://127.0.0.1:9/v1"},
+            {"id":"native","input":["text","audio"],"base_url":"http://127.0.0.1:9/v1"},
             {"id":"dictation","type":"asr","api":"deepseek-asr","input":["audio"],"base_url":"http://127.0.0.1:9/v1"},
             {"id":"speech","type":"tts","api":"deepseek-tts","output":["audio"],"base_url":"http://127.0.0.1:9/v1"},
             {"id":"unconfigured","type":"asr","api":"openai-asr","input":["audio"]}
@@ -1452,7 +1471,7 @@ mod tests {
         assert_eq!(controls.voice(), Voice::Native);
         for bad in [
             r#"{"model":"local/speech"}"#,
-            r#"{"model":"local/native"}"#,
+            r#"{"model":"local/text"}"#,
             r#"{"model":"local/unconfigured"}"#,
             r#"{"model":"missing"}"#,
         ] {
@@ -1490,7 +1509,7 @@ mod tests {
         let home = dir.path();
         fs::write(
             home.join("models.json"),
-            r#"{"providers":{"local":{"models":[
+            r#"{"providers":{"local":{"base_url":"http://127.0.0.1:9/v1","models":[
             {"id":"plain"},{"id":"voice","input":["text","audio"]},
             {"id":"other","api":"anthropic-messages","input":["text","audio"]},
             {"id":"output","output":["text","audio"]}
@@ -1549,7 +1568,7 @@ mod tests {
         fs::write(home.join("config.json"), shared)?;
         fs::write(
             home.join("models.json"),
-            r#"{"providers":{"test":{"models":[
+            r#"{"providers":{"test":{"base_url":"http://127.0.0.1:9/v1","models":[
             {"id":"a","efforts":["fast","deep"]},
             {"id":"gpt-6.3","efforts":["low","high"],"default_effort":"low"}
         ]}}}"#,
@@ -1613,7 +1632,7 @@ mod tests {
         fs::write(home.join("auth.json"), "unreadable credentials").unwrap();
         fs::write(
             home.join("models.json"),
-            r#"{"providers":{"test":{"models":[
+            r#"{"providers":{"test":{"base_url":"http://127.0.0.1:9/v1","models":[
             {"id":"a","efforts":["fast","slow"],"default_effort":"slow"},
             {"id":"b","efforts":["fast"]},
             {"id":"generator","output":["image"]},{"id":"none","tools":false}

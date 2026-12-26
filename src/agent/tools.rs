@@ -312,17 +312,32 @@ impl super::prompt::Setup<'_> {
                 ));
             }
         }
-        if !self.config.exec.model.is_empty() {
+        let modes = super::desktop::delegation_inputs(self.config);
+        if !modes.is_empty() {
             let mut delegate = target;
             delegate["task"] = s.clone();
             delegate["background"] = background.clone();
+            let description = match modes.as_slice() {
+                [crate::config::Input::Accessibility] => {
+                    delegate.as_object_mut().unwrap().remove("display");
+                    "Only accessibility is available. It uses a window's control tree, can work in the background and leaves the system pointer in place."
+                }
+                [crate::config::Input::Coordinate] => {
+                    let fields = delegate.as_object_mut().unwrap();
+                    fields.remove("app");
+                    fields.remove("window_id");
+                    "Only coordinate is available. It uses visible pixels, the shared pointer and keyboard for visual interaction or gestures."
+                }
+                _ => {
+                    "accessibility uses a window's control tree, can work in the background and leaves the system pointer in place. coordinate uses visible pixels, the shared pointer and keyboard for visual interaction or gestures. The worker stays in this mode. Omitting input selects accessibility with window_id or app, otherwise coordinate."
+                }
+            };
             delegate["input"] = json!({
-                "type":"string","enum":["accessibility","coordinate"],
-                "description":"accessibility uses a window's control tree, can work in the background and leaves the system pointer in place. coordinate uses visible pixels, the shared pointer and keyboard for visual interaction or gestures. The worker stays in this mode. Omitting input selects accessibility with window_id or app, otherwise coordinate."
+                "type":"string","enum":modes, "description":description
             });
             tools.push(tool(
                 "computer_exec",
-                "Delegate a desktop task to the execution model using an accessibility or coordinate pointer shared with computer_use.",
+                "Delegate a desktop task to the execution model with a pointer shared with computer_use. See input for the available accessibility or coordinate modes.",
                 delegate,
                 &["task"],
             ));

@@ -363,7 +363,59 @@ impl DeepSeekTool {
     }
 }
 
+// The picker, tool schema and transport must agree on an address and
+// protocol before a user selection or a desktop side effect. Resolving
+// these fields needs neither a key nor a network client.
+struct ResolvedRoute {
+    api: Api,
+    endpoint: Url,
+    local: bool,
+    session_header: Option<HeaderName>,
+}
+
+impl ResolvedRoute {
+    fn new(model: &Model, route: Route, effort: Option<&str>) -> Result<Self> {
+        let api = model.language_api()?;
+        let (endpoint, local) = endpoint(model, api, route)?;
+        ensure!(
+            api != Api::QwenRealtime || effort.is_none(),
+            "qwen-realtime does not accept effort"
+        );
+        ensure!(
+            !matches!(route, Route::LiveJpeg | Route::Skydive) || effort.is_none(),
+            "Skydive and Realtime JPEG do not accept effort, omit the effort setting or use HTTP vision"
+        );
+        ensure!(
+            effort.is_none_or(|level| model.efforts.iter().any(|e| e == level)),
+            "unsupported model effort"
+        );
+        let session_header = model
+            .session_header
+            .as_deref()
+            .map(|s| HeaderName::from_bytes(s.as_bytes()))
+            .transpose()?;
+        if let Some(name) = &session_header {
+            ensure!(
+                name.as_str().starts_with("x-") && name.as_str() != "x-api-key",
+                "session_header must be a custom X- header distinct from X-Api-Key"
+            );
+        }
+        Ok(Self {
+            api,
+            endpoint,
+            local,
+            session_header,
+        })
+    }
+}
+
 impl Client {
+    /// Validate connection settings offline. Desktop callers must also
+    /// use Model::route to check the modalities for their input mode.
+    pub fn validate_route(model: &Model, route: Route, effort: Option<&str>) -> Result<()> {
+        ResolvedRoute::new(model, route, effort).map(|_| ())
+    }
+
     /// Use a model's configured interface for text, tools and optional JPEG input.
     pub fn new(model: &Model, effort: Option<&str>, key: Option<&str>) -> Result<Self> {
         Self::for_route(model, Route::Single, effort, key)
@@ -375,21 +427,13 @@ impl Client {
         effort: Option<&str>,
         key: Option<&str>,
     ) -> Result<Self> {
-        let api = model.language_api()?;
-        let (endpoint, local) = endpoint(model, api, route)?;
+        let ResolvedRoute {
+            api,
+            endpoint,
+            local,
+            session_header,
+        } = ResolvedRoute::new(model, route, effort)?;
         let live = matches!(route, Route::LiveJpeg | Route::Skydive);
-        ensure!(
-            api != Api::QwenRealtime || effort.is_none(),
-            "qwen-realtime does not accept effort"
-        );
-        ensure!(
-            !live || effort.is_none(),
-            "Skydive and Realtime JPEG do not accept effort, omit the effort setting or use HTTP vision"
-        );
-        ensure!(
-            effort.is_none_or(|level| model.efforts.iter().any(|e| e == level)),
-            "unsupported model effort"
-        );
         let mut headers = HeaderMap::new();
         let anthropic = api == Api::AnthropicMessages && !live;
         if anthropic {
@@ -406,17 +450,6 @@ impl Client {
             };
             value.set_sensitive(true);
             headers.insert(name, value);
-        }
-        let session_header = model
-            .session_header
-            .as_deref()
-            .map(|s| HeaderName::from_bytes(s.as_bytes()))
-            .transpose()?;
-        if let Some(name) = &session_header {
-            ensure!(
-                name.as_str().starts_with("x-") && name.as_str() != "x-api-key",
-                "session_header must be a custom X- header distinct from X-Api-Key"
-            );
         }
         // Never retry a potentially delivered action or follow a redirect
         // carrying a screen image. Keep a local relay off system proxies.

@@ -24,6 +24,25 @@ use tokio::sync::{Notify, mpsc, oneshot};
 // in a tool result, including when compaction separates it from the frames.
 pub(super) const LIVE: &str = "live";
 
+/// The two inputs use different wire routes. A text-only worker can
+/// operate a control tree, and a live-only worker may have no HTTP
+/// endpoint. Expose each working mode without probing the credential store.
+pub(super) fn delegation_inputs(config: &crate::config::Config) -> Vec<Input> {
+    let Ok((model, effort)) = config.select(None, None) else {
+        return Vec::new();
+    };
+    [Input::Accessibility, Input::Coordinate]
+        .into_iter()
+        .filter(|&input| {
+            let vision = (input == Input::Coordinate).then_some(config.exec.vision);
+            model
+                .route(input, vision)
+                .and_then(|route| cyberhand_model_api::Client::validate_route(model, route, effort))
+                .is_ok()
+        })
+        .collect()
+}
+
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
 /// and even an in-flight native read has no path to the next request.
@@ -526,9 +545,10 @@ impl Host {
         let mut task = String::new();
         let mut live = None;
         if delegate {
+            let modes = delegation_inputs(&self.env.config);
             ensure!(
-                !self.env.config.exec.model.is_empty(),
-                "execution model unavailable"
+                !modes.is_empty(),
+                "Execution model unavailable. Use computer_use. No actions ran."
             );
             let d: Delegate = super::tools::decode(
                 call,
@@ -538,13 +558,17 @@ impl Host {
             background = d.background;
             task = d.task;
             ensure!(!task.trim().is_empty(), "task cannot be empty");
-            options.input = d
-                .input
-                .unwrap_or(if d.app.is_some() || d.window_id.is_some() {
+            options.input = d.input.unwrap_or(
+                if d.app.is_some() || d.window_id.is_some() || !modes.contains(&Input::Coordinate) {
                     Input::Accessibility
                 } else {
                     Input::Coordinate
-                });
+                },
+            );
+            ensure!(
+                modes.contains(&options.input),
+                "The execution model does not support this input. Check the computer_exec input choices or use computer_use. No actions ran."
+            );
             options.display = d.display;
             options.app = d.app;
             options.window_id = d.window_id;

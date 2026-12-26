@@ -245,7 +245,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | --- | --- |
 | `computer_use` | 主模型直接观察桌面或执行一批有序动作。坐标相对选定屏幕，默认主屏。同一批次只用一种输入方式，可在末尾取图或读取控件树 |
 | `annotate` | 在当前会话中[批注屏幕](desktop-control.md#屏幕批注)。`edits` 接受一组编辑，默认主屏。图片来源可选 `path`，或用 `"screenshot":true` 复用本次任务最近一次静态截图。文件权限与 `read` 一致 |
-| `computer_exec` | 仅在配置了 `exec.model` 时提供，把目标交给执行模型。提供 `window_id` 或 `app` 时默认无障碍操作，否则默认使用坐标，也可显式指定 `input` |
+| `computer_exec` | 当 `exec.model` 的地址、协议、强度和能力支持至少一种操作模式时提供。`input` 只列可用模式。两种都可用时，提供 `window_id` 或 `app` 默认使用无障碍操作，否则默认使用坐标。只有一种时直接使用该模式 |
 | `read` | 列出目录，读取 UTF-8 文本、图片、音频或视频。文本每页最多 24 KiB，用返回的 `next_offset` 继续读取。日志默认展示录音信息，可以[按事件 ID 回听当前会话的原声](#原声历史) |
 | `write`、`edit` | 在文件权限范围内创建或覆盖文本文件，或替换唯一匹配的文本 |
 | `shell` | 在会话工作目录用所选解释器执行命令。前台和后台默认都在 60 秒后超时，长命令可显式给出 `timeout_s`，范围为 1 至 4294967295 秒 |

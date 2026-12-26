@@ -2711,6 +2711,64 @@ async fn over_budget_manual_summary_is_recoverable_in_the_same_turn_loop() -> Re
 }
 
 #[tokio::test]
+async fn delegated_inputs_match_routable_models_before_allocating_a_pointer() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.write(
+        "models.json",
+        json!({"providers":{"local":{"models":[
+            {"id":"main","base_url":peer.url()},
+            {"id":"draft"},
+            {"id":"text","base_url":peer.url()},
+            {"id":"live","input":["text","video"],"supports_skydive":true,
+             "tools":false,"skydive_url":peer.url()}
+        ]}}}),
+    )?;
+    for (name, input, rejected) in [
+        ("missing", None, "accessibility"),
+        ("draft", None, "coordinate"),
+        ("text", Some("accessibility"), "coordinate"),
+        ("live", Some("coordinate"), "accessibility"),
+    ] {
+        peer.write(
+            "config.json",
+            json!({"agent":{"model":"local/main","shell":false},
+            "exec":{"model":format!("local/{name}")}}),
+        )?;
+        let proc = peer.start(&["check delegation"], None).await?;
+        let first = peer.request().await?;
+        assert_eq!(first.has("computer_exec"), input.is_some(), "{name}");
+        assert!(first.has("computer_use"));
+        if let Some(mode) = input {
+            let args = &first.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["function"]["name"] == "computer_exec")
+                .unwrap()["function"]["parameters"]["properties"];
+            assert_eq!(args["input"]["enum"], json!([mode]));
+            assert_eq!(args.get("window_id").is_some(), mode == "accessibility");
+            assert_eq!(args.get("display").is_some(), mode == "coordinate");
+            first
+                .calls(&[("computer_exec", json!({"task":"inspect","input":rejected}))])
+                .await?;
+            let next = peer.request().await?;
+            assert!(
+                next.last()?["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No actions ran")
+            );
+            next.handoff("rejected").await?;
+        } else {
+            first.handoff("disabled").await?;
+        }
+        assert!(end(proc, true).await?.get("desktop_session").is_none());
+        assert!(!peer.root.path().join("sessions").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn ambiguous_targets_are_rejected_before_opening_the_desktop() -> Result<()> {
     let peer = Peer::new().await?;
     let proc = peer.start(&["inspect a window"], None).await?;

@@ -719,7 +719,7 @@ mod tests {
         let root = home.path();
         std::fs::write(
             root.join("models.json"),
-            r#"{"providers":{"p":{"models":[{"id":"m","cache_ttl_minutes":5}]}}}"#,
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"m","cache_ttl_minutes":5}]}}}"#,
         )?;
         let app = root.join("app.jsonc");
         std::fs::write(&app, r#"{"model":"p/m","idle_compact":{}}"#)?;
@@ -752,7 +752,7 @@ mod tests {
         let root = home.path();
         std::fs::write(
             root.join("models.json"),
-            r#"{"providers":{"p":{"models":[{"id":"m","cache_ttl_minutes":30}]}}}"#,
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"m","cache_ttl_minutes":30}]}}}"#,
         )?;
         let mut log = Session::open(
             &root.join("agent"),
