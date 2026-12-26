@@ -2,7 +2,7 @@
 name = "cyberhand"
 version.workspace = true
 edition = "2024"
-rust-version = "1.95"
+rust-version.workspace = true
 description = "Install the CyberHand CLI and desktop Harness together"
 readme = "../../README.md"
 repository.workspace = true

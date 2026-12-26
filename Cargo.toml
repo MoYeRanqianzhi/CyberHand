@@ -8,6 +8,9 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0-alpha.13"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
+# The three applications link the CLI's script interpreter. Independent
+# libraries keep their own compiler requirements for embedding projects.
+rust-version = "1.99.1"
 
 [workspace.dependencies]
 cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0-alpha.13" }
@@ -21,7 +24,7 @@ cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0-alpha.13" }
 name = "cyberhand-cli"
 version.workspace = true
 edition = "2024"
-rust-version = "1.95"
+rust-version.workspace = true
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository.workspace = true
 license = "MIT"

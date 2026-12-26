@@ -2,7 +2,7 @@
 name = "cyberhand-harness"
 version.workspace = true
 edition = "2024"
-rust-version = "1.95"
+rust-version.workspace = true
 description = "CyberHand Harness floating desktop input"
 repository.workspace = true
 license = "MIT"
