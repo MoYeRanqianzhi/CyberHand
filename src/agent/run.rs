@@ -475,10 +475,10 @@ impl Run {
             let scope = first.scope.clone();
             if present(&first) {
                 let mut group = vec![first];
-                if queue.front().is_some_and(|c| {
+                if let Some(partner) = queue.pop_front_if(|c| {
                     same_group(&scope, &c.scope) && host.pair_presentation(group[0].name, c.name)
                 }) {
-                    group.push(queue.pop_front().unwrap());
+                    group.push(partner);
                 }
                 let (calls, replies) = self.batch(group);
                 presentation = Some(Presentation {
@@ -490,11 +490,10 @@ impl Run {
             }
             let mut group = vec![first];
             while group.len() < 4
-                && queue
-                    .front()
-                    .is_some_and(|c| !control(c) && !present(c) && same_group(&scope, &c.scope))
+                && let Some(next) = queue
+                    .pop_front_if(|c| !control(c) && !present(c) && same_group(&scope, &c.scope))
             {
-                group.push(queue.pop_front().unwrap());
+                group.push(next);
             }
             let (batch, replies) = self.batch(group);
             // Keep polling the interpreter and child reports while a
