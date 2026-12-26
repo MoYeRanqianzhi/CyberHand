@@ -1,0 +1,173 @@
+# CyberHand
+
+[![npm prerelease](https://img.shields.io/npm/v/cyberhand/next?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
+[![crates.io](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
+[![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
+[![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
+[![MIT license](https://img.shields.io/badge/license-MIT-16846c)](LICENSE)
+
+[简体中文](README.md)&emsp;**English**
+
+> The hand is the tool of tools.
+> — Aristotle, *De Anima*
+
+**A native desktop engine that gives AI agents eyes and hands.**
+
+Models can reason, but they have no hands. CyberHand packs screen capture, keyboard and mouse input, accessibility controls and on-screen annotations into a single executable, so an agent can see clearly and act precisely, and a person can stop it at any moment. One Rust core serves every role: a CLI and MCP server for external agents such as Codex and Claude Code; Harness, a desktop overlay that hands tasks to the built-in agent at a press of Alt+X; and a library you can embed in Rust, C and Python programs.
+
+[Install](#install-and-try-it)&emsp;[Highlights](#why-cyberhand)&emsp;[In action](#in-action)&emsp;[Four ways to use it](#one-core-four-ways)&emsp;[Performance](#performance-at-a-glance)&emsp;[Documentation](#documentation)
+
+<p align="center">
+  <img src="docs/harness-input.jpg" width="480" alt="CyberHand Harness text input: a prompt with two images and a document attached, thumbnails along the bottom edge of the overlay">
+  <img src="docs/harness-voice.jpg" width="330" alt="CyberHand Harness voice input: recording time and a live waveform, with buttons to send or switch to the keyboard">
+</p>
+
+## Why CyberHand
+
+- **One file, nothing else to install**　Screen capture (GDI and DXGI on Windows, MIT-SHM on X11, PipeWire and wlroots protocols on Wayland), input injection, UI Automation and AT-SPI are all implemented in CyberHand itself, and libjpeg-turbo with its NASM SIMD code, OpenH264 and SQLite are compiled in. Each program runs on its own, with no desktop automation tools, FFmpeg or extra codec libraries to install. CI checks every executable's dynamic dependencies and launches the CLI alone on an empty `PATH`.
+- **Milliseconds at work, near silence at rest**　When idle, CyberHand runs purely on system events: it neither captures the screen nor polls the pointer. When it acts, a persistent connection brings a full 2560×1600 Windows screenshot, JPEG encoding and file write included, down to a median of 20.38 ms. A 1280×800 X11 capture takes 1.30 ms, and a Windows pointer query 0.08 ms. Large frames are cut into 16-row bands and encoded on several threads.
+- **Measured down to the instruction**　Knuth warned that premature optimization is the root of all evil, then added: "Yet we should not pass up our opportunities in that critical 3%." Screen capture sits squarely in that 3%. So that unchanged JPEG bands can skip re-encoding, we gave the pixel check an AVX2 path, then pitted hand-written assembly against Rust intrinsics frame by frame across 15 scenarios and 19,800 frames. The assembly never won consistently, so the Rust version stayed, and we keep trying assembly on the hot paths. The [full report](docs/jpeg-avx2.md) records every number.
+- **Many hands make light work**　Coordinate input drives the real keyboard and mouse, with modifier combinations, long presses and continuous strokes of up to 2,048 points. Accessibility input talks straight to Windows UI Automation and Linux AT-SPI, acting on controls by what they are rather than where they sit, without taking the mouse or falling back to coordinate clicks. Several tasks can work on unrelated controls at once, each marked by a cursor in its own color, while coordinate tasks share a single input lock and take turns.
+- **Annotations that stay out of the way**　Arrows, highlights, spotlights, numbered badges, a laser pointer and scalable image pins draw on top of any application. They never steal focus or move the pointer, and clicks pass straight through to the controls beneath. Each session keeps its own layers, undo history and stash.
+- **A stop button you can always reach**　On Windows and X11, press Esc twice within 400 ms: CyberHand tries to release every key and mouse button it holds, takes down its annotations and hands control back to you. It ignores only the keystrokes it sends itself, so remote control, accessibility keyboards and other software can stop it too. On Wayland, stop sharing in the system portal; an embedding host can cancel from another thread at any time.
+- **A desktop assistant one keystroke away**　On Windows and X11, Alt+X summons Harness, a frosted-glass overlay. Give the built-in agent a task by text, voice, attachments, selected text or a screen snip. Harness can read replies aloud, learn your voice from a short sample, wake on a phrase through a wake-word service you provide, and, with Qwen realtime models, hold full-duplex voice calls (`/duplex`) and share the main screen live (`/live`).
+
+## In action
+
+<p align="center">
+  <img src="docs/paint-demo.png" width="49%" alt="Sunset by the Lake: painted stroke by stroke in a paint program by an agent using cyberhand use">
+  <img src="docs/annotations.jpg" width="49%" alt="Sunset by the Lake redrawn with 186 click-through on-screen annotations, with numbers and arrows">
+</p>
+
+- **Painting inside an app**　On the left, an agent used nothing but `cyberhand use` to inspect the canvas, pick colors and switch brushes, building *Sunset by the Lake* stroke by stroke in a paint program with clicks, drags and continuous `stroke` gestures. The image is cropped from a real canvas screenshot.
+- **Painting over the desktop**　On the right is a real screenshot of an isolated desktop. No paint program was opened and the left image was never loaded: the mountains, sailboat, lake, text, numbers and arrows take just 186 on-screen annotations, with the numbers and arrows pointing out the mainsail and its reflection. Run the first line below from the repository root to redraw the scene in the top-left corner of your screen, and the second to clear it.
+
+```sh
+python tests/annotations.py --emit | cyberhand use annotate batch -
+cyberhand use --continue annotate clear
+```
+
+<p align="center">
+  <img src="docs/cursors.png" width="560" alt="Black coordinate cursors on light and dark backgrounds, and blue, green and orange accessibility cursors">
+</p>
+
+<p align="center"><sub>Every task gets its own labeled cursor. The black coordinate cursor follows the real pointer and is left out of screenshots; the blue, green and orange accessibility cursors point at the controls their tasks are working on, side by side.</sub></p>
+
+## One core, four ways
+
+| Mode | Entry point | What it is for | Guide |
+| --- | --- | --- | --- |
+| **CLI and MCP** | `ch use`, `ch mcp` | Gives Codex, Claude Code, Gemini CLI, OpenCode, Pi and other agents screen capture, annotations, input and control access. MCP returns screenshots straight into the current conversation. No model setup needed | [Desktop control and annotations](docs/desktop-control.md) |
+| **Harness desktop overlay** | `cyberhand-harness` (`chh`) | Stays resident and appears with Alt+X. Attach files, selections and screen snips, follow results as cards and a timeline, and talk to it with voice wake and full-duplex calls | [Harness guide](docs/harness.md) |
+| **Delegation and the built-in agent** | `ch exec`, `ch agent` | `exec` hands a screen task to an executor model, which can take screenshots on demand, receive a stream of JPEG frames, or watch H.264 video at a target 15 FPS over Skydive. `agent` plans on its own, runs subagents and checks the results | [Built-in agent and delegation](docs/agent-and-exec.md) |
+| **In-process embedding** | Rust crate, C ABI | Use the desktop from inside your own process and borrow raw BGRA frames, with no CLI, background service or model | [Rust library](crates/computer-use/README.md)&emsp;[C and Python](crates/computer-use-ffi/README.md) |
+
+> [!TIP]
+> To build your own agent loop or talk to models directly, [`cyberhand-agent-core`](crates/agent-core/src/lib.rs), `cyberhand-config` and `cyberhand-model-api` can also be embedded on their own. See [building your own agent loop](docs/agent-and-exec.md#自建-agent-循环).
+
+## Install and try it
+
+### Let an agent install it
+
+Send this line to an agent that can read web pages and run local commands. It will install or update CyberHand for you and check your `PATH` and short commands.
+
+```text
+Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.12/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
+```
+
+### Install by hand
+
+npm installs the CLI (`ch`) and Harness (`chh`) in one step. The installer detects which instruction-set level your CPU supports and downloads only the matching native programs, which run without Node.js. The `@next` tag follows pre-releases.
+
+```sh
+npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next
+```
+
+<details>
+<summary>Installing one component at a time: Linux and Windows scripts, npm and Cargo</summary>
+
+The script and Cargo examples are pinned to `v0.1.0-alpha.12`. To use a script, [download it](docs/install.md#直接安装) first. Before installing with Cargo, [set up static linking](docs/install.md#npm-与-cargo), and afterwards run `cyberhand install-aliases` once to create the short commands.
+
+| Component | Cargo and npm package | Commands | Short commands |
+| --- | --- | --- | --- |
+| CLI and Harness | `cyberhand` | `cyberhand`, `cyberhand-harness` | `ch`, `chh` |
+| CLI only | `cyberhand-cli` | `cyberhand` | `ch` |
+| Harness only | `cyberhand-harness` | `cyberhand-harness` | `chh` |
+
+| Method | CLI only | Harness only | Both |
+| --- | --- | --- | --- |
+| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.12` | `sh install.sh harness --version v0.1.0-alpha.12` | `sh install.sh both --version v0.1.0-alpha.12` |
+| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` |
+| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
+| Cargo | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand` |
+
+On Linux the short commands are relative symlinks. On Windows they are small forwarding files that work from PowerShell, cmd and Git Bash without Python. Add the install directory to `PATH`, then check with `ch --version` or `chh --version`.
+
+</details>
+
+### Try it in thirty seconds
+
+```sh
+ch use screenshot         # capture the desktop; prints the image path and pixel size, no model needed
+chh                       # start Harness; with a model configured, press Alt+X to hand it a task
+ch skill install both     # optional: install the bundled agent skills offline into ~/.agents/skills
+```
+
+To set up models, credentials and shortcuts, see the [configuration reference](docs/configuration.md).
+
+> [!NOTE]
+> **Upgrading from an earlier version**　The language-model `api` values `chat`, `openai` and `anthropic` are now `openai-completions`, `openai-responses` and `anthropic-messages`. The old values are rejected with an error, while the `type` field is unaffected. Check the protocol names of any dedicated speech models as well. See [API protocols](docs/configuration.md#接口协议).
+
+### x86-64 levels
+
+The install scripts and the npm entry packages check both the processor's instructions and the operating system's support for saving register state, then pick the highest level the machine can run. Each component downloads the build for that level only.
+
+| Level | Main requirements (cumulative) | Example Linux CLI file |
+| --- | --- | --- |
+| v1 | The x86-64 baseline. Windows x64 also requires SSE3, CX16 and LAHF/SAHF | `cyberhand-linux-x64` |
+| v2 | SSE3, SSSE3, SSE4.1/4.2, POPCNT, CX16, LAHF/SAHF | `cyberhand-linux-x64-v2` |
+| v3 | AVX, AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE, XSAVE, OSXSAVE | `cyberhand-linux-x64-v3` |
+| v4 | AVX-512 F, BW, CD, DQ, VL | `cyberhand-linux-x64-v4` |
+
+To pin a level, pass `--cpu v3` or `-Cpu v3`; the installer stops if the machine cannot run it. To copy the programs between machines on the same platform, choose `v1` to skip detection. Real-world speed at each level depends on the processor and the workload. For offline installs and manual verification, see the [installation guide](docs/install.md#离线与手动安装).
+
+## Performance at a glance
+
+All figures come from release builds. Each cell gives the P50 and P95 times in milliseconds.
+
+| Scenario | New process per call | Resident service and persistent connection |
+| --- | ---: | ---: |
+| Windows, 2560×1600 full-screen capture | 111.10 / 125.83 | **20.38 / 47.18** |
+| Windows, 320×200 region capture | 83.49 / 93.39 | **11.89 / 24.19** |
+| Windows, pointer query | 43.99 / 46.47 | **0.08 / 0.21** |
+| Linux X11, 1280×800 full-screen capture | 7.17 / 12.90 | **1.30 / 2.29** |
+| Linux X11, pointer query | 1.59 / 1.98 | **0.19 / 0.23** |
+| Linux Wayland, display enumeration | 1.43 / 1.62 | **0.07 / 0.32** |
+
+Capture times include JPEG encoding and writing the file. For a 4K (3840×2160) frame, banded parallel encoding cuts the median JPEG encoding time from 16.37–21.95 ms on a single thread to 2.66–7.73 ms, fastest for a still document and slowest when the whole frame changes. In the idle periods that followed a cursor stress test, neither platform showed any growth in the service's CPU time, and after disconnecting its working set stood at 14.64 MiB on Windows and 10.02 MiB on Linux. On Windows, the process that captures large frames exits after 500 ms of idleness, so the system can reclaim desktop mappings and graphics driver resources.
+
+The main test machine has a Core i7-13650HX. Windows ran on its physical desktop, a 2560×1600 primary display plus a 2560×1440 secondary display; Linux ran on a 1280×800 Xvfb in WSL 2 on the same machine. The Wayland figures come from a 1280×800 headless Sway 1.12 output on a Core i7-14650HX. Resolution and screen content differ between platforms, so compare calling modes within a platform rather than across them. Full test conditions, the MCP screenshot comparison, the built-in agent's local overhead and the commands to reproduce every figure are in the [benchmarks and testing guide](docs/benchmarks.md).
+
+## Documentation
+
+The guides below are written in Simplified Chinese, except the C ABI guide, which is in English.
+
+| Guide | What it covers |
+| --- | --- |
+| [Installation, building and Wayland](docs/install.md) | Install scripts and offline verification, npm and Cargo, agent skills, building from source, Wayland authorization, CI and releases |
+| [Configuration reference](docs/configuration.md) | What each file under `~/.cyberhand/` does, every field of `config.json`, `models.json`, `auth.json` and `app.json`, environment variables and how models are chosen |
+| [Desktop control and annotations](docs/desktop-control.md) | One-shot and resident modes, `use connect` persistent connections, screenshots and MCP, annotations, multi-monitor coordinates, coordinate and accessibility input, agent cursors and safe stopping |
+| [Harness desktop overlay](docs/harness.md) | The overlay and its commands, controlling it from `chh`, attachments and cards, shortcuts and appearance, voice input, spoken replies and voice wake, Qwen realtime calls |
+| [Built-in agent and delegation](docs/agent-and-exec.md) | Handing off with `exec`, observation modes and task memory, the `agent` permissions, tools, subagents and sessions, and data boundaries |
+| [Benchmarks and testing](docs/benchmarks.md) | Measurements on each platform, commands to reproduce them, automated and hands-on tests |
+| [AVX2 for JPEG cache checks](docs/jpeg-avx2.md) | Frame-by-frame comparison of hand-written AVX2 assembly and Rust intrinsics, with the scripts to rerun it |
+| [Rust embedding library](crates/computer-use/README.md) | In-process calls, annotations, continuous strokes, raw frame capture and self-hosted IPC |
+| [C ABI and Python embedding](crates/computer-use-ffi/README.md) | Building the shared library, threads and lifetimes, the JSON request format, C and Python examples |
+
+## Contributing
+
+Issues and pull requests are welcome, and so is help from AI, provided a person asked for the change, reviewed or tested the result and takes responsibility for it, and the pull request names the model and the agent tool used. We do not accept contributions from fully automated agents that scan repositories and submit changes in bulk. The [contributor guide](docs/CONTRIBUTING.md), in Chinese, covers the development setup, tests, commit conventions and the release process.
+
+## License
+
+[MIT](LICENSE)
