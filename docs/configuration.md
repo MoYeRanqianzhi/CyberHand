@@ -33,7 +33,7 @@ CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环�
 
 会话日志和笔记都以明文保存在本机，其中可能有任务内容、录音和屏幕信息，请像对待私人文件一样保管这个目录。日志格式见[会话文件](agent-and-exec.md#会话文件)。
 
-**文件格式**　所有配置文件都接受标准 JSON，并支持两项 JSONC 扩展：`//` 与 `/* … */` 注释，以及尾随逗号。文件也可以用 `.jsonc` 扩展名，但同名的 `.json` 与 `.jsonc` 只能保留一份，两者并存会报错。文件不存在时使用默认值。
+**文件格式**　所有配置文件都接受标准 JSON，还支持 `//` 与 `/* … */` 注释和尾随逗号。同一个对象里不能重复写同名字段，包括转义后相同的名称。遇到重复字段时，程序会提示位置，请合并为一项。每个文件可以选用 `.json` 或 `.jsonc` 扩展名，同名的两种文件并存会报错。文件不存在时使用默认值。
 
 **严格校验**　各文件的对象都会拒绝未知字段。拼错的键名会直接报错，而不是被悄悄忽略。
 
@@ -207,10 +207,10 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 - **OpenAI 兼容协议**　保留服务要求的版本前缀，例如 `http://127.0.0.1:8000/v1`。
 - **Anthropic Messages**　填服务根地址，省略 `/v1`，例如 `https://api.anthropic.com`。使用网关时保留其路径前缀，填 `https://gateway.example.com/anthropic` 就会请求 `/anthropic/v1/messages`。多个模型共用一个以 `/v1` 结尾的网关地址时，版本段只会出现一次。
 - **ElevenLabs**　填服务根地址，例如 `https://api.elevenlabs.io`。转写和播报都保留网关路径前缀，已有的 `/v1` 不会重复追加。
-- **DeepSeek**　官方的转写、播报、搜索和抓取都可以填 `https://api.deepseek.com`，地址末尾已有 `/v1` 或 `/v1/tools` 也可以。使用预置语音模型时无需填写地址；自行覆盖预置地址时，请显式指定 `api_key_env`。
+- **DeepSeek**　官方的转写、播报、搜索和抓取都可以填 `https://api.deepseek.com`，地址末尾已有 `/v1` 或 `/v1/tools` 也可以。使用语音模型时，先在 `models.json` 声明渠道地址和模型，再在 `app.json` 引用其 ID。见 [DeepSeek 语音配置示例](harness.md#选择转写与播报模型)。
 - **千问实时**　填部署的完整 WSS 路径，省略 `?model=...`。CyberHand 只追加模型参数，保留部署或网关指定的域名和路径。
 
-ElevenLabs 的两个协议用 `xi-api-key` 请求头认证，其余协议使用 Bearer。远端 HTTP 接口必须使用 HTTPS，实时连接使用 WSS，本机回环地址可用 HTTP 或 WS。HTTP 请求不跟随重定向。
+配置密钥后，Anthropic Messages 请求使用 `x-api-key`，ElevenLabs 的转写和播报使用 `xi-api-key`。其余模型协议以及 Skydive、实时 JPEG 连接使用 `Authorization: Bearer …`。远端 HTTP 接口必须使用 HTTPS，实时连接使用 WSS，本机回环地址可用 HTTP 或 WS。HTTP 请求不跟随重定向。
 
 ### 模型字段
 
@@ -241,7 +241,7 @@ ElevenLabs 的两个协议用 `xi-api-key` 请求头认证，其余协议使用 
 
 **凭据**　密钥优先取 `api_key_env` 指定的环境变量；变量未设置时，读取 [auth.json](#authjson) 中该服务商的条目。无需认证的本机服务可以两者都省略。不要把密钥写进 URL，也不要提交到仓库。
 
-模型单独指定不同的服务地址、`skydive_url` 或 `jpeg_stream_url` 时，不继承渠道的密钥变量，也不会读取 `auth.json`。需要认证时，在模型中单独指定 `api_key_env`。更换渠道地址前，请确认密钥可用于新服务。
+模型单独指定不同的服务地址、`skydive_url` 或 `jpeg_stream_url` 时，不继承渠道的密钥变量，也不会读取 `auth.json`。`config.json` 中的内联模型也不读取渠道密钥。这些模型需要认证时，请在模型中单独指定 `api_key_env`。更换渠道地址前，请确认密钥可用于新服务。
 
 ## auth.json
 
@@ -251,7 +251,7 @@ ElevenLabs 的两个协议用 `xi-api-key` 请求头认证，其余协议使用 
 {"local": {"api_key": "在本机填写"}}
 ```
 
-环境变量优先于这份文件。请确保它只有本人可读。密钥须直接写入，CyberHand 不会通过执行命令获取密钥。
+环境变量优先于这份文件。请确保它只有本人可读。密钥须直接写入，CyberHand 不会通过执行命令获取密钥。仅有密钥、没有同名渠道时，配置页会拒绝新建同名渠道，避免将旧密钥交给新地址。可选用新的渠道 ID，或先核对旧密钥的用途再手动整理配置。
 
 ## app.json
 

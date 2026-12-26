@@ -1,6 +1,6 @@
 # Configure the CLI
 
-Use `~/.cyberhand` or the absolute `CYBERHAND_HOME`. Choose `.json` or `.jsonc` per file. Merge fields into existing settings. Optional personal instructions go in `~/cyberhand/AGENTS.md`.
+Use `~/.cyberhand` or the absolute `CYBERHAND_HOME`. Choose `.json` or `.jsonc` per file. Merge fields into existing settings. Each key must be unique within its object. Optional personal instructions go in `~/cyberhand/AGENTS.md`.
 
 ## Select defaults in `config.json`
 
@@ -46,6 +46,8 @@ The catalog starts empty. Define the provider and deployments in `models.json`, 
 For `qwen-realtime`, use the deployment's full WSS path as `base_url` without query parameters. The client appends `model`. For Qwen3.8 Omni Realtime on Alibaba Cloud Model Studio, use the workspace-specific host for the key's region. Omit reasoning effort and hosted search. In `input`, `audio` accepts completed recordings and files, `live_audio` lets Harness send microphone audio before submission and `live_video` enables live desktop frames. In `output`, `live_audio` enables streamed speech independently. Video files are unsupported.
 
 Use the actual deployment IDs. For `openai-completions` and `openai-responses`, include the provider's version prefix in `base_url` when required. For `anthropic-messages`, use the service root without `/v1`, such as `https://api.anthropic.com`. Keep any gateway prefix. CyberHand appends `/v1/messages`. Supply the key through the named environment variable or private `auth.json` as `{"example":{"api_key":"YOUR_KEY"}}`.
+
+Messages requests use `x-api-key`. ElevenLabs speech uses `xi-api-key`. Other model protocols and live screen connections use Bearer authentication. Inline profiles and deployments with separate destinations require their own `api_key_env` for authentication.
 
 List the levels the deployment accepts in `efforts`. Choose one with `default_effort` or set it to `null` to defer to the provider. If omitted, supported OpenAI-compatible profiles can use the Codex catalog default, such as `low` for `gpt-6.3-astra`. Check the resolved value with `cyberhand models`.
 

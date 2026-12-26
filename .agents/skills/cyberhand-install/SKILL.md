@@ -52,7 +52,7 @@ After Cargo, run `cyberhand install-aliases` or `cyberhand-harness install-alias
 
 ## Skills
 
-Run `ch skill install cli`, `chh skill install harness` or `ch skill install both`. Either program installs guides offline into `~/.agents/skills`. Use `--dir DIR` to change the parent. Preserve local edits.
+Run `ch skill install cli`, `chh skill install harness` or `ch skill install both`. Either program installs guides offline into `~/.agents/skills`. An upgrade leaves installed guides in place. If a guide differs from the bundled copy, export it with `--dir DIR` into a fresh directory and compare both versions. Back up and preserve local edits. Check the active catalog with `ch models` before relying on model names in an older guide.
 
 Without CyberHand, keep only the requested guide names.
 

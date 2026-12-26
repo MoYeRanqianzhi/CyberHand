@@ -115,10 +115,12 @@ ch skill install both
 
 三份 Skill 均以 MIT 许可开源。运行 CyberHand 并不需要安装 Skill；Harness 的主模型可以按需读取 `builtin://cyberhand-harness/SKILL.md`，同名的本地版本优先。详见[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
 
+**升级使用指南**　更新程序不会覆盖已安装的 Skill。若提示 `differs from the bundled skill`，旧版本和本地修改都可能是原因。用 `ch skill install both --dir ./new-skills` 导出到新目录，与当前版本比对，备份并保留自定义内容后再更新。旧指南提到的预置模型可能已不在当前程序中，用 `ch models` 查看实际目录。
+
 <details>
 <summary>自定义目录、只装使用指南与为项目固定版本</summary>
 
-**自定义安装目录**　`ch skill install both --dir ./my-skills` 把两份使用指南装进指定的父目录，省略 `both` 同样安装两份。重复安装相同的内容时保留原文件，遇到本地修改会停止并提示备份。
+**自定义安装目录**　`ch skill install both --dir ./my-skills` 把两份使用指南装进指定的父目录，省略 `both` 同样安装两份。重复安装相同的内容时保留原文件。
 
 **只安装使用指南**　还没安装 CyberHand 时，可以用 npm 的 `skills` 工具把 main 分支上最新的指南安装到 `~/.agents/skills`。只需要一份时，在 `--skill` 后只保留对应的名称。
 
