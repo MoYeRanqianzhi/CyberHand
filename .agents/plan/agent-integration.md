@@ -1,6 +1,6 @@
 # 外部 Agent 调用与截图回传
 
-外部 Agent 可以用 CLI 或只读 stdio MCP 工具取得桌面图片。调用方法见 [截图与读图](../../README.md#截图与读图)。
+外部 Agent 可以用 CLI 或只读 stdio MCP 工具取得桌面图片。调用方法见 [截图与读图](../../docs/desktop-control.md#截图与读图)。
 
 ## 通用 CLI
 
