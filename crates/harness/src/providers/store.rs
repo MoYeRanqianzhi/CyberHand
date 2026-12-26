@@ -418,6 +418,25 @@ impl Catalog {
         };
         let next = self.proposal(name, form, remove, lang)?;
         let config = Config::with_catalog(&self.home, next.clone())?;
+        // The draft can only edit providers. Resolving it also reads
+        // config.json, whose inline routes and defaults may have changed
+        // after the editor opened. Compare those inputs before writing
+        // either document. F5 explicitly adopts a newer catalog.
+        fn inline(config: &Config) -> impl Iterator<Item = (&String, &Model)> {
+            config.models.iter().filter(|(id, _)| !id.contains('/'))
+        }
+        ensure!(
+            (live.failed || live.loaded.matches_catalog(&self.config))
+                && self.config.exec == config.exec
+                && self.config.agent.model == config.agent.model
+                && self.config.agent.effort == config.agent.effort
+                && inline(&self.config).eq(inline(&config)),
+            "{}",
+            lang.tr(
+                "模型配置已变更，请按 F5 刷新后再编辑",
+                "Model settings changed. Press F5 to reload before editing."
+            )
+        );
         if !remove {
             // Inline aliases also populate Model.provider. Only qualified
             // keys refer to deployments owned by the edited provider.

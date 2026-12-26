@@ -170,6 +170,9 @@ impl App {
                         .context(reload_failed)?;
                 } else {
                     page.catalog.check()?;
+                    // An IPC reload may have replaced an inline route
+                    // while this window still shows its previous alias.
+                    self.controls.loaded.check(&page.catalog.config, &id)?;
                     self.change_profile(Command::Apply(Setting::Model(id), true))?;
                 }
                 page.current.clone_from(&self.controls.selected);

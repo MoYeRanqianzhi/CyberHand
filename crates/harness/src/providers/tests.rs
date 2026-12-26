@@ -10,7 +10,8 @@ const EN: Language = Language(false);
 fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();
-    let live = Controls::default();
+    let mut live = Controls::default();
+    live.load(home)?;
     let c = Catalog::open(home)?;
     let mut p = Form::provider(&c, None);
     p.set("id", "lab".into());
@@ -31,7 +32,8 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     m.set("context_window", "40000".into());
     let (_, next) = c.save("lab", &m, false, &live, EN)?;
     let name = "lab/vendor/fancy";
-    assert!(next.unwrap().profile_ids().contains(&name));
+    live.adopt_profiles(next.unwrap());
+    assert!(live.profile_ids().contains(&name));
     let cfg = Config::read(home)?;
     let model = &cfg.models[name];
     assert_eq!(model.name, "中文名称");
@@ -48,14 +50,14 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     edit.set("base_url", "https://other.example/v1".into());
     assert!(c.save("lab", &edit, false, &live, EN).is_err());
     edit.clear_key = true;
-    c.save("lab", &edit, false, &live, EN)?;
+    live.adopt_profiles(c.save("lab", &edit, false, &live, EN)?.1.unwrap());
     assert_eq!(Config::read(home)?.models[name].key(home)?, None);
     let c = Catalog::open(home)?;
     let m = Form::model(&c, "lab", Some(model));
     fs::write(home.join("app.json"), r#"{"model":"lab/vendor/fancy"}"#)?;
     assert!(c.save("lab", &m, true, &live, EN).is_err());
     fs::write(home.join("app.json"), "{}")?;
-    c.save("lab", &m, true, &live, EN)?;
+    live.adopt_profiles(c.save("lab", &m, true, &live, EN)?.1.unwrap());
     let c = Catalog::open(home)?;
     assert!(c.models("lab").next().is_none());
     c.save("lab", &Form::provider(&c, Some("lab")), true, &live, EN)?;
@@ -67,17 +69,18 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
 fn editing_a_single_model_preserves_user_defaults_and_neighbors() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();
-    let live = Controls::default();
+    let mut live = Controls::default();
     let path = home.join("models.jsonc");
     let id = "lab/fast";
     fs::write(
         &path,
         "\u{feff}{// 注释\n\"providers\":{\"lab\":{\"base_url\":\"https://example.com/v1\",\"api\":\"openai-responses\",\"session_header\":\"x-test\",\"models\":[{\"id\":\"fast\"},{\"id\":\"other\"},],},},}",
     )?;
+    live.load(home)?;
     let c = Catalog::open(home)?;
     let mut form = Form::model(&c, "lab", Some(&c.config.models[id]));
     form.set("name", "Fast".into());
-    c.save("lab", &form, false, &live, EN)?;
+    live.adopt_profiles(c.save("lab", &form, false, &live, EN)?.1.unwrap());
     let doc = fs::read_to_string(&path)?;
     assert!(doc.contains("// 注释") && doc.starts_with('\u{feff}'));
     assert!(!doc.contains("input") && !doc.contains("cost"));
@@ -130,14 +133,55 @@ fn a_provider_never_claims_an_inline_profile_with_the_same_name() -> Result<()> 
     let file = home.join("config.jsonc");
     let inline = r#"{/* keep */"models":{"lab":{"id":"m","base_url":"https://example.org/path?version=1"}}}"#;
     fs::write(&file, inline)?;
+    let mut live = Controls::default();
+    live.load(home)?;
     let c = Catalog::open(home)?;
     let mut form = Form::provider(&c, None);
     form.set("id", "lab".into());
     form.set("base_url", "https://another.example.org/v1".into());
-    c.save("", &form, false, &Controls::default(), EN)?;
+    c.save("", &form, false, &live, EN)?;
     let c = Catalog::open(home)?;
     assert!(c.models("lab").next().is_none());
     assert_eq!(fs::read_to_string(file)?, inline);
+    Ok(())
+}
+
+#[test]
+fn saving_an_unrelated_provider_cannot_activate_an_external_route_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let settings = home.join("config.json");
+    let models = home.join("models.json");
+    let original = r#"{"providers":{"lab":{"base_url":"https://lab.example"}}}"#;
+    fs::write(&models, original)?;
+    fs::write(
+        &settings,
+        r#"{"agent":{"model":"main"},"models":{"main":{"id":"m","base_url":"https://first.example"}}}"#,
+    )?;
+    let mut live = Controls::default();
+    live.load(home)?;
+    let open = Catalog::open(home)?;
+    fs::write(
+        &settings,
+        r#"{"agent":{"model":"main"},"models":{"main":{"id":"m","base_url":"https://second.example"}}}"#,
+    )?;
+    let recent = Catalog::open(home)?;
+    let mut form = Form::model(&open, "lab", None);
+    form.set("id", "new".into());
+    // Both timing windows matter. A change after opening must not slip
+    // into the draft. Opening a window alone never authorizes a reload.
+    for catalog in [&open, &recent] {
+        assert!(catalog.save("lab", &form, false, &live, EN).is_err());
+        assert_eq!(fs::read_to_string(&models)?, original);
+        assert!(live.loaded.for_turn(home, "main").is_err());
+    }
+    live.adopt_profiles(recent.check_profiles(&recent.config, &live, EN)?.unwrap());
+    live.adopt_profiles(recent.save("lab", &form, false, &live, EN)?.1.unwrap());
+    assert_eq!(
+        live.loaded.for_turn(home, "main")?.models["main"].base_url,
+        "https://second.example"
+    );
+    assert!(live.profile_ids().contains(&"lab/new"));
     Ok(())
 }
 

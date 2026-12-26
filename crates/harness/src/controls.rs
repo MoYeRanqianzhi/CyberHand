@@ -281,6 +281,8 @@ pub struct Menu {
 #[derive(Default)]
 pub(super) struct LoadedModels {
     models: BTreeMap<String, Arc<Model>>,
+    agent_model: String,
+    agent_effort: Option<String>,
     exec: Exec,
 }
 
@@ -296,6 +298,17 @@ impl std::fmt::Display for ReloadRequired {
 impl std::error::Error for ReloadRequired {}
 
 impl LoadedModels {
+    /// Saving a provider republishes the entire resolved catalog, including
+    /// currently inactive profiles that a child agent can select. Opening the
+    /// editor on newer files must not approve those changes for the resident.
+    pub(super) fn matches_catalog(&self, config: &Config) -> bool {
+        self.agent_model == config.agent.model
+            && self.agent_effort == config.agent.effort
+            && self.exec == config.exec
+            && self.models.len() == config.models.len()
+            && self.models.keys().all(|id| self.check(config, id).is_ok())
+    }
+
     pub(super) fn check<'a>(&self, config: &'a Config, id: &str) -> Result<&'a Model> {
         config
             .models
@@ -461,6 +474,8 @@ impl Controls {
                 .iter()
                 .map(|(id, m)| (id.clone(), Arc::new(m.clone())))
                 .collect(),
+            agent_model: config.agent.model.clone(),
+            agent_effort: config.agent.effort.clone(),
             exec: config.exec.clone(),
         });
         let profiles = config
