@@ -14,6 +14,7 @@ use cyberhand_computer_use::{
 mod agent_input;
 mod mcp;
 mod resident;
+mod run;
 pub(crate) use resident::start as start_desktop;
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +30,9 @@ enum Cli {
     Install(crate::install::Command),
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
+    /// Run an embedded JavaScript automation script without a model.
+    #[command(after_help = run::HELP)]
+    Run(run::Args),
     /// Serve read-only display and screenshot tools over MCP stdio.
     #[command(
         after_help = "Configure a trusted host to start the executable with args [\"mcp\"].
@@ -303,6 +307,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             Ok(())
         }
         Cli::Mcp { no_cursor } => mcp::serve(home, no_cursor).await,
+        Cli::Run(args) => args.execute(home, out).await,
         Cli::Use {
             options,
             once,
@@ -570,13 +575,13 @@ mod tests {
             Cli::try_parse_from(["cyberhand", "agent", "--model", "test/main", "task"]),
             Ok(Cli::Agent(_))
         ));
-        // Scripts and multi-step operations have their own reserved verb.
-        for name in ["direct", "run"] {
-            assert!(matches!(
-                Cli::try_parse_from(["cyberhand", name, "screenshot"]),
-                Err(e) if e.kind() == clap::error::ErrorKind::InvalidSubcommand
-            ));
-        }
+        assert!(matches!(
+            Cli::try_parse_from(["cyberhand", "run", "return args"]),
+            Ok(Cli::Run(_))
+        ));
+        assert!(Cli::try_parse_from(["cyberhand", "run"]).is_err());
+        assert!(Cli::try_parse_from(["cyberhand", "run", "--file", "-", "return 0"]).is_err());
+        assert!(Cli::try_parse_from(["cyberhand", "direct", "screenshot"]).is_err());
     }
 
     #[test]

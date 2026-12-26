@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/cyberhand?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
 [![crates.io](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
-[![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
+[![Rust 1.99.1+](https://img.shields.io/badge/Rust-1.99.1%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
 [![MIT license](https://img.shields.io/badge/license-MIT-16846c)](LICENSE)
 
 [简体中文](README.md)&emsp;**English**

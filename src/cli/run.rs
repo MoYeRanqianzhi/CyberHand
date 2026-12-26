@@ -1,0 +1,291 @@
+//! One process, one desktop session and one stop listener for an entire
+//! script. An ordinary computation can finish without opening a desktop.
+use crate::{
+    annotations,
+    config::{DesktopSettings, Input},
+    desktop::{StopToken, Takeover},
+    direct::{self, Direct},
+    script::{self, Event, Script},
+    session::{self, Session},
+};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use cyberhand_computer_use::{Action, Computer, Options, Request, screenshot::Screenshot};
+use cyberhand_model_api::Part;
+use serde_json::{Value, json};
+use std::{io::Read, path::PathBuf};
+
+pub(super) const HELP: &str = r#"Examples
+  cyberhand run 'return (await tools.computer_use({observe:"list-displays"})).data'
+  cyberhand run --file inspect.js --args '{"label":"Save"}'
+  cyberhand run --file -     Read UTF-8 JavaScript on stdin
+
+Use top-level await and return a JSON value. args holds the optional JSON input.
+  await tools.computer_use({observe:"snapshot", window_id:args.window})
+  await tools.computer_use({actions:[{type:"click", ref:args.ref}]})
+  await tools.computer_use({actions:[{type:"wait", ms:100}], observe:"screenshot"})
+  await tools.annotate({edits:[{type:"arrow", points:[[10,10],[90,50]]}]})
+Use actions of one input type per call. For pixels, choose display or use the
+primary display. For controls, repeat the same app or window_id. Query pointer
+or list-displays alone. Screenshots return a new JPEG path. Ink lasts until exit.
+No shell, network, module loading or general file API. Review scripts before
+running them. They can operate real applications. Ctrl+C stops the script.
+Windows and X11 also listen for the stop shortcut during desktop operation."#;
+
+#[derive(clap::Args)]
+pub(super) struct Args {
+    /// JavaScript source, up to 128 KiB. Use --file for larger command lines.
+    #[arg(required_unless_present = "file")]
+    code: Option<String>,
+    /// Read the script from a file, or - for stdin.
+    #[arg(long, conflicts_with = "code")]
+    file: Option<PathBuf>,
+    /// Pass JSON data to the script without interpolating source text.
+    #[arg(long, value_name = "JSON", default_value = "null")]
+    args: String,
+    /// Resume a desktop session, defaulting to CYBERHAND_SESSION.
+    #[arg(long, conflicts_with = "resume")]
+    session: Option<String>,
+    /// Resume the latest desktop session of this caller or directory.
+    #[arg(long = "continue")]
+    resume: bool,
+    /// Hide the cursor when user policy permits.
+    #[arg(long)]
+    no_cursor: bool,
+    /// Glide to coordinate targets. Use --smooth=false for instant movement.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    smooth: Option<bool>,
+}
+
+fn read(reader: impl Read) -> Result<String> {
+    let mut source = String::new();
+    reader
+        .take(script::SOURCE_BYTES as u64 + 1)
+        .read_to_string(&mut source)?;
+    ensure!(
+        source.len() <= script::SOURCE_BYTES,
+        "script exceeds 128 KiB"
+    );
+    Ok(source)
+}
+
+impl Args {
+    pub async fn execute(mut self, home: PathBuf, out: &mut Value) -> Result<()> {
+        let code = match self.file.take() {
+            None => self.code.take().expect("required by clap"),
+            Some(path) => {
+                tokio::task::spawn_blocking(move || {
+                    if path == std::path::Path::new("-") {
+                        read(std::io::stdin().lock())
+                    } else {
+                        read(std::fs::File::open(path)?)
+                    }
+                })
+                .await??
+            }
+        };
+        let args = serde_json::from_str(&self.args).context("--args requires JSON")?;
+        let mut script = Script::new(code, args, vec!["computer_use", "annotate"])?;
+        *out = json!({"calls":0,"executed":0});
+        let result = match script.next().await {
+            Event::Done(result) => result,
+            Event::Call(first) => {
+                let settings = DesktopSettings::read(&home)?;
+                let computer = Computer::new(home.clone())?.with_continuous_pointer();
+                let token = StopToken::default();
+                let mut host = Desktop {
+                    computer: &computer,
+                    settings: &settings,
+                    token: &token,
+                    options: self,
+                    home,
+                    screenshot: None,
+                };
+                let result = tokio::select! {
+                    biased;
+                    stop = computer.listen(&settings.stop, token.clone()) => stop.and_then(|_| bail!("stop listener ended")),
+                    result = host.drive(&mut script, first, out) => result,
+                };
+                // A synchronous operation may finish in the same poll as a
+                // stop. Unsubscribe before inspecting the final stop bit.
+                let released = computer.release_pointer();
+                token
+                    .check()
+                    .and(result)
+                    .and_then(|value| released.map(|()| value))
+            }
+        };
+        match result {
+            Ok(value) => {
+                out["status"] = json!("ok");
+                out["result"] = value;
+            }
+            Err(error) if error.is::<Takeover>() => {
+                out["status"] = json!("handoff");
+                out["reason"] = json!("user_stop");
+                out["message"] = json!(Takeover.to_string());
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+struct Desktop<'a> {
+    computer: &'a Computer,
+    settings: &'a DesktopSettings,
+    token: &'a StopToken,
+    options: Args,
+    home: PathBuf,
+    screenshot: Option<Part>,
+}
+
+impl Desktop<'_> {
+    async fn drive(
+        &mut self,
+        script: &mut Script,
+        mut call: script::Call,
+        out: &mut Value,
+    ) -> Result<Value> {
+        let mut calls = 0;
+        loop {
+            // Release the executor for pending stop notifications, even
+            // across a chain of entirely synchronous desktop queries.
+            tokio::task::yield_now().await;
+            self.token.check()?;
+            calls += 1;
+            out["calls"] = json!(calls);
+            let result = match call.name {
+                "computer_use" => self.desktop(call.args, out).await?,
+                "annotate" => self.annotate(call.args, out).await?,
+                _ => unreachable!("only desktop operations are installed"),
+            };
+            self.token.check()?;
+            let _ = call.reply.send(Ok(result));
+            match script.next().await {
+                Event::Call(next) => call = next,
+                Event::Done(value) => return value,
+            }
+        }
+    }
+
+    // Pin the resolved UUID after the first real task. A concurrent
+    // caller advancing --continue cannot redirect subsequent operations.
+    fn pin(&mut self, id: String, out: &mut Value) {
+        out["session"] = json!(id);
+        self.options.session = Some(id);
+        self.options.resume = false;
+    }
+
+    async fn desktop(&mut self, args: Value, out: &mut Value) -> Result<Value> {
+        let direct: Direct = serde_json::from_value(args)?;
+        ensure!(
+            direct.pointer_id.is_none() && !direct.background,
+            "run owns one foreground pointer. Omit pointer_id and background."
+        );
+        let mut actions = direct::actions(&direct, true, false)?;
+        let mut options = Options {
+            session: self.options.session.clone(),
+            resume: self.options.resume,
+            input: actions[0].input(),
+            no_cursor: self.options.no_cursor,
+            display: direct.display,
+            app: direct.app,
+            window_id: direct.window_id,
+            ..Default::default()
+        };
+        if matches!(actions.as_slice(), [Action::ListDisplays | Action::Pointer]) {
+            let request = Request::new(actions.pop().unwrap(), options)?;
+            let response = self.computer.execute(request).await.into_result()?;
+            if response.user_stopped() {
+                return Err(Takeover.into());
+            }
+            return Ok(response.info);
+        }
+        if options.input == Input::Coordinate {
+            options.smooth_pointer = self.options.smooth;
+        }
+        let origin = options.resolve()?;
+        let mut info = json!({});
+        let task = self
+            .computer
+            .begin(
+                &options,
+                origin,
+                self.settings.cursor.clone(),
+                Some("Computer control"),
+                &mut info,
+            )
+            .await?;
+        self.pin(task.session.id.clone(), out);
+        self.token.check()?;
+        let image = task
+            .perform_batch(actions, &self.settings.stop, &mut info)
+            .await;
+        out["executed"] =
+            json!(out["executed"].as_u64().unwrap() + info["executed"].as_u64().unwrap_or(0));
+        if info["reason"] == "user_stop" {
+            return Err(Takeover.into());
+        }
+        if image.is_err() {
+            out["failed_index"] = info["failed_index"].take();
+            out["error_code"] = info["error_code"].take();
+        }
+        self.token.check()?;
+        if let Some(data) = image? {
+            Screenshot::try_parse_from(["screenshot"])?.deliver(
+                self.options.session.as_ref().unwrap(),
+                &data,
+                &mut info,
+            )?;
+            self.screenshot = Some(Part::Image {
+                mime: "image/jpeg".into(),
+                data,
+            });
+        }
+        Ok(info)
+    }
+
+    async fn annotate(&mut self, args: Value, out: &mut Value) -> Result<Value> {
+        let batch = annotations::Batch::parse(args, true)?;
+        let display = match &batch.display {
+            Some(id) => id.clone(),
+            None => {
+                crate::desktop::displays()?
+                    .into_iter()
+                    .find(|d| d.primary)
+                    .context("no primary display")?
+                    .id
+            }
+        };
+        let edits = batch.typed(self.screenshot.as_ref(), |_| {
+            bail!("use screenshot:true instead of a file path")
+        })?;
+        if out.get("session").is_none() {
+            let id = self.options.session.clone().or_else(|| {
+                (!self.options.resume)
+                    .then(|| std::env::var("CYBERHAND_SESSION").ok())
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            });
+            let session = Session::open(
+                &self.home,
+                id,
+                self.options.resume,
+                session::caller(|k| std::env::var(k).ok()),
+                session::directory()?,
+            )?;
+            self.pin(session.id.clone(), out);
+        }
+        self.token.check()?;
+        annotations::apply(
+            self.computer.annotations(),
+            None,
+            self.options.session.as_ref().unwrap(),
+            &display,
+            edits,
+            &self.settings.stop,
+        )
+        .await
+    }
+}

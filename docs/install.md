@@ -147,7 +147,9 @@ npx skills sync -a universal -y
 
 ## 从源码构建
 
-在仓库根目录使用 Rust 1.95 或更高版本构建，并准备好目标平台的 C 与 C++ 工具链和 CMake。x86 与 x86-64 还必须安装 NASM 并加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 与 SQLite 都随程序一起编译，运行时不需要这些构建工具。
+在仓库根目录构建 CLI、Harness 或合装包需要 Rust 1.99.1 或更高版本。单独嵌入[桌面核心库](../crates/computer-use/README.md)仍支持 Rust 1.95。
+
+准备好目标平台的 C 与 C++ 工具链和 CMake。x86 与 x86-64 还必须安装 NASM 并加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 与 SQLite 都随程序一起编译，运行时不需要这些构建工具。
 
 **Windows**　使用 Visual Studio 的 C++ 桌面开发工具和配套的 CMake。CI 与发布包保留 `x86_64-pc-windows-msvc` 目标和静态 C 运行库，原生 C 与 C++ 代码用 `clang-cl` 编译，JPEG 使用 Ninja 和 NASM。用 Clang 复现发布构建、改用 MinGW-w64 GCC，以及宿主的链接设置，见[核心库文档](../crates/computer-use/README.md)。本机也可以使用 MSVC 的 `cl.exe`；若 `PATH` 中的 CMake 识别不了当前的 Visual Studio，可以把 `CMAKE` 指向配套的 `cmake.exe`。
 
