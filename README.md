@@ -1,6 +1,6 @@
 # CyberHand
 
-[![npm 预发布版本](https://img.shields.io/npm/v/cyberhand/next?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
+[![npm 版本](https://img.shields.io/npm/v/cyberhand?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
 [![crates.io 版本](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
 [![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
@@ -72,21 +72,21 @@ cyberhand use --continue annotate clear
 把下面这句话发给能读取网页、能执行本地命令的 Agent，它会替你安装或升级 CyberHand，并核对 `PATH` 与短命令。
 
 ```text
-Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.12/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
+Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
 ```
 
 ### 手动安装
 
-用 npm 一次装好 CLI（`ch`）与 Harness（`chh`）。安装脚本会检测 CPU 支持的指令集档位，只下载匹配的原生程序，程序运行时不需要 Node.js。`@next` 跟随预发布版。
+用 npm 一次装好 CLI（`ch`）与 Harness（`chh`）。安装脚本会检测 CPU 支持的指令集档位，只下载匹配的原生程序，程序运行时不需要 Node.js。
 
 ```sh
-npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next
+npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
 <details>
 <summary>按组件安装：Linux 与 Windows 安装脚本、npm 和 Cargo 命令</summary>
 
-下载脚本与 Cargo 示例固定为 `v0.1.0-alpha.12`。使用脚本前请先[下载对应脚本](docs/install.md#直接安装)；用 Cargo 安装前请先[配置静态链接](docs/install.md#npm-与-cargo)，装好后运行一次 `cyberhand install-aliases` 创建短命令。
+安装脚本和 npm 默认安装最新发布的版本；Cargo 默认不选预发布版，所以示例写明了版本号。使用脚本前请先[下载对应脚本](docs/install.md#直接安装)；用 Cargo 安装前请先[配置静态链接](docs/install.md#npm-与-cargo)，装好后运行一次 `cyberhand install-aliases` 创建短命令。
 
 | 组件 | Cargo 与 npm 包名 | 命令 | 短命令 |
 | --- | --- | --- | --- |
@@ -96,9 +96,9 @@ npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next
 
 | 方式 | 只装 CLI | 只装 Harness | 两者都装 |
 | --- | --- | --- | --- |
-| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.12` | `sh install.sh harness --version v0.1.0-alpha.12` | `sh install.sh both --version v0.1.0-alpha.12` |
-| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` |
-| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
+| Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
+| Windows x64 | `.\install.ps1 cli -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Dir "$HOME\.local\bin"` |
+| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
 | Cargo | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand` |
 
 Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。

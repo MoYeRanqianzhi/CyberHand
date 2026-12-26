@@ -1,6 +1,6 @@
 # CyberHand
 
-[![npm prerelease](https://img.shields.io/npm/v/cyberhand/next?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
+[![npm version](https://img.shields.io/npm/v/cyberhand?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
 [![crates.io](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
 [![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
@@ -72,21 +72,21 @@ cyberhand use --continue annotate clear
 Send this line to an agent that can read web pages and run local commands. It will install or update CyberHand for you and check your `PATH` and short commands.
 
 ```text
-Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/v0.1.0-alpha.12/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
+Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/skills/cyberhand-install/SKILL.md and install or update CyberHand for me.
 ```
 
 ### Install by hand
 
-npm installs the CLI (`ch`) and Harness (`chh`) in one step. The installer detects which instruction-set level your CPU supports and downloads only the matching native programs, which run without Node.js. The `@next` tag follows pre-releases.
+npm installs the CLI (`ch`) and Harness (`chh`) in one step. The installer detects which instruction-set level your CPU supports and downloads only the matching native programs, which run without Node.js.
 
 ```sh
-npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next
+npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
 <details>
 <summary>Installing one component at a time: Linux and Windows scripts, npm and Cargo</summary>
 
-The script and Cargo examples are pinned to `v0.1.0-alpha.12`. To use a script, [download it](docs/install.md#直接安装) first. Before installing with Cargo, [set up static linking](docs/install.md#npm-与-cargo), and afterwards run `cyberhand install-aliases` once to create the short commands.
+The scripts and npm install the latest release. Cargo passes over pre-releases unless told otherwise, so its examples name the version. To use a script, [download it](docs/install.md#直接安装) first. Before installing with Cargo, [set up static linking](docs/install.md#npm-与-cargo), and afterwards run `cyberhand install-aliases` once to create the short commands.
 
 | Component | Cargo and npm package | Commands | Short commands |
 | --- | --- | --- | --- |
@@ -96,9 +96,9 @@ The script and Cargo examples are pinned to `v0.1.0-alpha.12`. To use a script, 
 
 | Method | CLI only | Harness only | Both |
 | --- | --- | --- | --- |
-| Linux x86-64 | `sh install.sh cli --version v0.1.0-alpha.12` | `sh install.sh harness --version v0.1.0-alpha.12` | `sh install.sh both --version v0.1.0-alpha.12` |
-| Windows x64 | `.\install.ps1 cli -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"` |
-| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli@next` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness@next` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next` |
+| Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
+| Windows x64 | `.\install.ps1 cli -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Dir "$HOME\.local\bin"` |
+| npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
 | Cargo | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.12 cyberhand` |
 
 On Linux the short commands are relative symlinks. On Windows they are small forwarding files that work from PowerShell, cmd and Git Bash without Python. Add the install directory to `PATH`, then check with `ch --version` or `chh --version`.

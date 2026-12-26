@@ -22,16 +22,16 @@ CyberHand 为 Windows x64 和 Linux x86-64（glibc）提供预编译程序，也
 | Linux x86-64（glibc） | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-linux-x64` | `cyberhand-harness-linux-x64` |
 
 ```sh
-curl -fsSL https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.12/install.sh -o install.sh
-sh install.sh both --version v0.1.0-alpha.12
+curl -fsSL https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.sh -o install.sh
+sh install.sh both
 ```
 
 ```powershell
-Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v0.1.0-alpha.12/install.ps1 -OutFile install.ps1
-.\install.ps1 both -Version v0.1.0-alpha.12 -Dir "$HOME\.local\bin"
+Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/install.ps1 -OutFile install.ps1
+.\install.ps1 both -Dir "$HOME\.local\bin"
 ```
 
-省略版本参数时，脚本查找最新的稳定版；安装预发布版时，请保留上例中的版本参数。指定其他版本时，把 `--version` 或 `-Version` 后的示例换成已发布的标签。升级已有程序时加 `--force` 或 `-Force`，但遇到其他程序的同名短命令，脚本仍会停止。
+脚本默认安装最新发布的版本；要安装其他版本，用 `--version` 或 `-Version` 指定已发布的标签。升级已有程序时加 `--force` 或 `-Force`，但遇到其他程序的同名短命令，脚本仍会停止。
 
 Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
 
@@ -63,22 +63,22 @@ Linux 预编译程序在 Ubuntu 22.04 上构建。旧系统若缺少对应版本
 ### npm
 
 ```sh
-npm i -g --include=optional --allow-scripts=cyberhand cyberhand@next
+npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
-`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。`@next` 跟随预发布版，要固定当前版本，可改用 `@0.1.0-alpha.12`。
+`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在包名后加 `@` 和版本号。
 
 确认目标机器支持相应档位后，也可以直接安装[对应的程序包](#持续集成与发布)。这种方式不运行安装脚本，也就跳过了 CPU 检测。入口包与程序包提供相同的长短命令，每个组件任选一种即可。
 
 ```sh
-npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3@next
+npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3
 ```
 
 入口包的 `0.0.0-alpha.0` 版本只提供文档，不含程序，用法见[为项目固定版本](#给其他-agent-使用的-skill)。
 
 ### Cargo
 
-Cargo 需要[原生构建工具](#从源码构建)。从注册表安装时，Cargo 不会读取本仓库的 `.cargo/config.toml`；为了静态链接运行库，请在专用终端中先设置平台变量，再安装。
+Cargo 需要[原生构建工具](#从源码构建)。从注册表安装时，Cargo 不会读取本仓库的 `.cargo/config.toml`；为了静态链接运行库，请在专用终端中先设置平台变量，再安装。Cargo 默认不选预发布版，因此下例用 `--version` 写明了版本号。
 
 ```sh
 # Linux x86-64 GNU
@@ -120,10 +120,10 @@ ch skill install both
 
 **自定义安装目录**　`ch skill install both --dir ./my-skills` 把两份使用指南装进指定的父目录，省略 `both` 同样安装两份。重复安装相同的内容时保留原文件，遇到本地修改会停止并提示备份。
 
-**只安装使用指南**　还没安装 CyberHand 时，可以用 npm 的 `skills` 工具从指定版本安装到 `~/.agents/skills`。只需要一份时，在 `--skill` 后只保留对应的名称。
+**只安装使用指南**　还没安装 CyberHand 时，可以用 npm 的 `skills` 工具把 main 分支上最新的指南安装到 `~/.agents/skills`。只需要一份时，在 `--skill` 后只保留对应的名称。
 
 ```sh
-npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/v0.1.0-alpha.12/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
+npx skills add https://github.com/MoYeRanqianzhi/CyberHand/tree/main/.agents/skills --skill cyberhand-cli cyberhand-harness -g -a universal
 ```
 
 **安装 `cyberhand-install`**　把 [`SKILL.md`](../.agents/skills/cyberhand-install/SKILL.md) 保存为 `~/.agents/skills/cyberhand-install/SKILL.md`，或在仓库根目录执行下面的命令。装好后，可以对 Agent 说“`$cyberhand-install` 只安装 CLI，验证 `cyberhand` 和 `ch`”。
@@ -250,7 +250,7 @@ CI 还用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中�
 
 ### 发布新版本
 
-1. 同步更新版本号：根目录 `Cargo.toml` 中的 `workspace.package.version` 和 `workspace.dependencies` 中的精确版本，以及 [README](../README.md)、[英文 README](../README.en.md)、本页和 [`cyberhand-install`](../.agents/skills/cyberhand-install/SKILL.md) 中的版本号。npm 包的版本由工作区版本号生成。
+1. 同步更新版本号：根目录 `Cargo.toml` 中的 `workspace.package.version` 和 `workspace.dependencies` 中的精确版本，以及 [README](../README.md)、[英文 README](../README.en.md) 和本页 Cargo 示例中的版本号。npm 包的版本由工作区版本号生成；安装脚本、npm 命令和 [`cyberhand-install`](../.agents/skills/cyberhand-install/SKILL.md) 都指向最新发布，无需修改。
 2. 运行 `cargo check --workspace` 和 `cargo check --manifest-path crates/computer-use-ffi/Cargo.toml`，更新两份锁文件，然后提交改动。
 3. 直接推送 `main` 和对应的附注标签。下面以 `0.1.0` 为例：
 
@@ -260,6 +260,6 @@ git tag -a v0.1.0 -m "CyberHand v0.1.0"
 git push origin refs/tags/v0.1.0
 ```
 
-标签格式为 `vMAJOR.MINOR.PATCH`，可以加 `-alpha.N`、`-beta.N` 或 `-rc.N`，例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。工作流按依赖顺序发布 crate，并把 npm 包发布到 `latest`（稳定版）或 `next`（预发布）。部分发布后重试时，只有校验值与本次构建一致的已发布包才会被跳过。
+标签格式为 `vMAJOR.MINOR.PATCH`，可以加 `-alpha.N`、`-beta.N` 或 `-rc.N`，例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。工作流按依赖顺序发布 crate，把 npm 包发布到 `latest`，并把 GitHub Release 设为最新发布。预发布版本同样如此，因此 `releases/latest` 链接、省略版本参数的安装脚本和不带标签的 npm 命令总能取得最近一次发布。部分发布后重试时，只有校验值与本次构建一致的已发布包才会被跳过。
 
 **发布说明**　Release 从当前提交可追溯的上一个已发布版本开始汇总改动，包括直接推送和合并分支里的提交。`feat`、`fix` 与 `perf` 分别归入新增功能、问题修复和性能改进；工作流跳过版本号提交，并用本版校验清单核对下载链接。需要突出用户可见的变化或升级事项时，在 `git tag -a` 的标题之后再加一个 `-m` 写入 Markdown 正文。正文显示在最前面，自动生成的提交明细可以展开查看。
