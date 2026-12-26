@@ -7,10 +7,12 @@ import argparse
 import base64
 from contextlib import contextmanager
 import io
+import json
 import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -252,6 +254,35 @@ def exercise(binary, env, received):
     once("text", "A测🙂")
     for char in "A测🙂":
         received(f"key {ord(char)} 0")
+
+    # Wayland cannot monitor a global stop key. Interrupt the interpreter
+    # while the fixture actually has a button down, then resume the exact
+    # journal from a new process. No later click may reach the surface.
+    code = """
+        await tools.computer_use({actions:[
+            {type:"wait", ms:0},
+            {type:"stroke", points:[[411,312],[411,312]], duration_ms:4000},
+            {type:"click", at:[617,312]}
+        ]})
+    """
+    with subprocess.Popen([binary, "run", code], env=env, stdout=subprocess.PIPE) as script:
+        try:
+            received("pressed 411.0 312.0")
+        except AssertionError as error:
+            raise AssertionError(script.communicate(timeout=6)) from error
+        script.send_signal(signal.SIGINT)
+        receipt = json.loads(script.communicate(timeout=3)[0])
+        assert script.returncode and receipt["error"] == "interrupted", receipt
+        assert receipt["executed"] == 1 and receipt["partial"], receipt
+    received("released 411.0 312.0")
+    session = receipt["session"]
+    reply = json.loads(subprocess.check_output(
+        [binary, "run", "--session", session,
+         'return (await tools.computer_use({actions:[{type:"click",at:[377,294]}]})).status'],
+        env=env, timeout=5))
+    assert reply["session"] == session and reply["result"] == "ok", reply
+    received("released 377.0 294.0")
+    assert "pressed 617.0 312.0" not in (Path(env["HOME"]) / "events").read_text()
 
 
 def exercise_overlap(binary, root):
