@@ -170,3 +170,5 @@ ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.ag
 ## 许可
 
 [MIT](LICENSE)
+
+感谢 [LinuxDo](https://linux.do/) 社区
