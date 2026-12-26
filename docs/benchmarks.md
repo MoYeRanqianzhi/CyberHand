@@ -8,6 +8,7 @@
 - [测量方法](#测量方法)
 - [直接控制与常驻服务](#直接控制与常驻服务)
 - [向外部 Agent 返回截图](#向外部-agent-返回截图)
+- [脚本与长会话](#脚本与长会话)
 - [内置 Agent 的本地开销](#内置-agent-的本地开销)
 - [Wayland 直接控制](#wayland-直接控制)
 - [X11 输入](#x11-输入)
@@ -121,6 +122,31 @@
 **空闲与内存**　采集后保持连接 12 秒，两个平台的进程 CPU 时间增量均低于计时器分辨率；结束时 Windows 的工作集为 12.71 MiB，Linux 的 RSS 为 9.12 MiB。硬件显示与虚拟显示的等待时间差异很大，小块取图的结果不能用来推算整屏帧率。
 
 **复测**　运行 `python -B tests/screenshot_mcp.py target/release/cyberhand --samples 40 --idle 12`，需要 Pillow；Windows 上给程序路径加 `.exe`，并安装 psutil。双屏测量只在没有窗口管理器的独立 1600×900 Xvfb 中追加 `--xvfb`。
+
+## 脚本与长会话
+
+[`ch run`](run.md) 在同一进程中执行多批操作。直接操作只需向会话追加回执。旧版每批都重读模型历史，新版按需读取光标标题所用的首个目标。带有 16,384 条旧记录的会话连续执行 32 批时，新版耗时已接近新建会话。
+
+使用同一台 Ryzen 9 9950X、约 95 GiB 内存的机器，新版为 `d17df39` 的 x86-64 Release 构建。Windows 11 专业版 10.0.26300 使用 Rust 1.100.1 和 clang-cl 23.1.3，主屏 2560×1600，旧版为 `b1c5ba5`。同机 WSL 2 的 Debian 13 使用 Rust 1.99.1 和 Clang 19.1.7，1281×801 Xvfb，旧版为 `49df4ea`。两个基线均已内置解释器。
+
+每次启动独立进程，使用临时配置、空 `PATH` 和 `--no-cursor`。纯计算只编译和运行脚本，其余每批执行一次 `wait 0` 并追加记录。长会话每组预先写入 16,384 条记录，组内沿用同一 UUID。计时包括进程启动、编译脚本、执行和退出。两版交错各测 4 组，每组每项单列首次，再测 30 次，表中分别取各组首次、P50 和 P95 的中位数，单位为毫秒。
+
+| 平台与单次进程的工作量 | 旧版首次 | 旧版 P50 / P95 | 新版首次 | 新版 P50 / P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Windows，纯计算 | 52.83 | 47.21 / 53.80 | 44.91 | 45.63 / 50.77 |
+| Windows，新会话 1 批 | 52.82 | 53.62 / 59.91 | 54.41 | 53.04 / 59.07 |
+| Windows，新会话 32 批 | 97.14 | 98.88 / 116.97 | 94.47 | 97.92 / 111.57 |
+| Windows，长会话 32 批 | 344.85 | 316.62 / 394.14 | 97.87 | 95.43 / 107.34 |
+| Linux，纯计算 | 3.04 | 2.03 / 2.36 | 2.69 | 2.04 / 2.40 |
+| Linux，新会话 1 批 | 4.39 | 3.78 / 4.05 | 4.01 | 3.72 / 4.16 |
+| Linux，新会话 32 批 | 15.72 | 15.96 / 16.64 | 15.16 | 15.48 / 16.15 |
+| Linux，长会话 32 批 | 152.65 | 161.41 / 171.87 | 16.02 | 15.50 / 16.48 |
+
+**首次启动**　各版只复制一次，未清空文件缓存。新复制的程序第一次运行纯计算脚本时，Windows 旧版和新版分别用时 663.02 和 666.93 毫秒，Linux 分别为 2.97 和 2.64 毫秒。Windows 使用 `CREATE_NO_WINDOW`。
+
+**空闲开销**　另起进程续接长会话，确认首批操作落盘后，在第二批等待期间保持停止监听并采样 6 秒。两个平台两版的各组 CPU 时间增量均低于计时器分辨率。观察结束时，Windows 工作集的中位数从 16.31 降至 13.96 MiB，Linux RSS 从 16.32 降至 13.49 MiB。
+
+**Harness 动态工作流**　同一台 Debian 13 虚拟机另用 1600×900 Xvfb，运行 4 轮 [Harness 窗口测试](#harness)。每轮由模拟模型列出 3,640 项，每 8 项有 1 项需要复核，连同列单共发起 4,096 次子代理调用。使用默认的 4 个并发名额，主模型每轮收到一份 122 字节的 `run` 回执。计时从本地 HTTP 对端发出脚本开始，到收到主模型下一次请求为止，含子会话写盘和任务树采样。4 轮耗时为 2.86 至 2.92 秒，中位数 2.87 秒。Harness 进程 CPU 时间的中位数为 1.57 秒，调用前后 RSS 的中位数分别为 134.73 和 146.20 MiB。耗时只反映本地编排和模拟服务的开销，在线模型的延迟和费用取决于每次子代理请求。
 
 ## 内置 Agent 的本地开销
 
@@ -283,13 +309,15 @@ Windows 使用摘要时，服务的 GDI 对象从 7 个增至 11 个，切回名
 ```sh
 cargo build --release --locked
 python tests/benchmark.py target/release/cyberhand --samples 24 --stress 500 --idle 10
+python tests/benchmark.py target/release/cyberhand --run --samples 30 --idle 6
 python tests/benchmark.py target/release/cyberhand --resume --samples 24
 python tests/benchmark.py target/release/cyberhand --lookup --samples 64
 python tests/benchmark.py target/release/cyberhand --annotations --samples 16 --idle 4
 ```
 
-第一条 [`tests/benchmark.py`](../tests/benchmark.py) 命令对应[直接控制与常驻服务](#直接控制与常驻服务)中的测量，其余三条各测一项：
+第一条 [`tests/benchmark.py`](../tests/benchmark.py) 命令对应[直接控制与常驻服务](#直接控制与常驻服务)中的测量。其余选项各测一项。
 
+- **`--run`**　测量[脚本与长会话](#脚本与长会话)。对照不同构建时，用同一份测试脚本分别指定两个程序的路径。该项需要桌面，不移动指针或发送按键。
 - **`--resume`**　单独测量会话恢复。测试生成两份已压缩的临时日志，分别包含 100 和 100,000 条旧操作。每次新建 `exec` 进程，计时到本机回环端收到首个请求，并采样进程截至此时的峰值工作集。回环端核对初始目标、最新摘要和保留事件各出现一次，随后直接交接。此测试不调用在线模型，不截图，也不发送桌面输入。
 - **`--lookup`**　单独测量 `use --continue --no-cursor wait 0` 的长连接往返，结果见[在同一目录中恢复不同任务](#在同一目录中恢复不同任务)。脚本在临时目录里建立真实任务，再从这份日志生成同目录下其他调用方的任务，不开启模型连接。每次计时前恢复目标文件的修改时间，避免一次追加让后续匹配都变成最新任务。
 - **`--annotations`**　在临时配置下显示小箭头，分别统计单次绘制（含 8 毫秒展示）、冷启动服务并绘制、长连接移动和静置时的资源占用。全程不发送键鼠输入。
@@ -361,9 +389,9 @@ CYBERHAND_TEST_BINARY="$PWD/target/release/cyberhand" \
 
 在空闲的 Windows 桌面运行 `python tests/windows_pointer.py target/release/cyberhand.exe --interactive`，可加 `--secondary` 在副屏运行。测试窗口通过 `WM_POINTER` 消息核对闭合笔画的每个拐点、拖动和点击，覆盖单次调用、后台服务和长连接三种方式，每种方式都分别开启和关闭 Agent 光标。测试还会在按住鼠标时关闭起始窗口，检查指针是否停止移动并释放按键。
 
-无障碍测试比较勾选前后的控件像素和光标位置。Windows 使用原生控件，可再加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话；在 Xvfb 中运行时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。
+无障碍测试比较勾选前后的控件像素和光标位置。默认还会用 [`ch run`](run.md) 在测试窗口中查找、填写和读回文本框，再由独立的 `ch use` 进程沿用原会话和控件引用还原文字，核对焦点和指针位置。Windows 使用原生控件，可加 `--cover` 验证窗口被遮挡时的位置。Linux 需要 GTK 3 和 AT-SPI 会话。在 Xvfb 中运行时，先启动 IceWM 等窗口管理器，供 `list-windows` 枚举测试窗口。
 
-`tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`；Linux 在上文 GTK 无障碍测试所用的隔离 Xvfb 会话中运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`。
+`tests/workflow.py` 在同一张原生表单上混用控件操作、局部截图和物理键鼠，停止临时服务后再用 `--continue` 读回并修改原字段。Windows 在空闲桌面运行 `python tests/workflow.py target/debug/cyberhand.exe --interactive`。Linux 在上文 GTK 无障碍测试所用的隔离 Xvfb 会话中运行 `python3 tests/workflow.py target/debug/cyberhand --xvfb`，还会用脚本根据控件边界点击并输入文字，对照局部截图像素检查批注的显示和退出后的清理。
 
 ### 多显示器、采集与手势
 
@@ -380,6 +408,8 @@ CYBERHAND_TEST_XVFB=1 xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
 
 `tests/gestures.py` 在 Tk 画布中绘制三条轨迹，依据控件收到的事件和截图像素检查路径，并验证接管、取消、关闭目标和切换显示器时都能释放输入。它还会在专用 Xvfb 上测试长文本、美式与德式键盘布局的切换，以及临时键码的恢复。测试环境需要 `libXtst` 和 `setxkbmap`。可加 `--output drawing.jpg` 保存画布截图，目标文件须尚不存在。
 
+脚本中断测试在按住 Ctrl、Shift 和鼠标键绘画时，分别用双击 Esc 和 `SIGINT` 停止 `ch run`。测试核对按键已释放、回执保留已完成的动作数并标记 `partial`，同一批和下一批里排在绘画之后的点击都没有送达。
+
 ### 屏幕批注与 Wayland
 
 在 Linux 的独立 Xvfb 中验证[屏幕批注](desktop-control.md#屏幕批注)需要 Pillow。下例按像素检查帆船画面和贴图，随后验证 Harness 的流光开关、双会话暂存和键盘恢复；只测 CLI 时，可以省略 `--harness` 及其路径。
@@ -389,7 +419,7 @@ dbus-run-session -- xvfb-run -a -s "-noreset -screen 0 1280x800x24" \
   python3 -B tests/annotations.py target/release/cyberhand --xvfb --harness target/release/cyberhand-harness
 ```
 
-在 Linux 上用 `python3 -B tests/wayland.py target/release/cyberhand --samples 50 --idle 5` 验证原生 Wayland。测试主机需要 Sway、GTK 4、PyGObject、Pycairo 和 Pillow。脚本在独立的无头 Sway 会话中禁用 Xwayland，复制单个 CLI 并清空其 `PATH`，核对整屏和局部像素、批注穿透、输入事件、跨窗口焦点变化、常驻服务延迟和空闲开销。独立的 `pointer` 查询需要合成器支持光标位置元数据。测量结果见[Wayland 直接控制](#wayland-直接控制)。
+在 Linux 上用 `python3 -B tests/wayland.py target/release/cyberhand --samples 50 --idle 5` 验证原生 Wayland。测试主机需要 Sway、GTK 4、PyGObject、Pycairo 和 Pillow。脚本在独立的无头 Sway 会话中禁用 Xwayland，复制单个 CLI 并清空其 `PATH`，核对整屏和局部像素、批注穿透、输入事件、跨窗口焦点变化、常驻服务延迟和空闲开销。它还会在鼠标按住时用 `SIGINT` 中断 `ch run`，从 GTK 收到的事件核实按钮已松开、后续点击已丢弃，原会话仍可继续。独立的 `pointer` 查询需要合成器支持光标位置元数据。测量结果见[Wayland 直接控制](#wayland-直接控制)。
 
 ### 真实模型
 
@@ -415,6 +445,8 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- sh -ec '
 用 `cargo test --locked -p cyberhand-harness --lib -- --include-ignored` 验证编辑、会话、设备与协议，有图形设备时还会验证离屏渲染。渲染测试无需发送模型请求。另在隔离桌面中检查实际的透明度、焦点、全局唤回和音频输入。
 
 用 [`tests/harness.py`](../tests/harness.py) 验证实际窗口，先分别构建发布版 CLI 和 Harness。脚本使用临时配置，由本地 HTTP 服务模拟模型回复，无需密钥。它通过 CLI 输入草稿、收起再唤回，连续回答一道选择题和一道自由输入题，随后重启并检查固定会话、`/new`、`/resume` 和 `/pin`。Windows 需要 Python 的 `psutil`，请在没有其他 Harness 实例的空闲测试桌面上运行，期间会切换焦点和发送按键。Linux 使用独立 Xvfb，在输入框下方放置另一个窗口，检查透明区的点击穿透、附件的移除和撤销，以及拖出发送键再松开时的行为。
+
+Linux 的[动态工作流](run.md#动态工作流)测试让一组等待用户回答，另一组根据子代理的报告决定是否更换问题。它核对任务树、旧问题的失效和新答案的送达，再按任务 ID 单独停止 `run`，确认问题卡片已撤销，主模型可以继续处理请求。批量测试会先占满 4 个名额，逆序回复首批请求，再按需分派复核，检查结果顺序、总数和主模型收到的内容。测量口径见[脚本与长会话](#脚本与长会话)。
 
 ```powershell
 python -B tests/harness.py target/release/cyberhand.exe target/release/cyberhand-harness.exe --interactive

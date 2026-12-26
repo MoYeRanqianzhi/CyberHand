@@ -64,6 +64,8 @@ return result.data[0].nodes
 | 读取控件 | `{window_id,actions:[{type:"read",ref}]}` | `data[0].node` |
 | 点击控件 | `{window_id,actions:[{type:"click",ref}]}` | 检查回执，重新观察目标 |
 | 点击屏幕 | `{display,actions:[{type:"click",at:[120,80]}]}` | 坐标相对指定屏幕左上角，省略 `display` 时用主屏 |
+| 长按鼠标 | `{actions:[{type:"stroke",points:[[120,80],[120,80]],duration_ms:600}]}` | 两个相同的点让鼠标在原地按住 600 毫秒，对应 `ch use click 120 80 --duration-ms 600` |
+| 长按键盘按键 | `{actions:[{type:"hold",key:"shift",duration_ms:600}]}` | 按住 600 毫秒后松开。需要配合点击等动作时用 `modified` |
 | 局部截图 | `{observe:"screenshot",region:{at:[120,80],size:[640,360]}}` | CLI 返回独立 JPEG 的 `path`、`origin`、`width` 和 `height` |
 
 批次的 `data` 数组只收录产生数据的操作，顺序与执行顺序一致。不能用 `actions` 的下标推算相应数据的位置。控件定位、键鼠动作与截图范围分别见[无障碍输入](desktop-control.md#无障碍输入)、[坐标输入](desktop-control.md#坐标输入)与[多显示器与坐标](desktop-control.md#多显示器与坐标)。
