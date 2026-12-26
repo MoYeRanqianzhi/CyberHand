@@ -1,0 +1,349 @@
+# 配置参考
+
+> 工欲善其事，必先利其器。
+> ——《论语》
+
+CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环境变量。本页逐项列出文件、字段、默认值和校验规则，供查阅时一处看全；各项功能的具体用法，请循表中链接前往对应指南。
+
+只用 `cyberhand use` 直接操作桌面时，无需任何配置。
+
+- [配置目录](#配置目录)
+- [config.json](#configjson)
+- [models.json](#modelsjson)
+- [auth.json](#authjson)
+- [app.json](#appjson)
+- [个人指令](#个人指令)
+- [环境变量](#环境变量)
+- [选择模型与推理强度](#选择模型与推理强度)
+
+## 配置目录
+
+默认目录为 `~/.cyberhand/`。设置环境变量 `CYBERHAND_HOME` 可以把配置和任务存储整体迁到别处，取值必须是绝对路径。程序不会从当前工作目录查找配置。旧安装若把设置和会话留在原来的目录，让 `CYBERHAND_HOME` 指向它即可。
+
+| 路径 | 内容 | 读写方 |
+| --- | --- | --- |
+| `config.json` | CLI 与 Harness 共用的 `agent`、`exec`、`cursor` 和 `stop` 设置 | CLI、Harness 与内核。`use` 只读取 `cursor` 和 `stop` |
+| `models.json` | 可选。定义服务商和模型，补充或覆盖内置目录 | 浏览目录与派发请求时读取 |
+| `auth.json` | 可选。按服务商保存本机密钥 | 只在向模型发送请求时读取 |
+| `app.json` | Harness 独有的固定会话、快捷键与外观、麦克风、转写、播报、唤醒和闲时压缩设置 | 只有 Harness。CLI 和内核不会创建、解析或修改它 |
+| `user-voice.json` | Harness 的认主声样，以 Base64 保存，**未加密** | Harness |
+| `sessions/` | `use` 与 `exec` 的任务日志 `<UUID>.jsonl`，以及 `exec` 的任务笔记 `<UUID>.sqlite` | CLI |
+| `agent/sessions/`、`agent/children/sessions/` | 内置 Agent 的主会话日志与子任务日志 | CLI、Harness |
+| `agent/workspaces/<主会话 UUID>/` | 每个主会话的持久工作目录，首次需要时创建 | CLI、Harness |
+
+会话日志和笔记都以明文保存在本机，其中可能有任务内容、录音和屏幕信息，请像对待私人文件一样保管这个目录。日志格式见[会话文件](agent-and-exec.md#会话文件)。
+
+**文件格式**　所有配置文件都接受标准 JSON，并支持两项 JSONC 扩展：`//` 与 `/* … */` 注释，以及尾随逗号。文件也可以用 `.jsonc` 扩展名，但同名的 `.json` 与 `.jsonc` 只能保留一份，两者并存会报错。文件不存在时使用默认值。
+
+**严格校验**　各文件的对象都会拒绝未知字段。拼错的键名会直接报错，而不是被悄悄忽略。
+
+## config.json
+
+CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
+
+```json
+{
+  "agent": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "effort": "high",
+    "shell": false,
+    "file_access": "workspace",
+    "max_subagents": 4,
+    "search": {"base_url": "http://127.0.0.1:8001", "api_key_env": "SEARCH_KEY"},
+    "fetch": {"base_url": "http://127.0.0.1:8001", "api_key_env": "FETCH_KEY"},
+    "mcp": {"catalog": {"description": "Look up product details", "command": "/opt/catalog/bin/server", "args": ["--stdio"]}},
+    "skills": ["skills"]
+  },
+  "exec": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "vision": "single"
+  },
+  "cursor": {
+    "enabled": true,
+    "required": false,
+    "name": "CyberHand",
+    "detail": "name"
+  },
+  "stop": {
+    "keys": ["esc", "esc"],
+    "interval_ms": 400
+  }
+}
+```
+
+### agent
+
+内置 Agent（`cyberhand agent`）与 Harness 共用的主模型和工具设置。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `model` | 空 | 主模型，写作 `服务商/模型 ID`。省略时不会借用 `exec.model` |
+| `effort` | 无 | 主模型的推理强度，只在所用模型正是 `agent.model` 时生效 |
+| `shell` | `true` | 是否提供 `shell` 工具。**开启时具有当前系统用户的全部权限。** `--no-shell` 可按次关闭 |
+| `shell_program` | `"auto"` | 可选 `auto`、`git-bash`、`pwsh`、`powershell`、`cmd`、`bash`、`sh`，或解释器的绝对路径（不附参数） |
+| `file_access` | `"full"` | `full` 允许文件工具访问当前用户有权操作的普通文件；`workspace` 把文件工具、Show 文件和普通交付限制在会话工作目录内 |
+| `max_subagents` | `4` | 每次请求中各层子代理共享的并发上限，主代理不占名额。设为 `0` 关闭 `subagent` 工具 |
+| `search` | 无 | 外部搜索服务，`base_url` 与 `api_key_env` 都必填。所用模型未声明 `web_search` 时，才提供 `websearch` 工具 |
+| `fetch` | 无 | 外部网页读取服务，格式同 `search`。省略时 `webfetch` 直接读取公开网页 |
+| `mcp` | `{}` | 以服务名为键的 stdio MCP 服务，每项含 `command`（必填）、`args` 和可选的 `description` |
+| `skills` | `[]` | Skill 目录或其上一级目录。相对路径从配置目录解析 |
+
+`shell_program` 设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd，Linux 优先 Bash，找不到时用 sh。自定义解释器按文件名识别 PowerShell 和 cmd，其他程序须支持 `-c`。`file_access` 不限制 Shell、MCP 或桌面操作，工作目录也不能隔离这些进程的系统权限。各项行为详见[模型、工作目录与权限](agent-and-exec.md#模型工作目录与权限)和[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
+
+### exec
+
+`cyberhand exec` 的执行模型。配置了 `exec.model` 后，内置 Agent 还会获得 `computer_exec` 工具，可以把桌面目标交给执行模型。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `model` | 空 | 执行模型，`--model` 优先 |
+| `effort` | 无 | 推理强度，只在所用模型正是 `exec.model` 时生效 |
+| `vision` | `"continuous"` | 画面发送方式：`continuous`、`single` 或 `on-demand`，`--vision` 优先。见[观察方式与画面传输](agent-and-exec.md#观察方式与画面传输) |
+
+### cursor
+
+Agent 光标的显示策略，适用于 Windows 与 X11。Wayland 始终使用系统指针。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 是否显示 Agent 光标。`--no-cursor` 可按次隐藏 |
+| `required` | `false` | 强制显示并拒绝 `--no-cursor`。开启后无法在 Wayland 上开始任务 |
+| `smooth` | `false` | 独立 CLI 在坐标手势前平滑移动真实鼠标。`--smooth` 或 `--smooth=false` 可按次覆盖 |
+| `name` | 空，显示为 `CyberHand` | 光标标签上的名称 |
+| `detail` | `"name"` | 标签内容：`pointer`、`name`、`title` 或 `summary`。`--cursor-detail` 可按次覆盖 |
+
+Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#appjson)。光标样式详见 [Agent 光标与平滑移动](desktop-control.md#agent-光标与平滑移动)。
+
+### stop
+
+停止手势，适用于 Windows 与 X11。Wayland 没有全局按键监听。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `keys` | `["esc", "esc"]` | 按顺序单独按下的键，1 至 32 个，名称沿用 `press` 的单键写法，不能用 `+` 组合 |
+| `interval_ms` | `400` | 相邻两次按下的最大间隔，单位毫秒，须为正整数 |
+
+例如 `["f8", "f9", "f8"]` 表示依次按下 F8、F9、F8。修改 Harness 的唤醒键不会改变这里的停止手势。每次创建或恢复任务时，服务都会重新读取 `cursor` 和 `stop`。停止行为详见[安全停止与人工接管](desktop-control.md#安全停止与人工接管)。
+
+### 早期写法
+
+早期版本直接在 `config.json` 中写 `default` 和内联的 `models`，这种写法仍然可用，模型名不带服务商前缀。内联条目可以用完整的 `image_url` 继续走旧版 Chat 的动作行协议，`models.json` 中的条目则一律使用原生函数调用。不要同时设置 `default` 和 `exec.model`。
+
+## models.json
+
+可选文件，用来补充或覆盖内置模型目录。下例修改一个内置模型的默认强度，再新增一组 OpenAI 兼容协议的自定义模型。
+
+```json
+{
+  "providers": {
+    "opencode-go": {
+      "models": [
+        { "id": "deepseek-v4.1-flash", "default_effort": "high" }
+      ]
+    },
+    "local": {
+      "api": "openai-completions",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key_env": "CYBERHAND_MODEL_KEY",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "input": ["text", "image"],
+          "output": ["text"],
+          "tools": true,
+          "efforts": ["low", "high", "max"],
+          "default_effort": "low"
+        },
+        { "id": "judge", "type": "decision", "input": ["text", "image"], "output": ["text"] },
+        { "id": "paint", "type": "image", "input": ["text", "image"], "output": ["image"] },
+        { "id": "speak", "type": "tts", "api": "openai-tts", "input": ["text"], "output": ["audio"] },
+        { "id": "listen", "type": "asr", "api": "openai-asr", "input": ["audio"], "output": ["text"] },
+        { "id": "film", "type": "video", "input": ["text", "image"], "output": ["video", "audio"] },
+        {
+          "id": "omni",
+          "type": "omni",
+          "api": "openai-completions",
+          "input": ["text", "image", "audio", "video"],
+          "output": ["text", "image", "audio", "video"]
+        }
+      ]
+    }
+  }
+}
+```
+
+**合并规则**　目录按服务商名称和模型 `id` 合并。同名服务商写出的字段覆盖内置值；同一 `id` 的模型只覆盖你写出的字段，其余能力沿用内置值，所以改一项强度或价格不必重抄整条；新的 `id` 追加为新模型。同一文件里重复的 `id` 会报错。服务商名称不能为空，也不能包含 `/`。用 `cyberhand models` 可以离线查看合并结果。
+
+内置目录目前包含下列模型：
+
+| 模型 | 类型与协议 | 密钥变量 |
+| --- | --- | --- |
+| `opencode-go/deepseek-v4.1-flash` | `chat`，`openai-completions` | `OPENCODE_API_KEY` |
+| `deepseek/asr` | `asr`，`deepseek-asr` | `DEEPSEEK_API_KEY` |
+| `deepseek/tts` | `tts`，`deepseek-tts` | `DEEPSEEK_API_KEY` |
+
+### 服务商字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `api` | 该服务商下模型的默认协议，单个模型的 `api` 优先 |
+| `base_url` | 服务地址。HTTP 请求会在其后自动追加协议路径 |
+| `api_key_env` | 存放密钥的环境变量名 |
+| `session_header` | 可选。服务需要任务标识时使用的自定义 `X-` 请求头，例如 `x-opencode-session`，只传 CyberHand 的任务 UUID |
+| `models` | 模型数组，字段见下文 |
+
+### 接口协议
+
+**协议只由 `api` 字段决定。** 服务商可以任意命名，服务商名称和模型 ID 都不影响协议。`asr` 类型必须使用 `-asr` 协议，`tts` 类型必须使用 `-tts` 协议，语音协议也只能用于对应类型。
+
+| `api` | 模型类型 | 接口与追加到 `base_url` 的路径 | 推理强度与请求字段 |
+| --- | --- | --- | --- |
+| `openai-completions`（默认） | `chat`、`omni` | Chat Completions，`/chat/completions` | 强度字段 `reasoning_effort`。听写用 `input_audio`，播报用 `modalities` 和 `audio` |
+| `openai-responses` | `chat`、`omni` | Responses，`/responses` | 强度字段 `reasoning.effort`。支持 `input_audio.audio_url` 的部署可听写，暂不支持播报 |
+| `anthropic-messages` | `chat`、`omni` | Messages，`/v1/messages` | 强度字段 `output_config.effort`，同时启用自适应思考 |
+| `qwen-realtime` | `chat`、`omni` | 完整 WSS 地址，追加 `model` 查询参数 | 不支持推理强度和托管搜索。`audio` 接收完整录音，`live_audio` 的输入和输出分别启用实时麦克风和流式播报，见[千问实时](harness.md#千问实时通话与屏幕共享) |
+| `openai-asr` | `asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
+| `deepseek-asr` | `asr` | 官方根地址追加 `/v1/tools/asr`，兼容网关追加 `/tools/asr` | 只上传 `file` |
+| `elevenlabs-asr` | `asr` | `/v1/speech-to-text` | 上传 `file`、`model_id`，关闭时间戳 |
+| `openai-tts` | `tts` | `/audio/speech` | 发送 `input`、`model`、`voice`，请求 PCM |
+| `deepseek-tts` | `tts` | 官方根地址追加 `/v1/tools/tts`，兼容网关追加 `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
+| `elevenlabs-tts` | `tts` | `/v1/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
+
+**从旧版升级**　语言模型的 `api` 值 `chat`、`openai`、`anthropic` 已分别改名为 `openai-completions`、`openai-responses` 和 `anthropic-messages`。旧值会报错并提示新名称，`type` 仍可写 `chat`。
+
+`base_url` 的填法因协议而异：
+
+- **OpenAI 兼容协议**　保留服务要求的版本前缀，例如 `http://127.0.0.1:8000/v1`。
+- **Anthropic Messages**　填服务根地址，省略 `/v1`，例如 `https://api.anthropic.com`。使用网关时保留其路径前缀，填 `https://gateway.example.com/anthropic` 就会请求 `/anthropic/v1/messages`。多个模型共用一个以 `/v1` 结尾的网关地址时，版本段只会出现一次。
+- **ElevenLabs**　填服务根地址，例如 `https://api.elevenlabs.io`。转写和播报都保留网关路径前缀，已有的 `/v1` 不会重复追加。
+- **DeepSeek**　官方的转写、播报、搜索和抓取都可以填 `https://api.deepseek.com`，地址末尾已有 `/v1` 或 `/v1/tools` 也可以。使用预置语音模型时无需填写地址；自行覆盖预置地址时，请显式指定 `api_key_env`。
+- **千问实时**　填部署的完整 WSS 路径，省略 `?model=...`。CyberHand 只追加模型参数，保留部署或网关指定的域名和路径。
+
+ElevenLabs 的两个协议用 `xi-api-key` 请求头认证，其余协议使用 Bearer。远端 HTTP 接口必须使用 HTTPS，实时连接使用 WSS，本机回环地址可用 HTTP 或 WS。HTTP 请求不跟随重定向。
+
+### 模型字段
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `id` | 必填 | 部署中的模型 ID。在目录中以 `服务商/ID` 引用 |
+| `name` | 同 `id` | 显示名 |
+| `type` | `chat` | 可扩展的模型类别。`chat` 与 `omni` 是语言模型，`asr` 与 `tts` 是专用语音模型，`decision`、`image`、`video` 等类别可用来描述目录 |
+| `api` | 服务商的 `api`，再缺省则为 `openai-completions` | 见[接口协议](#接口协议) |
+| `input`、`output` | `["text"]` | 分别声明支持的模态：`text`、`image`、`audio`、`video`、`live_audio`、`live_video`。列表不能为空，也不能重复 |
+| `tools` | `chat`、`omni` 为 `true`，其余为 `false` | 是否支持原生工具调用 |
+| `efforts` | `[]` | 部署接受的推理强度级别 |
+| `default_effort` | 见[选择模型与推理强度](#选择模型与推理强度) | 必须是 `efforts` 中的一项。设为 `null` 表示交给服务决定 |
+| `context_window` | 无 | 上下文窗口，单位 token。未声明时，压缩按 65,536 估算 |
+| `max_tokens` | 无 | 输出上限 |
+| `cost` | 未知 | 每百万 token 的价格：`input`、`output`、`cache_read`、`cache_write`。未填表示未知，而不是免费 |
+| `cache_ttl_minutes` | 无 | 服务商公布的缓存有效期，供 Harness 的[闲时压缩](harness.md#闲时压缩)使用。单独设置不会发起任何请求 |
+| `web_search` | `false` | 启用该部署的服务端搜索 |
+| `supports_skydive`、`skydive_url` | `false`、空 | Skydive 视频流的能力声明和完整地址，`input` 还须包含 `video` |
+| `jpeg_stream_url` | 空 | 持续 JPEG 所用的 WebSocket 地址，服务须兼容 Realtime 文本输出和 `input_image` |
+| `base_url`、`api_key_env`、`session_header` | 继承服务商 | 单个模型可以覆盖 |
+
+数值字段 `context_window`、`max_tokens` 与 `cache_ttl_minutes` 须为正数，价格不能为负。
+
+**能力要求**　`exec` 要求文本输入和文本输出。HTTP 模式还需要工具调用，坐标操作需要图片输入，或在 Skydive 下支持视频输入。Harness 的转写和播报既可用专用的 `asr`、`tts` 服务，也可用具备相应能力的语言模型。目录可以描述图片、语音和视频生成模型，但图片和视频生成接口尚未实现。
+
+**协议的实际承载**　模态是否可用，同时取决于 `input` 声明和协议实现。`anthropic-messages` 目前只发送文本和图片；视频输入只在 `openai-completions` 上发送；`live_audio` 与 `live_video` 只用于 `qwen-realtime`。`qwen-realtime` 不支持 `web_search` 和 `efforts`，设置了会报错。各协议支持的媒体格式见[附件与语音指令](agent-and-exec.md#附件与语音指令)。
+
+**凭据**　密钥优先取 `api_key_env` 指定的环境变量；变量未设置时，读取 [auth.json](#authjson) 中该服务商的条目。无需认证的本机服务可以两者都省略。不要把密钥写进 URL，也不要提交到仓库。
+
+更改内置服务商的地址后，原有的密钥变量不会随地址迁移，需要认证时请重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定密钥变量，此时不会读取 `auth.json`。
+
+## auth.json
+
+可选文件，按服务商名称保存本机密钥。浏览模型目录时不会打开它，只在派发模型请求时读取。
+
+```json
+{"local": {"api_key": "在本机填写"}}
+```
+
+环境变量优先于这份文件。请确保它只有本人可读。密钥须直接写入，CyberHand 不会通过执行命令获取密钥。
+
+## app.json
+
+Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和凭据仍与 CLI 共用 `models.json`、`auth.json`。
+
+在 Harness 的设置菜单、指令或 `chh` 子命令中修改选项时，程序写回原来的 `app.json` 或 `app.jsonc`，保留其他字段和注释。按 S 或加 `--temporary` 的改动只在本次运行有效，`/reload` 或重启后恢复文件中的设置。手动编辑后用 `/reload` 或 `chh reload` 重新读取。
+
+```json
+{
+  "model": "gateway/omni",
+  "efforts": {"gateway/omni": "high"},
+  "wake": {"keys": ["alt+x"], "interval_ms": 400},
+  "attach": null,
+  "glass_cursor": true,
+  "glass_annotations": true,
+  "smooth_pointer": true,
+  "keep_open_after_send": false,
+  "auto_record_next_turn": false,
+  "microphone": null,
+  "speech": {"model": "gateway/omni", "voice": "coral"},
+  "transcription": {"model": "gateway/listen"},
+  "voice_wake": {"enabled": false, "url": "ws://127.0.0.1:8765/v1/wake", "keywords": "你好赛博"},
+  "idle_compact": {"before_minutes": 5, "min_tokens": 16384, "allow_cache_ttl_under_10_minutes": false}
+}
+```
+
+| 字段 | 默认值 | 说明 | 详见 |
+| --- | --- | --- | --- |
+| `model` | 沿用 `agent.model` | Harness 的主模型 | [会话与指令](harness.md#会话与指令) |
+| `efforts` | `{}` | 各模型的思考强度，例如 `{"example/main": "high"}`。写 `null` 表示使用模型的默认强度 | [会话与指令](harness.md#会话与指令) |
+| `pinned_session` | 无 | 固定主会话的完整 UUID，首次接受任务时自动写入 | [会话与指令](harness.md#会话与指令) |
+| 14 个快捷键字段 | 见快捷键表 | `wake`、`focus`、`dismiss`、`dismiss_all`、`hide_all`、`force_stop`、`attach`、`toggle_input`、`voice_once`、`pause_recording`、`resume_recording`、`retake_recording`、`quote`、`snip`。每项为 `{"keys": [...], "interval_ms": 400}`，设为 `null` 即关闭。`quote` 与 `snip` 默认不绑定 | [快捷键与外观](harness.md#快捷键与外观) |
+| `glass_cursor` | `true` | 坐标操作使用流光主光标 | [快捷键与外观](harness.md#快捷键与外观) |
+| `glass_annotations` | `true` | 批注使用流光效果 | [快捷键与外观](harness.md#快捷键与外观) |
+| `smooth_pointer` | `true` | 坐标操作前平滑移动系统鼠标 | [快捷键与外观](harness.md#快捷键与外观) |
+| `keep_open_after_send` | `false` | 发送文字或原声后保留浮窗 | [语音输入与转写](harness.md#语音输入与转写) |
+| `auto_record_next_turn` | `false` | 原声对话中，回复播完后自动开始下一段录音 | [语音输入与转写](harness.md#语音输入与转写) |
+| `microphone` | `null` | 系统麦克风设备 ID。`null` 表示每次录音时跟随系统默认设备 | [语音输入与转写](harness.md#语音输入与转写) |
+| `transcription` | 无，即关闭 | `{"model": "服务商/ID"}`，或自定义接口 `{"url": …, "api_key_env": …}` | [选择转写与播报模型](harness.md#选择转写与播报模型)　[整段与流式转写](harness.md#整段与流式转写) |
+| `speech` | 无，即关闭 | `{"model": "服务商/ID", "voice": "音色"}`，两项都必填 | [语音播报与语音唤醒](harness.md#语音播报与语音唤醒) |
+| `voice_wake` | 无，即关闭 | `url` 与 `keywords` 必填；`enabled` 默认 `false`；可选 `turn_url` 与 `api_key_env` | [语音播报与语音唤醒](harness.md#语音播报与语音唤醒) |
+| `idle_compact` | 无，即关闭 | `before_minutes` 默认 5，`min_tokens` 默认 16384，`allow_cache_ttl_under_10_minutes` 默认 `false`。写空对象 `{}` 即采用这些默认值 | [闲时压缩](harness.md#闲时压缩) |
+
+全局快捷键和流光光标只在 Windows 与 X11 上生效。Wayland 保留已保存的设置，但不注册全局按键。
+
+## 个人指令
+
+可选的个人指令文件位于 **`~/cyberhand/AGENTS.md`**。注意目录名没有前导点，也不受 `CYBERHAND_HOME` 影响。
+
+文件须为 UTF-8，最多 4 MiB，缺失或只含空白时跳过。每次请求读取一次，子代理共享同一份指令，恢复会话时重新读取。指令会发送给主模型及所有子代理。CyberHand 不会创建这个文件，也不会扫描启动目录里的项目指令。
+
+## 环境变量
+
+| 变量 | 作用 |
+| --- | --- |
+| `CYBERHAND_HOME` | 配置与数据的根目录，必须是绝对路径。CLI、MCP 与 Harness 应使用同一个值 |
+| `CYBERHAND_SESSION` | 未给出 `--session` 或 `--continue` 时选用的任务或会话 UUID。`cyberhand mcp` 忽略它 |
+| `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID`、`GEMINI_SESSION_ID`、`DSH_SESSION_ID` | 调用方会话标识。`--continue` 依次检查，用来找回当前调用方对话的最近任务 |
+| `api_key_env` 所指的变量 | 模型、搜索、抓取、转写和语音唤醒服务的密钥，例如内置目录使用的 `OPENCODE_API_KEY` 和 `DEEPSEEK_API_KEY` |
+| `CYBERHAND_HARNESS_EXE` | 由 Harness 为内置 Agent 的 `shell` 工具设置，指向当前运行的 Harness 程序 |
+| `XDG_SESSION_TYPE`、`WAYLAND_DISPLAY` | Linux 据此选择 Wayland 或 X11 后端。显式的 `XDG_SESSION_TYPE=wayland` 或 `x11` 优先，否则根据 `WAYLAND_DISPLAY` 判断 |
+| `DISPLAY`、`XAUTHORITY` | X11 连接。会过滤环境变量的 MCP 客户端需要转发它们 |
+| `TMPDIR` | Linux 截图临时目录的起点，未设置时使用 `/tmp` |
+
+测试脚本另用 `CYBERHAND_TEST_URL`、`CYBERHAND_TEST_KEY` 等变量，见[自动化与实机测试](benchmarks.md#自动化与实机测试)。
+
+## 选择模型与推理强度
+
+`cyberhand models` 离线列出合并后的模型目录和默认选择，隐藏连接地址和凭据。CyberHand 默认不会自动选择服务，也不会擅自发送画面。使用内置模型时，设置 `OPENCODE_API_KEY` 后即可试用：
+
+```sh
+cyberhand models
+cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort low "查看当前文档的标题"
+```
+
+模型和推理强度按下表的顺序取第一个可用值。
+
+| 入口 | 模型 | 推理强度 |
+| --- | --- | --- |
+| `cyberhand exec` | `--model`，否则 `exec.model` | `--effort`，再到 `exec.effort`（仅当模型正是 `exec.model`），最后是模型的 `default_effort` |
+| `cyberhand agent` | `--model`，否则 `agent.model`，不借用 `exec.model` | `--effort`，再到 `agent.effort`（仅当模型正是 `agent.model`），最后是模型的 `default_effort` |
+| Harness | `app.json` 的 `model`，否则 `agent.model` | `app.json` 中该模型的 `efforts` 条目；没有条目时，只有与 CLI 主模型相同的模型继承 `agent.effort`；最后是模型的 `default_effort` |
+
+切换到其他模型时，沿用新模型自己的默认值。指定的强度必须出现在该模型的 `efforts` 中，否则会报错并列出可选级别，以免拼写错误悄悄换成更贵的档位。Skydive 与实时 JPEG 暂不接收推理强度。
+
+`default_effort` 可以指定 `efforts` 中的一级，也可以写 `null` 交给服务决定。省略时，部分 OpenAI 兼容模型会采用 Codex 模型目录中的默认级别，例如 `gpt-6.3-astra` 用 `low`，`gpt-6-sol` 用 `medium`；只有完整 ID 匹配、且该部署在 `efforts` 中声明了这一级时才会生效。其他自定义模型省略时由服务决定。用 `cyberhand models` 查看解析后的默认值，`chh effort` 还会显示 Harness 当前生效的级别。
