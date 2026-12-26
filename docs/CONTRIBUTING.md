@@ -69,6 +69,7 @@ CI 还会检查可执行文件的动态依赖，在空 `PATH` 下单独启动 CL
 - `docs/` 下的指南目前只有中文版。各项配置的默认值和校验规则以[配置参考](configuration.md)为准，停止行为以[安全停止与人工接管](desktop-control.md#安全停止与人工接管)为准，其他页面链接到这两处，不重复整段说明。
 - 性能数据须注明构建、硬件、分辨率和测量方法，见[性能实测与测试指南](benchmarks.md)。
 - 根目录 README 同时是 crates.io 上 `cyberhand` 包的说明页，也会被打包进 npm 包。
+- 增删或改名公开 Skill 文件时，请同步 `src/install.rs` 的内嵌清单、根 `Cargo.toml` 的 `include` 和 `npm/cli/package.json` 的 `files`。合并包沿用 CLI 模板，所以该模板列出两份指南。Harness 指南还需同步 `npm/harness/package.json`。请逐个列出文件，按目录打包可能带入 Git 忽略的本地记录。
 - 发布说明由 `.github/scripts/release_notes.py` 生成，其中链接了 README 的“安装与试用”和“x86-64 指令集”两节。修改这两个标题时，请同步修改脚本。
 - CI 的 `.github/scripts/embedding.py` 从 [`crates/computer-use/README.md`](../crates/computer-use/README.md) 取出仅有的两个 `toml` 代码块和第一个 `rust` 代码块，在工作区外构建并运行。增删或调整这些代码块时，请同步检查该脚本。
 

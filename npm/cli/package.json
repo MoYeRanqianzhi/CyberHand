@@ -12,7 +12,25 @@
     "cyberhand": "bin/cyberhand.cmd",
     "ch": "bin/cyberhand.cmd"
   },
-  "files": ["bin", "install.cjs", "native-notices.txt", "skills"],
+  "files": [
+    "bin",
+    "install.cjs",
+    "native-notices.txt",
+    "skills/cyberhand-cli/LICENSE",
+    "skills/cyberhand-cli/SKILL.md",
+    "skills/cyberhand-cli/agents/openai.yaml",
+    "skills/cyberhand-cli/references/agent.md",
+    "skills/cyberhand-cli/references/configuration.md",
+    "skills/cyberhand-cli/references/desktop.md",
+    "skills/cyberhand-cli/references/exec.md",
+    "skills/cyberhand-cli/references/resident.md",
+    "skills/cyberhand-harness/LICENSE",
+    "skills/cyberhand-harness/SKILL.md",
+    "skills/cyberhand-harness/agents/openai.yaml",
+    "skills/cyberhand-harness/references/editor.md",
+    "skills/cyberhand-harness/references/settings.md",
+    "skills/cyberhand-harness/references/voice.md"
+  ],
   "scripts": {
     "preinstall": "node install.cjs"
   }

@@ -12,7 +12,17 @@
     "cyberhand-harness": "bin/cyberhand-harness.cmd",
     "chh": "bin/cyberhand-harness.cmd"
   },
-  "files": ["bin", "install.cjs", "native-notices.txt", "skills"],
+  "files": [
+    "bin",
+    "install.cjs",
+    "native-notices.txt",
+    "skills/cyberhand-harness/LICENSE",
+    "skills/cyberhand-harness/SKILL.md",
+    "skills/cyberhand-harness/agents/openai.yaml",
+    "skills/cyberhand-harness/references/editor.md",
+    "skills/cyberhand-harness/references/settings.md",
+    "skills/cyberhand-harness/references/voice.md"
+  ],
   "scripts": {
     "preinstall": "node install.cjs"
   }

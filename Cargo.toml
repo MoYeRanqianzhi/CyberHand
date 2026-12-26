@@ -25,11 +25,25 @@ rust-version = "1.95"
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository.workspace = true
 license = "MIT"
-# The two usage guides are compiled into the programs. Keep maintainer
-# notes, local configuration and other agent data out of registry archives.
+# Match the embedded files in src/install.rs. Cargo include patterns can
+# select ignored files, even in an otherwise clean checkout. Never include
+# an entire skill directory that can hold local notes alongside the guide.
 include = [
     "/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt",
-    "/.agents/skills/cyberhand-cli/", "/.agents/skills/cyberhand-harness/",
+    "/.agents/skills/cyberhand-cli/LICENSE",
+    "/.agents/skills/cyberhand-cli/SKILL.md",
+    "/.agents/skills/cyberhand-cli/agents/openai.yaml",
+    "/.agents/skills/cyberhand-cli/references/agent.md",
+    "/.agents/skills/cyberhand-cli/references/configuration.md",
+    "/.agents/skills/cyberhand-cli/references/desktop.md",
+    "/.agents/skills/cyberhand-cli/references/exec.md",
+    "/.agents/skills/cyberhand-cli/references/resident.md",
+    "/.agents/skills/cyberhand-harness/LICENSE",
+    "/.agents/skills/cyberhand-harness/SKILL.md",
+    "/.agents/skills/cyberhand-harness/agents/openai.yaml",
+    "/.agents/skills/cyberhand-harness/references/editor.md",
+    "/.agents/skills/cyberhand-harness/references/settings.md",
+    "/.agents/skills/cyberhand-harness/references/voice.md",
 ]
 
 # Keep the program name and the Rust import path independent of the
