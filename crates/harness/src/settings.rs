@@ -8,8 +8,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::de::IgnoredAny;
-use std::{fs, io::Write, path::Path};
+use std::path::Path;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+pub(super) mod document;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -380,18 +382,8 @@ impl Setting {
         home: &Path,
         service: Option<&crate::voice::Service>,
     ) -> Result<()> {
-        let json = home.join("app.json");
-        let jsonc = home.join("app.jsonc");
-        let path = if jsonc.try_exists()? { &jsonc } else { &json };
-        let old = match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "settings must be a regular file");
-                Some(fs::read_to_string(path)?)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let mut updated = old.clone().unwrap_or_else(|| "{}\n".into());
+        let file = document::File::open(home, "app")?;
+        let mut updated = file.source("{}\n").to_owned();
         let (name, value) = match self {
             Self::Model(id) => ("model", serde_json::to_string(id)?),
             Self::Effort(_, level) => ("efforts", serde_json::to_string(level)?),
@@ -454,47 +446,7 @@ impl Setting {
         edit_object(&mut updated, &data, name, child, &value)?;
         parse(&updated)?.1.validate()?;
 
-        // Prepare the new file beside the original. A failed edit or
-        // interrupted write cannot leave a truncated configuration behind.
-        fs::create_dir_all(home)?;
-        let mut pending = tempfile::NamedTempFile::new_in(home)?;
-        pending.write_all(updated.as_bytes())?;
-        pending.as_file().sync_all()?;
-        if let Some(old) = old {
-            // On Windows a reader without FILE_SHARE_DELETE briefly
-            // prevents replacement even when the file is writable. Keep
-            // the wait bounded and recheck both names and contents before
-            // every retry so edits made while waiting are preserved.
-            let mut backoff = [2, 4, 8, 16, 32].into_iter();
-            loop {
-                ensure!(
-                    !(json.try_exists()? && jsonc.try_exists()?),
-                    "ambiguous settings"
-                );
-                ensure!(
-                    fs::read(path)? == old.as_bytes(),
-                    "settings changed during edit"
-                );
-                let Err(error) = pending.persist(path) else {
-                    break;
-                };
-                if cfg!(windows)
-                    && matches!(error.error.raw_os_error(), Some(5 | 32))
-                    && let Some(ms) = backoff.next()
-                {
-                    pending = error.file;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                } else {
-                    return Err(error.error.into());
-                }
-            }
-        } else {
-            ensure!(!jsonc.try_exists()?, "settings changed during edit");
-            pending
-                .persist_noclobber(path)
-                .map_err(|error| error.error)?;
-        }
-        Ok(())
+        file.replace(&updated)
     }
 }
 
@@ -621,6 +573,7 @@ fn edit_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn unreadable_session_formats_leave_the_selection_intact() -> Result<()> {
