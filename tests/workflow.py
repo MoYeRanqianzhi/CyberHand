@@ -215,13 +215,19 @@ def exercise(ui, root, pool):
             with Image.open(before) as original, Image.open(after) as painted:
                 assert original.size == painted.size == (64, 64)
                 pixel = painted.getpixel((32, 32))
-                assert pixel != original.getpixel((32, 32))
+                background = original.getpixel((32, 32))
+                assert pixel != background
                 assert max(abs(a-b) for a, b in zip(pixel, (228, 33, 56))) < 8, pixel
-            # CLI ink belongs to this interpreter only. A new process sees
-            # the same background as the first crop after the script exits.
-            shot = call(launch, *task, "--no-cursor", "screenshot", "--region", 10, 10, 64, 64)
-            with Image.open(shot["path"]) as clean:
-                assert clean.getpixel((32, 32)) != pixel
+
+            # On uncomposited X11 the server exposes the covered area
+            # before GTK repaints it. Pump the fixture until a fresh CLI
+            # process sees the original pixel, even on a fast launch.
+            def restored():
+                shot = call(launch, *task, "--no-cursor", "screenshot", "--region", 10, 10, 64, 64)
+                with Image.open(shot["path"]) as clean:
+                    return clean.getpixel((32, 32)) == background
+
+            wait(restored, "original pixels after script annotations close", 1)
         log = base.with_suffix(".jsonl").read_text(encoding="utf-8")
         assert all(value not in log for value in (start, suffix, ui.title))
         assert len(list(base.parent.glob("*.jsonl"))) == 1
