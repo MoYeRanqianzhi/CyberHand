@@ -4,7 +4,7 @@ Use `~/.cyberhand` or the absolute `CYBERHAND_HOME`. Choose `.json` or `.jsonc` 
 
 ## Select defaults in `config.json`
 
-The catalog starts empty. Define the provider and deployments in `models.json`, then choose a full ID from `cyberhand models`. Credentials alone never register a provider. The example uses the profiles below.
+The catalog starts empty. Define the provider and deployments in `models.json`, then choose a full ID from `cyberhand models`. Credentials alone never register a provider. If Harness is installed, `cyberhand-harness providers` opens a visual editor for this same catalog. **Use model** changes only the Harness selection. The example uses the profiles below.
 
 ```json
 {

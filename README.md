@@ -109,11 +109,12 @@ Linux 的短命令是相对符号链接，Windows 使用小型转发文件，Pow
 
 ```sh
 ch use screenshot         # 截取桌面，返回图片路径与像素尺寸，无需配置模型
-chh                       # 启动 Harness，配置模型后按 Alt+X 派发任务
+chh providers             # 打开模型配置页，添加渠道和模型，设为 Harness 主模型
+chh                       # 启动 Harness，按 Alt+X 派发任务
 ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.agents/skills
 ```
 
-模型、凭据与快捷键的设置方法见[配置参考](docs/configuration.md)。
+模型目录初始为空。已运行 Harness 时，输入 `/providers` 也能打开[渠道与模型](docs/harness.md#渠道与模型)。手动设置模型、凭据与快捷键的方法见[配置参考](docs/configuration.md)。
 
 > [!NOTE]
 > **从旧版升级**　语言模型的 `api` 值 `chat`、`openai`、`anthropic` 已分别改名为 `openai-completions`、`openai-responses` 与 `anthropic-messages`，旧值会报错，`type` 字段不受影响。专用语音模型也请核对所用的协议名。详见[接口协议](docs/configuration.md#接口协议)。

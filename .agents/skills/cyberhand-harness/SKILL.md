@@ -12,7 +12,7 @@ On Wayland, Harness requests screen and input access once at startup, even in th
 
 Inside Harness, use `read` on the listed guide and resolve links under `builtin://cyberhand-harness/`, for example `builtin://cyberhand-harness/references/editor.md`. A configured local guide uses its own directory.
 
-Choose a main model with `/model`. Type a request, attach files if needed and press Enter. The editor hides by default. Use `/settings` to keep it open for follow-ups or start a new recording after a spoken turn. Reopen the editor to steer the task or check `/status`. The same conversation stays pinned across launches.
+The catalog starts empty. Open [model settings](references/settings.md#providers-and-models) with `cyberhand-harness providers` or `/providers` to add a provider and model. Choose a main model with `/model`. Type a request, attach files if needed and press Enter. The editor hides by default. Use `/settings` to keep it open for follow-ups or start a new recording after a spoken turn. Reopen the editor to steer the task or check `/status`. The same conversation stays pinned across launches.
 
 | Goal | Read |
 | --- | --- |

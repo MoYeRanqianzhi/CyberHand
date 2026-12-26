@@ -7,6 +7,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | Arguments | Effect |
 | --- | --- |
 | `status`, `reload` | Inspect effective settings or reload without focusing the editor. Check `recording` for microphone capture and `live_audio` for sharing with the main model. During a call, sharing includes audio buffered for upload |
+| `providers` | Open [model settings](settings.md#providers-and-models). Check `providers_visible` in a running instance. With no resident, this opens a standalone window |
 | `focus`, `hide` | Focus the question, result or editor, or hide the editor |
 | `shows [PAGE]` | Restore the open cards at the last selection or a one-based page, oldest first. Check `show_count`, `show_index` and `show_hidden` in `status` |
 | `hide-shows`, `hide-all` | Temporarily hide the cards alone or all windows. Repeating a hide command keeps them hidden |

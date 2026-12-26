@@ -23,7 +23,7 @@ CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环�
 | 路径 | 内容 | 读写方 |
 | --- | --- | --- |
 | `config.json` | CLI 与 Harness 共用的 `agent`、`exec`、`cursor` 和 `stop` 设置 | CLI、Harness 与内核。`use` 只读取 `cursor` 和 `stop` |
-| `models.json` | 按渠道定义服务商和模型 | 浏览目录与派发请求时读取 |
+| `models.json` | 按渠道定义服务商和模型 | CLI 与 Harness 共用，Harness 模型配置页可编辑 |
 | `auth.json` | 可选。按服务商保存本机密钥 | 派发请求时读取，Harness 模型配置页也可管理 |
 | `app.json` | Harness 独有的固定会话、快捷键与外观、麦克风、转写、播报、唤醒和闲时压缩设置 | 只有 Harness。CLI 和内核不会创建、解析或修改它 |
 | `user-voice.json` | Harness 的认主声样，以 Base64 保存，**未加密** | Harness |
@@ -131,7 +131,9 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 
 ## models.json
 
-模型目录初始为空。每个渠道对应 `providers` 中的一项，模型写在该渠道的 `models` 数组里。下例的 `local/vision` 供前文的主模型和执行模型共用。请将地址、模型 ID 和能力改为实际部署的值。
+模型目录初始为空。每个渠道对应 `providers` 中的一项，模型写在该渠道的 `models` 数组里。仅设置密钥、环境变量或主模型 ID 不会创建渠道。安装了 Harness 后，运行 `chh providers` 或在浮窗输入 `/providers`，可以[直接在窗口中编辑](harness.md#渠道与模型)。在窗口中设为主模型只更新 `app.json`，CLI 仍按 `config.json` 或命令参数选择模型。
+
+下例的 `local/vision` 供前文的主模型和执行模型共用。请将地址、模型 ID 和能力改为实际部署的值。
 
 ```json
 {

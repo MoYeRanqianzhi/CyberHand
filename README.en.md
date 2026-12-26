@@ -109,11 +109,12 @@ On Linux the short commands are relative symlinks. On Windows they are small for
 
 ```sh
 ch use screenshot         # capture the desktop; prints the image path and pixel size, no model needed
-chh                       # start Harness; with a model configured, press Alt+X to hand it a task
+chh providers             # add a provider and model, then choose Use model for Harness
+chh                       # start Harness and press Alt+X to hand it a task
 ch skill install both     # optional: install the bundled agent skills offline into ~/.agents/skills
 ```
 
-To set up models, credentials and shortcuts, see the [configuration reference](docs/configuration.md).
+The catalog starts empty. In a running Harness, type `/providers` to open [model settings](docs/harness.md#渠道与模型). To edit models, credentials and shortcuts by hand, see the [configuration reference](docs/configuration.md).
 
 > [!NOTE]
 > **Upgrading from an earlier version**　The language-model `api` values `chat`, `openai` and `anthropic` are now `openai-completions`, `openai-responses` and `anthropic-messages`. The old values are rejected with an error, while the `type` field is unaffected. Check the protocol names of any dedicated speech models as well. See [API protocols](docs/configuration.md#接口协议).
