@@ -331,6 +331,8 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 **Windows 与 X11**　独立 CLI 使用黑色坐标光标，它跟随系统指针，结束时恢复原指针；Harness 默认在坐标操作中绘制[流光主光标](harness.md#快捷键与外观)。无障碍光标按任务自动分色，只在控件有位置信息时显示：普通按钮指向中心，复选框和单选按钮优先指向可见的方框或圆点；Windows 原生按钮会按布局识别右侧的标记，Linux 则按常见的左侧布局估算。用 `--cursor-color '#BA4871'` 可以为任务指定并记住颜色。
 
+**Windows 置顶窗口**　坐标光标遇到遮挡时，会尝试在当前桌面重新置顶，不抢走前台焦点。切换到其他输入桌面、无法跟踪位置或不能确认光标可见时，CyberHand 会交回系统指针。回到原桌面并确认可见后恢复装饰。UAC 使用安全桌面时由 Windows 显示指针，CyberHand 不会在安全桌面上绘制。
+
 **Wayland**　使用系统指针。结果中的 `cursor: false` 表示没有额外绘制 Agent 光标，系统指针仍然可见，`--no-cursor` 也不会隐藏它。要求强制显示浮层的 `cursor.required: true` 会阻止任务在 Wayland 上开始。
 
 **显示内容**　默认显示光标和名称。`--cursor-detail pointer|name|title|summary` 可以改为仅指针、名称、自动标题或实时动作摘要：标题由本地规则从目标中提取类别，输入文字时摘要只显示字符数。在 [`config.json`](configuration.md#configjson) 中把 `cursor.required` 设为 `true` 后，光标始终启用，并拒绝 `--no-cursor`。

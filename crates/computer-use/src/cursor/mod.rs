@@ -536,6 +536,13 @@ impl Surface {
         })
     }
     fn display(&mut self, view: &mut View, resume: bool) -> Result<()> {
+        // Capture exclusion keeps the mapped pointer out of the image.
+        // Continue following motion and desktop switches during the read,
+        // even if the capture itself takes several display refreshes.
+        #[cfg(windows)]
+        if view.hide && view.follow && self.window.excluded() {
+            view.hide = false;
+        }
         if view.hide || !view.follow && view.at.is_none() {
             if self.last.take().is_some() {
                 self.window.hide(view.hide)?;
@@ -544,11 +551,24 @@ impl Surface {
         }
         let refresh = self.last.is_none() || resume;
         let at = if view.follow {
+            #[cfg(windows)]
+            let Some(position) = self.window.follow_point()? else {
+                self.last = None;
+                // A suspended surface has no frame to animate. A desktop
+                // or input event wakes it when we can follow the user again.
+                if let Some(animation) = &mut self.animation {
+                    animation.next = None;
+                }
+                return Ok(());
+            };
             // A model can observe the desktop immediately after any action.
             // On bare X11, protect the pixels under that pointer just as for
             // a connected client's next screenshot.
-            self.window
-                .point(view.connected || view.settle.is_some(), refresh)?
+            #[cfg(target_os = "linux")]
+            let position = self
+                .window
+                .point(view.connected || view.settle.is_some(), refresh)?;
+            position
         } else {
             view.at.expect("visible semantic cursors have a target")
         };
@@ -612,6 +632,10 @@ impl Surface {
         // Always finish drawing before replacing the system pointer.
         if self.last.is_none() {
             self.window.reveal(view.follow)?;
+        }
+        #[cfg(windows)]
+        if view.follow {
+            self.window.maintain_pointer(at, self.last != Some(at))?;
         }
         self.last = Some(at);
         Ok(())
