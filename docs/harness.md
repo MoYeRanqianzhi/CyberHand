@@ -56,6 +56,8 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 
 手动修改配置文件后，请执行 `chh reload` 或 `/reload`。即使模型 ID 相同，已改动的地址、协议、密钥来源或能力也需要重新加载。重载前，新请求可能返回 `reload_required`，压缩不会把历史发往新地址。
 
+**刷新与修复**　配置页保存和 F5 刷新会保留各模型仍可用的临时强度，`/reload` 则从文件恢复。已保存的主模型失效时，用 `/model` 选择新目录中的模型。如果 `chh status` 报告 `selection_error` 为 `unsupported_effort`，请用 `/effort` 另选强度或用 `chh effort default` 重置。修复前不会发起任务或压缩。若文件本身无法解析，请修好后再次重载。
+
 ## 第一个任务
 
 1. **配置模型**　用 `/providers` [添加模型](#渠道与模型)，或用 `/model` 选择已配置的主模型。**默认允许以当前用户权限读写文件和运行 Shell。** 如需收紧，可在 `config.json` 中设置 `{"agent":{"file_access":"workspace","shell":false}}`，限制文件工具并关闭 Shell，详见[模型、工作目录与权限](agent-and-exec.md#模型工作目录与权限)。

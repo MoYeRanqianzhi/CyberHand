@@ -1427,6 +1427,9 @@ impl App {
                     "Configuration invalid. Fix it and /reload",
                 ));
                 v.refresh = false;
+            } else if let Some(notice) = self.controls.selection_notice() {
+                v.panel = Panel::notice(notice);
+                v.refresh = false;
             } else if first_editor
                 && !v.panel.active()
                 && let Some(notice) = self.controls.service_notice()
@@ -2326,14 +2329,17 @@ impl App {
         let previous = self.controls.app.pinned_session.clone();
         let previous_model = self.controls.selected.clone();
         let previous_live = self.controls.live_audio();
+        let previous_valid = self.controls.valid();
         let result = change(self);
-        if destination && result.is_ok() {
+        let refreshed = result.is_ok() || self.controls.failed;
+        let input_changed = destination || previous_valid != self.controls.valid();
+        if input_changed && refreshed {
             self.engine.dictation = None;
             self.clear_listener();
             self.voice_failed = false;
         }
         let c = &self.controls;
-        if result.is_ok() {
+        if refreshed {
             self.context.invalidate();
             if let Some(editor) = &mut self.providers {
                 editor.selection(&c.selected);
@@ -2367,7 +2373,7 @@ impl App {
                 .map_or(&mut self.parked, |v| &mut v.input)
                 .task = Task::Idle;
         }
-        if destination && result.is_ok() {
+        if refreshed && input_changed {
             if let Some(v) = &mut self.preview {
                 v.input.set_voice(c.voice());
                 v.recorder.configure(c, self.engine.sharing_desktop());
@@ -2395,6 +2401,8 @@ impl App {
                 "Check model, configuration and write permissions",
             )
             .to_owned()
+        } else if let Some(notice) = c.selection_notice() {
+            notice.to_owned()
         } else if c.wake_failed {
             c.tr(
                 "唤醒键不可用，原快捷键已保留",
@@ -2654,7 +2662,7 @@ impl ApplicationHandler<Event> for App {
             // Background and hands-free launches do not need a surface,
             // fonts or a graphics device until something must be shown.
             if self.controls.available
-                && !self.controls.failed
+                && self.controls.valid()
                 && !self.controls.wake_failed
                 && (self.background || self.wake_enabled())
             {

@@ -228,7 +228,16 @@ impl Catalog {
         self.check()?;
         let mut app: AppSettings = cyberhand_config::read_jsonc(&self.home, "app")?;
         app.model = Some(id.to_owned());
-        Controls::profiles_for(&self.home, &self.config, &app)?;
+        // Inline profiles live outside the two editable files. They may
+        // have disappeared since the catalog window was opened.
+        let config = Config::read(&self.home)?;
+        let replacement = Controls::profiles_for(&self.home, &config, &app)?;
+        ensure!(
+            replacement.selected == id
+                && !id.is_empty()
+                && config.models.get(id) == self.config.models.get(id),
+            "unknown or incompatible main model"
+        );
         Setting::Model(id.to_owned()).save(&self.home)
     }
 
@@ -326,28 +335,25 @@ impl Catalog {
             "请检查使用中的主模型、强度或语音服务",
             "Check the selected model, effort and speech services.",
         );
-        let saved = Controls::profiles_for(&self.home, config, &app);
+        let saved = Controls::profiles_for(&self.home, config, &app).context(hint)?;
         if live.failed {
             // A provider and its first model are separate writes. When
             // the saved reference was already broken, permit the first
             // write, but keep the failed runtime inactive until all of
             // its references resolve. Never invent a fallback model.
-            if saved.is_err() && Controls::profiles_for(&self.home, &self.config, &app).is_err() {
+            if !saved.valid() && !Controls::profiles_for(&self.home, &self.config, &app)?.valid() {
                 return Ok(None);
             }
-            return Ok(Some(saved.context(hint)?));
+            ensure!(saved.valid(), "{hint}");
+            return Ok(Some(saved));
         }
-        saved.context(hint)?;
-        let mut session = live.app.clone();
-        if !live.selected.is_empty() {
-            session.model = Some(live.selected.clone());
-            session
-                .efforts
-                .insert(live.selected.clone(), live.level.clone());
-        }
-        Controls::profiles_for(&self.home, config, &session)
-            .map(Some)
-            .context(hint)
+        // A pre-existing stale reference may need several edits before
+        // it resolves. Do not suppress a valid replacement list meanwhile.
+        ensure!(
+            saved.valid() || !Controls::profiles_for(&self.home, &self.config, &app)?.valid(),
+            "{hint}"
+        );
+        live.refreshed(&self.home, config).map(Some).context(hint)
     }
 
     pub fn save(

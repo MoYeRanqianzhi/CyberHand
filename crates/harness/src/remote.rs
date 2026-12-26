@@ -902,7 +902,7 @@ impl App {
             "live_screen":self.engine.sharing_desktop() && !waiting && (duplex.is_none() || calling),
             "live_audio":live_audio || calling, "duplex":duplex,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
-            "retry":retry, "config_valid":!c.failed,
+            "retry":retry, "config_valid":c.valid(),
             "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
             "glass_annotations":c.app.glass_annotations,
@@ -925,6 +925,16 @@ impl App {
             .and_then(|v| v.position());
         status["viewing_message"] = json!(message.is_some());
         status["unavailable_services"] = json!(c.unavailable_services());
+        if let Some(issue) = c.issue {
+            use crate::controls::SelectionIssue;
+            status["selection_error"] = match issue {
+                SelectionIssue::Missing => json!("model_unavailable"),
+                SelectionIssue::Effort => {
+                    status["efforts"] = json!(c.effort_levels());
+                    json!("unsupported_effort")
+                }
+            };
+        }
         // Keep the same one-based page number across hide and restore.
         // A historical message has its own stable ID and never changes
         // which live page a client will recover with `shows` without a page.
@@ -1332,7 +1342,7 @@ impl App {
                 if self.controls.app.voice_wake.is_none() {
                     return error("voice_wake_unconfigured");
                 }
-                if value == Switch::On && self.controls.failed {
+                if value == Switch::On && !self.controls.valid() {
                     return error("invalid_config");
                 }
                 return self.control_setting(Setting::VoiceWake(value == Switch::On), temporary);
@@ -1352,9 +1362,12 @@ impl App {
             }
             Reload => {
                 let result = self.change_profile(Command::Reload);
-                if result.is_err() {
+                if result.is_err() || !self.controls.valid() {
                     self.sync_tray();
-                    return error("invalid_config");
+                    let mut reply = self.remote_status();
+                    reply["error"] = json!("invalid_config");
+                    reply["status"] = json!("error");
+                    return reply;
                 }
                 self.sync_shortcuts();
                 if self.controls.wake_failed || !self.shortcuts.unavailable.is_empty() {
@@ -1439,7 +1452,7 @@ impl App {
                     if run.control.compact(focus).is_err() {
                         return error("busy");
                     }
-                } else if self.controls.failed
+                } else if !self.controls.valid()
                     || self.controls.selected.is_empty()
                     || self.controls.app.pinned_session.is_none()
                     || self

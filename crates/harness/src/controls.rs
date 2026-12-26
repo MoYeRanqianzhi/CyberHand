@@ -337,6 +337,15 @@ struct Profile {
     levels: Vec<String>,
     default: Option<String>,
     level: Option<String>,
+    // An explicit temporary "default" also overrides a saved level.
+    // Comparing the effective strings cannot distinguish these choices.
+    temporary: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectionIssue {
+    Missing,
+    Effort,
 }
 
 #[derive(Default)]
@@ -345,6 +354,7 @@ pub struct Controls {
     pub(super) loaded: Arc<LoadedModels>,
     speech: bool,
     transcription: bool,
+    pub(super) issue: Option<SelectionIssue>,
     pub selected: String,
     pub level: Option<String>,
     pub stop: cyberhand_config::Stop,
@@ -381,12 +391,34 @@ impl Controls {
         format!("{start}    {keys} {}", self.tr("唤出", "to wake"))
     }
 
-    // Resolve everything before committing a reload. An invalid edit on
-    // disk must not partially replace a valid model/effort pair in memory.
+    // A malformed document has no trustworthy candidates. Retain the
+    // registered shortcuts but revoke stale choices and media routes.
+    // A well-formed catalog with a dangling selection is repairable in
+    // the picker and is handled separately in profiles_for.
     pub fn reload(&mut self, bind: impl FnMut(&[Chord]) -> Result<()>) -> Result<()> {
         let result = cyberhand_config::home().and_then(|home| self.load_with(&home, bind));
         self.failed = result.is_err();
+        if self.failed {
+            self.adopt_profiles(Self::default());
+        }
         result
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.failed && self.issue.is_none()
+    }
+
+    pub fn selection_notice(&self) -> Option<&'static str> {
+        match self.issue? {
+            SelectionIssue::Missing => Some(self.tr(
+                "主模型不可用，请用 /model 重新选择",
+                "Main model unavailable. Choose one with /model",
+            )),
+            SelectionIssue::Effort => Some(self.tr(
+                "强度已失效，请用 /effort 选择或 /effort default 重置",
+                "Unsupported level. Choose /effort or reset with /effort default",
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -466,6 +498,7 @@ impl Controls {
                         levels: m.efforts.clone(),
                         default: m.default_effort.clone(),
                         level,
+                        temporary: false,
                     },
                 )
             })
@@ -479,8 +512,39 @@ impl Controls {
             ..Default::default()
         };
         let id = app.model.as_deref().unwrap_or(&config.agent.model);
-        if !id.is_empty() {
+        if !id.is_empty() && !next.profiles.contains_key(id) {
+            next.issue = Some(SelectionIssue::Missing);
+        } else if !id.is_empty() {
             next.select(&Setting::Model(id.to_owned()), None)?;
+        }
+        Ok(next)
+    }
+
+    // A catalog refresh (F5 or save) is narrower than /reload. Keep all
+    // temporary choices that still apply, including those for inactive
+    // models. Drop removed profiles, and make an incompatible active
+    // override visible so a changed price is never accepted implicitly.
+    pub(super) fn refreshed(&self, home: &Path, config: &Config) -> Result<Self> {
+        let mut app = self.app.clone();
+        if !self.selected.is_empty() {
+            app.model = Some(self.selected.clone());
+        }
+        let mut next = Self::profiles_for(home, config, &app)?;
+        for (id, profile) in &mut next.profiles {
+            if let Some(old) = self.profiles.get(id)
+                && old.temporary
+                && (id == &self.selected
+                    || old
+                        .level
+                        .as_ref()
+                        .is_none_or(|l| profile.levels.contains(l)))
+            {
+                profile.level.clone_from(&old.level);
+                profile.temporary = true;
+            }
+        }
+        if !next.selected.is_empty() {
+            next.select(&Setting::Model(next.selected.clone()), None)?;
         }
         Ok(next)
     }
@@ -489,6 +553,7 @@ impl Controls {
     // or discard an unsaved shortcut. Replace just the selection metadata.
     pub(super) fn adopt_profiles(&mut self, next: Self) {
         self.loaded = next.loaded;
+        self.issue = next.issue;
         self.speech = next.speech;
         self.transcription = next.transcription;
         self.profiles = next.profiles;
@@ -565,6 +630,9 @@ impl Controls {
     // The recording is a spoken instruction only when the main model can
     // consume it directly. A transcription never grants attachment support.
     pub fn voice(&self) -> Voice {
+        if !self.valid() {
+            return Voice::Unavailable;
+        }
         if self
             .profiles
             .get(&self.selected)
@@ -588,6 +656,9 @@ impl Controls {
     /// Pin changes take effect independently of model selection. Snapshot
     /// both together when binding the recorder to the current editor.
     pub fn live_audio(&self) -> Option<crate::audio::Route> {
+        if !self.valid() {
+            return None;
+        }
         let mut route = self.profiles.get(&self.selected)?.live_audio.clone()?;
         route.session.clone_from(&self.app.pinned_session);
         Some(route)
@@ -616,6 +687,7 @@ impl Controls {
     /// Persist just that choice, so saving an effort never pins a temporary
     /// model or a different profile's temporary reasoning level.
     pub fn select(&mut self, setting: &Setting, save_to: Option<&Path>) -> Result<()> {
+        ensure!(!self.failed, ReloadRequired);
         // A native menu can outlive a reload or a switch from the keyboard.
         let id = match setting {
             Setting::Model(id) => id,
@@ -631,16 +703,26 @@ impl Controls {
         }
         let level = match setting {
             Setting::Effort(_, level) => {
-                ensure!(!profile.levels.is_empty(), "unsupported effort");
+                ensure!(
+                    !profile.levels.is_empty()
+                        || (level.is_none() && self.issue == Some(SelectionIssue::Effort)),
+                    "unsupported effort"
+                );
                 level.clone()
             }
             _ => profile.level.clone(),
         };
+        let unsupported = level.as_ref().is_some_and(|l| !profile.levels.contains(l));
+        // An obsolete saved level must be repairable even when this
+        // deployment no longer offers any levels. Never accept a new
+        // unsupported level or dispatch with a guessed replacement.
         ensure!(
-            level.as_ref().is_none_or(|l| profile.levels.contains(l)),
+            !unsupported || matches!(setting, Setting::Model(_)),
             "unsupported effort"
         );
         if let Some(home) = save_to {
+            self.loaded
+                .check(&Config::read(home).context(ReloadRequired)?, id)?;
             setting.save(home)?;
             if matches!(setting, Setting::Model(_)) {
                 self.app.model = Some(id.clone());
@@ -648,6 +730,10 @@ impl Controls {
                 self.app.efforts.insert(id.clone(), level.clone());
             }
         }
+        if matches!(setting, Setting::Effort(..)) {
+            profile.temporary = save_to.is_none();
+        }
+        self.issue = unsupported.then_some(SelectionIssue::Effort);
         self.selected.clone_from(id);
         profile.level.clone_from(&level);
         self.level = level;
@@ -663,6 +749,9 @@ impl Controls {
     }
 
     pub fn effective_effort(&self) -> Option<&str> {
+        if self.issue.is_some() {
+            return None;
+        }
         self.level.as_deref().or_else(|| self.default_effort())
     }
 
@@ -671,10 +760,12 @@ impl Controls {
     }
 
     pub fn supports_live_screen(&self) -> bool {
-        self.loaded
-            .models
-            .get(&self.selected)
-            .is_some_and(|m| m.supports_input(Modality::LiveVideo))
+        self.valid()
+            && self
+                .loaded
+                .models
+                .get(&self.selected)
+                .is_some_and(|m| m.supports_input(Modality::LiveVideo))
     }
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {
@@ -696,6 +787,9 @@ impl Controls {
     }
 
     fn level(&self) -> &str {
+        if let Some(notice) = self.selection_notice() {
+            return notice;
+        }
         self.effective_effort()
             .unwrap_or(self.tr("服务商默认", "Provider default"))
     }
@@ -742,7 +836,7 @@ impl Controls {
         let Some(m) = self
             .profiles
             .get(&self.selected)
-            .filter(|m| !m.levels.is_empty())
+            .filter(|m| !m.levels.is_empty() || self.issue == Some(SelectionIssue::Effort))
         else {
             return vec![];
         };
@@ -1209,6 +1303,41 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_selection_cannot_be_saved_and_the_new_catalog_can_repair_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let catalog = home.join("models.json");
+        let app = home.join("app.jsonc");
+        fs::write(
+            &catalog,
+            r#"{"providers":{"p":{"base_url":"http://localhost:9","models":[{"id":"old"}]}}}"#,
+        )?;
+        let saved = r#"{/* preserve */"model":"p/old","efforts":{"p/new":"retired"}}"#;
+        fs::write(&app, saved)?;
+        let mut c = Controls::default();
+        c.load(home)?;
+        fs::write(
+            &catalog,
+            r#"{"providers":{"p":{"base_url":"http://localhost:9","models":[{"id":"new"}]}}}"#,
+        )?;
+        let old = Setting::Model("p/old".into());
+        assert!(c.select(&old, Some(home)).is_err());
+        c.load(home)?;
+        assert_eq!(c.profile_ids(), ["p/new"]);
+        assert!(!c.valid() && c.selected.is_empty());
+        assert!(c.select(&old, Some(home)).is_err());
+        assert_eq!(fs::read_to_string(&app)?, saved);
+        c.select(&Setting::Model("p/new".into()), Some(home))?;
+        assert!(!c.valid() && c.effort_levels().is_empty());
+        assert_eq!(c.efforts().len(), 1);
+        c.select(&Setting::Effort("p/new".into(), None), Some(home))?;
+        c.load(home)?;
+        assert!(c.valid() && c.selected == "p/new");
+        assert!(fs::read_to_string(app)?.contains("/* preserve */"));
+        Ok(())
+    }
+
+    #[test]
     fn model_picker_uses_only_declared_deployments() -> Result<()> {
         let home = tempfile::tempdir()?;
         let mut controls = Controls::default();
@@ -1380,10 +1509,10 @@ mod tests {
         assert_eq!(load("main", "talk", "talk")?, Voice::Unavailable);
         assert_eq!(load("both", "read", "listen")?, Voice::Native);
         for (main, say, hear) in [("read", "read", "listen"), ("listen", "read", "listen")] {
-            assert!(load(main, say, hear).is_err());
+            assert_eq!(load(main, say, hear)?, Voice::Unavailable);
         }
-        assert_eq!(controls.selected, "gateway/both");
-        assert_eq!(controls.voice(), Voice::Native);
+        assert!(!controls.valid() && controls.selected.is_empty());
+        assert!(controls.profile_ids().contains(&"gateway/both"));
         assert_eq!(controls.app.speech.as_ref().unwrap().model, "gateway/read");
         Ok(())
     }
@@ -1674,8 +1803,14 @@ mod tests {
             r#"{"agent":{"model":"test/b","effort":"bad"}}"#,
         )
         .unwrap();
-        assert!(c.load(home).is_err());
-        assert_eq!(c.selected, "test/a");
-        assert_eq!(c.level(), "fast");
+        c.load(home).unwrap();
+        assert_eq!(c.selected, "test/b");
+        assert!(!c.valid() && c.effective_effort().is_none());
+        assert!(c.selection_notice().unwrap().contains("/effort"));
+        c.select(&Setting::Effort("test/b".into(), None), Some(home))
+            .unwrap();
+        assert!(c.valid());
+        c.load(home).unwrap();
+        assert!(c.valid() && c.effective_effort().is_none());
     }
 }

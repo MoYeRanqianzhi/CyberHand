@@ -189,6 +189,9 @@ impl App {
             }
             _ => unreachable!("window-local action"),
         }
+        if let Some(notice) = self.controls.selection_notice() {
+            page.notice = Some((notice.to_owned(), true));
+        }
         editor.update();
         Ok(())
     }

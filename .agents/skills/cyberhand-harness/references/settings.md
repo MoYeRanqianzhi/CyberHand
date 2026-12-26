@@ -57,6 +57,8 @@ Open a model card to edit, duplicate or delete it. A duplicate needs a new ID. S
 
 After changing files outside the editor, check the destination and run `chh reload` before sending. A changed deployment can return `reload_required` even when its ID is unchanged. Check `chh status` for `unavailable_services`. Repair a missing or incompatible speech or transcription model independently of the main model.
 
+Saving in the editor or pressing F5 keeps valid temporary levels across models. A full reload clears temporary choices. If `config_valid` is false, check `selection_error`. Use `chh model` to find a replacement for a missing model. For `unsupported_effort`, pick an available level or run `chh effort default` before sending.
+
 ## Shared model defaults
 
 Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.

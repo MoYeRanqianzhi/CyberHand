@@ -607,7 +607,7 @@ impl App {
     /// stream across window and task changes, but never send a recording
     /// made in a manual editor to the wake service as well.
     pub fn wake_enabled(&self) -> bool {
-        !self.controls.failed
+        self.controls.valid()
             && self
                 .controls
                 .app

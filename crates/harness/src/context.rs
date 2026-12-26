@@ -383,7 +383,7 @@ impl App {
         if self.context.busy()
             || self.engine.preparing
             || self.engine.run.is_some()
-            || self.controls.failed
+            || !self.controls.valid()
             || self.controls.app.idle_compact.is_none()
             || self.engine.dictation.is_some()
             || self.input().device_state() != audio::State::Off
@@ -436,7 +436,7 @@ impl App {
             };
             return self.panel(events, Panel::notice(notice));
         }
-        if c.app.pinned_session.is_none() || c.selected.is_empty() || c.failed {
+        if c.app.pinned_session.is_none() || c.selected.is_empty() || !c.valid() {
             return self.panel(
                 events,
                 Panel::notice(c.tr("请先选择模型和会话", "Select a model and a conversation")),
@@ -466,6 +466,7 @@ impl App {
         expires: Option<u64>,
         notify: bool,
     ) -> Result<()> {
+        ensure!(self.controls.valid(), "check /model and /effort first");
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
         let pin = self
             .controls

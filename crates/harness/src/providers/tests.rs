@@ -164,18 +164,21 @@ fn a_dangling_selection_can_be_repaired_without_inventing_a_provider() -> Result
         r#"{/* keep */"model":"missing/old","smooth_pointer":false}"#,
     )?;
     let mut live = Controls::default();
-    assert!(live.load(home).is_err());
-    live.failed = true;
+    live.load(home)?;
+    assert!(!live.valid());
     let catalog = Catalog::open(home)?;
     assert!(catalog.names.is_empty());
     let mut provider = Form::provider(&catalog, None);
     provider.set("id", "custom".into());
     provider.set("base_url", "https://example.org/v1".into());
-    assert!(catalog.save("", &provider, false, &live, EN)?.1.is_none());
+    live.adopt_profiles(catalog.save("", &provider, false, &live, EN)?.1.unwrap());
+    assert!(!live.valid() && live.profile_ids().is_empty());
     let catalog = Catalog::open(home)?;
     let mut form = Form::model(&catalog, "custom", None);
     form.set("id", "new".into());
-    assert!(catalog.save("custom", &form, false, &live, EN)?.1.is_none());
+    live.adopt_profiles(catalog.save("custom", &form, false, &live, EN)?.1.unwrap());
+    assert!(!live.valid());
+    assert_eq!(live.profile_ids(), ["custom/new"]);
     let catalog = Catalog::open(home)?;
     assert_eq!(catalog.config.models.len(), 1);
     assert!(catalog.recover_selection("missing/old").is_err());
@@ -197,7 +200,7 @@ fn editing_does_not_drop_a_temporary_selection_or_break_other_roles() -> Result<
         home.join("models.json"),
         r#"{"providers":{"p":{
         "base_url":"https://example.org/v1",
-        "models":[{"id":"saved"},{"id":"temporary","efforts":["low","high"]},
+        "models":[{"id":"saved","efforts":["low","high"]},{"id":"temporary","efforts":["low","high"]},
         {"id":"worker"},{"id":"voice","api":"openai-tts","type":"tts","output":["audio"]},
         {"id":"hear","api":"openai-asr","type":"asr","input":["audio"]}]
     }}}"#,
@@ -209,6 +212,7 @@ fn editing_does_not_drop_a_temporary_selection_or_break_other_roles() -> Result<
     fs::write(home.join("config.json"), r#"{"exec":{"model":"p/worker"}}"#)?;
     let mut live = Controls::default();
     live.load(home)?;
+    live.select(&Setting::Effort("p/saved".into(), Some("low".into())), None)?;
     let id = "p/temporary";
     live.select(&Setting::Model(id.into()), None)?;
     live.select(&Setting::Effort(id.into(), Some("high".into())), None)?;
@@ -233,8 +237,15 @@ fn editing_does_not_drop_a_temporary_selection_or_break_other_roles() -> Result<
     assert_eq!(live.selected, id);
     assert_eq!(live.level.as_deref(), Some("high"));
     assert!(live.profile_ids().contains(&"p/another"));
+    live.select(&Setting::Model("p/saved".into()), None)?;
+    assert_eq!(live.level.as_deref(), Some("low"));
+    let fresh = Catalog::open(home)?;
+    live.adopt_profiles(fresh.check_profiles(&fresh.config, &live, EN)?.unwrap());
+    live.select(&Setting::Model(id.into()), None)?;
+    assert_eq!(live.level.as_deref(), Some("high"));
     live.load(home)?;
     assert_eq!(live.selected, "p/saved");
+    assert!(live.level.is_none());
     Ok(())
 }
 

@@ -202,7 +202,7 @@ impl Engine {
                 })?;
         } else {
             ensure!(self.run.is_none(), "wait for the current request to finish");
-            ensure!(!controls.failed, "check settings and /reload");
+            ensure!(controls.valid(), "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
             let loaded = controls.loaded.clone();
@@ -610,7 +610,9 @@ impl App {
         error: anyhow::Error,
     ) -> Result<()> {
         let c = &self.controls;
-        let message = if let Some(notice) = c.session_format_notice(&error) {
+        let message = if let Some(notice) = c.selection_notice() {
+            notice.to_owned()
+        } else if let Some(notice) = c.session_format_notice(&error) {
             notice.to_owned()
         } else if let Some(history) = error.downcast_ref::<agent::SpeechHistoryError>() {
             match history {
