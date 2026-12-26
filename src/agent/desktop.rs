@@ -2,12 +2,18 @@
 //! Both computer tools can reuse it by name. The conversation stays out
 //! of the execution model's context and out of the desktop resume index.
 use super::{Host, Output};
-use crate::{config::Input, exec, session::Session};
+pub(super) use crate::direct::LIVE;
+use crate::{
+    config::Input,
+    direct::{Direct, InvalidAction, actions},
+    exec,
+    session::Session,
+};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Runtime;
 use cyberhand_computer_use::{
     Action, Options, Request, access,
-    desktop::{Action as Gesture, InputError, Region},
+    desktop::{Action as Gesture, InputError},
 };
 use cyberhand_model_api::REALTIME_FRAME_BYTES;
 use serde::Deserialize;
@@ -18,10 +24,6 @@ use std::{
     rc::Rc,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
-
-// The observation name also identifies its frame count and screen size
-// in a tool result, including when compaction separates it from the frames.
-pub(super) const LIVE: &str = "live";
 
 /// The two inputs use different wire routes. A text-only worker can
 /// operate a control tree, and a live-only worker may have no HTTP
@@ -279,19 +281,6 @@ impl Drop for Reservation {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Direct {
-    pointer_id: Option<String>,
-    background: bool,
-    actions: Vec<Value>,
-    observe: Option<String>,
-    region: Option<Region>,
-    display: Option<String>,
-    app: Option<String>,
-    window_id: Option<String>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Delegate {
@@ -305,87 +294,14 @@ struct Delegate {
     window_id: Option<String>,
 }
 
-// A malformed gesture never reaches the core's batch validator. Keep
-// its position just as we do for a well-formed but out-of-bounds action.
-// Serde's underlying error can quote the supplied text or field name.
-#[derive(Debug)]
-struct InvalidAction(usize, &'static str);
-
-impl std::fmt::Display for InvalidAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Invalid actions[{}]. {} No actions ran.", self.0, self.1)
-    }
-}
-
 pub(super) fn rejected(error: &anyhow::Error) -> Value {
     let mut result = json!({"status":"rejected","error_code":"desktop_request_rejected",
         "error":super::tools::problem(error),"executed":0});
-    if let Some(InvalidAction(index, _)) = error.downcast_ref::<InvalidAction>() {
+    if let Some(action) = error.downcast_ref::<InvalidAction>() {
         result["error_code"] = json!("invalid_action");
-        result["failed_index"] = json!(index);
+        result["failed_index"] = json!(action.0);
     }
     result
-}
-
-fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
-    ensure!(args.actions.len() <= 32, "at most 32 actions");
-    let mut ops = Vec::new();
-    for (i, a) in args.actions.iter().enumerate() {
-        let op = if a.get("ref").is_some() || a["type"] == "find" {
-            Action::Accessibility(serde_json::from_value(a.clone()).context(InvalidAction(
-                i,
-                "Use find or a control ref without coordinates.",
-            ))?)
-        } else {
-            Action::Coordinate(serde_json::from_value(a.clone()).context(InvalidAction(
-                i,
-                "Check the action type and fields. Use at for pixels or ref for a control.",
-            ))?)
-        };
-        ops.push(op);
-    }
-    ensure!(
-        args.region.is_none() || args.observe.as_deref() == Some("screenshot"),
-        "region requires screenshot"
-    );
-    if let Some(view) = args.observe.as_deref() {
-        let observation = match view {
-            "screenshot" => {
-                ensure!(images, "this model cannot receive images, use snapshot");
-                args.region
-                    .map(Action::ScreenshotRegion)
-                    .unwrap_or(Action::Screenshot)
-            }
-            LIVE => {
-                ensure!(
-                    live && !args.background,
-                    "live requires foreground computer_use on a main agent with live_video input"
-                );
-                // Observe-only requests need a real interval between samples.
-                if ops.is_empty() {
-                    ops.push(Action::Coordinate(Gesture::Wait { ms: 1000 }));
-                }
-                Action::Screenshot
-            }
-            "snapshot" => Action::Snapshot,
-            "list-windows" => Action::ListWindows,
-            "list-displays" | "pointer" if !ops.is_empty() => {
-                bail!("Request {view} alone without actions. No actions ran.")
-            }
-            "list-displays" => Action::ListDisplays,
-            "pointer" => Action::Pointer,
-            _ => bail!(
-                "Unknown observe value. Choose from the listed observations or omit observe for actions only."
-            ),
-        };
-        ops.push(observation);
-    }
-    ensure!(!ops.is_empty(), "provide actions or observe");
-    ensure!(
-        ops.iter().all(|a| a.input() == ops[0].input()),
-        "use separate calls for accessibility and coordinate operations"
-    );
-    Ok(ops)
 }
 
 // Native and provider errors can contain window text, typed values or HTTP
@@ -790,6 +706,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cyberhand_computer_use::desktop::Region;
 
     #[test]
     fn rejected_gestures_keep_the_index_without_echoing_private_arguments() -> Result<()> {

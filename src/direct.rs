@@ -1,0 +1,99 @@
+//! One JSON grammar for direct desktop batches, shared by the script
+//! host and the model tool. Validate the whole request before any input.
+use anyhow::{Context, Result, bail, ensure};
+use cyberhand_computer_use::{
+    Action,
+    desktop::{Action as Gesture, Region},
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+// The observation name also identifies its frame count and screen size
+// in a tool result, including when compaction separates it from the frames.
+pub(crate) const LIVE: &str = "live";
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Direct {
+    pub pointer_id: Option<String>,
+    pub background: bool,
+    pub actions: Vec<Value>,
+    pub observe: Option<String>,
+    pub region: Option<Region>,
+    pub display: Option<String>,
+    pub app: Option<String>,
+    pub window_id: Option<String>,
+}
+
+// A malformed gesture never reaches the core's batch validator. Keep
+// its position just as we do for a well-formed but out-of-bounds action.
+// Serde's underlying error can quote the supplied text or field name.
+#[derive(Debug)]
+pub(crate) struct InvalidAction(pub usize, &'static str);
+
+impl std::fmt::Display for InvalidAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid actions[{}]. {} No actions ran.", self.0, self.1)
+    }
+}
+
+pub(crate) fn actions(args: &Direct, images: bool, live: bool) -> Result<Vec<Action>> {
+    ensure!(args.actions.len() <= 32, "at most 32 actions");
+    let mut ops = Vec::new();
+    for (i, a) in args.actions.iter().enumerate() {
+        let op = if a.get("ref").is_some() || a["type"] == "find" {
+            Action::Accessibility(serde_json::from_value(a.clone()).context(InvalidAction(
+                i,
+                "Use find or a control ref without coordinates.",
+            ))?)
+        } else {
+            Action::Coordinate(serde_json::from_value(a.clone()).context(InvalidAction(
+                i,
+                "Check the action type and fields. Use at for pixels or ref for a control.",
+            ))?)
+        };
+        ops.push(op);
+    }
+    ensure!(
+        args.region.is_none() || args.observe.as_deref() == Some("screenshot"),
+        "region requires screenshot"
+    );
+    if let Some(view) = args.observe.as_deref() {
+        let observation = match view {
+            "screenshot" => {
+                ensure!(images, "this model cannot receive images, use snapshot");
+                args.region
+                    .map(Action::ScreenshotRegion)
+                    .unwrap_or(Action::Screenshot)
+            }
+            LIVE => {
+                ensure!(
+                    live && !args.background,
+                    "live requires foreground computer_use on a main agent with live_video input"
+                );
+                // Observe-only requests need a real interval between samples.
+                if ops.is_empty() {
+                    ops.push(Action::Coordinate(Gesture::Wait { ms: 1000 }));
+                }
+                Action::Screenshot
+            }
+            "snapshot" => Action::Snapshot,
+            "list-windows" => Action::ListWindows,
+            "list-displays" | "pointer" if !ops.is_empty() => {
+                bail!("Request {view} alone without actions. No actions ran.")
+            }
+            "list-displays" => Action::ListDisplays,
+            "pointer" => Action::Pointer,
+            _ => bail!(
+                "Unknown observe value. Choose from the listed observations or omit observe for actions only."
+            ),
+        };
+        ops.push(observation);
+    }
+    ensure!(!ops.is_empty(), "provide actions or observe");
+    ensure!(
+        ops.iter().all(|a| a.input() == ops[0].input()),
+        "use separate calls for accessibility and coordinate operations"
+    );
+    Ok(ops)
+}
