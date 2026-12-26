@@ -1653,6 +1653,28 @@ impl App {
         }
     }
 
+    /// An interrupted script can lose a question or narration while the
+    /// main request continues. Check the reply channel so a delayed event
+    /// never dismisses a new question or an already delivered notice.
+    pub(super) fn cancel_presentation(&mut self) -> Result<()> {
+        if self
+            .delivery
+            .as_ref()
+            .and_then(|v| v.reply.as_ref())
+            .is_some_and(|r| r.is_closed())
+        {
+            return self.delivery_decision(Decision::Close);
+        }
+        if self.engine.playback.as_ref().is_some_and(|job| {
+            job.question.as_ref().is_some_and(|(_, r)| r.is_closed())
+                || job.receipt.as_ref().is_some_and(|(r, _)| r.is_closed())
+        }) {
+            self.engine.playback = None;
+            self.sync_tray();
+        }
+        Ok(())
+    }
+
     pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
         self.end_snip(false, None);
         if self.delivery.as_ref().is_some_and(Window::reviewing) {

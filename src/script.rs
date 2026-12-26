@@ -8,21 +8,39 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
-const PENDING: usize = 64;
+pub(crate) const PENDING: usize = 64;
+const WORKFLOW: &str = include_str!("workflow.js");
+
+/// Workflow identity is captured in Rust closures, never read from JS
+/// arguments. A retained method cannot reopen a finished group.
+#[derive(Default)]
+pub(crate) struct Scope {
+    closed: AtomicBool,
+    pending: AtomicUsize,
+}
+
+impl Scope {
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) type Reply = oneshot::Sender<Result<Value, Value>>;
 
 /// The name is captured at registration. Arguments can never select a
 /// hidden operation, even if a script reassigns a property of `tools`.
 pub(crate) struct Call {
     pub name: &'static str,
     pub args: Value,
-    pub reply: oneshot::Sender<Result<Value, Value>>,
+    pub scope: Option<Arc<Scope>>,
+    pub reply: Reply,
 }
 
 pub(crate) enum Event {
@@ -37,19 +55,30 @@ pub(crate) enum Event {
 struct Budget {
     calls: AtomicUsize,
     pending: AtomicUsize,
+    workflows: AtomicUsize,
 }
 
 impl Budget {
-    fn function(self: &Arc<Self>, name: &'static str, tx: mpsc::Sender<Call>) -> HostValue {
+    fn function(
+        self: &Arc<Self>,
+        name: &'static str,
+        tx: mpsc::Sender<Call>,
+        scope: Option<Arc<Scope>>,
+    ) -> HostValue {
         let budget = self.clone();
         HostFunction::new(move |args, _| {
             let fail =
                 |message: &str| Returned::Now(Err(HostValue::from(format!("{name}: {message}"))));
-            if budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
-                return fail("4096 calls per script");
-            }
-            if budget.pending.load(Ordering::Relaxed) >= PENDING {
-                return fail("at most 64 outstanding calls. Await earlier work first.");
+            // Closing a group must work even if every tool slot is
+            // occupied. Each open handle reserves one control message.
+            let control = name == "close";
+            if !control {
+                if budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
+                    return fail("4096 calls per script");
+                }
+                if budget.pending.load(Ordering::Relaxed) >= PENDING {
+                    return fail("at most 64 outstanding calls. Await earlier work first.");
+                }
             }
             let args = match args.as_slice() {
                 [] => json!({}),
@@ -59,22 +88,110 @@ impl Budget {
             if args.to_string().len() > SOURCE_BYTES {
                 return fail("arguments exceed 128 KiB");
             }
+            if let Some(scope) = &scope {
+                // Close synchronously. A stop issued before yielding must
+                // also exclude requests already waiting in the Rust queue.
+                if scope.closed() {
+                    return fail("workflow is closed");
+                }
+                if control {
+                    scope.closed.store(true, Ordering::Release);
+                    // A fully awaited callback owns no running or queued
+                    // work. It can finish while another group's foreground
+                    // call still borrows the host, even during a question.
+                    if scope.pending.load(Ordering::Acquire) == 0 {
+                        return Returned::Now(Ok(HostValue::Bool(false)));
+                    }
+                } else {
+                    scope.pending.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             // Enqueue in JS invocation order. Only the owning host can
             // dispatch, and it polls script completion before queued work.
             let (reply, rx) = oneshot::channel();
-            if tx.try_send(Call { name, args, reply }).is_err() {
+            if tx
+                .try_send(Call {
+                    name,
+                    args,
+                    reply,
+                    scope: scope.clone(),
+                })
+                .is_err()
+            {
                 return Returned::Now(Err(HostValue::Interrupt));
             }
             let budget = budget.clone();
-            budget.pending.fetch_add(1, Ordering::Relaxed);
+            let scope = scope.clone();
+            if !control {
+                budget.pending.fetch_add(1, Ordering::Relaxed);
+            }
             Returned::Pending(Box::pin(async move {
                 let receipt = rx.await.map_err(|_| HostValue::Interrupt)?;
+                if control {
+                    return Ok(HostValue::Bool(true));
+                }
                 budget.pending.fetch_sub(1, Ordering::Relaxed);
+                if let Some(scope) = scope {
+                    scope.pending.fetch_sub(1, Ordering::Release);
+                }
                 receipt
                     .as_ref()
                     .map(HostValue::from_json)
                     .map_err(HostValue::from_json)
             }))
+        })
+        .into()
+    }
+
+    fn methods(
+        self: &Arc<Self>,
+        tools: &[&'static str],
+        tx: &mpsc::Sender<Call>,
+        scope: Option<Arc<Scope>>,
+    ) -> HostValue {
+        HostValue::object(
+            tools
+                .iter()
+                .map(|&name| (name, self.function(name, tx.clone(), scope.clone()))),
+        )
+    }
+
+    fn workflows(
+        self: &Arc<Self>,
+        tools: Vec<&'static str>,
+        tx: mpsc::Sender<Call>,
+        slots: usize,
+    ) -> HostValue {
+        let budget = self.clone();
+        HostFunction::new(move |_, _| {
+            if budget.workflows.load(Ordering::Relaxed) >= PENDING {
+                return Err(HostValue::from("Await or stop an earlier workflow first."));
+            }
+            budget.workflows.fetch_add(1, Ordering::Relaxed);
+            let group = Arc::new(Scope::default());
+            let shared = budget.clone();
+            let claimed = AtomicBool::new(false);
+            let finished = group.clone();
+            // A callback may finish before the main body returns. Count
+            // its handle until wait or stop actually receives the result.
+            let claim = HostFunction::new(move |_, _| {
+                if finished.closed() && !claimed.swap(true, Ordering::Relaxed) {
+                    shared.workflows.fetch_sub(1, Ordering::Relaxed);
+                }
+                HostValue::Undefined
+            });
+            Ok(HostValue::object([
+                ("tools", budget.methods(&tools, &tx, Some(group.clone()))),
+                (
+                    "agent",
+                    budget.function("agent", tx.clone(), Some(group.clone())),
+                ),
+                ("close", budget.function("close", tx.clone(), Some(group))),
+                ("claim", claim.into()),
+                // Leave capacity for independent calls and stop messages.
+                // Rust still admits each agent against the shared limit.
+                ("width", HostValue::from(slots.min(PENDING / 2) as f64)),
+            ]))
         })
         .into()
     }
@@ -87,21 +204,37 @@ pub(crate) struct Script {
 
 impl Script {
     pub fn new(code: String, args: Value, tools: Vec<&'static str>) -> Result<Self> {
+        Self::with_workflows(code, args, tools, 0)
+    }
+
+    pub fn with_workflows(
+        mut code: String,
+        args: Value,
+        tools: Vec<&'static str>,
+        slots: usize,
+    ) -> Result<Self> {
         ensure!(!code.trim().is_empty(), "empty script");
         ensure!(code.len() <= SOURCE_BYTES, "script exceeds 128 KiB");
         ensure!(
             args.to_string().len() <= SOURCE_BYTES,
             "args exceed 128 KiB"
         );
-        let (tx, rx) = mpsc::channel(PENDING);
+        let (tx, rx) = mpsc::channel(PENDING * 2);
         let budget = Arc::new(Budget::default());
         let functions = budget.clone();
+        let lines = code.lines().count() as u32;
+        if slots > 0 {
+            // The helper is a hoisted declaration. Appending it leaves
+            // every user line and column unchanged, including line one.
+            code.push('\n');
+            code.push_str(WORKFLOW);
+        }
         let runtime = Runtime::make()
             // Psychoscript moves sustained computation to its worker and
             // suspends while waiting on Rust. Keep the desktop listener
             // responsive even if the program never calls the host.
             .limits(Limits {
-                max_source_bytes: Some(SOURCE_BYTES),
+                max_source_bytes: Some(SOURCE_BYTES + WORKFLOW.len() + 1),
                 max_heap_bytes: Some(32 << 20),
                 max_output_bytes: Some(4096),
                 max_result_bytes: Some(60 << 10),
@@ -111,15 +244,24 @@ impl Script {
                 slice_ms: Some(1500),
                 ..Limits::default()
             })
+            .program_lines(1, lines)
             .globals(move |_| {
-                let methods = tools
-                    .iter()
-                    .map(|&name| (name, functions.function(name, tx.clone())));
-                [
-                    ("tools", HostValue::object(methods)),
+                let mut names = tools.clone();
+                if slots > 0 {
+                    names.extend(["subagent", "wait", "stop"]);
+                }
+                let mut globals = vec![
+                    ("tools", functions.methods(&names, &tx, None)),
                     ("args", HostValue::from_json(&args)),
                     ("require", HostValue::Undefined),
-                ]
+                ];
+                if slots > 0 {
+                    globals.push((
+                        "__openWorkflow",
+                        functions.workflows(tools.clone(), tx.clone(), slots),
+                    ));
+                }
+                globals
             });
         let running = Box::pin(async move {
             let output = runtime
@@ -137,6 +279,10 @@ impl Script {
                     &message[..message.floor_char_boundary(message.len().min(1024))]
                 )
             })?;
+            ensure!(
+                budget.workflows.load(Ordering::Relaxed) == 0,
+                "Await handle.wait() or handle.stop() for every workflow before returning."
+            );
             ensure!(
                 budget.pending.load(Ordering::Relaxed) == 0,
                 "script finished with pending calls. Await each promise and check for partial effects before retrying."
@@ -178,6 +324,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn workflow(code: &str) -> Result<Value> {
+        let mut script = Script::with_workflows(code.into(), json!({"n":3}), vec!["read"], 2)?;
+        loop {
+            match script.next().await {
+                Event::Done(value) => return value,
+                Event::Call(call) => {
+                    let scope = call.scope.as_ref().expect("scoped operation");
+                    let value = if call.name == "close" {
+                        assert!(scope.closed());
+                        Ok(Value::Null)
+                    } else if scope.closed() {
+                        Err(json!("closed"))
+                    } else {
+                        assert!(matches!(call.name, "agent" | "read"));
+                        Ok(call.args)
+                    };
+                    let _ = call.reply.send(value);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_handles_share_lexical_values_and_preserve_order() -> Result<()> {
+        let result = workflow(
+            r#"
+            let count = 0
+            const offset = args.n
+            const handle = workflow(async w => {
+                const rows = await w.pipeline([4,3,2,1], async (n, i) => {
+                    count++
+                    return (await w.agent({task: n + offset})).task + i
+                }, n => n * 2)
+                return w.parallel([() => rows, async () => (await w.tools.read({n:8})).n])
+            })
+            const one = await handle.wait()
+            const two = await handle.wait()
+            return [one, two, count]
+        "#,
+        )
+        .await?;
+        assert_eq!(
+            result,
+            json!([[[14, 14, 14, 14], 8], [[14, 14, 14, 14], 8], 4])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workflows_close_on_stop_failure_and_early_return() -> Result<()> {
+        assert_eq!(
+            workflow(
+                r#"
+            let saved
+            const h = workflow(async w => {
+                saved = w.tools.read
+                return await w.agent({task:1})
+            })
+            const cancelled = await h.stop()
+            let denied = false
+            try { await saved({}) } catch (e) { denied = true }
+            return [cancelled.status, (await h.wait()).status, denied]
+        "#
+            )
+            .await?,
+            json!(["cancelled", "cancelled", true])
+        );
+        assert_eq!(
+            workflow(
+                r#"
+            const h = workflow(async w => { throw new Error("test") })
+            try { await h.wait() } catch (e) { return e.message }
+        "#
+            )
+            .await?,
+            "test"
+        );
+        let error = workflow("workflow(async w => 7); return 1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("handle.wait"), "{error}");
+        assert_eq!(
+            workflow(
+                r#"
+            const h = workflow(async w => new Promise(() => {}))
+            const result = h.wait()
+            await h.stop()
+            return (await result).status
+        "#
+            )
+            .await?,
+            "cancelled"
+        );
+        let error = workflow(
+            r#"
+            const h = workflow(async w => { w.agent({task:3}); return "incomplete" })
+            return await h.wait()
+        "#,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Await every workflow"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_does_not_starve_workflow_stop() -> Result<()> {
+        let value = workflow(
+            r#"
+            const h = workflow(async w => Promise.all(
+                Array.from({length:64}, (_, i) => w.agent({task:i}))
+            ))
+            return (await h.stop()).status
+        "#,
+        )
+        .await?;
+        assert_eq!(value, "cancelled");
+        Ok(())
     }
 
     #[tokio::test]

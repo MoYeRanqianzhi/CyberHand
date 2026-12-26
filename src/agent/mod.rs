@@ -177,6 +177,9 @@ struct Environment {
     // Every host runs on the same LocalSet. Checking and reserving a slot
     // never yields, even when siblings delegate in the same model turn.
     active_subagents: Cell<usize>,
+    // Only the main Harness script can queue work. A descendant or
+    // another background child releasing a slot must also wake it.
+    subagent_available: Notify,
     desktop_queue: Rc<desktop::Queue>,
     mcp_retirement: mcp::Retirement,
     // One physical pointer per request, including its children. Each host
@@ -260,6 +263,9 @@ struct Host {
     prefix: Option<conversation::Prefix>,
     output: Option<PathBuf>,
     jobs: BTreeMap<String, children::Job>,
+    // Tasks launched during a foreground script are nested under its
+    // control handle. A child host uses its own branch as usual.
+    script_context: Option<run::Foreground>,
     guidance: Option<String>,
     inbox: Option<mpsc::Receiver<String>>,
     images: bool,
@@ -308,6 +314,7 @@ impl Host {
             prefix: None,
             output: None,
             jobs: BTreeMap::new(),
+            script_context: None,
             guidance: None,
             inbox: None,
             mcp: BTreeMap::new(),
@@ -348,6 +355,7 @@ impl Host {
     // child jobs are not replayable. Consult the last durable child receipt.
     fn recover_jobs(&mut self) -> Result<()> {
         let mut ids = BTreeSet::new();
+        let mut scripted = BTreeSet::new();
         let mut tasks = BTreeMap::new();
         if let Some(active) = self
             .log
@@ -379,9 +387,13 @@ impl Host {
             if let Some(id) = event.details["child"].as_str() {
                 if event.role == "child_start" {
                     ids.insert(id.to_string());
+                    if event.details["run"].is_string() {
+                        scripted.insert(id.to_owned());
+                    }
                 }
                 if event.role == "child_result" {
                     ids.remove(id);
+                    scripted.remove(id);
                 }
             }
         }
@@ -397,6 +409,16 @@ impl Host {
             )?;
         }
         for id in ids {
+            // A dropped interpreter has no continuation to receive a
+            // report. Never reintroduce its intermediate text on resume.
+            if scripted.contains(&id) {
+                self.log.record_event(
+                    "child_result",
+                    &format!("Script interrupted. Inspect subagent session {id} before retrying."),
+                    json!({"child":id,"status":"interrupted"}),
+                )?;
+                continue;
+            }
             // Never attach another parent's report on the strength of
             // an ID alone. A missing child log must not make the parent
             // conversation impossible to open or authorize a replay.
@@ -885,7 +907,9 @@ impl Runtime for Host {
         self.log
             .record_event("tools", &text, json!({"batch_id":id}))?;
         for e in &self.log.history[start..] {
-            if matches!(e.role.as_str(), "child_result" | "child_start") {
+            if matches!(e.role.as_str(), "child_result" | "child_start")
+                && e.details["run"].is_null()
+            {
                 evidence.push_str(&format!("\n{}: {}", e.role, e.text));
             }
         }
@@ -1093,6 +1117,7 @@ async fn run_request(
         desktop_started: Notify::new(),
         registry: ui.as_ref().map(interaction::Interaction::registry),
         active_subagents: Cell::new(0),
+        subagent_available: Notify::new(),
         desktop_queue: Rc::default(),
         mcp_retirement: mcp::Retirement::default(),
         computer,
@@ -1189,7 +1214,7 @@ async fn run_request(
         }
         return result;
     }
-    let had_jobs = !host.jobs.is_empty();
+    let had_jobs = !host.jobs.is_empty() || host.script_context.is_some();
     host.jobs.clear();
     if is_duplex {
         // Ending a call is an ordinary completion. Never generate a

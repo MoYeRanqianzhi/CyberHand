@@ -60,7 +60,13 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
     let mut events = log
         .history
         .iter()
-        .filter(|e| e.role != "presentation")
+        // Intermediate script jobs have their own journals. Replaying
+        // thousands of lifecycle events would bury the selected result.
+        .filter(|e| {
+            e.role != "presentation"
+                && !(matches!(e.role.as_str(), "child_start" | "child_result")
+                    && e.details["run"].is_string())
+        })
         .peekable();
     while let Some(event) = events.next() {
         // Either marker requires a verified recording. The display

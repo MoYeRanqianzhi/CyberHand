@@ -236,6 +236,9 @@ pub enum Event {
         accept: oneshot::Sender<Result<()>>,
     },
     Present(Box<Presentation>),
+    /// A script or one of its workflows abandoned a presentation. The
+    /// request stays open and can issue another question immediately.
+    PresentationCancelled,
     /// Input leases have been released. Do not wait for the closing model
     /// response before dismissing an outstanding question or stopping audio.
     Stopped,
@@ -763,6 +766,14 @@ impl Host {
             .as_mut()
             .and_then(|ui| ui.presentation.take())
         {
+            // Revoke the reply before notifying the window thread. A
+            // reply already in the channel is still a valid user event.
+            pending.reply.close();
+            if !self.env.user_stopped()
+                && let Some(ui) = &self.interaction
+            {
+                let _ = (ui.post)(Event::PresentationCancelled);
+            }
             pending.drain(&mut self.log)?;
             // Stopping only a script leaves the interactive request open.
             // Its interrupted question must release the sharing pause.

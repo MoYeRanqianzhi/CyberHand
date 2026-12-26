@@ -796,6 +796,9 @@ impl App {
                     self.present(events, *presentation)?;
                 }
             }
+            Signal::Interaction(interaction::Event::PresentationCancelled) => {
+                self.cancel_presentation()?;
+            }
             Signal::Interaction(interaction::Event::Stopped) => {
                 let admitted = run.admitted;
                 if !admitted {

@@ -248,10 +248,7 @@ impl Peer {
         cyberhand::agent::interaction::Control,
         impl Future<Output = Result<Value>> + use<>,
     )> {
-        use cyberhand::agent::{
-            self, Message, Part,
-            interaction::{Answer, Event, Interaction},
-        };
+        use cyberhand::agent::interaction::{Answer, Event, Interaction};
         let (control, ui) = Interaction::new(false, |event| {
             match event {
                 Event::Ready { accept, .. } => accept.send(Ok(())).unwrap(),
@@ -259,12 +256,19 @@ impl Peer {
                     assert_eq!(item.card.as_ref().unwrap().text, "filtered 2");
                     let _ = item.reply.send(Ok(Answer::Choice(0)));
                 }
-                Event::Stopped => {}
+                Event::PresentationCancelled | Event::Stopped => {}
             }
             Ok(())
         });
+        Ok((control, self.harness_request(ui)?))
+    }
+    fn harness_request(
+        &self,
+        ui: cyberhand::agent::interaction::Interaction,
+    ) -> Result<impl Future<Output = Result<Value>> + use<>> {
+        use cyberhand::agent::{self, Message, Part};
         let home = self.root.path();
-        let run = agent::run_interactive(
+        Ok(agent::run_interactive(
             home.to_owned(),
             cyberhand::config::Config::read(home)?,
             Default::default(),
@@ -275,8 +279,7 @@ impl Peer {
                 }],
             },
             ui.with_harness_skill(),
-        );
-        Ok((control, run))
+        ))
     }
     async fn start(&self, args: &[&str], input: Option<Value>) -> Result<Child> {
         self.start_in("workspace", args, input).await
@@ -489,6 +492,446 @@ async fn harness_run_can_be_stopped_while_js_is_computing() -> Result<()> {
         assert!(!workspace.join("late").exists());
         assert!(control.tasks().is_empty());
         next.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_workflow_pipelines_dynamic_reviews_and_keeps_reports_private() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":2}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let request = peer.request().await?;
+        let source = r#"
+            const prefix = "seed-"
+            const h = workflow(async w => {
+                const rows = await w.pipeline(args.items,
+                    key => w.agent({task:prefix+key}),
+                    async report => {
+                        if (report.message.startsWith("review:")) {
+                            return (await w.agent({task:report.message})).message
+                        }
+                        return report.message.slice(0,1)
+                    })
+                await w.tools.write({path:"order.txt", content:rows.join("")})
+                return rows
+            })
+            return await h.wait()
+        "#;
+        request
+            .calls(&[("run", json!({"code":source,"args":{"items":["A","B","C"]}}))])
+            .await?;
+        let (mut slow, mut fast) = (peer.request().await?, peer.request().await?);
+        if fast.body.to_string().contains("seed-A") {
+            std::mem::swap(&mut slow, &mut fast);
+        }
+        assert!(slow.body.to_string().contains("seed-A"));
+        assert!(fast.body.to_string().contains("seed-B"));
+        assert!(!fast.has("run") && !slow.has("run"));
+        let tasks = control.tasks();
+        let script = tasks.iter().find(|t| t.tool == "run").unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|t| t.parent.as_ref() == Some(&script.id))
+                .count(),
+            2
+        );
+        // B's result supplies a new task. Neither its review nor C
+        // should have to wait for the first lane to finish A.
+        fast.handoff("review:private-finding").await?;
+        let review = peer.request().await?;
+        assert!(review.body.to_string().contains("review:private-finding"));
+        review.handoff("B").await?;
+        let third = peer.request().await?;
+        assert!(third.body.to_string().contains("seed-C"));
+        third.handoff("C-private-note").await?;
+        slow.handoff("A-private-note").await?;
+        let parent = peer.request().await?;
+        let out = parent.last()?;
+        assert_eq!(out["result"], json!(["A", "B", "C"]), "{out}");
+        assert_eq!(out["calls"], 5);
+        assert_eq!(
+            fs::read_to_string(parent.workspace().join("order.txt"))?,
+            "ABC"
+        );
+        assert!(control.tasks().is_empty());
+        let wire = parent.body.to_string();
+        assert!(!wire.contains("private-finding") && !wire.contains("private-note"));
+        parent.handoff("ok").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    let log = peer.history(&result)?;
+    assert!(
+        !log.contains("private-finding")
+            && !log.contains("private-note")
+            && !log.contains("seed-A")
+    );
+    assert_eq!(log.matches(r#""role":"child_result""#).count(), 4);
+    assert_eq!(log.matches(r#""role":"child_start""#).count(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_run_individual_children_support_guidance_wait_and_resume() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":1}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let source = r#"
+            const child = await tools.subagent({action:"start",task:"individual",model:"local/limited"})
+            const sent = await tools.subagent({action:"send",id:child.id,task:"guidance-1"})
+            const first = await tools.wait({id:child.id})
+            const next = await tools.subagent({action:"start",resume:first.session,task:"recheck"})
+            const second = await tools.wait({id:next.id})
+            return [sent.status, first.status, first.session===second.session,
+                first.id!==second.id, second.message]
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":source}))])
+            .await?;
+        let mut child = peer.request().await?;
+        assert!(!child.is_main(), "{}", child.body);
+        let journal = child.journal();
+        if !child.body.to_string().contains("guidance-1") {
+            child.calls(&[("read", json!({"path":"."}))]).await?;
+            child = peer.request().await?;
+        }
+        assert!(child.body.to_string().contains("guidance-1"));
+        child.handoff("first-private-report").await?;
+        let next = peer.request().await?;
+        assert_eq!(next.journal(), journal);
+        assert_eq!(next.body["model"], "limited");
+        assert!(next.body.to_string().contains("first-private-report"));
+        next.handoff("final").await?;
+        let parent = peer.request().await?;
+        let out = parent.last()?;
+        assert_eq!(
+            out["result"],
+            json!(["queued", "done", true, true, "final"]),
+            "{out}"
+        );
+        assert!(!parent.body.to_string().contains("first-private-report"));
+        assert!(control.tasks().is_empty());
+        parent.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_workflow_stop_is_scoped_and_releases_slots() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":2}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let source = r#"
+            const first = workflow(async w => w.agent({task:"hold-one"}))
+            const second = workflow(async w => w.agent({task:"keep-two"}))
+            const queued = workflow(async w => w.agent({task:"queued-three"}))
+            const done = await second.wait()
+            const stopped = await first.stop()
+            const next = await queued.wait()
+            return [done.message, stopped.status, (await first.wait()).status, next.message]
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":source}))])
+            .await?;
+        let (mut first, mut second) = (peer.request().await?, peer.request().await?);
+        if first.body.to_string().contains("keep-two") {
+            std::mem::swap(&mut first, &mut second);
+        }
+        assert!(first.body.to_string().contains("hold-one"));
+        assert!(second.body.to_string().contains("keep-two"));
+        assert_eq!(control.tasks().len(), 3);
+        second.handoff("two").await?;
+        let third = peer.request().await?;
+        assert!(third.body.to_string().contains("queued-three"));
+        third.handoff("three").await?;
+        let next = peer.request().await?;
+        let out = next.last()?;
+        assert_eq!(
+            out["result"],
+            json!(["two", "cancelled", "cancelled", "three"]),
+            "{out}"
+        );
+        assert!(control.tasks().is_empty());
+        drop(first);
+        next.handoff("ok").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    assert!(peer.history(&result)?.contains(r#""status":"cancelled""#));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_workflow_stop_revokes_a_pending_question_and_keeps_the_request() -> Result<()> {
+    use cyberhand::agent::interaction::{Answer, Event, Interaction};
+    let peer = Peer::new().await?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (_, ui) = Interaction::new(false, move |event| {
+        match event {
+            Event::Ready { accept, .. } => accept.send(Ok(())).unwrap(),
+            other => tx.send(other).unwrap(),
+        }
+        Ok(())
+    });
+    let run = peer.harness_request(ui)?;
+    let model = async {
+        let source = r#"
+            const signal = workflow(async w => w.agent({task:"decide"}))
+            const question = workflow(async w => {
+                await w.tools.show({text:"pending", wait_for_reply:true})
+                await w.tools.write({path:"not-reached",content:"late"})
+            })
+            const answer = await signal.wait()
+            if (answer.message === "stop") await question.stop()
+            return (await tools.show({text:"still here", wait_for_reply:true})).answer
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":source}))])
+            .await?;
+        let worker = peer.request().await?;
+        let Some(Event::Present(old)) = events.recv().await else {
+            panic!("expected question")
+        };
+        assert_eq!(old.card.unwrap().text, "pending");
+        worker.handoff("stop").await?;
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::PresentationCancelled)
+        ));
+        assert!(old.reply.is_closed());
+        let Some(Event::Present(new)) = events.recv().await else {
+            panic!("expected another question")
+        };
+        assert_eq!(new.card.unwrap().text, "still here");
+        assert!(new.reply.send(Ok(Answer::Text("yes".to_owned()))).is_ok());
+        let next = peer.request().await?;
+        let out = next.last()?;
+        assert_eq!(out["result"], "yes", "{out}");
+        assert!(!next.workspace().join("not-reached").exists());
+        next.handoff("ok").await
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(run, model)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_run_queues_behind_unrelated_work_without_claiming_it() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":1}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let (parent, outside, task) = start_worker(
+            &peer,
+            peer.request().await?,
+            json!({"action":"start","task":"independent-child"}),
+        )
+        .await?;
+        let source = r#"
+            let refused = 0
+            for (const method of ["wait","stop","subagent"]) {
+                const query = method === "subagent"
+                    ? {action:"send",id:args.id,task:"wrong"} : {id:args.id}
+                try { await tools[method](query) } catch (e) { if (e.error) refused++ }
+            }
+            await tools.write({path:"queued",content:"yes"})
+            const h = workflow(async w => w.agent({task:"after-release"}))
+            return [refused, (await h.wait()).message]
+        "#;
+        let marker = parent.workspace().join("queued");
+        parent
+            .calls(&[("run", json!({"code":source,"args":{"id":task["id"]}}))])
+            .await?;
+        timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(control.tasks().len(), 2);
+        outside.handoff("outside-report").await?;
+        let worker = peer.request().await?;
+        assert!(
+            worker.body.to_string().contains("after-release"),
+            "{}",
+            worker.body
+        );
+        worker.handoff("inside-report").await?;
+        let parent = peer.request().await?;
+        let out = parent.last()?;
+        assert_eq!(out["result"], json!([3, "inside-report"]), "{out}");
+        assert!(parent.body.to_string().contains("outside-report"));
+        parent.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_run_cancellation_drains_descendants_and_drops_queued_work() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":2}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let source = r#"
+            return await workflow(async w => w.agent({task:"branch"})).wait()
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":source}))])
+            .await?;
+        let child = peer.request().await?;
+        let (child, leaf, _) =
+            start_worker(&peer, child, json!({"action":"start","task":"leaf"})).await?;
+        let tasks = control.tasks();
+        let script = tasks.iter().find(|t| t.tool == "run").unwrap();
+        assert_eq!(tasks.len(), 3);
+        control.stop_task(&script.id)?;
+        let parent = peer.request().await?;
+        assert_eq!(parent.last()?["status"], "cancelled");
+        assert!(control.tasks().is_empty());
+        // Both slots must now be reusable. Abort a new group during a
+        // pending batch and verify its last item never reached the peer.
+        let source = r#"
+            const h = workflow(async w => w.pipeline(["first","second","queued"],
+                task => w.agent({task})))
+            return await h.wait()
+        "#;
+        parent.calls(&[("run", json!({"code":source}))]).await?;
+        let (one, two) = (peer.request().await?, peer.request().await?);
+        assert!(!one.is_main() && !two.is_main());
+        let id = control
+            .tasks()
+            .into_iter()
+            .find(|t| t.tool == "run")
+            .unwrap()
+            .id;
+        control.stop_task(&id)?;
+        let parent = peer.request().await?;
+        assert!(parent.is_main());
+        assert_eq!(parent.last()?["status"], "cancelled");
+        assert!(control.tasks().is_empty());
+        drop((child, leaf, one, two));
+        parent.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_workflow_expands_a_runtime_list_past_the_promise_limit() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":3}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        // The list is generated by a child. It does not appear in the
+        // initial script or pass through the main agent between stages.
+        let code = r#"
+            const h = workflow(async w => {
+                const found = await w.agent({task:"list items"})
+                const tasks = JSON.parse(found.message)
+                const scores = await w.pipeline(tasks,
+                    task => w.agent({task}), report => Number(report.message))
+                return [scores.length, scores.reduce((a,b) => a+b, 0)]
+            })
+            return await h.wait()
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":code}))])
+            .await?;
+        let seed = peer.request().await?;
+        let tasks: Vec<_> = (0..120).map(|n| format!("private-item-{n}")).collect();
+        seed.handoff(&serde_json::to_string(&tasks)?).await?;
+        for n in 1..=120 {
+            let request = peer.request().await?;
+            assert!(
+                !request.is_main(),
+                "early completion on {n}: {:?}",
+                request.last()
+            );
+            assert!(
+                control
+                    .tasks()
+                    .iter()
+                    .filter(|t| t.tool == "subagent")
+                    .count()
+                    <= 3
+            );
+            request.handoff(&n.to_string()).await?;
+        }
+        let parent = peer.request().await?;
+        let out = parent.last()?;
+        assert_eq!(out["result"], json!([120, 7260]), "{out}");
+        assert_eq!(out["calls"], 121);
+        assert!(!parent.body.to_string().contains("private-item-"));
+        parent.handoff("ok").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    let log = peer.history(&result)?;
+    assert!(!log.contains("private-item-"));
+    assert_eq!(log.matches(r#""role":"child_result""#).count(), 121);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_run_joins_manual_stops_and_abandoned_children_on_error() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":2}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        for (ending, expected) in [
+            ("return (await tools.stop({id:held.id})).status", "ok"),
+            ("throw new Error('failed task')", "error"),
+            ("return 'forgot a child'", "error"),
+        ] {
+            let code = format!(
+                r#"
+                const held = await tools.subagent({{action:"start",task:"held"}})
+                const other = await tools.subagent({{action:"start",task:"gate"}})
+                await tools.wait({{id:other.id}})
+                {ending}
+            "#
+            );
+            let parent = peer.request().await?;
+            parent.calls(&[("run", json!({"code":code}))]).await?;
+            let (mut held, mut gate) = (peer.request().await?, peer.request().await?);
+            if held.body.to_string().contains(r#""text":"gate""#) {
+                std::mem::swap(&mut held, &mut gate);
+            }
+            assert!(gate.body.to_string().contains(r#""text":"gate""#));
+            gate.handoff("continue").await?;
+            let next = peer.request().await?;
+            let out = next.last()?;
+            assert_eq!(out["status"], expected, "{out}");
+            if expected == "ok" {
+                assert_eq!(out["result"], "cancelled");
+            } else {
+                assert!(out["error"].is_string());
+            }
+            assert!(control.tasks().is_empty());
+            drop(held);
+            next.calls(&[("read", json!({"path":"."}))]).await?;
+        }
+        peer.request().await?.handoff("ok").await
     };
     tokio::try_join!(run, model)?;
     Ok(())

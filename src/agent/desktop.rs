@@ -639,6 +639,12 @@ impl Host {
                     }
                 })?;
             env.desktop_started.notify_one();
+            // Physical jobs hold an exclusive reservation. Arm the latch
+            // before the first possible effect, so cancellation at an
+            // await also blocks the next gesture from the same turn.
+            if physical {
+                blocked.set(true);
+            }
             let result = if let Some(req) = delegation {
                 // Keep the native capture and live transport state out of every
                 // main-agent and child future when no delegation is in progress.
@@ -680,13 +686,13 @@ impl Host {
                 bail!("user_stop");
             }
             let jpeg = match result {
-                Ok(image) => image,
-                Err(error) => {
+                Ok(image) => {
                     if physical {
-                        blocked.set(true);
+                        blocked.set(false);
                     }
-                    return Ok(failure(&error, &info, delegate));
+                    image
                 }
+                Err(error) => return Ok(failure(&error, &info, delegate)),
             };
             Ok(Output {
                 data: info,
