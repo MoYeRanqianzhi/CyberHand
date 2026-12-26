@@ -145,6 +145,7 @@ async fn pin(
 
 也可用 `Computer::new(home)?.with_annotations(board.clone())` 接收 `Action::Annotate(Vec<Edit>)`。指定 `Options.session` 时用该 UUID 定位内存中的画面，不要求存在同名日志。没有指定时按桌面会话规则创建或恢复。`Board::apply` 的显示器参数为 `None` 时使用全桌面坐标，指定 ID 后使用屏内坐标。`Kind::List` 单独调用，返回图层、可见性、显示器和局部坐标。
 
+- 宿主界面通过 `board.inspect(conversation, Some("details")).await?` 一次读取会话摘要与指定图层的笔迹，包括 ID、类型、显示器、屏内起止坐标、文字和贴图尺寸，不复制图片和完整路径。传入 `None` 只取摘要。清空后总览会略去没有暂存的会话，仍可按 UUID 查询保留的撤回记录。会话不存在时返回 `None`。
 - `Move` 和 `Copy` 用 `id`、`ids` 或 `layer` 选择笔迹，`delta` 指定偏移。复制可用 `to_layer` 新建目标层。回执 `results[i].strokes` 给出原 ID 和新 ID。`Delete` 删除笔迹，重画时传 `id` 可替换原笔迹。`Erase` 只影响同一层较早的笔迹。`Undo` 和 `Redo` 在当前隔离区内工作。
 - 一批最多 256 条编辑，全部校验后显示。每个画板最多容纳 32 个隔离区，每区最多 32 层、1024 笔、32768 个点、64 步撤回与 8 次暂存。贴图采用 PNG 或 JPEG，每批文件总计最多 8 MiB，单图最多 16,777,216 像素。复制共享已解码像素。整个画板为图片保留最多 128 MiB 像素数据，解码期间可临时多用 64 MiB。空间紧张时只回收当前隔离区最旧的撤回记录，回执提供 `undo_evicted`。
 - `Board::stop_events` 可在第一次绘制前订阅用户停止通知。`safety_stop()` 使尚未完成的编辑失效，撤下所有图层并暂存持久笔迹。激光和限时笔迹不进历史。应由用户通过 `Restore` 恢复空画面。跨隔离区的 `overview()`、`stash_all()` 和 `restore_all(&stop)` 留给可信的宿主界面。Wayland 需要 layer-shell，宿主必须提供显式停止入口。

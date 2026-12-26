@@ -327,11 +327,36 @@ def exercise_harness(binary, app, env):
             time.sleep(.25)
         until(lambda: draw("list")["saved"] == 0, "menu did not restore drawing")
         assert pixel() == original and draw("--session", other, "list")["saved"] == 0
-        draw("undo")
-        assert pixel() != original
+
+        def keys(*names):
+            for name in names:
+                assert desk.focused(parent.pid, "CyberHand Harness")
+                invoke(binary, env, "--once", "--no-cursor", "press", name)
+                time.sleep(.16)
+
+        # The overview keeps the pin first after the global action. Open
+        # its layer and the newest mark, then cancel by default on Enter.
+        keys("down", "right", "right", "down", "down", "down", "right", "enter")
+        assert pixel() == original
+        keys("down", "down", "down", "enter", "down", "enter")
+        until(lambda: pixel() != original, "menu did not delete the image")
+        assert [s["id"] for s in draw("list")["layers"][0]["strokes"]] == [
+            first["results"][0]["id"], copy["results"][0]["strokes"][0]["id"]]
+        keys("left", "down", "enter")
+        until(lambda: pixel() == original, "undo did not restore the image")
+
+        # Delete the only mark in the other session. The overview forgets
+        # the empty drawing immediately, but the active page retains Undo.
+        keys("left", "up", "enter", "enter", "up", "right", "down", "enter")
+        until(lambda: [s["isolation"] for s in draw("overview")["isolations"]] == [pin],
+              "empty drawing stayed in the overview")
+        assert pixel() == original
+        keys("enter")
+        until(lambda: len(draw("overview")["isolations"]) == 2, "missing undo after the last mark")
         draw("clear")
         draw("--session", other, "clear")
-        print("Harness restored two isolations from /annotations and preserved pinned pixels")
+        assert not draw("overview")["isolations"]
+        print("Harness restored two drawings, deleted individual marks and undid the last deletion")
     finally:
         if parent.poll() is None and control("status", starting=True):
             control("quit")

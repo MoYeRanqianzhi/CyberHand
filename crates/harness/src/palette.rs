@@ -143,6 +143,9 @@ pub struct Panel {
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
     pub loading_annotations: Option<uuid::Uuid>,
+    // A drawing can change while a submenu is open. Revisit the parent
+    // by identity to fetch fresh state instead of restoring stale rows.
+    pub(super) annotation_parent: Option<crate::annotations::Action>,
     pub move_origin: Option<winit::dpi::PhysicalPosition<i32>>,
 }
 
@@ -172,6 +175,12 @@ impl Panel {
 
     pub fn is_submenu(&self) -> bool {
         matches!(self.caption, Caption::Submenu)
+    }
+
+    pub fn back(&self) -> Command {
+        self.annotation_parent
+            .clone()
+            .map_or(Command::SettingsBack, Command::Annotations)
     }
 
     // Rebuild from the active bindings instead of keeping hidden popup
@@ -844,7 +853,7 @@ impl Panel {
             return None;
         }
         if self.is_submenu() {
-            return Some(Command::SettingsBack);
+            return Some(self.back());
         }
         self.switch_scope()
     }

@@ -69,7 +69,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
-| `/annotations` | Select a drawing, manage layers, undo, redo, stash or recover ink |
+| `/annotations` | Select a drawing and layer to delete individual marks. Undo, redo, stash or recover drawings |
 | `/hide`, `/quit` | Hide with the draft intact or exit and discard it |
 | `/shows`, `/hide-shows`, `/hide-all` | Restore open cards, hide the cards or hide every window |
 | `/dismiss`, `/dismiss-all` | Close the current card or all notices |
@@ -102,7 +102,9 @@ Ask for a visible result when needed. The agent uses `show` for text, images, ta
 
 ## Screen annotations
 
-Open `/annotations`. Pick a session to hide or show layers, undo, redo, clear, stash or restore. For an interrupted task, choose **Restore available drawings** to bring back the most recent saved drawing in each empty session. A safety stop or `force-stop` withdraws ink and saves untimed marks in memory. Wait for the user before restoring. Quitting Harness releases the drawings and history.
+Open `/annotations` and pick a session and layer. Show, hide, raise, lower, clear or remove the layer. Select a mark by its coordinates, text or image size, then select **Delete**. Use Left or Esc to go back. Undo and redo belong to the session. Deleting the last mark leaves Undo available on the session page. Empty drawings without saved copies disappear from the overview.
+
+Visible ink appears in desktop screenshots and recordings, including model captures. Capturing only an application window can omit the overlay. A safety stop or `force-stop` withdraws ink and saves untimed marks in memory. Wait for the user before restoring. Choose **Restore available drawings** to recover the latest saved drawing in each empty session. Quitting Harness releases drawings and history.
 
 The running app owns a separate board from `cyberhand use`. `cyberhand-harness annotate` targets the pin by default or a temporary drawing before the first pin. Set `--session UUID` to choose another drawing. Pass `--display ID` before the operation for output-local pixels. Without it, use desktop pixels.
 
@@ -113,6 +115,7 @@ cyberhand-harness annotate image crop.jpg 130 240 --scale 2 --layer steps
 cyberhand-harness annotate copy 280 0 --layer steps --to-layer example
 cyberhand-harness annotate list
 cyberhand-harness annotate move 20 0 --id STROKE_ID
+cyberhand-harness annotate delete STROKE_ID --layer steps
 cyberhand-harness annotate undo
 cyberhand-harness glass-annotations off --temporary
 ```

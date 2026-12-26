@@ -539,6 +539,35 @@ impl Scope {
         }
     }
 
+    // Keep labels local to an explicit layer inspection. Neither the
+    // cross-session overview nor the model's list needs their contents.
+    pub fn inspect(&self, id: &str, layer: Option<&str>) -> super::Drawing {
+        let strokes = self
+            .active
+            .sheet
+            .0
+            .iter()
+            .find(|l| Some(l.name.as_str()) == layer)
+            .into_iter()
+            .flat_map(|l| &l.marks)
+            .map(|s| super::StrokeInfo {
+                id: s.id.clone(),
+                kind: s.edit.kind,
+                display: s.display.clone(),
+                // Every admitted drawing has at least one output-local
+                // point, even a text label or single tap of the eraser.
+                start: s.edit.points[0],
+                end: *s.edit.points.last().unwrap(),
+                text: s.edit.text.clone(),
+                image_size: s.image_size(),
+            })
+            .collect();
+        super::Drawing {
+            summary: self.summary(id),
+            strokes,
+        }
+    }
+
     fn describe(&self) -> Value {
         let layers = self
             .active
@@ -823,6 +852,39 @@ mod tests {
         )?;
         *scope = next;
         Ok(values.pop().unwrap())
+    }
+
+    #[test]
+    fn inspecting_a_layer_exposes_only_its_current_marks_and_keeps_stable_ids() -> Result<()> {
+        let mut scope = Scope::default();
+        run(&mut scope, json!({"type":"line","points":[[2,4],[9,10]]}))?;
+        let id = run(
+            &mut scope,
+            json!({"type":"text","layer":"labels","points":[[30,50]],"text":"Example"}),
+        )?["id"]
+            .clone();
+        run(&mut scope, json!({"type":"hide","layer":"labels"}))?;
+        let overview = scope.inspect("drawing", None);
+        assert!(overview.strokes.is_empty());
+        assert_eq!(overview.summary.layers.len(), 2);
+        let layer = scope.inspect("drawing", Some("labels"));
+        assert!(!layer.summary.layers[1].visible);
+        assert_eq!(layer.strokes.len(), 1);
+        let mark = &layer.strokes[0];
+        assert_eq!(mark.id, id);
+        assert_eq!(mark.text.as_deref(), Some("Example"));
+        assert_eq!(mark.display, "left");
+        assert_eq!(mark.start, [30, 50]);
+        assert_eq!(mark.end, mark.start);
+        assert!(run(&mut scope, json!({"type":"delete","layer":"main","id":id})).is_err());
+        run(
+            &mut scope,
+            json!({"type":"delete","layer":"labels","id":id}),
+        )?;
+        assert!(scope.inspect("drawing", Some("labels")).strokes.is_empty());
+        run(&mut scope, json!({"type":"undo"}))?;
+        assert_eq!(scope.inspect("drawing", Some("labels")).strokes[0].id, id);
+        Ok(())
     }
 
     #[test]

@@ -798,7 +798,7 @@ impl Preview {
                     Key::Named(NamedKey::Escape | NamedKey::ArrowLeft)
                         if plain && self.panel.is_submenu() =>
                     {
-                        self.request = Some(Command::SettingsBack);
+                        self.request = Some(self.panel.back());
                     }
                     Key::Named(NamedKey::Escape) => {
                         self.panel = Panel::default();
@@ -816,6 +816,11 @@ impl Preview {
                                     | Command::Microphones
                                     | Command::UserVoice
                                     | Command::Providers
+                                    | Command::Annotations(
+                                        annotations::Action::Open(_)
+                                            | annotations::Action::Layer(..)
+                                            | annotations::Action::Mark(..)
+                                    )
                             )
                         ) {
                             self.choose();

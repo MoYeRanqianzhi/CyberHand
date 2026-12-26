@@ -104,6 +104,25 @@ pub struct LayerInfo {
     pub strokes: usize,
 }
 
+/// One drawing and the marks in the layer selected by the user. The
+/// overview and details describe the same instant, even during edits.
+pub struct Drawing {
+    pub summary: Isolation,
+    pub strokes: Vec<StrokeInfo>,
+}
+
+/// Identifying details for a local editor. A menu should not have to
+/// hold image allocations or thousands of path vertices to delete a mark.
+pub struct StrokeInfo {
+    pub id: String,
+    pub kind: Kind,
+    pub display: String,
+    pub start: Point,
+    pub end: Point,
+    pub text: Option<String>,
+    pub image_size: Option<Point>,
+}
+
 enum Command {
     Apply {
         isolation: String,
@@ -114,6 +133,11 @@ enum Command {
     RestoreAll(Stop),
     StashAll,
     Overview(oneshot::Sender<Vec<Isolation>>),
+    Inspect {
+        isolation: String,
+        layer: Option<String>,
+        reply: oneshot::Sender<Option<Drawing>>,
+    },
     Style(Option<Painter>),
     Capture,
 }
@@ -393,6 +417,26 @@ impl Board {
         Ok(rx.await?)
     }
 
+    /// Inspect a specific drawing for a trusted local UI. Omit the layer
+    /// to get only the summary, including undo/redo after the last mark
+    /// disappears. Unknown sessions return None without starting a worker.
+    pub async fn inspect(&self, isolation: &str, layer: Option<&str>) -> Result<Option<Drawing>> {
+        let (tx, rx) = oneshot::channel();
+        let queued = {
+            let c = self.0.lock().unwrap();
+            let Some(worker) = &c.worker else {
+                return Ok(None);
+            };
+            worker.send(Command::Inspect {
+                isolation: isolation.into(),
+                layer: layer.map(str::to_owned),
+                reply: tx,
+            })?
+        };
+        queued.await.context("annotation renderer stopped")??;
+        Ok(rx.await?)
+    }
+
     /// Withdraw all drawings without interrupting the running agent. Unlike
     /// a safety stop, this is ordered with ordinary edits on the same queue.
     pub async fn stash_all(&self) -> Result<Value> {
@@ -633,6 +677,19 @@ impl Engine {
             let _ = reply.send(drawings);
             return Ok(Value::Null);
         }
+        if let Command::Inspect {
+            isolation,
+            layer,
+            reply,
+        } = cmd
+        {
+            let drawing = self
+                .scopes
+                .get(&isolation)
+                .map(|scope| scope.inspect(&isolation, layer.as_deref()));
+            let _ = reply.send(drawing);
+            return Ok(Value::Null);
+        }
         let mut results = Vec::new();
         let mut result = json!({});
         // Shallow snapshots make the display commit reversible. In particular
@@ -649,7 +706,7 @@ impl Engine {
                 }
                 result["stashed"] = json!(count);
             }
-            Command::Capture | Command::Overview(_) => unreachable!(),
+            Command::Capture | Command::Overview(_) | Command::Inspect { .. } => unreachable!(),
             Command::Style(painter) => {
                 self.painter = painter;
                 self.started = Instant::now();
