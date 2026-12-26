@@ -622,7 +622,9 @@ def exercise():
                         server.released = threading.Event()
                         if case != "lines":
                             api = case if case in ("openai-responses", "anthropic-messages") else "openai-completions"
-                            config["models"]["test"] = dict(model="test", api=api,
+                            # These native endpoints receive one screenshot
+                            # before the stop. Declare that capability explicitly.
+                            config["models"]["test"] = dict(model="test", api=api, input=["text", "image"],
                                 base_url=f"http://127.0.0.1:{server.server_port}/v1")
                         profile.write_text(json.dumps(config))
                         before = set(server.root.glob("*.jsonl"))

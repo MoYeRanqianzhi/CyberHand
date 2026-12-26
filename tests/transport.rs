@@ -954,7 +954,12 @@ async fn native_observation_barrier_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let model = json!({"model":"test","base_url":format!("http://{}/v1",server.local_addr()?)});
+    // This native endpoint takes the JPEG requested by the screenshot
+    // tool. Its HTTP address alone does not advertise image input.
+    let model = json!({
+        "model":"test", "input":["text","image"],
+        "base_url":format!("http://{}/v1",server.local_addr()?)
+    });
     let peer = async {
         let (mut socket, _) = request(&server).await?;
         let batch = [
@@ -3118,7 +3123,11 @@ async fn stopped_transports_and_parent_routing() -> Result<()> {
             ensure!(out["usage"]["input_tokens"] == 19 && out["usage"]["output_tokens"] == 2);
         }
     }
-    let model = json!({"model":"test","base_url":format!("http://{addr}/v1")});
+    // On-demand coordinate work still requires a visual deployment even
+    // when the stop shortcut arrives before the first screenshot.
+    let model = json!({
+        "model":"test", "input":["text","image"], "base_url":format!("http://{addr}/v1")
+    });
     fs::write(
         home.path().join("config.json"),
         json!({"default":"test","models":{"test":model}}).to_string(),
