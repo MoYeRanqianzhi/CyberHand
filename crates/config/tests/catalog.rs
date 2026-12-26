@@ -7,6 +7,41 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn configuration_keys_are_unique_in_each_object_before_maps_are_built() -> Result<()> {
+    let dir = tempdir()?;
+    let models = dir.path().join("models.jsonc");
+    for duplicate in [
+        r#"{"providers":{"lab":{}, "l\u0061b":{}}}"#,
+        r#"{"providers":{"lab":{"models":[{"id":"a", "id" /* note */ : "b"}]}}}"#,
+        r#"{"providers":{"lab":{"models":[{"id":"a", "web_search":true, "web_search":false}]}}}"#,
+    ] {
+        fs::write(&models, format!("\u{feff}// header\n{duplicate}"))?;
+        let err = Config::read(dir.path()).err().expect("duplicate key");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("models") && message.contains("duplicate"),
+            "{message}"
+        );
+        assert!(
+            message.contains("line 2") && message.contains("column"),
+            "{message}"
+        );
+    }
+    fs::write(
+        &models,
+        r#"{"providers":{"lab":{"models":[{"id":"a"},{"id":"b"}]}}}"#,
+    )?;
+    assert_eq!(Config::read(dir.path())?.models.len(), 2);
+    fs::write(
+        dir.path().join("auth.json"),
+        r#"{"private-key":"a", "private-key":"b"}"#,
+    )?;
+    let err = cyberhand_config::read_jsonc::<serde_json::Value>(dir.path(), "auth").unwrap_err();
+    assert!(!format!("{err:#}").contains("private-key"));
+    Ok(())
+}
+
+#[test]
 fn an_empty_or_partial_catalog_never_invents_deployments() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

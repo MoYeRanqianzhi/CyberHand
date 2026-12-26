@@ -206,6 +206,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn opening_and_editing_reject_the_same_ambiguous_catalog() {
+        let src = r#"{"providers":{"lab":{"base_url":"old", "base_\u0075rl":"new"}}}"#;
+        assert!(parse(src).is_err());
+        assert!(edit(src, &json!({"providers":{}})).is_err());
+    }
+
+    #[test]
     fn nested_changes_keep_bom_comments_escape_sequences_and_neighbor_models() -> Result<()> {
         let src = "\u{feff}{\r\n  // top\r\n  \"providers\": { \"lab\": {\"models\":[{\"id\":\"a\"}, /* keep */ {\"id\":\"b\", \"cost\": {\"input\":1, // price\r\n \"output\":2}}, {\"id\":\"c\\u002fd\"},],},},}\r\n";
         let mut v = parse(src)?;

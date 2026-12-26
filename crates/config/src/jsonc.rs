@@ -2,7 +2,7 @@
 //! commas are extensions. Replace them in place to preserve error locations.
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
-use std::{fs, io::ErrorKind, path::Path};
+use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 /// An explicit .jsonc file and its .json spelling must never silently mask
 /// one another. In particular, the same cursor policy must apply everywhere.
@@ -31,7 +31,7 @@ pub fn read<T: DeserializeOwned + Default>(home: &Path, name: &str) -> Result<T>
     } else {
         &mut data
     };
-    clean(bytes).with_context(|| format!("invalid {name} configuration"))?;
+    clean(bytes).map_err(|err| anyhow::anyhow!("invalid {name} configuration: {err}"))?;
     serde_json::from_slice(bytes).map_err(|err| {
         // Schema errors may contain the literal value that failed validation.
         // Never echo a credential, even when the file has the wrong shape.
@@ -50,11 +50,15 @@ pub fn read<T: DeserializeOwned + Default>(home: &Path, name: &str) -> Result<T>
 /// Replace comments and trailing commas with spaces in UTF-8 JSONC
 /// without a BOM. Byte offsets still address the original source, so an
 /// editor can update one setting without serializing the whole file.
+/// Reject duplicate object keys here, before a map or JSON value can
+/// discard one definition and make an ambiguous edit look valid.
 /// The result still needs to be parsed and validated as JSON.
 pub fn clean(bytes: &mut [u8]) -> Result<()> {
     let mut i = 0;
     let mut previous = None;
     let mut trailing = None;
+    let mut objects = Vec::new();
+    let mut string_start = 0;
     while i < bytes.len() {
         let c = bytes[i];
         match c {
@@ -90,12 +94,33 @@ pub fn clean(bytes: &mut [u8]) -> Result<()> {
             }
             b'"' => {
                 // Escaped quotes cannot open a comment in a URL or a note.
+                string_start = i;
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'"' {
                     i += if bytes[i] == b'\\' { 2 } else { 1 };
                 }
             }
+            b'{' => objects.push(HashSet::new()),
+            b':' if previous == Some(b'"') => {
+                // Only a key is followed by a colon. Decode its escapes
+                // with the same parser as the schema, without copying
+                // string values such as credentials or audio samples.
+                // Leave malformed tokens to the normal JSON diagnostic.
+                if let Some(keys) = objects.last_mut()
+                    && let Ok(key) = serde_json::from_slice::<String>(&bytes[string_start..i])
+                    && !keys.insert(key)
+                {
+                    // Even key names can contain pasted credentials.
+                    let prefix = &bytes[..string_start];
+                    let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
+                    let column = 1 + prefix.iter().rev().take_while(|&&b| b != b'\n').count();
+                    bail!("duplicate object key at line {line}, column {column}");
+                }
+            }
             b']' | b'}' => {
+                if c == b'}' {
+                    objects.pop();
+                }
                 if let Some(index) = trailing {
                     bytes[index] = b' ';
                 }
