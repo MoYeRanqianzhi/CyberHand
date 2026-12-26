@@ -250,6 +250,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | `write`、`edit` | 在文件权限范围内创建或覆盖文本文件，或替换唯一匹配的文本 |
 | `shell` | 在会话工作目录用所选解释器执行命令。前台和后台默认都在 60 秒后超时，长命令可显式给出 `timeout_s`，范围为 1 至 4294967295 秒 |
 | `subagent` | 用 `start` 分派任务，可以指定模型，或用 `resume` 续接子会话；用 `send` 向运行中的子代理追加指示。子代理也能继续分派 |
+| [`run`](run.md) | 仅 Harness 普通交互任务的主模型可用。在脚本中调用前台工具、筛选数据，按中间结果调度子代理 |
 | `wait` | 不带参数。任一后台任务或子代理结束时，返回其 ID 和结果；没有未收取的任务时立即返回 `idle` |
 | `stop` | 用 `id` 停止当前模型发起的任务及其后代 |
 | `websearch`、`webfetch`、`mcp` | 按配置检索、读取网页或调用外部工具，见[搜索、MCP 与 Skill](#搜索mcp-与-skill) |
@@ -262,7 +263,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 ### 子代理与后台任务
 
-在 `config.json` 中用 `{"agent":{"max_subagents":4}}` 设置每次请求的子代理并发上限。所有层级共享名额，默认 4 个，主代理不占名额；设为 `0` 会关闭 `subagent`。名额用完时，新的分派立即返回提示。各层只能管理自己启动的任务，停止一个子代理会一并停止它的所有后代，其他分支继续运行。
+每次请求的[子代理并发上限](configuration.md#agent)由所有层级共享，主代理不占名额。名额用完时，`subagent` 立即返回提示，[动态工作流](run.md#动态工作流)里的 `w.agent` 会排队等待。各层只能管理自己启动的任务，停止一个子代理会一并停止它的所有后代，其他分支继续运行。
 
 子代理启动后返回本次任务的 `id`、跨任务保留的会话 ID `session` 和 JSONL 绝对路径 `session_log`。例如父代理分派核对账单的任务之后，可以这样继续：
 
@@ -275,7 +276,9 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 `resume` 只接受当前会话直接创建的子会话；运行中重复恢复会报错，并指出应使用的任务 ID。续接时，工作目录、历史和桌面指针记录都会保留，默认沿用子代理上次的模型和推理强度，也可以用 `model` 改选。文件、Shell 和 MCP 设置以本次配置为准。每次启动都会分配新的任务 ID，旧 ID 无法停止新任务。子代理独立更新运行状态、重试和压缩，最后通过 `handoff` 把报告交给父代理。
 
-**后台执行**　每次 `shell`、`computer_use`、`computer_exec` 调用都有独立的任务 ID。默认等待调用完成；设置 `"background": true` 时先返回 `id` 和 `running`，模型可以接着处理其他工作。子代理启动后始终在后台运行。模型无需轮询：任务结束后，会在两轮推理之间自动收到一次报告；主动调用 `wait({})` 时，最先完成的任务通过工具返回。任务失败或超时同样会唤醒等待。结束前须收齐报告，或者停止剩余任务。
+**后台执行**　每次 `shell`、`computer_use`、`computer_exec` 调用都有独立的任务 ID。默认等待调用完成，设置 `"background": true` 时先返回 `id` 和 `running`，模型可以接着处理其他工作。模型直接启动的子代理始终在后台运行。任务结束后，模型会在两轮推理之间自动收到一次报告。主动调用 `wait({})` 时，最先完成的任务通过工具返回。任务失败或超时同样会唤醒等待。结束前须收齐报告，或者停止剩余任务。
+
+**脚本内的任务**　Harness `run` 内的桌面调用只在前台执行。脚本用 [`tools.wait({id})`](run.md#单独管理子代理) 等待指定的子代理，用 `w.agent` 直接等待工作流中的报告。报告交给脚本处理，主模型收到脚本选出的结果，原有后台任务照常交付。
 
 例如，模型可以调用 `shell({"command":"cargo test","background":true,"timeout_s":1800})`，在测试期间读取文件，再调用 `wait({})`。如需取消，向 `stop` 传入 `{"id":"启动时返回的任务 ID"}`。任务 ID 只属于发起它的模型和本次运行；恢复会话不会重启后台进程，桌面会话 ID 也不能用来停止某一次操作。在 Windows 与 X11 上，双击 Esc 仍会停止整组桌面任务。
 
@@ -289,7 +292,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 `agent --session <UUID>`、`agent --continue` 和 `CYBERHAND_SESSION` 用于选择主会话。主会话保存在 `agent/sessions/`，子任务保存在 `agent/children/sessions/`。结果中的 `session` 是主会话 ID，`pointers` 把用过的指针名映射到桌面任务 ID，`desktop_session` 对应其中的 `main`；这些桌面 ID 可以交给 `use --session` 或 `exec --session`。恢复会话不会重放已经发出的动作。普通附件不会随历史重新发送，需要再次查看时请重新附上。
 
-工具开始执行前会写入调用意图。进程在执行中退出时，缺少整组回执的操作可能已经生效，恢复时请先核对文件或应用状态，再决定是否重试。已经写完的子代理报告会补入主会话。Shell 命令以非零状态退出时，回执标为 `failed` 并保留 `exit_code`；命令正文和输出不写入工具日志。
+工具开始执行前会写入调用意图。进程在执行中退出时，缺少整组回执的操作可能已经生效，恢复时请先核对文件或应用状态，再决定是否重试。普通子代理已经写完的报告会补入主会话。脚本内的子代理只保留关联信息和状态，需要详情时可读取子会话日志。Shell 命令以非零状态退出时，回执标为 `failed` 并保留 `exit_code`。命令正文和输出不写入工具日志。
 
 ### 连续对话与缓存
 

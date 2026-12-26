@@ -24,7 +24,7 @@ Open the returned JPEG `path`. The default is a unique temporary file. `--output
 
 ### Receive an image in the current turn
 
-If the host supports MCP images, configure a local stdio server with the absolute CyberHand executable as `command` and `["mcp"]` as `args`. On X11 forward `DISPLAY` and `XAUTHORITY` if the client filters them. The server only offers `list_displays` and `screenshot`. It does not operate the desktop. Use `use` or `exec` for actions.
+If the host supports MCP images, configure a local stdio server with the absolute CyberHand executable as `command` and `["mcp"]` as `args`. On X11 forward `DISPLAY` and `XAUTHORITY` if the client filters them. The server only offers `list_displays` and `screenshot`. Use `use`, `run` or `exec` for actions.
 
 Call `screenshot` with `{}` for the primary screen, or `{"display":"ID","region":[120,80,640,360]}`. Read the image block directly and the JSON text block for coordinates, dimensions and the task UUID. Pass that UUID in `session` to capture again, or give it to the CLI with `--session`. Use `resume:true` only for an identified conversation. A shared host without an ID requires an explicit UUID. Avoid sending Base64 as chat text or editing an active conversation log. The host can retain images.
 
@@ -33,6 +33,25 @@ To allow simultaneous observations from different tasks, use `["mcp","--no-curso
 ### Map coordinates
 
 Full screenshots default to the primary display. Pointer actions use desktop pixels. Add the image's `origin` to the target in the original `width` and `height`. With `--display ID`, use local pixels and add only the region offset for crops. Repeat the display flag on each call. Keyboard input follows focus.
+
+## JavaScript automation
+
+Use `cyberhand run 'return (await tools.computer_use({observe:"pointer"})).data.at'` for a short script, `--file inspect.js` for UTF-8 source or `--file -` for stdin. Pass external values as JSON with `--args`. Review the code before running it. Only `tools.computer_use` and `tools.annotate` can affect the desktop. The embedded interpreter has no shell, module loader, browser Page or general file API.
+
+Get a unique window ID from `list-windows`. For example, pass `--args '{"window":"ID"}'` to this script to list its text fields.
+
+```js
+const window_id = args.window
+const result = await tools.computer_use({window_id, observe:"snapshot"})
+return result.data[0].nodes.filter(n => n.role === "textfield" && n.ref_id)
+    .map(n => ({name:n.name, ref:n.ref_id}))
+```
+
+- Await every call. Return compact JSON in `result`. Calls share one session. Keep the window selector and session when using a reference. Read back a field with `{window_id,actions:[{type:"read",ref}]}` and check `data[0].node.value`.
+- Send up to 32 ordered `actions` and an optional trailing `observe` per call. Separate accessibility operations from coordinate gestures. For example, `{actions:[{type:"click",at:[120,80]}],observe:"screenshot"}` uses primary display pixels. Supply `display` for another screen and use its local coordinates. Inspect the returned JPEG `path` before continuing.
+- Only operations that produce data add entries to the `data` array. Request `pointer` and `list-displays` separately for `data.at` and `data.displays`. These queries start no session.
+- Use `await tools.annotate({edits:[{type:"arrow",points:[[40,50],[180,90]]}]})` for temporary ink. For an image, use `screenshot:true` with the latest script screenshot. Marks disappear on exit.
+- A failed desktop call ends the script. Check `calls`, `executed`, `failed_index` and `partial` before retrying. Ctrl+C stops the script. On `reason=user_stop` wait for the user.
 
 ## Screen annotations
 

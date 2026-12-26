@@ -82,7 +82,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | `shell` | `true` | 是否提供 `shell` 工具。**开启时具有当前系统用户的全部权限。** `--no-shell` 可按次关闭 |
 | `shell_program` | `"auto"` | 可选 `auto`、`git-bash`、`pwsh`、`powershell`、`cmd`、`bash`、`sh`，或解释器的绝对路径（不附参数） |
 | `file_access` | `"full"` | `full` 允许文件工具访问当前用户有权操作的普通文件；`workspace` 把文件工具、Show 文件和普通交付限制在会话工作目录内 |
-| `max_subagents` | `4` | 每次请求中各层子代理共享的并发上限，主代理不占名额。设为 `0` 关闭 `subagent` 工具 |
+| `max_subagents` | `4` | 每次请求中各层子代理与[动态工作流](run.md#动态工作流)共享的并发上限，主代理不占名额。设为 `0` 关闭 `subagent` 和脚本里的子代理、工作流接口，保留 `run` 的前台工具 |
 | `search` | 无 | 外部搜索服务，`base_url` 与 `api_key_env` 都必填。所用模型未声明 `web_search` 时，才提供 `websearch` 工具 |
 | `fetch` | 无 | 外部网页读取服务，格式同 `search`。省略时 `webfetch` 直接读取公开网页 |
 | `mcp` | `{}` | 以服务名为键的 stdio MCP 服务，每项含 `command`（必填）、`args` 和可选的 `description` |

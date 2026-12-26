@@ -1,6 +1,6 @@
 ---
 name: cyberhand-harness
-description: Operate CyberHand Harness, the floating desktop app. Query or reload a running instance, change models and shortcuts, manage screen annotations, tasks and pinned sessions, attach files, dictate or use voice wake.
+description: Operate CyberHand Harness, the floating desktop app. Query or reload a running instance, change models and shortcuts, manage screen annotations, tasks and pinned sessions, orchestrate subagents with run and dynamic workflows, attach files, dictate or use voice wake.
 license: MIT
 ---
 
@@ -19,6 +19,7 @@ The catalog starts empty. Open [model settings](references/settings.md#providers
 | Goal | Read |
 | --- | --- |
 | Control a running instance, send, steer, stop, resume, attach files, answer questions or review model messages | [Command line and editor](references/editor.md) |
+| Call tools programmatically, filter results or schedule subagents | [Scripts and dynamic workflows](references/editor.md#scripts-and-dynamic-workflows) |
 | Draw, move, copy or recover screen annotations | [Screen annotations](references/editor.md#screen-annotations) |
 | Set defaults, pin a conversation or change shortcuts and appearance | [Settings](references/settings.md) |
 | Start a full-duplex call, send speech, dictate text, choose a microphone, manage a user voice sample or enable speech services | [Voice](references/voice.md) |

@@ -84,6 +84,32 @@ Alt+H hides all windows and pauses manual recording. During a full-duplex call i
 
 With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 
+## Scripts and dynamic workflows
+
+The main model in a regular interactive Harness task can call `run` with JavaScript in `code` and optional data in the `args` object. There is no `/run` command. Subagents, full-duplex calls and `cyberhand agent` lack this tool. The separate `cyberhand run` CLI only exposes desktop actions and ink.
+
+Use `await tools.NAME({...})` with the listed tool's arguments. Check `Object.keys(tools)` for this request. Use foreground calls and omit `background` and `live`. For example, `return (await tools.read({path:args.path})).text.length` returns the first page's length. Check `next_offset` for more. File permissions apply. There is no direct shell, MCP, module loading or nested `run`.
+
+Return selected JSON up to 60 KiB. Media still reaches the model, user answers stay in the conversation and web sources are retained. After a screenshot, let the model inspect it before further input. Catch foreground errors and check `executed`, `failed_index` and `partial` before retrying.
+
+For one child use `const {id} = await tools.subagent({action:"start",task:args.task})`. Steer it with `await tools.subagent({action:"send",id,task:args.update})`. Collect it with `await tools.wait({id})` or `await tools.stop({id})`. Use only IDs started this way in this script. To resume, start a new task with `resume` set to the report's `session`. A start fails immediately when the shared limit is full.
+
+For dynamic work, create a group with `workflow(async w => {...})`. Use `w.agent({task})` for a child that waits for a free slot and returns its report. It also accepts `model` and `resume`. Check `status` before reading `message`. For example, let a first pass decide which items need review.
+
+```js
+const files = args.files
+const review = workflow(async w => w.pipeline(files,
+    file => w.agent({task:"Check totals. Reply OK or REVIEW. File " + file}),
+    (r, i) => r.status === "done" && r.message.trim() === "REVIEW"
+        ? w.agent({task:"Independently verify totals in " + files[i]}) : r))
+const reports = await review.wait()
+return reports.map(r => ({status:r.status, message:r.message}))
+```
+
+`w.pipeline(items,...stages)` advances each item independently. Each stage takes the previous value and original index. `w.parallel([fn,fn])` runs independent zero-argument functions. Both bound concurrency and return results in input order. All children share `agent.max_subagents`. Zero hides workflow and child methods.
+
+Use `w.tools` for foreground calls that should stop with this group. Outer `tools` and other groups remain independent. Await every call and collect each handle with `await review.wait()` or `await review.stop()` before returning. Stopping a running group cancels its child trees and returns `{status:"cancelled"}`. Closures share variables. Changes already delivered can persist. Use `/tasks` and `/stop UUID` to stop one entire script and its descendants.
+
 ## Attach and answer
 
 Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.

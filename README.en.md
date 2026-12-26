@@ -57,8 +57,8 @@ cyberhand use --continue annotate clear
 
 | Mode | Entry point | What it is for | Guide |
 | --- | --- | --- | --- |
-| **CLI and MCP** | `ch use`, `ch mcp` | Gives Codex, Claude Code, Gemini CLI, OpenCode, Pi and other agents screen capture, annotations, input and control access. MCP returns screenshots straight into the current conversation. No model setup needed | [Desktop control and annotations](docs/desktop-control.md) |
-| **Harness desktop overlay** | `cyberhand-harness` (`chh`) | Stays resident and appears with Alt+X. Attach files, selections and screen snips, follow results as cards and a timeline, and talk to it with voice wake and full-duplex calls | [Harness guide](docs/harness.md) |
+| **CLI and MCP** | `ch use`, `ch run`, `ch mcp` | Codex, Claude Code, Gemini CLI, OpenCode, Pi and other agents can take individual actions or use embedded JavaScript to observe, act and check the result. MCP returns screenshots to the current conversation. No model setup needed | [Desktop control and annotations](docs/desktop-control.md)　[Scripts](docs/run.md) |
+| **Harness desktop overlay** | `cyberhand-harness` (`chh`) | Press Alt+X to attach files, selections and screen snips. The main agent can coordinate subagents through dynamic workflows. Follow results on cards and a timeline, or talk with voice wake and full-duplex calls | [Harness guide](docs/harness.md) |
 | **Delegation and the built-in agent** | `ch exec`, `ch agent` | `exec` hands a screen task to an executor model, which can take screenshots on demand, receive a stream of JPEG frames, or watch H.264 video at a target 15 FPS over Skydive. `agent` plans on its own, runs subagents and checks the results | [Built-in agent and delegation](docs/agent-and-exec.md) |
 | **In-process embedding** | Rust crate, C ABI | Use the desktop from inside your own process and borrow raw BGRA frames, with no CLI, background service or model | [Rust library](crates/computer-use/README.md)&emsp;[C and Python](crates/computer-use-ffi/README.md) |
 
@@ -109,6 +109,7 @@ On Linux the short commands are relative symlinks. On Windows they are small for
 
 ```sh
 ch use screenshot         # capture the desktop; prints the image path and pixel size, no model needed
+ch run "return (await tools.computer_use({observe:'pointer'})).data.at"  # return the pointer position
 chh providers             # add a provider and model, then choose Use model for Harness
 chh                       # start Harness and press Alt+X to hand it a task
 ch skill install both     # optional: install the bundled agent skills offline into ~/.agents/skills
@@ -155,6 +156,7 @@ The guides below are written in Simplified Chinese, except the C ABI guide, whic
 | [Installation, building and Wayland](docs/install.md) | Install scripts and offline verification, npm and Cargo, agent skills, building from source, Wayland authorization, CI and releases |
 | [Configuration reference](docs/configuration.md) | What each file under `~/.cyberhand/` does, every field of `config.json`, `models.json`, `auth.json` and `app.json`, environment variables and how models are chosen |
 | [Desktop control and annotations](docs/desktop-control.md) | One-shot and resident modes, `use connect` persistent connections, screenshots and MCP, annotations, multi-monitor coordinates, coordinate and accessibility input, agent cursors and safe stopping |
+| [Scripts and dynamic workflows](docs/run.md) | `ch run`, desktop batches, programmatic tool calling in Harness, subagent scheduling, workflow handles and cancellation |
 | [Harness desktop overlay](docs/harness.md) | The overlay and its commands, controlling it from `chh`, attachments and cards, shortcuts and appearance, voice input, spoken replies and voice wake, Qwen realtime calls |
 | [Built-in agent and delegation](docs/agent-and-exec.md) | Handing off with `exec`, observation modes and task memory, the `agent` permissions, tools, subagents and sessions, and data boundaries |
 | [Benchmarks and testing](docs/benchmarks.md) | Measurements on each platform, commands to reproduce them, automated and hands-on tests |
