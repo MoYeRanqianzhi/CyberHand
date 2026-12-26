@@ -395,6 +395,7 @@ async fn harness_run_returns_selected_values_and_preserves_authority() -> Result
         let file = request.workspace().join("input.txt");
         fs::create_dir_all(request.workspace())?;
         fs::write(&file, "private intermediate\nyes\nyes")?;
+        fs::write(request.workspace().join("frame.png"), [4, 5, 6])?;
         let source = r#"
             const rows = (await tools.read({path:args.path})).text.split("\n")
             const count = rows.filter(s => s === "yes").length
@@ -403,8 +404,14 @@ async fn harness_run_returns_selected_values_and_preserves_authority() -> Result
             let denied = false
             try { await tools.write({path:"../outside.txt",content:"oops"}) }
             catch(e) { denied = !!e.error }
+            // The interpreter only sees the metadata. Even when it
+            // discards that receipt, the model must receive the image.
+            await tools.read({path:"frame.png"})
+            let blocked = false
+            try { await tools.computer_use({observe:"pointer"}) }
+            catch(e) { blocked = e.error.includes("pending media") }
             const reply = await tools.show({text:"filtered "+count,wait_for_reply:true,options:["accept"]})
-            return [one.text, two.text.length, denied, reply.answer, typeof tools.run,
+            return [one.text, two.text.length, denied, blocked, reply.answer, typeof tools.run,
               typeof tools.shell, typeof tools.speak, typeof tools.subagent, typeof workflow]
         "#;
         request
@@ -419,6 +426,7 @@ async fn harness_run_returns_selected_values_and_preserves_authority() -> Result
                 "2",
                 28,
                 true,
+                true,
                 "accept",
                 "undefined",
                 "undefined",
@@ -427,7 +435,13 @@ async fn harness_run_returns_selected_values_and_preserves_authority() -> Result
                 "undefined"
             ])
         );
-        assert_eq!(receipt["calls"], 6);
+        assert_eq!(receipt["calls"], 8);
+        assert!(
+            next.tail()
+                .iter()
+                .any(|part| part["image_url"]["url"] == "data:image/png;base64,BAUG")
+        );
+        assert!(!receipt.to_string().contains("base64"));
         assert!(!next.body.to_string().contains("private intermediate"));
         assert_eq!(fs::read_to_string(file.with_file_name("output.txt"))?, "2");
         assert!(
@@ -748,6 +762,80 @@ async fn harness_workflow_stop_is_scoped_and_releases_slots() -> Result<()> {
     };
     let (result, _) = tokio::try_join!(run, model)?;
     assert!(peer.history(&result)?.contains(r#""status":"cancelled""#));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_workflow_exception_drains_siblings_but_not_other_groups() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":3}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let code = r#"
+            const other = workflow(async w => w.agent({task:"keep"}))
+            const group = workflow(async w => w.parallel([
+                () => w.agent({task:"pending"}),
+                async () => {
+                    const gate = await w.agent({task:"gate"})
+                    throw new Error(gate.message)
+                }
+            ]))
+            let failure
+            try { await group.wait() } catch (error) { failure = error.message }
+            const ready = workflow(async w => w.parallel([
+                () => w.agent({task:"replacement-one"}),
+                () => w.agent({task:"replacement-two"})
+            ]))
+            return [failure, (await other.wait()).message, (await ready.wait()).length]
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":code}))])
+            .await?;
+        let mut requests = vec![
+            peer.request().await?,
+            peer.request().await?,
+            peer.request().await?,
+        ];
+        let mut take = |task: &str| {
+            let i = requests
+                .iter()
+                .position(|r| {
+                    r.items().iter().any(|m| {
+                        m["role"] == "user"
+                            && m["content"].to_string().contains(&format!(r#""{task}""#))
+                    })
+                })
+                .expect("missing assignment");
+            requests.swap_remove(i)
+        };
+        let keep = take("keep");
+        let pending = take("pending");
+        take("gate").handoff("review failed").await?;
+        // Both empty slots must be usable before the other workflow
+        // finishes. A failed group cannot strand its sibling's lease.
+        let (one, two) = (peer.request().await?, peer.request().await?);
+        for req in [one, two] {
+            assert!(req.body.to_string().contains("replacement-"));
+            req.handoff("ready").await?;
+        }
+        drop(pending);
+        keep.handoff("still running").await?;
+        let parent = peer.request().await?;
+        let out = parent.last()?;
+        assert_eq!(
+            out["result"],
+            json!(["review failed", "still running", 2]),
+            "{out}"
+        );
+        assert!(control.tasks().is_empty());
+        parent.handoff("ok").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    let log = peer.history(&result)?;
+    assert_eq!(log.matches(r#""role":"child_result""#).count(), 5);
+    assert!(log.contains(r#""status":"cancelled""#));
     Ok(())
 }
 

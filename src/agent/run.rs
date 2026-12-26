@@ -76,13 +76,13 @@ pub(super) fn tool(setup: &Setup<'_>) -> Tool {
         String::new()
     } else {
         format!(
-            " For individual children, await tools.subagent({{action:'start', task}}), optionally send guidance with action:'send', then await tools.wait({{id}}) or tools.stop({{id}}) using that run's task id. For batches use const h = workflow(async w => w.pipeline(args.items, item => w.agent({{task:item}}), report => report.message)); return await h.wait(). w.agent accepts task, optional resume and model. It queues for one of {slots} shared slots and returns a report with status, message and session. Branch on results, use w.tools for scoped foreground calls or w.parallel([fn,fn]) for independent work. Both helpers preserve input order. Await h.wait() or await h.stop() for every handle before returning. Stopping a group cancels only its own operations."
+            " For one child use const {{id}} = await tools.subagent({{action:'start',task}}), optionally await tools.subagent({{action:'send',id,task}}), then await tools.wait({{id}}) or tools.stop({{id}}). Only IDs started here work. For batches use const h = workflow(async w => w.pipeline(args.items, task => w.agent({{task}}), r => r.status === 'done' ? r.message : r.status)); return await h.wait(). w.agent accepts task, optional resume and model. It queues for one of {slots} shared slots and returns a report. Check status before using message or resuming session. Branch on results. Use w.tools for operations that must stop with the group. Outer tools stay independent. w.parallel([fn,fn]) and w.pipeline preserve input order. Await h.wait() or h.stop() on every handle within this run."
         )
     };
     Tool {
         name: "run".into(),
         description: format!(
-            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Return compact JSON after filtering or combining results, e.g. return (await tools.read({{path:args.path}})).text. Media still goes to the next model turn. A tool error rejects the promise. Await all calls. No modules or direct system access.{agents}",
+            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Return compact JSON after filtering results, e.g. return (await tools.read({{path:args.path}})).text.length. Only the return value and receipt reach you as tool output. Media still goes to the next model turn. Foreground errors reject the promise. Await all calls. No modules or direct system access.{agents}",
             methods(setup).join(", ")
         ),
         parameters: json!({

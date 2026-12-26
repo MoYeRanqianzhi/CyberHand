@@ -99,7 +99,7 @@ fn desktop_queries_stay_in_process_and_a_bad_batch_stops_the_script() -> Result<
     let output = command(root.path())
         .arg(
             r#"
-        await tools.computer_use({actions:[{type:"wait",ms:1},{type:"bogus"}]})
+        await tools.computer_use({actions:[{type:"wait",ms:1},{type:"private-invalid-value"}]})
         return await tools.computer_use({observe:"pointer"})
     "#,
         )
@@ -108,6 +108,9 @@ fn desktop_queries_stay_in_process_and_a_bad_batch_stops_the_script() -> Result<
     assert!(!output.status.success(), "{value}");
     assert_eq!(value["calls"], 1);
     assert_eq!(value["executed"], 0);
+    assert_eq!(value["failed_index"], 1);
+    assert_eq!(value["error_code"], "invalid_action");
+    assert!(!value.to_string().contains("private-invalid-value"));
     assert!(!root.path().join("sessions").exists());
     Ok(())
 }

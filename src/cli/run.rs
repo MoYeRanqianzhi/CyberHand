@@ -25,9 +25,18 @@ Use top-level await and return a JSON value. args holds the optional JSON input.
   await tools.computer_use({actions:[{type:"click", ref:args.ref}]})
   await tools.computer_use({actions:[{type:"wait", ms:100}], observe:"screenshot"})
   await tools.annotate({edits:[{type:"arrow", points:[[10,10],[90,50]]}]})
-Use actions of one input type per call. For pixels, choose display or use the
-primary display. For controls, repeat the same app or window_id. Query pointer
-or list-displays alone. Screenshots return a new JPEG path. Ink lasts until exit.
+
+Use up to 32 actions of one input type per call. For pixels, choose display or
+use the primary display. For controls, repeat the same app or window_id.
+  const r = await tools.computer_use({window_id:args.window, observe:"snapshot"})
+  return r.data[0].nodes.filter(n => n.role === "textfield")
+Only operations returning data add an entry to the data array. Query pointer
+or list-displays alone for data.at or data.displays. Screenshots return a new
+JPEG path. Ink lasts until exit. Use screenshot:true for an image annotation.
+
+Await every call. A desktop failure ends the script. Inspect status, calls
+and executed before retrying. executed counts confirmed batch operations.
+With partial:true the last operation may also have affected the target.
 No shell, network, module loading or general file API. Review scripts before
 running them. They can operate real applications. Ctrl+C stops the script.
 Windows and X11 also listen for the stop shortcut during desktop operation."#;
@@ -183,7 +192,16 @@ impl Desktop<'_> {
             direct.pointer_id.is_none() && !direct.background,
             "run owns one foreground pointer. Omit pointer_id and background."
         );
-        let mut actions = direct::actions(&direct, true, false)?;
+        // A malformed action fails before a native task exists. Keep its
+        // exact index and avoid copying rejected argument values into JSON.
+        let mut actions = direct::actions(&direct, true, false).map_err(|error| {
+            if let Some(action) = error.downcast_ref::<direct::InvalidAction>() {
+                out["failed_index"] = json!(action.0);
+                out["error_code"] = json!("invalid_action");
+                return anyhow::anyhow!(action.to_string());
+            }
+            error
+        })?;
         let mut options = Options {
             session: self.options.session.clone(),
             resume: self.options.resume,
