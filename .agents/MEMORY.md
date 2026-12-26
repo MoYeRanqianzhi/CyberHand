@@ -9,3 +9,4 @@
 - [宣传片分支](memory/promo-video.md) -- 宣传片工程、成片与效果记忆在独立历史的 `promo-video` 分支。
 - [Documentation couplings](memory/documentation-couplings.md) -- Release notes link two README headings and CI builds the core README's Rust example. Docs rules live in docs/CONTRIBUTING.md.
 - [AI disclosure](memory/ai-disclosure.md) -- Disclose the model and agent tool in the pull request description, not with an `Assisted-by` commit trailer.
+- [Latest releases](memory/latest-releases.md) -- Every release, alphas included, is GitHub and npm latest; only Cargo examples pin a version.
