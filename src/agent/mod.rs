@@ -10,6 +10,7 @@ mod files;
 pub mod interaction;
 mod mcp;
 mod prompt;
+mod run;
 mod shell;
 mod tools;
 mod voice;
@@ -820,20 +821,6 @@ impl Runtime for Host {
                     output[desktop::LIVE]
                 ));
             }
-            if matches!(call.name.as_str(), "websearch" | "webfetch") {
-                for row in output["results"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .chain(std::iter::once(&output))
-                {
-                    if let Some(url) = row["url"].as_str()
-                        && self.sources.len() < 128
-                    {
-                        self.sources.insert(url.to_owned());
-                    }
-                }
-            }
             // File contents, page bodies, keystrokes and model arguments stay
             // out of durable logs. Persist the call identity and outcome only.
             let mut receipt = json!({
@@ -855,6 +842,10 @@ impl Runtime for Host {
                 {
                     receipt["exit_code"] = code.clone();
                 }
+            }
+            if call.name == "run" && output["calls"].is_u64() {
+                receipt["calls"] = output["calls"].clone();
+                receipt["executed"] = output["executed"].clone();
             }
             if matches!(
                 call.name.as_str(),

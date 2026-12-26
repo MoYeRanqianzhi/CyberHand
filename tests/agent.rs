@@ -239,6 +239,45 @@ impl Peer {
             json!({"agent":agent,"exec":{"model":"local/limited"}}),
         )
     }
+    // Exercise the Harness-only tool set with a real interactive main
+    // request. The local peer supplies every model response, including
+    // each independent child inference.
+    fn harness(
+        &self,
+    ) -> Result<(
+        cyberhand::agent::interaction::Control,
+        impl Future<Output = Result<Value>> + use<>,
+    )> {
+        use cyberhand::agent::{
+            self, Message, Part,
+            interaction::{Answer, Event, Interaction},
+        };
+        let (control, ui) = Interaction::new(false, |event| {
+            match event {
+                Event::Ready { accept, .. } => accept.send(Ok(())).unwrap(),
+                Event::Present(item) => {
+                    assert_eq!(item.card.as_ref().unwrap().text, "filtered 2");
+                    let _ = item.reply.send(Ok(Answer::Choice(0)));
+                }
+                Event::Stopped => {}
+            }
+            Ok(())
+        });
+        let home = self.root.path();
+        let run = agent::run_interactive(
+            home.to_owned(),
+            cyberhand::config::Config::read(home)?,
+            Default::default(),
+            Message {
+                voice: false,
+                content: vec![Part::Text {
+                    text: "test".into(),
+                }],
+            },
+            ui.with_harness_skill(),
+        );
+        Ok((control, run))
+    }
     async fn start(&self, args: &[&str], input: Option<Value>) -> Result<Child> {
         self.start_in("workspace", args, input).await
     }
@@ -339,6 +378,140 @@ async fn end(proc: Child, success: bool) -> Result<Value> {
     let message: Value = serde_json::from_slice(&out.stdout).context("missing CLI receipt")?;
     assert_eq!(out.status.success(), success, "{message}");
     Ok(message)
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_run_returns_selected_values_and_preserves_authority() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":0,"file_access":"workspace"}))?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let request = peer.request().await?;
+        assert!(request.has("run"));
+        let file = request.workspace().join("input.txt");
+        fs::create_dir_all(request.workspace())?;
+        fs::write(&file, "private intermediate\nyes\nyes")?;
+        let source = r#"
+            const rows = (await tools.read({path:args.path})).text.split("\n")
+            const count = rows.filter(s => s === "yes").length
+            await tools.write({path:"output.txt",content:String(count)})
+            const [one, two] = await Promise.all([tools.read({path:"output.txt"}), tools.read({path:args.path})])
+            let denied = false
+            try { await tools.write({path:"../outside.txt",content:"oops"}) }
+            catch(e) { denied = !!e.error }
+            const reply = await tools.show({text:"filtered "+count,wait_for_reply:true,options:["accept"]})
+            return [one.text, two.text.length, denied, reply.answer, typeof tools.run,
+              typeof tools.shell, typeof tools.speak, typeof tools.subagent, typeof workflow]
+        "#;
+        request
+            .calls(&[("run", json!({"code":source,"args":{"path":"input.txt"}}))])
+            .await?;
+        let next = peer.request().await?;
+        let receipt = next.last()?;
+        assert_eq!(receipt["status"], "ok", "{receipt}");
+        assert_eq!(
+            receipt["result"],
+            json!([
+                "2",
+                28,
+                true,
+                "accept",
+                "undefined",
+                "undefined",
+                "undefined",
+                "undefined",
+                "undefined"
+            ])
+        );
+        assert_eq!(receipt["calls"], 6);
+        assert!(!next.body.to_string().contains("private intermediate"));
+        assert_eq!(fs::read_to_string(file.with_file_name("output.txt"))?, "2");
+        assert!(
+            !next
+                .workspace()
+                .parent()
+                .unwrap()
+                .join("outside.txt")
+                .exists()
+        );
+        assert!(control.tasks().is_empty());
+        next.handoff("verified").await
+    };
+    let (result, _) = tokio::try_join!(run, model)?;
+    let history = peer.history(&result)?;
+    for secret in [
+        "private intermediate",
+        "output.txt",
+        "rows.filter",
+        "args.path",
+    ] {
+        assert!(!history.contains(secret), "{history}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_run_can_be_stopped_while_js_is_computing() -> Result<()> {
+    let peer = Peer::new().await?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let request = peer.request().await?;
+        let workspace = request.workspace();
+        request
+            .calls(&[(
+                "run",
+                json!({"code":r#"
+            await tools.write({path:"started",content:"yes"})
+            while (true) {}
+            await tools.write({path:"late",content:"no"})
+        "#}),
+            )])
+            .await?;
+        let task = timeout(Duration::from_secs(5), async {
+            loop {
+                if workspace.join("started").exists()
+                    && let Some(task) = control.tasks().pop()
+                {
+                    break task;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(task.tool, "run");
+        control.stop_task(&task.id)?;
+        let next = peer.request().await?;
+        let receipt = next.last()?;
+        assert_eq!(receipt["status"], "cancelled", "{receipt}");
+        assert_eq!(receipt["id"], task.id);
+        assert!(!workspace.join("late").exists());
+        assert!(control.tasks().is_empty());
+        next.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_agent_cannot_invoke_a_hidden_harness_script() -> Result<()> {
+    let peer = Peer::new().await?;
+    let child = peer.start(&["test"], None).await?;
+    let request = peer.request().await?;
+    assert!(!request.has("run"));
+    request
+        .calls(&[(
+            "run",
+            json!({"code":r#"await tools.write({path:"unexpected",content:"x"})"#}),
+        )])
+        .await?;
+    let next = peer.request().await?;
+    assert!(next.last()?["error"].is_string());
+    assert!(!next.workspace().join("unexpected").exists());
+    next.handoff("verified").await?;
+    end(child, true).await?;
+    Ok(())
 }
 
 #[tokio::test]

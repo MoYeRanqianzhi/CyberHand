@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::{Runtime, schedule};
 use cyberhand_model_api::{Tool, ToolCall};
 use serde_json::{Value, json};
+use std::{cell::Cell, rc::Rc};
 
 /// The transport has already checked that every call is a JSON object.
 /// Keep typed field errors local. Parser messages can quote command
@@ -395,10 +396,13 @@ impl super::prompt::Setup<'_> {
                 &["server"],
             ));
         }
+        if self.scripts {
+            tools.push(super::run::tool(self));
+        }
         tools
     }
 
-    fn external_search(&self) -> bool {
+    pub(super) fn external_search(&self) -> bool {
         self.config.agent.search.is_some() && !self.config.models[self.profile].web_search
     }
 }
@@ -413,7 +417,33 @@ impl Host {
         // One response can address the same physical desktop through
         // several pointers. A fresh model turn can reassess a failure,
         // whereas jobs already queued by this response cannot.
-        let input_blocked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let input_blocked = Rc::new(Cell::new(false));
+        // A script is a barrier in the model's batch. Its nested calls
+        // use the same input failure latch and cannot enter another run.
+        while !calls.is_empty() {
+            let count = calls.iter().take_while(|call| call.name != "run").count();
+            if count > 0 {
+                results.extend(
+                    self.dispatch_tools(&calls[..count], input_blocked.clone())
+                        .await?,
+                );
+                calls = &calls[count..];
+            } else {
+                self.check()?;
+                results.push(Box::pin(self.script(&calls[0], input_blocked.clone())).await);
+                self.check()?;
+                calls = &calls[1..];
+            }
+        }
+        Ok(results)
+    }
+
+    pub(super) async fn dispatch_tools(
+        &mut self,
+        mut calls: &[ToolCall],
+        input_blocked: Rc<Cell<bool>>,
+    ) -> Result<Vec<Result<Output>>> {
+        let mut results = Vec::with_capacity(calls.len());
         while !calls.is_empty() {
             self.check()?;
             let count = calls
@@ -481,9 +511,26 @@ impl Host {
                 .await?
             };
             self.check()?;
-            calls = &calls[group.len()..];
-            for mut result in group {
+            let (handled, rest) = calls.split_at(group.len());
+            calls = rest;
+            for (call, mut result) in handled.iter().zip(group) {
                 if let Ok(out) = &mut result {
+                    // Attribute public retrieval even if a script returns
+                    // only the filtered data and omits the original URLs.
+                    if matches!(call.name.as_str(), "websearch" | "webfetch") {
+                        for row in out.data["results"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .chain(std::iter::once(&out.data))
+                        {
+                            if let Some(url) = row["url"].as_str()
+                                && self.sources.len() < 128
+                            {
+                                self.sources.insert(url.to_owned());
+                            }
+                        }
+                    }
                     self.receive_media(out).await;
                 }
                 results.push(result);

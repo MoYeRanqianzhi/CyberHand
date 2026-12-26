@@ -52,6 +52,7 @@ pub(super) struct Setup<'a> {
     pub export: bool,
     pub observe: bool,
     pub speech: Option<bool>,
+    pub scripts: bool,
 }
 
 /// Open a manual microphone buffer for the interactive main agent. The
@@ -91,6 +92,7 @@ pub async fn live_audio(
         export: false,
         observe: model.supports_input(Modality::LiveVideo),
         speech: Some(speech),
+        scripts: true,
     };
     let agent = std::path::absolute(home)?.join("agent");
     let instructions = setup.instructions(
@@ -240,6 +242,7 @@ impl Host {
             export: self.output.is_some(),
             observe: self.live_observation.is_some(),
             speech: self.interaction.as_ref().map(|ui| ui.speech),
+            scripts: self.env.harness && self.interaction.is_some() && !self.duplex,
         }
     }
 
@@ -289,6 +292,9 @@ pub(super) fn tool_evidence(out: &mut String, call: &ToolCall, result: &str) {
             }
         }
         "computer_use" => out.push_str("computer_use\n"),
+        // Source can contain file contents or pending user questions.
+        // Only the selected return value is useful to the summarizer.
+        "run" => out.push_str("run\n"),
         _ => excerpt(out, &call.name, &call.arguments),
     }
     excerpt(out, "Result", result);

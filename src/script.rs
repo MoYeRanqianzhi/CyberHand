@@ -155,6 +155,12 @@ impl Script {
             Some(call) = self.rx.recv() => Event::Call(call),
         }
     }
+
+    /// Already issued sibling requests can share the host's ordinary
+    /// scheduler. Waiting for a full group would deadlock sequential JS.
+    pub fn queued(&mut self) -> Option<Call> {
+        self.rx.try_recv().ok()
+    }
 }
 
 #[cfg(test)]

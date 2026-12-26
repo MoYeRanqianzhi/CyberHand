@@ -33,7 +33,31 @@ pub struct TaskInfo {
 
 struct Active {
     task: TaskInfo,
-    handle: tokio::task::AbortHandle,
+    handle: Handle,
+}
+
+// A script borrows the foreground host to use its conversation, file
+// grants and media budget. Cancelling the borrowed future must keep the
+// owning agent alive so it can report any already delivered operations.
+enum Handle {
+    Task(tokio::task::AbortHandle),
+    Script(futures_util::future::AbortHandle),
+}
+
+impl Handle {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Task(task) => task.is_finished(),
+            Self::Script(script) => script.is_aborted(),
+        }
+    }
+
+    fn abort(&self) {
+        match self {
+            Self::Task(task) => task.abort(),
+            Self::Script(script) => script.abort(),
+        }
+    }
 }
 
 /// Each main request owns one registry shared with its descendants.
@@ -55,6 +79,23 @@ impl Drop for Registration {
 
 impl Registry {
     pub fn register(&self, task: TaskInfo, handle: tokio::task::AbortHandle) -> Registration {
+        self.insert(task, Handle::Task(handle))
+    }
+
+    pub fn script(&self, id: &str, handle: futures_util::future::AbortHandle) -> Registration {
+        self.insert(
+            TaskInfo {
+                id: id.into(),
+                tool: "run",
+                background: false,
+                parent: None,
+                pointer_id: None,
+            },
+            Handle::Script(handle),
+        )
+    }
+
+    fn insert(&self, task: TaskInfo, handle: Handle) -> Registration {
         let id = task.id.clone();
         self.0
             .lock()
@@ -471,9 +512,9 @@ impl Interaction {
         )
     }
 
-    /// Advertise the embedded Harness guide and expose the running binary
-    /// to authorized shell calls. Only the desktop Harness opts into this,
-    /// so other embeddings keep their own tools and discovery scope.
+    /// Enable the embedded Harness guide, its foreground scripting tool
+    /// and the running binary for authorized shell calls. Other embeddings
+    /// keep their own tools and discovery scope.
     pub fn with_harness_skill(mut self) -> Self {
         self.harness = true;
         self
@@ -723,6 +764,17 @@ impl Host {
             .and_then(|ui| ui.presentation.take())
         {
             pending.drain(&mut self.log)?;
+            // Stopping only a script leaves the interactive request open.
+            // Its interrupted question must release the sharing pause.
+            if pending.question.is_some()
+                && !self.env.user_stopped()
+                && let Some(sharing) = self
+                    .interaction
+                    .as_ref()
+                    .and_then(|ui| ui.live_screen.as_ref())
+            {
+                sharing.send_replace(true);
+            }
             if let Some(question) = pending.question
                 && let Ok(Ok(answer)) = pending.reply.try_recv()
             {
