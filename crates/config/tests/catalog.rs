@@ -7,24 +7,52 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn an_empty_or_partial_catalog_never_invents_deployments() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    let id = "opencode-go/deepseek-v4.1-flash";
+    fs::write(
+        home.join("auth.json"),
+        r#"{"deepseek":{"api_key":"unused"}}"#,
+    )?;
+    fs::write(
+        home.join("config.json"),
+        serde_json::json!({"agent":{"model":id}}).to_string(),
+    )?;
+    let config = Config::read(home)?;
+    assert!(config.models.is_empty());
+    assert!(config.select(Some(id), None).is_err());
+
+    // Choosing an ID that also appeared in a test fixture must not add
+    // the test server, key variable, modalities or token limits.
+    let explicit = Config::with_catalog(
+        home,
+        serde_json::json!({"providers":{
+            "deepseek":{}, "opencode-go":{"models":[{"id":"deepseek-v4.1-flash"}]}
+        }}),
+    )?;
+    assert_eq!(explicit.models.len(), 1);
+    let (m, effort) = explicit.select(Some(id), None)?;
+    assert!(m.base_url.is_empty() && m.api_key_env.is_none());
+    assert_eq!(m.input, [Text]);
+    assert!(effort.is_none() && m.context_window.is_none() && m.cost.is_none());
+    Ok(())
+}
+
+#[test]
 fn preview_is_the_normal_resolver_without_publishing_a_draft() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();
     fs::write(home.join("config.json"), r#"{"agent":{"model":"lab/new"}}"#)?;
     let proposal = serde_json::json!({"providers":{
-        "lab":{"api":"openai-responses","models":[{"id":"new"}]},
-        "opencode-go":{"models":[{"id":"deepseek-v4.1-flash","name":"Fast"}]}
+        "lab":{"api":"openai-responses","models":[{"id":"new","input":["text","image"]}]}
     }});
     let preview = Config::with_catalog(home, proposal.clone())?;
     assert_eq!(
         preview.models[&preview.agent.model].language_api()?,
         LanguageApi::OpenaiResponses
     );
-    assert!(
-        preview.models["opencode-go/deepseek-v4.1-flash"]
-            .input
-            .contains(&Image)
-    );
+    assert!(preview.models["lab/new"].input.contains(&Image));
     assert!(!Config::read(home)?.models.contains_key("lab/new"));
     assert!(
         Config::with_catalog(
@@ -244,27 +272,27 @@ fn model_recommendations_respect_overrides_capabilities_and_profile_switches() -
 }
 
 #[test]
-fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
+fn inherit_channel_fields_and_resolve_credentials_only_for_dispatch() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();
     fs::write(
         home.join("models.json"),
-        r#"{"providers":{"opencode-go":{
+        r#"{"providers":{"lab":{
         "api":"openai-responses","api_key_env":"CYBERHAND_TEST_MISSING_52A28","models":[
-        {"id":"deepseek-v4.1-flash","default_effort":"max"},
+        {"id":"vision","input":["text","image"],"efforts":["low","max"],"default_effort":"max"},
         {"id":"text"}]}}}"#,
     )?;
     fs::write(
         home.join("auth.json"),
-        r#"{"opencode-go":{"api_key":"local-canary"}}"#,
+        r#"{"lab":{"api_key":"local-canary"}}"#,
     )?;
     let cfg = Config::read(home)?;
-    let (m, level) = cfg.select(Some("opencode-go/deepseek-v4.1-flash"), None)?;
+    let (m, level) = cfg.select(Some("lab/vision"), None)?;
     assert_eq!(m.language_api()?, LanguageApi::OpenaiResponses);
     assert_eq!(level, Some("max"));
     assert_eq!(m.input, [Text, Image]);
     assert_eq!(m.key(home)?.as_deref(), Some("local-canary"));
-    let text = &cfg.models["opencode-go/text"];
+    let text = &cfg.models["lab/text"];
     assert!(
         text.route(Input::Coordinate, Some(Vision::OnDemand))
             .is_err()
@@ -277,10 +305,7 @@ fn overlay_catalog_and_resolve_credentials_only_for_dispatch() -> Result<()> {
         text.route(Input::Accessibility, Some(Vision::Continuous))
             .is_err()
     );
-    fs::write(
-        home.join("auth.json"),
-        r#"{"opencode-go":"private-canary"}"#,
-    )?;
+    fs::write(home.join("auth.json"), r#"{"lab":"private-canary"}"#)?;
     assert!(Config::read(home).is_ok());
     assert!(!format!("{:#}", m.key(home).unwrap_err()).contains("canary"));
     Ok(())
@@ -367,16 +392,12 @@ fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     fs::write(
         home.join("auth.json"),
         r#"{
-        "deepseek":{"api_key":"speech-only"},
-        "opencode-go":{"api_key":"original-only"},
         "lab":{"api_key":"provider-only"}
     }"#,
     )?;
     fs::write(
         home.join("models.json"),
         r#"{"providers":{
-        "deepseek":{"base_url":"http://127.0.0.1:9001/v1"},
-        "opencode-go":{"base_url":"http://127.0.0.1:9000/v1"},
         "lab":{"base_url":"https://lab.invalid/v1","api_key_env":"CYBERHAND_TEST_MISSING_52A28",
             "models":[{"id":"default"},{"id":"other","base_url":"https://other.invalid/v1"},
                       {"id":"video","skydive_url":"https://video.invalid/signal"},
@@ -384,13 +405,7 @@ fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     }}"#,
     )?;
     let cfg = Config::read(home)?;
-    for name in [
-        "deepseek/asr",
-        "deepseek/tts",
-        "opencode-go/deepseek-v4.1-flash",
-        "lab/other",
-        "lab/video",
-    ] {
+    for name in ["lab/other", "lab/video"] {
         assert!(cfg.models[name].api_key_env.is_none());
         assert!(cfg.models[name].key(home)?.is_none());
     }

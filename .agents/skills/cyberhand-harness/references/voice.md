@@ -69,7 +69,7 @@ Esc, retake and pause close the connection. Previously uploaded samples cannot b
 
 For ElevenLabs, set `base_url` to the service root, such as `https://api.elevenlabs.io`. Both speech routes supply `/v1` and use `xi-api-key`. Synthesis needs a voice ID. The other speech protocols use Bearer authentication.
 
-The built-in `deepseek/asr` and `deepseek/tts` profiles need only `DEEPSEEK_API_KEY` or the `deepseek` entry in private `auth.json`. For a direct custom profile, set `base_url` to `https://api.deepseek.com` and specify `api_key_env`. The official routes accept an existing `/v1` or `/v1/tools` suffix. Compatible speech gateways receive `/tools/asr` or `/tools/tts` under the configured API base.
+Define speech models in `models.json` before selecting them in `app.json`. For direct DeepSeek service, use `https://api.deepseek.com` as `base_url` and select `deepseek-asr` or `deepseek-tts` on the matching model. Supply `api_key_env` or a provider entry in private `auth.json`. The official routes accept an existing `/v1` or `/v1/tools` suffix. Compatible speech gateways receive `/tools/asr` or `/tools/tts` under the configured API base.
 
 **Spoken replies** enable `speak`. In ordinary tasks only explicit read-aloud text goes to the speech model in a separate request. Chat Completions must accept `audio.format` set to `pcm16` and return Base64 audio. Harness plays raw PCM16 or PCM16 WAV. For exact wording, prefer a dedicated synthesis service over a generative model.
 

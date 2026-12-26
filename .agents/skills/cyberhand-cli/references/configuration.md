@@ -4,7 +4,7 @@ Use `~/.cyberhand` or the absolute `CYBERHAND_HOME`. Choose `.json` or `.jsonc` 
 
 ## Select defaults in `config.json`
 
-Choose an ID from `cyberhand models`. For the built-in `opencode-go/deepseek-v4.1-flash`, set `OPENCODE_API_KEY`. The example uses the custom profiles below.
+The catalog starts empty. Define the provider and deployments in `models.json`, then choose a full ID from `cyberhand models`. Credentials alone never register a provider. The example uses the profiles below.
 
 ```json
 {

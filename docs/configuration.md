@@ -23,8 +23,8 @@ CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环�
 | 路径 | 内容 | 读写方 |
 | --- | --- | --- |
 | `config.json` | CLI 与 Harness 共用的 `agent`、`exec`、`cursor` 和 `stop` 设置 | CLI、Harness 与内核。`use` 只读取 `cursor` 和 `stop` |
-| `models.json` | 可选。定义服务商和模型，补充或覆盖内置目录 | 浏览目录与派发请求时读取 |
-| `auth.json` | 可选。按服务商保存本机密钥 | 只在向模型发送请求时读取 |
+| `models.json` | 按渠道定义服务商和模型 | 浏览目录与派发请求时读取 |
+| `auth.json` | 可选。按服务商保存本机密钥 | 派发请求时读取，Harness 模型配置页也可管理 |
 | `app.json` | Harness 独有的固定会话、快捷键与外观、麦克风、转写、播报、唤醒和闲时压缩设置 | 只有 Harness。CLI 和内核不会创建、解析或修改它 |
 | `user-voice.json` | Harness 的认主声样，以 Base64 保存，**未加密** | Harness |
 | `sessions/` | `use` 与 `exec` 的任务日志 `<UUID>.jsonl`，以及 `exec` 的任务笔记 `<UUID>.sqlite` | CLI |
@@ -44,7 +44,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 ```json
 {
   "agent": {
-    "model": "opencode-go/deepseek-v4.1-flash",
+    "model": "local/vision",
     "effort": "high",
     "shell": false,
     "file_access": "workspace",
@@ -55,7 +55,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
     "skills": ["skills"]
   },
   "exec": {
-    "model": "opencode-go/deepseek-v4.1-flash",
+    "model": "local/vision",
     "vision": "single"
   },
   "cursor": {
@@ -131,23 +131,18 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 
 ## models.json
 
-可选文件，用来补充或覆盖内置模型目录。下例修改一个内置模型的默认强度，再新增一组 OpenAI 兼容协议的自定义模型。
+模型目录初始为空。每个渠道对应 `providers` 中的一项，模型写在该渠道的 `models` 数组里。下例的 `local/vision` 供前文的主模型和执行模型共用。请将地址、模型 ID 和能力改为实际部署的值。
 
 ```json
 {
   "providers": {
-    "opencode-go": {
-      "models": [
-        { "id": "deepseek-v4.1-flash", "default_effort": "high" }
-      ]
-    },
     "local": {
       "api": "openai-completions",
       "base_url": "http://127.0.0.1:8000/v1",
       "api_key_env": "CYBERHAND_MODEL_KEY",
       "models": [
         {
-          "id": "deepseek-v4.1-flash",
+          "id": "vision",
           "input": ["text", "image"],
           "output": ["text"],
           "tools": true,
@@ -172,15 +167,7 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 }
 ```
 
-**合并规则**　目录按服务商名称和模型 `id` 合并。同名服务商写出的字段覆盖内置值；同一 `id` 的模型只覆盖你写出的字段，其余能力沿用内置值，所以改一项强度或价格不必重抄整条；新的 `id` 追加为新模型。同一文件里重复的 `id` 会报错。服务商名称不能为空，也不能包含 `/`。用 `cyberhand models` 可以离线查看合并结果。
-
-内置目录目前包含下列模型：
-
-| 模型 | 类型与协议 | 密钥变量 |
-| --- | --- | --- |
-| `opencode-go/deepseek-v4.1-flash` | `chat`，`openai-completions` | `OPENCODE_API_KEY` |
-| `deepseek/asr` | `asr`，`deepseek-asr` | `DEEPSEEK_API_KEY` |
-| `deepseek/tts` | `tts`，`deepseek-tts` | `DEEPSEEK_API_KEY` |
+**命名与继承**　用 `渠道 ID/模型 ID` 引用模型。渠道 ID 不能为空或包含 `/`，模型 ID 可以含 `/`，同一渠道内不可重复。模型默认沿用渠道的协议和连接设置，单独填写的字段优先。只在 `auth.json` 保存密钥、设置环境变量或选择模型，都不会创建渠道或模型。
 
 ### 服务商字段
 
@@ -189,7 +176,7 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | `api` | 该服务商下模型的默认协议，单个模型的 `api` 优先 |
 | `base_url` | 服务地址。HTTP 请求会在其后自动追加协议路径 |
 | `api_key_env` | 存放密钥的环境变量名 |
-| `session_header` | 可选。服务需要任务标识时使用的自定义 `X-` 请求头，例如 `x-opencode-session`，只传 CyberHand 的任务 UUID |
+| `session_header` | 可选。服务需要任务标识时使用的自定义 `X-` 请求头，例如 `x-session-id`，只传 CyberHand 的任务 UUID |
 | `models` | 模型数组，字段见下文 |
 
 ### 接口协议
@@ -250,11 +237,11 @@ ElevenLabs 的两个协议用 `xi-api-key` 请求头认证，其余协议使用 
 
 **凭据**　密钥优先取 `api_key_env` 指定的环境变量；变量未设置时，读取 [auth.json](#authjson) 中该服务商的条目。无需认证的本机服务可以两者都省略。不要把密钥写进 URL，也不要提交到仓库。
 
-更改内置服务商的地址后，原有的密钥变量不会随地址迁移，需要认证时请重新指定 `api_key_env`。模型单独指定其他地址、`skydive_url` 或 `jpeg_stream_url` 时，也要在该模型中显式指定密钥变量，此时不会读取 `auth.json`。
+模型单独指定不同的服务地址、`skydive_url` 或 `jpeg_stream_url` 时，不继承渠道的密钥变量，也不会读取 `auth.json`。需要认证时，在模型中单独指定 `api_key_env`。更换渠道地址前，请确认密钥可用于新服务。
 
 ## auth.json
 
-可选文件，按服务商名称保存本机密钥。浏览模型目录时不会打开它，只在派发模型请求时读取。
+可选文件，按服务商名称保存本机密钥。`cyberhand models` 和 `/model` 不读取密钥。Harness 的模型配置页会读取这份文件，以便显示密钥是否已保存，并允许替换或清除密钥。
 
 ```json
 {"local": {"api_key": "在本机填写"}}
@@ -319,7 +306,7 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | `CYBERHAND_HOME` | 配置与数据的根目录，必须是绝对路径。CLI、MCP 与 Harness 应使用同一个值 |
 | `CYBERHAND_SESSION` | 未给出 `--session` 或 `--continue` 时选用的任务或会话 UUID。`cyberhand mcp` 忽略它 |
 | `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID`、`GEMINI_SESSION_ID`、`DSH_SESSION_ID` | 调用方会话标识。`--continue` 依次检查，用来找回当前调用方对话的最近任务 |
-| `api_key_env` 所指的变量 | 模型、搜索、抓取、转写和语音唤醒服务的密钥，例如内置目录使用的 `OPENCODE_API_KEY` 和 `DEEPSEEK_API_KEY` |
+| `api_key_env` 所指的变量 | 模型、搜索、抓取、转写和语音唤醒服务的密钥，例如上例的 `CYBERHAND_MODEL_KEY` |
 | `CYBERHAND_HARNESS_EXE` | 由 Harness 为内置 Agent 的 `shell` 工具设置，指向当前运行的 Harness 程序 |
 | `XDG_SESSION_TYPE`、`WAYLAND_DISPLAY` | Linux 据此选择 Wayland 或 X11 后端。显式的 `XDG_SESSION_TYPE=wayland` 或 `x11` 优先，否则根据 `WAYLAND_DISPLAY` 判断 |
 | `DISPLAY`、`XAUTHORITY` | X11 连接。会过滤环境变量的 MCP 客户端需要转发它们 |
@@ -329,11 +316,11 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 
 ## 选择模型与推理强度
 
-`cyberhand models` 离线列出合并后的模型目录和默认选择，隐藏连接地址和凭据。CyberHand 默认不会自动选择服务，也不会擅自发送画面。使用内置模型时，设置 `OPENCODE_API_KEY` 后即可试用：
+`cyberhand models` 离线列出已配置的模型与默认选择，隐藏连接地址和凭据。完成上面的 `local/vision` 配置后，可先核对列表，再执行任务。
 
 ```sh
 cyberhand models
-cyberhand exec --model opencode-go/deepseek-v4.1-flash --vision single --effort low "查看当前文档的标题"
+cyberhand exec --model local/vision --vision single --effort low "查看当前文档的标题"
 ```
 
 模型和推理强度按下表的顺序取第一个可用值。

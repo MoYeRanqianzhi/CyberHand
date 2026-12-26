@@ -403,7 +403,24 @@ Harness 的转写和播报默认关闭，分别由 `app.json` 的 `transcription
 
 也可以把 `speech.model` 改为 `gateway/narrate`，使用专用的合成服务；或把 `transcription.model` 改为 `gateway/omni`，让它为其他主模型转写。转写要求模型支持音频输入和文字输出，播报要求文字输入和音频输出，两项能力分别检查；只做听写或播报的模型无需支持工具。协议由 `api` 字段决定（模型未填写时沿用服务商的默认值），与服务商名称和模型 ID 无关；各协议的追加路径、请求字段和认证方式见[接口协议](configuration.md#接口协议)。修改配置后执行 `chh reload`。
 
-**预置的 DeepSeek 语音**　也可以直接使用预置的 [DeepSeek 语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/)和[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)，无需填写地址。在 `app.json` 中按需保留下面两项，再设置 `DEEPSEEK_API_KEY` 环境变量或本机 `auth.json` 中的 `deepseek` 凭据即可：
+**DeepSeek 语音示例**　使用 [DeepSeek 语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/)和[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/) 时，先在 `models.json` 的 `providers` 中添加渠道，按需保留识别或合成模型。已有渠道时请合并条目。
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "models": [
+        {"id":"asr","type":"asr","api":"deepseek-asr","input":["audio"],"output":["text"]},
+        {"id":"tts","type":"tts","api":"deepseek-tts","input":["text"],"output":["audio"]}
+      ]
+    }
+  }
+}
+```
+
+设置 `DEEPSEEK_API_KEY` 环境变量或本机 `auth.json` 中的 `deepseek` 凭据，再在 `app.json` 里引用对应模型。
 
 ```json
 {

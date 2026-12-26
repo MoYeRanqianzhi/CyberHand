@@ -224,11 +224,13 @@ mod tests {
             "base_url":format!("ws://{}/live",server.local_addr()?),"api":"qwen-realtime",
             "models":[{"id":"voice","input":["text","live_audio","live_video"],
                 "context_window":65536,"tools":true}]
+        },"dictation":{"base_url":"http://127.0.0.1:9/v1",
+            "models":[{"id":"asr","type":"asr","api":"deepseek-asr","input":["audio"]}]
         }}});
         fs::write(home.join("models.json"), models.to_string())?;
         fs::write(
             home.join("app.json"),
-            r#"{"model":"local/voice","transcription":{"model":"deepseek/asr"}}"#,
+            r#"{"model":"local/voice","transcription":{"model":"dictation/asr"}}"#,
         )?;
         let mut controls = Controls::default();
         controls.load(home)?;

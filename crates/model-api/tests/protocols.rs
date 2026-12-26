@@ -384,20 +384,25 @@ async fn speech_only_sends_explicit_text_and_preserves_split_samples() -> Result
     Ok(())
 }
 
+fn synthesis_config(url: &str) -> Result<Config> {
+    let dir = tempfile::tempdir()?;
+    Config::with_catalog(
+        dir.path(),
+        json!({"providers":{"relay":{
+            "base_url":url, "models":[{"id":"local-speech","type":"tts",
+            "api":"deepseek-tts","output":["audio"]}]
+        }}}),
+    )
+}
+
 #[tokio::test]
 async fn deepseek_sends_only_utterance_and_voice_and_streams_before_eof() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let home = tempfile::tempdir()?;
-    let mut cfg = Config::read(home.path())?;
-    let model = cfg.models.get_mut("deepseek/tts").unwrap();
-    assert_eq!(model.base_url, "https://api.deepseek.com/v1");
-    assert_eq!(model.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+    let cfg = synthesis_config(&format!("http://{}/v1/", server.local_addr()?))?;
+    let model = &cfg.models["relay/local-speech"];
     assert!(!model.tools);
     assert!(Speech::validate(model, "\n").is_err());
     // An independent deployment of the same protocol owns its voice IDs.
-    model.provider = "relay".into();
-    model.id = "local-speech".into();
-    model.base_url = format!("http://{}/v1/", server.local_addr()?);
     for voice in ["stella", "tide", "local-voice"] {
         let text = "你好，CyberHand。";
         let reply = async {
@@ -422,10 +427,8 @@ async fn deepseek_sends_only_utterance_and_voice_and_streams_before_eof() -> Res
 #[tokio::test]
 async fn speech_rejects_redirects_error_bodies_and_wrong_formats() -> Result<()> {
     let server = TcpListener::bind("127.0.0.1:0").await?;
-    let home = tempfile::tempdir()?;
-    let mut cfg = Config::read(home.path())?;
-    let model = cfg.models.get_mut("deepseek/tts").unwrap();
-    model.base_url = format!("http://{}/v1", server.local_addr()?);
+    let cfg = synthesis_config(&format!("http://{}/v1", server.local_addr()?))?;
+    let model = &cfg.models["relay/local-speech"];
     for (response, expected) in [
         (
             "307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\n\r\n",

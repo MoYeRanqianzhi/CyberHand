@@ -10,12 +10,22 @@ use tokio::{
     time::timeout,
 };
 
+fn recognition_config(base: &str) -> Result<Config> {
+    let home = tempfile::tempdir()?;
+    Config::with_catalog(
+        home.path(),
+        serde_json::json!({"providers":{"relay":{
+            "base_url":base, "api_key_env":"TEST_RECOGNITION_KEY",
+            "models":[{"id":"dictate","api":"deepseek-asr","type":"asr","input":["audio"]}]
+        }}}),
+    )
+}
+
 #[test]
 fn catalog_routes_only_audio_to_text_and_preserves_endpoint_rules() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let mut config = Config::read(home.path())?;
-    let (model, target) = profile(&config, "deepseek/asr")?;
-    assert_eq!(model.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
+    let mut config = recognition_config("https://api.deepseek.com/v1")?;
+    let (model, target) = profile(&config, "relay/dictate")?;
+    assert_eq!(model.api_key_env.as_deref(), Some("TEST_RECOGNITION_KEY"));
     assert_eq!(target.max_seconds(), 120);
     assert!(!model.tools);
     for url in [
@@ -28,8 +38,8 @@ fn catalog_routes_only_audio_to_text_and_preserves_endpoint_rules() -> Result<()
         invalid.base_url = url.into();
         assert!(Transcriber::new(&invalid).is_err());
     }
-    config.models.get_mut("deepseek/asr").unwrap().input = vec![Modality::Text];
-    assert!(profile(&config, "deepseek/asr").is_err());
+    config.models.get_mut("relay/dictate").unwrap().input = vec![Modality::Text];
+    assert!(profile(&config, "relay/dictate").is_err());
     Ok(())
 }
 
@@ -54,13 +64,7 @@ fn cuts_near_a_pause_without_losing_the_last_sample() {
 }
 
 fn tool_service(base: &str) -> Result<Transcriber> {
-    let home = tempfile::tempdir()?;
-    let mut config = Config::read(home.path())?;
-    let mut model = config.models.remove("deepseek/asr").unwrap();
-    model.provider = "unrelated".into();
-    model.id = "dictate".into();
-    model.base_url = base.into();
-    Transcriber::new(&model)
+    Transcriber::new(&recognition_config(base)?.models["relay/dictate"])
 }
 
 // Verify the exact multipart body, including both WAV lengths. Comparing

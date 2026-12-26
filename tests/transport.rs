@@ -156,6 +156,7 @@ fn catalog_ignores_app_preferences_and_private_connection_data() -> Result<()> {
         let data: Value = serde_json::from_slice(&out.stdout)?;
         assert!(out.status.success(), "{data}");
         assert_eq!(data["default"], "lab/paint");
+        assert_eq!(data["models"].as_object().unwrap().len(), 1);
         assert_eq!(data["models"]["lab/paint"]["output"], json!(["image"]));
         assert!(!data.to_string().to_lowercase().contains("private"));
         assert_eq!(fs::read_to_string(&app).ok().as_deref(), contents);

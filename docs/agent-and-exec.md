@@ -163,11 +163,11 @@ HTTP 模式按模型的 `context_window` 自动压缩，建议填入实际部署
 
 ### 模型、工作目录与权限
 
-先用 `cyberhand models` 找到具有文字输入、文字输出和工具调用能力的模型，再用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型；省略时不会借用 `exec.model`。推理强度依次取 `--effort`、同一模型的 `agent.effort` 和模型的 `default_effort`。
+在 [models.json](configuration.md#modelsjson) 配置渠道和模型后，用 `cyberhand models` 找到支持文字输入、文字输出和工具调用的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、同一模型的 `agent.effort` 和模型的 `default_effort`。
 
 ```sh
-cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell "核对订单金额" "@订单 明细.csv"
-cyberhand agent --model opencode-go/deepseek-v4.1-flash --no-shell --continue --output report.md "把差异整理成 Markdown 报告"
+cyberhand agent --model local/vision --no-shell "核对订单金额" "@订单 明细.csv"
+cyberhand agent --model local/vision --no-shell --continue --output report.md "把差异整理成 Markdown 报告"
 ```
 
 **工作目录**　每个主会话分配一个持久工作目录，默认位于 `~/.cyberhand/agent/workspaces/<主会话 UUID>/`，设置 `CYBERHAND_HOME` 可以更换存储根目录。目录在文件工具、Shell 或 MCP 首次需要时创建。子代理与主模型共享文件，恢复会话沿用原目录。CLI 返回的 `workspace` 是该目录的绝对路径，`files` 列出模型在交接时指定的成果文件。启动目录用于解析相对附件路径和匹配 `--continue`。
@@ -328,7 +328,7 @@ CLI 和 Harness 把已提交的原声按顺序放进会话。语音回答紧跟�
 ```json
 {
   "agent": {
-    "model": "opencode-go/deepseek-v4.1-flash",
+    "model": "local/vision",
     "effort": "high",
     "shell": false,
     "search": {"base_url": "http://127.0.0.1:8001", "api_key_env": "SEARCH_KEY"},

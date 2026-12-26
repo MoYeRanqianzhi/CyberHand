@@ -1,14 +1,9 @@
-//! Provider defaults are applied after merging individual model definitions.
+//! Provider defaults apply only to deployments in the user's catalog.
 //! Capabilities belong to the selected deployment, never to a name heuristic.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-
-/// The shipped definitions, before defaults or local overrides. A catalog
-/// editor needs to distinguish "inherited" from "set to today's default"
-/// even when both look identical to a running model.
-pub const BUILTIN_MODELS: &str = include_str!("models.json");
+use std::collections::BTreeMap;
 
 /// A provider owns an address and credentials. Its deployments can speak
 /// unrelated protocols, including different ones for each direction of audio.
@@ -168,7 +163,7 @@ pub struct Model {
 type Fields = Map<String, Value>;
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Catalog {
     providers: BTreeMap<String, Provider>,
 }
@@ -181,8 +176,6 @@ struct Provider {
     api_key_env: Option<String>,
     session_header: Option<String>,
     models: Vec<Fields>,
-    #[serde(skip)]
-    redirected: bool,
 }
 
 impl Model {
@@ -352,47 +345,20 @@ pub(crate) fn catalog(
     custom: Catalog,
     legacy: BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Model>> {
-    let builtin: Catalog = serde_json::from_str(BUILTIN_MODELS)?;
-    let mut providers = builtin.providers;
-    for (name, user) in custom.providers {
-        let p = providers.entry(name).or_default();
-        if let (Some(old), Some(new)) = (&p.base_url, &user.base_url)
-            && old.trim_end_matches('/') != new.trim_end_matches('/')
-        {
-            p.redirected = true;
-            p.api_key_env = None;
-        }
-        p.api = user.api.or(p.api);
-        p.base_url = user.base_url.or(p.base_url.take());
-        p.api_key_env = user.api_key_env.or(p.api_key_env.take());
-        p.session_header = user.session_header.or(p.session_header.take());
-        // Within one file a duplicate is a mistake. Across files merge by id
-        // so changing an effort or a price preserves other capabilities.
-        let mut seen = BTreeSet::new();
-        for fields in user.models {
-            let id = fields
-                .get("id")
-                .and_then(Value::as_str)
-                .context("model needs a string id")?;
-            ensure!(seen.insert(id.to_owned()), "duplicate model id {id}");
-            if let Some(entry) = p
-                .models
-                .iter_mut()
-                .find(|m| m.get("id") == fields.get("id"))
-            {
-                entry.extend(fields);
-            } else {
-                p.models.push(fields);
-            }
-        }
-    }
+    // A model must originate in a user file. Preserving the distinction
+    // between a missing catalog and a configured deployment also prevents
+    // a provider name from silently selecting an endpoint or key source.
     let mut models = BTreeMap::new();
-    for (name, p) in providers {
+    for (name, p) in custom.providers {
         ensure!(
             !name.trim().is_empty() && !name.contains('/'),
             "invalid provider name"
         );
         for mut fields in p.models {
+            ensure!(
+                fields.get("id").is_some_and(Value::is_string),
+                "model needs a string id"
+            );
             // Compare the model override before filling in provider defaults.
             // A model naming its own destination can opt into an explicit
             // key variable at that same level.
@@ -421,8 +387,10 @@ pub(crate) fn catalog(
             }
             let mut model = resolve(&name, fields, false)
                 .with_context(|| format!("invalid model under {name}"))?;
-            model.separate_auth = p.redirected || own_destination;
-            models.insert(format!("{name}/{}", model.id), model);
+            model.separate_auth = own_destination;
+            let id = format!("{name}/{}", model.id);
+            ensure!(!models.contains_key(&id), "duplicate model id {id}");
+            models.insert(id, model);
         }
     }
     for (name, fields) in legacy {

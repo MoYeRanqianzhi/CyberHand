@@ -116,13 +116,13 @@ def voice(binary, api, home, workspace):
 
 
 def exercise(binary, api, pump, home, workspace, target, check):
-    model = "deepseek-v4.1-flash"
-    profile = "opencode-go/" + model
-    provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
-                    api_key_env="CYBERHAND_TEST_KEY")
+    deployment = json.loads(Path(__file__).with_name("live-model.json").read_text())
+    profile = "live/" + deployment["id"]
     if sys.platform == "win32":
-        provider["models"] = [{"id": model, "input": ["text"]}]
-    (home / "models.json").write_text(json.dumps({"providers": {"opencode-go": provider}}))
+        deployment["input"] = ["text"]
+    provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
+                    api_key_env="CYBERHAND_TEST_KEY", models=[deployment])
+    (home / "models.json").write_text(json.dumps({"providers": {"live": provider}}))
     (home / "config.json").write_text(json.dumps({
         "agent": {"model": profile, "shell": False, "file_access": "workspace"},
         "exec": {"model": profile, "vision": "single"},

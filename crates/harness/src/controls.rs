@@ -1027,6 +1027,26 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn model_picker_uses_only_declared_deployments() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut controls = Controls::default();
+        controls.load(home.path())?;
+        assert!(controls.profile_ids().is_empty());
+        fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"local":{"models":[{"id":"chat"}]}}}"#,
+        )?;
+        controls.load(home.path())?;
+        assert_eq!(controls.profile_ids(), ["local/chat"]);
+        assert_eq!(controls.models().len(), 1);
+        assert_eq!(
+            controls.menu(Task::Idle, false).items[1].children[0].label,
+            "local/chat"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn startup_hint_uses_the_active_gesture_without_a_default_model() {
         let mut c = Controls::default();
         let hint = c.welcome();
@@ -1095,7 +1115,8 @@ mod tests {
         fs::write(
             root.join("models.json"),
             r#"{"providers":{"local":{"base_url":"http://127.0.0.1:9/v1",
-            "models":[{"id":"chat"},{"id":"tts","type":"tts","api":"openai-tts","output":["audio"]}]}}}"#,
+            "models":[{"id":"chat"},{"id":"tts","type":"tts","api":"openai-tts","output":["audio"]},
+                      {"id":"speech","type":"tts","api":"deepseek-tts","output":["audio"]}]}}}"#,
         )?;
         let mut controls = Controls::default();
         controls.load(root)?;
@@ -1108,15 +1129,15 @@ mod tests {
         }
         assert!(controls.app.speech.is_some());
         assert!(!controls.profiles.contains_key("local/tts"));
-        // The built-in synthesis profile works without a local model entry
-        // or credential lookup and never appears among conversational models.
+        // Protocol support alone does not add deployments to the picker.
+        // Speech remains opt-in even if the gateway also hosts a chat model.
         for (voice, valid) in [("stella", true), ("tide", true), ("  ", false)] {
-            let app = serde_json::json!({"speech":{"model":"deepseek/tts","voice":voice}});
+            let app = serde_json::json!({"speech":{"model":"local/speech","voice":voice}});
             fs::write(root.join("app.json"), app.to_string())?;
             assert_eq!(controls.load(root).is_ok(), valid);
         }
         assert_eq!(controls.app.speech.as_ref().unwrap().voice, "tide");
-        assert!(!controls.profiles.contains_key("deepseek/tts"));
+        assert!(!controls.profiles.contains_key("local/speech"));
         Ok(())
     }
 
@@ -1229,6 +1250,8 @@ mod tests {
             root.join("models.json"),
             r#"{"providers":{"local":{"models":[
             {"id":"text"},{"id":"native","input":["text","audio"]},
+            {"id":"dictation","type":"asr","api":"deepseek-asr","input":["audio"],"base_url":"http://127.0.0.1:9/v1"},
+            {"id":"speech","type":"tts","api":"deepseek-tts","output":["audio"],"base_url":"http://127.0.0.1:9/v1"},
             {"id":"unconfigured","type":"asr","api":"openai-asr","input":["audio"]}
         ]}}}"#,
         )?;
@@ -1238,22 +1261,22 @@ mod tests {
             "credentials never read during selection",
         )?;
         let app = root.join("app.json");
-        fs::write(&app, r#"{"transcription":{"model":"deepseek/asr"}}"#)?;
+        fs::write(&app, r#"{"transcription":{"model":"local/dictation"}}"#)?;
         let mut controls = Controls::default();
         controls.load(root)?;
-        assert!(!controls.profiles.contains_key("deepseek/asr"));
+        assert!(!controls.profiles.contains_key("local/dictation"));
         controls.select(&Setting::Model("local/text".into()), None)?;
         assert_eq!(controls.voice(), Voice::Dictation);
         controls.select(&Setting::Model("local/native".into()), None)?;
         assert_eq!(controls.voice(), Voice::Native);
         for bad in [
-            r#"{"model":"deepseek/tts"}"#,
+            r#"{"model":"local/speech"}"#,
             r#"{"model":"local/native"}"#,
             r#"{"model":"local/unconfigured"}"#,
             r#"{"model":"missing"}"#,
-            r#"{"model":"deepseek/asr","url":"https://wrong.test"}"#,
-            r#"{"model":"deepseek/asr","api_key_env":"WRONG"}"#,
-            r#"{"model":"deepseek/asr","url":"https://wrong.test","api_key_env":"WRONG"}"#,
+            r#"{"model":"local/dictation","url":"https://wrong.test"}"#,
+            r#"{"model":"local/dictation","api_key_env":"WRONG"}"#,
+            r#"{"model":"local/dictation","url":"https://wrong.test","api_key_env":"WRONG"}"#,
         ] {
             fs::write(&app, format!(r#"{{"transcription":{bad}}}"#))?;
             assert!(controls.load(root).is_err(), "{bad}");

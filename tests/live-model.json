@@ -1,0 +1,8 @@
+{
+  "id": "deepseek-v4.1-flash",
+  "input": ["text", "image"],
+  "efforts": ["low", "high", "max"],
+  "default_effort": "low",
+  "context_window": 1000000,
+  "max_tokens": 384000
+}

@@ -37,20 +37,21 @@ def run_task(binary, env, pump, *args):
     return result
 
 
-model = "deepseek-v4.1-flash"
+# Test capabilities are local to these opt-in runs. Never rely on a
+# model or endpoint already existing in the program under test.
+deployment = json.loads(Path(__file__).with_name("live-model.json").read_text())
+model = deployment["id"]
 
 
 def configure(home, api, vision):
-    # Exercise the embedded catalog, including its token limits, session
-    # header and default effort. Only the transport and key source change.
-    provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
-                    api_key_env="CYBERHAND_TEST_KEY")
+    entry = deployment.copy()
     if args.compact:
-        # Make the trigger reproducible without spending a full production
-        # context window. Keep all other model capabilities and settings.
-        provider["models"] = [{"id": model, "context_window": 8192}]
-    (home / "models.json").write_text(json.dumps({"providers": {"opencode-go": provider}}))
-    (home / "config.json").write_text(json.dumps({"exec": {"model": "opencode-go/" + model,
+        # Reach the threshold without filling a production context window.
+        entry["context_window"] = 8192
+    provider = dict(api=api, base_url=os.environ["CYBERHAND_TEST_URL"],
+                    api_key_env="CYBERHAND_TEST_KEY", models=[entry])
+    (home / "models.json").write_text(json.dumps({"providers": {"live": provider}}))
+    (home / "config.json").write_text(json.dumps({"exec": {"model": "live/" + model,
                                                             "vision": vision}}))
     env = dict(os.environ, CYBERHAND_HOME=str(home), PATH="")
     env.pop("CYBERHAND_SESSION", None)
