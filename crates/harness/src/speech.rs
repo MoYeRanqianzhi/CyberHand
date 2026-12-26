@@ -4,7 +4,7 @@
 use crate::{
     Activation, App,
     audio::{Narration, Speaker},
-    controls::Speech,
+    controls::{Controls, LoadedModels, Speech},
     runtime::{Engine, runtime},
     tray::Event,
 };
@@ -57,12 +57,16 @@ impl Drop for Playback {
 impl Engine {
     pub fn speak(
         &mut self,
-        speech: &Speech,
+        controls: &Controls,
         text: String,
         history: Option<mpsc::Sender<PresentationUpdate>>,
     ) -> Result<()> {
         let proxy = self.proxy.clone().context("missing event loop")?;
-        let config = speech.clone();
+        let config = controls
+            .speech()
+            .cloned()
+            .context("speech service unavailable")?;
+        let loaded = controls.loaded.clone();
         let cancelled = Arc::<AtomicBool>::default();
         let flag = cancelled.clone();
         let (stop, rx) = oneshot::channel();
@@ -100,7 +104,7 @@ impl Engine {
                         tokio::select! {
                             biased;
                             _ = rx => Err(anyhow!("speech cancelled")),
-                            result = synthesize(&config, &text, flag, audio) => result,
+                            result = synthesize(&config, &loaded, &text, flag, audio) => result,
                         }
                     })
                 });
@@ -122,16 +126,14 @@ impl Engine {
 
 async fn synthesize(
     speech: &Speech,
+    loaded: &LoadedModels,
     text: &str,
     cancelled: Arc<AtomicBool>,
     audio: Option<Narration>,
 ) -> Result<()> {
     let home = cyberhand_config::home()?;
     let config = cyberhand_config::Config::read(&home)?;
-    let model = config
-        .models
-        .get(&speech.model)
-        .context("speech profile unavailable")?;
+    let model = loaded.check(&config, &speech.model)?;
     let mut stream = cyberhand::model_api::Speech::start(
         model,
         model.key(&home)?.as_deref(),

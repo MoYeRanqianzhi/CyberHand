@@ -133,6 +133,16 @@ impl Speech {
         Self::resolve(model, voice, "").map(|_| ())
     }
 
+    /// Check the setting even when its optional deployment is offline
+    /// or missing. Protocol-specific constraints still belong to resolve.
+    pub fn validate_voice(voice: &str) -> Result<()> {
+        ensure!(
+            !voice.trim().is_empty() && voice.len() <= 256 && !voice.contains(char::is_control),
+            "invalid speech voice"
+        );
+        Ok(())
+    }
+
     fn resolve(model: &Model, voice: &str, text: &str) -> Result<Playback> {
         // The catalog distinguishes a live response from an audio file.
         // Qwen still requires its own "audio" token on the WebSocket.
@@ -151,10 +161,7 @@ impl Speech {
                 "speech requires audio output"
             );
         }
-        ensure!(
-            !voice.trim().is_empty() && voice.len() <= 256 && !voice.contains(char::is_control),
-            "invalid speech voice"
-        );
+        Self::validate_voice(voice)?;
         let request = match (model.kind.as_str(), model.api) {
             ("chat" | "omni", Api::Language(LanguageApi::QwenRealtime)) => {
                 return Ok(Playback::Realtime(Target::realtime(model)?.url));

@@ -8,7 +8,7 @@ use cyberhand::{
     agent::{self, Part, interaction::Answer},
     model_api::{LiveAudio, Microphone},
 };
-use cyberhand_config::{Config, Modality};
+use cyberhand_config::{Config, Model};
 use std::{
     path::PathBuf,
     sync::{
@@ -33,11 +33,11 @@ pub(super) fn publish(sender: &Sender, start: usize, samples: &[i16]) {
 
 /// Selection is offline. Resolve the credential on the network thread
 /// only after verifying that the selected route is still the same one.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Route {
     pub home: PathBuf,
     pub profile: String,
-    pub endpoint: String,
+    pub model: Arc<Model>,
     pub session: Option<String>,
     pub speech: bool,
 }
@@ -118,9 +118,7 @@ impl Route {
         let app: AppSettings = cyberhand_config::read_jsonc(&self.home, "app")?;
         ensure!(
             self.session == app.pinned_session
-                && config.models.get(&self.profile).is_some_and(
-                    |m| m.base_url == self.endpoint && m.supports_input(Modality::LiveAudio)
-                ),
+                && config.models.get(&self.profile) == Some(self.model.as_ref()),
             "microphone destination changed"
         );
         let mut live =
@@ -158,9 +156,13 @@ impl Spoken {
         let live = route.map(|route| {
             if let Some(upload) = upload {
                 let _ = upload.finish.send(());
-                (upload.task, route.endpoint.clone(), Some(upload.pending))
+                (
+                    upload.task,
+                    route.model.base_url.clone(),
+                    Some(upload.pending),
+                )
             } else {
-                (route.task(), route.endpoint.clone(), None)
+                (route.task(), route.model.base_url.clone(), None)
             }
         });
         Self { recording, live }
@@ -362,7 +364,7 @@ mod tests {
         let route = controls.live_audio().unwrap();
         let part = Part::Microphone(Microphone::new(
             route.task(),
-            route.endpoint,
+            route.model.base_url.clone(),
             wav(&[1]),
             None,
         ));

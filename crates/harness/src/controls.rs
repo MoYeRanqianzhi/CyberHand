@@ -1,16 +1,16 @@
-//! The tray and slash picker expose the same typed actions. Keep only
-//! public catalog metadata here. Changing a selection neither opens auth
-//! files nor rewrites a shared (possibly commented) configuration file.
+//! The tray and slash picker expose the same typed actions. Only public
+//! metadata goes into menu items. Keep the resolved destinations private
+//! and leave credentials in their store until a worker sends a request.
 use crate::{
     input::{Action, Task, Voice},
     settings::Setting,
     transcription::Transcription,
     wake::{Chord, Shortcut, Wake},
 };
-use anyhow::{Result, ensure};
-use cyberhand_config::{Config, Modality};
+use anyhow::{Context, Result, ensure};
+use cyberhand_config::{Config, Exec, Modality, Model};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 // Only the desktop application reads this file. Credentials are resolved
 // by the worker at request time, never by the tray or command picker.
@@ -177,6 +177,10 @@ impl AppSettings {
         if let Some(service) = &self.transcription {
             service.validate()?;
         }
+        if let Some(service) = &self.speech {
+            ensure!(!service.model.trim().is_empty(), "empty speech model");
+            cyberhand::model_api::Speech::validate_voice(&service.voice)?;
+        }
         Ok(())
     }
 }
@@ -271,13 +275,61 @@ pub struct Menu {
     pub waiting: bool,
 }
 
+/// Public model IDs can survive a complete replacement of a deployment.
+/// Compare resolved definitions, including inherited connection fields
+/// omitted by serialization. The snapshot contains no resolved secrets.
+#[derive(Default)]
+pub(super) struct LoadedModels {
+    models: BTreeMap<String, Arc<Model>>,
+    exec: Exec,
+}
+
+#[derive(Debug)]
+pub(super) struct ReloadRequired;
+
+impl std::fmt::Display for ReloadRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("model settings changed, use /reload")
+    }
+}
+
+impl std::error::Error for ReloadRequired {}
+
+impl LoadedModels {
+    pub(super) fn check<'a>(&self, config: &'a Config, id: &str) -> Result<&'a Model> {
+        config
+            .models
+            .get(id)
+            .filter(|m| {
+                self.models
+                    .get(id)
+                    .is_some_and(|saved| saved.as_ref() == *m)
+            })
+            .context(ReloadRequired)
+    }
+
+    /// Re-read policies and resolve credentials only on the worker. Never
+    /// combine a new provider key with an old destination, or implicitly
+    /// give child agents access to new deployments before a reload.
+    pub(super) fn for_turn(&self, home: &Path, id: &str) -> Result<Config> {
+        let mut config = Config::read(home).context(ReloadRequired)?;
+        self.check(&config, id)?;
+        config.models.retain(|name, m| {
+            self.models
+                .get(name)
+                .is_some_and(|saved| saved.as_ref() == m)
+        });
+        if self.exec != config.exec {
+            config.exec = Exec::default();
+        }
+        Ok(config)
+    }
+}
+
 struct Profile {
     audio: bool,
     user_voice_destination: Option<crate::user_voice::Destination>,
     duplex: bool,
-    // Keep the exact route seen at selection time private. A config edit
-    // between selection and admission must not redirect a live display.
-    live_screen_endpoint: Option<String>,
     live_audio: Option<crate::audio::Route>,
     ttl: Option<u32>,
     window: Option<u64>,
@@ -290,6 +342,8 @@ struct Profile {
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
+    pub(super) loaded: Arc<LoadedModels>,
+    speech: bool,
     transcription: bool,
     pub selected: String,
     pub level: Option<String>,
@@ -351,16 +405,27 @@ impl Controls {
 
     pub(super) fn profiles_for(home: &Path, config: &Config, app: &AppSettings) -> Result<Self> {
         app.validate()?;
-        if let Some(service) = &app.transcription {
-            service.validate_profile(config)?;
-        }
-        if let Some(speech) = &app.speech {
-            let model = config
+        // The optional services have independent lifetimes. Preserve their
+        // original references for repair, but never advertise a missing or
+        // incompatible deployment to the recorder or the agent.
+        let transcription = app
+            .transcription
+            .as_ref()
+            .is_some_and(|s| s.validate_profile(config).is_ok());
+        let speech = app.speech.as_ref().is_some_and(|s| {
+            config
                 .models
-                .get(&speech.model)
-                .ok_or_else(|| anyhow::anyhow!("unknown speech model"))?;
-            cyberhand::model_api::Speech::validate(model, &speech.voice)?;
-        }
+                .get(&s.model)
+                .is_some_and(|m| cyberhand::model_api::Speech::validate(m, &s.voice).is_ok())
+        });
+        let loaded = Arc::new(LoadedModels {
+            models: config
+                .models
+                .iter()
+                .map(|(id, m)| (id.clone(), Arc::new(m.clone())))
+                .collect(),
+            exec: config.exec.clone(),
+        });
         let profiles = config
             .models
             .iter()
@@ -384,15 +449,12 @@ impl Controls {
                         live_audio: m.supports_input(Modality::LiveAudio).then(|| {
                             crate::audio::Route {
                                 home: home.to_owned(),
-                                endpoint: m.base_url.clone(),
-                                profile: format!("{}/{}", m.provider, m.id),
-                                speech: app.speech.is_some(),
+                                model: loaded.models[id].clone(),
+                                profile: id.clone(),
+                                speech,
                                 session: None,
                             }
                         }),
-                        live_screen_endpoint: m
-                            .supports_input(Modality::LiveVideo)
-                            .then(|| m.base_url.clone()),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
                         name: m.name.clone(),
@@ -405,6 +467,9 @@ impl Controls {
             .collect();
         let mut next = Self {
             profiles,
+            loaded,
+            speech,
+            transcription,
             app: app.clone(),
             ..Default::default()
         };
@@ -418,6 +483,9 @@ impl Controls {
     // A catalog edit must not re-enable a temporarily disabled microphone
     // or discard an unsaved shortcut. Replace just the selection metadata.
     pub(super) fn adopt_profiles(&mut self, next: Self) {
+        self.loaded = next.loaded;
+        self.speech = next.speech;
+        self.transcription = next.transcription;
         self.profiles = next.profiles;
         self.selected = next.selected;
         self.level = next.level;
@@ -450,10 +518,43 @@ impl Controls {
             }
         }
         self.stop = config.stop;
-        self.transcription = app.transcription.is_some();
         self.app = app;
         self.adopt_profiles(next);
         Ok(())
+    }
+
+    pub fn speech(&self) -> Option<&Speech> {
+        self.app.speech.as_ref().filter(|_| self.speech)
+    }
+
+    pub fn transcription(&self) -> Option<&Transcription> {
+        self.app
+            .transcription
+            .as_ref()
+            .filter(|_| self.transcription)
+    }
+
+    // Expose only settings names, never a service URL or credential source.
+    pub fn unavailable_services(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.app.speech.is_some() && !self.speech {
+            missing.push("speech.model");
+        }
+        if self.app.transcription.is_some() && !self.transcription {
+            missing.push("transcription.model");
+        }
+        missing
+    }
+
+    pub fn service_notice(&self) -> Option<String> {
+        let fields = self.unavailable_services();
+        (!fields.is_empty()).then(|| {
+            format!(
+                "{}  {}",
+                self.tr("服务不可用", "Unavailable"),
+                fields.join(", ")
+            )
+        })
     }
 
     // The recording is a spoken instruction only when the main model can
@@ -490,7 +591,7 @@ impl Controls {
     /// One socket must support both directions. A separately selected TTS
     /// service cannot be substituted for the main model's speaking voice.
     pub fn duplex(&self) -> Option<(&Speech, crate::audio::Route)> {
-        let speech = self.app.speech.as_ref()?;
+        let speech = self.speech()?;
         if speech.model != self.selected || !self.profiles.get(&self.selected)?.duplex {
             return None;
         }
@@ -503,7 +604,7 @@ impl Controls {
         if self.voice() != Voice::Dictation {
             return None;
         }
-        self.app.transcription.as_ref()?.online()
+        self.transcription()?.online()
     }
 
     /// A menu choice is validated against the currently loaded catalog.
@@ -564,11 +665,11 @@ impl Controls {
         self.profiles.get(&self.selected)?.default.as_deref()
     }
 
-    pub fn live_screen_endpoint(&self) -> Option<&str> {
-        self.profiles
-            .get(&self.selected)?
-            .live_screen_endpoint
-            .as_deref()
+    pub fn supports_live_screen(&self) -> bool {
+        self.loaded
+            .models
+            .get(&self.selected)
+            .is_some_and(|m| m.supports_input(Modality::LiveVideo))
     }
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {
@@ -895,7 +996,7 @@ impl Controls {
                     ),
                     Duplex(false),
                 ));
-                if self.live_screen_endpoint().is_some() {
+                if self.supports_live_screen() {
                     items.push((
                         SCREEN_CALL,
                         self.tr(
@@ -906,7 +1007,7 @@ impl Controls {
                     ));
                 }
             }
-            if self.live_screen_endpoint().is_some() {
+            if self.supports_live_screen() {
                 items.push((
                     LIVE_COMMAND,
                     self.tr("本次任务实时共享主屏", "Stream primary screen for one task"),
@@ -1053,6 +1154,56 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn loaded_deployments_guard_private_routes_and_isolate_unrelated_edits() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let file = home.path().join("models.json");
+        let catalog = serde_json::json!({"providers":{
+            "a":{"api":"openai-completions","base_url":"http://127.0.0.1:9",
+                "models":[{"id":"main","efforts":["low","high"],"default_effort":"low"}]},
+            "b":{"base_url":"http://127.0.0.1:10","models":[{"id":"other"}]}
+        }});
+        fs::write(&file, catalog.to_string())?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"exec":{"model":"b/other"}}"#,
+        )?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        let read = || c.loaded.for_turn(home.path(), "a/main");
+        assert_eq!(read()?.models.len(), 2);
+        for (key, value) in [
+            ("base_url", "http://127.0.0.1:11"),
+            ("api", "anthropic-messages"),
+            ("api_key_env", "NEW_KEY"),
+            ("session_header", "X-New-Session"),
+            ("default_effort", "high"),
+        ] {
+            let mut changed = catalog.clone();
+            let provider = &mut changed["providers"]["a"];
+            if key == "default_effort" {
+                provider["models"][0][key] = value.into();
+            } else {
+                provider[key] = value.into();
+            }
+            fs::write(&file, changed.to_string())?;
+            assert!(read().is_err_and(|err| err.is::<ReloadRequired>()), "{key}");
+        }
+        let mut changed = catalog.clone();
+        changed["providers"]["b"]["base_url"] = "http://127.0.0.1:12".into();
+        fs::write(&file, changed.to_string())?;
+        let turn = read()?;
+        assert!(!turn.models.contains_key("b/other"));
+        assert!(turn.select(None, None).is_err());
+        fs::write(&file, catalog.to_string())?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"exec":{"model":"a/main"}}"#,
+        )?;
+        assert!(read()?.exec.model.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn model_picker_uses_only_declared_deployments() -> Result<()> {
         let home = tempfile::tempdir()?;
         let mut controls = Controls::default();
@@ -1151,7 +1302,13 @@ mod tests {
             let app =
                 serde_json::json!({"speech":{"model":format!("local/{model}"),"voice":"test"}});
             fs::write(root.join("app.json"), app.to_string())?;
-            assert_eq!(controls.load(root).is_ok(), valid);
+            controls.load(root)?;
+            assert_eq!(controls.speech().is_some(), valid);
+            assert_eq!(
+                controls.unavailable_services().contains(&"speech.model"),
+                !valid
+            );
+            assert!(controls.profiles.contains_key("local/chat"));
         }
         assert!(controls.app.speech.is_some());
         assert!(!controls.profiles.contains_key("local/tts"));
@@ -1201,12 +1358,10 @@ mod tests {
         assert_eq!(load("main", "both", "both")?, Voice::Dictation);
         assert_eq!(load("main", "talk", "hear")?, Voice::Dictation);
         assert_eq!(load("both", "read", "listen")?, Voice::Native);
-        for (main, say, hear) in [
-            ("read", "read", "listen"),
-            ("listen", "read", "listen"),
-            ("main", "hear", "listen"),
-            ("main", "talk", "talk"),
-        ] {
+        assert_eq!(load("main", "hear", "listen")?, Voice::Dictation);
+        assert_eq!(load("main", "talk", "talk")?, Voice::Unavailable);
+        assert_eq!(load("both", "read", "listen")?, Voice::Native);
+        for (main, say, hear) in [("read", "read", "listen"), ("listen", "read", "listen")] {
             assert!(load(main, say, hear).is_err());
         }
         assert_eq!(controls.selected, "gateway/both");
@@ -1300,6 +1455,20 @@ mod tests {
             r#"{"model":"local/native"}"#,
             r#"{"model":"local/unconfigured"}"#,
             r#"{"model":"missing"}"#,
+        ] {
+            fs::write(
+                &app,
+                format!(r#"{{"model":"local/native","transcription":{bad}}}"#),
+            )?;
+            controls.load(root)?;
+            assert_eq!(controls.voice(), Voice::Native);
+            assert!(controls.transcription().is_none());
+            assert_eq!(controls.unavailable_services(), ["transcription.model"]);
+            controls.select(&Setting::Model("local/text".into()), None)?;
+            assert_eq!(controls.voice(), Voice::Unavailable);
+            controls.select(&Setting::Model("local/native".into()), None)?;
+        }
+        for bad in [
             r#"{"model":"local/dictation","url":"https://wrong.test"}"#,
             r#"{"model":"local/dictation","api_key_env":"WRONG"}"#,
             r#"{"model":"local/dictation","url":"https://wrong.test","api_key_env":"WRONG"}"#,

@@ -7,7 +7,7 @@ pub use stream::{Live, Online};
 #[cfg(test)]
 mod tests;
 
-use crate::{audio, voice::endpoint};
+use crate::{audio, controls::LoadedModels, voice::endpoint};
 use anyhow::{Context, Result, ensure};
 use cyberhand::model_api::speech::{MAX_TRANSCRIPT as MAX_RESPONSE, Transcriber};
 use cyberhand_config::{Config, Model};
@@ -70,7 +70,12 @@ impl Transcription {
         }
     }
 
-    pub async fn transcribe(&self, wav: Vec<u8>, live: Option<Live>) -> Result<String> {
+    pub async fn transcribe(
+        &self,
+        loaded: &LoadedModels,
+        wav: Vec<u8>,
+        live: Option<Live>,
+    ) -> Result<String> {
         let wav = Zeroizing::new(wav);
         if let Some(live) = live {
             return live.finish(&wav[audio::WAV_HEADER..]).await;
@@ -84,7 +89,8 @@ impl Transcription {
             Self::Model { model } => {
                 let home = cyberhand_config::home()?;
                 let config = Config::read(&home)?;
-                let (profile, destination) = profile(&config, model)?;
+                let profile = loaded.check(&config, model)?;
+                let destination = Transcriber::new(profile)?;
                 (destination, profile.key(&home)?.map(Zeroizing::new))
             }
             Self::Endpoint { url, api_key_env } => {

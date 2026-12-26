@@ -742,7 +742,7 @@ impl App {
         let mode = match (steer.is_some(), live_screen) {
             (true, true) => return Err("invalid_input"),
             (true, false) => Submission::Steer,
-            (false, true) if self.controls.live_screen_endpoint().is_none() => {
+            (false, true) if !self.controls.supports_live_screen() => {
                 return Err("unsupported_live_screen");
             }
             (false, true) => Submission::LiveScreen,
@@ -806,13 +806,9 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn acknowledge_submission(&mut self, accepted: bool) {
+    pub(super) fn acknowledge_submission(&mut self, result: Result<(), &'static str>) {
         if let Some(reply) = self.engine.remote_submission.take() {
-            let _ = reply.send(if accepted {
-                self.remote_status()
-            } else {
-                error("input_rejected")
-            });
+            let _ = reply.send(result.map_or_else(error, |_| self.remote_status()));
         }
     }
 
@@ -912,7 +908,7 @@ impl App {
             "glass_annotations":c.app.glass_annotations,
             "voice_input":voice, "input_mode":if duplex.is_some() {"duplex"}else{mode},
             "recording":if calling {"listening"}else{recording}, "recording_ready":ready,
-            "speech":c.app.speech.is_some(), "voice_wake":self.wake_enabled(),
+            "speech":c.speech().is_some(), "voice_wake":self.wake_enabled(),
             "wake_state":self.wake_state(), "wake_failed":self.voice_failed,
             "transcribing":self.engine.dictation.is_some(),
             "shortcuts":shortcuts, "shortcut_fallback":c.wake_failed, "shortcut_conflicts":conflicts,
@@ -928,6 +924,7 @@ impl App {
             .filter(|v| v.visible())
             .and_then(|v| v.position());
         status["viewing_message"] = json!(message.is_some());
+        status["unavailable_services"] = json!(c.unavailable_services());
         // Keep the same one-based page number across hide and restore.
         // A historical message has its own stable ID and never changes
         // which live page a client will recover with `shows` without a page.

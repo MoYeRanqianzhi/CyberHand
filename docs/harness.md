@@ -54,6 +54,8 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 
 **键盘操作**　Ctrl+F 搜索，Ctrl+Shift+N 新增渠道，Ctrl+N 新增模型，Tab 移动焦点，Ctrl+S 保存，Esc 返回。保存时保留原有 JSON 或 JSONC 文件及未改动部分的注释。如文件被其他程序更改，按 F5 刷新后再编辑。
 
+手动修改配置文件后，请执行 `chh reload` 或 `/reload`。即使模型 ID 相同，已改动的地址、协议、密钥来源或能力也需要重新加载。重载前，新请求可能返回 `reload_required`，压缩不会把历史发往新地址。
+
 ## 第一个任务
 
 1. **配置模型**　用 `/providers` [添加模型](#渠道与模型)，或用 `/model` 选择已配置的主模型。**默认允许以当前用户权限读写文件和运行 Shell。** 如需收紧，可在 `config.json` 中设置 `{"agent":{"file_access":"workspace","shell":false}}`，限制文件工具并关闭 Shell，详见[模型、工作目录与权限](agent-and-exec.md#模型工作目录与权限)。
@@ -388,6 +390,8 @@ Windows 与 X11 上，输入框默认位于指针所在屏幕工作区的底部�
 ### 选择转写与播报模型
 
 Harness 的转写和播报默认关闭，分别由 `app.json` 的 `transcription.model` 和 `speech.model` 选择。**同一个 Omni 模型可以既做主模型，又负责朗读。** 主模型能直接听懂录音时，Harness 会跳过转写；普通任务中只有 `speak` 会请求音频，[全双工通话](#全双工语音通话)则直接播放模型的语音回复。
+
+如果引用的语音模型已移除或不支持对应能力，Harness 只停用受影响的服务，保留原设置和文字对话。用 `/status` 或 `chh status` 的 `unavailable_services` 查看需要修复的字段，改好后重载即可。
 
 例如，在 `models.json` 中为同一个网关配置一个 Omni 模型和两个专用语音模型，请换成实际的地址、模型 ID 和密钥变量名。每个模型都可以覆盖服务商的默认 `api`：
 

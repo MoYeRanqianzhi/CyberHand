@@ -288,7 +288,7 @@ impl Panel {
         // Only a fully typed command with a nonempty instruction can
         // authorize sharing. Fuzzy selection only completes the prefix.
         if name == LIVE_COMMAND && !arg.is_empty() {
-            let mut panel = if !task.active() && c.live_screen_endpoint().is_some() {
+            let mut panel = if !task.active() && c.supports_live_screen() {
                 Self::choices(
                     c.tr(
                         "Enter 发送并实时共享主屏，仅本次任务",

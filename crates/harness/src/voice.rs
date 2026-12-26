@@ -909,18 +909,9 @@ impl App {
             // A transcript is an edit. The same voice gesture may insert
             // text into a reply or the main draft but can never send it.
             self.wake_editor(events, false)?;
-            let service = self
-                .controls
-                .app
-                .transcription
-                .clone()
-                .context("missing transcription service")?;
-            let id = self.engine.transcribe(
-                service,
-                recording(wav),
-                None,
-                self.controls.stop.clone(),
-            )?;
+            let id = self
+                .engine
+                .transcribe(&self.controls, recording(wav), None)?;
             if matches!(target, Target::Instruction(_) | Target::Guidance(_)) {
                 if let Some(view) = &mut self.preview {
                     view.notice("正在转写…", "Transcribing…");

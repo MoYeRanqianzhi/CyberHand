@@ -55,6 +55,8 @@ Run `chh providers` or enter `/providers` in the editor. You can also open **Pro
 
 Open a model card to edit, duplicate or delete it. A duplicate needs a new ID. Switch active selections before removing a model. Ctrl+F searches, Ctrl+Shift+N adds a provider, Ctrl+N adds a model, Ctrl+S saves, Esc goes back and F5 reloads a catalog changed on disk.
 
+After changing files outside the editor, check the destination and run `chh reload` before sending. A changed deployment can return `reload_required` even when its ID is unchanged. Check `chh status` for `unavailable_services`. Repair a missing or incompatible speech or transcription model independently of the main model.
+
 ## Shared model defaults
 
 Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.

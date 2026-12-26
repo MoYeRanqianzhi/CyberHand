@@ -1427,6 +1427,12 @@ impl App {
                     "Configuration invalid. Fix it and /reload",
                 ));
                 v.refresh = false;
+            } else if first_editor
+                && !v.panel.active()
+                && let Some(notice) = self.controls.service_notice()
+            {
+                v.panel = Panel::notice(notice);
+                v.refresh = false;
             } else if first_editor && self.controls.selected.is_empty() && !v.panel.active() {
                 v.panel = Panel::notice(self.controls.welcome());
                 v.refresh = false;
@@ -2113,6 +2119,9 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if let Some(notice) = c.service_notice() {
+                    status = format!("{notice}    {status}");
+                }
                 if self.engine.sharing_desktop() && !self.pending_question() {
                     status.push_str(c.tr("    本次任务共享主屏", "    Sharing primary screen"));
                 }
@@ -2376,6 +2385,7 @@ impl App {
 
     fn select_profile(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
         let temporary = matches!(cmd, Command::Apply(_, false));
+        let reloading = cmd == Command::Reload;
         let result = self.change_profile(cmd);
         let c = &self.controls;
         let message = if let Err(error) = &result {
@@ -2391,6 +2401,8 @@ impl App {
                 "Shortcut unavailable. Previous shortcut kept",
             )
             .to_owned()
+        } else if reloading && let Some(notice) = c.service_notice() {
+            notice
         } else if temporary {
             format!(
                 "{}    {}",

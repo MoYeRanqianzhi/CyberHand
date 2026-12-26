@@ -94,7 +94,7 @@ pub enum Modality {
 }
 
 /// Optional prices per million tokens. Missing prices are unknown, not zero.
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cost {
     pub input: Option<f64>,
@@ -105,7 +105,7 @@ pub struct Cost {
 
 /// A resolved catalog entry. Only public capability metadata is serialized
 /// for discovery. Connection settings and the key source stay local.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     #[serde(skip)]

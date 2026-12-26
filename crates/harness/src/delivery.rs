@@ -1670,12 +1670,8 @@ impl App {
         self.engine.playback = None;
         if let Some(text) = speech {
             let started = self
-                .controls
-                .app
-                .speech
-                .as_ref()
-                .context("speech service unavailable")
-                .and_then(|config| self.engine.speak(config, text.clone(), history.clone()));
+                .engine
+                .speak(&self.controls, text.clone(), history.clone());
             if card.is_none() {
                 if let Some(job) = &mut self.engine.playback {
                     if wait_for_reply {
@@ -1891,13 +1887,9 @@ impl App {
                         return Ok(());
                     };
                     view.recording = audio::State::Paused;
-                    if let Some(service) = self.controls.app.transcription.clone()
-                        && let Ok(id) = self.engine.transcribe(
-                            service,
-                            take,
-                            view.recorder.live.take(),
-                            self.controls.stop.clone(),
-                        )
+                    if let Ok(id) =
+                        self.engine
+                            .transcribe(&self.controls, take, view.recorder.live.take())
                     {
                         view.dictating(id);
                     } else {

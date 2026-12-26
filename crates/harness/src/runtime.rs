@@ -3,8 +3,7 @@
 //! carries a monotonically increasing request number.
 use crate::{
     audio::{Recording, Spoken},
-    controls::{AppSettings, Controls},
-    transcription::Transcription,
+    controls::{AppSettings, Controls, ReloadRequired},
     tray::Event,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -12,7 +11,6 @@ use cyberhand::agent::{
     self, Message, Part, compaction,
     interaction::{self, CompactionState, Control, Interaction},
 };
-use cyberhand_config::{Config, Modality, Stop};
 use std::{path::PathBuf, thread};
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
@@ -207,6 +205,7 @@ impl Engine {
             ensure!(!controls.failed, "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
             let model = controls.selected.clone();
+            let loaded = controls.loaded.clone();
             let user_voice_destination = controls.user_voice_destination();
             let duplex = if matches!(mode, Submission::Duplex(_)) {
                 let (speech, route) = controls.duplex().context("invalid duplex profile")?;
@@ -218,21 +217,17 @@ impl Engine {
                 .as_ref()
                 .map(|_| crate::audio::duplex::State::Connecting);
             let live_screen = matches!(mode, Submission::LiveScreen | Submission::Duplex(true));
-            let endpoint = live_screen
-                .then(|| {
-                    controls
-                        .live_screen_endpoint()
-                        .context("model does not support live screen sharing")
-                        .map(str::to_owned)
-                })
-                .transpose()?;
+            ensure!(
+                !live_screen || controls.supports_live_screen(),
+                "model does not support live screen sharing"
+            );
             let effort = controls.level.clone();
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
             let id = self.sequence;
             let ui_proxy = proxy.clone();
-            let (control, ui) = Interaction::new(controls.app.speech.is_some(), move |message| {
+            let (control, ui) = Interaction::new(controls.speech().is_some(), move |message| {
                 ui_proxy
                     .send_event(Event::Agent(id, Signal::Interaction(message)))
                     .map_err(|_| anyhow!("desktop event loop closed"))
@@ -258,11 +253,8 @@ impl Engine {
                     let start = || -> Result<serde_json::Value> {
                         let home = cyberhand_config::home()?;
                         let app: AppSettings = cyberhand_config::read_jsonc(&home, "app")?;
-                        ensure!(
-                            app.pinned_session == session,
-                            "pinned session changed, use /reload"
-                        );
-                        let mut config = Config::read(&home)?;
+                        ensure!(app.pinned_session == session, ReloadRequired);
+                        let mut config = loaded.for_turn(&home, &model)?;
                         let ui = match user_voice_destination {
                             Some(destination) => destination.attach(
                                 &home,
@@ -271,15 +263,7 @@ impl Engine {
                             )?,
                             None => ui,
                         };
-                        let ui = if let Some(endpoint) = endpoint {
-                            ensure!(
-                                config
-                                    .models
-                                    .get(&model)
-                                    .is_some_and(|m| m.supports_input(Modality::LiveVideo)
-                                        && m.base_url == endpoint),
-                                "screen sharing destination changed, use /reload"
-                            );
+                        let ui = if live_screen {
                             ui.with_live_screen()
                         } else {
                             ui
@@ -297,15 +281,10 @@ impl Engine {
                             ensure!(
                                 home == route.home
                                     && config.agent.model == route.profile
-                                    && config.models.get(&route.profile).is_some_and(|m| m
-                                        .base_url
-                                        == route.endpoint
-                                        && m.supports_input(Modality::LiveAudio)
-                                        && m.output.contains(&Modality::LiveAudio))
                                     && app.speech.as_ref().is_some_and(|v| v.model
                                         == route.profile
                                         && v.voice == voice),
-                                "voice destination changed, use /reload"
+                                ReloadRequired
                             );
                             let signal = proxy.clone();
                             let audio = crate::audio::duplex::Audio::new(mic, move |state| {
@@ -361,11 +340,16 @@ impl Engine {
 
     pub fn transcribe(
         &mut self,
-        service: Transcription,
+        controls: &Controls,
         take: Recording,
         live: Option<crate::transcription::Live>,
-        stop: Stop,
     ) -> Result<u64> {
+        let service = controls
+            .transcription()
+            .cloned()
+            .context("no transcription service")?;
+        let loaded = controls.loaded.clone();
+        let stop = controls.stop.clone();
         self.sequence += 1;
         let id = self.sequence;
         let proxy = self.proxy()?;
@@ -383,7 +367,7 @@ impl Engine {
                                 result?;
                                 Err(anyhow!("stop listener ended"))
                             },
-                            result = async { service.transcribe(take.await?, live).await } => result,
+                            result = async { service.transcribe(&loaded, take.await?, live).await } => result,
                         }
                     })
                 });
@@ -476,18 +460,11 @@ impl App {
         );
         if action == Some(Action::Transcribe) {
             let view = self.preview.as_mut().context("missing editor")?;
-            let service = self
-                .controls
-                .app
-                .transcription
-                .clone()
-                .context("no transcription service")?;
             let take = view.recorder.export()?;
             let live = view.recorder.live.take();
             view.input.pause_recording();
             view.update();
-            self.engine
-                .transcribe(service, take, live, self.controls.stop.clone())?;
+            self.engine.transcribe(&self.controls, take, live)?;
             view.notice("正在转写…", "Transcribing…");
             return Ok(());
         }
@@ -553,6 +530,11 @@ impl App {
                     "Cannot insert transcript. Check the selection",
                 );
             }
+        } else if result.is_err_and(|e| e.is::<ReloadRequired>()) {
+            v.notice(
+                "转写设置已变更，请用 /reload 重读",
+                "Dictation settings changed. Use /reload",
+            );
         } else {
             v.notice(
                 "转写未完成，录音和草稿已保留",
@@ -726,7 +708,7 @@ impl App {
             self.input_mut().arm_next_take();
         }
         self.set_task(Task::Running);
-        self.acknowledge_submission(true);
+        self.acknowledge_submission(Ok(()));
         Ok(())
     }
 
@@ -836,12 +818,12 @@ impl App {
                     match message.and_then(|m| run.control.steer(m)) {
                         Ok(()) => self.admitted(events)?,
                         Err(_) if self.engine.remote_submission.is_some() => {
-                            self.acknowledge_submission(false)
+                            self.acknowledge_submission(Err("input_rejected"))
                         }
                         Err(error) => self.request_problem(events, error)?,
                     }
                 } else {
-                    self.acknowledge_submission(false);
+                    self.acknowledge_submission(Err("input_rejected"));
                 }
             }
             Signal::Finished(result) => {
@@ -893,7 +875,13 @@ impl App {
                 self.engine.playback = None;
                 self.engine.preparing = false;
                 let rejected_remote = !admitted && self.engine.remote_submission.is_some();
-                self.acknowledge_submission(false);
+                self.acknowledge_submission(Err(
+                    if result.as_ref().is_err_and(|e| e.is::<ReloadRequired>()) {
+                        "reload_required"
+                    } else {
+                        "input_rejected"
+                    },
+                ));
                 if admitted {
                     let stopped = !matches!(result, Ok(false));
                     if stopped {

@@ -475,7 +475,7 @@ impl App {
             .context("missing pin")?;
         let model = self.controls.selected.clone();
         let effort = self.controls.level.clone();
-        let ttl = self.controls.cache_ttl_minutes();
+        let loaded = self.controls.loaded.clone();
         let policy = self.controls.app.idle_compact;
         // Compare saved choices with the saved snapshot, never with a
         // temporary model or effort chosen for just this desktop session.
@@ -492,7 +492,7 @@ impl App {
         worker.spawn(move || {
             let execute = || -> Result<bool> {
                 let home = cyberhand_config::home()?;
-                let mut config = Config::read(&home)?;
+                let mut config = loaded.for_turn(&home, &model)?;
                 config.agent.model.clone_from(&model);
                 config.agent.effort = effort;
                 // Manual and idle compaction may precede the next user
@@ -503,12 +503,6 @@ impl App {
                     }
                     _ => None,
                 };
-                if expires.is_some() {
-                    ensure!(
-                        config.models.get(&model).and_then(|m| m.cache_ttl_minutes) == ttl,
-                        "cache settings changed"
-                    );
-                }
                 let guard = || {
                     ensure!(
                         !*consent.borrow() && consent.has_changed().is_ok(),
@@ -519,6 +513,10 @@ impl App {
                         "cache window ended"
                     );
                     let app: AppSettings = cyberhand_config::read_jsonc(&home, "app")?;
+                    // The worker may have waited on a slow summary. Recheck
+                    // consent at the journal boundary as well as before
+                    // dispatch, so a retired route cannot publish a checkpoint.
+                    loaded.check(&Config::read(&home)?, &model)?;
                     ensure!(
                         app.pinned_session.as_ref() == Some(&pin),
                         "pinned session changed"
@@ -613,6 +611,10 @@ impl App {
                     "Compacted. Original history retained",
                 ),
                 Ok(false) => c.tr("没有可压缩的历史", "No history to compact"),
+                Err(ref e) if e.is::<crate::controls::ReloadRequired>() => c.tr(
+                    "模型设置已变更，请用 /reload 重读",
+                    "Model settings changed. Use /reload",
+                ),
                 Err(_) => c.tr(
                     "压缩失败，未替换上下文",
                     "Compaction failed. Context unchanged",
