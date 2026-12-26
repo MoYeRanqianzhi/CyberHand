@@ -470,10 +470,12 @@ impl Scope {
             && self.saved.is_empty()
     }
 
-    // Only cleared histories are candidates for reclaiming a saturated
-    // board. Neither a hidden layer nor a safety checkpoint is disposable.
+    // A cleared sheet may still own named layers and undo/redo history.
+    // Keep that state addressable by UUID, but it is neither a drawing to
+    // list nor a reason to turn away a new session on a saturated board.
+    // Hidden ink and safety checkpoints still belong to the user.
     pub fn cleared(&self) -> bool {
-        self.active.sheet.0.is_empty() && self.saved.is_empty()
+        !self.active.sheet.populated() && self.saved.is_empty()
     }
 
     pub fn visible(&self, displays: &[Display]) -> bool {
@@ -845,6 +847,41 @@ mod tests {
         run(&mut a, json!({"type":"redo"}))?;
         assert!(a.active.sheet.0[1].marks.is_empty());
         assert_eq!(b.describe()["layers"][0]["strokes"][0]["id"], other);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cleared_drawing_keeps_its_history_but_not_an_overview_row() -> Result<()> {
+        let mut scope = Scope::default();
+        run(&mut scope, json!({"type":"create","layer":"ink"}))?;
+        assert!(scope.cleared());
+        let id = run(
+            &mut scope,
+            json!({"type":"line","layer":"ink","points":[[1,2],[3,4]]}),
+        )?["id"]
+            .clone();
+        run(&mut scope, json!({"type":"hide","layer":"ink"}))?;
+        assert!(!scope.cleared());
+        for action in [
+            json!({"type":"clear"}),
+            json!({"type":"clear","layer":"ink"}),
+            json!({"type":"remove-layer","layer":"ink"}),
+            json!({"type":"delete","id":id}),
+        ] {
+            run(&mut scope, action)?;
+            assert!(scope.cleared() && !scope.empty());
+            run(&mut scope, json!({"type":"undo"}))?;
+            assert!(!scope.cleared());
+            assert_eq!(scope.describe()["layers"][0]["strokes"][0]["id"], id);
+        }
+        assert!(scope.stash());
+        assert!(scope.can_restore() && !scope.cleared());
+        scope.restore()?;
+        run(&mut scope, json!({"type":"undo"}))?;
+        run(&mut scope, json!({"type":"undo"}))?;
+        assert!(scope.cleared() && !scope.empty());
+        run(&mut scope, json!({"type":"redo"}))?;
+        assert!(!scope.cleared());
         Ok(())
     }
 

@@ -243,6 +243,13 @@ def exercise(binary, env, output):
             time.sleep(.36)
             assert "laser" not in json.dumps(edit("list"))
             edit("clear")
+        # An undo history is still addressable by session, but does not
+        # count as a drawing in the shared overview.
+        assert manage("overview")["isolations"] == []
+        apply("undo")
+        assert manage("overview")["isolations"][0]["isolation"] == session
+        apply("redo")
+        assert manage("overview")["isolations"] == []
         assert invoke(binary,env,"pointer")["data"] == pointer
         print(f"Rendered {len(edits)} marks, restored layers and checked a 2x screenshot pin")
     finally:

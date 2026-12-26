@@ -196,6 +196,8 @@ cyberhand use --session $shot.session annotate delete ($pin.data.results[0].id)
 
 ### 停止、恢复与作用范围
 
+**批注列表**　`overview` 只列出有笔迹或暂存的会话。隐藏图层里的笔迹仍计入总数。清空画面或删除最后一笔后，若没有暂存，该会话就从列表消失。只要撤回记录还在，就可以用 `cyberhand use --session UUID annotate undo` 找回刚才删除的内容。
+
 **安全停止与恢复**　在 Windows 与 X11 上，默认的双击 Esc 会撤下该桌面上监听此手势的批注，并暂存持久笔迹；激光和限时笔迹不进入暂存。`cyberhand use annotate overview` 列出服务内的会话 ID、图层及数量，`stash-all` 暂存全部，`restore-all` 只恢复空闲的画面，不覆盖已有笔迹。Wayland 需要合成器提供 layer-shell，且无法全局监听 Esc，请用 `stash-all` 或 Harness 菜单撤下批注。没有合成器的 X11 用疏密条纹表示半透明区域。
 
 **作用范围**　CLI 的 `use`、`agent` 和支持原生工具调用的图像模式 `exec` 共享常驻服务中的画面：主模型和子代理各用自己的会话 UUID，执行模型使用桌面任务 UUID。Harness 在进程内维护独立的画面，可以用 `/annotations` 管理，也可以执行 `chh annotate overview` 或 `chh annotate --session UUID undo`，详见 [Harness 命令行](harness.md#从命令行控制常驻实例)。截图时会排除当前控制器管理的批注，但独立进程或其他录屏工具仍可能看到它们。

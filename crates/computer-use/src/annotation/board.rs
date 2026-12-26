@@ -383,8 +383,9 @@ impl Board {
         }
     }
 
-    /// Inspect only metadata across agents. A trusted user can recover an
-    /// interrupted child even after its parent has completed or changed pin.
+    /// List drawings with strokes (including hidden ones) or saved copies.
+    /// A cleared drawing is still editable by its original UUID while its
+    /// history is retained. The overview exposes no geometry or image data.
     pub async fn overview(&self) -> Result<Vec<Isolation>> {
         let (tx, rx) = oneshot::channel();
         let queued = {
@@ -626,6 +627,18 @@ impl Engine {
             }
             return Ok(Value::Null);
         }
+        // Queries do not repaint or mutate history. Avoid cloning every
+        // undo stack merely to count the marks on the current sheets.
+        if let Command::Overview(reply) = cmd {
+            let drawings = self
+                .scopes
+                .iter()
+                .filter(|(_, scope)| !scope.cleared())
+                .map(|(id, scope)| scope.summary(id))
+                .collect();
+            let _ = reply.send(drawings);
+            return Ok(Value::Null);
+        }
         let mut results = Vec::new();
         let mut result = json!({});
         // Shallow snapshots make the display commit reversible. In particular
@@ -635,10 +648,6 @@ impl Engine {
         let stop = self.stop.clone();
         let started = self.started;
         match cmd {
-            Command::Overview(reply) => {
-                let _ = reply.send(self.scopes.iter().map(|(id, s)| s.summary(id)).collect());
-                return Ok(result);
-            }
             Command::StashAll => {
                 let mut count = 0;
                 for scope in self.scopes.values_mut() {
@@ -646,7 +655,7 @@ impl Engine {
                 }
                 result["stashed"] = json!(count);
             }
-            Command::Capture => unreachable!(),
+            Command::Capture | Command::Overview(_) => unreachable!(),
             Command::Style(painter) => {
                 self.painter = painter;
                 self.started = Instant::now();
