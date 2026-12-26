@@ -7,6 +7,43 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn preview_is_the_normal_resolver_without_publishing_a_draft() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    fs::write(home.join("config.json"), r#"{"agent":{"model":"lab/new"}}"#)?;
+    let proposal = serde_json::json!({"providers":{
+        "lab":{"api":"openai-responses","models":[{"id":"new"}]},
+        "opencode-go":{"models":[{"id":"deepseek-v4.1-flash","name":"Fast"}]}
+    }});
+    let preview = Config::with_catalog(home, proposal.clone())?;
+    assert_eq!(
+        preview.models[&preview.agent.model].language_api()?,
+        LanguageApi::OpenaiResponses
+    );
+    assert!(
+        preview.models["opencode-go/deepseek-v4.1-flash"]
+            .input
+            .contains(&Image)
+    );
+    assert!(!Config::read(home)?.models.contains_key("lab/new"));
+    assert!(
+        Config::with_catalog(
+            home,
+            serde_json::json!({"providers":{
+                "lab":{"models":[{"id":"same"},{"id":"same"}]}
+            }})
+        )
+        .is_err()
+    );
+    fs::write(home.join("models.json"), proposal.to_string())?;
+    assert_eq!(
+        serde_json::to_value(preview.models)?,
+        serde_json::to_value(Config::read(home)?.models)?
+    );
+    Ok(())
+}
+
+#[test]
 fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();

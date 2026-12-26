@@ -1,13 +1,14 @@
 //! Provider defaults are applied after merging individual model definitions.
 //! Capabilities belong to the selected deployment, never to a name heuristic.
-use crate::jsonc;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The shipped definitions, before defaults or local overrides. A catalog
+/// editor needs to distinguish "inherited" from "set to today's default"
+/// even when both look identical to a running model.
+pub const BUILTIN_MODELS: &str = include_str!("models.json");
 
 /// A provider owns an address and credentials. Its deployments can speak
 /// unrelated protocols, including different ones for each direction of audio.
@@ -168,7 +169,7 @@ type Fields = Map<String, Value>;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Catalog {
+pub(crate) struct Catalog {
     providers: BTreeMap<String, Provider>,
 }
 
@@ -348,11 +349,10 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
 }
 
 pub(crate) fn catalog(
-    home: &Path,
+    custom: Catalog,
     legacy: BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Model>> {
-    let builtin: Catalog = serde_json::from_str(include_str!("models.json"))?;
-    let custom: Catalog = jsonc::read(home, "models")?;
+    let builtin: Catalog = serde_json::from_str(BUILTIN_MODELS)?;
     let mut providers = builtin.providers;
     for (name, user) in custom.providers {
         let p = providers.entry(name).or_default();

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 pub use desktop::{Cursor, DesktopSettings, Detail, Input, Stop, home};
 pub use jsonc::{clean as strip_jsonc, read as read_jsonc};
-pub use models::{Api, AsrApi, Cost, LanguageApi, Modality, Model, TtsApi};
+pub use models::{Api, AsrApi, BUILTIN_MODELS, Cost, LanguageApi, Modality, Model, TtsApi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -182,6 +182,18 @@ pub struct Config {
 
 impl Config {
     pub fn read(home: &Path) -> Result<Self> {
+        Self::resolve(home, jsonc::read(home, "models")?)
+    }
+
+    /// Validate a proposed models.json against the same built-ins, inline
+    /// profiles and settings as a normal load. Editors can check references
+    /// before replacing a file, without reading credentials or contacting a
+    /// service. The argument contains just the user's overrides.
+    pub fn with_catalog(home: &Path, catalog: serde_json::Value) -> Result<Self> {
+        Self::resolve(home, serde_json::from_value(catalog)?)
+    }
+
+    fn resolve(home: &Path, catalog: models::Catalog) -> Result<Self> {
         let Settings {
             mut agent,
             mut exec,
@@ -220,7 +232,7 @@ impl Config {
             exec,
             cursor,
             stop,
-            models: models::catalog(home, models)?,
+            models: models::catalog(catalog, models)?,
         })
     }
 
