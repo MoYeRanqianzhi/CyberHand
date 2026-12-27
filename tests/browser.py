@@ -2660,6 +2660,68 @@ def check_file_assertions(cli, root):
     print("Named and generated baselines, standalone bytes, retries, soft and negative matches and file scopes passed.")
 
 
+def check_har_replay(cli, origin, tab, root):
+    """Replay independent HTTP fixtures without sending a matching request to the origin."""
+    folder=root/"har-input"
+    folder.mkdir()
+    def record(url, value, method="GET", post=None, headers=None, redirect=None):
+        request={"url":origin+url,"method":method,"headers":headers or {}}
+        if post is not None:
+            request["postData"]=post
+        return {"request":request,"response":{"status":302 if redirect else 200,
+            "headers":{"location":redirect} if redirect else {"content-type":"text/plain"},
+            "content":value if isinstance(value,dict) else {"text":value}}}
+    entries=[
+        record("/har/r","",redirect="/har/last"),
+        record("/har/last","final"),
+        record("/har/asset",{"_file":"payload.bin"},"POST",{"_file":"input.bin"}),
+        record("/har/name","first",headers={"X-Pick":"1"}),
+        record("/har/name","second",headers={"x-pick":"2"}),
+        record("/har/form","posted","POST",{"text":'--abc\r\nContent-Disposition: form-data; name="value"\r\n\r\npayload\r\n--abc--\r\n'},
+            {"Content-Type":"multipart/form-data; boundary=abc"}),
+        record("/other","wrong")
+    ]
+    with zipfile.ZipFile(folder/"test.har.zip","w",zipfile.ZIP_DEFLATED) as z:
+        z.writestr("recording.har",json.dumps({"log":{"entries":entries}}))
+        z.writestr("input.bin",bytes([255,0,128]))
+        z.writestr("payload.bin",bytes([0,127,255]))
+    content=b"separate"
+    name=hashlib.sha1(content).hexdigest()+".txt"
+    (folder/name).write_bytes(content)
+    (folder/"external.har").write_text(json.dumps({"log":{"entries":[record("/har/e",{"_file":name})]}}))
+    (folder/"escape.har").write_text(json.dumps({"log":{"entries":[record("/har/e",{"_file":"../browser.json"})]}}))
+    cli("route-from-har","har-input/escape.har",fail=True)
+    cli("run-code",'async p=>p.routeFromHAR("test.har.zip")',fail=True)
+    r=cli("run-code",r"""async p=>{
+        const c=await browser.newContext()
+        await c.routeFromHAR("test.har.zip",{url:/\/HAR\//i})
+        const q=await c.newPage("/har-start")
+        const data=await q.evaluate(async()=>{
+            const get=async(path,opts)=>fetch("/har/"+path,opts).then(r=>r.text())
+            const form=new FormData()
+            form.append("value","payload")
+            return [await get("r"),await get("name",{headers:{"x-pick":"1"}}),await get("name",{headers:{"X-Pick":"2"}}),
+              Array.from(new Uint8Array(await fetch("/har/asset",{method:"POST",body:new Uint8Array([255,0,128])}).then(r=>r.arrayBuffer()))),
+              await get("asset",{method:"POST",body:"wrong"}).catch(()=>"aborted"),
+              await get("form",{method:"POST",body:form}).catch(()=>"failed")]
+        })
+        await q.route("**/rewrite",r=>r.fallback({url:r.request().url().replace("/rewrite","/har/name"),headers:{"X-Pick":"2"}}))
+        data.push(await q.evaluate(()=>fetch("/rewrite").then(r=>r.text())))
+        await c.unrouteAll()
+        await q.routeFromHAR("external.har",{notFound:"fallback"})
+        data.push(await q.evaluate(()=>fetch("/har/e").then(r=>r.text())))
+        await c.close()
+        return data
+    }""","--browser-root=har-input")["result"]
+    assert r==["final","first","second",[0,127,255],"aborted","posted","second","separate"],r
+    cli("tab-select",tab)
+    cli("route-from-har","har-input/test.har.zip","--pattern=**/har/**")
+    assert cli("eval","fetch('/har/r').then(r=>r.text())")["result"]=="final"
+    cli("unroute")
+    assert not any(url.startswith("/har/") for url in Page.visits),Page.visits[-10:]
+    print("ZIP and attached HAR replay, fallback, redirects, binary POST, multipart and headers passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2716,6 +2778,7 @@ def check(folder, binary, server, engine=None):
             check_socket_routes(cli)
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin, a["tab"])
+            check_har_replay(cli, origin, a["tab"], root)
             check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
             check_database_state(cli, a["tab"], engine)
@@ -2786,6 +2849,7 @@ def check(folder, binary, server, engine=None):
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         check_network(cli, origin, a["tab"])
+        check_har_replay(cli, origin, a["tab"], root)
         check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{

@@ -117,6 +117,26 @@ fn read(path: &str) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= 16 << 20, "input exceeds 16 MiB");
     Ok(bytes)
 }
+// Read external attachments only through the host's authorized file
+// opener. A zip is self-contained even if a sibling file has the name
+// of a missing resource. The expanded byte limit applies to both forms.
+pub(crate) fn read_archive(
+    path: &Path,
+    input: impl Read,
+    mut open: impl FnMut(&Path) -> Result<fs::File>,
+) -> Result<Value> {
+    let mut bytes = Vec::new();
+    input.take((64 << 20) + 1).read_to_end(&mut bytes)?;
+    cyberhand_computer_use::browser::read_har(&bytes, |name, limit| {
+        let parent = path.parent().context("HAR needs a parent directory")?;
+        let mut data = Vec::new();
+        let file = open(&parent.join(name))?;
+        ensure!(file.metadata()?.is_file(), "expected regular HAR resource");
+        file.take(limit as u64 + 1).read_to_end(&mut data)?;
+        Ok(data)
+    })
+}
+
 fn configuration(path: &str) -> Result<Value> {
     let mut bytes = read(path)?;
     crate::config::strip_jsonc(&mut bytes)?;
@@ -517,12 +537,21 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     }
     if let Some(path) = p["filename"].as_str() {
         match action.as_str() {
-            "state-load" | "route-from-har" => {
-                p[if action == "state-load" {
-                    "state"
-                } else {
-                    "har"
-                }] = serde_json::from_slice(&read(path)?)?;
+            "state-load" => {
+                p["state"] = serde_json::from_slice(&read(path)?)?;
+                p.as_object_mut().unwrap().remove("filename");
+            }
+            "route-from-har" => {
+                let file = fs::canonicalize(path)?;
+                let parent = file.parent().context("missing HAR directory")?;
+                p["har"] = read_archive(&file, fs::File::open(&file)?, |name| {
+                    let target = name.canonicalize()?;
+                    ensure!(
+                        target.starts_with(parent) && target.is_file(),
+                        "invalid HAR resource path"
+                    );
+                    Ok(fs::File::open(target)?)
+                })?;
                 p.as_object_mut().unwrap().remove("filename");
             }
             "run-code" | "add-init-script" => {

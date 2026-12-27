@@ -505,9 +505,9 @@ const TOOLS: &[Spec] = &[
     ),
     (
         "route_from_har",
-        "Replay an embedded-content HAR archive",
+        "Replay HTTP responses from a HAR file or ZIP archive",
         "filename",
-        "notFound pattern",
+        "notFound pattern url context contextWide",
     ),
 ];
 
@@ -590,6 +590,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("take_screenshot","caret")=>json!({"type":"string","enum":["hide","initial"]}),
                     ("snapshot","format")=>json!({"type":"string","enum":["native","yaml","json"]}),
                     ("snapshot","mode")=>json!({"type":"string","enum":["default","ai"]}),
+                    ("route_from_har","notFound")=>json!({"type":"string","enum":["abort","fallback"]}),
+                    ("route_from_har","contextWide")=>json!({"type":"boolean"}),
                     ("open","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
                     ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge"]}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),

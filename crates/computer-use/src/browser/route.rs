@@ -133,22 +133,80 @@ struct Archive {
     fallback: bool,
 }
 struct Recorded {
-    body: Option<String>,
+    body: Option<Vec<u8>>,
     headers: Vec<Value>,
     response: Option<Value>,
+    redirect: Option<String>,
+}
+
+// Multipart boundaries are generated for each submission. Compare all
+// other bytes, including binary fields, with the literal delimiter
+// removed only at MIME boundary lines.
+fn boundary(value: &str) -> Option<&[u8]> {
+    let mut parts = value.split(';');
+    if !parts
+        .next()?
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return None;
+    }
+    let raw = parts.find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        key.eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"'))
+    })?;
+    (!raw.is_empty() && raw.len() <= 70).then_some(raw.as_bytes())
+}
+
+fn multipart<'a>(body: &'a [u8], delimiter: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    body.split_inclusive(|v| *v == b'\n').map(move |line| {
+        line.strip_prefix(b"--")
+            .and_then(|s| s.strip_prefix(delimiter))
+            .filter(|tail| matches!(*tail, b"\r\n" | b"\n" | b"--" | b"--\r\n" | b"--\n"))
+            .unwrap_or(line)
+    })
+}
+
+impl Recorded {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|v| v["name"].as_str().unwrap().eq_ignore_ascii_case(name))?["value"]
+            .as_str()
+    }
+
+    fn matches(&self, body: Option<&[u8]>, delimiter: Option<&[u8]>) -> bool {
+        let saved = self.body.as_deref();
+        if saved == body {
+            return true;
+        }
+        if let (Some(left), Some(right), Some(a), Some(b)) = (
+            saved,
+            body,
+            self.field("content-type").and_then(boundary),
+            delimiter,
+        ) {
+            return multipart(left, a).eq(multipart(right, b));
+        }
+        false
+    }
 }
 
 impl Archive {
     fn parse(value: &Value, fallback: bool) -> Result<Self> {
         let mut entries: BTreeMap<(String, String), Vec<Recorded>> = BTreeMap::new();
-        let rows = value["log"]["entries"]
-            .as_array()
-            .context("expected a HAR log with entries")?;
+        let rows = match value["log"]["entries"].as_array() {
+            Some(rows) => rows.as_slice(),
+            None if fallback && value["log"].is_object() => &[],
+            None => bail!("expected a HAR log with entries"),
+        };
         ensure!(rows.len() <= 10000, "archive has too many entries");
         for entry in rows {
             let req = &entry["request"];
             let res = &entry["response"];
-            let u = origin(text(req, "url")?)?;
+            let mut u = origin(text(req, "url")?)?;
+            u.set_fragment(None);
             let key = (text(req, "method")?.to_owned(), u.to_string());
             let status = res["status"]
                 .as_u64()
@@ -158,11 +216,22 @@ impl Archive {
                 content.get("_file").is_none() && content.get("_sha1").is_none(),
                 "provide a HAR with embedded content"
             );
+            let mut redirect = None;
             let result = if status == 0 {
                 None
             } else {
                 ensure!((100..600).contains(&status), "invalid HAR response status");
                 let mut fields = headers(&res["headers"])?;
+                if matches!(status, 301 | 302 | 303 | 307 | 308)
+                    && let Some(location) = fields
+                        .iter()
+                        .find(|v| v["name"].as_str().unwrap().eq_ignore_ascii_case("location"))
+                        .and_then(|v| v["value"].as_str())
+                {
+                    let mut target = u.join(location)?;
+                    target.set_fragment(None);
+                    redirect = Some(origin(target.as_str())?.to_string());
+                }
                 fields.retain(|h| {
                     !matches!(
                         h["name"].as_str().unwrap().to_ascii_lowercase().as_str(),
@@ -178,8 +247,24 @@ impl Archive {
                 };
                 Some(json!({"responseCode":status,"responseHeaders":fields,"body":encoded}))
             };
+            let post = &req["postData"];
+            ensure!(
+                post.get("_file").is_none() && post.get("_sha1").is_none(),
+                "unresolved HAR request attachment"
+            );
+            let body = post["text"]
+                .as_str()
+                .map(|text| {
+                    if post["encoding"] == "base64" {
+                        STANDARD.decode(text)
+                    } else {
+                        Ok(text.as_bytes().to_vec())
+                    }
+                })
+                .transpose()?;
             entries.entry(key).or_default().push(Recorded {
-                body: req["postData"]["text"].as_str().map(str::to_owned),
+                body,
+                redirect,
                 headers: headers(&req["headers"])?,
                 response: result,
             });
@@ -188,23 +273,59 @@ impl Archive {
     }
     fn find(&self, p: &Value) -> Option<&Recorded> {
         let request = &p["request"];
-        let key = (
+        let mut key = (
             request["method"].as_str()?.to_owned(),
             request["url"].as_str()?.to_owned(),
         );
-        self.entries
-            .get(&key)?
-            .iter()
-            .filter(|r| r.body.as_deref() == request["postData"].as_str())
-            .max_by_key(|r| {
-                r.headers
-                    .iter()
-                    .filter(|header| {
-                        request["headers"].get(header["name"].as_str().unwrap())
-                            == Some(&header["value"])
-                    })
-                    .count()
+        let raw = super::network::post_bytes(request)
+            .map(|v| STANDARD.decode(v))
+            .transpose()
+            .ok()?;
+        let mut body = raw
+            .as_deref()
+            .or_else(|| request["postData"].as_str().map(str::as_bytes));
+        let headers = request["headers"].as_object();
+        let content_type = headers
+            .and_then(|h| {
+                h.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             })
+            .and_then(|(_, v)| v.as_str())
+            .and_then(boundary);
+        // A subresource redirect may escape interception in the target
+        // browser. Resolve it inside the archive. Documents use the real
+        // redirect response so address, history and relative URLs change.
+        for _ in 0..=20 {
+            let best = self
+                .entries
+                .get(&key)?
+                .iter()
+                .filter(|r| r.matches(body, content_type))
+                .min_by_key(|r| {
+                    std::cmp::Reverse(
+                        headers
+                            .into_iter()
+                            .flatten()
+                            .filter(|(name, v)| r.field(name) == v.as_str())
+                            .count(),
+                    )
+                })?;
+            let Some(target) = &best.redirect else {
+                return Some(best);
+            };
+            if p["resourceType"] == "Document" {
+                return Some(best);
+            }
+            let status = best.response.as_ref()?["responseCode"].as_u64()?;
+            if (matches!(status, 301 | 302) && key.0 == "POST")
+                || (status == 303 && key.0 != "HEAD")
+            {
+                key.0 = "GET".into();
+                body = None;
+            }
+            key.1.clone_from(target);
+        }
+        None
     }
 }
 
@@ -311,12 +432,17 @@ pub(super) fn origin(s: &str) -> Result<Url> {
 impl Rule {
     fn parse(p: &Value) -> Result<Self> {
         let archive = if p["action"] == "route-from-har" {
+            ensure!(
+                p.get("notFound")
+                    .is_none_or(|v| v == "fallback" || v == "abort"),
+                "expected notFound abort or fallback"
+            );
             Some(Archive::parse(&p["har"], p["notFound"] == "fallback")?)
         } else {
             None
         };
         let source = if archive.is_some() && p.get("pattern").is_none() {
-            json!("**/*")
+            p.get("url").cloned().unwrap_or_else(|| json!("**/*"))
         } else {
             p["pattern"].clone()
         };
@@ -465,6 +591,7 @@ impl Rule {
             && self.pattern.is_match(
                 p["originalUrl"]
                     .as_str()
+                    .filter(|_| self.archive.is_none())
                     .or_else(|| p["request"]["url"].as_str())
                     .unwrap_or_default(),
             )
@@ -652,10 +779,9 @@ impl Routes {
                 .iter()
                 .position(|r| r.id == item.rule)
                 .unwrap_or(0);
-            if self.rules[..before]
-                .iter()
-                .any(|r| r.matches(&item.request))
-            {
+            // Apply fallback edits first. A URL or body replacement can
+            // turn a previous HAR miss into a match for the next rule.
+            if before != 0 {
                 let mut next = item.request;
                 if next.get("originalUrl").is_none() {
                     next["originalUrl"] = next["request"]["url"].clone()

@@ -204,12 +204,22 @@ pub(crate) fn prepare(
             );
             p["code"] = json!(source);
             p.as_object_mut().unwrap().remove("filename");
-        } else if action == "state-load" || action == "route-from-har" {
-            p[if action == "state-load" {
-                "state"
-            } else {
-                "har"
-            }] = read_state(root, access, path)?;
+        } else if action == "state-load" {
+            p["state"] = read_state(root, access, path)?;
+        } else if action == "route-from-har" {
+            let (manifest, input) = files::browser_input(root, access, path)?;
+            p["har"] = command::read_archive(&manifest, input, |name| {
+                let (path, file) = files::browser_input(
+                    root,
+                    access,
+                    name.to_str().context("invalid resource name")?,
+                )?;
+                ensure!(
+                    path.starts_with(manifest.parent().context("missing HAR directory")?),
+                    "invalid HAR resource path"
+                );
+                Ok(file)
+            })?;
         } else {
             out = Some(files::browser_output(root, access, path)?);
             if action == "video-start" {

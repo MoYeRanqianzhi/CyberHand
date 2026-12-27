@@ -272,7 +272,11 @@ function __browserAPI(host,delay=__chDelay) {
                 const base=(owner._options??owner.context()._options).baseURL??baseURL
                 return expose(undefined,__chSocketRule(match,fn,base),true,"route-websocket")
             }
-            owner.routeFromHAR=(har,opts)=>raw("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har})
+            owner.routeFromHAR=(har,opts={})=>{
+                const {url,...options}=opts
+                if(url!==undefined)options.pattern=pattern(url)
+                return raw("route-from-har",typeof har==="string"?{...options,filename:har}:{...options,har})
+            }
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
                 const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})

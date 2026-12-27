@@ -760,6 +760,25 @@ impl Instance {
                 }
                 return Ok(result);
             }
+            "route-from-har" | "har-start" => {
+                let tab = p["tab"].as_str().unwrap_or(self.browser.selected());
+                let name = p["context"]
+                    .as_str()
+                    .or_else(|| self.browser.context_name(tab));
+                let profile = name
+                    .and_then(|key| self.contexts.get(key))
+                    .unwrap_or(&self.profile);
+                if let Some(base) = profile.base_url() {
+                    for key in ["urlFilter", "pattern", "url"] {
+                        if let Some(path) = p[key]
+                            .as_str()
+                            .filter(|s| !s.starts_with('*') && !s.contains("://"))
+                        {
+                            p[key] = json!(reqwest::Url::parse(base)?.join(path)?.as_str());
+                        }
+                    }
+                }
+            }
             "goto" => {
                 let tab = p["tab"].as_str().unwrap_or(self.browser.selected());
                 let profile = self
