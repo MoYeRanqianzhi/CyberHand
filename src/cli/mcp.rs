@@ -1,7 +1,7 @@
-//! Read-only stdio bridge. Return a screenshot as an image on the request
-//! that asked for it. No host session file is opened, no prompt is submitted,
-//! and no string is ever executed as a command.
+//! The default stdio server is read-only. A host can additionally enable
+//! isolated browser tools. No model is needed by either transport.
 use super::resident;
+use crate::browser::{Controller, mcp as web};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_computer_use::{
@@ -10,6 +10,7 @@ use cyberhand_computer_use::{
     ipc::MAX_REQUEST,
     session,
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -180,20 +181,88 @@ fn content(response: Response) -> Value {
 struct Call {
     id: Value,
     stateless: bool,
-    request: Request,
+    request: Work,
     cancel: Cancellation,
+}
+
+// The desktop is a single resource. Browser callers from separate
+// conversations can progress independently, while commands inside a
+// conversation retain their order, including release on cancellation.
+struct Active {
+    id: Value,
+    cancel: Cancellation,
+    owner: Option<Controller>,
+}
+impl Work {
+    fn owner(&self) -> Option<&Controller> {
+        match self {
+            Self::Browser { owner, .. } => Some(owner),
+            Self::Desktop(_) => None,
+        }
+    }
+}
+
+enum Work {
+    Desktop(Box<Request>),
+    Browser {
+        owner: Controller,
+        name: String,
+        args: Value,
+    },
+}
+
+fn work(client: &str, mut params: Value, no_cursor: bool, browser: bool) -> Result<Work> {
+    if browser
+        && let Some(name) = params["name"]
+            .as_str()
+            .and_then(|n| n.strip_prefix("browser_"))
+    {
+        let name = name.to_owned();
+        let meta = &params["_meta"];
+        let mut id = caller(client, meta)?;
+        for key in [
+            "threadId",
+            "conversationId",
+            "sessionId",
+            "io.modelcontextprotocol/sessionId",
+        ] {
+            if let Some(value) = meta.get(key) {
+                let value = value
+                    .as_str()
+                    .context("invalid MCP conversation identity")?;
+                ensure!(
+                    !value.trim().is_empty()
+                        && value.len() <= 1024
+                        && !value.chars().any(char::is_control),
+                    "invalid MCP conversation identity"
+                );
+                id = format!("{key}:{value}");
+                break;
+            }
+        }
+        let owner = Controller::new("MCP", &format!("{client}\0{id}"));
+        let args = params
+            .as_object_mut()
+            .unwrap()
+            .remove("arguments")
+            .unwrap_or(json!({}));
+        ensure!(args.is_object(), "arguments must be an object");
+        return Ok(Work::Browser { owner, name, args });
+    }
+    Ok(Work::Desktop(Box::new(request(client, params, no_cursor)?)))
 }
 
 #[derive(Default)]
 struct Server {
     no_cursor: bool,
+    browser: bool,
     client: Option<String>,
     initialized: bool,
     queue: VecDeque<Call>,
 }
 
 impl Server {
-    fn receive(&mut self, line: &[u8], running: Option<(&Value, &Cancellation)>) -> Result<()> {
+    fn receive(&mut self, line: &[u8], running: &[Active]) -> Result<()> {
         if line.len() > MAX_REQUEST {
             return error(Value::Null, -32600, "MCP request exceeds 512 KiB");
         }
@@ -214,8 +283,8 @@ impl Server {
                 "notifications/initialized" if self.client.is_some() => self.initialized = true,
                 "notifications/cancelled" => {
                     let target = &params["requestId"];
-                    if let Some((_, signal)) = running.filter(|(id, _)| *id == target) {
-                        signal.cancel();
+                    if let Some(current) = running.iter().find(|a| a.id == *target) {
+                        current.cancel.cancel();
                     }
                     self.queue.retain(|call| call.id != *target);
                 }
@@ -230,9 +299,7 @@ impl Server {
                 "Expected an integer or string request ID",
             );
         }
-        if running.is_some_and(|(current, _)| current == id)
-            || self.queue.iter().any(|c| c.id == *id)
-        {
+        if running.iter().any(|a| a.id == *id) || self.queue.iter().any(|c| c.id == *id) {
             return error(Value::Null, -32600, "Duplicate active request ID");
         }
         let id = id.clone();
@@ -298,6 +365,12 @@ impl Server {
             }
             "tools/list" => {
                 let mut tools = catalog();
+                if self.browser {
+                    tools["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .extend(web::catalog());
+                }
                 if stateless {
                     tools["resultType"] = json!("complete");
                     tools["ttlMs"] = json!(0);
@@ -306,10 +379,10 @@ impl Server {
                 reply(id, tools)
             }
             "tools/call" => {
-                if self.queue.len() + usize::from(running.is_some()) >= MAX_PENDING {
-                    return error(id, -32000, "Too many pending desktop observations");
+                if self.queue.len() + running.len() >= MAX_PENDING {
+                    return error(id, -32000, "Too many pending tool calls");
                 }
-                match request(&client, params, self.no_cursor) {
+                match work(&client, params, self.no_cursor, self.browser) {
                     Ok(request) => {
                         self.queue.push_back(Call {
                             id,
@@ -332,44 +405,88 @@ impl Server {
 /// A single computer retains the short-lived native capture resources.
 /// Poll input while the native reader is working, so a cancellation can
 /// suppress both queued work and delivery of an in-flight observation.
-pub(super) async fn serve(home: PathBuf, no_cursor: bool) -> Result<()> {
-    let computer = Computer::new(home)?;
+pub(super) async fn serve(home: PathBuf, no_cursor: bool, options: web::Options) -> Result<()> {
+    let computer = Computer::new(home.clone())?;
+    let enabled = options.browser;
+    let gateway = web::Gateway::new(home, options)?;
+    let result = drive(computer, no_cursor, enabled, &gateway).await;
+    gateway.shutdown().await;
+    result
+}
+
+async fn drive(
+    computer: Computer,
+    no_cursor: bool,
+    browser: bool,
+    gateway: &web::Gateway,
+) -> Result<()> {
     let mut lines = resident::input()?;
     let mut server = Server {
         no_cursor,
+        browser,
         ..Server::default()
     };
+    let mut active = Vec::<Active>::new();
+    let mut futures = FuturesUnordered::new();
     loop {
-        if let Some(call) = server.queue.pop_front() {
-            let future = computer.execute_cancellable(call.request, &call.cancel);
-            tokio::pin!(future);
-            loop {
-                tokio::select! {
-                    answer = &mut future => {
-                        if !call.cancel.is_cancelled() {
-                            let mut result = content(answer);
-                            if call.stateless {
-                                result["resultType"] = json!("complete");
-                            }
-                            reply(call.id, result)?;
-                        }
-                        break;
-                    }
-                    line = lines.recv() => {
-                        let Some(line) = line else {
-                            call.cancel.cancel();
-                            return Ok(());
-                        };
-                        server.receive(&line?, Some((&call.id, &call.cancel)))?;
-                    }
-                }
+        while let Some(index) = server.queue.iter().position(|call| {
+            !active
+                .iter()
+                .any(|other| other.owner.as_ref() == call.request.owner())
+        }) {
+            let call = server.queue.remove(index).unwrap();
+            active.push(Active {
+                id: call.id.clone(),
+                cancel: call.cancel.clone(),
+                owner: call.request.owner().cloned(),
+            });
+            futures.push(execute(call, &computer, gateway));
+        }
+        tokio::select! {
+            line = lines.recv() => {
+                let Some(line) = line else {
+                    for call in active { call.cancel.cancel(); }
+                    return Ok(())
+                };
+                server.receive(&line?, &active)?;
             }
-        } else if let Some(line) = lines.recv().await {
-            server.receive(&line?, None)?;
-        } else {
-            return Ok(());
+            Some((id, result)) = futures.next(), if !futures.is_empty() => {
+                let index = active.iter().position(|a| a.id == id).unwrap();
+                let current = active.swap_remove(index);
+                if !current.cancel.is_cancelled() {
+                    reply(id, result)?;
+                }
+                if current.owner.is_some() { gateway.reap().await; }
+            }
+            _ = gateway.expire(), if browser => gateway.reap().await,
         }
     }
+}
+
+async fn execute(call: Call, computer: &Computer, gateway: &web::Gateway) -> (Value, Value) {
+    let mut answer = match call.request {
+        Work::Desktop(request) => {
+            content(computer.execute_cancellable(*request, &call.cancel).await)
+        }
+        Work::Browser { owner, name, args } => {
+            let result = tokio::select! {
+                biased;
+                _ = call.cancel.cancelled() => None,
+                value = gateway.content(&owner, &name, args) => Some(value)
+            };
+            match result {
+                Some(row) => row,
+                None => {
+                    gateway.release(&owner).await;
+                    Value::Null
+                }
+            }
+        }
+    };
+    if call.stateless {
+        answer["resultType"] = json!("complete");
+    }
+    (call.id, answer)
 }
 
 #[cfg(test)]
@@ -384,8 +501,10 @@ mod tests {
         let queue = |id| Call {
             id,
             stateless: false,
-            request: Request::for_caller(Action::ListDisplays, Options::default(), String::new())
-                .unwrap(),
+            request: Work::Desktop(Box::new(
+                Request::for_caller(Action::ListDisplays, Options::default(), String::new())
+                    .unwrap(),
+            )),
             cancel: Cancellation::default(),
         };
         server.queue.push_back(queue(json!("1")));
@@ -393,7 +512,14 @@ mod tests {
         for id in [json!("unknown"), json!("1"), json!(1)] {
             let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
                                "params":{"requestId":id}});
-            server.receive(&serde_json::to_vec(&cancel)?, Some((&current, &running)))?;
+            server.receive(
+                &serde_json::to_vec(&cancel)?,
+                &[Active {
+                    id: current.clone(),
+                    cancel: running.clone(),
+                    owner: None,
+                }],
+            )?;
             assert_eq!(running.is_cancelled(), id == 1);
         }
         assert_eq!(server.queue.len(), 1);

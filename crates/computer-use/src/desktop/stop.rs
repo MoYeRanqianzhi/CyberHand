@@ -32,7 +32,9 @@ impl Cancellation {
         self.0.cancelled.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn cancelled(&self) {
+    /// Wait for a cancellation request, including one sent before
+    /// subscribing. Multiple operations can observe the same signal.
+    pub async fn cancelled(&self) {
         // Subscribe before checking. A cancellation between these two
         // steps must wake the future even if no waker was installed yet.
         let wake = self.0.wake.notified();

@@ -1,13 +1,13 @@
 //! Built-in main agent. It owns conversation state and delegates only the
 //! requested desktop goal. No recording device, shell, MCP process, desktop
 //! connection or model is started merely by importing the library.
-mod browser;
+pub(crate) mod browser;
 mod children;
 pub mod compaction;
 mod conversation;
 mod desktop;
 pub mod duplex;
-mod files;
+pub(crate) mod files;
 pub mod interaction;
 mod mcp;
 mod prompt;

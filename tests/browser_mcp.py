@@ -1,0 +1,130 @@
+"""Check browser MCP with a private runtime, empty PATH and local HTTP server."""
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from browser import Page
+
+
+def exercise(binary, root, origin, *options):
+    env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root))
+    with subprocess.Popen([binary, "mcp", *options], env=env, cwd=root,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        def send(method, params, number=None):
+            row = dict(jsonrpc="2.0", method=method, params=params)
+            if number is not None:
+                row["id"] = number
+            process.stdin.write(json.dumps(row).encode() + b"\n")
+            process.stdin.flush()
+
+        def read(number):
+            response = json.loads(process.stdout.readline())
+            assert response["id"] == number, response
+            return response
+
+        def browser(action, thread="a", fail=False, **args):
+            send("tools/call", {"name": "browser_"+action, "arguments": args,
+                                "_meta": {"threadId": thread}}, 4)
+            response = read(4)
+            result = response["result"]
+            assert result["isError"] == fail, (action, str(result)[:600])
+            if fail:
+                return
+            if result["content"][0]["type"] == "image":
+                return base64.b64decode(result["content"][0]["data"], validate=True)
+            return json.loads(result["content"][0]["text"])
+
+        send("initialize", dict(clientInfo=dict(name="local-host"),
+                                protocolVersion="2025-11-25"), 1)
+        assert "result" in read(1)
+        send("notifications/initialized", {})
+        send("tools/list", {}, 2)
+        tools = read(2)["result"]["tools"]
+        names = {item["name"] for item in tools}
+        assert len(names) == len(tools)
+        if not options:
+            assert names == {"screenshot", "list_displays"}
+            send("tools/call", dict(name="browser_open", arguments={}), 3)
+            assert read(3)["error"]["code"] == -32602
+            return
+        assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
+                "browser_route", "browser_network_request", "browser_tabs",
+                "browser_generate_locator", "browser_webmcp_call"} <= names
+        main = browser("navigate", url=origin+"/main")
+        assert main["snapshot"]["nodes"]
+        field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")
+        browser("type", target=field, text="one")
+        assert browser("evaluate", function="()=>document.querySelector('input').value")["result"] == "one"
+        second = browser("navigate", "b", url=origin+"/other")
+        assert (main["browserId"] != second["browserId"]
+                and main["controller"] != second["controller"])
+        browser("click", "b", target=field, fail=True, timeout=300)
+        browser("close", "b", browserId=main["browserId"], fail=True)
+        assert browser("run_code_unsafe", code="async page=>page.getByLabel('Message').inputValue()")["result"] == "one"
+        browser("run_code_unsafe", code="async page=>require('node:fs')", fail=True)
+        browser("run", code="return await tools.browser({action:'open',session:'s',executable:'x'})", fail=True)
+        browser("run", code="return await tools.browser({action:'upload',files:['../host']})", fail=True)
+        browser("route", pattern="**/mcp", status=200, body="local-only")
+        assert browser("evaluate", function="()=>fetch('/mcp').then(r=>r.text())")["result"] == "local-only"
+        index = browser("network_requests", filter="/mcp$")["result"][0]["index"]
+        received = browser("network_request", index=index, part="response-body")["result"]
+        assert received == "local-only", received
+        browser("network_request", index=index, part="close-all", fail=True)
+        browser("verify_element_visible", role="button", accessibleName="Submit")
+        browser("verify_value", target=field, type="textbox", value="one")
+        assert browser("evaluate", function="el=>el.value", target=field, format="json")["result"] == '"one"'
+        assert browser("evaluate", function="async()=>123n", format="string")["result"] == "123"
+        browser("evaluate", function="()=>{const file=document.createElement('input');file.type='file';file.id='picker';file.oncancel=()=>window.cancelled=true;document.body.append(file)}")
+        browser("click", target="#picker")
+        browser("file_upload")
+        assert browser("evaluate", function="()=>window.cancelled")["result"] is True
+        browser("file_upload", fail=True)
+        assert browser("take_screenshot").startswith(b"\x89PNG")
+        browser("take_screenshot", filename="../escape.png", fail=True)
+        if "--browser-root" in options:
+            browser("take_screenshot", filename="fixture.png")
+            assert (root / "workspace" / "fixture.png").read_bytes().startswith(b"\x89PNG")
+            browser("take_screenshot", filename="fixture.jpg")
+            assert (root / "workspace" / "fixture.jpg").read_bytes().startswith(b"\xff\xd8")
+            browser("take_screenshot", filename="fixture.png", fail=True)
+        else:
+            browser("take_screenshot", filename="fixture.png", fail=True)
+        send("tools/call", {"name": "browser_wait_for", "arguments": {"time": 30},
+                            "_meta": {"threadId": "a"}}, 5)
+        time.sleep(.1)
+        start = time.monotonic()
+        # A blocked browser must not serialize other conversations.
+        assert browser("evaluate", "b", function="()=>location.pathname")["result"] == "/other"
+        assert time.monotonic() - start < 3
+        send("notifications/cancelled", {"requestId": 5})
+        assert len(browser("sessions")["sessions"]) == 1
+        assert time.monotonic() - start < 3
+        browser("close")
+        assert browser("sessions")["sessions"] == []
+        assert len(browser("sessions", "b")["sessions"]) == 1
+        print(f"{len(names)-2} browser tools advertised. Isolation, navigation, script, route, files and cancellation passed.")
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                executable = Path(sys.argv[1]).resolve()
+                url = "http://127.0.0.1:" + str(server.server_port)
+                (root / "workspace").mkdir()
+                (root / "browser.json").write_text(json.dumps(
+                    {"presets": {"testing": {"executable": os.environ["CH_TEST_BROWSER"]}}}))
+                exercise(executable, root, url)
+                args = ["--browser", "--browser-preset", "testing"]
+                exercise(executable, root, url, *args)
+                exercise(executable, root, url, *args, "--browser-root", str(root / "workspace"))
+        finally:
+            server.shutdown()

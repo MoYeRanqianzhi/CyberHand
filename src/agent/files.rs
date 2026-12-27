@@ -284,7 +284,7 @@ pub(super) fn regular(path: &Path) -> Result<fs::File> {
 /// Keep approval bound to the opened bytes. A browser can read its file
 /// input well after the tool returns, when a workspace name may have
 /// been replaced. Give it a private snapshot owned by the live session.
-pub(super) fn browser_input(
+pub(crate) fn browser_input(
     root: &Path,
     access: FileAccess,
     name: &str,

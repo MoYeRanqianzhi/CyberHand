@@ -36,7 +36,7 @@ enum Cli {
     /// Operate a named browser, isolated context or approved extension tab.
     #[command(after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
-    /// Serve read-only display and screenshot tools over MCP stdio.
+    /// Serve display and screenshot tools over MCP stdio. Browser control is opt-in.
     #[command(
         after_help = "Configure a trusted host to start the executable with args [\"mcp\"].
 The screenshot tool returns JPEG image content to that call. No screenshot
@@ -44,6 +44,8 @@ files are written. The host may store or transmit the returned images.
 Use the returned session UUID to select a desktop task explicitly."
     )]
     Mcp {
+        #[command(flatten)]
+        web: crate::browser::mcp::Options,
         /// Return pixels without displaying a cursor, if user policy permits.
         #[arg(long)]
         no_cursor: bool,
@@ -309,7 +311,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             *out = json!({"default": catalog.exec.model,"agent":catalog.agent.model, "models": catalog.models});
             Ok(())
         }
-        Cli::Mcp { no_cursor } => mcp::serve(home, no_cursor).await,
+        Cli::Mcp { no_cursor, web } => mcp::serve(home, no_cursor, web).await,
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Browser(args) => {
             *out = json!({});

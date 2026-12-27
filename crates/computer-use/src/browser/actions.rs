@@ -368,6 +368,36 @@ impl Page<'_> {
                 )
                 .await?
             }
+            "cancel-file-chooser" => {
+                // The chooser is intercepted before any OS dialog opens.
+                // Cancelling preserves the previous FileList. Setting it
+                // to an empty list instead would silently clear the input.
+                let node = self
+                    .attached(|t| t.chooser.clone())?
+                    .context("no pending file chooser")?;
+                let group = super::locator::Group {
+                    page: self,
+                    name: uuid::Uuid::new_v4().to_string(),
+                };
+                let resolved = self
+                    .call(
+                        "DOM.resolveNode",
+                        json!({"backendNodeId":node["backendNodeId"],"objectGroup":group.name}),
+                    )
+                    .await?;
+                let object = text(&resolved["object"], "objectId")?;
+                let reply = self.call("Runtime.callFunctionOn",json!({
+                    "objectId":object,"functionDeclaration":"function(){this.dispatchEvent(new Event('cancel',{bubbles:true}))}"
+                })).await;
+                super::value(reply?)?;
+                self.browser.wire.state(|s| {
+                    if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session)
+                        && t.chooser.as_ref() == Some(&node)
+                    {
+                        t.chooser = None
+                    }
+                });
+            }
             "upload" | "drop" => {
                 let files = p["files"]
                     .as_array()

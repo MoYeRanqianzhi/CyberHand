@@ -308,10 +308,22 @@ impl Rule {
                     "content-length" | "transfer-encoding"
                 )
             });
-            if let Some(mime) = p["contentType"]
-                .as_str()
-                .or_else(|| p.get("json").map(|_| "application/json"))
-            {
+            // CDP treats an untyped payload as binary, even when the
+            // producer supplied a UTF-8 string. Preserve explicit headers
+            // and never guess the encoding of base64 or file contents.
+            let typed = response_headers.iter().any(|h| {
+                h["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("content-type"))
+            });
+            let default_mime = if typed || p.get("bodyBase64").is_some() {
+                None
+            } else if p.get("json").is_some() {
+                Some("application/json")
+            } else {
+                p.get("body").map(|_| "text/plain; charset=utf-8")
+            };
+            if let Some(mime) = p["contentType"].as_str().or(default_mime) {
                 replace(&mut response_headers, header("Content-Type", mime)?);
             }
             if let Some(view) = &cors {

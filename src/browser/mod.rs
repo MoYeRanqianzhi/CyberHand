@@ -18,9 +18,10 @@ use tokio::{sync::Mutex, time::Instant};
 pub(crate) mod command;
 pub(crate) mod host;
 pub(crate) mod ipc;
+pub(crate) mod mcp;
 mod profile;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Controller {
     key: String,
     label: String,

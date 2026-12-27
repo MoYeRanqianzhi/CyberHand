@@ -116,9 +116,9 @@ impl Locator {
 
 /// Object groups bound the lifetime of even a partially resolved locator.
 /// Releasing the group on cancellation frees detached subtrees as well.
-struct Group<'a, 'b> {
-    page: &'a Page<'b>,
-    name: String,
+pub(super) struct Group<'a, 'b> {
+    pub page: &'a Page<'b>,
+    pub name: String,
 }
 
 impl Drop for Group<'_, '_> {

@@ -35,7 +35,7 @@ pub(super) fn tool() -> Tool {
     }
 }
 
-fn prepare(
+pub(crate) fn prepare(
     root: &Path,
     access: FileAccess,
     mut p: Value,
@@ -54,6 +54,15 @@ fn prepare(
     }
     let mut transfer = None;
     let action = files::string(&p, "action")?.to_owned();
+    if let Some(name) = p.get("bodyFile") {
+        ensure!(action == "route", "bodyFile requires a route");
+        let (_, input) =
+            files::browser_input(root, access, name.as_str().context("expected body file")?)?;
+        let mut bytes = Vec::new();
+        input.take((16 << 20) + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 16 << 20, "response body too large");
+        p["bodyBase64"] = json!(STANDARD.encode(bytes));
+    }
     if let Some(paths) = p.get_mut("files") {
         ensure!(
             matches!(action.as_str(), "upload" | "drop"),
@@ -121,6 +130,7 @@ pub(super) async fn execute(
     let (p, transfer, path) = if args.get("files").is_some()
         || args.get("filename").is_some()
         || args.get("params").is_some()
+        || args.get("bodyFile").is_some()
         || args.get("path").is_some()
     {
         tokio::task::spawn_blocking(move || prepare(&root, access, args)).await??
