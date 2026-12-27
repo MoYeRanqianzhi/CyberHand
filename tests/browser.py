@@ -3,7 +3,9 @@
 Supply the executable as argv[1] and CH_TEST_BROWSER as the browser path.
 No other profile, service, network origin or model endpoint is needed.
 """
+import base64
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Page(BaseHTTPRequestHandler):
     visits = []
 
+    def echo_socket(self):
+        # A local RFC 6455 peer for short text and binary frames. No
+        # third-party server, remote connection or browser plugin.
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+        if "Sec-WebSocket-Protocol" in self.headers:
+            self.send_header("Sec-WebSocket-Protocol", self.headers["Sec-WebSocket-Protocol"].split(",")[0])
+        self.end_headers()
+        self.close_connection = True
+        try:
+            while True:
+                header = self.rfile.read(2)
+                if len(header) != 2:
+                    return
+                opcode, length = header[0] & 15, header[1] & 127
+                assert length < 126 and header[1] & 128
+                mask = self.rfile.read(4)
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(length)))
+                self.wfile.write(bytes([128 | opcode, length]) + data)
+                if opcode == 8:
+                    return
+        except ConnectionError:
+            return
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.send_response(201)
@@ -31,6 +61,9 @@ class Page(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Page.visits.append(self.path)
+        if self.path.startswith("/echo") and self.headers.get("Upgrade", "").lower() == "websocket":
+            self.echo_socket()
+            return
         if self.path == "/api-login":
             self.send_response(200)
             self.send_header("Set-Cookie","secret=one; HttpOnly; Path=/")
@@ -551,6 +584,63 @@ def check(folder, binary, server):
         }""")["result"]
         assert leftover==[0,0],leftover
         print("Bindings, typed values, source frames, rejection and script cleanup passed.")
+        sockets=cli("run-code",r"""async page=>{
+            const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
+            const seen=[]
+            let same
+            page.once("websocket",ws=>{
+                same=ws
+                ws.on("framesent",frame=>seen.push(typeof frame.payload==="string"?frame.payload:Array.from(frame.payload)))
+                ws.on("framereceived",frame=>seen.push(typeof frame.payload==="string"?frame.payload:Array.from(frame.payload)))
+                ws.once("close",s=>seen.push(s===ws))
+            })
+            const opened=page.waitForWebSocket({timeout:3000})
+            await page.evaluate(url=>new Promise((done,fail)=>{
+                const socket=window.socket=new WebSocket(url,["echo"])
+                socket.binaryType="arraybuffer"
+                socket.onerror=fail
+                socket.onopen=()=>done(true)
+            }),url)
+            const socket=await opened
+            if(socket!==same||socket.url()!==url || socket.isClosed())throw Error("wrong socket")
+            const send=page=>page.evaluate(()=>new Promise(done=>{
+                socket.onmessage=e=>done(e.data)
+                socket.send("hi")
+            }))
+            const receipt=socket.waitForFrameReceived({timeout:2500,predicate:frame=>frame.payload==="hi"})
+            await send(page)
+            if((await receipt).payload!=="hi")throw Error("wrong payload")
+            await page.evaluate(()=>new Promise(done=>{
+                socket.onmessage=e=>done(e.data.byteLength)
+                socket.send(new Uint8Array([0,255,4]))
+            }))
+            const closed=socket.waitForEvent("close",{timeout:3000})
+            await page.evaluate(()=>new Promise(done=>{
+                socket.onclose=()=>done(true)
+                socket.close(1000,"end")
+            }))
+            if((await closed)!==socket||!socket.isClosed())throw Error("lost close")
+            const created=page.waitForEvent("worker",{timeout:3000})
+            await page.evaluate(()=>new Promise(ready=>{
+               const js="self.onmessage=e=>{self.ws=new WebSocket(e.data);ws.onopen=()=>postMessage('ok')};postMessage('ready')"
+               window.creator=new Worker(URL.createObjectURL(new Blob([js],{type:"application/javascript"})))
+               creator.onmessage=()=>ready(true)
+            }))
+            const worker=await created
+            const workerSocket=worker.waitForWebSocket({timeout:3000})
+            await page.evaluate(url=>new Promise(done=>{
+                creator.onmessage=()=>done(true)
+                creator.postMessage(url)
+            }),url)
+            const other=await workerSocket
+            const response=other.waitForEvent("framereceived",{timeout:3000})
+            await worker.evaluate(()=>ws.send("worker"))
+            seen.push(other.worker()===worker,(await response).payload)
+            await page.evaluate(()=>creator.terminate())
+            return seen
+        }""")["result"]
+        assert sockets==["hi","hi",[0,255,4],[0,255,4],True,True,"worker"],sockets
+        print("WebSocket identity, text, binary, close and worker events passed.")
         rules=cli("run-code", """async page=>{
             const ctx=await browser.newContext()
             let count=0

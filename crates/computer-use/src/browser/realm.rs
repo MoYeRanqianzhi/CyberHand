@@ -173,7 +173,9 @@ impl Browser {
             else {
                 return Value::Null;
             };
-            json!({"tab":tab,"frames":s.frames_for(&t.session),"workers":s.workers_for(&t.session)})
+            let sockets=s.targets.iter().filter(|c|!c.sockets.is_empty() && s.under(c,&t.session))
+                .flat_map(|c|c.sockets.iter()).collect::<Vec<_>>();
+            json!({"tab":tab,"frames":s.frames_for(&t.session),"workers":s.workers_for(&t.session),"sockets":sockets})
         })
     }
 }

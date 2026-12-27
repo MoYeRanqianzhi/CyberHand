@@ -392,6 +392,7 @@ function __browserAPI(host) {
             function decode(row){
                 const data=row.data
                 switch(row.event){
+                    case "websocket":return state.tree.socket(data)
                     case "framenavigated":case "frameattached":case "framedetached":return state.tree.frame(data)
                     case "worker":case "serviceworker":case "workerclosed":return state.tree.worker(data)
                     case "request":case "requestfinished":case "requestfailed": return traffic(data)?.request
@@ -417,6 +418,7 @@ function __browserAPI(host) {
             page._events=events
             page._decode=decode
             page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match)})
+            page.waitForWebSocket=opts=>page.waitForEvent("websocket",opts)
             page.waitForResponse=(match,opts)=>page.waitForEvent("response",{...opts,predicate:__chMatchURL(match)})
             page.waitForNavigation=async opts=>{
                 const match=opts?.url?__chMatchURL(opts.url):null

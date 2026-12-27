@@ -277,8 +277,17 @@ impl Traffic {
             | "Network.webSocketFrameError"
             | "Network.webSocketClosed"
             | "Network.webSocketHandshakeResponseReceived" => {
+                // Request numbers are local to the debugger target. A
+                // worker can reuse an ID that is live in the main frame.
+                let id = format!("{}:{native}", target.info.id);
+                if method == "Network.webSocketCreated" && target.sockets.len() < 1024 {
+                    target.sockets.insert(id.clone());
+                }
+                if method == "Network.webSocketClosed" {
+                    target.sockets.remove(&id);
+                }
                 self.log(session,sequence,"websocket",json!({"event":method.trim_start_matches("Network.webSocket"),
-                    "id":native,"url":p["url"],"timestamp":p["timestamp"],"opcode":p["response"]["opcode"],
+                    "id":id,"url":p["url"],"timestamp":p["timestamp"],"opcode":p["response"]["opcode"],
                     "data":p["response"]["payloadData"],"error":p["errorMessage"],"status":p["response"]["status"]}));
                 return;
             }

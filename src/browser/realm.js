@@ -2,7 +2,8 @@
 // tab. Keep each object's identity across updates, including renderer swaps.
 function __chRealms(state,makePage,attachHandles) {
     let frames=[],workers=[]
-    const frameIndex=new Map(),workerIndex=new Map()
+    const frameIndex=new Map(),workerIndex=new Map(),sockets=new Map()
+    let activeSockets=new Set()
     const main={name:"",url:state.url}
     function view(item){
         if(!item)return null
@@ -42,6 +43,8 @@ function __chRealms(state,makePage,attachHandles) {
     }
     function update(data){
         if(!data)return
+        activeSockets=new Set(data.sockets||[])
+        if(sockets.size>512)for(const id of sockets.keys())if(!activeSockets.has(id) && sockets.size>512)sockets.delete(id)
         for(const item of frames)item.detached=true
         frames=data.frames.map((f,i)=>{
             const item=i===0?main:(frameIndex.get(f.id)??{})
@@ -60,6 +63,24 @@ function __chRealms(state,makePage,attachHandles) {
         if(workerIndex.size>256)for(const [id,item] of workerIndex)if(item.closed && workerIndex.size>256)workerIndex.delete(id)
     }
     return {
+        socket(data) {
+            if(sockets.has(data.id))return sockets.get(data.id)
+            const api={
+                url:()=>data.url,
+                isClosed:()=>state.closed||!activeSockets.has(data.id),
+                worker:()=>workerIndex.get(data.workerId)?.view??null
+            }
+            const convert=(name,frame)=>{
+                if(name==="close")return api
+                if(name==="socketerror")return frame.error
+                return {payload:frame.opcode===2?__chBytes({base64:frame.data}):frame.data}
+            }
+            __chChildEvents(api,state.page,{close:"socketclosed"},(_,event)=>event.id===data.id,convert)
+            api.waitForFrameSent=opts=>api.waitForEvent("framesent",opts)
+            api.waitForFrameReceived=opts=>api.waitForEvent("framereceived",opts)
+            sockets.set(data.id,api)
+            return api
+        },
         update,frame,worker,byWorker:id=>workerIndex.get(id)?.view??null,
         main:()=>view(main),
         get:id=>frameIndex.get(id)?.detached?null:view(frameIndex.get(id)),
