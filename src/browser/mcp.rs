@@ -333,13 +333,13 @@ const TOOLS: &[Spec] = &[
         "take_screenshot",
         "Capture the page or a selected element",
         "",
-        "target element type filename fullPage scale omitBackground",
+        "target element type filename fullPage scale omitBackground quality clip animations caret mask maskColor style",
     ),
     (
         "pdf_save",
         "Print the page to PDF",
         "",
-        "filename landscape printBackground",
+        "filename landscape printBackground format width height margin scale preferCSSPageSize displayHeaderFooter headerTemplate footerTemplate omitBackground pageRanges tagged outline",
     ),
     (
         "console_messages",
@@ -526,7 +526,7 @@ fn property(key: &str) -> Value {
         "tab" => json!({"type":"string","description":"Stable tab ID, independent of selection."}),
         "timeout" | "clickCount" | "delay" | "times" | "maxResults" | "status" | "index"
         | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration" | "fps"
-        | "offset" | "length" => {
+        | "offset" | "length" | "quality" => {
             json!({"type":"integer","minimum":0})
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
@@ -562,13 +562,13 @@ fn property(key: &str) -> Value {
         | "step"
         | "reportAnonymousScripts"
         | "resetOnNavigation" => json!({"type":"boolean"}),
-        "paths" | "items" | "values" | "modifiers" | "headers" => {
+        "paths" | "items" | "values" | "modifiers" | "headers" | "mask" => {
             json!({"type":"array","items":{"type":"string"}})
         }
         "fields" => {
             json!({"type":"array","items":{"type":"object","required":["type","target","value"],"properties":{"type":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"value":{"type":"string"}}}})
         }
-        "data" | "args" | "params" | "size" => json!({"type":"object"}),
+        "data" | "args" | "params" | "size" | "clip" | "margin" => json!({"type":"object"}),
         _ => json!({"type":"string"}),
     }
 }
@@ -581,6 +581,13 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("pdf_save","width"|"height")=>json!({"type":["string","number"]}),
+                    ("pdf_save","scale")=>json!({"type":"number"}),
+                    ("pdf_save","preferCSSPageSize"|"displayHeaderFooter"|"tagged"|"outline")=>json!({"type":"boolean"}),
+                    ("take_screenshot","type")=>json!({"type":"string","enum":["png","jpeg","webp"]}),
+                    ("take_screenshot","scale")=>json!({"type":"string","enum":["css","device"]}),
+                    ("take_screenshot","animations")=>json!({"type":"string","enum":["allow","disabled"]}),
+                    ("take_screenshot","caret")=>json!({"type":"string","enum":["hide","initial"]}),
                     ("snapshot","format")=>json!({"type":"string","enum":["native","yaml","json"]}),
                     ("snapshot","mode")=>json!({"type":"string","enum":["default","ai"]}),
                     ("open","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
@@ -620,7 +627,9 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
     for (k, v) in obj {
         let prop = schema.get(k).context("unexpected browser tool argument")?;
         let valid = match prop["type"].as_str() {
-            None if name == "clock" && matches!(k.as_str(), "time" | "ticks") => {
+            None if (name == "clock" && matches!(k.as_str(), "time" | "ticks"))
+                || (name == "pdf_save" && matches!(k.as_str(), "width" | "height")) =>
+            {
                 v.is_string() || v.is_number()
             }
             Some("integer") => v.is_u64(),
@@ -1083,9 +1092,10 @@ impl Gateway {
                             }
                         }
                     }
+                    let bytes = super::command::return_contents(&call.args);
                     let r = self.command(owner, call.args).await.and_then(|out| {
                         ensure!(
-                            out.to_string().len() <= 4 << 20,
+                            super::command::within_result_limit(&out, bytes),
                             "narrow browser results before returning them to a script"
                         );
                         for key in ["session", "controller", "browserId", "tab"] {

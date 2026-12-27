@@ -646,7 +646,7 @@ impl Page<'_> {
                 let locator = has_target.then(|| target(p)).transpose()?;
                 Box::pin(self.file_input(locator.as_ref(), action == "drop", p)).await?;
             }
-            "screenshot" | "pdf" => return self.capture(action, p).await,
+            "screenshot" | "pdf" => return Box::pin(self.capture(action, p)).await,
             "downloads" | "download" | "download-save" | "download-cancel" | "download-delete"
             | "download-read" | "download-path" => {
                 return self.download(action, p).await;
@@ -705,21 +705,20 @@ impl Page<'_> {
         } else {
             json!({"scale":"css","type":"jpeg","quality":68})
         };
-        let (mut image, snapshot) =
-            tokio::try_join!(self.capture("screenshot", &options), async {
-                if !annotate {
-                    return Ok(None);
-                }
-                self.read_snapshot(
-                    SnapshotOptions {
-                        boxes: true,
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .await
-                .map(Some)
-            })?;
+        let (mut image, snapshot) = tokio::try_join!(self.preview(&options), async {
+            if !annotate {
+                return Ok(None);
+            }
+            self.read_snapshot(
+                SnapshotOptions {
+                    boxes: true,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .map(Some)
+        })?;
         ensure!(
             self.document_id()? == document,
             "document changed during review capture"
@@ -733,104 +732,5 @@ impl Page<'_> {
             base64,
             snapshot,
         })
-    }
-
-    async fn capture(&self, action: &str, p: &Value) -> Result<Value> {
-        if action == "pdf" {
-            let mut params = json!({});
-            for name in [
-                "landscape",
-                "displayHeaderFooter",
-                "printBackground",
-                "scale",
-                "paperWidth",
-                "paperHeight",
-                "marginTop",
-                "marginBottom",
-                "marginLeft",
-                "marginRight",
-                "pageRanges",
-                "headerTemplate",
-                "footerTemplate",
-                "preferCSSPageSize",
-                "generateTaggedPDF",
-                "generateDocumentOutline",
-            ] {
-                if let Some(v) = p.get(name) {
-                    params[name] = v.clone();
-                }
-            }
-            let mut output = self.call("Page.printToPDF", params).await?;
-            return Ok(json!({"mime":"application/pdf","base64":output["data"].take()}));
-        }
-        let format = p["type"].as_str().unwrap_or("png");
-        ensure!(
-            matches!(format, "png" | "jpeg" | "webp"),
-            "expected png, jpeg or webp"
-        );
-        let mut params = json!({"format":format,"captureBeyondViewport":true,"fromSurface":true});
-        if let Some(quality) = p.get("quality") {
-            params["quality"] = quality.clone();
-        }
-        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
-        let view = &metrics["cssLayoutViewport"];
-        let mut clip = if p["fullPage"] == true {
-            metrics["cssContentSize"].clone()
-        } else if p.get("target").or_else(|| p.get("ref")).is_some() {
-            let l = target(p)?;
-            self.query(&l, "scroll", p.clone()).await?;
-            let mut rect = self.query(&l, "bounding-box", p.clone()).await?;
-            let scroll = self.call("Page.getLayoutMetrics", json!({})).await?;
-            for (key, offset, axis) in [("x", "pageX", 0), ("y", "pageY", 1)] {
-                rect[key] = json!(
-                    number(&rect, key)?
-                        + number(&scroll["cssLayoutViewport"], offset)?
-                        + self.offset[axis]
-                );
-            }
-            rect
-        } else if let Some(rect) = p.get("clip") {
-            rect.clone()
-        } else {
-            json!({"x":view["pageX"],"y":view["pageY"],"width":view["clientWidth"],"height":view["clientHeight"]})
-        };
-        let (width, height) = (number(&clip, "width")?, number(&clip, "height")?);
-        ensure!(
-            width > 0. && height > 0. && width * height <= 100_000_000.,
-            "invalid or oversized screenshot"
-        );
-        clip["scale"] = json!(if p["scale"] == "css" {
-            1. / self
-                .evaluate("devicePixelRatio")
-                .await?
-                .as_f64()
-                .unwrap_or(1.)
-        } else {
-            1.
-        });
-        params["clip"] = clip;
-        let _background = if p["omitBackground"] == true {
-            self.call(
-                "Emulation.setDefaultBackgroundColorOverride",
-                json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
-            )
-            .await?;
-            Some(Background(self))
-        } else {
-            None
-        };
-        let mut output = self.call("Page.captureScreenshot", params).await?;
-        Ok(json!({"mime":format!("image/{format}"),"base64":output["data"].take()}))
-    }
-}
-
-struct Background<'a, 'b>(&'a Page<'b>);
-impl Drop for Background<'_, '_> {
-    fn drop(&mut self) {
-        self.0.browser.wire.release(
-            &self.0.session,
-            "Emulation.setDefaultBackgroundColorOverride",
-            json!({}),
-        );
     }
 }

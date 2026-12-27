@@ -311,7 +311,7 @@ impl Pool {
             p.get("params").is_none() || action == "webmcp-call",
             "unexpected nested arguments"
         );
-        let scripted = p.get("_site").is_some();
+        let scripted = command::return_contents(&p);
         let (p, transfer, out) = if agent::browser::needs_files(&p) {
             let dir = root
                 .context("browser file access requires --browser-root")?

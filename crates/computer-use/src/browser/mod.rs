@@ -17,6 +17,7 @@ mod archive;
 mod aria;
 mod binding;
 mod callbacks;
+mod capture;
 mod clock;
 mod context;
 mod cookies;
@@ -51,6 +52,10 @@ pub use actions::ReviewFrame;
 use anyhow::{Context, Result, bail, ensure};
 pub use aria::{AriaMode, AriaOptions};
 pub use callbacks::ScriptCommands;
+pub use capture::{
+    ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotFormat, ScreenshotMask,
+    ScreenshotOptions, ScreenshotScale,
+};
 pub use clock::{ClockAction, ClockReading};
 pub use coverage::{
     CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,

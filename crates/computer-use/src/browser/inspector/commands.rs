@@ -388,6 +388,9 @@ impl Client {
                     self.proxy(sid, "Dialog.handleJavaScriptDialog", p.clone()).await
                 }
             }
+            "Emulation.setDefaultBackgroundColorOverride" if !ff => {
+                self.render(sid,"Page.setDefaultBackgroundColorOverride",p.clone()).await
+            }
             "Page.captureScreenshot" => {
                 let mut clip = fields(&p["clip"], &["x", "y", "width", "height"]);
                 let css = p["clip"]["scale"].as_f64().is_some_and(|scale| scale != 1.);

@@ -435,6 +435,11 @@ def exercise(binary, root, origin, *options):
         browser("download_read",id=handle,offset=0,fail=True)
         browser("download", id=handle, fail=True)
         assert browser("take_screenshot").startswith(b"\x89PNG")
+        clipped=browser("take_screenshot",clip={"x":3,"y":8,"width":65,"height":21},mask=["button"],
+                        maskColor="green",caret="initial",style="button {opacity: 0.5}",animations="disabled")
+        assert int.from_bytes(clipped[16:20],"big")==65 and int.from_bytes(clipped[20:24],"big")==21
+        browser("take_screenshot",quality=25,fail=True)
+        browser("take_screenshot",maskColor="no such color",mask=["button"],fail=True)
         browser("take_screenshot", filename="../escape.png", fail=True)
         if "--browser-root" in options:
             browser("take_screenshot", filename="fixture.png")

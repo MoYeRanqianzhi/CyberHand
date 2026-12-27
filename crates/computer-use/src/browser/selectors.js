@@ -191,6 +191,10 @@ function (steps, operation, options, ...refs) {
   if (operation==="all") return list()
   if (operation==="count") return items.length
   if (operation==="nodes") return items
+  if (operation==="mask-boxes") {
+    if(items.length>4096)throw Error("Narrow the screenshot mask to 4096 elements")
+    return items.map(rect)
+  }
   if (operation==="texts") return items.map(el=>options.inner?el.innerText:el.textContent)
   // Highlights can cover a collection. A newer overlay replaces an older
   // one on the same element. The older disposable must not remove it.
@@ -321,6 +325,14 @@ function (steps, operation, options, ...refs) {
       return true
     }
     case "blur": el.blur(); return true
+    case "capture-box": {
+      if(!visible(el))return {retry:"Element is not visible"}
+      const before=rect(el)
+      if(before.x<0 || before.y<0 || before.x+before.width>innerWidth || before.y+before.height>innerHeight)
+        el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"})
+      const box=rect(el)
+      return {box,x:box.x,y:box.y}
+    }
     case "scroll": el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});return true
     case "select-text": {
       if (el.select) el.select()

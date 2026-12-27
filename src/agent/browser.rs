@@ -65,6 +65,7 @@ pub(crate) fn needs_files(p: &Value) -> bool {
     p.get("filename").is_some()
         || p.get("files").is_some()
         || p.get("bodyFile").is_some()
+        || (action == "screenshot" && p.get("stylePath").is_some())
         || p.pointer("/options/recordVideo/dir").is_some()
         || (p.get("path").is_some() && file_path(action))
         || (matches!(action, "context-new" | "api-new") && p["options"]["storageState"].is_string())
@@ -96,6 +97,38 @@ pub(crate) fn prepare(
     }
     let mut transfer = None;
     let action = files::string(&p, "action")?.to_owned();
+    if action == "screenshot"
+        && let Some(styles) = p.as_object_mut().unwrap().remove("stylePath")
+    {
+        let paths = if styles.is_string() {
+            vec![styles]
+        } else {
+            styles
+                .as_array()
+                .context("expected stylePath or a list of paths")?
+                .clone()
+        };
+        ensure!(
+            !paths.is_empty() && paths.len() <= 32,
+            "expected 1 to 32 stylesheet paths"
+        );
+        let mut css = String::new();
+        for path in paths {
+            let (_, file) = files::browser_input(
+                root,
+                access,
+                path.as_str().context("expected stylesheet path")?,
+            )?;
+            file.take((1 << 20) + 1 - css.len() as u64)
+                .read_to_string(&mut css)?;
+            ensure!(css.len() < 1 << 20, "screenshot styles exceed 1 MiB");
+            css.push('\n');
+        }
+        if let Some(inline) = p.get("style") {
+            css.push_str(inline.as_str().context("expected CSS text")?);
+        }
+        p["style"] = Value::String(css);
+    }
     if matches!(action.as_str(), "open" | "context-new" | "api-new") {
         let parent = if action == "open" {
             &mut p
@@ -198,13 +231,13 @@ pub(super) async fn execute(
         (args, None, None)
     };
     let action = files::string(&p, "action")?.to_owned();
-    let scripted = p.get("_site").is_some();
+    let scripted = command::return_contents(&p);
     let mut data = client.call(p, transfer).await?;
     let mut media = Vec::new();
     let path = video_output(&root, access, path, &action, &data)?;
     if let Some(path) = path {
         command::publish(&mut data, &path, &action, scripted)?;
-    } else if action == "screenshot" {
+    } else if action == "screenshot" && !scripted {
         let mime = files::string(&data["result"], "mime")?.to_owned();
         let bytes = STANDARD.decode(files::string(&data["result"], "base64")?)?;
         data["result"] = json!({"mime":mime,"bytes":bytes.len()});
@@ -215,7 +248,10 @@ pub(super) async fn execute(
         });
     }
     ensure!(
-        data.to_string().len() <= 4 << 20,
+        command::within_result_limit(
+            &data,
+            scripted && matches!(action.as_str(), "pdf" | "screenshot")
+        ),
         "large browser result. Specify a filename or narrow the query"
     );
     Ok(Output { data, media })

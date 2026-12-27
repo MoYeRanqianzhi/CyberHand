@@ -225,6 +225,27 @@ ch browser -s live detach
 
 如果已经安装官方 Playwright 扩展，可直接使用 `ch browser -s live attach --extension=playwright --browser=chrome`，按该扩展的页面授权。已有可信的调试端点可由直接 CLI 用 `attach --cdp=地址` 接入。调试连接的权限可能覆盖整个浏览器。只授权指定标签时请用扩展。接入已有浏览器不会重定向其下载目录。
 
+## 截图和打印
+
+`page.screenshot()` 和 `locator.screenshot()` 返回 `Uint8Array`。提供 `path` 时还会在授权目录新建文件，已有文件不会被覆盖。脚本按文件扩展名选择 PNG、JPEG 或 WebP，也可以显式指定 `type`。PNG 不接受 `quality`。WebP 默认无损。
+
+```js
+const card = page.getByRole("article").first()
+const bytes = await card.screenshot({
+  path: "card.png", scale: "css", animations: "disabled",
+  mask: [card.locator(".account")], maskColor: "#222",
+  style: ".spinner { visibility: hidden }"
+})
+```
+
+脚本默认保留设备像素，CLI 默认按 CSS 像素输出。视口截图的 `clip` 从当前可见区域左上角起算，`fullPage: true` 时从文档原点起算。定位器会等待元素可见、位置稳定后截取其区域。遮罩覆盖同一标签里各定位器的匹配框，默认洋红色。它依赖截图时的布局，不能用来保证敏感内容完全消失。
+
+默认隐藏输入光标，使用 `caret: "initial"` 保留原状。`animations: "disabled"` 让有限动画走到结尾，截取后再启动无限动画。临时 CSS 也用于框架和开放的 Shadow DOM。`stylePath` 接受一个或多个授权目录内的文件名。`omitBackground` 可在 Chromium 和 WebKit 保留透明背景。Firefox 的协议没有此选项。
+
+Chromium 的 `page.pdf({format: "A4", printBackground: true, path: "page.pdf"})` 也返回字节。自定义纸张宽高和页边距接受 CSS 像素数或带 `px`、`in`、`cm`、`mm` 的字符串。指定 `format` 时按纸型决定尺寸。用 `tagged` 和 `outline` 启用标签和文档大纲。
+
+CLI 使用 `ch browser screenshot --mask='[".account"]' --animations=disabled --filename=page.png` 和 `ch browser pdf --format=A4 --filename=page.pdf`。MCP 对应 `browser_take_screenshot` 和 `browser_pdf_save`。Rust 嵌入使用 `Page::screenshot(ScreenshotOptions)` 取得编码字节，由宿主决定是否写文件。
+
 ## ARIA 快照
 
 `page.ariaSnapshot()` 返回 YAML 文本，`page.ariaSnapshotJSON()` 返回嵌套数组。定位器也有这两个方法。默认保留角色、名称、状态、文本和链接。可用 `depth` 限制层级，`boxes: true` 添加相对顶层视口的 CSS 像素坐标。`mode: "ai"` 还包括子框架、元素引用和可点击光标提示。

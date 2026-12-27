@@ -60,6 +60,8 @@ function __browserAPI(host,delay=__chDelay) {
     function withEngines(options){
         if(!registered.size)return
         const paths=[options.target,options.to,...(options.frames||[])]
+        if(options.action==="screenshot")
+            for(const mask of options.mask||[])paths.push(mask.target,...(mask.frames||[]))
         const used=new Map()
         for(const path of paths){
             if(!Array.isArray(path))continue
@@ -482,6 +484,22 @@ function __browserAPI(host,delay=__chDelay) {
                 }
                 return methods
             }
+            // A mask may target a different frame of the same page. Pass
+            // its own frame chain, never the opaque JS object or a tab
+            // index that could change while awaiting the screenshot.
+            async function screenshot(op,opts={}) {
+                const options={...opts,_bytes:true}
+                if(options.mask!==undefined) {
+                    if(!Array.isArray(options.mask))throw new TypeError("Expected mask locators")
+                    options.mask=options.mask.map(locator=>{
+                        if(!locator?._steps || locator.page()!==state.page)
+                            throw new TypeError("Screenshot masks must be locators on this page")
+                        const [frameId,frames]=JSON.parse(locator._frameScope)
+                        return {frameId,frames,target:locator._steps}
+                    })
+                }
+                return __chBytes(await op("screenshot",options))
+            }
             function loc(target) {
                 const op=(action,params)=>run(action,{...params,target})
                 const nested=step=>loc(target.concat([step]))
@@ -493,6 +511,7 @@ function __browserAPI(host,delay=__chDelay) {
                     or:other=>nested({by:"or",value:steps(other)}),
                     within:parent=>loc(steps(parent).concat([{by:"within",value:target}])),
                     contentFrame:()=>makePage(state,frames.concat([target]),frame),
+                    screenshot:opts=>screenshot(op,opts),
                     async all(){return Array.from({length:await locator.count()},(_,i)=>locator.nth(i))},
                     allInnerTexts:()=>op("texts",{inner:true}),
                     allTextContents:()=>op("texts"),
@@ -521,7 +540,7 @@ function __browserAPI(host,delay=__chDelay) {
                     blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",
                     count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
                     isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
-                    isChecked:"checked",boundingBox:"bounding-box",screenshot:"screenshot",waitFor:"wait-for",
+                    isChecked:"checked",boundingBox:"bounding-box",waitFor:"wait-for",
                     ariaSnapshot:"aria-snapshot",ariaSnapshotJSON:"aria-snapshot-json",
                     read:"read",generateLocator:"generate-locator"}
                 for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
@@ -566,7 +585,8 @@ function __browserAPI(host,delay=__chDelay) {
                 async setViewportSize(size){await run("resize",size)},
                 viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),
                 setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
-                screenshot:opts=>run("screenshot",opts),pdf:opts=>run("pdf",opts),
+                screenshot:opts=>screenshot(run,opts),
+                async pdf(opts){return __chBytes(await run("pdf",{...opts,_bytes:true}))},
                 snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("aria-snapshot",opts),
                 ariaSnapshotJSON:opts=>run("aria-snapshot-json",opts),find:(query,opts)=>run("find",{...opts,query}),
                 webmcp:{

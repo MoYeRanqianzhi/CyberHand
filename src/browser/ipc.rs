@@ -164,22 +164,27 @@ impl ScriptClient {
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(json!({"sessions":[]}));
         };
+        // Page methods consume the raw bytes, including when the caller
+        // also asked for a file. Plain tool calls keep artifact receipts.
+        let bytes = super::command::return_contents(&p);
         let mut row = request(pipe, p, Access::Tool, &self.owner, self.root.as_deref()).await?;
-        if matches!(
-            action.as_str(),
-            "screenshot"
-                | "pdf"
-                | "download-save"
-                | "video-stop"
-                | "page-video-save"
-                | "tracing-stop"
-                | "tracing-stop-chunk"
-        ) {
+        if !bytes
+            && matches!(
+                action.as_str(),
+                "screenshot"
+                    | "pdf"
+                    | "download-save"
+                    | "video-stop"
+                    | "page-video-save"
+                    | "tracing-stop"
+                    | "tracing-stop-chunk"
+            )
+        {
             super::command::deliver(&mut row, None, &action, false)?;
         }
         ensure!(
-            row.to_string().len() <= 4 << 20,
-            "browser result exceeds 4 MiB. Narrow the query"
+            super::command::within_result_limit(&row, bytes),
+            "browser result too large. Narrow the query or save through a browser tool"
         );
         Ok(row)
     }

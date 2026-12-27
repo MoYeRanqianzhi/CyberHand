@@ -210,8 +210,8 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
-        | "credentials" | "permissions" | "clip" | "position" | "viewport" | "screen"
-        | "geolocation" | "options" => {
+        | "credentials" | "permissions" | "clip" | "mask" | "margin" | "position" | "viewport"
+        | "screen" | "geolocation" | "options" => {
             serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?
         }
         _ => json!(raw),
@@ -314,6 +314,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 "baseUrl" => "baseURL",
                 "javascriptEnabled" => "javaScriptEnabled",
                 "bypassCsp" => "bypassCSP",
+                "preferCssPageSize" => "preferCSSPageSize",
                 key => key,
             };
             let boolean = matches!(
@@ -359,6 +360,10 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "hires"
                     | "landscape"
                     | "printBackground"
+                    | "preferCSSPageSize"
+                    | "displayHeaderFooter"
+                    | "tagged"
+                    | "outline"
                     | "asFunction"
                     | "snapshots"
                     | "ariaSnapshots"
@@ -402,7 +407,12 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 let raw = v
                     .or_else(|| args.next().map(String::as_str))
                     .with_context(|| format!("--{raw} expects a value"))?;
-                if key == "viewport" && !raw.trim_start().starts_with('{') && raw.contains('x') {
+                if action == "pdf" && matches!(key, "width" | "height") {
+                    json!(raw)
+                } else if key == "viewport"
+                    && !raw.trim_start().starts_with('{')
+                    && raw.contains('x')
+                {
                     viewport_size(raw)?
                 } else {
                     argument(key, raw)?
@@ -555,10 +565,31 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     Ok(output)
 }
 
-// A script that requests a state file also receives its serializable
-// snapshot. Direct commands return only the file receipt.
+// State and page methods return their data even with a path. Direct
+// artifact commands retain the smaller file or model-media receipt.
+pub(crate) fn return_contents(p: &Value) -> bool {
+    p.get("_site").is_some()
+        && match p["action"].as_str() {
+            Some("pdf" | "screenshot") => p["_bytes"] == true,
+            Some("state-save" | "api-storage-state") => true,
+            _ => false,
+        }
+}
+
+// Encoded captures can be larger than a regular reply. Keep them within
+// the interpreter's heap budget and avoid serializing a large image a
+// second time just to count it.
+pub(crate) fn within_result_limit(row: &Value, bytes: bool) -> bool {
+    if bytes && let Some(data) = row["result"]["base64"].as_str() {
+        return data.len() <= 12 << 20;
+    }
+    row.to_string().len() <= 4 << 20
+}
+
+// A script that requests a state file or binary capture also receives
+// its contents. Direct commands return only the file receipt.
 pub(crate) fn publish(out: &mut Value, path: &Path, action: &str, scripted: bool) -> Result<()> {
-    if scripted && matches!(action, "state-save" | "api-storage-state") {
+    if scripted {
         let mut file = json!({"result":out["result"]});
         deliver(&mut file, Some(path), action, false)?;
         out["artifact"] = file["result"].take();

@@ -2425,6 +2425,140 @@ def check_aria_snapshots(cli):
     print("AI snapshot frame offsets, stable references, cross-origin input and stale node rejection passed.")
 
 
+def check_screenshots(cli, root, engine):
+    """Decode byte results in a live browser and check surface geometry, pixel masks and restoration."""
+    reader=r"""    async function pixels(bytes){
+            expect(bytes).toBeInstanceOf(Uint8Array)
+            return await p.evaluate(async b=>{
+                const img=new Image()
+                img.src="data:image/png;base64,"+b
+                await img.decode()
+                const c=document.createElement("canvas")
+                c.width=img.width;c.height=img.height
+                const ctx=c.getContext("2d")
+                ctx.drawImage(img,0,0)
+                return [img.width,img.height,...[3,29,75].map(x=>Array.from(ctx.getImageData(x,3,1,1).data))]
+            },bytes.toBase64())
+        }"""
+    r=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/image")
+        await p.setContent('<style>*{margin:0}body{height:900px}#tile{position:absolute;left:30px;top:60px;width:100px;height:50px;background:red}#tile i{display:block;width:20px;height:15px;background:blue}</style><div id=tile><i></i></div>')
+        const tile=p.locator("#tile")
+    """ + reader + r"""
+        const plain=await pixels(await tile.screenshot())
+        const mask=await pixels(await tile.screenshot({mask:[p.locator("i")],style:"#tile{background:lime!important}",maskColor:"rgb(21,34,56)"}))
+        const after=await pixels(await tile.screenshot({type:"webp"}))
+        const jpg=await pixels(await tile.screenshot({type:"jpeg",quality:90,mask:[tile]}))
+        const clip=await pixels(await p.screenshot({clip:{x:30,y:60,width:100,height:50},mask:[p.locator("i")]}))
+        await p.evaluate(()=>scrollTo(0,200))
+        const full=await pixels(await p.screenshot({fullPage:true,clip:{x:30,y:60,width:100,height:50}}))
+        const view=await pixels(await p.screenshot({clip:{x:30,y:60,width:100,height:50}}))
+        await p.close()
+        await page.bringToFront()
+        return {plain,mask,after,jpg,clip,full,view}
+    }""")["result"]
+    blue,red=[0,0,255,255],[255,0,0,255]
+    pink,green=[255,0,255,255],[0,255,0,255]
+    assert r["plain"]==r["after"]==r["full"]==[100,50,blue,red,red],r
+    assert r["mask"]==[100,50,[21,34,56,255],green,green],r
+    assert r["clip"]==[100,50,pink,red,red],r
+    assert r["view"]==[100,50]+[[255]*4]*3,r
+    assert r["jpg"][:2]==[100,50] and all(abs(a-b)<=4 for pixel in r["jpg"][2:] for a,b in zip(pixel,pink)),r
+    print("Script screenshot bytes, masks, viewport and document clips, lossless WebP and JPEG passed.")
+
+    r=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/capture-extra")
+        const other=(await p.evaluate(()=>location.origin)).replace("127.0.0.1","localhost")
+        await p.setContent('<style>*{margin:0}#host{position:absolute;top:10px;left:30px}</style><div id=host></div>'+
+            '<iframe style="position:absolute;left:100px;top:150px;border:4px solid;padding:9px;width:300px;height:200px" src="'+other+'/child"></iframe>')
+        const child=p.frameLocator("iframe")
+        await child.locator("button").waitFor()
+        await child.locator("body").evaluate(b=>{
+            b.innerHTML='<div id=target style="position:absolute;left:8px;top:9px;width:100px;height:50px;background:red"><div id=private style="height:20px;width:20px;background:blue"></div></div>'
+        })
+        await p.evaluate(()=>{
+            const root=document.querySelector("#host").attachShadow({mode:"open"})
+            root.innerHTML='<div id=shadow style="width:100px;height:50px;background:lime"><input></div>'
+            root.querySelector("input").style.display="none"
+        })
+    """ + reader + r"""
+        const el=child.locator("#target")
+        const opts={mask:[child.locator("#private")],style:"#target,#shadow{background:yellow!important}"}
+        const masked=await pixels(await el.screenshot(opts))
+        const viewport=await pixels(await p.screenshot({...opts,clip:{x:121,y:172,width:100,height:50}}))
+        const shadow=await pixels(await p.locator("#shadow").screenshot(opts))
+        const after=await pixels(await p.locator("#shadow").screenshot())
+        let errors=[]
+        for(const options of [{mask:[page.locator("i")]},{mask:[el],maskColor:"oops"},{animations:"stop"},{quality:80},{type:"jpeg",quality:150},
+                {caret:"off"},{clip:{x:12000,y:0,width:10,height:10}},{scale:"physical"}]){
+            try{await p.screenshot(options)}catch(e){errors.push(e.message)}
+        }
+        try{await p.locator("#hidden").screenshot({timeout:220,style:"#shadow{background:red!important}"})}catch(e){errors.push(e.message)}
+        const restored=await p.evaluate(()=>[document.adoptedStyleSheets.length,document.querySelector("#host").shadowRoot.adoptedStyleSheets.length])
+        let alpha
+        try{alpha=await pixels(await p.screenshot({clip:{x:10,y:80,width:100,height:50},omitBackground:true}))}catch(e){alpha=e.message}
+        await p.close()
+        await page.bringToFront()
+        return {masked,viewport,shadow,after,restored,errors,alpha}
+    }""")["result"]
+    yellow=[255,255,0,255]
+    assert r["masked"]==r["viewport"]==[100,50,pink,yellow,yellow],r
+    assert r["shadow"]==[100,50]+[yellow]*3 and r["after"]==[100,50]+[green]*3,r
+    assert len(r["errors"])==9 and r["restored"]==[0,0],r
+    if engine=="firefox":
+        assert "Firefox" in r["alpha"],r
+    else:
+        assert r["alpha"]==[100,50]+[[0]*4]*3,r
+    print("Cross-origin masks, shadow-root styles, transparency and restoration on errors passed.")
+
+    assets=root/"capture-files"
+    assets.mkdir()
+    (assets/"part1.css").write_text("#target{background:red!important}")
+    (assets/"part2.css").write_text("#target{background:blue!important}")
+    cli("run-code",'async page=>page.screenshot({stylePath:"part1.css"})',fail=True)
+    cli("run-code",'async page=>page.screenshot({stylePath:"../browser.json"})',"--browser-root=capture-files",fail=True)
+    r=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({viewport:{width:440,height:240},deviceScaleFactor:2})
+        const p=await ctx.newPage()
+        await p.setContent('<style>*{margin:0}#target{background:lime;width:100px;height:50px}</style><div id=target></div><input>')
+    """ + reader + r"""
+        const el=p.locator("#target")
+        const bytes=await el.screenshot({stylePath:["part1.css","part2.css"],path:"save.png"})
+        const device=await pixels(bytes)
+        const css=await pixels(await el.screenshot({scale:"css"}))
+        const jpeg=await el.screenshot({path:"cap.jpg"})
+        let duplicate=false
+        try{await el.screenshot({path:"save.png"})}catch(e){duplicate=true}
+        await p.evaluate(()=>{
+            const t=document.getElementById("target")
+            window.finite=t.animate([{background:"yellow"},{background:"red"}],{duration:120000,fill:"forwards"})
+            window.forever=t.animate([{opacity:0.2},{opacity:0.5}],{duration:120000,iterations:Infinity})
+        })
+        const frozen=await pixels(await el.screenshot({scale:"css",animations:"disabled"}))
+        const states=await p.evaluate(()=>[finite.playState,forever.playState,document.adoptedStyleSheets.length])
+        const output={device,css,duplicate,jpeg:jpeg[0],frozen,states}
+        if(args.pdf){
+            const pdf=await p.pdf({path:"paper.pdf",width:"2in",height:"25.4mm",margin:{top:"1px",bottom:2},printBackground:true,tagged:true,outline:true})
+            output.pdf=Array.from(pdf.slice(0,4))
+        }
+        await ctx.close()
+        await page.bringToFront()
+        return output
+    }""","--browser-root=capture-files","--arg="+json.dumps({"pdf":engine=="chromium"}))["result"]
+    assert r["device"]==[200,100]+[blue]*3 and r["css"]==[100,50]+[green]*3,r
+    assert r["frozen"]==[100,50]+[red]*3 and r["states"]==["finished","running",0],r
+    assert r["duplicate"] and r["jpeg"]==255 and (assets/"cap.jpg").read_bytes().startswith(b"\xff\xd8"),r
+    png=(assets/"save.png").read_bytes()
+    assert png[:8]==b"\x89PNG\r\n\x1a\n" and int.from_bytes(png[16:20],"big")==200
+    if engine=="chromium":
+        assert r["pdf"]==[37,80,68,70],r
+        assert b"/MediaBox [0 0 144 72]" in (assets/"paper.pdf").read_bytes()
+        cli("pdf","--format=invalid","--base64",fail=True)
+        pdf=cli("pdf","--width=2in","--height=25.4mm","--margin={\"top\":\"1px\"}","--base64")["result"]
+        assert b"/MediaBox [0 0 144 72]" in base64.b64decode(pdf["base64"])
+    print("CSS and device scales, finite and infinite animations, style files and artifact publishing passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2465,6 +2599,7 @@ def check(folder, binary, server, engine=None):
             check_web_assertions(cli)
             check_locator_handlers(cli)
             check_aria_snapshots(cli)
+            check_screenshots(cli, root, engine or "chromium")
             check_selector_engines(cli, root)
             check_permissions(cli)
             if engine=="webkit":
@@ -2530,6 +2665,7 @@ def check(folder, binary, server, engine=None):
         check_web_assertions(cli)
         check_locator_handlers(cli)
         check_aria_snapshots(cli)
+        check_screenshots(cli, root, engine or "chromium")
         check_selector_engines(cli, root)
         check_permissions(cli)
         check_emulation(cli)
