@@ -2,7 +2,7 @@
 // carry a debugger socket or any authority over a sibling's browser.
 // Capture the ID returned by the first operation on a session or a tab
 // so later selections cannot silently redirect an existing handle.
-function __browserAPI(host) {
+function __browserAPI(host,delay=__chDelay) {
     const list = value => Array.isArray(value) ? value : [value]
     // Only the paths branch requests access to host files. An empty
     // array clears the input and requires no workspace authorization.
@@ -706,87 +706,5 @@ function __browserAPI(host) {
     })
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect,selectors,devices}
-}
-
-// Auto-retry the observation, never the user's preceding action. A failed
-// assertion reports only the matcher, not credentials or page contents.
-function __chExpect(actual, message) {
-    const normalize = s => typeof s === "string" ? s.replace(/\s+/g," ").trim() : s
-    function same(a,b) {
-        if (Object.is(a,b)) return true
-        if (b instanceof RegExp) return typeof a==="string" && b.test(a)
-        if (!a || !b || typeof a!=="object" || typeof b!=="object" || Array.isArray(a)!==Array.isArray(b)) return false
-        return Object.keys(a).length===Object.keys(b).length && Object.keys(b).every(k=>Object.prototype.hasOwnProperty.call(a,k)&&same(a[k],b[k]))
-    }
-    function matches(a,b) { return b instanceof RegExp ? b.test(a) : normalize(a)===normalize(b) }
-    function checks(negated) {
-        const verify=(pass,name)=>{
-            if (Boolean(pass)===negated) throw new Error((message?message+": ":"")+"expect"+(negated?".not":"")+"."+name+" failed")
-        }
-        const result={
-            toBe:v=>verify(Object.is(actual,v),"toBe"),toEqual:v=>verify(same(actual,v),"toEqual"),
-            toStrictEqual:v=>verify(same(actual,v),"toStrictEqual"),toMatch:v=>verify(v instanceof RegExp?v.test(actual):actual.includes(v),"toMatch"),
-            toBeTruthy:()=>verify(actual,"toBeTruthy"),toBeFalsy:()=>verify(!actual,"toBeFalsy"),
-            toBeNull:()=>verify(actual===null,"toBeNull"),toBeDefined:()=>verify(actual!==undefined,"toBeDefined"),
-            toBeUndefined:()=>verify(actual===undefined,"toBeUndefined"),toBeNaN:()=>verify(Number.isNaN(actual),"toBeNaN"),
-            toHaveLength:n=>verify(actual.length===n,"toHaveLength"),toContain:v=>verify(actual.includes(v),"toContain"),
-            toContainEqual:v=>verify(actual.some(a=>same(a,v)),"toContainEqual"),
-            toBeGreaterThan:n=>verify(actual>n,"toBeGreaterThan"),toBeGreaterThanOrEqual:n=>verify(actual>=n,"toBeGreaterThanOrEqual"),
-            toBeLessThan:n=>verify(actual<n,"toBeLessThan"),toBeLessThanOrEqual:n=>verify(actual<=n,"toBeLessThanOrEqual"),
-            toBeCloseTo:(n,d=2)=>verify(Math.abs(actual-n)<.5*Math.pow(10,-d),"toBeCloseTo"),
-            toHaveProperty:(key,...v)=>verify(key in actual && (!v.length||same(actual[key],v[0])),"toHaveProperty"),
-            toMatchObject:v=>verify(Object.keys(v).every(k=>same(actual[k],v[k])),"toMatchObject"),
-            toThrow:expected=>{let thrown;try{actual()}catch(e){thrown=e}verify(thrown!==undefined && (!expected||(expected instanceof RegExp?expected.test(thrown.message):String(thrown.message).includes(expected))),"toThrow")}
-        }
-        if(actual && typeof actual.ok==="function")result.toBeOK=async()=>verify(actual.ok(),"toBeOK")
-        if (actual && actual._run) {
-            async function retry(test,name,opts={}) {
-                const timeout = opts.timeout ?? 5000
-                const end = Date.now() + timeout
-                for (;;) {
-                    const left=Math.max(1,end-Date.now())
-                    const ok=await test(left)
-                    if (Boolean(ok)!==negated) return
-                    if (Date.now()>=end) return verify(ok,name)
-                    await actual._run("wait-for-timeout",{ms:Math.min(75,left)})
-                }
-            }
-            const states={toBeVisible:"visible",toBeHidden:"hidden",toBeEnabled:"enabled",toBeDisabled:"disabled",toBeEditable:"editable",
-                toBeChecked:"checked",toBeAttached:"attached",toBeFocused:"focused"}
-            for (const name of Object.keys(states)) {
-                const action=states[name]
-                result[name]=(opts={})=>retry(async timeout=>(await actual._run(action,{timeout}))===(opts[action]??true),name,opts)
-            }
-            const reads={toHaveCount:"count",toHaveValue:"input-value",toHaveTitle:"title",toHaveURL:"url",toHaveAccessibleName:"accessible-name",toHaveRole:"role"}
-            for (const name of Object.keys(reads)) result[name]=(expected,opts)=>retry(async timeout=>matches(await actual._run(reads[name],{timeout}),expected),name,opts)
-            for (const name of ["toHaveText","toContainText"]) {
-                result[name]=(expected,opts={})=>retry(async timeout=>{
-                    const contain=name==="toContainText"
-                    const match=(value,want)=>contain && typeof want==="string"?normalize(value).includes(normalize(want)):matches(value,want)
-                    if (!Array.isArray(expected)) return match(await actual._run(opts.useInnerText?"inner-text":"text-content",{timeout}),expected)
-                    const texts=await actual._run("texts",{inner:!!opts.useInnerText,timeout})
-                    let i=0
-                    for (const text of texts) if (i<expected.length && match(text,expected[i])) ++i
-                    return i===expected.length && (contain||texts.length===i)
-                },name,opts)
-            }
-            result.toHaveAttribute=(name,v,opts)=>retry(async timeout=>{
-                const value=await actual._run("attribute",{name,timeout})
-                return v===undefined ? value!==null : matches(value,v)
-            },"toHaveAttribute",opts)
-            result.toHaveClass=(v,opts)=>result.toHaveAttribute("class",v,opts)
-            result.toHaveId=(v,opts)=>result.toHaveAttribute("id",v,opts)
-            result.toHaveCSS=(name,v,opts)=>retry(async timeout=>matches(await actual._run("css",{name,timeout}),v),"toHaveCSS",opts)
-            result.toHaveJSProperty=(name,v,opts)=>retry(async timeout=>same(await actual.evaluate((el,k)=>el[k],name,{timeout}),v),"toHaveJSProperty",opts)
-            result.toBeEmpty=opts=>retry(async timeout=>!(await actual.evaluate(el=>el.value??el.textContent,null,{timeout})),"toBeEmpty",opts)
-            result.toBeInViewport=(opts={})=>retry(async timeout=>await actual.evaluate((el,ratio)=>{
-                const b=el.getBoundingClientRect()
-                const area=Math.max(0,Math.min(innerWidth,b.right)-Math.max(0,b.left))*Math.max(0,Math.min(innerHeight,b.bottom)-Math.max(0,b.top))
-                return area>0&&area>=b.width*b.height*ratio
-            },opts.ratio||0,{timeout}),"toBeInViewport",opts)
-        }
-        return result
-    }
-    return {...checks(false),not:checks(true)}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay),selectors,devices}
 }

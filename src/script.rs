@@ -20,6 +20,8 @@ const WORKFLOW: &str = include_str!("workflow.js");
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
     "\n",
+    include_str!("browser/expect.js"),
+    "\n",
     include_str!("browser/events.js"),
     "\n",
     include_str!("browser/request.js"),
@@ -30,13 +32,14 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices}=__browserAPI(tools.browser);{\n";
+const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices}=__browserAPI(tools.browser);try{\n";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
 #[derive(Default)]
 pub(crate) struct Scope {
     closed: AtomicBool,
+    wake: tokio::sync::Notify,
     pending: AtomicUsize,
     pub browser: std::sync::OnceLock<crate::browser::host::Client>,
 }
@@ -77,6 +80,56 @@ struct Budget {
 }
 
 impl Budget {
+    // A polling assertion can run before the first browser opens. Sleep
+    // on the runtime timer without a desktop lease or an IPC round trip.
+    // Dropping the interpreter drops the pending timer along with it.
+    fn delay(self: &Arc<Self>, scope: Option<Arc<Scope>>) -> HostValue {
+        let budget = self.clone();
+        HostFunction::new(move |args, _| {
+            let ms = match args.as_slice() {
+                [HostValue::Number(ms)] if (0.0..=300_000.0).contains(ms) => ms.ceil() as u64,
+                _ => return Returned::Now(Err(HostValue::from("invalid polling delay"))),
+            };
+            if budget.pending.load(Ordering::Relaxed) >= PENDING {
+                return Returned::Now(Err(HostValue::from("too many pending operations")));
+            }
+            let scope = scope.clone();
+            if let Some(owner) = &scope {
+                if owner.closed() {
+                    return Returned::Now(Err(HostValue::from("workflow is closed")));
+                }
+                owner.pending.fetch_add(1, Ordering::Relaxed);
+            }
+            budget.pending.fetch_add(1, Ordering::Relaxed);
+            let budget = budget.clone();
+            Returned::Pending(Box::pin(async move {
+                let timer = tokio::time::sleep(std::time::Duration::from_millis(ms));
+                let cancelled = if let Some(owner) = scope {
+                    // Register before testing the flag so that stop cannot
+                    // land between the test and the first poll of the timer.
+                    let wake = owner.wake.notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if !owner.closed() {
+                        tokio::select! {_ = timer=>{}, _ = wake=>{}}
+                    }
+                    owner.pending.fetch_sub(1, Ordering::Release);
+                    owner.closed()
+                } else {
+                    timer.await;
+                    false
+                };
+                budget.pending.fetch_sub(1, Ordering::Release);
+                if cancelled {
+                    Err(HostValue::from("workflow is closed"))
+                } else {
+                    Ok(HostValue::Undefined)
+                }
+            }))
+        })
+        .into()
+    }
+
     fn function(
         self: &Arc<Self>,
         name: &'static str,
@@ -162,6 +215,7 @@ impl Budget {
                 }
                 if control {
                     scope.closed.store(true, Ordering::Release);
+                    scope.wake.notify_waiters();
                     // A fully awaited callback owns no running or queued
                     // work. It can finish while another group's foreground
                     // call still borrows the host, even during a question.
@@ -253,6 +307,7 @@ impl Budget {
                     "agent",
                     budget.function("agent", tx.clone(), Some(group.clone())),
                 ),
+                ("delay", budget.delay(Some(group.clone()))),
                 ("close", budget.function("close", tx.clone(), Some(group))),
                 ("claim", claim.into()),
                 // Leave capacity for independent calls and stop messages.
@@ -311,7 +366,7 @@ impl Script {
             // Keep the library outside the user's lexical block. A script
             // can shadow page or browser with a handle to another session.
             code.insert_str(0, PRELUDE);
-            code.push_str("\n}\n");
+            code.push_str("\n}finally{expect._finish()}\n");
             code.push_str(BROWSER);
         }
         if slots > 0 {
@@ -326,7 +381,7 @@ impl Script {
             // responsive even if the program never calls the host.
             .limits(Limits {
                 max_source_bytes: Some(
-                    SOURCE_BYTES + WORKFLOW.len() + BROWSER.len() + PRELUDE.len() + 4,
+                    SOURCE_BYTES + WORKFLOW.len() + BROWSER.len() + PRELUDE.len() + 32,
                 ),
                 max_heap_bytes: Some(32 << 20),
                 max_output_bytes: Some(4096),
@@ -349,6 +404,7 @@ impl Script {
                     ("require", HostValue::Undefined),
                 ];
                 if browser {
+                    globals.push(("__chDelay", functions.delay(None)));
                     // Send only names at startup. Materialize the chosen
                     // data locally, without opening a browser, touching
                     // disk or sharing a JS object between workflows.
@@ -471,6 +527,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn assertions_run_without_a_browser_and_retain_soft_failures() -> Result<()> {
+        async fn probe(code: &str) -> Result<Value> {
+            let mut script = Script::new(code.into(), json!({}), vec!["browser"])?;
+            match script.next().await {
+                Event::Done(value) => value,
+                Event::Call(_) => panic!("an assertion opened a browser"),
+            }
+        }
+        let data=probe(r#"
+            const sample={list:[{ok:true,value:123.004}, {ok:true,value:7}], ignored:undefined}
+            expect(sample).toHaveProperty("list[0].ok",true)
+            expect(sample).toHaveProperty(["list",0,"value"],expect.closeTo(123))
+            expect(sample).toMatchObject({list:[{ok:true},{value:7}]})
+            expect(sample.list).toEqual(expect.arrayOf(expect.objectContaining({ok:expect.any(Boolean)})))
+            expect(sample.list).toEqual(expect.arrayContaining([expect.objectContaining({value:expect.any(Number)})]))
+            expect("visible").toEqual(expect.not.stringContaining("hidden"))
+            expect({s:"ok",k:3}).toEqual({s:expect.stringMatching(/^ok$/),k:expect.anything()})
+            expect({a:undefined}).toEqual({})
+            expect({a:undefined}).not.toStrictEqual({})
+            expect([1,2]).toBeInstanceOf(Array)
+            expect(new Set([1,2])).toEqual(new Set([2,1]))
+            expect(new Map([[{a:1},"q"]])).toEqual(new Map([[{a:1},"q"]]))
+            const one={},two={}
+            for(const obj of [one,two])Object.defineProperty(obj,"self",{enumerable:true,get:()=>obj})
+            expect(one).toEqual(two)
+            expect(new Date(1)).not.toEqual(new Date(2))
+            expect(()=>{throw new TypeError("bad")}).toThrowError(TypeError)
+            expect(()=>{throw undefined}).toThrow()
+            await expect(Promise.resolve(4)).resolves.not.toBe(5)
+            await expect(Promise.reject(new Error("bad"))).rejects.toThrow(/bad/)
+            const more=expect.extend({toDivide(n,d){return {pass:n%d===0,message:()=>"divisor"}}})
+            more(6).toDivide(2)
+            more(5).not.toDivide(2)
+            let count=0
+            await expect.poll(()=>++count,{timeout:1000,intervals:[10]}).toBe(3)
+            let trials=0
+            await expect(async()=>expect(++trials).toBe(3)).toPass({timeout:1000,intervals:[10]})
+            let failed=0
+            try{await expect.poll(()=>3,{intervals:[10],timeout:30}).toBe(1)}catch(e){failed++}
+            try{await expect(Promise.resolve(1)).rejects.toBe(1)}catch(e){failed++}
+            try{expect(1,"my check").toBe(2)}catch(e){if(e.message.includes("my check"))failed++}
+            return [count,trials,failed]
+        "#).await?;
+        assert_eq!(data, json!([3, 3, 3]));
+        let error = probe(
+            r#"
+            expect.soft(false,"first").toBeTruthy()
+            const soft=expect.configure({soft:true,message:"second"})
+            await soft(Promise.resolve(false)).resolves.toBe(true)
+            return "unexpected success"
+        "#,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("first") && error.contains("second"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_a_workflow_interrupts_only_its_own_assertion_timer() -> Result<()> {
+        let mut script = Script::with_workflows(
+            r#"
+            const slow=workflow(async w=>w.expect.poll(()=>false,{intervals:[30000],timeout:60000}).toBe(true))
+            let n=0
+            const other=workflow(async w=>{
+                await w.expect.poll(()=>++n,{intervals:[12]}).toBe(3)
+                return n
+            })
+            await __chDelay(6)
+            return [(await slow.stop()).status,await other.wait()]
+            "#.into(),json!({}),vec!["browser"],2
+        )?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match script.next().await {
+                    Event::Done(value) => {
+                        assert_eq!(value?, json!(["cancelled", 3]));
+                        return Ok(());
+                    }
+                    Event::Call(call) => {
+                        assert_eq!(call.name, "close");
+                        let _ = call.reply.send(Ok(Value::Null));
+                    }
+                }
+            }
+        })
+        .await?
     }
 
     #[tokio::test]

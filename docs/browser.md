@@ -225,6 +225,22 @@ ch browser -s live detach
 
 如果已经安装官方 Playwright 扩展，可直接使用 `ch browser -s live attach --extension=playwright --browser=chrome`，按该扩展的页面授权。已有可信的调试端点可由直接 CLI 用 `attach --cdp=地址` 接入。调试连接的权限可能覆盖整个浏览器。只授权指定标签时请用扩展。接入已有浏览器不会重定向其下载目录。
 
+## 脚本断言
+
+`ch run`、`browser run-code` 和 Harness 可以使用 `expect`。普通值同步检查，页面、定位器、请求结果、Promise 和轮询断言需要 `await`。
+
+```js
+const quick = expect.configure({timeout: 2000})
+await quick(page.getByRole("button", {name: "Save"})).toBeEnabled()
+await page.getByRole("button", {name: "Save"}).click()
+await expect.poll(() => page.title(), {intervals: [100, 250]}).toContain("Saved")
+await expect(Promise.resolve({count: 3})).resolves.toEqual({count: expect.any(Number)})
+```
+
+`expect.poll(fn)` 重读结果，默认等待 5 秒。`await expect(fn).toPass({timeout: 5000})` 会重新执行整个回调，默认没有单独的超时。请把提交、付款等有副作用的动作放在回调之外。两种等待都使用宿主时间，停止工作流会中断它自己的轮询。
+
+`expect.soft(value, "检查名称")` 记录失败并继续执行，结束时仍会报告失败。自定义匹配器可用 `expect.extend()` 添加。每个工作流有独立的 `w.expect`，可以共用外层的普通变量。
+
 ## 脚本、事件和文件
 
 默认情况下，CLI 脚本不能为浏览器操作指定本地文件。需要读写文件时，启动脚本的用户可以用 `--browser-root` 授权一个已存在的目录。脚本参数和页面内容都不能扩大授权。这个目录用于上传、视频、追踪、截图、状态和其他浏览器文件操作。相对路径从该目录解析，输出文件不能已存在。只授权本次任务所需的文件。
