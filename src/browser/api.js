@@ -150,13 +150,26 @@ function __browserAPI(host,delay=__chDelay) {
         async function retireSockets(){
             for(const handler of handlers.values())if(handler.retire)await handler.retire()
         }
+        async function dispatchDialog(item){
+            const page=bind(item.tab).page
+            const context=page.context()
+            const dialog=page._decode({event:"dialog",data:item.dialog})
+            const handled=page._events.wantsDialog() || context._events.wantsDialog()
+            await context._events.emit("dialog",dialog)
+            await page._events.emit("dialog",dialog)
+            if(!handled && !dialog._observed && !dialog._answer){
+                if(dialog.type()==="beforeunload")await dialog.accept()
+                else await dialog.dismiss()
+            }
+            if(dialog._answer)await dialog._answer
+        }
         async function send(action, params = {}, overlays) {
             const options = {...params, action, _realms:true}
             withEngines(options)
             if(action==="handle-eval" || action==="handle-wait")options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
-            if(handlers.size)options._callbacks=true
+            if(handlers.size || options._dialogs)options._callbacks=true
             if (name !== undefined) options.session = name
             if (id && action !== "open" && action !== "attach") options.browserId = id
             const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
@@ -190,9 +203,12 @@ function __browserAPI(host,delay=__chDelay) {
                         continue
                     }
                     try{
-                        const handler=handlers.get(row.callback.handler)
-                        if(!handler)throw new Error("The browser callback is no longer active")
-                        await handler.invoke(row.callback)
+                        if(row.callback.kind==="dialog")await dispatchDialog(row.callback)
+                        else{
+                            const handler=handlers.get(row.callback.handler)
+                            if(!handler)throw new Error("The browser callback is no longer active")
+                            await handler.invoke(row.callback)
+                        }
                     }catch(error){
                         await host({...resume,action:"abandon-operation"})
                         handlers.clear()
@@ -478,10 +494,17 @@ function __browserAPI(host,delay=__chDelay) {
             return ctx
         }
         function makePage(state,frames,frame) {
+            const dialogs=new Map()
             async function raw(action, params={}) {
                 if (state.closed && action!=="events") throw new Error("Page was closed")
                 if(frame?.detached)throw new Error("Frame detached")
                 const p={...params,frames}
+                // Suspending an operation preserves the browser's
+                // original call stack while JavaScript answers a prompt.
+                if(["handle-eval","handle-wait","eval","goto","reload","go-back","go-forward","click","dblclick",
+                    "tap","press","keydown","keyup","type","fill","select","set-content","dispatch-event","wait-for-timeout",
+                    "mousemove","mousedown","mouseup","mousewheel","insert-text","check","uncheck","hover","focus","drag",
+                    "wait-for-load-state","wait-for-url"].includes(action))p._dialogs=true
                 if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
@@ -731,8 +754,19 @@ function __browserAPI(host,delay=__chDelay) {
                     case "request":case "requestfinished":case "requestfailed": return traffic(data)?.request
                     case "response": return traffic(data)?.response
                     case "popup":case "page":return portable(data)
-                    case "dialog":return {type:()=>data.type,message:()=>data.message,defaultValue:()=>data.defaultPrompt||"",page:()=>page,
-                        accept:text=>raw("dialog-accept",text===undefined?{}:{text}),dismiss:()=>raw("dialog-dismiss")}
+                    case "dialog":case "dialogclosed":{
+                        const identifier=data.identifier
+                        if(dialogs.has(identifier))return dialogs.get(identifier)
+                        const answer=(action,text)=>{
+                            if(dialog._answer)throw new Error("Dialog already handled")
+                            return dialog._answer=raw(action,{identifier,text})
+                        }
+                        const dialog={_id:identifier,type:()=>data.type,message:()=>data.message,defaultValue:()=>data.defaultPrompt||"",page:()=>page,
+                            accept:text=>answer("dialog-accept",text),dismiss:()=>answer("dialog-dismiss")}
+                        if(dialogs.size>=32)dialogs.delete(dialogs.keys().next().value)
+                        dialogs.set(identifier,dialog)
+                        return dialog
+                    }
                     case "filechooser":{
                         const frame=state.tree.get(data.frameId)??state.page
                         const chooserId=data.chooserId

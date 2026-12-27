@@ -499,7 +499,9 @@ impl Browser {
                 // before replaying the initial blank document's load.
                 // A listener registered after new_page belongs to the
                 // next navigation, not to that replay.
-                let initialized = s.engine != Engine::Firefox
+                // Hidden storage pages never announce themselves to
+                // listeners. Their main world is sufficient for setup.
+                let initialized = s.engine != Engine::Firefox || t.storage_document
                     || t.announced && (t.info.url != "about:blank" || t.loaded);
                 (t.initializing == 0 && initialized
                     && (!s.engine.inspector() || t.worlds.contains_key(&t.native)))

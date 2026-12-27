@@ -40,6 +40,9 @@ impl Browser {
 
 struct Pending {
     run: Uuid,
+    // Only prompts that opened during this action on its own page
+    // can interrupt it. A pre-existing prompt may belong to the user.
+    dialogs: Option<(String, u64)>,
     cooperative: bool,
     checks: Option<Arc<LocatorChecks>>,
     checking: bool,
@@ -70,6 +73,17 @@ impl ScriptCommands {
             s.hars.release(run);
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
                 let mut effects = t.routes.release(&t.session, run);
+                if t.dialog_owner
+                    .is_some_and(|owner| run.is_none_or(|id| id == owner))
+                    && let Some(dialog) = &t.dialog
+                {
+                    effects.push((
+                        t.session.clone(),
+                        "Page.handleJavaScriptDialog",
+                        json!({"accept":dialog["type"]=="beforeunload"}),
+                    ));
+                    t.dialog_owner = None;
+                }
                 t.cancel_video(run, &mut effects);
                 t.coverage.release(&t.session, run, &mut effects);
                 effects.extend(t.handles.release(&t.session, run));
@@ -177,6 +191,12 @@ impl ScriptCommands {
             };
             Pending {
                 run,
+                dialogs: (p["_dialogs"] == true).then(|| {
+                    (
+                        p["tab"].as_str().unwrap_or(&browser.selected).to_owned(),
+                        browser.wire.state(|s| s.sequence),
+                    )
+                }),
                 cooperative,
                 checks,
                 checking: false,
@@ -187,6 +207,34 @@ impl ScriptCommands {
         };
         tokio::select! {
             biased;
+            // alert/confirm/prompt can block Runtime.evaluate itself.
+            // Pause that future, deliver the prompt exactly once and
+            // resume it after the handler. Other tabs stay independent.
+            dialog=async {
+                let Some((tab,after))=&work.dialogs else {return std::future::pending().await};
+                browser.wire.wait(|s| {
+                    let t=s.targets.iter().find(|t|t.info.id==*tab && t.dialog_owner.is_none())?;
+                    let dialog=t.dialog.as_ref()?;
+                    (dialog["identifier"].as_u64()?>*after).then(||(tab.clone(),dialog.clone()))
+                }).await
+            }=>{
+                let (tab,dialog)=dialog?;
+                let claimed=browser.wire.state(|s|{
+                    let Some(t)=s.targets.iter_mut().find(|t|t.info.id==tab && t.dialog.as_ref()==Some(&dialog)) else{return false};
+                    t.dialog_owner=Some(run);
+                    true
+                });
+                let key=Uuid::new_v4();
+                // An explicit waitForEvent consumer may answer the
+                // prompt from a different promise in this same script.
+                work.cooperative=claimed || work.cooperative;
+                self.pending.insert(key,work);
+                let mut reply=json!({"browserId":browser.id,"tab":tab,"continuation":key.to_string()});
+                if claimed{
+                    reply["callback"]=json!({"kind":"dialog","tab":tab,"dialog":dialog});
+                }
+                Ok(reply)
+            }
             ready=browser.wire.wait(|s|(s.calls.waiting(run) || s.targets.iter().any(|t|t.routes.waiting(run))).then_some(()))=>{
                 ready?;
                 let mut task=browser.wire.state(|s|s.calls.take(run).or_else(||s.targets.iter_mut().find_map(|t|t.routes.take(run,&t.info.id)))).context("paused browser callback disappeared")?;

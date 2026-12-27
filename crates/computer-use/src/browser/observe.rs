@@ -204,7 +204,7 @@ impl State {
             self.journal.push(owner, name, value);
         }
         let (name, data) = match method {
-            "Page.javascriptDialogOpening" => ("dialog", p.clone()),
+            "Page.javascriptDialogOpening" => ("dialog", target.dialog.clone().unwrap_or_default()),
             "Page.fileChooserOpened" => (
                 "filechooser",
                 json!({"multiple":p["mode"]=="selectMultiple","frameId":p["frameId"],"chooserId":self.sequence}),

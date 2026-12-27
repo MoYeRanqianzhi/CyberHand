@@ -2995,7 +2995,7 @@ def check_popup_commit(cli, origin):
     print("Popup identity, first committed URL and intentional blank documents passed.")
 
 
-def check_page_lifecycle(cli):
+def check_page_lifecycle(cli, tab):
     """Keep document, page, context and browser events distinct."""
     r=cli("run-code",r"""async p=>{
         const rows=[]
@@ -3044,7 +3044,78 @@ def check_page_lifecycle(cli):
     assert r[7][:3]==["web",True,"fail"] and set(r[7][3])=={"url","line","column"},r
     assert r[8:]==[*loads,["history",False,True,True],["clear",False,True],["errors",False],
         ["close",True],["pageclose",True],["ended",True,True,False,0],["close",True],["done",True,True,True]],r
+    # Closing the selected page intentionally leaves no selection. An
+    # unrelated context must never become an implicit input target.
+    cli("tab-select",tab)
     print("Page lifecycle, context event identities, console history and independent error handling passed.")
+
+
+def check_dialog_events(cli):
+    """Answer a synchronous prompt without replaying its outer command."""
+    r=cli("run-code",r"""async p=>{
+        p.setDefaultTimeout(3500)
+        const ctx=p.context(),rows=[]
+        const opened=[],closed=[]
+        const log=d=>{opened.push(d);rows.push([d.type(),d.message(),d.defaultValue(),d.page()===p])}
+        ctx.on("dialogclosed",d=>closed.push([d.message(),opened.includes(d)]))
+        p.once("dialog",async d=>{log(d);await d.accept("yes")})
+        rows.push(await p.evaluate(()=>prompt("ask","start")))
+        ctx.once("dialog",d=>{log(d);return d.dismiss()})
+        rows.push(await p.evaluate(()=>confirm("confirm?")))
+        const c=p.waitForEvent("dialogclosed")
+        rows.push(await p.evaluate(()=>confirm("auto?")))
+        rows.push((await c).message())
+        p.on("dialog",d=>{log(d);void d.accept()})
+        rows.push(await p.evaluate(()=>{alert("one");alert("two");return 23}))
+        await p.removeAllListeners("dialog")
+        const next=p.waitForEvent("dialog")
+        const answer=p.evaluate(()=>prompt("manual",""))
+        const d=await next
+        log(d)
+        await d.accept("ok")
+        rows.push(await answer)
+        let stale=false
+        try{await d.dismiss()}catch{stale=true}
+        return [rows,closed,stale]
+    }""")["result"]
+    assert r[0]==[["prompt","ask","start",True],"yes",["confirm","confirm?","",True],False,False,
+        "auto?",["alert","one","",True],["alert","two","",True],23,["prompt","manual","",True],"ok"],r
+    assert r[1]==[["ask",True],["confirm?",True],["auto?",False],["one",True],["two",True],["manual",True]],r
+    assert r[2] is True,r
+    print("Blocking dialogs, close identity, automatic dismissal and explicit waiters passed.")
+
+
+def check_dialog_isolation(cli, tab):
+    """A stale prompt cannot answer either of two simultaneous tab prompts."""
+    r=cli("run-code",r"""async p=>{
+        p.setDefaultTimeout(8000)
+        await p.evaluate(()=>{document.querySelector("button").onclick=()=>window.ok=confirm("no listener")})
+        await p.getByRole("button").click()
+        let current=await p._run("dialog")
+        if(current)await p._run("dialog-dismiss")
+        const done=await p.evaluate(()=>window.ok)
+        const ctx=p.context(),events=[]
+        const q=await ctx.newPage("/other")
+        let old
+        p.once("dialog",async d=>{old=d;await d.accept()})
+        await p.evaluate(()=>alert("first"))
+        p.once("dialog",async d=>{
+            try{await old.accept()}catch(e){events.push("expired")}
+            await d.dismiss()
+        })
+        await p.evaluate(()=>alert("second"))
+        const a=p.waitForEvent("dialog",{timeout:3000}),b=q.waitForEvent("dialog",{timeout:3000})
+        const x=p.evaluate(()=>prompt("left")),y=q.evaluate(()=>prompt("right"))
+        const [left,right]=await Promise.all([a,b])
+        await right.accept("right")
+        await left.accept("left")
+        const values=await Promise.all([x,y])
+        await q.close()
+        return [current,done,events,values]
+    }""")["result"]
+    assert r==[None,False,["expired"],["left","right"]],r
+    cli("tab-select",tab)
+    print("Simultaneous dialogs stayed bound to their own tabs.")
 
 
 def check(folder, binary, server, engine=None):
@@ -3109,7 +3180,9 @@ def check(folder, binary, server, engine=None):
             check_har_fields(cli, a["tab"], root, engine or "chromium")
             check_har_update(cli, a["tab"], root)
             check_popup_commit(cli, origin)
-            check_page_lifecycle(cli)
+            check_page_lifecycle(cli, a["tab"])
+            check_dialog_events(cli)
+            check_dialog_isolation(cli, a["tab"])
             check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
             check_database_state(cli, a["tab"], engine)
@@ -3186,7 +3259,9 @@ def check(folder, binary, server, engine=None):
         check_har_fields(cli, a["tab"], root, engine or "chromium")
         check_har_update(cli, a["tab"], root)
         check_popup_commit(cli, origin)
-        check_page_lifecycle(cli)
+        check_page_lifecycle(cli, a["tab"])
+        check_dialog_events(cli)
+        check_dialog_isolation(cli, a["tab"])
         check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{

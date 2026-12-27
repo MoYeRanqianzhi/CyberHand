@@ -3,6 +3,7 @@
 // including the click or navigation that will produce the next event.
 function __chEmitter(owner, command, decode, wide, timeout, delay) {
     const listeners=new Map()
+    let lastDialog=0,waitingForDialog=0
     // Browser and context teardown can finish after the native object
     // disappears. These notifications originate in the owning script
     // and never require a command on a closed transport.
@@ -63,19 +64,31 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
                 if(waiting)await waiting
             }
         }
-        let after=await command("event-cursor",{})
-        for(;;){
-            const waitMs=Math.max(0,Math.min(200,end-Date.now()))
-            const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
-            after=batch.cursor
-            for(const row of batch.events){
-                const value=await decode(row)
-                if(!predicate || await predicate(value))return value
+        if(name==="dialog")waitingForDialog++
+        try{
+            let after=await command("event-cursor",{})
+            for(;;){
+                const waitMs=Math.max(0,Math.min(200,end-Date.now()))
+                const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
+                after=batch.cursor
+                for(const row of batch.events){
+                    const value=await decode(row)
+                    if(!predicate || await predicate(value)){
+                        if(name==="dialog")value._observed=true
+                        return value
+                    }
+                }
+                if(!batch.more && Date.now()>=end)throw new Error("Timed out waiting for "+name)
             }
-            if(!batch.more && Date.now()>=end)throw new Error("Timed out waiting for "+name)
-        }
+        }finally{if(name==="dialog")waitingForDialog--}
     }
     async function emit(name,value) {
+        // A blocking prompt can be delivered by the in-flight operation
+        // first. Do not invoke its listeners again on the journal pass.
+        if(name==="dialog"){
+            if(value._id<=lastDialog)return
+            lastDialog=value._id
+        }
         const group=listeners.get(name)
         if(!group)return
         for(const item of group.slice()){
@@ -92,6 +105,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     }
     return {
         active,
+        wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
         async before() {
             if(active() && cursor===undefined && !dispatching)

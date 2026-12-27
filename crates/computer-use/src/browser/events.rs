@@ -29,6 +29,7 @@ pub(super) struct Target {
     pub native: String,
     pub parent: String,
     pub dialog: Option<Value>,
+    pub dialog_owner: Option<Uuid>,
     pub chooser: Option<Value>,
     pub loader: Option<String>,
     pub loaded: bool,
@@ -180,6 +181,7 @@ impl State {
                     parent: session.to_owned(),
                     session: sid.clone(),
                     dialog: None,
+                    dialog_owner: None,
                     chooser: None,
                     loader: None,
                     announced: false,
@@ -389,8 +391,21 @@ impl State {
                     "Page.navigatedWithinDocument" if p["frameId"] == t.native => {
                         t.info.url = field(p, "url")
                     }
-                    "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),
-                    "Page.javascriptDialogClosed" => t.dialog = None,
+                    "Page.javascriptDialogOpening" => {
+                        let mut data = p.clone();
+                        data["identifier"] = json!(self.sequence);
+                        t.dialog = Some(data);
+                        t.dialog_owner = None;
+                    }
+                    "Page.javascriptDialogClosed" => {
+                        // Some protocols only identify the closing
+                        // prompt by page. Preserve the original fields
+                        // and the exact opening identity for listeners.
+                        if let Some(data) = t.dialog.take() {
+                            self.journal.push(&t.info, "dialogclosed", data)
+                        }
+                        t.dialog_owner = None;
+                    }
                     "Page.fileChooserOpened" => {
                         let mut chooser = p.clone();
                         chooser["chooserId"] = json!(self.sequence);

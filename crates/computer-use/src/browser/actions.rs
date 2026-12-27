@@ -434,11 +434,34 @@ impl Page<'_> {
             "request-gc" => return self.call("HeapProfiler.collectGarbage", json!({})).await,
             "dialog" => return Ok(json!(self.attached(|t| t.dialog.clone())?)),
             "dialog-accept" | "dialog-dismiss" => {
+                if let Some(id) = p.get("identifier") {
+                    ensure!(
+                        self.attached(|t| t
+                            .dialog
+                            .as_ref()
+                            .is_some_and(|d| d["identifier"] == *id))?,
+                        "dialog already closed"
+                    );
+                }
                 let mut params = json!({"accept":action=="dialog-accept"});
                 if let Some(v) = p.get("text") {
                     params["promptText"] = v.clone();
                 }
                 self.call("Page.handleJavaScriptDialog", params).await?;
+                if let Some(id) = p.get("identifier") {
+                    // Juggler can acknowledge the command before reporting
+                    // dismissal. A second synchronous prompt may already
+                    // have opened when the first one's handler resumes.
+                    self.browser
+                        .wire
+                        .wait(|s| {
+                            s.find(&self.session)
+                                .and_then(|t| t.dialog.as_ref())
+                                .is_none_or(|dialog| dialog["identifier"] != *id)
+                                .then_some(())
+                        })
+                        .await?;
+                }
             }
             "wait-for-timeout" => {
                 let ms = p["ms"].as_u64().context("expected ms")?;
