@@ -29,6 +29,47 @@ fn primitive(data: &mut Value) {
 }
 
 impl Client {
+    // Unlike an ordinary evaluation, a trusted input listener can be
+    // idle for longer than a renderer command timeout. Pass the world's
+    // retirement signal down to the native waiter on both transports.
+    async fn run_expression(
+        &self,
+        sid: &str,
+        id: i64,
+        method: &str,
+        params: Value,
+        listen: bool,
+    ) -> Result<Value> {
+        if !listen {
+            return self.render(sid, method, params).await;
+        }
+        let (sender, stop) = tokio::sync::oneshot::channel();
+        let target = self.page(sid, |page| {
+            ensure!(
+                page.worlds.contains_key(&id),
+                "Execution context was destroyed."
+            );
+            page.listeners.insert(id, sender);
+            Ok(page.target.clone())
+        })?;
+        let result = self
+            .request(
+                super::Scope::Renderer(sid, &target),
+                method,
+                params,
+                Some(stop),
+            )
+            .await;
+        let _ = self.page(sid, |page| {
+            // A later pick may already own this document.
+            if page.listeners.get(&id).is_some_and(|tx| tx.is_closed()) {
+                page.listeners.remove(&id);
+            }
+            Ok(())
+        });
+        result
+    }
+
     pub(super) fn world(&self, sid: &str, p: &Value) -> Result<(i64, World, String)> {
         self.page(sid, |page| {
             let mut group = p["objectGroup"].as_str().unwrap_or_default().to_owned();
@@ -109,10 +150,12 @@ impl Client {
                 }
                 params["args"] = Value::Array(args);
             }
-            self.render(
+            self.run_expression(
                 sid,
+                id,
                 if call { "Runtime.callFunction" } else { method },
                 params,
+                p["_listener"] == true,
             )
             .await?
         } else {
@@ -152,7 +195,9 @@ impl Client {
                     params["returnByValue"] = json!(false)
                 }
             }
-            let response = self.render(sid, method, params).await;
+            let response = self
+                .run_expression(sid, id, method, params, p["_listener"] == true)
+                .await;
             if let Some(global) = global {
                 let _ = self.release(sid, &world.raw, &global).await;
             }

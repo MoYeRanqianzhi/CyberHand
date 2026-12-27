@@ -166,6 +166,34 @@ impl Wire {
         Ok(())
     }
 
+    // The event itself may be arbitrarily far in the future. Its owning
+    // page operation controls cancellation and removes the subscription.
+    pub async fn listen(
+        &self,
+        session: &str,
+        mut params: Value,
+        register: impl FnOnce(&mut State) -> Result<()>,
+    ) -> Result<Value> {
+        // Queue the installation and publish its cleanup as one state
+        // change. Cancellation cannot overtake a full command queue and
+        // leave an unowned listener in the page.
+        let permit = self.tx.reserve().await.map_err(|_| self.disconnected())?;
+        let (reply, rx) = oneshot::channel();
+        self.state(|s| -> Result<()> {
+            register(s)?;
+            if s.engine.inspector() {
+                params["_listener"] = json!(true)
+            }
+            permit.send(Work::One((
+                message(session, "Runtime.callFunctionOn", params),
+                Some(reply),
+                None,
+            )));
+            Ok(())
+        })?;
+        rx.await.map_err(|_| self.disconnected())?
+    }
+
     async fn request(
         &self,
         session: &str,
@@ -374,7 +402,11 @@ async fn pump(
                 }
                 if pending.len() >= 128 {
                     pending.retain(|_, tx| !tx.is_closed());
-                    ensure!(pending.len() < 128, "too many pending browser requests");
+                    if pending.len() >= 128 {
+                        let _ =
+                            reply.send(Err(anyhow::anyhow!("too many pending browser requests")));
+                        continue;
+                    }
                 }
                 pending.insert(sequence, reply);
             }

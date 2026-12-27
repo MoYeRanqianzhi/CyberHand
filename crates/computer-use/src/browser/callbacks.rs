@@ -43,7 +43,7 @@ struct Pending {
     // Only prompts that opened during this action on its own page
     // can interrupt it. A pre-existing prompt may belong to the user.
     dialogs: Option<(String, u64)>,
-    cooperative: bool,
+    yield_after: Option<std::time::Duration>,
     checks: Option<Arc<LocatorChecks>>,
     checking: bool,
     frame: Option<Uuid>,
@@ -138,11 +138,14 @@ impl ScriptCommands {
             // ownership always stays with the real browser.
             // An evaluation can be waiting for a page timer that only
             // a later call from the same interpreter can advance.
-            let cooperative = p["_cooperative"] == true
-                && matches!(action, "handle-eval" | "handle-wait")
-                && browser
-                    .wire
-                    .state(|s| s.scripts.iter().any(|r| r.clock.is_some()));
+            // Picking waits on trusted page input. A sibling promise
+            // must still be able to cancel it, close the page or select.
+            let cooperative = action == "pick-locator"
+                || p["_cooperative"] == true
+                    && matches!(action, "handle-eval" | "handle-wait")
+                    && browser
+                        .wire
+                        .state(|s| s.scripts.iter().any(|r| r.clock.is_some()));
             if (p["_callbacks"] != true && !cooperative)
                 || matches!(
                     action,
@@ -197,7 +200,16 @@ impl ScriptCommands {
                         browser.wire.state(|s| s.sequence),
                     )
                 }),
-                cooperative,
+                // A human may keep the picker open for minutes. Bound
+                // continuation traffic while still letting a click or
+                // cancellation from the same interpreter get through.
+                yield_after: cooperative.then(|| {
+                    std::time::Duration::from_millis(if action == "pick-locator" {
+                        125
+                    } else {
+                        20
+                    })
+                }),
                 checks,
                 checking: false,
                 frame: None,
@@ -227,7 +239,9 @@ impl ScriptCommands {
                 let key=Uuid::new_v4();
                 // An explicit waitForEvent consumer may answer the
                 // prompt from a different promise in this same script.
-                work.cooperative=claimed || work.cooperative;
+                if claimed {
+                    work.yield_after=Some(std::time::Duration::from_millis(20));
+                }
                 self.pending.insert(key,work);
                 let mut reply=json!({"browserId":browser.id,"tab":tab,"continuation":key.to_string()});
                 if claimed{
@@ -257,7 +271,7 @@ impl ScriptCommands {
                 self.pending.insert(key,work);
                 Ok(json!({"browserId":browser.id,"locatorCheck":true,"continuation":key.to_string()}))
             }
-            _=tokio::time::sleep(std::time::Duration::from_millis(20)), if work.cooperative=>{
+            _=tokio::time::sleep(work.yield_after.unwrap_or_default()), if work.yield_after.is_some()=>{
                 let key=Uuid::new_v4();
                 self.pending.insert(key,work);
                 Ok(json!({"browserId":browser.id,"continuation":key.to_string()}))

@@ -382,6 +382,10 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 ### 组合定位器
 
+在可见的浏览器中运行 `const item = await page.pickLocator()`，悬停时会显示边框和定位代码。点击后用 `item.toString()` 查看包含框架路径的定位器，再用 `await item.click()` 执行操作。选取期间网页自己发出的合成点击不能替人选择。按 Esc 或调用 `await page.cancelPickLocator()` 可以取消。
+
+同一次运行在同一浏览器上下文中发起新选取时，前一个选取会收到取消错误。不同上下文可以同时选取。命令行用 `ch browser pick-locator --timeout=60000` 等待一分钟，或用 `ch browser normalize-locator TARGET` 直接转换已有目标。两种命令都返回框架路径 `frames` 和元素查询 `target`。单个浏览器同时最多监听 96 个文档。
+
 要在页面更新后重新定位同一类控件，可用 `const save = await page.getByRef(ref).normalize()`。它会在当前文档中验证候选定位器，优先使用唯一的测试 ID、角色和可见名称，并保留进入子框架的步骤。用 `save.toString()` 查看定位代码，用 `await save.click()` 重新查找并操作。直接使用 `getByRef(ref)` 仍然只指向原节点。
 
 要逐行取表格的第二列，在 `nth(1)` 之后调用 `within()`。每个父元素都会单独计算一次子查询。组合定位器、`filter({has})` 和 `filter({hasNot})` 要在同一页的同一框架内使用。

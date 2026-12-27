@@ -77,6 +77,9 @@ struct Page {
     root: String,
     frames: BTreeMap<String, Value>,
     worlds: BTreeMap<i64, World>,
+    // An input promise lives exactly as long as its isolated world.
+    // Native execution context IDs can be reused after navigation.
+    listeners: BTreeMap<i64, oneshot::Sender<()>>,
     objects: HashMap<String, (i64, String)>,
     network: network::Network,
     scripts: scripts::Scripts,
@@ -125,11 +128,13 @@ impl Page {
     }
     fn clear(&mut self) {
         self.worlds.clear();
+        self.listeners.clear();
         self.scripts.readers.clear();
         self.objects.clear();
     }
     fn remove_world(&mut self, id: i64) {
         self.worlds.remove(&id);
+        self.listeners.remove(&id);
         self.scripts.readers.remove(&id);
         self.objects.retain(|_, (world, _)| *world != id);
     }

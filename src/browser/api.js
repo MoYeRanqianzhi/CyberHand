@@ -665,6 +665,8 @@ function __browserAPI(host,delay=__chDelay) {
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
                 close:()=>run("tab-close"),isClosed:()=>state.closed,
                 pause:()=>run("pause"),
+                async pickLocator(opts){return portableLocator(await run("pick-locator",{...opts,attribute:testIdAttribute}))},
+                async cancelPickLocator(){await run("cancel-pick-locator")},
                 async hideHighlight(){await run("hide-highlight")},
                 opener:async()=>pages.get(state.opener)?.page ?? null,
                 bringToFront:()=>run("tab-select"),mainFrame:state.tree.main,

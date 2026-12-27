@@ -38,6 +38,9 @@ pub(super) struct Target {
     pub announced: bool,
     pub ready: bool,
     pub worlds: HashMap<String, i64>,
+    // Inspector engines bootstrap their utility world independently
+    // from the page world. Either one may be announced first.
+    pub utility_worlds: HashMap<String, i64>,
     pub record_worlds: HashMap<i64, String>,
     pub sockets: std::collections::HashSet<String>,
     pub handles: super::handles::Handles,
@@ -77,6 +80,7 @@ pub(super) struct State {
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub traces: HashMap<String, super::trace::Trace>,
+    pub pickers: HashMap<String, super::picker::Picker>,
     pub hars: super::network::har::Recordings,
     pub recordings: super::video::Recordings,
     pub downloads: Vec<super::download::Item>,
@@ -189,6 +193,7 @@ impl State {
                     ready: false,
                     worlds: HashMap::new(),
                     record_worlds: Default::default(),
+                    utility_worlds: Default::default(),
                     sockets: Default::default(),
                     handles: Default::default(),
                     cache: Default::default(),
@@ -494,6 +499,12 @@ impl State {
                     }
                     "Runtime.executionContextCreated" => {
                         let c = &p["context"];
+                        if self.engine.inspector()
+                            && c["name"] == "CyberHand"
+                            && let Some(id) = c["id"].as_i64()
+                        {
+                            t.utility_worlds.insert(field(&c["auxData"], "frameId"), id);
+                        }
                         if c["name"] == super::record::WORLD
                             && let Some(id) = c["id"].as_i64()
                         {
@@ -515,6 +526,7 @@ impl State {
                         t.coverage.navigate();
                         self.calls.destroyed(session, None);
                         t.worlds.clear();
+                        t.utility_worlds.clear();
                         t.record_worlds.clear();
                         t.overlay_worlds.clear();
                         t.handles.clear(None);
@@ -524,6 +536,8 @@ impl State {
                         self.calls
                             .destroyed(session, p["executionContextId"].as_i64());
                         t.worlds.retain(|_, id| p["executionContextId"] != *id);
+                        t.utility_worlds
+                            .retain(|_, id| p["executionContextId"] != *id);
                         t.record_worlds
                             .retain(|id, _| p["executionContextId"] != *id);
                         t.overlay_worlds

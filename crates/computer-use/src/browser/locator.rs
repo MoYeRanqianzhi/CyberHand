@@ -23,6 +23,11 @@ pub(super) struct SelectorSource {
 pub struct Locator(Vec<Value>);
 
 impl Locator {
+    /// JavaScript declaration for formatting serialized frame paths
+    /// and locator steps as quoted source. Both the picker and an
+    /// embedded interpreter can display the same locator to the user.
+    pub const JAVASCRIPT_FORMATTER: &str = include_str!("locator_text.js");
+
     pub fn css(css: &str) -> Self {
         Self(vec![json!({"by":"css","value":css})])
     }

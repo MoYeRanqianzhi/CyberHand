@@ -17,6 +17,7 @@ pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
 pub(crate) const PENDING: usize = 64;
 const WORKFLOW: &str = include_str!("workflow.js");
+const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
     "\n",
@@ -240,6 +241,8 @@ impl Budget {
                                 | "expose-binding"
                                 | "route-websocket"
                                 | "recording-start"
+                                | "pick-locator"
+                                | "cancel-pick-locator"
                                 | "coverage-start"
                                 | "coverage-stop"
                                 | "tracing-start"
@@ -427,6 +430,8 @@ impl Script {
             code.insert_str(0, PRELUDE);
             code.push_str("\n}finally{expect._finish()}\n");
             code.push_str(BROWSER);
+            code.push('\n');
+            code.push_str(LOCATOR_TEXT);
         }
         if slots > 0 {
             // The helper is a hoisted declaration. Appending it leaves
@@ -440,7 +445,12 @@ impl Script {
             // responsive even if the program never calls the host.
             .limits(Limits {
                 max_source_bytes: Some(
-                    SOURCE_BYTES + WORKFLOW.len() + BROWSER.len() + PRELUDE.len() + 32,
+                    SOURCE_BYTES
+                        + WORKFLOW.len()
+                        + BROWSER.len()
+                        + LOCATOR_TEXT.len()
+                        + PRELUDE.len()
+                        + 32,
                 ),
                 max_heap_bytes: Some(32 << 20),
                 max_output_bytes: Some(4096),

@@ -42,6 +42,7 @@ Pages        goto URL  go-back  go-forward  reload  title  url  content  set-con
 Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
              aria-snapshot [TARGET]  aria-snapshot-json [TARGET]  [--mode=ai] [--boxes] [--depth=N]
              count  all  texts  visible  checked  bounding-box  generate-locator
+             normalize-locator TARGET  pick-locator [--timeout=MS]
              inner-text  inner-html  text-content  input-value  attribute TARGET NAME
              screenshot [TARGET]  pdf  --filename=NEW_FILE  --base64
              coverage-start js|css [--reset-on-navigation=false] [--report-anonymous-scripts]

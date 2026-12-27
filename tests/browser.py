@@ -3360,6 +3360,75 @@ def check_normalize(cli, tab):
     print("Portable frame locators, duplicate IDs, open shadow trees and stale references passed.")
 
 
+def check_picker(cli, tab):
+    """A trusted pick consumes one click, survives navigation and belongs to its context."""
+    r=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        p.setDefaultTimeout(8000)
+        await p.setContent('<button onclick="window.clicked++">Select</button>')
+        await p.evaluate(()=>window.clicked=0)
+        const sel="[data-cyberhand-picker]"
+        const ready=target=>target.locator(sel).waitFor({state:"attached",timeout:13000})
+        const pick=target=>target.pickLocator({timeout:25000}).catch(e=>e.message)
+        const pending=pick(p)
+        await ready(p)
+        await p.evaluate(()=>document.querySelector("button").click())
+        const click=async loc=>{
+            const box=await loc.boundingBox()
+            await p.mouse.click(box.x+5,box.y+5)
+        }
+        await click(p.getByRole("button"))
+        const result=await pending
+        const before=await p.evaluate(()=>window.clicked)
+        await result.click()
+        const after=await p.evaluate(()=>window.clicked)
+        const cancel=pick(p)
+        await p.cancelPickLocator()
+        const error=await cancel
+        const esc=pick(p)
+        await ready(p)
+        await p.keyboard.press("Escape")
+        const escaped=await esc
+        const first=pick(p)
+        const other=await page.context().newPage()
+        const second=pick(other)
+        const replaced=await first
+        await p.cancelPickLocator()
+        await ready(other)
+        await other.close()
+        const closed=await second
+        const fresh=await page.context().browser().newContext()
+        const sibling=await fresh.newPage()
+        const one=pick(sibling)
+        const two=pick(p)
+        await ready(p)
+        await ready(sibling)
+        await sibling.cancelPickLocator()
+        const independent=await one
+        await fresh.close()
+        await p.goto("/recorder",{timeout:18000,waitUntil:"commit"})
+        const child=p.frameLocator("iframe")
+        await ready(child)
+        await click(child.getByRole("button"))
+        const nested=await two
+        const remaining=await p.locator(sel).count()+await child.locator(sel).count()
+        const name=nested.toString()
+        const count=typeof nested==="string"?-1:await nested.count()
+        await p.close()
+        return [result.toString(),before,after,error,escaped,replaced,closed,independent,name,count,remaining]
+    }""")["result"]
+    cancel="Locator picking was cancelled"
+    assert r==["getByRole('button', { name: 'Select' })",1,2,cancel,cancel,cancel,
+        "Target page, context or browser has been closed",cancel,
+        'locator(\'iframe[name="other"]\').contentFrame().getByRole(\'button\', { name: \'Submit\' })',1,0],r
+    cli("tab-select",tab)
+    row=cli("normalize-locator","button")["result"]
+    assert row["frames"]==[] and row["target"][0]["by"]=="role",row
+    assert "timed out" in cli("pick-locator","--timeout=200",fail=True)["error"]
+    assert cli("count","[data-cyberhand-picker]")["result"]==0
+    print("Trusted picker, cancellation, replacement, contexts and cross-origin navigation passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3401,6 +3470,7 @@ def check(folder, binary, server, engine=None):
             check_locator_handlers(cli)
             check_aria_snapshots(cli)
             check_normalize(cli, a["tab"])
+            check_picker(cli, a["tab"])
             check_screenshots(cli, root, engine or "chromium")
             check_file_assertions(cli, root)
             check_selector_engines(cli, root)
@@ -3481,6 +3551,7 @@ def check(folder, binary, server, engine=None):
         check_locator_handlers(cli)
         check_aria_snapshots(cli)
         check_normalize(cli, a["tab"])
+        check_picker(cli, a["tab"])
         check_screenshots(cli, root, engine or "chromium")
         check_file_assertions(cli, root)
         check_selector_engines(cli, root)

@@ -38,6 +38,7 @@ mod locator;
 mod network;
 mod observe;
 mod permissions;
+mod picker;
 mod pipe;
 mod realm;
 mod record;

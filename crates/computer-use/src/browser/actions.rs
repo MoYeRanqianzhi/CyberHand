@@ -315,6 +315,13 @@ impl Page<'_> {
                 return Ok(result);
             }
             "title" => return Ok(json!(self.title().await?)),
+            "pick-locator" => {
+                return Ok(json!(
+                    Box::pin(self.pick_locator(p["attribute"].as_str().unwrap_or("data-testid")))
+                        .await?
+                ));
+            }
+            "cancel-pick-locator" => self.cancel_pick_locator()?,
             "normalize-locator" => {
                 return Ok(json!(
                     self.normalize(

@@ -463,6 +463,51 @@ async fn snapshots_and_queries() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "needs a Chromium browser"]
+async fn picker_drop_restores_input_in_the_original_world() -> Result<()> {
+    use cyberhand_computer_use::browser::Locator;
+    use tokio::time::{Duration, timeout};
+
+    let b = Browser::launch(launch()).await?;
+    let p = b.page(None)?;
+    p.goto("data:text/html,<main></main>").await?;
+    p.evaluate(r#"document.querySelector("main").attachShadow({mode:"open"}).innerHTML="<button>Post</button>";
+        window.clicks=0;document.addEventListener("click",()=>++clicks);0"#).await?;
+    let button = Locator::role("button", Some("Post"));
+    let overlay = Locator::css("[data-cyberhand-picker]");
+    let ready = || async {
+        while p.count(&overlay).await? == 0 {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    // Drop after installation, before a click or cancellation response.
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            r=p.pick_locator("data-testid")=>panic!("early pick {r:?}"),
+            r=ready()=>r,
+        }
+    })
+    .await??;
+    assert_eq!(p.count(&overlay).await?, 0);
+    p.click(&button).await?;
+    let (selected, clicked) = timeout(Duration::from_secs(5), async {
+        tokio::join!(p.pick_locator("data-testid"), async {
+            ready().await?;
+            p.click(&button).await
+        })
+    })
+    .await?;
+    clicked?;
+    let selected = selected?;
+    assert_eq!(p.evaluate("clicks").await?, 1);
+    selected.frame(&p).await?.click(&selected.target).await?;
+    assert_eq!(p.evaluate("clicks").await?, 2);
+    assert_eq!(p.count(&overlay).await?, 0);
+    b.close().await
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
 async fn trusted_input_and_shadow_dom() -> Result<()> {
     use cyberhand_computer_use::browser::Locator;
     let b = Browser::launch(launch()).await?;
