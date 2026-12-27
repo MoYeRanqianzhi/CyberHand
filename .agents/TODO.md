@@ -1,5 +1,9 @@
 # 待办
 
+## 浏览器
+
+- [ ] [浏览器自动化和测试](plan/browser.md)。按 Playwright 脚本 API、CLI、MCP 分别核对功能和实测结果，功能齐备后再做深度性能优化。
+
 先看[功能实测表](plan/manual-testing.md)，区分真人已通过、已发现问题、改动后待复测和暂无真人实测记录的场景。
 
 ## CyberHand Harness 实机验收
