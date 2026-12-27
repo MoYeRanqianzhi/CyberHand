@@ -342,11 +342,7 @@ impl Page<'_> {
         // and handles are always separate protocol arguments, including
         // when values contain quotes or reference an earlier object.
         let code = text(p, "code")?;
-        let function = if p["expression"] == true {
-            format!("()=>({code}\n)")
-        } else {
-            code.to_owned()
-        };
+        let expression = p["expression"] == true;
         let remote = p["remote"] == true || action == "handle-wait";
         // Firefox suppresses page microtasks when JavaScript is disabled.
         // Its inspector can still unwrap a fulfilled promise directly.
@@ -357,26 +353,40 @@ impl Page<'_> {
                     .and_then(|page| s.defaults.get(&page.info.context))
                     .is_some_and(super::context::Defaults::scripts_disabled)
         });
-        let raw = remote || disabled;
-        let call = format!("({function}\n)({prefix}arg)");
-        let output = if raw {
-            format!("return {call}")
+        let raw = remote || disabled || expression;
+        let (method, params) = if expression {
+            // Script text has its own completion value, global declaration
+            // scope and sourceURL. Wrapping it as a return expression
+            // breaks multi-statement, comment-only and debugger scripts.
+            (
+                "Runtime.evaluate",
+                json!({"contextId":world,"expression":code,"awaitPromise":true,
+                "userGesture":true,"returnByValue":false,"objectGroup":group}),
+            )
         } else {
-            format!(
-                "const result=await {call}; return ({})(result)",
-                include_str!("return.js")
+            let call = format!("({code}\n)({prefix}arg)");
+            let output = if raw {
+                format!("return {call}")
+            } else {
+                format!(
+                    "const result=await {call}; return ({})(result)",
+                    include_str!("return.js")
+                )
+            };
+            let asynchronous = if raw { "" } else { "async " };
+            let source = format!(
+                "{asynchronous}function(input,...rest){{ const refs={refs}; const arg=({})(input,rest); {output}; }}",
+                include_str!("argument.js"),
+            );
+            (
+                "Runtime.callFunctionOn",
+                json!({"executionContextId":world,"functionDeclaration":source,"arguments":args,
+                "awaitPromise":true,"userGesture":true,"returnByValue":!raw,"objectGroup":group}),
             )
         };
-        let asynchronous = if raw { "" } else { "async " };
-        let source = format!(
-            "{asynchronous}function(input,...rest){{ const refs={refs}; const arg=({})(input,rest); {output}; }}",
-            include_str!("argument.js"),
-        );
-        let params = json!({"executionContextId":world,"functionDeclaration":source,"arguments":args,
-            "awaitPromise":true,"userGesture":true,"returnByValue":!raw,"objectGroup":group});
         loop {
-            let response = self.call("Runtime.callFunctionOn", params.clone()).await?;
-            if disabled && !remote && response.get("exceptionDetails").is_none() {
+            let response = self.call(method, params.clone()).await?;
+            if raw && !remote && response.get("exceptionDetails").is_none() {
                 let data = &response["result"];
                 let result = self.call(
                     "Runtime.callFunctionOn",

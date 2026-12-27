@@ -1357,6 +1357,20 @@ def check_inspector(cli, root, tab):
     print("Inspector snapshots, handles, cross-origin frame input and navigation passed.")
 
 
+def check_string_evaluation(cli):
+    """Script text can contain statements and a source URL but no expression."""
+    r=cli("run-code",r"""async page=>{
+        const rows=[await page.evaluate("var number=20; number + 5"),await page.evaluate("number * 2"),
+            await page.evaluate("Promise.resolve([1,'a',true])"),await page.evaluate("//# sourceURL=demo.js")===undefined]
+        const obj=await page.evaluateHandle("({value: 42})")
+        rows.push(await obj.evaluate(item=>item.value))
+        await obj.dispose()
+        return rows
+    }""")["result"]
+    assert r==[25,40,[1,"a",True],True,42],r
+    print("String script completion values, globals, promise, no-op and object handles passed.")
+
+
 def check_initial_viewport(cli):
     """The first inline script must see the context size, even on a cold window."""
     sizes=cli("run-code",r"""async page=>{
@@ -3632,6 +3646,7 @@ def check(folder, binary, server, engine=None):
         if engine:
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
+            check_string_evaluation(cli)
             check_targeted_input(cli)
             check_web_assertions(cli)
             check_locator_handlers(cli)
@@ -3715,6 +3730,7 @@ def check(folder, binary, server, engine=None):
         print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
+        check_string_evaluation(cli)
         check_cdp(cli, root, origin)
         check_auto_names(cli, root)
         check_targeted_input(cli)
